@@ -275,12 +275,17 @@ fn sj58_a_release_is_recorded_before_the_signer_is_asked_and_only_for_a_started_
     assert_eq!(written[0].detail()["lease"], lease);
     assert_eq!(written[0].detail()["name"], "api_token");
     assert_eq!(written[0].detail()["target"], hex_id(INSTALLATION));
-    // Asked again, the controller writes again: the log may over-report.
-    world
-        .store
-        .record_secret_release(&lease, "api_token", at(212), declares)
-        .expect("again");
-    assert_eq!(records(&world.store, action::SECRET_RELEASED).len(), 2);
+    // Asked again for the same lease and name, the store refuses and writes
+    // nothing (SJ76); another name on the same lease is its own release.
+    let before = snapshot(world.store.path());
+    assert!(matches!(
+        world
+            .store
+            .record_secret_release(&lease, "api_token", at(212), declares),
+        Err(SecretReleaseError::AlreadyReleased)
+    ));
+    assert_unchanged(&world, &before, "a second release of the same name");
+    assert_eq!(records(&world.store, action::SECRET_RELEASED).len(), 1);
 
     // A name the manifest does not declare, a bad name, an unknown lease
     // and a lease past its deadline each write nothing.
@@ -315,7 +320,7 @@ fn sj58_a_release_is_recorded_before_the_signer_is_asked_and_only_for_a_started_
     let mut seen = String::new();
     world
         .store
-        .record_secret_release(&lease, "api_token", at(214), |json| {
+        .record_secret_release(&lease, "extra", at(214), |json| {
             json.clone_into(&mut seen);
             true
         })
@@ -518,4 +523,44 @@ fn sj65_reconcile_leaves_the_rows_of_a_withdrawn_installation_alone() {
         states(&world),
         [("api_token".to_owned(), SecretRecordState::Set)]
     );
+}
+
+#[test]
+fn sj76_once_per_lease_and_name_is_kept_in_the_store_and_bounds_the_audit_log() {
+    let mut world = world();
+    let lease = started_lease(&mut world, 10, 50, at(200));
+    world
+        .store
+        .start_lease(&lease, "stratum-node-lease", at(210))
+        .expect("start");
+    let declares = |_: &str| true;
+    world
+        .store
+        .record_secret_release(&lease, "api_token", at(211), declares)
+        .expect("first");
+    // A job that asks a thousand times writes one record and one row.
+    for i in 0..1000 {
+        assert!(matches!(
+            world
+                .store
+                .record_secret_release(&lease, "api_token", at(212 + i % 5), declares),
+            Err(SecretReleaseError::AlreadyReleased)
+        ));
+    }
+    assert_eq!(records(&world.store, action::SECRET_RELEASED).len(), 1);
+    // The row is in the file: a reopened store (a controller restart) still
+    // refuses, and another name on the lease is released once on its own.
+    let path = world.store.path().to_owned();
+    world.store = stratum_store::Store::open(&path).expect("reopens");
+    assert!(matches!(
+        world
+            .store
+            .record_secret_release(&lease, "api_token", at(300), declares),
+        Err(SecretReleaseError::AlreadyReleased)
+    ));
+    world
+        .store
+        .record_secret_release(&lease, "extra", at(301), declares)
+        .expect("another name");
+    assert_eq!(records(&world.store, action::SECRET_RELEASED).len(), 2);
 }

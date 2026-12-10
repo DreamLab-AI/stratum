@@ -33,6 +33,19 @@ fn node() -> DidNostr {
     key(NODE_SECRET_HEX).public()
 }
 
+/// The node DID as the member is given it and passes it with `--node`.
+fn node_text() -> String {
+    node().to_string()
+}
+
+/// The client's clock: the recipient the node signs is fresh.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+}
+
 /// The application's manifest: `api_token` required, `extra` not.
 fn manifest() -> Json {
     json!({
@@ -52,9 +65,15 @@ fn manifest() -> Json {
     })
 }
 
-/// The node's own signature over `recipient`, as the signer builds it.
+/// The node's own signature over `recipient`, as the signer builds it,
+/// signed now.
 fn signed_recipient(by: &NostrSecretKey, recipient: &str) -> Json {
-    let event = UnsignedEvent::new(SECRET_RECIPIENT_KIND, UnixTime::from_secs(1_700_000_000))
+    signed_recipient_at(by, recipient, now_secs())
+}
+
+/// The same, signed at `secs`.
+fn signed_recipient_at(by: &NostrSecretKey, recipient: &str, secs: u64) -> Json {
+    let event = UnsignedEvent::new(SECRET_RECIPIENT_KIND, UnixTime::from_secs(secs))
         .with_tag(["d", SECRET_RECIPIENT_DOMAIN])
         .with_content(recipient);
     serde_json::to_value(by.sign_event(&event, &[3; 32]).expect("signs")).expect("json")
@@ -191,6 +210,8 @@ fn sj67_set_encrypts_to_the_verified_recipient_prints_the_statement_and_sends_no
             "app",
             "secret",
             "set",
+            "--node",
+            &node_text(),
             &installation,
             "api_token",
             "--file",
@@ -255,6 +276,10 @@ fn sj67_set_encrypts_to_the_verified_recipient_prints_the_statement_and_sends_no
         out.stderr
     );
     assert!(SECRET_STATEMENT.contains("operator can read every secret"));
+    // SJ75: what a compromised controller can do is said, not denied.
+    assert!(SECRET_STATEMENT.contains("could still plant or replace"));
+    assert!(!SECRET_STATEMENT.contains("cannot plant"));
+    assert!(SECRET_STATEMENT.contains("--node"));
 
     // A secret that is set shows so; the list still carries no value.
     let listed = run(
@@ -279,6 +304,8 @@ fn sj67_without_yes_the_client_asks_and_a_no_sends_nothing() {
             "app",
             "secret",
             "set",
+            "--node",
+            &node_text(),
             &installation,
             "api_token",
             "--file",
@@ -329,6 +356,8 @@ fn sj67_a_recipient_the_node_did_not_sign_is_exit_65_and_nothing_is_sent() {
                 "app",
                 "secret",
                 "set",
+                "--node",
+                &node_text(),
                 &installation,
                 "api_token",
                 "--file",
@@ -359,6 +388,170 @@ fn sj67_a_recipient_the_node_did_not_sign_is_exit_65_and_nothing_is_sent() {
     }
 }
 
+/// Runs `app secret set` with the given extra arguments and the value file.
+fn set_with(fx: &Fixture, gate: &StandInGate, installation: &str, extra: &[&str]) -> Run {
+    let path = file(fx, "token.txt", VALUE);
+    let mut args = vec!["app", "secret", "set", installation, "api_token"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["--file", &path, "--yes"]);
+    run(fx, gate, &args)
+}
+
+/// Nothing was sent: no value, and no POST of any kind.
+fn assert_nothing_sent(gate: &StandInGate, what: &str) {
+    assert!(
+        gate.with(|st| st.apps.secrets.sets.is_empty()),
+        "{what}: no value left the machine"
+    );
+    let posted = gate.take().iter().any(|r| r.method == "POST");
+    assert!(!posted, "{what}: no POST was made");
+}
+
+#[test]
+fn sj73_a_node_that_answers_with_its_own_did_and_its_own_recipient_is_refused() {
+    // Whoever answers for the node (the tunnel, the gate, the controller)
+    // names its own DID in the notice and signs its own recipient with it.
+    // Both are well formed. Only the DID the member named stops it.
+    let fx = Fixture::new();
+    let (gate, installation, _identity) = setup();
+    let attacker = NostrSecretKey::from_hex(&"0a".repeat(32)).expect("key");
+    let attacker_recipient = age::pq::Identity::generate().to_public().to_string();
+    gate.with(|st| {
+        st.node = attacker.public();
+        st.apps.secrets.recipient.clone_from(&attacker_recipient);
+        st.apps.secrets.recipient_event = signed_recipient(&attacker, &attacker_recipient);
+    });
+    let out = set_with(&fx, &gate, &installation, &["--node", &node_text()]);
+    assert_eq!(out.code, i32::from(exit::SECRET_REFUSED), "{}", out.stderr);
+    assert!(
+        flat(&out.stderr).contains("the node answering is not the one you named"),
+        "{}",
+        out.stderr
+    );
+    assert!(!out
+        .stderr
+        .contains(std::str::from_utf8(VALUE).expect("utf8")));
+    assert_nothing_sent(&gate, "attacker DID in the notice");
+
+    // The notice names the real node but the recipient is the attacker's:
+    // the signature check refuses it, as before.
+    gate.with(|st| st.node = node());
+    let out = set_with(&fx, &gate, &installation, &["--node", &node_text()]);
+    assert_eq!(out.code, i32::from(exit::SECRET_REFUSED), "{}", out.stderr);
+    assert!(
+        flat(&out.stderr).contains("does not verify"),
+        "{}",
+        out.stderr
+    );
+    assert_nothing_sent(&gate, "attacker recipient under the real DID");
+
+    // A pin that is not the notice's DID is refused too.
+    let out = set_with(
+        &fx,
+        &gate,
+        &installation,
+        &["--node", &attacker.public().to_string()],
+    );
+    assert_eq!(out.code, i32::from(exit::SECRET_REFUSED), "{}", out.stderr);
+    assert_nothing_sent(&gate, "a pin that does not match the notice");
+}
+
+#[test]
+fn sj73_a_node_the_member_did_not_name_is_refused_even_when_everything_else_verifies() {
+    let fx = Fixture::new();
+    let (gate, installation, identity) = setup();
+    let other = key(&"0b".repeat(32)).public().to_string();
+    let out = set_with(&fx, &gate, &installation, &["--node", &other]);
+    assert_eq!(out.code, i32::from(exit::SECRET_REFUSED), "{}", out.stderr);
+    assert!(
+        flat(&out.stderr).contains("the node answering is not the one you named"),
+        "{}",
+        out.stderr
+    );
+    assert_nothing_sent(&gate, "another node named");
+    // And the right one goes through, so the refusal was the pin's.
+    let out = set_with(&fx, &gate, &installation, &["--node", &node_text()]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let sent = gate.with(|st| st.apps.secrets.sets.clone());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        decrypt(&identity, sent[0]["value_age"].as_str().expect("value_age")),
+        VALUE
+    );
+}
+
+#[test]
+fn sj73_set_without_node_is_refused_with_a_clear_message_and_nothing_is_sent() {
+    let fx = Fixture::new();
+    let (gate, installation, _identity) = setup();
+    let out = set_with(&fx, &gate, &installation, &[]);
+    assert_ne!(out.code, 0, "{}", out.stderr);
+    assert_ne!(out.code, i32::from(exit::SECRET_REFUSED));
+    let err = flat(&out.stderr);
+    assert!(err.contains("--node"), "{err}");
+    assert!(err.contains("required"), "{err}");
+    assert!(gate.take().is_empty(), "the node was not even asked");
+    // The environment variable is the other way to give it.
+    let path = file(&fx, "token2.txt", VALUE);
+    let env = gate.env();
+    let mut pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let did = node_text();
+    pairs.push(("STRATUM_NODE", &did));
+    let out = fx.run_env(
+        "http://127.0.0.1:9",
+        &[
+            "app",
+            "secret",
+            "set",
+            &installation,
+            "api_token",
+            "--file",
+            &path,
+            "--yes",
+        ],
+        &pairs,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
+#[test]
+fn sj74_a_recipient_signed_more_than_300_seconds_ago_or_ahead_is_refused() {
+    let fx = Fixture::new();
+    let (gate, installation, identity) = setup();
+    let recipient = identity.to_public().to_string();
+    let node_key = key(NODE_SECRET_HEX);
+    for (what, secs) in [
+        ("an hour old", now_secs() - 3600),
+        ("301 s old", now_secs() - 301),
+        ("an hour ahead", now_secs() + 3600),
+    ] {
+        gate.with(|st| {
+            st.apps.secrets.recipient_event = signed_recipient_at(&node_key, &recipient, secs);
+        });
+        let out = set_with(&fx, &gate, &installation, &["--node", &node_text()]);
+        assert_eq!(
+            out.code,
+            i32::from(exit::SECRET_REFUSED),
+            "{what}: {}",
+            out.stderr
+        );
+        assert!(
+            flat(&out.stderr).contains("too long ago or too far ahead"),
+            "{what}: {}",
+            out.stderr
+        );
+        assert_nothing_sent(&gate, what);
+    }
+    // 60 s either way is inside the bound.
+    for secs in [now_secs() - 60, now_secs() + 60] {
+        gate.with(|st| {
+            st.apps.secrets.recipient_event = signed_recipient_at(&node_key, &recipient, secs);
+        });
+        let out = set_with(&fx, &gate, &installation, &["--node", &node_text()]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+    }
+}
+
 #[test]
 fn sj67_a_name_the_application_does_not_declare_is_refused_before_anything_is_sent() {
     let fx = Fixture::new();
@@ -371,6 +564,8 @@ fn sj67_a_name_the_application_does_not_declare_is_refused_before_anything_is_se
             "app",
             "secret",
             "set",
+            "--node",
+            &node_text(),
             &installation,
             "nosuch",
             "--file",
@@ -389,6 +584,8 @@ fn sj67_a_name_the_application_does_not_declare_is_refused_before_anything_is_se
             "app",
             "secret",
             "set",
+            "--node",
+            &node_text(),
             &installation,
             "No-Good",
             "--file",
@@ -415,6 +612,8 @@ fn sj67_a_value_outside_one_to_4096_bytes_is_a_usage_error_before_the_node_is_as
                 "app",
                 "secret",
                 "set",
+                "--node",
+                &node_text(),
                 &installation,
                 "api_token",
                 "--file",
@@ -429,7 +628,16 @@ fn sj67_a_value_outside_one_to_4096_bytes_is_a_usage_error_before_the_node_is_as
     let out = run(
         &fx,
         &gate,
-        &["app", "secret", "set", &installation, "api_token", "--yes"],
+        &[
+            "app",
+            "secret",
+            "set",
+            &installation,
+            "api_token",
+            "--node",
+            &node_text(),
+            "--yes",
+        ],
     );
     assert_eq!(out.code, i32::from(exit::USAGE), "{}", out.stderr);
     // 4,096 bytes are the largest value.
@@ -440,6 +648,8 @@ fn sj67_a_value_outside_one_to_4096_bytes_is_a_usage_error_before_the_node_is_as
             "app",
             "secret",
             "set",
+            "--node",
+            &node_text(),
             &installation,
             "api_token",
             "--file",
@@ -456,6 +666,8 @@ fn sj67_a_value_outside_one_to_4096_bytes_is_a_usage_error_before_the_node_is_as
             "app",
             "secret",
             "set",
+            "--node",
+            &node_text(),
             &installation,
             "api_token",
             "hunter2",
@@ -489,6 +701,8 @@ fn sj67_the_nodes_refusals_are_exit_65_with_their_advice() {
                 "app",
                 "secret",
                 "set",
+                "--node",
+                &node_text(),
                 &installation,
                 "api_token",
                 "--file",

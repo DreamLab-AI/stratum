@@ -83,4 +83,4 @@ Every failed call is reported as `{"message", "kind", "os_error", "errno"}`: Rus
 
 ## Step 4f additions: secrets (slice 2)
 
-`stratum-probe secret --name <name>` asks the lease socket for one secret, once and with no retry, and reports the status and, for a 200, the value's length and SHA-256, never the value. In plan mode (`["secret","--name","api_token"]`) it is how the end-to-end tests see what a lease was given.
+`stratum-probe pause --millis <n>` waits (at most 60,000), so that a test can act on the node while a plan job runs. `stratum-probe secret --name <name>` asks the lease socket for one secret, once and with no retry, and reports the status and, for a 200, the value's length and SHA-256, never the value. In plan mode (`["secret","--name","api_token"]`) it is how the end-to-end tests see what a lease was given.

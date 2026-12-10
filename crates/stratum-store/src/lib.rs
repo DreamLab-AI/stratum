@@ -18,6 +18,7 @@
 //! | Table | Holds |
 //! |---|---|
 //! | `installation_secret` | One row per installation and secret name: its state (`set`, `missing`, `deleted`), the identifier of the request that set it and when. Never a value, a ciphertext or a signature (Step 4f, slice 2). |
+//! | `secret_release` | One row per lease and secret name already released: when. It keeps "once per lease and name" across a signer restart (Step 4f, slice 2). |
 //! | `meta` | `schema_version` ([`DB_SCHEMA_VERSION`]) and `audit_encoding_version` ([`AUDIT_ENCODING_VERSION`]). The file header's `application_id` is [`APPLICATION_ID`]. |
 //! | `node_identity` | At most one row: the node DID, recorded once. |
 //! | `bootstrap_token` | At most one row: the SHA-256 of the single-use bootstrap token. Never the token. Deleted when a claim commits. |
@@ -45,7 +46,8 @@
 //! the outbox and the inbox; version 6 adds memory grants; version 7 adds
 //! calendar schedules and the scheduler's indexes; version 8
 //! ([`DB_SCHEMA_VERSION`]) adds `installation_secret`, the names and states
-//! of the secrets the signer holds (never a value), and nothing for the
+//! of the secrets the signer holds (never a value), `secret_release`, the
+//! leases and names already released, and nothing for the
 //! later slices of Step 4f. [`Store::open`]
 //! (or [`Store::open_with_grace`]) migrates an older file in one immediate
 //! transaction that also appends one `store.migrated` audit record, leaving

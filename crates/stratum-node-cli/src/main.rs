@@ -773,7 +773,8 @@ enum SecretCommand {
     /// Set or replace a secret. The value is read from --file or standard
     /// input, exactly as it is (a trailing newline is part of it: use
     /// printf '%s'), never from an argument. It is encrypted here, to the
-    /// node's signer, after its signature over the recipient is verified.
+    /// node's signer, after its fresh signature over the recipient is
+    /// verified against the DID you give with --node.
     Set(SecretSetArgs),
     /// Delete a secret. A job that requires it then fails until it is set
     /// again.
@@ -797,6 +798,14 @@ struct SecretSetArgs {
     /// The secret's name, one the application declares: a lower-case
     /// letter, then up to 31 lower-case letters, digits or underscores.
     name: String,
+
+    /// The node DID the administrator gave you, as `join --node` takes it.
+    /// Required: the value is encrypted only for the node that signs its
+    /// recipient with this DID, and the node reached must report it. A DID
+    /// read from the node itself would let whoever answers for it name
+    /// their own.
+    #[arg(long, env = "STRATUM_NODE", value_name = "DID", required = true)]
+    node: DidNostr,
 
     /// Read the value from this file. Without it, from standard input.
     #[arg(long, value_name = "PATH")]
@@ -2093,6 +2102,7 @@ fn run_app_secret(session: &Session, command: SecretCommand) -> Result<u8, CliEr
                 &set.installation,
                 &SecretSetOptions {
                     name: set.name,
+                    node: set.node,
                     source: set.file.map_or(SecretSource::Stdin, SecretSource::File),
                     confirmation,
                 },

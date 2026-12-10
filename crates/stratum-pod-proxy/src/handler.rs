@@ -324,11 +324,24 @@ async fn secret_route(
         .await
         .map_err(upstream_refusal)?;
     let status = answer.head.status;
-    // The answer is `{}` or an error envelope; the proxy does not read it.
-    drop(answer);
+    // The answer is `{}` or an error envelope. Only a 409 is read, for its
+    // code: `secret_released` (already given on this lease) is not the
+    // lease being over.
+    let body = if status == 409 {
+        read_limited(answer, 1024, shared.timeouts.upstream)
+            .await
+            .map_err(upstream_refusal)?
+            .unwrap_or_default()
+    } else {
+        drop(answer);
+        Vec::new()
+    };
     match status {
         200 => {}
         404 => return Err(Refusal::not_found()),
+        409 if contains(&body, br#""code":"secret_released""#) => {
+            return Err(Refusal::secret_released());
+        }
         409 => return Err(Refusal::lease_revoked()),
         other => {
             tracing::error!(lease = %lease_id, status = other, "the controller refused to release a secret");
@@ -366,6 +379,13 @@ async fn secret_route(
     drop(out);
     drop(reservation);
     Ok(Finish::Relayed)
+}
+
+/// Whether `needle` occurs in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 /// What the job sees for a refusal of the signer to release a secret.

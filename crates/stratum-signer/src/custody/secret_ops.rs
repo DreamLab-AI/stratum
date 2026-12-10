@@ -51,7 +51,12 @@ impl Custody {
             .keys()
             .copied()
             .collect();
-        let swept = secrets.sweep_orphans(&known);
+        let damaged = self
+            .damaged
+            .lock()
+            .expect("damaged list lock poisoned")
+            .clone();
+        let swept = secrets.sweep_orphans(&known, &damaged);
         if swept > 0 {
             tracing::warn!(
                 keys = swept,

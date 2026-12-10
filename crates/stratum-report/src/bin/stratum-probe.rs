@@ -123,6 +123,13 @@ enum Probe {
         #[arg(long)]
         name: String,
     },
+    /// Wait, so that a test can act on the node while the job is running
+    /// (it prints that it waited, nothing else).
+    Pause {
+        /// How long, in milliseconds; at most 60,000.
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(..=60_000))]
+        millis: u64,
+    },
     /// A write the grant allows, into `probe/`.
     Write {
         /// The resource name's suffix.
@@ -226,6 +233,10 @@ fn run(
             json!({ "probe": "refusals", "cases": cases })
         }
         Probe::Secret { name } => probe::secret(&client(lease_dir)?, name),
+        Probe::Pause { millis } => {
+            std::thread::sleep(std::time::Duration::from_millis(*millis));
+            json!({ "probe": "pause", "millis": millis })
+        }
         Probe::Write { name } => probe::write(&client(lease_dir)?, name, b"{\"probe\":\"write\"}"),
         Probe::WorkspaceStat => probe::workspace_stat(workspace_dir),
         Probe::WorkspaceWrite { name, body } => {

@@ -4,10 +4,24 @@
 //! A value never travels in clear and never in an argument. It is read
 //! from a file or standard input, encrypted on this machine with `age` to
 //! the post-quantum recipient the node's signer states, and sent in an
-//! ordinary signed request. Before it is encrypted, the client verifies
-//! the node key's signature over that recipient against the node's key
-//! from its admission notice, so a gate or a controller that substituted
-//! its own recipient is refused here and nothing is sent.
+//! ordinary signed request.
+//!
+//! # The trust root is the DID the member names
+//!
+//! `app secret set` requires `--node <DID>` (or `STRATUM_NODE`), the node
+//! DID the member was given out of band, exactly as `join --node` does.
+//! Before anything is encrypted the client checks that the node answering
+//! reports that DID in its admission notice, that the node key's signature
+//! over the recipient is by that DID, and that the signature is no more
+//! than [`SECRET_RECIPIENT_FRESH_SECS`](stratum_node_core::SECRET_RECIPIENT_FRESH_SECS) from this machine's clock. A DID
+//! read from the node alone would not do: whoever answers the member's
+//! HTTPS requests (the tunnel provider, a compromised gate, a compromised
+//! controller) could name its own DID and sign its own recipient. Nothing
+//! is saved on this machine between runs.
+//!
+//! What this does not cover: a compromised controller can still plant or
+//! replace a value by re-keying the installation, because it chooses which
+//! key a job is given (see [`SECRET_STATEMENT`]).
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
@@ -17,13 +31,14 @@ use std::str::FromStr as _;
 use base64::Engine as _;
 use serde_json::{json, Value as Json};
 use stratum_node_core::{
-    is_valid_secret_name, verify_secret_recipient, DeleteSecretRequest, InstallationId,
+    is_valid_secret_name, verify_secret_recipient, DeleteSecretRequest, DidNostr, InstallationId,
     OperationId, SecretResponse, SecretState, SecretsResponse, SetSecretRequest,
     MAX_SECRET_VALUE_BYTES, MIN_SECRET_VALUE_BYTES,
 };
 use zeroize::Zeroizing;
 
 use super::{Tenant, INSTALLATIONS};
+use crate::client;
 use crate::error::CliError;
 use crate::exit;
 use crate::origin::GateTarget;
@@ -38,14 +53,18 @@ use crate::session::{operation_id, to_body, Confirmation, Session};
 /// let statement = stratum_node_cli::SECRET_STATEMENT;
 /// assert!(statement.contains("operator can read every secret"));
 /// assert!(statement.contains("cannot recall"));
+/// assert!(statement.contains("could still plant or replace"));
+/// assert!(statement.contains("--node"));
 /// ```
 pub const SECRET_STATEMENT: &str =
     "The node's operator can read every secret you set: they hold root on the host, the \
      signer's volume and the memory of the job that is given it. The gate, the tunnel that \
-     carries your request and the node's controller see only an encrypted value, and the \
-     controller cannot plant or swap one. An application that is given a secret can send it \
-     anywhere it can reach, and Stratum cannot recall it: rotate the credential at the service \
-     it belongs to if you doubt the application.";
+     carries your request and the node's controller see only an encrypted value, and it is \
+     encrypted for the node DID you named with --node, no other. A compromised controller \
+     could still plant or replace a value, because it chooses which key a job is given, so \
+     that a job reads what you set holds only while the controller is honest. An application \
+     that is given a secret can send it anywhere it can reach, and Stratum cannot recall it: \
+     rotate the credential at the service it belongs to if you doubt the application.";
 
 /// Where `app secret set` reads the value from.
 ///
@@ -75,19 +94,29 @@ pub enum SecretSource {
 ///
 /// ```
 /// use stratum_node_cli::{Confirmation, SecretSetOptions, SecretSource};
+/// use stratum_node_core::DidNostr;
 ///
-/// // `stratum app secret set <installation> api_token --file token.txt --yes`
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // `stratum app secret set <installation> api_token --node <did> --file token.txt --yes`
+/// let node = DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?;
 /// let options = SecretSetOptions {
 ///     name: "api_token".to_owned(),
+///     node,
 ///     source: SecretSource::File("token.txt".into()),
 ///     confirmation: Confirmation::Assumed,
 /// };
 /// assert_eq!(options.name, "api_token");
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretSetOptions {
     /// The secret's name, one the application's manifest declares.
     pub name: String,
+    /// The node DID the member was given out of band: the only key whose
+    /// signature over the recipient is accepted, and the only node a value
+    /// is encrypted for.
+    pub node: DidNostr,
     /// Where the value comes from.
     pub source: SecretSource,
     /// Whether to ask first.
@@ -168,21 +197,37 @@ fn encrypt(recipient: &str, value: &[u8]) -> Result<String, CliError> {
 
 impl Tenant<'_> {
     /// `GET …/secrets`, checked: the node's signature over the recipient
-    /// verifies against the node's key, and the recipient stated is the
-    /// one signed. Returns the answer and the node's key.
+    /// verifies against the node's key, is fresh, and the recipient stated
+    /// is the one signed. Returns the answer and the node's key.
+    ///
+    /// With `pinned`, the DID the member named, the node answering must
+    /// report that DID in its admission notice and the signature must be
+    /// by it. Without it (`list`, which encrypts nothing) the DID in the
+    /// notice is used and nothing secret is sent.
     fn secrets(
         &self,
         installation: &InstallationId,
-    ) -> Result<(SecretsResponse, stratum_node_core::DidNostr), CliError> {
-        let node = self.node()?;
+        pinned: Option<&DidNostr>,
+    ) -> Result<(SecretsResponse, DidNostr), CliError> {
+        let reported = self.node()?;
+        if let Some(named) = pinned {
+            if reported != *named {
+                return Err(CliError::SecretRefused(
+                    "the node answering is not the one you named with --node; nothing was sent"
+                        .to_owned(),
+                ));
+            }
+        }
+        let node = pinned.copied().unwrap_or(reported);
         let (answer, _raw): (SecretsResponse, Json) =
             self.get(&format!("{INSTALLATIONS}/{installation}/secrets"))?;
-        let signed = verify_secret_recipient(&answer.recipient_event, &node).map_err(|err| {
-            CliError::SecretRefused(format!(
-                "the node's signature over its secret recipient does not verify: {err}; \
-                 nothing was sent"
-            ))
-        })?;
+        let signed = verify_secret_recipient(&answer.recipient_event, &node, client::now()?)
+            .map_err(|err| {
+                CliError::SecretRefused(format!(
+                    "the node's signature over its secret recipient does not verify: {err}; \
+                     nothing was sent"
+                ))
+            })?;
         if signed != answer.recipient {
             return Err(CliError::SecretRefused(
                 "the recipient the node states is not the one it signed; nothing was sent"
@@ -236,7 +281,7 @@ impl Session {
         installation: &InstallationId,
     ) -> Result<u8, CliError> {
         self.with_tenant(target, |tenant| {
-            let (answer, _node) = tenant.secrets(installation)?;
+            let (answer, _node) = tenant.secrets(installation, None)?;
             let missing = answer
                 .secrets
                 .iter()
@@ -267,9 +312,10 @@ impl Session {
     /// or replaces it (effective from the next job; a running job keeps
     /// what it was given). Signed.
     ///
-    /// The order: the value is read and its size checked; the node's
-    /// signature over its secret recipient is verified against its key
-    /// (a failure is exit 65 and nothing is sent); the name is checked
+    /// The order: the value is read and its size checked; the node
+    /// answering must report the DID the member named (`--node`), and its
+    /// fresh signature over its secret recipient is verified against that
+    /// DID (a failure is exit 65 and nothing is sent); the name is checked
     /// against the declared ones; [`SECRET_STATEMENT`] is printed and the
     /// member asked; then the encrypted value is sent. The value is never
     /// printed, never logged and never an argument, and the buffer that
@@ -279,7 +325,8 @@ impl Session {
     ///
     /// [`CliError::Usage`] for a name outside the grammar or a value
     /// outside 1 to 4,096 bytes; [`CliError::SecretRefused`] for a
-    /// recipient that does not verify, a name the manifest does not
+    /// recipient that does not verify or is stale, a node that is not the
+    /// one named, a name the manifest does not
     /// declare, and the node's refusals (`secret_invalid`,
     /// `secret_undeclared`, `secret_stale`: exit 65);
     /// [`CliError::NotConfirmed`]; and key, transport, protocol and server
@@ -303,7 +350,7 @@ impl Session {
         // byte for byte, and the signer keeps the one signed last.
         let operation = operation_id(None)?;
         self.with_tenant(target, |tenant| {
-            let (listed, node) = tenant.secrets(installation)?;
+            let (listed, node) = tenant.secrets(installation, Some(&options.node))?;
             if !listed.secrets.iter().any(|s| s.name == options.name) {
                 return Err(CliError::SecretRefused(format!(
                     "the application does not declare a secret named {}; nothing was sent",

@@ -200,6 +200,7 @@ pub(crate) fn snapshot(path: &Path) -> Vec<String> {
         "request",
         "audit",
         "installation_secret",
+        "secret_release",
     ] {
         let mut stmt = conn
             .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))

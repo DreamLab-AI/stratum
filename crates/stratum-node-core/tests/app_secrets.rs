@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use stratum_node_core::{
     is_valid_secret_name, verify_secret_recipient, DidNostr, JobCeilings, ManifestRule,
     NostrSecretKey, SecretRecipientError, UnixTime, UnsignedEvent, ValidManifest,
-    MAX_MANIFEST_SECRETS, SECRET_RECIPIENT_DOMAIN, SECRET_RECIPIENT_KIND,
+    MAX_MANIFEST_SECRETS, SECRET_RECIPIENT_DOMAIN, SECRET_RECIPIENT_FRESH_SECS,
+    SECRET_RECIPIENT_KIND,
 };
 
 fn base() -> Value {
@@ -170,6 +171,9 @@ fn sj45_the_name_grammar_is_the_one_the_signer_uses_for_a_file_name() {
     }
 }
 
+/// The verifier's clock: the events below are signed at 1,700,000,000.
+const NOW: UnixTime = UnixTime::from_secs(1_700_000_000);
+
 fn recipient_event(
     key: &NostrSecretKey,
     kind: u16,
@@ -193,16 +197,19 @@ fn sj47_the_recipient_check_accepts_only_the_nodes_post_quantum_recipient() {
     let recipient = "age1pq1qqqqqqqq";
 
     let good = recipient_event(&node, SECRET_RECIPIENT_KIND, &domain, recipient);
-    assert_eq!(verify_secret_recipient(&good, &node_did), Ok(recipient));
+    assert_eq!(
+        verify_secret_recipient(&good, &node_did, NOW),
+        Ok(recipient)
+    );
 
     let by_other = recipient_event(&other, SECRET_RECIPIENT_KIND, &domain, recipient);
     assert_eq!(
-        verify_secret_recipient(&by_other, &node_did),
+        verify_secret_recipient(&by_other, &node_did, NOW),
         Err(SecretRecipientError::WrongSigner)
     );
     let wrong_kind = recipient_event(&node, 1, &domain, recipient);
     assert_eq!(
-        verify_secret_recipient(&wrong_kind, &node_did),
+        verify_secret_recipient(&wrong_kind, &node_did, NOW),
         Err(SecretRecipientError::WrongPurpose)
     );
     // The node's other purposes use other domain tags and must not pass.
@@ -213,7 +220,7 @@ fn sj47_the_recipient_check_accepts_only_the_nodes_post_quantum_recipient() {
         recipient,
     );
     assert_eq!(
-        verify_secret_recipient(&backup, &node_did),
+        verify_secret_recipient(&backup, &node_did, NOW),
         Err(SecretRecipientError::WrongPurpose)
     );
     let extra_tag = recipient_event(
@@ -223,7 +230,7 @@ fn sj47_the_recipient_check_accepts_only_the_nodes_post_quantum_recipient() {
         recipient,
     );
     assert_eq!(
-        verify_secret_recipient(&extra_tag, &node_did),
+        verify_secret_recipient(&extra_tag, &node_did, NOW),
         Err(SecretRecipientError::WrongPurpose)
     );
     for content in [
@@ -234,9 +241,28 @@ fn sj47_the_recipient_check_accepts_only_the_nodes_post_quantum_recipient() {
     ] {
         let event = recipient_event(&node, SECRET_RECIPIENT_KIND, &domain, content);
         assert_eq!(
-            verify_secret_recipient(&event, &node_did),
+            verify_secret_recipient(&event, &node_did, NOW),
             Err(SecretRecipientError::NotPostQuantum),
             "{content:?}"
         );
     }
+}
+
+#[test]
+fn sj74_a_recipient_signed_more_than_300_seconds_from_the_clock_is_stale() {
+    let node = NostrSecretKey::from_hex(&"07".repeat(32)).expect("key");
+    let node_did: DidNostr = node.public();
+    let event = recipient_event(
+        &node,
+        SECRET_RECIPIENT_KIND,
+        &[["d", SECRET_RECIPIENT_DOMAIN]],
+        "age1pq1qqqqqqqq",
+    );
+    assert_eq!(SECRET_RECIPIENT_FRESH_SECS, 300);
+    let at = |secs: u64| verify_secret_recipient(&event, &node_did, UnixTime::from_secs(secs));
+    assert_eq!(at(1_700_000_300), Ok("age1pq1qqqqqqqq"), "300 s later");
+    assert_eq!(at(1_699_999_700), Ok("age1pq1qqqqqqqq"), "300 s earlier");
+    assert_eq!(at(1_700_000_301), Err(SecretRecipientError::Stale));
+    assert_eq!(at(1_699_999_699), Err(SecretRecipientError::Stale));
+    assert_eq!(at(0), Err(SecretRecipientError::Stale));
 }

@@ -127,7 +127,20 @@ async fn sj56_a_controller_that_refuses_keeps_the_signer_out_of_it() {
     assert_eq!(h.send(1, &get(1, "api_token")).await.status, 404);
     h.controller.answer_releases(500, "{}");
     assert_eq!(h.send(1, &get(1, "api_token")).await.status, 502);
-    assert_eq!(h.controller.releases().len(), 3, "it was asked each time");
+    // SJ76: a release the controller has already recorded for this lease
+    // and name is the job's own 409, not the lease being over.
+    h.controller.answer_releases(
+        409,
+        r#"{"error":{"code":"secret_released","message":"this lease has been given this secret"}}"#,
+    );
+    let again = h.send(1, &get(1, "api_token")).await;
+    assert_eq!(
+        (again.status, again.code().as_deref()),
+        (409, Some("secret_released")),
+        "{}",
+        again.text()
+    );
+    assert_eq!(h.controller.releases().len(), 4, "it was asked each time");
     assert!(
         h.signer.calls().is_empty(),
         "the signer is asked only after the controller agrees"

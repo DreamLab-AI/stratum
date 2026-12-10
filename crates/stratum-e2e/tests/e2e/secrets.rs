@@ -110,6 +110,8 @@ fn set(
             "set",
             installation,
             name,
+            "--node",
+            &stack.node.node_did,
             "--file",
             file,
             "--yes",
@@ -182,8 +184,8 @@ fn sj56_a_secret_is_set_released_once_per_lease_rotated_and_deleted() {
     assert_eq!(lines[1]["code"], "secret_released");
     assert_eq!(lines[2]["status"], 404, "declared, never set: {}", lines[2]);
     assert_eq!(lines[3]["status"], 404, "not declared: {}", lines[3]);
-    // The controller wrote `secret.released` for every ask that reached it
-    // (the name the manifest does not declare never left the proxy).
+    // The controller wrote `secret.released` once per lease and name (the
+    // name the manifest does not declare never left the proxy).
     let released = |name: &str| {
         stack
             .audit()
@@ -195,7 +197,9 @@ fn sj56_a_secret_is_set_released_once_per_lease_rotated_and_deleted() {
             })
             .count()
     };
-    assert_eq!(released("api_token"), 2, "SJ58: both asks are recorded");
+    // SJ76: the controller refuses the second ask itself, before it asks
+    // the signer, so one record is written however often a job asks.
+    assert_eq!(released("api_token"), 1, "SJ58, SJ76: the one release");
     assert_eq!(released("extra"), 1);
     assert_eq!(released("other"), 0);
 
@@ -317,14 +321,33 @@ fn sj48_sj50_sj52_sj68_undeclared_names_other_members_stale_requests_and_missing
     let run = stack.as_member(
         &a,
         &[
-            "--json", "app", "secret", "set", &ia, "nosuch", "--file", &file, "--yes",
+            "--json",
+            "app",
+            "secret",
+            "set",
+            &ia,
+            "nosuch",
+            "--node",
+            &stack.node.node_did,
+            "--file",
+            &file,
+            "--yes",
         ],
     );
     assert_eq!(run.code, 65, "SJ48, the client's own check: {run}");
     let run = stack.as_member(
         &a,
         &[
-            "app", "secret", "set", &ia, "Bad-Name", "--file", &file, "--yes",
+            "app",
+            "secret",
+            "set",
+            &ia,
+            "Bad-Name",
+            "--node",
+            &stack.node.node_did,
+            "--file",
+            &file,
+            "--yes",
         ],
     );
     assert_eq!(
@@ -484,4 +507,54 @@ fn sj65_a_lost_signer_volume_marks_each_secret_missing_and_a_new_value_is_set_ag
     assert_eq!(state_of(&listed, "api_token"), "set");
     assert_eq!(state_of(&listed, "extra"), "missing");
     stack.assert_nothing_holds(&[V1, V2]);
+}
+
+/// SJ76: "once per lease and name" is kept by the controller, so a signer
+/// that restarted while the job ran (its memory of what it released gone)
+/// does not give the job a second copy, and the job's second ask writes no
+/// second record.
+#[test]
+fn sj76_a_job_that_asks_again_after_the_signer_restarted_is_refused_by_the_controller() {
+    let mut stack = WorkStack::fresh_with(vec![JobImage::probe("again", &[])], &[]);
+    let app = stack.approve(&manifest("again"));
+    let a = stack.member("a", b"a's input");
+    stack
+        .node
+        .put(
+            &a,
+            "reports-input/probe-plan.json",
+            br#"[["secret","--name","api_token"],["pause","--millis","9000"],["secret","--name","api_token"]]"#,
+        )
+        .ok();
+    let ia = installation_of(&stack.install(&a, &app, &[]));
+    let one = value_file(&stack, "v1", V1);
+    set(&stack, &a, &ia, "api_token", &one);
+
+    stack.run_period(&a, &ia, 1);
+    // The first ask is answered; the job is then paused, and the signer
+    // restarts under it.
+    eventually("the job's first ask to be recorded", JOB, || {
+        (stack.audited("secret.released", "api_token") == 1).then_some(())
+    });
+    // The record is written before the signer is asked: give the answer
+    // time to reach the job, which then waits for nine seconds.
+    std::thread::sleep(Duration::from_millis(2000));
+    stack.node.stop_signer();
+    stack.node.start_signer();
+    let attempt = stack.wait_store_job(&ia, 1, JOB * 2, |job| {
+        job.state() == JobState::Pending && job.attempts() == 1
+    });
+    let lines = secret_lines(&stack);
+    assert_eq!(lines.len(), 2, "two asks: {lines:#?}");
+    assert_eq!(lines[0]["status"], 200, "{}", lines[0]);
+    assert_eq!(lines[0]["sha256"], sha256_hex(V1).as_str());
+    assert_eq!(lines[1]["status"], 409, "{}", lines[1]);
+    assert_eq!(lines[1]["code"], "secret_released", "{}", lines[1]);
+    assert_eq!(
+        stack.audited("secret.released", "api_token"),
+        1,
+        "the second ask wrote no record"
+    );
+    let _ = attempt;
+    stack.assert_nothing_holds(&[V1]);
 }

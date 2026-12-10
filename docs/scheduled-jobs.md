@@ -159,11 +159,11 @@ See [the deployment notes](../deploy/README.md). The store moves to schema 7, on
 
 ## Secrets
 
-**Status: built, not released, not run on a host.** This is the second slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) (SJ45 to SJ72). A job often needs a credential for a service outside the node: an API token, a password. A member sets one for an installation; the node's signer holds it; a running job is given it once.
+**Status: built, not released, not run on a host.** This is the second slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) (SJ45 to SJ79). A job often needs a credential for a service outside the node: an API token, a password. A member sets one for an installation; the node's signer holds it; a running job is given it once.
 
 ### The one thing to read first
 
-**The node's operator can read every secret.** They hold root on the host: they read the signer's volume (its identity and the records), the memory of the job that is given a secret, and every backup of the volume. Stratum does not stop that. What it does is narrower: the gate, the tunnel that carries your request, and the node's controller see only an encrypted value, and the controller cannot plant or swap one because it cannot sign as you. And an application that is given a secret can send it anywhere it can reach, or write it into your pod or its result; Stratum cannot recall it. If you doubt an application, rotate the credential at the service it belongs to.
+**The node's operator can read every secret.** They hold root on the host: they read the signer's volume (its identity and the records), the memory of the job that is given a secret, and every backup of the volume. Stratum does not stop that. What it does is narrower: the gate, the tunnel that carries your request, and the node's controller see only an encrypted value, and it is encrypted only for the node DID you named (see `--node` below). **A compromised controller cannot read a value, but it can plant or replace one**, because it chooses which key a job is given and sets the owner when it makes a key; so a job's secret is yours only while the controller is honest (the fix, an attestation of that binding by something other than the controller, is open work). And an application that is given a secret can send it anywhere it can reach, or write it into your pod or its result; Stratum cannot recall it. If you doubt an application, rotate the credential at the service it belongs to.
 
 ### For an application's author
 
@@ -188,17 +188,17 @@ The answer is the value, with `Content-Type: application/octet-stream`. It is gi
 
 ```sh
 stratum app secret list 0123456789abcdef0123456789abcdef --origin https://stratum.example --connect 127.0.0.1:7461
-printf '%s' "$TOKEN" | stratum app secret set 0123456789abcdef0123456789abcdef api_token --origin https://stratum.example --connect 127.0.0.1:7461
-stratum app secret set 0123456789abcdef0123456789abcdef api_token --file token.txt --yes --origin https://stratum.example --connect 127.0.0.1:7461
+printf '%s' "$TOKEN" | stratum app secret set 0123456789abcdef0123456789abcdef api_token --node did:nostr:<the node's DID> --origin https://stratum.example --connect 127.0.0.1:7461
+stratum app secret set 0123456789abcdef0123456789abcdef api_token --node did:nostr:<the node's DID> --file token.txt --yes --origin https://stratum.example --connect 127.0.0.1:7461
 stratum app secret delete 0123456789abcdef0123456789abcdef api_token --origin https://stratum.example --connect 127.0.0.1:7461
 ```
 
-`list` shows each declared secret as `set`, `unset` or `missing`, with the manifest's words, and **exits 66** while a required one has no value. A value is 1 to 4,096 bytes, read from `--file` or standard input **exactly as it is**, so a trailing newline from `echo` is part of it (use `printf '%s'`). It is never an argument. `set` encrypts it on your machine with `age` to a post-quantum recipient that only the node's signer holds, after checking the node key's signature over that recipient against the node's key; a signature that does not verify is exit 65, and nothing is sent. It prints the statement above and asks unless `--yes`.
+`list` shows each declared secret as `set`, `unset` or `missing`, with the manifest's words, and **exits 66** while a required one has no value. A value is 1 to 4,096 bytes, read from `--file` or standard input **exactly as it is**, so a trailing newline from `echo` is part of it (use `printf '%s'`). It is never an argument. `set` **requires `--node <DID>`** (or `STRATUM_NODE`): the node DID the administrator gave you, the same one `join --node` takes. A DID read from the node you are talking to is not a trust root, because whoever answers your requests (the tunnel provider, a compromised gate or controller) could name its own DID and sign its own recipient. `set` refuses unless the node answering reports that DID, and it encrypts your value on your machine with `age` to a post-quantum recipient that only the node's signer holds, after checking that the node key's signature over that recipient is by that DID and was made within 300 seconds of your clock; anything else is exit 65, and nothing is sent. Nothing is saved on your machine between runs. It prints the statement above and asks unless `--yes`.
 
 - **Rotation** is another `set`. It applies from the next job; a job already running keeps what it was given. A request signed before the one stored is refused (409 `secret_stale`): set it again.
 - **`delete`** removes it. A job that requires it then fails `secret_missing` until it is set again.
 - **After a restore** every secret is `missing` (below). Set each again.
-- **Exit codes**: 65 for a refusal (`secret_undeclared`, `secret_invalid`, `secret_stale`, a recipient that does not verify, a name the application does not declare), 66 for `list` with a required secret missing, 64 for a name outside the grammar or a value outside 1 to 4,096 bytes (nothing is sent).
+- **Exit codes**: 65 for a refusal (`secret_undeclared`, `secret_invalid`, `secret_stale`, a recipient that does not verify or is stale, a node that is not the one named, a name the application does not declare), 66 for `list` with a required secret missing, 64 for a name outside the grammar or a value outside 1 to 4,096 bytes (nothing is sent).
 
 ### For the administrator
 
@@ -210,7 +210,7 @@ stratum app secret delete 0123456789abcdef0123456789abcdef api_token --origin ht
 |---|---|
 | `secret.set` | The owner set or replaced a secret: its name and the identifier of the request. Also `reason: reconciled` when the controller found one the signer holds that its store did not know (a crash between the two) |
 | `secret.deleted` | The owner deleted one |
-| `secret.released` | A running job asked for a secret and the controller allowed the signer to be asked. **Written before the signer is asked**, so the log can say a secret was released that the signer then refused, and never the other way |
+| `secret.released` | A running job asked for a secret and the controller allowed the signer to be asked: **once per lease and name** (a repeat is refused at the controller and writes nothing). **Written before the signer is asked**, so the log can say a secret was released that the signer then refused, and never the other way |
 | `secret.lost` | The signer no longer holds a secret the store recorded as set |
 | `job.failed` with `reason: secret_missing` | A job's manifest requires a secret that was not set; it had no lease and no container |
 
@@ -220,7 +220,9 @@ No record carries a value, a ciphertext or any part of one.
 
 | Adversary | Defended | Not defended |
 |---|---|---|
-| The gate, the tunnel provider and the controller process | They see the encrypted value only. The signer verifies the member's signature itself, so a compromised controller cannot plant or replace a value | A compromised controller can delete a member's secret (a denial of service), open a window for a lease of its own making, and have an installation's secrets released to a container of any image already on the tenant daemon: the runner checks that an image is present, not whose it is |
+| The gate and the tunnel provider | They see the encrypted value only, and a client given `--node` encrypts only for the node that signs with that DID: an answer under another DID is refused | A client that is not told the node DID (`list`, `delete`) trusts the notice, but sends no secret |
+| The controller process | It never holds a value. The signer verifies the member's signature itself and builds the recipient event itself | **A compromised controller can plant or replace a value** by re-keying an installation or by giving a job a key of its own making (it sets the key's owner and chooses each lease's key). It can delete a member's secret (a denial of service), open a window for a lease of its own making, and have an installation's secrets released to a container of any image already on the tenant daemon: the runner checks that an image is present, not whose it is |
+| The pod proxy | It asks the controller first, which audits | The signer takes no attestation from the controller: anything that holds the signer's app socket can release the value for any lease with an open window, with no audit record |
 | A member | Cannot set or read another member's secret, or one the manifest does not declare; a value over 4,096 bytes or a malformed file is refused | |
 | A malicious application | Is given only its own installation's declared secrets, once per lease, only while its lease runs, and every release is audited | It can send what it was given anywhere it can reach, or write it into the member's pod. The remedy is rotating the credential |
 | The operator | Nothing | Root reads the signer's identity and records and the memory of a running job |
@@ -230,7 +232,10 @@ No record carries a value, a ciphertext or any part of one.
 - A value is 1 to 4,096 bytes. The signer's request bound of 16 KiB is wider than that needs: measured, a 4,096-byte value makes an 8,914-byte request, and the signer reads requests up to a value of about 9,700 bytes before it answers 413. The measurement is in the contract.
 - Eight secrets per application.
 - The signer keeps, in memory, the time of the last request for a deleted secret, so the request just replaced cannot be replayed in its minute. After a signer restart the 60 seconds of the signature are the only limit.
-- Every ask for a secret that reaches the controller is written to the audit log (`secret.released`) before the signer is asked, including an ask the signer then refuses. A job that keeps asking for a name it already has therefore adds a record an ask, at the pod token bucket's rate. The proxy does not answer a repeat itself.
+- A release is written to the audit log (`secret.released`) before the signer is asked, once per lease and name; a repeat ask is refused 409 at the controller and writes nothing. So a release the signer then failed to make is not retried on that lease.
 - At start the signer removes the records of keys it does not hold; started with the wrong `--keys`, it removes them all (see the deployment notes).
-- A restart of the signer closes every window until the controller reopens them, and forgets which secrets a lease was given: a secret may be given a second time in that lease. Two `secret.released` records for one lease and name show it.
+- A restart of the signer closes every window until the controller reopens them. The signer forgets which secrets a lease was given, but the controller does not, so a job is not given a second copy.
+- The replay floor after a delete lives in the signer's memory and is lost when a key is removed, so a controller that can destroy and re-create a key can replay the request it replaced within 60 seconds of its signature.
+- The released value is cleared in the signer, the proxy and the client; the signer client's raw response buffer (the value in base64) is not cleared.
+- A key the signer's keystore lists as damaged keeps its secrets at start; a directory with no key behind it is removed.
 - Nothing here runs on a host. The `secrets` volume's ownership, an in-place restore, a real job in a real container reading a secret, and the largest value through the real tunnel are open cases (SJ70 to SJ72).

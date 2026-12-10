@@ -208,8 +208,12 @@ const MAX_SECRET_RELEASE_BYTES: usize = 1024;
 /// **before** it answers 200: the proxy asks the signer only after that,
 /// so the log can say a secret was released that the signer then refused,
 /// and never the other way. 409 `conflict` for a lease that may not be
-/// given a secret, 404 for a name the manifest does not declare. The
-/// answer carries no value: the value never passes through the controller.
+/// given a secret, 404 for a name the manifest does not declare, and 409
+/// `secret_released` when a release is already recorded for that lease and
+/// name (once per lease and name is kept in the store, so it holds across a
+/// signer restart and a window that opens again, and a job that keeps
+/// asking writes no more records). The answer carries no value: the value
+/// never passes through the controller.
 async fn secret_release(State(app): State<App>, request: Request) -> Response {
     let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_SECRET_RELEASE_BYTES).await else {
         return ApiError::payload_too_large().into_response();
@@ -239,6 +243,9 @@ async fn secret_release(State(app): State<App>, request: Request) -> Response {
         }
         Ok(Err(stratum_store::SecretReleaseError::NotDeclared)) => {
             ApiError::not_found().into_response()
+        }
+        Ok(Err(stratum_store::SecretReleaseError::AlreadyReleased)) => {
+            ApiError::secret_released().into_response()
         }
         Ok(Err(err)) => ApiError::internal(&err).into_response(),
         Err(err) => ApiError::internal(&err).into_response(),

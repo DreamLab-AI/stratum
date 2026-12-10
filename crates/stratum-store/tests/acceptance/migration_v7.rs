@@ -304,6 +304,10 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
         has_object(&fx.path, "table", "installation_secret"),
         "installation_secret"
     );
+    assert!(
+        has_object(&fx.path, "table", "secret_release"),
+        "secret_release"
+    );
     assert_eq!(
         raw(&fx.path)
             .query_row("SELECT count(*) FROM installation_secret", [], |row| {
@@ -485,6 +489,7 @@ fn sj29_a_populated_alpha_12_store_keeps_every_row_of_every_table() {
     // `meta` (the version) and `audit` (one record more) differ.
     let mut expected_tables: Vec<String> = before.iter().map(|(name, _, _)| name.clone()).collect();
     expected_tables.push("installation_secret".to_owned());
+    expected_tables.push("secret_release".to_owned());
     expected_tables.sort();
     let mut found_tables: Vec<String> = tables(&fx.path)
         .iter()

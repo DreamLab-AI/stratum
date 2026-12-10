@@ -13,8 +13,13 @@
 //! declares the name, and hands the exact `Authorization` and body to the
 //! signer, which verifies the member's signature itself, decrypts to check
 //! the length, and stores the request as received. The controller never
-//! holds a key that can decrypt the value, and it cannot plant or replace
-//! one, because it cannot sign as the member.
+//! holds a key that can decrypt the value. It **can** still plant or
+//! replace one if it is compromised: the signer takes a key's owner and
+//! origin from the controller when the key is made, and the controller
+//! chooses which key each lease is given, so it can re-key an installation
+//! (or invent one) and set a value of its own. An attestation of the
+//! job-to-key binding by something other than the controller is open work
+//! (`docs/expectations/step-4f.md`).
 //!
 //! **Order.** The signer is asked first and the store written second, so a
 //! row says `set` only for a value the signer answered for; a crash

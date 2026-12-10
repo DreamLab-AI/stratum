@@ -163,7 +163,8 @@ pub use app_secrets::{
     is_valid_secret_name, verify_secret_recipient, DeleteSecretRequest, ManifestSecret,
     SecretRecipientError, SecretResponse, SecretState, SecretView, SecretsResponse,
     SetSecretRequest, MAX_MANIFEST_SECRETS, MAX_SECRET_DESCRIPTION_CHARS, MAX_SECRET_NAME_LEN,
-    MAX_SECRET_VALUE_BYTES, MIN_SECRET_VALUE_BYTES, SECRET_RECIPIENT_DOMAIN, SECRET_RECIPIENT_KIND,
+    MAX_SECRET_VALUE_BYTES, MIN_SECRET_VALUE_BYTES, SECRET_RECIPIENT_DOMAIN,
+    SECRET_RECIPIENT_FRESH_SECS, SECRET_RECIPIENT_KIND,
 };
 pub use calendar::{
     calendar_time_text, CalendarError, CalendarField, CalendarRule, CalendarSchedule, MissedPolicy,

@@ -30,7 +30,7 @@ fn recipient(h: &Harness) -> String {
         .admin
         .sign_node(&NodeSignRequest::SecretRecipient)
         .expect("the recipient is signed");
-    verify_secret_recipient(&event, &h.custody.node_did())
+    verify_secret_recipient(&event, &h.custody.node_did(), event.created_at())
         .expect("it verifies")
         .to_owned()
 }
@@ -149,7 +149,8 @@ fn sj47_the_recipient_is_signed_by_the_node_under_its_own_purpose() {
         .admin
         .sign_node(&NodeSignRequest::SecretRecipient)
         .expect("signed");
-    let text = verify_secret_recipient(&event, &h.custody.node_did()).expect("verifies");
+    let text = verify_secret_recipient(&event, &h.custody.node_did(), event.created_at())
+        .expect("verifies");
     assert!(text.starts_with("age1pq1"), "{text}");
     // The identity persists across a restart, so the recipient does too.
     let again = recipient(&Harness::restart(h));
@@ -842,4 +843,59 @@ fn sj50_a_request_with_a_lower_case_scheme_is_listed_and_guards_the_name() {
         refused_code(h.admin.set_secret(&older)),
         codes::SECRET_STALE
     );
+}
+
+/// SJ77 (M2): a key the keystore lists as damaged is still on disk and
+/// comes back when it is put right, so the start does not delete its
+/// secrets; a directory of a key that is not in the keystore at all still is.
+#[test]
+fn sj77_the_start_keeps_the_secrets_of_a_key_the_keystore_lists_as_damaged() {
+    let (h, pk, recipient) = ready();
+    set(&h, &recipient, "api_token", MARKER, "o-1", T0).expect("set");
+    let record = h.keys().join(pk.to_hex());
+    assert!(record.exists(), "the key's record");
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).expect("damage");
+    let orphan = h.secrets().join("cd".repeat(32));
+    std::fs::create_dir(&orphan).expect("orphan");
+    std::fs::write(orphan.join("api_token"), "x\ny\n").expect("record");
+
+    let h = h.restart();
+    assert!(
+        h.admin
+            .list_keys()
+            .expect("keys")
+            .damaged
+            .contains(&pk.to_hex()),
+        "the key is listed as damaged"
+    );
+    assert!(
+        h.secrets().join(pk.to_hex()).join("api_token").exists(),
+        "its secret survived the start"
+    );
+    assert!(
+        !orphan.exists(),
+        "a directory with no key behind it is swept"
+    );
+
+    // Put right, the key and its secret are back.
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).expect("repair");
+    let h = h.restart();
+    assert_eq!(h.admin.list_keys().expect("keys").damaged.len(), 0);
+    let listed = h.admin.list_secrets().expect("list").secrets;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!((listed[0].pk, listed[0].name.as_str()), (pk, "api_token"));
+}
+
+/// SJ79 (L5), through the signer's start: a looser directory is put right.
+#[test]
+fn sj79_a_secrets_directory_with_a_loose_mode_is_made_private_at_start() {
+    let (h, _pk, _recipient) = ready();
+    std::fs::set_permissions(h.secrets(), std::fs::Permissions::from_mode(0o755)).expect("loosen");
+    let h = h.restart();
+    let mode = std::fs::metadata(h.secrets())
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o700);
 }

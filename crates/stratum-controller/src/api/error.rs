@@ -95,6 +95,16 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
 
+    /// 409 `secret_released`: this lease has already been given this
+    /// secret. The pod proxy tells it from the other 409 by the code.
+    pub(crate) fn secret_released() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "secret_released",
+            "this lease has been given this secret",
+        )
+    }
+
     pub(crate) fn payload_too_large() -> Self {
         Self::new(
             StatusCode::PAYLOAD_TOO_LARGE,

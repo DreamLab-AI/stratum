@@ -85,6 +85,15 @@ pub(crate) enum SecretsError {
     /// The identity file exists and cannot be used.
     #[error("the secrets identity file is unusable")]
     Identity,
+    /// A file or directory of the volume is not what the signer made: not
+    /// a regular file or directory, not owned by the signer's user, or
+    /// readable by others (its mode is not `0600` for a file, `0700` for
+    /// the directory), and the signer could not put it right.
+    #[error("a secrets file or directory is not private to this user ({what})")]
+    Unsafe {
+        /// What was found.
+        what: &'static str,
+    },
 }
 
 fn io_err(operation: &'static str) -> impl FnOnce(io::Error) -> SecretsError {
@@ -166,7 +175,7 @@ impl Secrets {
     /// replaced: a fresh identity would orphan every record silently.
     pub(crate) fn open(root: &Path) -> Result<Self, SecretsError> {
         match fs::symlink_metadata(root) {
-            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.is_dir() => make_private_dir(root, &meta)?,
             Ok(_) => return Err(SecretsError::Identity),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 fs::DirBuilder::new()
@@ -246,7 +255,11 @@ impl Secrets {
 
     /// Removes every key directory whose key the signer does not hold.
     /// Returns how many were removed.
-    pub(crate) fn sweep_orphans(&self, known: &[DidNostr]) -> usize {
+    ///
+    /// A key the signer's keystore lists as damaged (a wrong mode or owner,
+    /// or a record that does not parse) is still on disk and comes back
+    /// once it is put right, so its name counts as held in `damaged`.
+    pub(crate) fn sweep_orphans(&self, known: &[DidNostr], damaged: &[String]) -> usize {
         let Ok(top) = fs::read_dir(&self.root) else {
             return 0;
         };
@@ -257,7 +270,8 @@ impl Secrets {
             if !is_key_file_name(&name) {
                 continue;
             }
-            let held = DidNostr::from_hex(&name).is_ok_and(|pk| known.contains(&pk));
+            let held = DidNostr::from_hex(&name).is_ok_and(|pk| known.contains(&pk))
+                || damaged.iter().any(|entry| *entry == *name);
             if !held && fs::remove_dir_all(entry.path()).is_ok() {
                 removed += 1;
             }
@@ -489,14 +503,62 @@ fn read_private_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, SecretsE
     let meta = file
         .metadata()
         .map_err(io_err("inspecting a secrets file"))?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 {
-        return Err(SecretsError::Identity);
-    }
+    check_private_file(&meta, rustix::process::geteuid().as_raw())?;
     let mut content = Zeroizing::new(Vec::new());
     file.take(64 * 1024)
         .read_to_end(&mut content)
         .map_err(io_err("reading a secrets file"))?;
     Ok(Some(content))
+}
+
+/// Whether `meta` describes a regular file, owned by `euid` and not
+/// accessible to anyone else.
+fn check_private_file(meta: &fs::Metadata, euid: u32) -> Result<(), SecretsError> {
+    if !meta.is_file() {
+        return Err(SecretsError::Unsafe {
+            what: "not a regular file",
+        });
+    }
+    if meta.uid() != euid {
+        return Err(SecretsError::Unsafe {
+            what: "owned by another user",
+        });
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(SecretsError::Unsafe {
+            what: "readable by others",
+        });
+    }
+    Ok(())
+}
+
+/// Makes sure the secrets directory is private to this user on every start:
+/// owned by the signer's user, and mode `0700`. A looser mode is set right
+/// and read back; a directory that is owned by another user, or whose mode
+/// cannot be set, stops the signer.
+fn make_private_dir(root: &Path, meta: &fs::Metadata) -> Result<(), SecretsError> {
+    make_private_dir_as(root, meta, rustix::process::geteuid().as_raw())
+}
+
+/// [`make_private_dir`] for a signer running as `euid`.
+fn make_private_dir_as(root: &Path, meta: &fs::Metadata, euid: u32) -> Result<(), SecretsError> {
+    if meta.uid() != euid {
+        return Err(SecretsError::Unsafe {
+            what: "the directory is owned by another user",
+        });
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+            .map_err(io_err("setting the secrets directory's mode"))?;
+        let again =
+            fs::symlink_metadata(root).map_err(io_err("inspecting the secrets directory"))?;
+        if !again.is_dir() || again.mode() & 0o7777 != 0o700 {
+            return Err(SecretsError::Unsafe {
+                what: "the directory's mode could not be set to 0700",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Writes `content` as `dir/name` whole: a temporary file in `dir` with
@@ -558,6 +620,83 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// SJ78 (L3): a private file is a regular file owned by the signer's
+    /// user with no access for others; each failure is `Unsafe`, which says
+    /// so, and not `Identity`.
+    #[test]
+    fn sj78_a_file_must_be_regular_owned_by_this_user_and_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("record");
+        fs::write(&path, "x").expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("mode");
+        let meta = fs::metadata(&path).expect("meta");
+        let me = rustix::process::geteuid().as_raw();
+        check_private_file(&meta, me).expect("private and mine");
+        let other = check_private_file(&meta, me.wrapping_add(1)).expect_err("another owner");
+        assert!(
+            matches!(other, SecretsError::Unsafe { what } if what.contains("another user")),
+            "{other}"
+        );
+        for mode in [0o640, 0o604, 0o644, 0o660] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("mode");
+            let meta = fs::metadata(&path).expect("meta");
+            assert!(
+                matches!(
+                    check_private_file(&meta, me),
+                    Err(SecretsError::Unsafe { .. })
+                ),
+                "{mode:o}"
+            );
+        }
+        let meta = fs::metadata(dir.path()).expect("meta");
+        assert!(matches!(
+            check_private_file(&meta, me),
+            Err(SecretsError::Unsafe { what }) if what.contains("regular")
+        ));
+        // A record with a loose mode is read as `Unsafe`, not as a bad identity.
+        let secrets = Secrets::open(&dir.path().join("secrets")).expect("opens");
+        let keydir = secrets.root.join(pk().to_hex());
+        fs::create_dir(&keydir).expect("key dir");
+        fs::write(keydir.join("api_token"), "a\nb\n").expect("write");
+        fs::set_permissions(keydir.join("api_token"), fs::Permissions::from_mode(0o644))
+            .expect("mode");
+        let Err(err) = secrets.read(&pk(), "api_token") else {
+            panic!("a loose mode is refused");
+        };
+        assert!(matches!(err, SecretsError::Unsafe { .. }), "{err}");
+    }
+
+    /// SJ79 (L5): a secrets directory that already exists is made `0700`
+    /// and read back on every start; one owned by another user, or whose
+    /// mode cannot be set, stops the signer.
+    #[test]
+    fn sj79_the_directory_is_made_private_on_every_start_or_the_signer_stops() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().join("secrets");
+        fs::create_dir(&root).expect("dir");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("mode");
+        let opened = Secrets::open(&root).expect("a loose directory is put right");
+        let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o7777;
+        assert_eq!(mode(&root), 0o700);
+        drop(opened);
+        for loose in [0o770, 0o707, 0o2700, 0o1700] {
+            fs::set_permissions(&root, fs::Permissions::from_mode(loose)).expect("mode");
+            Secrets::open(&root).expect("opens");
+            assert_eq!(mode(&root), 0o700, "from {loose:o}");
+        }
+        // Another owner stops it, and nothing is changed.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("mode");
+        let meta = fs::symlink_metadata(&root).expect("meta");
+        let me = rustix::process::geteuid().as_raw();
+        let err = make_private_dir_as(&root, &meta, me.wrapping_add(1)).expect_err("owner");
+        assert!(matches!(err, SecretsError::Unsafe { .. }), "{err}");
+        assert_eq!(mode(&root), 0o755, "untouched");
     }
 
     /// SJ55: a replacement that fails before the rename leaves the earlier

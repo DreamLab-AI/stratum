@@ -167,7 +167,8 @@ pub struct SecretView {
 /// signature over it.
 ///
 /// The client verifies `recipient_event` with [`verify_secret_recipient`]
-/// against the node's DID from its admission notice before it encrypts
+/// against the node DID the member named out of band (`--node`, as `join`
+/// does), never against a DID read from the node, before it encrypts
 /// anything, and encrypts to the recipient that function returns, not to
 /// `recipient` as stated here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,14 +253,30 @@ pub enum SecretRecipientError {
     /// Its content is not a post-quantum `age` recipient.
     #[error("the recipient is not a post-quantum age recipient")]
     NotPostQuantum,
+    /// It was signed more than [`SECRET_RECIPIENT_FRESH_SECS`] from the
+    /// verifier's clock, so it may be a captured one.
+    #[error("the recipient was signed too long ago or too far ahead to trust")]
+    Stale,
 }
+
+/// How far, in seconds, a recipient event's `created_at` may be from the
+/// verifier's clock: 300, in either direction. The signer signs a fresh
+/// event for every request, so a client that is a few minutes out still
+/// verifies it, and a recipient captured earlier does not verify for ever.
+pub const SECRET_RECIPIENT_FRESH_SECS: u64 = 300;
 
 /// Checks that `event` is the node's signature over a post-quantum `age`
 /// recipient and returns the recipient string.
 ///
 /// The event is already signature-checked, as every [`SignedEvent`] is.
-/// This needs no key: it compares the author with `node`, the DID in the
-/// admission notice the client holds.
+/// This needs no key: it compares the author with `node`, which must be
+/// the DID the member named out of band. A DID read from the node itself,
+/// such as the one in its admission notice, is not a trust root: whoever
+/// answers for the node could name their own DID and sign their own
+/// recipient.
+///
+/// `now` is the verifier's clock; the event's `created_at` must be within
+/// [`SECRET_RECIPIENT_FRESH_SECS`] of it.
 ///
 /// # Errors
 ///
@@ -268,7 +285,9 @@ pub enum SecretRecipientError {
 /// [`SECRET_RECIPIENT_KIND`] and its tags are exactly
 /// `["d", SECRET_RECIPIENT_DOMAIN]`, and
 /// [`SecretRecipientError::NotPostQuantum`] unless its content is an
-/// `age1pq1…` string with no whitespace.
+/// `age1pq1…` string with no whitespace, and
+/// [`SecretRecipientError::Stale`] when it was signed more than
+/// [`SECRET_RECIPIENT_FRESH_SECS`] from `now`.
 ///
 /// # Examples
 ///
@@ -285,10 +304,15 @@ pub enum SecretRecipientError {
 ///     .with_tag(["d", SECRET_RECIPIENT_DOMAIN])
 ///     .with_content("age1pq1qqqq");
 /// let signed = node.sign_event(&unsigned, &[0; 32])?;
-/// assert_eq!(verify_secret_recipient(&signed, &node.public())?, "age1pq1qqqq");
+/// let now = UnixTime::from_secs(1_700_000_100);
+/// assert_eq!(verify_secret_recipient(&signed, &node.public(), now)?, "age1pq1qqqq");
 /// assert_eq!(
-///     verify_secret_recipient(&signed, &other.public()),
+///     verify_secret_recipient(&signed, &other.public(), now),
 ///     Err(SecretRecipientError::WrongSigner)
+/// );
+/// assert_eq!(
+///     verify_secret_recipient(&signed, &node.public(), UnixTime::from_secs(1_700_000_301)),
+///     Err(SecretRecipientError::Stale)
 /// );
 /// # Ok(())
 /// # }
@@ -296,6 +320,7 @@ pub enum SecretRecipientError {
 pub fn verify_secret_recipient<'e>(
     event: &'e SignedEvent,
     node: &DidNostr,
+    now: UnixTime,
 ) -> Result<&'e str, SecretRecipientError> {
     if event.author() != *node {
         return Err(SecretRecipientError::WrongSigner);
@@ -310,6 +335,9 @@ pub fn verify_secret_recipient<'e>(
     let content = event.content();
     if !content.starts_with(PQ_RECIPIENT_PREFIX) || content.chars().any(char::is_whitespace) {
         return Err(SecretRecipientError::NotPostQuantum);
+    }
+    if event.created_at().abs_diff(now) > SECRET_RECIPIENT_FRESH_SECS {
+        return Err(SecretRecipientError::Stale);
     }
     Ok(content)
 }

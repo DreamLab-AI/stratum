@@ -534,7 +534,9 @@ CREATE INDEX memory_remote_request_updated ON memory_remote_request (updated_at)
 /// Step 4f, slice 2: what the controller knows of each installation's
 /// secrets. The signer holds the values; this table holds the names, the
 /// state and the identifier of the request that set each, and never a
-/// value, a ciphertext or a signature.
+/// value, a ciphertext or a signature. `secret_release` holds one row per
+/// lease and name already released, so that once per lease and name is kept
+/// in the store.
 const MIGRATION_V8: &str = "
 CREATE TABLE installation_secret (
     installation_id TEXT NOT NULL REFERENCES installation (id),
@@ -544,6 +546,13 @@ CREATE TABLE installation_secret (
     set_at          INTEGER,
     updated_at      INTEGER NOT NULL,
     PRIMARY KEY (installation_id, name)
+) STRICT;
+
+CREATE TABLE secret_release (
+    lease_id    TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    released_at INTEGER NOT NULL,
+    PRIMARY KEY (lease_id, name)
 ) STRICT;
 ";
 

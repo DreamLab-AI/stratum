@@ -173,6 +173,12 @@ pub enum SecretReleaseError {
     /// The application's manifest does not declare the name.
     #[error("the name is not declared by the application")]
     NotDeclared,
+    /// A release was already recorded for this lease and name. Once per
+    /// lease and name is kept here, in the store, so a signer restart or a
+    /// window that closes and opens again does not give a job a second
+    /// copy, and a job that keeps asking writes no further record.
+    #[error("this lease has been given this secret")]
+    AlreadyReleased,
     /// The store failed.
     #[error(transparent)]
     Database(#[from] DatabaseError),
@@ -344,10 +350,20 @@ impl Store {
     /// say a secret was released that the signer then refused, and never
     /// the other way. A refusal writes nothing.
     ///
+    /// Once per lease and name: a `(lease, name)` row is inserted in the
+    /// same transaction, and a second ask finds it and is refused before
+    /// anything is written or the signer asked. This holds across a signer
+    /// restart and a window that closes and opens again, and it bounds the
+    /// audit log: one `secret.released` record per lease and name, however
+    /// often a job asks. The price is that a release the signer then failed
+    /// to make is not retried on that lease: the job fails or ends and its
+    /// next lease is given the value.
+    ///
     /// # Errors
     ///
     /// [`SecretReleaseError::LeaseNotCurrent`],
-    /// [`SecretReleaseError::NotDeclared`] and
+    /// [`SecretReleaseError::NotDeclared`],
+    /// [`SecretReleaseError::AlreadyReleased`] and
     /// [`SecretReleaseError::Database`].
     pub fn record_secret_release<F>(
         &mut self,
@@ -387,6 +403,14 @@ impl Store {
         };
         if !declares(&manifest_json) {
             return Err(SecretReleaseError::NotDeclared);
+        }
+        let first = tx.execute(
+            "INSERT OR IGNORE INTO secret_release (lease_id, name, released_at) \
+             VALUES (?1, ?2, ?3)",
+            params![lease, name, time_to_sql(now)?],
+        )?;
+        if first == 0 {
+            return Err(SecretReleaseError::AlreadyReleased);
         }
         let mut detail = AuditDetail::new();
         detail.insert("target".to_owned(), installation);
