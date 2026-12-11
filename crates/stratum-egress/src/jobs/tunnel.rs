@@ -194,6 +194,18 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<(String, 
     }
 }
 
+/// Records `refusal` for `destination` on the tunnel's own entry and
+/// answers it.
+async fn refuse_and_answer<S: AsyncWrite + Unpin>(
+    slot: &TunnelSlot,
+    destination: &(String, u16),
+    client: &mut S,
+    refusal: Refusal,
+) {
+    slot.refuse(&recorded(&destination.0, destination.1), refusal.reason);
+    answer(client, refusal.status, refusal.reason).await;
+}
+
 async fn answer<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, text: &str) {
     let phrase = match status {
         400 => "Bad Request",
@@ -260,8 +272,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             {
                 Ok(Ok(addrs)) if !addrs.is_empty() => addrs,
                 _ => {
-                    return self
-                        .refuse_and_answer(&lease, &destination, &mut client, Refusal::RESOLVE)
+                    return refuse_and_answer(&slot, &destination, &mut client, Refusal::RESOLVE)
                         .await
                 }
             },
@@ -276,17 +287,14 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             .iter()
             .any(|ip| !belongs(class, *ip, &lan_ranges, own_networks.as_deref()))
         {
-            return self
-                .refuse_and_answer(&lease, &destination, &mut client, Refusal::ADDRESS_CLASS)
+            return refuse_and_answer(&slot, &destination, &mut client, Refusal::ADDRESS_CLASS)
                 .await;
         }
         let upstream = self.connect_first(&slot, addrs, &destination, class).await;
         let upstream = match upstream {
             Ok(upstream) => upstream,
             Err(refusal) => {
-                return self
-                    .refuse_and_answer(&lease, &destination, &mut client, refusal)
-                    .await
+                return refuse_and_answer(&slot, &destination, &mut client, refusal).await
             }
         };
         // `record_address` re-judged the connection against the policy of
@@ -295,9 +303,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         // recorded is the real cause.
         if *slot.kill.borrow() {
             let refusal = slot.kill_refusal(&destination);
-            return self
-                .refuse_and_answer(&lease, &destination, &mut client, refusal)
-                .await;
+            return refuse_and_answer(&slot, &destination, &mut client, refusal).await;
         }
         if client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -322,8 +328,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             match read {
                 (bytes, Hello::Name(name)) if names_match(&name, &destination.0) => first = bytes,
                 _ => {
-                    self.refuse_after(
-                        &lease,
+                    slot.refuse(
                         &recorded(&destination.0, destination.1),
                         Refusal::SERVER_NAME.reason,
                     );
@@ -365,22 +370,12 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
                 return Ok(stream);
             }
         }
+        // A kill that landed while the last dial was failing is the cause
+        // of the refusal, not the dial.
+        if *slot.kill.borrow() {
+            return Err(slot.kill_refusal(destination));
+        }
         Err(Refusal::CONNECT)
-    }
-
-    async fn refuse_and_answer<S: AsyncWrite + Unpin>(
-        &self,
-        lease: &LeaseId,
-        destination: &(String, u16),
-        client: &mut S,
-        refusal: Refusal,
-    ) {
-        self.refuse_after(
-            lease,
-            &recorded(&destination.0, destination.1),
-            refusal.reason,
-        );
-        answer(client, refusal.status, refusal.reason).await;
     }
 
     /// The counted copy: both directions, the byte cap, the idle limit,
