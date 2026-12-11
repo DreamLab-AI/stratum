@@ -634,6 +634,9 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
         &[],
         &t0.to_string(),
     );
+    // The harness may have moved the pinned clock past `t0` while the
+    // stack started; the backoff is measured from the clock the node ran on.
+    let base = stack.pinned_clock();
     let app = stack.approve(&probe_manifest("exit3", &image_id("exit3")));
     let a = stack.member("a", b"a's input");
     let installation = installation_of(&stack.install(&a, &app, &[]));
@@ -648,8 +651,8 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
     assert_eq!(first.exit_code(), Some(3));
     let next1 = first.next_eligible_at().expect("backoff 1").as_secs();
     assert!(
-        next1 >= t0 + 30,
-        "attempt 1 backs off at least 30 s: {next1} vs {t0}"
+        next1 >= base + 30,
+        "attempt 1 backs off at least 30 s: {next1} vs {base}"
     );
 
     // Advance past first backoff -> attempt 2 -> pending with 120 s backoff.
@@ -672,9 +675,31 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
         job.state() == stratum_store::JobState::Failed && job.attempts() == 3
     });
     assert_eq!(third.exit_code(), Some(3));
-    assert_eq!(stack.audited("lease.claimed", &job_id), 3, "three attempts");
-    assert_eq!(stack.audited("lease.ended", &job_id), 3, "three ended");
-    assert_eq!(stack.audited("job.failed", &job_id), 1, "one final failure");
+    let trail = || {
+        stack
+            .audit()
+            .into_iter()
+            .filter(|(_, detail)| detail.values().any(|v| v.contains(&job_id)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        stack.audited("lease.claimed", &job_id),
+        3,
+        "three attempts: {:?}",
+        trail()
+    );
+    assert_eq!(
+        stack.audited("lease.ended", &job_id),
+        3,
+        "three ended: {:?}",
+        trail()
+    );
+    assert_eq!(
+        stack.audited("job.failed", &job_id),
+        1,
+        "one final failure: {:?}",
+        trail()
+    );
 }
 
 /// Cross-owner isolation in the runner: holding member A's container start at
