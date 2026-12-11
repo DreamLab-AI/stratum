@@ -199,10 +199,24 @@ pub(crate) fn state(store: &Store) -> State {
 /// Only for a file that holds no secret row.
 pub(crate) fn back_to_schema_7(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "DROP TABLE installation_secret; DROP TABLE secret_release;
+        "DROP TABLE egress_day; DROP TABLE egress_usage; DROP TABLE installation_egress;
+         DROP TABLE application_egress;
+         DROP TABLE installation_secret; DROP TABLE secret_release;
          UPDATE meta SET value = 7 WHERE key = 'schema_version';",
     )
     .expect("back to schema 7");
+}
+
+/// Takes a current file back to what the schema 8 (Step 4f, slice 2) store
+/// wrote: drops what the schema 9 migration added and writes version 8.
+/// Only for a file that holds no egress row.
+pub(crate) fn back_to_schema_8(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "DROP TABLE egress_day; DROP TABLE egress_usage; DROP TABLE installation_egress;
+         DROP TABLE application_egress;
+         UPDATE meta SET value = 8 WHERE key = 'schema_version';",
+    )
+    .expect("back to schema 8");
 }
 
 /// Takes a current file back to what the schema 6 (Step 4e) store wrote:
@@ -210,7 +224,9 @@ pub(crate) fn back_to_schema_7(conn: &rusqlite::Connection) {
 /// version 6. Only for a file that holds no Step 4f data.
 pub(crate) fn back_to_schema_6(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "DROP TABLE installation_secret; DROP TABLE secret_release;
+        "DROP TABLE egress_day; DROP TABLE egress_usage; DROP TABLE installation_egress;
+         DROP TABLE application_egress;
+         DROP TABLE installation_secret; DROP TABLE secret_release;
          DROP INDEX lease_current_installation; DROP INDEX lease_current_owner;
          DROP INDEX lease_job; DROP INDEX lease_installation;
          DROP INDEX job_pending; DROP INDEX job_in_progress;

@@ -458,3 +458,72 @@ pub struct InstallationEgressView {
     /// The node's daily limit per member, in bytes.
     pub day_limit_bytes: u64,
 }
+
+/// What an application's egress could be, before any member has consented:
+/// the manifest's external list if the node's switch is on **and** the
+/// administrator approved the external class, otherwise nothing.
+///
+/// This is the one function that applies the manifest, the approval and
+/// the node's switch. The consent's terms, the member's view and the egress
+/// service's view all start from it.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{egress_offered, EgressApproval, EgressDestination, ManifestEgress};
+///
+/// let manifest = ManifestEgress {
+///     external: vec![EgressDestination::new("api.example.org", 443).unwrap()],
+///     max_bytes: None,
+/// };
+/// let approved = EgressApproval { external: true };
+/// assert_eq!(egress_offered(Some(&manifest), approved, true).len(), 1);
+/// assert!(egress_offered(Some(&manifest), approved, false).is_empty(), "the node's switch");
+/// assert!(egress_offered(Some(&manifest), EgressApproval::default(), true).is_empty(), "the approval");
+/// assert!(egress_offered(None, approved, true).is_empty(), "the manifest");
+/// ```
+pub fn egress_offered(
+    manifest: Option<&ManifestEgress>,
+    approval: EgressApproval,
+    node_external_enabled: bool,
+) -> Vec<EgressDestination> {
+    match manifest {
+        Some(egress) if approval.external && node_external_enabled => {
+            let mut offered = egress.external.clone();
+            offered.sort();
+            offered.dedup();
+            offered
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// What a lease may reach: the destinations offered now that the member
+/// also consented to. An approval that widens later adds nothing to an
+/// installation consented earlier; one that narrows takes effect at once.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{egress_in_force, EgressDestination};
+///
+/// let a = EgressDestination::new("a.example.org", 443).unwrap();
+/// let b = EgressDestination::new("b.example.org", 443).unwrap();
+/// // Offered now: a and b. Consented earlier: a only.
+/// assert_eq!(egress_in_force(&[a.clone(), b.clone()], &[a.clone()]), vec![a.clone()]);
+/// // Narrowed since: b only is offered, a was consented.
+/// assert!(egress_in_force(&[b], &[a]).is_empty());
+/// ```
+pub fn egress_in_force(
+    offered: &[EgressDestination],
+    consented: &[EgressDestination],
+) -> Vec<EgressDestination> {
+    let mut in_force: Vec<EgressDestination> = offered
+        .iter()
+        .filter(|destination| consented.contains(destination))
+        .cloned()
+        .collect();
+    in_force.sort();
+    in_force.dedup();
+    in_force
+}

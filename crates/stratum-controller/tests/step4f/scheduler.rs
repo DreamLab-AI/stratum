@@ -832,6 +832,7 @@ fn sj30_a_backup_and_restore_keeps_each_schedule_policy_and_pause_flag() {
                 image_id: crate::helpers::image(0xa1).as_str().to_owned(),
                 manifest_json: crate::helpers::manifest(&crate::helpers::image(0xa1), None)
                     .to_string(),
+                egress_external: false,
             },
             |_| stratum_store::StoredResponse::new(200, b"{}".to_vec()),
         )

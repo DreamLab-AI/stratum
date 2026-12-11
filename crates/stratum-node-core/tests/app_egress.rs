@@ -75,9 +75,8 @@ fn sj80_a_manifest_without_egress_serialises_without_the_member() {
 
 #[test]
 fn sj80_refusals_name_their_rule_and_member() {
-    let one = |host: &str, port: Value| {
-        with_egress(&json!({"external": [{"host": host, "port": port}]}))
-    };
+    let one =
+        |host: &str, port: Value| with_egress(&json!({"external": [{"host": host, "port": port}]}));
     for host in [
         "*.example.org",
         "*",
@@ -189,7 +188,13 @@ fn sj80_the_host_grammar_is_exact() {
     for good in ["a.example.org", "a-b.c1.example", "x.io", "1a.example.org"] {
         assert!(is_valid_egress_host(good), "{good}");
     }
-    for bad in ["example", "1.2.3.4", "a.b.1", "A.example.org", "a_b.example.org"] {
+    for bad in [
+        "example",
+        "1.2.3.4",
+        "a.b.1",
+        "A.example.org",
+        "a_b.example.org",
+    ] {
         assert!(!is_valid_egress_host(bad), "{bad}");
     }
 }
@@ -223,11 +228,31 @@ fn sj81_the_terms_hash_is_order_independent_and_covers_every_part() {
     );
 
     let changed = [
-        EgressTerms::new(InstallationId::from_bytes([9; 16]), a, vec![d1.clone(), d2.clone()], secrets.clone()),
-        EgressTerms::new(i, ApplicationId::from_bytes([9; 16]), vec![d1.clone(), d2.clone()], secrets.clone()),
+        EgressTerms::new(
+            InstallationId::from_bytes([9; 16]),
+            a,
+            vec![d1.clone(), d2.clone()],
+            secrets.clone(),
+        ),
+        EgressTerms::new(
+            i,
+            ApplicationId::from_bytes([9; 16]),
+            vec![d1.clone(), d2.clone()],
+            secrets.clone(),
+        ),
         EgressTerms::new(i, a, vec![d1.clone()], secrets.clone()),
-        EgressTerms::new(i, a, vec![d1.clone(), dest("b.example.org", 8443)], secrets.clone()),
-        EgressTerms::new(i, a, vec![d1.clone(), dest("c.example.org", 443)], secrets.clone()),
+        EgressTerms::new(
+            i,
+            a,
+            vec![d1.clone(), dest("b.example.org", 8443)],
+            secrets.clone(),
+        ),
+        EgressTerms::new(
+            i,
+            a,
+            vec![d1.clone(), dest("c.example.org", 443)],
+            secrets.clone(),
+        ),
         EgressTerms::new(i, a, vec![d1, d2], vec!["token".to_owned()]),
     ];
     for other in changed {
@@ -243,7 +268,9 @@ fn sj81_the_offered_terms_rebuild_to_the_same_hash() {
     assert_eq!(offered.terms(i, a).sha256(), offered.terms_sha256);
     // Rebuilt for another installation, the hash is another.
     assert_ne!(
-        offered.terms(InstallationId::from_bytes([5; 16]), a).sha256(),
+        offered
+            .terms(InstallationId::from_bytes([5; 16]), a)
+            .sha256(),
         offered.terms_sha256
     );
 }
@@ -279,4 +306,40 @@ fn sj88_a_consent_body_carries_a_hash_and_no_destinations() {
         ..body
     };
     assert!(!serde_json::to_string(&plain).unwrap().contains("egress"));
+}
+
+#[test]
+fn sj85_what_is_in_force_is_never_wider_than_any_one_of_the_four() {
+    use stratum_node_core::{egress_in_force, egress_offered, EgressApproval, ManifestEgress};
+    let a = dest("a.example.org", 443);
+    let b = dest("b.example.org", 443);
+    let c = dest("c.example.org", 443);
+    let manifest = ManifestEgress {
+        external: vec![a.clone(), b.clone()],
+        max_bytes: None,
+    };
+    let on = EgressApproval { external: true };
+    let off = EgressApproval::default();
+
+    // The approval, the node's switch and the manifest each close it.
+    assert!(egress_offered(Some(&manifest), off, true).is_empty());
+    assert!(egress_offered(Some(&manifest), on, false).is_empty());
+    assert!(egress_offered(None, on, true).is_empty());
+    assert_eq!(
+        egress_offered(Some(&manifest), on, true),
+        vec![a.clone(), b.clone()]
+    );
+
+    // The consent narrows, and never widens: a destination the member did
+    // not consent to is not in force whatever is offered, and one that is
+    // no longer offered is not in force whatever was consented.
+    let offered = egress_offered(Some(&manifest), on, true);
+    assert_eq!(egress_in_force(&offered, &[a.clone()]), vec![a.clone()]);
+    assert!(egress_in_force(&offered, &[c.clone()]).is_empty());
+    assert!(egress_in_force(&[], &[a.clone(), b.clone()]).is_empty());
+    assert_eq!(
+        egress_in_force(&offered, &[a.clone(), b.clone(), c]),
+        vec![a, b],
+        "a consented destination the manifest never offered is not in force"
+    );
 }

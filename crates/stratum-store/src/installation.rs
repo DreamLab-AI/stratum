@@ -522,6 +522,10 @@ pub struct Consent {
     pub request: Vec<u8>,
     /// The NIP-98 `Authorization` event, verbatim.
     pub event: Vec<u8>,
+    /// The hash of the egress terms the member computed from what they were
+    /// shown, if the body carried one. Compared with the node's own
+    /// computation; never stored.
+    pub egress_terms_sha256: Option<[u8; 32]>,
 }
 
 /// A consent as stored: the request body and its signature event,
@@ -1194,17 +1198,19 @@ impl Store {
     /// [`InstallationError::WorkspaceUnavailable`],
     /// [`InstallationError::OperationConflict`] and
     /// [`InstallationError::Database`].
-    pub fn consent_installation<C, F>(
+    pub fn consent_installation<C, E, F>(
         &mut self,
         mutation: &Mutation,
         id: &str,
         consent: &Consent,
         slots: &[&str],
         combine: C,
+        egress: E,
         respond: F,
     ) -> Result<Outcome<Consented>, InstallationError>
     where
         C: FnOnce(&[GrantRecord]) -> [u8; 32],
+        E: FnOnce(&crate::EgressInputs) -> crate::EgressOffer,
         F: FnOnce(&Consented) -> StoredResponse,
     {
         let tx = self.write()?;
@@ -1232,6 +1238,20 @@ impl Store {
         )) {
             return Err(InstallationError::GrantMismatch);
         }
+        // The node's own computation of the egress terms, from the rows of
+        // this transaction, compared with the member's hash; what is
+        // stored is the node's set.
+        let egress_terms = crate::egress::consent_terms(
+            &tx,
+            id,
+            &found.application_id,
+            consent.egress_terms_sha256,
+            bound.now(),
+            egress,
+        )?;
+        if egress_terms == crate::egress::ConsentTerms::Mismatch {
+            return Err(InstallationError::TermsChanged);
+        }
         let at = time_to_sql(bound.now())?;
         let changed = tx.execute(
             "UPDATE installation SET state = 'active', activated_at = ?2, consent_request = ?3, \
@@ -1256,6 +1276,27 @@ impl Store {
         detail.insert("key".to_owned(), pk.to_string());
         detail.insert("outcome".to_owned(), "active".to_owned());
         audit::append(&tx, bound.now(), actor, action::CONSENT_RECORDED, &detail)?;
+        if let crate::egress::ConsentTerms::Recorded(terms) = &egress_terms {
+            let mut egress_detail = installation_detail(&mutation_detail(&bound), &installation);
+            egress_detail.insert("terms_sha256".to_owned(), hex_lower(&terms.terms_sha256));
+            egress_detail.insert(
+                "destinations".to_owned(),
+                terms
+                    .destinations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            egress_detail.insert("secrets".to_owned(), terms.secrets.join(","));
+            audit::append(
+                &tx,
+                bound.now(),
+                actor,
+                action::INSTALLATION_EGRESS_CONSENTED,
+                &egress_detail,
+            )?;
+        }
         let slot = if installation.workspace_mode == WorkspaceMode::None {
             None
         } else {

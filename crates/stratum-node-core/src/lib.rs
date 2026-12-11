@@ -161,9 +161,10 @@ pub use admission::{
     ADMISSION_CLAIM_PURPOSE, ADMISSION_NOTICE_V1,
 };
 pub use app_egress::{
-    is_valid_egress_host, ApplicationEgressRequest, ApplicationEgressResponse, EgressApproval,
-    EgressDestination, EgressDestinationError, EgressTerms, InstallationEgressView,
-    ManifestEgress, OfferedEgress, MAX_EGRESS_DESTINATIONS, MAX_EGRESS_HOST_LEN,
+    egress_in_force, egress_offered, is_valid_egress_host, ApplicationEgressRequest,
+    ApplicationEgressResponse, EgressApproval, EgressDestination, EgressDestinationError,
+    EgressTerms, InstallationEgressView, ManifestEgress, OfferedEgress, MAX_EGRESS_DESTINATIONS,
+    MAX_EGRESS_HOST_LEN,
 };
 pub use app_secrets::{
     is_valid_secret_name, verify_secret_recipient, DeleteSecretRequest, ManifestSecret,

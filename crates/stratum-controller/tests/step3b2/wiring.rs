@@ -397,6 +397,7 @@ fn attach_signer_key_and_consent(
             },
             &[],
             combine,
+            |_| stratum_store::EgressOffer::none(),
             ok,
         )
         .expect("consent");
@@ -423,6 +424,7 @@ fn seed_started_lease(node: &Node, volume: &Volume) {
                 version: "1.0.0".to_owned(),
                 image_id: format!("sha256:{}", "ab".repeat(32)),
                 manifest_json: r#"{"name":"report","max_body_bytes":65536}"#.to_owned(),
+                egress_external: false,
             },
             ok,
         )

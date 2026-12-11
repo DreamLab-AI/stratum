@@ -22,6 +22,7 @@ mod catalogue;
 mod challenge;
 mod claim;
 mod common;
+mod egress_records;
 mod forum_tier;
 mod identity;
 mod jobs;

@@ -275,6 +275,7 @@ mod app_key;
 mod application;
 mod audit;
 mod db;
+mod egress;
 mod error;
 mod federation;
 mod installation;
@@ -322,6 +323,10 @@ pub use audit::{
     AUDIT_HASH_DOMAIN,
 };
 pub use db::DatabaseError;
+pub use egress::{
+    EgressConsentRecord, EgressInputs, EgressLeaseInput, EgressOffer, EgressRecorded,
+    EgressUsageRow, MAX_REFUSALS_PER_LEASE, MAX_USAGE_DESTINATIONS_PER_LEASE, SECS_PER_DAY,
+};
 pub use error::{
     ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, FederationError,
     InstallationError, InvitationError, JobError, MemberError, MemoryGrantError, OpenError,

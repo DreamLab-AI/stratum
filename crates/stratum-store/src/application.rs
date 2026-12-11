@@ -95,6 +95,9 @@ pub struct NewApplication {
     pub image_id: String,
     /// The validated manifest, as JSON text. The store does not parse it.
     pub manifest_json: String,
+    /// Whether the administrator approves the manifest's external egress
+    /// list with the application (Step 4f, slice 3). Off unless asked.
+    pub egress_external: bool,
 }
 
 /// One stored application.
@@ -313,10 +316,20 @@ impl Store {
                 now
             ],
         )?;
+        if new.egress_external {
+            tx.execute(
+                "INSERT INTO application_egress (application_id, external, updated_at) \
+                 VALUES (?1, 1, ?2)",
+                params![new.id, now],
+            )?;
+        }
         let created =
             fetch_application(&tx, &new.id)?.ok_or(DatabaseError::corrupt("application"))?;
         let mut detail = application_detail(&bound, &created);
         detail.insert("outcome".to_owned(), "approved".to_owned());
+        if new.egress_external {
+            detail.insert("egress_external".to_owned(), "true".to_owned());
+        }
         audit::append(
             &tx,
             bound.now(),
@@ -569,6 +582,81 @@ impl Store {
         mutation::record(&tx, &bound, action::APPLICATION_DISABLED, &response)?;
         tx.commit()?;
         Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Sets the administrator's approval of the external egress class for
+    /// an application (administrator; Step 4f, slice 3).
+    ///
+    /// One immediate transaction as for
+    /// [`approve_application`](Self::approve_application), with the
+    /// operation ID bound to `application.egress_changed` and the
+    /// application. A change writes one `application.egress_changed`
+    /// record (`from`, `to`); setting what is already set writes none. The
+    /// approval can be set on an application in any state but narrowing it
+    /// is what matters on a `disabled` one, so it is allowed there too.
+    /// What is in force for a lease is recomputed at the egress service's
+    /// next poll; an installation consented earlier is never widened by it.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplicationError::UnknownApplication`], and the administrator,
+    /// replay and database errors of
+    /// [`approve_application`](Self::approve_application).
+    pub fn set_application_egress<F>(
+        &mut self,
+        mutation: &Mutation,
+        id: &str,
+        external: bool,
+        respond: F,
+    ) -> Result<Outcome<bool>, ApplicationError>
+    where
+        F: FnOnce(bool) -> StoredResponse,
+    {
+        let tx = self.write()?;
+        let bound = bound(mutation, Some(id));
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::APPLICATION_EGRESS_CHANGED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let admin = require_administrator(&tx, &bound).map_err(admin_error)?;
+        let current = fetch_application(&tx, id)?.ok_or(ApplicationError::UnknownApplication)?;
+        let before: bool = tx
+            .query_row(
+                "SELECT external FROM application_egress WHERE application_id = ?1",
+                [id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some_and(|external| external == 1);
+        let now = time_to_sql(bound.now())?;
+        if before != external {
+            tx.execute(
+                "INSERT INTO application_egress (application_id, external, updated_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (application_id) DO UPDATE SET \
+                 external = excluded.external, updated_at = excluded.updated_at",
+                params![id, i64::from(external), now],
+            )?;
+            let mut detail = application_detail(&bound, &current);
+            detail.insert("from".to_owned(), before.to_string());
+            detail.insert("to".to_owned(), external.to_string());
+            audit::append(
+                &tx,
+                bound.now(),
+                Actor::Principal(admin),
+                action::APPLICATION_EGRESS_CHANGED,
+                &detail,
+            )?;
+        }
+        let response = respond(external);
+        mutation::record(&tx, &bound, action::APPLICATION_EGRESS_CHANGED, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh {
+            value: external,
+            response,
+        })
     }
 
     /// Returns the response stored for an application operation that was

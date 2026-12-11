@@ -196,6 +196,20 @@ pub mod action {
     /// volume.
     pub const SECRET_LOST: &str = "secret.lost";
 
+    /// The administrator changed an application's egress approval (Step 4f,
+    /// slice 3): `from` and `to`, for the external class.
+    pub const APPLICATION_EGRESS_CHANGED: &str = "application.egress_changed";
+    /// A member's consent recorded the egress terms the node computed:
+    /// the destinations, the secret names and the hash (Step 4f, slice 3).
+    pub const INSTALLATION_EGRESS_CONSENTED: &str = "installation.egress_consented";
+    /// What one lease carried to one destination, written once when the
+    /// lease has ended: host, port, tunnels, bytes each way. Never content.
+    pub const EGRESS_USED: &str = "egress.used";
+    /// What the egress service refused for one lease, one record per
+    /// destination and reason, once the lease has ended: host, port,
+    /// reason, count.
+    pub const EGRESS_REFUSED: &str = "egress.refused";
+
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
     pub(crate) const MEMBERSHIP: [&str; 14] = [
@@ -216,7 +230,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 71] = [
+    pub(crate) const RESERVED: [&str; 75] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -288,6 +302,10 @@ pub mod action {
         SECRET_DELETED,
         SECRET_RELEASED,
         SECRET_LOST,
+        APPLICATION_EGRESS_CHANGED,
+        INSTALLATION_EGRESS_CONSENTED,
+        EGRESS_USED,
+        EGRESS_REFUSED,
     ];
 }
 

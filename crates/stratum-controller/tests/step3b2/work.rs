@@ -167,6 +167,7 @@ fn seed(
                     version: "1.0.0".to_owned(),
                     image_id: image().as_str().to_owned(),
                     manifest_json: manifest(),
+                    egress_external: false,
                 },
                 ok,
             )
@@ -255,6 +256,7 @@ fn key_and_consent(
             },
             &[],
             combine,
+            |_| stratum_store::EgressOffer::none(),
             ok,
         )
         .expect("consent");
