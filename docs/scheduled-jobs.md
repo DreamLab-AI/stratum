@@ -2,7 +2,7 @@
 
 A member can install an application to run at stated times: every day at 06:30, every five minutes, on the first of the month. The node makes one job for each time, runs at most the latest one it missed, never runs two jobs of one installation at once, and shares its job slots between members.
 
-**Status of schedules: released in `0.1.0-alpha.13`; run on a host in part** ([record](evidence/step-4/step-4f-slice-1-host-run.md)). This is the first slice of [Step 4f](design/roadmap.md). An upgrade in place, an hour of two members' five-minute schedules, downtime and a suspension have been run on a real node; three members sharing two job slots and a clock set back are checked only by automated tests. The [contract](expectations/step-4f.md) lists every case. Secrets and network egress for jobs are later slices and are not built.
+**Status of schedules: released in `0.1.0-alpha.13`; run on a host in part** ([record](evidence/step-4/step-4f-slice-1-host-run.md)). This is the first slice of [Step 4f](design/roadmap.md). An upgrade in place, an hour of two members' five-minute schedules, downtime and a suspension have been run on a real node; three members sharing two job slots (SJ38) passed at `0.1.0-alpha.17` on another node ([record](evidence/step-4/step-4f-slice-1-host-run.md#alpha17-sj38)); a clock set back (the clock half of SJ39) is checked only by automated tests. The [contract](expectations/step-4f.md) lists every case. Secrets ([below](#secrets)), approved egress for jobs ([below](#approved-egress)) and time zones came in later slices, released in `0.1.0-alpha.18` and `0.1.0-alpha.19`.
 
 ## What a schedule is, and what it is not
 

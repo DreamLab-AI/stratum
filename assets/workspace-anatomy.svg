@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 640" width="800" height="640" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 900" width="800" height="900" role="img" aria-labelledby="t d">
   <title id="t">Inside a workspace</title>
-  <desc id="d">A member's workspace container has no network interface, a read-only root and no capabilities, with the member's files on a fixed-size slot. The container, attach, persistence, isolation between members and suspension are verified on a host. Its image carries four coding harnesses in tmux tabs: claude, codex, agy and opencode, built with no host-run record in this repository. On every attach the profile projector reads the workspace profile and writes each harness's MCP servers, hooks, settings and instructions, and keeps a ledger so it removes only what it wrote. Bridges inside the container turn loopback ports and stdio into connections on four Unix sockets in the container wall, its only way out. On the host they reach the egress proxy, which allows HTTPS to listed hosts and refuses private addresses; the sidecar relay; the MCP hub, which keeps server credentials in root-only files and lets a request name a configured server and nothing else, and serves shared memory through its one governed writer; and the member's own memory server. The node can also mount one read-only floor instruction file into every workspace, which a member cannot change. The projector, the hub and the floor file are built in 0.1.0-alpha.9 and await their host run. The harnesses, egress proxy, sidecar relay and member memory are built, with no host-run record in this repository.</desc>
+  <desc id="d">A member's workspace container has no network interface, a read-only root and no capabilities, with the member's files on a fixed-size slot. The container, attach, persistence, isolation between members and suspension are verified on a host. Its image carries four coding harnesses in tmux tabs: claude, codex, agy and opencode, with no host-run record in this repository. On every attach the profile projector reads the workspace profile and writes each harness's MCP servers, hooks, settings and instructions, and keeps a ledger so it removes only what it wrote. Bridges inside the container turn loopback ports and stdio into connections on five Unix sockets in the container wall, its only way out. On the host they reach the egress proxy, which allows HTTPS to listed hosts and refuses private addresses; the sidecar relay; the MCP hub, which keeps server credentials in root-only files, lets a request name a configured server and nothing else, and serves shared memory through its one governed writer; the member's own memory server; and the model gateway, whose socket directory for that member alone is mounted read-only at /run/gateway. The container also has a read-only floor instruction file set by the node, per-slot credential, cache and member-skill directories kept outside the slot, and any project directories the operator lists for that member, read-only unless an entry says otherwise. A job container is different: it has no network, a read-only lease directory at /run/stratum through which it asks for its secrets, and, only where the administrator has approved destinations, a read-only egress socket at /run/stratum-egress/egress.sock that tunnels to those named destinations through a separate service. A job never gets the gateway socket, the member-skill directory, project mounts or the floor file. Run on a host in part, from the alpha.10 and alpha.17 records: the profile projector, the hub, the floor file mount, the member skill store, the member memory server, the egress proxy and the model gateway (against a stand-in upstream); for jobs, secrets over the lease socket and approved external egress (alpha.18 and alpha.19 records). Built with no host-run record: the harnesses, the sidecar relay, the per-slot directories' wipe, and project mounts.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -35,8 +35,8 @@
     .anim { opacity: 0; }
     @media (prefers-reduced-motion: no-preference) {
       .bus { animation: up 2.4s linear infinite; }
-      .t { animation: out 16s linear infinite; }
-      .t2 { animation-delay: 4s; } .t3 { animation-delay: 8s; } .t4 { animation-delay: 12s; }
+      .t { animation: out 20s linear infinite; }
+      .t2 { animation-delay: 4s; } .t3 { animation-delay: 8s; } .t4 { animation-delay: 12s; } .t5 { animation-delay: 16s; }
       @keyframes up { to { stroke-dashoffset: 18; } }
       @keyframes out {
         0% { transform: translateX(0); opacity: 0; }
@@ -47,14 +47,14 @@
     }
   </style>
 
-  <rect width="800" height="640" rx="18" fill="url(#bg)"/>
-  <rect width="800" height="640" rx="18" fill="url(#dots)"/>
+  <rect width="800" height="900" rx="18" fill="url(#bg)"/>
+  <rect width="800" height="900" rx="18" fill="url(#dots)"/>
 
   <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#f4d9a0">Inside a workspace</text>
   <text x="24" y="62" class="sans" font-size="14" fill="#a9b6d3">No network interface. Unix sockets in the wall are the only way out.</text>
 
   <!-- container -->
-  <rect x="24" y="84" width="400" height="460" rx="14" fill="#0f1729" stroke="#3fb8a5" stroke-width="2"/>
+  <rect x="24" y="84" width="400" height="592" rx="14" fill="#0f1729" stroke="#3fb8a5" stroke-width="2"/>
   <text x="40" y="110" class="sans h">Workspace container</text>
   <text x="40" y="130" class="sans s">no network · read-only root · no capabilities</text>
   <text x="40" y="147" class="sans s">member's files on a fixed-size /workspace slot</text>
@@ -91,15 +91,25 @@
   <path d="M340 440 C 380 440, 390 261, 424 261" class="wire"/>
   <path d="M340 440 C 380 440, 390 378, 424 378" class="wire"/>
   <path d="M340 440 C 380 440, 390 495, 424 495" class="wire"/>
+  <path d="M340 440 C 380 440, 390 581, 424 581" class="wire"/>
 
   <text x="40" y="508" class="sans" font-size="13" font-weight="700" fill="#f4d9a0">floor file: read-only, set by the node</text>
-  <text x="40" y="528" class="sans s">Harness logins can be kept outside the slot.</text>
+
+  <rect x="40" y="520" width="330" height="64" rx="10" class="rec"/>
+  <text x="56" y="542" class="sans h">Per-slot directories</text>
+  <text x="56" y="560" class="sans s">credentials, caches, member skills; kept</text>
+  <text x="56" y="576" class="sans s">outside the slot, emptied by a wipe</text>
+
+  <rect x="40" y="594" width="330" height="64" rx="10" class="rec"/>
+  <text x="56" y="616" class="sans h">Project mounts</text>
+  <text x="56" y="634" class="sans s">host directories the operator lists for</text>
+  <text x="56" y="650" class="sans s">this member; read-only unless rw</text>
 
   <!-- host -->
-  <rect x="496" y="84" width="288" height="460" rx="14" fill="#0c1324" stroke="#54617f" stroke-dasharray="4 4"/>
+  <rect x="496" y="84" width="288" height="592" rx="14" fill="#0c1324" stroke="#54617f" stroke-dasharray="4 4"/>
   <text x="512" y="108" class="sans" font-size="14" font-weight="700" fill="#c9d3ea">On the host</text>
 
-  <rect x="520" y="124" width="248" height="84" rx="10" class="rec"/>
+  <rect x="520" y="124" width="248" height="84" rx="10" class="blt"/>
   <text x="536" y="148" class="sans h">Egress proxy</text>
   <text x="536" y="168" class="sans s">HTTPS to allowlisted hosts;</text>
   <text x="536" y="184" class="sans s">refuses private addresses</text>
@@ -116,9 +126,14 @@
   <text x="536" y="414" class="sans" font-size="13" font-weight="700" fill="#f4d9a0">shared memory: one writer,</text>
   <text x="536" y="430" class="sans" font-size="13" font-weight="700" fill="#f4d9a0">its own governed server</text>
 
-  <rect x="520" y="462" width="248" height="66" rx="10" class="rec"/>
+  <rect x="520" y="462" width="248" height="66" rx="10" class="blt"/>
   <text x="536" y="486" class="sans h">Member memory</text>
   <text x="536" y="506" class="sans s">its own database per member</text>
+
+  <rect x="520" y="548" width="248" height="66" rx="10" class="blt"/>
+  <text x="536" y="572" class="sans h" fill="#f4d9a0">Model gateway</text>
+  <text x="536" y="592" class="sans s">own member's socket, read-only</text>
+  <text x="536" y="608" class="sans s">mount; per-member budgets</text>
 
   <!-- the sockets in the wall and their links -->
   <g class="mono" font-size="13" fill="#c9d3ea">
@@ -126,10 +141,11 @@
     <path d="M428 261 H516" class="wire" marker-end="url(#ah)"/><text x="436" y="253">sidecar</text>
     <path d="M428 378 H516" class="wire" marker-end="url(#ah)"/><text x="436" y="370">hub</text>
     <path d="M428 495 H516" class="wire" marker-end="url(#ah)"/><text x="436" y="487">memory</text>
+    <path d="M428 581 H516" class="wire" marker-end="url(#ah)"/><text x="436" y="573">gateway</text>
   </g>
   <g fill="#0a0f1e" stroke="#9fe6d6" stroke-width="2">
     <circle cx="424" cy="166" r="5"/><circle cx="424" cy="261" r="5"/>
-    <circle cx="424" cy="378" r="5"/><circle cx="424" cy="495" r="5"/>
+    <circle cx="424" cy="378" r="5"/><circle cx="424" cy="495" r="5"/><circle cx="424" cy="581" r="5"/>
   </g>
 
   <!-- a request leaving through each socket in turn -->
@@ -137,14 +153,32 @@
   <use href="#tok" x="428" y="261" class="anim t t2"/>
   <use href="#tok" x="428" y="378" class="anim t t3"/>
   <use href="#tok" x="428" y="495" class="anim t t4"/>
+  <use href="#tok" x="428" y="581" class="anim t t5"/>
+
+  <!-- a job, for contrast -->
+  <rect x="24" y="696" width="752" height="136" rx="14" fill="#0f1729" stroke="#e8a86b" stroke-width="1.5"/>
+  <text x="44" y="722" class="sans h" fill="#f4d9a0">A job container instead</text>
+  <text x="290" y="722" class="sans s">no network · read-only root · no capabilities</text>
+
+  <text x="44" y="750" class="sans" font-size="13" font-weight="700" fill="#e6eaf4">Lease directory, read-only</text>
+  <text x="44" y="768" class="mono s">/run/stratum</text>
+  <text x="44" y="786" class="sans s">its socket to the pod proxy; a secret it declared</text>
+  <text x="44" y="802" class="sans s">is asked for over it, once per run</text>
+
+  <text x="414" y="750" class="sans" font-size="13" font-weight="700" fill="#e6eaf4">Egress socket, read-only, only if approved</text>
+  <text x="414" y="768" class="mono s">/run/stratum-egress/egress.sock</text>
+  <text x="414" y="786" class="sans s">CONNECT to the approved names only, through a</text>
+  <text x="414" y="802" class="sans s">separate service from the workspace egress proxy</text>
+
+  <text x="44" y="822" class="sans s">Never in a job: the gateway socket, member skills, project mounts, the floor file.</text>
 
   <!-- legend -->
   <g class="sans" font-size="13">
-    <rect x="24" y="564" width="16" height="16" rx="4" class="ver"/>
-    <text x="48" y="577" fill="#9fe6d6">verified on a host (step 4b slice 1)</text>
-    <rect x="330" y="564" width="16" height="16" rx="4" class="blt"/>
-    <text x="354" y="577" fill="#f4d9a0">built in 0.1.0-alpha.9, awaiting its host run</text>
-    <rect x="24" y="592" width="16" height="16" rx="4" class="rec"/>
-    <text x="48" y="605" fill="#a9b6d3">built; no host-run record in this repository</text>
+    <rect x="24" y="852" width="16" height="16" rx="4" class="ver"/>
+    <text x="48" y="865" fill="#9fe6d6">verified on a host (step 4b slice 1)</text>
+    <rect x="330" y="852" width="16" height="16" rx="4" class="blt"/>
+    <text x="354" y="865" fill="#f4d9a0">run on a host in part (alpha.10, alpha.17 to alpha.19)</text>
+    <rect x="24" y="876" width="16" height="16" rx="4" class="rec"/>
+    <text x="48" y="889" fill="#a9b6d3">built; no host-run record in this repository</text>
   </g>
 </svg>
