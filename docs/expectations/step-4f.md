@@ -394,3 +394,98 @@ So the largest value that passes the signer's request bound is about **9,700 byt
 - **The wire.** `Manifest` gains `secrets` (a struct literal needs it; a manifest without it serialises as before); `ViewLease` gains `secrets`; the job outcomes gain `secret_missing`, which a client from before this slice cannot read in a job list; `ErrorCode::ALL` gains three codes; the signer's `NodeSignRequest` gains a purpose.
 - **The signer** takes a new `--secrets` option and a new volume.
 - **The client** gains the `age` dependency and exit codes 65 and 66.
+
+---
+
+# Step 4f, slice 3: approved egress for jobs
+
+Written before the code. "Checked by" names the layer first; the test names are filled in as the tests are written and the last section lists any that never were. **unit** names the crate; **store** is an acceptance test of `stratum-store`; **e2e** runs the real binaries; **egress** is a test of the egress service's library with an injected resolver and connector (see [the test seam](#the-test-seam)); **host** needs the target host and is **not claimed**.
+
+## Scope
+
+Slice 3 is **external** egress: a job reaches the destinations the manifest declares, the administrator approved for that application, the node allows and the member consented to, through a socket made for its lease, and nowhere else. The LAN class, wildcards, time zones, the actuation class and re-consent when an approval widens are slice 4 and are refused or absent here (deny by default): a manifest with `egress.lan` is refused, and nothing in the node reads a LAN range.
+
+Enforcement is at the node. The job holds no policy: it has a Unix socket and nothing else. The egress service (the one process with a route out) holds no key, no lease secret and no secret value; it learns what a lease may reach from the controller's view, and the controller builds that view from rows it holds.
+
+### The test seam
+
+`is_public_ip` refuses loopback, so a test cannot tunnel to a listener on the machine through the real classifier. The service's library takes its resolver and its connector as a trait parameter; the real ones are the only ones the binary links. Tests of byte counting, caps, idle time, narrowing and the order "allowlist, resolve, classify, connect" use fakes that live in the test code only. There is no flag, environment variable or Cargo feature that turns classification off. The end-to-end tests run the real binary and so prove the view, the mount, the consent and the refusals, not a byte through a tunnel to the outside; a tunnel to the outside is host-only (SJ118).
+
+## Manifest and terms
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ80 | A manifest may declare `egress.external`: at most 8 entries, each exactly `{host, port}`; `host` a DNS name (lower-case letters, digits, hyphen and dots, labels of 1 to 63, at most 253 in all, at least one dot, not all digits and dots), `port` 1 to 65535, no duplicate. `egress.max_bytes` (at least 1) is optional. Refused, each with the rule `egress` and the member: a wildcard (`*`, `*.example.org`), an IP literal of either family, an empty or over-long name, port 0, a duplicate, a ninth entry, `egress.lan` (slice 4), any other member. A manifest without `egress` validates and serialises exactly as at slice 2. | unit (node-core, `tests/app_egress.rs`) |
+| SJ81 | The terms of a consent are one function in `stratum-node-core`: `EgressTerms::new(installation, application, destinations, secret names)` and `sha256()` over a canonical text (a version line, the installation, the application, the destinations sorted by host then port, the secret names sorted). The hash is independent of the order given, and changes when any one of its parts changes (installation, application, one destination, one port, one secret name). | unit (node-core) |
+| SJ82 | Terms with no destinations are `empty`; the node asks no hash of a consent whose terms are empty, and an application whose manifest declares secrets but no egress consents exactly as at slice 2. | unit (node-core); e2e |
+
+## Configuration and approval
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ83 | `egress.external_enabled` (default `false`), `limits.egress_bytes_per_lease` (default 256 MiB) and `limits.egress_bytes_per_tenant_day` (default 1 GiB) have schema entries with defaults, ranges and an apply class that needs no restart, and appear in `stratum config schema`. | unit (node-config) |
+| SJ84 | An application is approved with egress off. `POST /api/v1/applications` takes an optional `egress_approval: {"external": bool}` (absent: off); `POST /api/v1/applications/<id>/egress` with `{node, operation_id, external}` sets it. The administrator alone may; each change writes one `application.egress_changed` record (old, new) in its transaction; a resend answers the stored answer and writes nothing; an unknown application is 404; a member is 403. The approval is stored by the store, not by the manifest. | store; e2e |
+| SJ85 | What a lease may reach is **never wider than any one of four things**: the consented set stored with the installation, the manifest's list, the administrator's approval of the class and the node's switch. Switching the node's `egress.external_enabled` off, withdrawing the approval, or removing a destination from the manifest of a later approval narrows the next view to nothing or to the remainder. | store (the one function that computes the set); e2e |
+
+## Consent
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ86 | The answer to creating an installation carries `egress`: the destinations (those of the manifest that the approval and the node's switch allow), the secret names and `terms_sha256`, all computed by the node. An installation whose terms are empty carries `egress` absent. | e2e; unit (node-core) |
+| SJ87 | A consent for terms that are not empty must carry `egress_terms_sha256`. The node recomputes the terms from the rows it holds **at that moment, under the same lock that changes an approval**, and a consent that omits the hash or whose hash differs is 409 `terms_changed`, with nothing committed (the installation stays `pending_consent`, no key is enabled, no slot is reserved). | e2e; store |
+| SJ88 | The consent body carries **only the hash**. What the node stores as the installation's consented destinations is the set the node computed, never anything the body says: a hand-crafted body that adds a destination (`deny_unknown_fields` refuses an unknown member), or a hash computed over a wider set, changes nothing that is enforced. | unit (node-core); e2e (a consent whose hash covers a wider set is refused) |
+| SJ89 | After a consent the installation's consented destinations never grow. If the administrator later approves more, or the node's switch is turned on, an installation consented earlier does not gain it (the intersection holds it to what it consented to). | store; e2e |
+| SJ90 | The client **recomputes** the terms from the destinations and secret names it is about to print and refuses (exit 67, before it consents) if its hash is not the one the node sent. It sends its own hash, never the node's string. It prints the destinations, the secret names and the sentence that the application can send whatever it can read, the secrets included, to those destinations. | client (stand-in gate) |
+
+## The view, the mount and the launch
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ91 | The controller binds `egress.sock` (mode 0600) alone in its own directory, apart from the run, control and state directories **and from the proxy's directory**; a start with the same directory as another socket is refused. It serves only the egress routes; every other path is 404. The proxy's routes are not on it, and its routes are not on `proxy.sock`. | e2e; unit (controller) |
+| SJ92 | The egress view lists a lease only if the lease is `claimed` or `started`, its installation is `active` and its owner active, and the set of SJ85 is not empty. Each entry carries the lease, the seconds left before its deadline, the destinations, the tunnel and byte limits, and **never a lease secret** or any value of a secret. | unit (controller); e2e |
+| SJ93 | A lease's byte cap is the smaller of the manifest's `egress.max_bytes` (if any), `limits.egress_bytes_per_lease` and what remains of the owner's `limits.egress_bytes_per_tenant_day` (UTC day) at the moment the view is built; 0 stops every tunnel. | store; unit (controller) |
+| SJ94 | A job of an installation with a non-empty set is launched only after the egress service holds its lease (it created the lease's socket and said so in its next report); the runner's create carries `egress: true`. If no service holds it before the lease's deadline the lease expires without a container. A job whose set is empty is launched as before: no wait, `egress` false, no mount. | e2e; unit (controller) |
+| SJ95 | The runner mounts `<egress root>/<lease>` read-only at `/run/stratum-egress`, in that container alone, and only when the create carries `egress: true`; the source is built from the runner's own `--egress-bridge` and the validated lease identifier, never from the request. A create with `egress: true` on a runner without `--egress-bridge` is refused (409 `egress_unavailable`). The container's network mode stays `none`; its profile label is `job/2`. | unit (runner); e2e |
+| SJ96 | A newer egress service replaces an older one (the newest boot wins; the replaced one is refused with 409); a service that stops polling for 10 s no longer holds any lease. | unit (controller) |
+
+## The service
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ97 | Only `CONNECT` is served; every other method is 405. A target that is not `host:port` is 400. | egress |
+| SJ98 | A tunnel is made only to a `host:port` that **equals** an entry of the lease's list: no wildcard matches, no IP literal is ever allowed (403), and the comparison is case-insensitive on the host and exact on the port. | egress |
+| SJ99 | The order is allowlist, then resolution, then classification, then connection: for a destination not in the list **the resolver is not called**; for a name in the list every address returned is classified, and **one** address that is not public (loopback, private, link-local including the metadata range, multicast, unspecified, CGNAT, documentation, ULA, v4-mapped private) makes the whole answer a 403 `address_class`; the connection is made to an address that was classified, never to the name. | egress |
+| SJ100 | Per lease: at most 4 tunnels at once, at most 30 `CONNECT` in any 60 s, an idle limit of 60 s, no tunnel past the lease's deadline, and a byte cap (SJ93) counted over both directions of every tunnel of the lease together; at the cap the tunnels are closed and new ones are 403 `byte_cap`. Per node: at most 32 tunnels. Each refusal has its own status and reason. | egress |
+| SJ101 | A lease that leaves the view has its open tunnels closed, and its socket is removed, at the service's next poll. A lease whose view entry narrows has the tunnels to a destination no longer listed closed. A service that has had no answer from the controller for 300 s refuses every `CONNECT`. | egress |
+| SJ102 | The service holds no key, no lease secret and no secret value, and cannot reach a lease socket, the store or the signer: its mounts are the egress bridge, its own socket directory and its network. | e2e (compose table); review |
+| SJ103 | The service never terminates TLS and reads no byte of a tunnel except to count it. | review; egress |
+
+## Usage and audit
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ104 | The service reports, in every poll, its cumulative counts per lease and destination (tunnels, bytes up, bytes down) and its refusals (the first 8 distinct destination and reason per lease, then a count). The controller accepts a report **only for a lease it listed to that service boot**, keeps the larger of the stored and reported figure for each counter, and adds only the growth to the owner's day. A report cannot lower a figure, and it names no lease the controller did not list. | store; unit (controller) |
+| SJ105 | When a lease has ended, the controller writes one `egress.used` record per destination (installation, lease, host, port, tunnels, bytes each way) and one `egress.refused` record per refused destination and reason, each once, in the transaction that marks it written. Never a byte of content; a record per tunnel is not written. | store; e2e |
+| SJ106 | The owner's day total (`egress_day`) is the sum of what leases reported that UTC day; when it reaches `limits.egress_bytes_per_tenant_day` the next views carry a cap of 0 for every lease of that owner. | store |
+| SJ107 | `GET /api/v1/installations/<id>/egress` (owner only; another member 404) answers the consented destinations, the secret names, `terms_sha256`, the destinations in force now, and today's bytes for the owner. | e2e; client |
+
+## Schema, client, gate, deployment
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ108 | A schema 8 file opens at schema 9 in one transaction with one `store.migrated` record (`to: 9`); the egress tables exist and are empty; earlier rows are intact; the schema 8 binary refuses the migrated file. Nothing that treated "older than current" as "lacks slice 1's columns" misreads a schema 8 file. | store |
+| SJ109 | The reserved audit names `application.egress_changed`, `egress.used`, `egress.refused` and `installation.egress_consented` exist. | store |
+| SJ110 | `stratum app egress <installation>` shows SJ107; `stratum application approve --approve-egress external` and `stratum application egress <application> --external on\|off` send the routes of SJ84; `app install` prints the offered terms; `app consent` sends the recomputed hash. Exit 67 `terms_changed` (including the client's own mismatch), 68 `egress_disabled`. | client; unit (node-cli) |
+| SJ111 | The gate forwards the new member and administrator routes under its existing rule, with no change to `stratum-gate`. | gate |
+| SJ112 | `deploy/compose.yml` has a profile-gated `egress` service on a network `egress-out` (the only network with a route out), mounting the egress bridge read-write and `egress-run`'s socket read-only; no other service mounts the egress bridge; the runner mounts it as the source of the job mount only. | e2e (compose table) |
+| SJ113 | Every public item of the touched crates is documented; `cargo doc --no-deps` is clean; doc tests pass. | `cargo doc`, doc tests |
+| SJ114 | The SDK offers `LeaseClient::egress_connect(host, port)`, which opens the lease's egress socket, sends `CONNECT` and returns the tunnel on a 200; a refusal returns the status and the reason. | unit (sdk); e2e (the probe) |
+
+## On the host (not run, not claimed)
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ115 | Directory ownership and ACLs of the egress bridge on the real host (the lease bridge's, prepared by root) and the job's access to the socket through the mount. | host |
+| SJ116 | The egress service on `egress-out` reaches an external HTTPS destination under the host's rootless Docker and a masqueraded bridge, and reaches no address in a private range. | host |
+| SJ117 | A real job in a real container opens a tunnel and fetches a page from an approved destination and is refused for another. | host |
+| SJ118 | DNS rebinding: a name that returns a public address and then a private one is refused on the second tunnel. | host |
