@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 900" width="800" height="900" role="img" aria-labelledby="t d">
   <title id="t">Inside a workspace</title>
-  <desc id="d">A member's workspace container has no network interface, a read-only root and no capabilities, with the member's files on a fixed-size slot. The container, attach, persistence, isolation between members and suspension are verified on a host. Its image carries four coding harnesses in tmux tabs: claude, codex, agy and opencode, with no host-run record in this repository. On every attach the profile projector reads the workspace profile and writes each harness's MCP servers, hooks, settings and instructions, and keeps a ledger so it removes only what it wrote. Bridges inside the container turn loopback ports and stdio into connections on five Unix sockets in the container wall, its only way out. On the host they reach the egress proxy, which allows HTTPS to listed hosts and refuses private addresses; the sidecar relay; the MCP hub, which keeps server credentials in root-only files, lets a request name a configured server and nothing else, and serves shared memory through its one governed writer; the member's own memory server; and the model gateway, whose socket directory for that member alone is mounted read-only at /run/gateway. The container also has a read-only floor instruction file set by the node, per-slot credential, cache and member-skill directories kept outside the slot, and any project directories the operator lists for that member, read-only unless an entry says otherwise. A job container is different: it has no network, a read-only lease directory at /run/stratum through which it asks for its secrets, and, only where the administrator has approved destinations, a read-only egress socket at /run/stratum-egress/egress.sock that tunnels to those named destinations through a separate service. A job never gets the gateway socket, the member-skill directory, project mounts or the floor file. Run on a host in part, from the alpha.10 and alpha.17 records: the profile projector, the hub, the floor file mount, the member skill store, the member memory server, the egress proxy and the model gateway (against a stand-in upstream); for jobs, secrets over the lease socket and approved external egress (alpha.18 and alpha.19 records). Built with no host-run record: the harnesses, the sidecar relay, the per-slot directories' wipe, and project mounts.</desc>
+  <desc id="d">A member's workspace container has no network interface, a read-only root and no capabilities, with the member's files on a fixed-size slot. The container, attach, persistence, isolation between members and suspension are verified on a host. Its image carries four coding harnesses in tmux tabs: claude, codex, agy and opencode, of which only claude has a host-run record in this repository (it listed its servers at alpha.10). On every attach the profile projector reads the workspace profile and writes each harness's MCP servers, hooks, settings and instructions, and keeps a ledger so it removes only what it wrote. Bridges inside the container turn loopback ports and stdio into connections on five Unix sockets in the container wall, its only way out. On the host they reach the egress proxy, which allows HTTPS to listed hosts and refuses private addresses; the sidecar relay; the MCP hub, which keeps server credentials in root-only files, lets a request name a configured server and nothing else, and serves shared memory through its one governed writer; the member's own memory server; and the model gateway, whose socket directory for that member alone is mounted read-only at /run/gateway. The container also has a read-only floor instruction file set by the node, per-slot credential, cache and member-skill directories kept outside the slot, and any project directories the operator lists for that member, read-only unless an entry says otherwise. A job container is different: it has no network, a read-only lease directory at /run/stratum through which it asks for its secrets, and, only where the administrator has approved destinations, a read-only egress socket at /run/stratum-egress/egress.sock that tunnels to those named destinations through a separate service. A job never gets the gateway socket, the member-skill directory, project mounts or the floor file. Run on a host in part, from the alpha.10 and alpha.17 records: the profile projector, the hub, the floor file mount, the member skill store, the member memory server, the egress proxy and the model gateway (against a stand-in upstream); for jobs, secrets over the lease socket and approved external egress (alpha.18 and alpha.19 records). Also run on a host in part (alpha.10 record): the bridges, the credential and cache roots, and claude, which listed its projected servers; codex and opencode were only started. Built with no host-run record: agy, the sidecar relay, the wipe of the per-slot directories, and project mounts.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -61,7 +61,7 @@
   <text x="40" y="168" class="sans" font-size="13" font-weight="700" fill="#a9b6d3">four harnesses, in tmux tabs</text>
 
   <g class="mono" font-size="14" font-weight="700" fill="#c9d3ea" text-anchor="middle">
-    <rect x="40" y="178" width="84" height="32" rx="8" class="rec"/><text x="82" y="199">claude</text>
+    <rect x="40" y="178" width="84" height="32" rx="8" class="blt"/><text x="82" y="199">claude</text>
     <rect x="130" y="178" width="84" height="32" rx="8" class="rec"/><text x="172" y="199">codex</text>
     <rect x="220" y="178" width="84" height="32" rx="8" class="rec"/><text x="262" y="199">agy</text>
     <rect x="310" y="178" width="84" height="32" rx="8" class="rec"/><text x="352" y="199">opencode</text>
@@ -81,7 +81,7 @@
   <text x="56" y="338" class="sans s">servers, hooks, settings and notes</text>
   <text x="56" y="364" class="sans" font-size="13" font-weight="700" fill="#f4d9a0">ledger: removes only what it wrote</text>
 
-  <rect x="40" y="400" width="300" height="80" rx="10" class="rec"/>
+  <rect x="40" y="400" width="300" height="80" rx="10" class="blt"/>
   <text x="56" y="424" class="sans h">Bridges</text>
   <text x="56" y="444" class="sans s">turn loopback ports and stdio into</text>
   <text x="56" y="460" class="sans s">connections on the wall's sockets</text>
@@ -95,10 +95,10 @@
 
   <text x="40" y="508" class="sans" font-size="13" font-weight="700" fill="#f4d9a0">floor file: read-only, set by the node</text>
 
-  <rect x="40" y="520" width="330" height="64" rx="10" class="rec"/>
+  <rect x="40" y="520" width="330" height="64" rx="10" class="blt"/>
   <text x="56" y="542" class="sans h">Per-slot directories</text>
   <text x="56" y="560" class="sans s">credentials, caches, member skills; kept</text>
-  <text x="56" y="576" class="sans s">outside the slot, emptied by a wipe</text>
+  <text x="56" y="576" class="sans s">outside the slot; their wipe is not run</text>
 
   <rect x="40" y="594" width="330" height="64" rx="10" class="rec"/>
   <text x="56" y="616" class="sans h">Project mounts</text>

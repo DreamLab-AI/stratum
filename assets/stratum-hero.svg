@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="t d">
   <title id="t">Stratum: personal data pods on a shared host</title>
-  <desc id="d">One machine, many people, everyone keeps their own data. Three promises: your pod under your own key, applications that are sealed by default, with no network unless the administrator approves named destinations, and nodes that federate over post-quantum TLS. Five coloured layers: members, gate, pods, signer and workers, with a request descending through them. Open source, written in Rust, in alpha.</desc>
+  <desc id="d">One machine, many people, everyone keeps their own data. Three promises: your pod under your own key, applications that run with no network by default and reach named destinations only where approved, and nodes that federate over post-quantum TLS. Five coloured layers: members, gate, pods, signer and workers, with a request descending through them. Open source, written in Rust, in alpha.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>

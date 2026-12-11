@@ -44,7 +44,7 @@ The tabs are declared, not scripted: the node's default is
 script applies it with `stratum-sessions apply`
 ([`stratum-sessions`](crates/stratum-sessions.md),
 [contract](expectations/step-4b-sessions.md)). **Run on a host in part:**
-the declared tabs were applied in a real workspace at `0.1.0-alpha.10`
+`stratum-sessions` applied the declared tabs in a real workspace at `0.1.0-alpha.10`
 ([record](evidence/step-4b/alpha10-host-run.md)), and T29 (list) passed at
 `0.1.0-alpha.17`; T30 and T31 are open. An image
 without it (an older one, or the slim `deploy/Dockerfile.workspace`) seeds the

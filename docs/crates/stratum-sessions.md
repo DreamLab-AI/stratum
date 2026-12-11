@@ -2,7 +2,7 @@
 
 The declared tmux tabs of a workspace, and the binary that applies them, `stratum-sessions`. Internal to the node: it is not published to crates.io (`publish = false`). It has no library.
 
-**Status: built, not host-run.** The cases marked `tests` in the [contract](../expectations/step-4b-sessions.md) (T1 to T26) pass under `cargo test -p stratum-sessions`, ten of them against a real tmux 3.8 server on a private socket. The host cases (T27 to T31) have not been run: no workspace image has been built with the binary, the attach script's new path has only been rehearsed outside a container, and nothing has been tried on the tmux 3.3a that the image ships.
+**Status: built; run on a host in part.** The cases marked `tests` in the [contract](../expectations/step-4b-sessions.md) (T1 to T26) pass under `cargo test -p stratum-sessions`, ten of them against a real tmux 3.8 server on a private socket. The host cases (T27 to T31) have been run in part: at `0.1.0-alpha.10` `stratum-sessions apply` and `list` worked on the image's tmux 3.3a and a member declaration added a tab ([record](../evidence/step-4b/alpha10-host-run.md)); T29 (list) passed at `0.1.0-alpha.17`; T30 and T31 are open.
 
 ## What it is for
 
