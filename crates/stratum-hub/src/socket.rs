@@ -41,8 +41,8 @@ pub enum StartError {
     /// Something other than a socket is where a socket must go.
     #[error("{0} exists and is not a socket; refusing to replace it")]
     NotASocket(PathBuf),
-    /// A live process already listens on the socket.
-    #[error("{0} is already served by another process")]
+    /// Another hub holds the lock on this socket directory.
+    #[error("{0} is held: the hub is already served by another process")]
     AlreadyServing(PathBuf),
     /// A socket could not be created.
     #[error("cannot create {path}: {source}")]
@@ -80,6 +80,55 @@ pub(crate) struct Binder {
     owner: Option<u32>,
     mode: u32,
     next: usize,
+    lock: InstanceLock,
+}
+
+/// The exclusive lock on `<socket_dir>/.hub.lock`, held for the hub's life.
+///
+/// Whether a hub is already serving is not learnt by connecting to its
+/// sockets: root without `CAP_DAC_OVERRIDE` (the shipped unit's set) cannot
+/// connect to a socket given to another user, so a live socket would read as
+/// stale and be unlinked. The kernel drops the lock when its holder exits, so
+/// a crash leaves nothing to clear and a free lock means every socket found
+/// is stale.
+#[derive(Debug)]
+pub(crate) struct InstanceLock {
+    _file: fs::File,
+}
+
+impl InstanceLock {
+    fn acquire(dir: &Path) -> Result<Self, StartError> {
+        use rustix::fs::{flock, FlockOperation, Mode, OFlags};
+        let path = dir.join(".hub.lock");
+        let io = |source: io::Error| StartError::Io {
+            path: path.clone(),
+            source,
+        };
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = fs::File::from(
+            rustix::fs::open(&path, flags, Mode::RUSR | Mode::WUSR)
+                .map_err(|errno| io(errno.into()))?,
+        );
+        let meta = file.metadata().map_err(io)?;
+        let ours = meta.uid() == 0 || meta.uid() == rustix::process::getuid().as_raw();
+        if !meta.is_file() || !ours || meta.mode() & 0o022 != 0 {
+            return Err(StartError::Io {
+                path,
+                source: io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "not a regular file owned by root or the hub's user and closed to others",
+                ),
+            });
+        }
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(rustix::io::Errno::WOULDBLOCK) => Err(StartError::AlreadyServing(path)),
+            Err(errno) => Err(StartError::Io {
+                path,
+                source: errno.into(),
+            }),
+        }
+    }
 }
 
 impl Binder {
@@ -88,6 +137,8 @@ impl Binder {
     pub(crate) fn prepare(config: &Config) -> Result<Self, StartError> {
         let dir = &config.socket_dir;
         prepare_dir(dir)?;
+        // Before the staging directory is cleared: a live hub's is in use.
+        let lock = InstanceLock::acquire(dir)?;
         let staging = dir.join(".hub-staging");
         match fs::symlink_metadata(&staging) {
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(&staging),
@@ -111,6 +162,7 @@ impl Binder {
             owner: config.socket_owner,
             mode: config.socket_mode,
             next: 0,
+            lock,
         })
     }
 
@@ -151,9 +203,11 @@ impl Binder {
         Ok(listener)
     }
 
-    /// Removes the staging directory.
-    pub(crate) fn finish(self) {
+    /// Removes the staging directory and hands back the instance lock, to be
+    /// held for as long as the hub serves.
+    pub(crate) fn finish(self) -> InstanceLock {
         let _ = fs::remove_dir_all(&self.staging);
+        self.lock
     }
 }
 
@@ -194,14 +248,12 @@ fn prepare_dir(dir: &Path) -> Result<(), StartError> {
     Ok(())
 }
 
-/// Removes a socket left by an earlier run. Refuses to touch anything else,
-/// or a socket something still answers on.
+/// Removes a socket left by an earlier run. Refuses to touch anything else.
+/// Called with the instance lock held, so a socket found is stale; it is not
+/// probed by connecting (see [`InstanceLock`]).
 fn remove_stale(path: &Path) -> Result<(), StartError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                return Err(StartError::AlreadyServing(path.to_owned()));
-            }
             fs::remove_file(path).map_err(|source| StartError::Io {
                 path: path.to_owned(),
                 source,
