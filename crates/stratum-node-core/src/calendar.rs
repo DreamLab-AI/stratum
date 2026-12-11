@@ -702,8 +702,10 @@ impl CalendarSchedule {
     /// caller that wants a deterministic answer passes the time it was
     /// given.
     ///
-    /// The cost is a few occurrence searches per change (about 150 changes
-    /// to 2100), independent of how often the schedule fires.
+    /// The cost is a few occurrence searches per change (at most 208 changes
+    /// from 2026 to 2100, in Hebron and Gaza), independent of how often the
+    /// schedule fires; sparse schedules cost more per search, because each
+    /// scans day by day (see the contract for measured figures).
     pub fn min_gap_from(&self, now: UnixTime) -> MinGap {
         self.min_gap_between(now, crate::zone::GAP_SCAN_UNTIL)
     }
@@ -756,9 +758,11 @@ impl CalendarSchedule {
             smallest = Some(n.as_secs() - p.as_secs());
         }
         if n > now {
-            let n2 = self.next_after(n)?;
-            let gap = n2.as_secs() - n.as_secs();
-            smallest = Some(smallest.map_or(gap, |held: u64| held.min(gap)));
+            // A failed lookup after `n` leaves the gap already found.
+            if let Some(n2) = self.next_after(n) {
+                let gap = n2.as_secs() - n.as_secs();
+                smallest = Some(smallest.map_or(gap, |held: u64| held.min(gap)));
+            }
         }
         smallest
     }

@@ -3032,3 +3032,152 @@ fn sj215_a_refusal_for_a_clock_change_names_the_zone_and_the_change() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A create request by `owner` for `(id, application, tag)` on `calendar`.
+fn create(
+    world: &mut World,
+    owner: DidNostr,
+    (id, application, tag): (u32, u32, &str),
+    calendar: NewCalendar,
+) -> (stratum_store::Mutation, NewInstallation) {
+    let mutation = world.mutation(
+        owner,
+        &format!("create-{tag}"),
+        tag,
+        stratum_node_core::UnixTime::from_secs(1_767_225_600),
+    );
+    let mut new = new_installation(id, 0, Some(calendar));
+    new.application = hex_id(application);
+    (mutation, new)
+}
+
+/// SJ218 (store): the gap search is the dearest check, so it runs after
+/// every cheap refusal. A schedule that would fail the gap (120 s on the
+/// night New York's clocks go forward, against a floor of 300 s) is refused
+/// with the cheap error when the installation is unknown, belongs to another
+/// member or has a fixed schedule, and when a create would be refused for
+/// its application, its id or the member's limit.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "walks every cheap refusal of two routes"
+)]
+fn sj218_the_gap_search_runs_after_the_cheap_refusals() {
+    const NOW_2026: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+    let now = stratum_node_core::UnixTime::from_secs(NOW_2026);
+    let mut world = World::new();
+    let owner = did(OWNER);
+    prepare(&mut world, owner, OWNER);
+    let stranger = did(21);
+    admit_active_member(&mut world.store, stranger, 21);
+    install(
+        &mut world,
+        owner,
+        INST,
+        did(40),
+        0,
+        Some(zoned_calendar(
+            "0 9 * * *",
+            "Asia/Kolkata",
+            MissedPolicy::RunLatest,
+        )),
+    );
+    install(&mut world, owner, 3, did(41), 300, None);
+    let tight = || {
+        zoned_calendar(
+            "0,58 1,3 * * *",
+            "America/New_York",
+            MissedPolicy::RunLatest,
+        )
+    };
+    let bounds = ScheduleBounds {
+        min_gap_secs: 300,
+        skip_only: false,
+    };
+    let set = || ScheduleChange::Set {
+        schedule: tight().schedule,
+        missed: None,
+    };
+
+    // Control: where nothing cheap refuses, the same schedule does fail the
+    // gap, so the cheap errors below are the order and not an accident.
+    let control = world.mutation(owner, "control", "c0", now);
+    assert!(
+        matches!(
+            world
+                .store
+                .change_installation_schedule(&control, &hex_id(INST), &set(), &bounds, ok),
+            Err(InstallationError::ScheduleTooFrequent { gap_secs: 120, .. })
+        ),
+        "the schedule fails the gap on its own"
+    );
+
+    let before = snapshot(world.store.path());
+    for (who, id, tag, want, what) in [
+        (
+            owner,
+            99,
+            "c1",
+            InstallationError::UnknownInstallation,
+            "an unknown installation",
+        ),
+        (
+            stranger,
+            INST,
+            "c2",
+            InstallationError::NotOwner,
+            "another member's installation",
+        ),
+        (
+            owner,
+            3,
+            "c3",
+            InstallationError::ScheduleFixed,
+            "an interval installation",
+        ),
+    ] {
+        let mutation = world.mutation(who, &format!("cheap-{tag}"), tag, now);
+        assert_eq!(
+            world
+                .store
+                .change_installation_schedule(&mutation, &hex_id(id), &set(), &bounds, ok),
+            Err(want),
+            "{what}"
+        );
+    }
+
+    // The same on create: an existing id, an unknown application and the
+    // member's limit are refused before the search.
+    let (mutation, new) = create(&mut world, owner, (INST, APP, "d1"), tight());
+    assert_eq!(
+        world
+            .store
+            .create_installation(&mutation, &new, &InstallBounds::UNBOUNDED, ok)
+            .map(|_| ()),
+        Err(InstallationError::AlreadyExists),
+        "an existing id"
+    );
+    let (mutation, new) = create(&mut world, owner, (7, APP + 50, "d2"), tight());
+    assert_eq!(
+        world
+            .store
+            .create_installation(&mutation, &new, &InstallBounds::UNBOUNDED, ok)
+            .map(|_| ()),
+        Err(InstallationError::UnknownApplication),
+        "an unknown application"
+    );
+    let (mutation, new) = create(&mut world, owner, (8, APP, "d3"), tight());
+    let full = InstallBounds {
+        max_per_member: 2,
+        schedule: bounds,
+    };
+    assert_eq!(
+        world
+            .store
+            .create_installation(&mutation, &new, &full, ok)
+            .map(|_| ()),
+        Err(InstallationError::MemberLimit { held: 2, limit: 2 }),
+        "the member's limit"
+    );
+    assert_unchanged(&world, &before, "refused requests");
+}

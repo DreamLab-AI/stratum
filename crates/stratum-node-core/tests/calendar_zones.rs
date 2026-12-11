@@ -379,3 +379,30 @@ fn sj207_the_first_local_minute_of_1970_is_an_occurrence_west_of_utc() {
         .next_after(t(0))
         .is_some_and(|at| at.as_secs() > 86_400));
 }
+
+#[test]
+fn sj217_a_request_exactly_at_a_clock_change_does_not_count_the_collapse_into_it() {
+    // Samoa skipped 30 December 2011 at 2011-12-30T10:00Z, and has had no
+    // change since 2021. `0 1 30,31 12 *` has 01:00 on the 30th in the
+    // skipped day, so it runs at the change, and 01:00 on the 31st is 3 600 s
+    // later; on the fields the two are a day apart.
+    const CHANGE: u64 = 1_325_239_200;
+    let schedule = zoned("0 1 30,31 12 *", "Pacific/Apia");
+    // One second before the change the collapsed occurrence is still to
+    // come, so the pair (change, 01:00 on the 31st) can run.
+    let before = schedule.min_gap_from(t(CHANGE - 1));
+    assert_eq!(
+        (before.secs, before.clock_change),
+        (3_600, Some(t(CHANGE))),
+        "asked just before"
+    );
+    // Asked at the change itself, occurrences run strictly after `now`, so
+    // the collapsed one has gone and only the day on the fields remains
+    // (`n > now`, not `n >= now`).
+    let at = schedule.min_gap_from(t(CHANGE));
+    assert_eq!(
+        (at.secs, at.clock_change),
+        (86_400, None),
+        "asked at the change"
+    );
+}
