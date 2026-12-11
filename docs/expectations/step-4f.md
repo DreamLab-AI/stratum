@@ -816,3 +816,123 @@ Slice 4b adds four things to approved egress, and changes what the member consen
 - **SJ84, SJ110**: the approval has three parts; `application egress` states `--lan` and `--actuation` (off if omitted) and answers in words for every class; `application add` prints what it declares per class.
 - **SJ94 and the service's tests**: an external tunnel must now open with a `ClientHello` naming the destination. **This breaks behaviour released in `0.1.0-alpha.18`**: an approved application that sends plaintext (or anything that is not a TLS hello) through an external tunnel used to be tunnelled and now gets a 200 and then a closed connection, recorded as `server_name`. The tests that sent arbitrary bytes now send a real hello and count it.
 - **The statement** the member is shown (`EGRESS_STATEMENT`) changed; it says what the check does and does not do, what a LAN destination is, what actuation is and that a widening needs a second consent.
+
+## Enforcement points
+
+At the node, never at the job (file and line at the head of the pull request).
+
+| What | Where |
+|---|---|
+| The table of addresses no class may reach | `crates/stratum-node-core/src/lan.rs:65` |
+| A range: canonical text, host bits | `crates/stratum-node-core/src/lan.rs:146` |
+| A range: inside private space and clear of the table | `crates/stratum-node-core/src/lan.rs:252` |
+| The list of ranges: at most 16, no repeat | `crates/stratum-node-core/src/lan.rs:316` |
+| A LAN literal in a manifest: canonical, private, not in the table | `crates/stratum-node-core/src/lan.rs:372` |
+| The LAN predicate: ranges, table, edges, own networks | `crates/stratum-node-core/src/lan.rs:384` |
+| A manifest host: DNS name or canonical literal | `crates/stratum-node-core/src/app_egress.rs:265` |
+| A name's last label starts with a letter | `crates/stratum-node-core/src/app_egress.rs:157` |
+| The offer: classes, ranges, actuation gate | `crates/stratum-node-core/src/app_egress.rs:884` |
+| A widening is seen | `crates/stratum-node-core/src/app_egress.rs:1014` |
+| The terms: version 2 | `crates/stratum-node-core/src/app_egress.rs:62` |
+| The terms: LAN lines | `crates/stratum-node-core/src/app_egress.rs:577` |
+| The terms: the actuation line | `crates/stratum-node-core/src/app_egress.rs:580` |
+| The statement the member is shown | `crates/stratum-node-core/src/app_egress.rs:83` |
+| The manifest: lists, disjoint, at least one | `crates/stratum-node-core/src/manifest.rs:1300` |
+| The manifest: an actuating application must say skip | `crates/stratum-node-core/src/manifest.rs:1278` |
+| Configuration: the ranges | `crates/stratum-node-config/src/rules.rs:192` |
+| Configuration: the three switches | `crates/stratum-node-config/src/schema.rs:834` |
+| Store: the migration (schema 10) | `crates/stratum-store/src/schema.rs:554` |
+| Store: the approval has three parts | `crates/stratum-store/src/application.rs:639` |
+| Store: the first consent stores the node's computation | `crates/stratum-store/src/egress.rs:685` |
+| Store: the second consent compares the hash and replaces | `crates/stratum-store/src/egress.rs:744` |
+| Store: the second consent: owner, active, audited | `crates/stratum-store/src/installation.rs:1362` |
+| Store: the lease inputs carry every class | `crates/stratum-store/src/egress.rs:290` |
+| Controller: what the node offers (switch, service, range) | `crates/stratum-controller/src/egress.rs:215` |
+| Controller: the lease view, class by class, the actuation gate | `crates/stratum-controller/src/egress.rs:294` |
+| Controller: the ranges go to the service only while the class is on | `crates/stratum-controller/src/egress.rs:351` |
+| Controller: the member's view says a widening needs a second consent | `crates/stratum-controller/src/api/installations/egress.rs:92` |
+| Controller: the second consent route | `crates/stratum-controller/src/api/installations/egress.rs:138` |
+| Controller: the node's own computation of the terms | `crates/stratum-controller/src/api/installations/egress.rs:187` |
+| Controller: a class the manifest does not declare cannot be approved | `crates/stratum-controller/src/api/catalogue.rs:201` |
+| Service: the ranges the view gives are re-checked | `crates/stratum-egress/src/jobs/registry.rs:308` |
+| Service: the allowlist in either class, before resolution | `crates/stratum-egress/src/jobs/registry.rs:494` |
+| Service: a LAN literal is not resolved | `crates/stratum-egress/src/jobs/tunnel.rs:253` |
+| Service: every address belongs to the class (own networks unread = closed) | `crates/stratum-egress/src/jobs/tunnel.rs:129` |
+| Service: the server-name check before anything is sent on | `crates/stratum-egress/src/jobs/tunnel.rs:303` |
+| Service: the hello wait ends with the lease | `crates/stratum-egress/src/jobs/tunnel.rs:310` |
+| Service: the first bytes are counted against the cap | `crates/stratum-egress/src/jobs/tunnel.rs:373` |
+| Service: the hello reader and its bound | `crates/stratum-egress/src/jobs/hello.rs:46` |
+| Service: the server name must equal the host | `crates/stratum-egress/src/jobs/hello.rs:89` |
+| Service: its own networks | `crates/stratum-egress/src/jobs/own.rs:26` |
+| Service: narrowing closes LAN tunnels | `crates/stratum-egress/src/jobs/registry.rs:355` |
+| Client: the offered terms are checked against the manifest (LAN, actuation) | `crates/stratum-node-cli/src/app/egress.rs:92` |
+| Client: the second consent: its own hash, held hash in the operation | `crates/stratum-node-cli/src/app/egress.rs:252` |
+| Client: the second consent asks first | `crates/stratum-node-cli/src/app/egress.rs:324` |
+| SDK: an IPv6 literal is bracketed, anything else refused | `crates/stratum-node-sdk/src/egress.rs:58` |
+
+## Mutation checks
+
+Made by `4f-s4-mutate.py`, one enforcement point at a time: the check removed or weakened, the named test run, the source restored. **All 54 are noticed.** What the first run found, and what was done about it:
+
+- **M01 and M02** did not build (a fixed-size table cannot lose an entry); the mutation now swaps the entry for a harmless one, and both are noticed.
+- **M26** (the configuration's rule for `egress.lan_cidrs`) was **not noticed**: the second check made when the configuration is read gives the same refusal. The test now requires the **rule's own message** (the entry, or the bound), so a rule that is bypassed is seen.
+- **M38** (the service re-checking the ranges the view gives) was **not noticed**: no test put an address in private space under a range that does not pass, and every address the earlier cases used was refused by the per-address checks anyway. SJ148 now asks it, and `0.0.0.0/0` and `::/0` make the difference.
+- **M48** (the bound on the hello) was **not noticed**: rustls's own limit refused the flood the test sent before the bound did. The bound is now 32 KiB, below what rustls would read, and a unit test feeds a valid-looking endless handshake to the reader and counts what it read.
+- Two checks the pass run through the tests of a different layer: M36 (the view's `reconsent`) is noticed by the end-to-end test only, and M37 by the controller's route test.
+
+| # | The check removed | Noticed by |
+|---|---|---|
+| M01 | lan: the metadata range is not in the table | `lan::tests::the_table_holds_what_it_says` |
+| M02 | lan: the mapped and compatible block is not in the table | `lan::tests::the_table_holds_what_it_says` |
+| M03 | lan: any address is private space | `lan::tests::an_address_is_lan_only_inside_a_range_and_clear_of_the_edges_and_own_networks` |
+| M04 | lan: the service's own networks are not excluded | `lan::tests::an_address_is_lan_only_inside_a_range_and_clear_of_the_edges_and_own_networks` |
+| M05 | lan: the network and broadcast addresses are hosts | `lan::tests::an_address_is_lan_only_inside_a_range_and_clear_of_the_edges_and_own_networks` |
+| M06 | lan: host bits are accepted | `lan::tests::a_range_is_canonical_with_no_host_bits` |
+| M07 | lan: a range need not be in canonical text | `lan::tests::a_range_is_canonical_with_no_host_bits` |
+| M08 | lan: a range may overlap the table | `lan::tests::a_lan_range_must_be_private_and_clear_of_the_table` |
+| M09 | lan: a range need not be private | `lan::tests::a_lan_range_must_be_private_and_clear_of_the_table` |
+| M10 | lan: the list of ranges is unbounded | `lan::tests::a_list_of_ranges_is_bounded_and_has_no_repeat` |
+| M11 | node-core: a LAN literal need not be canonical | `sj127_a_manifest_may_declare_lan_destinations_by_name_or_canonical_literal` |
+| M12 | node-core: a LAN literal may be public or denied | `sj127_a_manifest_may_declare_lan_destinations_by_name_or_canonical_literal` |
+| M13 | node-core: a name whose last label starts with a digit is a host | `sj80_the_host_grammar_is_exact` |
+| M14 | node-core: an actuating manifest is offered without its approval | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M15 | node-core: a LAN literal outside the ranges is offered | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M16 | node-core: the node's LAN switch is not part of the offer | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M17 | node-core: a LAN name is offered with no range | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M18 | node-core: a range that does not pass is believed | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M19 | node-core: a widened LAN list is not seen | `sj131_a_widening_is_seen_and_a_narrowing_is_not` |
+| M20 | node-core: a widened actuation is not seen | `sj131_a_widening_is_seen_and_a_narrowing_is_not` |
+| M21 | node-core: the terms do not carry the LAN class | `sj132_the_terms_cover_the_lan_class_and_the_actuation_declaration` |
+| M22 | node-core: the terms do not carry the actuation | `sj132_the_terms_cover_the_lan_class_and_the_actuation_declaration` |
+| M23 | node-core: the terms version is not bumped | `sj122_the_statement_is_pinned_and_the_terms_hash_covers_it` |
+| M24 | manifest: the same host may be in both classes | `sj128_the_lists_are_bounded_disjoint_and_not_both_empty` |
+| M25 | manifest: an actuating application need not say skip | `sj129_an_actuating_manifest_must_say_skip_and_name_a_destination` |
+| M26 | config: any range is accepted | `sj134_the_lan_switches_default_off_and_the_ranges_are_checked` |
+| M27 | store: the second consent does not compare the hash | `egress_records::sj138_a_second_consent_replaces_the_stored_one_by_the_nodes_computation` |
+| M28 | store: the second consent does not replace the consent | `egress_records::sj138_a_second_consent_replaces_the_stored_one_by_the_nodes_computation` |
+| M29 | store: the first consent stores no LAN set | `egress_records::sj140_the_lease_inputs_carry_the_approval_and_the_consent_of_every_class` |
+| M30 | store: a pending installation can consent again | `egress_records::sj138_a_pending_installation_cannot_consent_again` |
+| M31 | store: the lease inputs ignore the LAN approval | `egress_records::sj140_the_lease_inputs_carry_the_approval_and_the_consent_of_every_class` |
+| M32 | controller: an actuating lease needs no consent to it | `egress::tests::sj142_an_actuating_application_reaches_nothing_without_its_own_three_gates` |
+| M33 | controller: the LAN list ignores the consent | `egress::tests::sj141_the_view_lists_the_lan_class_only_through_every_gate` |
+| M34 | controller: the LAN class is offered with no range | `egress::tests::the_node_offers_lan_only_with_a_switch_a_service_and_a_range` |
+| M35 | controller: the ranges go to the service while the class is off | `egress::tests::sj143_the_poll_view_carries_the_ranges_only_while_the_class_is_on` |
+| M36 | controller: the view never says a widening needs a second consent | `egress::sj158_a_widened_approval_waits_for_the_members_second_consent` |
+| M37 | controller: a class the manifest does not declare can be approved | `routes::sj162_the_approval_of_each_egress_class_is_the_administrators_and_refused_unless_declared` |
+| M38 | service: the ranges the view gives are believed | `sj148_the_table_does_not_come_from_the_view` |
+| M39 | service: the service's own networks are not read | `sj147_the_services_own_networks_are_never_lan_and_unread_means_closed` |
+| M40 | service: a LAN literal is resolved | `sj145_a_lan_literal_inside_the_ranges_is_connected_to_as_written_and_never_resolved` |
+| M41 | service: the external class takes a LAN address | `sj152_the_classes_do_not_lend_each_other_addresses` |
+| M42 | service: no server-name check | `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination` |
+| M43 | service: any name passes the server-name check | `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination` |
+| M44 | service: a hello with no name passes | `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination` |
+| M45 | service: bytes that are not a hello pass | `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination` |
+| M46 | service: the hello wait ignores a lease that leaves | `sj151_a_tunnel_waiting_for_its_hello_is_closed_when_its_lease_goes` |
+| M47 | service: the hello bytes are not counted | `a_lease_that_left_the_view_keeps_reporting_its_final_figures` |
+| M48 | service: no bound on the hello | `jobs::hello::tests::sj149_the_reader_stops_at_its_bound` |
+| M49 | service: a narrowed LAN list keeps its tunnels | `sj151_a_tunnel_waiting_for_its_hello_is_closed_when_its_lease_goes` |
+| M50 | client: the LAN destinations are not checked against the manifest | `sj154_terms_that_go_beyond_the_manifest_are_refused` |
+| M51 | client: the actuation is not checked against the manifest | `sj154_terms_that_go_beyond_the_manifest_are_refused` |
+| M52 | client: the second consent does not ask | `sj155_the_second_consent_shows_the_terms_and_sends_the_clients_own_hash` |
+| M53 | client: the LAN class is not printed | `sj154_the_client_prints_the_lan_class_and_the_actuation_and_hashes_them` |
+| M54 | sdk: an IPv6 literal is not bracketed | `sj157_an_ip_literal_is_sent_in_the_form_the_service_reads` |
