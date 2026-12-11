@@ -1550,7 +1550,8 @@ async fn begin_connect(rig: &Rig, n: u8, target: &str) -> DuplexStream {
 /// and no payload byte, under the reason that cut it: an administrator
 /// removing the destination is `not_listed`, the lease leaving the view is
 /// `lease_gone` (and leaves no row, the entry being gone), and only a LAN
-/// address that stopped passing is `address_class`.
+/// address that stopped passing is `address_class` (an external tunnel is
+/// never cut for its address).
 #[tokio::test(start_paused = true)]
 async fn a_kill_before_the_200_is_recorded_under_its_real_cause() {
     for cause in ["delisted", "left", "ranges"] {
@@ -1644,4 +1645,104 @@ async fn an_address_judged_out_after_the_resolve_refuses_the_answer_before_the_d
     assert!(text.contains("address_class"), "{text}");
     assert_eq!(rig.events.count("connect "), 1, "the second is not dialled");
     assert_eq!(reason_count(&rig, 1, "address_class"), 1);
+}
+
+/// Drives one `CONNECT` to `target` on lease 1, its dial held, through the
+/// views in `views` (applied in order while the dial waits), then lets the
+/// dial go on and returns the answer's text.
+async fn kill_during_a_held_dial(rig: &Rig, target: &str, views: Vec<EgressView>) -> String {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *rig.connector.hold.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut client = begin_connect(rig, 1, target).await;
+    while rig.events.count("connect ") == 0 {
+        tokio::task::yield_now().await;
+    }
+    for view in &views {
+        rig.egress.apply_view(view);
+    }
+    gate.notify_one();
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// F2: an external tunnel whose destination is narrowed away and listed
+/// again between the kill and the check is `not_listed`, never
+/// `address_class`: only a LAN tunnel is ever cut for its address, so an
+/// external one that was not closed with its lease was cut by a narrowing.
+#[tokio::test(start_paused = true)]
+async fn an_external_tunnel_narrowed_and_listed_again_before_the_200_is_not_listed() {
+    let ranges = ["192.168.10.0/24"];
+    let rig = lan_rig(&ranges, &[("api.example.org", 443)], &[]);
+    rig.name("api.example.org", &[PUBLIC]);
+    let text = kill_during_a_held_dial(
+        &rig,
+        "api.example.org:443",
+        vec![
+            lan_view(&ranges, vec![lan_item(1, &[], &[])]),
+            lan_view(&ranges, vec![lan_item(1, &[("api.example.org", 443)], &[])]),
+        ],
+    )
+    .await;
+    assert!(text.starts_with("HTTP/1.1 403"), "not a 200: {text}");
+    assert!(text.contains("not_listed"), "answered not_listed: {text}");
+    assert!(!text.contains("address_class"), "{text}");
+    assert_eq!(reason_count(&rig, 1, "not_listed"), 1, "one not_listed row");
+    assert_eq!(
+        reason_count(&rig, 1, "address_class"),
+        0,
+        "no address_class row"
+    );
+    assert_eq!(rig.egress.open_tunnels(), 0);
+}
+
+/// F2: a lease that leaves the view and is listed again while a tunnel's
+/// dial is held: the tunnel belongs to the entry that left, so it is
+/// refused `lease_gone` and, as for any lease that left the view, no row is
+/// written; in particular none lands on the new entry that took its place.
+#[tokio::test(start_paused = true)]
+async fn a_lease_that_left_and_was_listed_again_records_no_row_for_the_old_tunnel() {
+    let ranges = ["192.168.10.0/24"];
+    let rig = lan_rig(&ranges, &[("api.example.org", 443)], &[]);
+    rig.name("api.example.org", &[PUBLIC]);
+    let text = kill_during_a_held_dial(
+        &rig,
+        "api.example.org:443",
+        vec![
+            lan_view(&ranges, Vec::new()),
+            lan_view(&ranges, vec![lan_item(1, &[("api.example.org", 443)], &[])]),
+        ],
+    )
+    .await;
+    assert!(text.starts_with("HTTP/1.1 403"), "not a 200: {text}");
+    assert!(text.contains("lease_gone"), "answered lease_gone: {text}");
+    assert_eq!(refused_total(&rig, 1), 0, "no refusal row at all");
+    assert_eq!(rig.egress.open_tunnels(), 0);
+}
+
+/// F3: a kill that lands while the last address's dial fails is recorded
+/// under the kill's cause, not as `connect`: the kill is looked at once more
+/// before the dial's own failure is answered.
+#[tokio::test(start_paused = true)]
+async fn a_kill_during_the_last_failed_dial_is_recorded_under_its_cause_not_connect() {
+    let ranges = ["192.168.10.0/24"];
+    let rig = lan_rig(&ranges, &[("api.example.org", 443)], &[]);
+    rig.name("api.example.org", &[PUBLIC]);
+    *rig.connector.refuse.lock().unwrap() = true;
+    let text = kill_during_a_held_dial(
+        &rig,
+        "api.example.org:443",
+        vec![lan_view(&ranges, vec![lan_item(1, &[], &[])])],
+    )
+    .await;
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(text.contains("not_listed"), "answered not_listed: {text}");
+    assert_eq!(reason_count(&rig, 1, "not_listed"), 1, "one not_listed row");
+    assert_eq!(reason_count(&rig, 1, "connect"), 0, "no connect row");
+    assert_eq!(
+        rig.connector.far.lock().unwrap().len(),
+        0,
+        "nothing connected"
+    );
+    assert_eq!(rig.egress.open_tunnels(), 0);
 }

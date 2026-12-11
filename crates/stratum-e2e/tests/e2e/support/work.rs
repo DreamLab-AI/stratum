@@ -195,6 +195,24 @@ impl JobImage {
     }
 }
 
+/// A job that runs until released, then exits with `code`: a shell script
+/// in `dir` for [`JobImage::stand_in`]. The fake engine gives it
+/// `--lease-dir <dir>`, and it waits for the file `<dir>.release`
+/// ([`WorkStack::release_gated_attempt`] makes it). Its own wait is bounded
+/// (about a minute): a job nobody releases exits 99, which no test expects.
+pub(crate) fn gated_exit_script(dir: &Path, code: u8) -> PathBuf {
+    let path = dir.join(format!("gated-exit-{code}.sh"));
+    let script = format!(
+        "#!/bin/sh\nexport PATH='{}'\nn=0\n\
+         while [ ! -e \"$2.release\" ]; do\n\
+         n=$((n + 1))\n[ \"$n\" -gt 1200 ] && exit 99\nsleep 0.05\ndone\nexit {code}\n",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    write_file(&path, script.as_bytes());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
 /// The name of the wipe image ([`JobImage::wipe`]); its ID is
 /// `image_id(WIPE_IMAGE)`.
 pub(crate) const WIPE_IMAGE: &str = "wipe";
@@ -1609,6 +1627,49 @@ impl WorkStack {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Lets the gated job of attempt `attempt` of `job_id` exit, once the
+    /// controller has recorded that attempt's lease `started` (the runner
+    /// has then read and verified its limits and answered the create).
+    ///
+    /// The job is one made by [`gated_exit_script`]: it waits for a file
+    /// named after its lease directory, which this creates for every
+    /// running container, and then exits. So the exit cannot fall before
+    /// the lease is started, however loaded the machine is, and the wait
+    /// here is for the store to show it, not a pause.
+    pub(crate) fn release_gated_attempt(&self, job_id: &str, attempt: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let store = Store::open_read_only(self.node.dirs.state.join("stratum.db"))
+                .expect("open store read-only");
+            let started = store
+                .leases_of_job(job_id)
+                .expect("leases_of_job")
+                .iter()
+                .any(|lease| {
+                    lease.attempt() == attempt
+                        && lease.state() == stratum_store::LeaseState::Started
+                });
+            if started {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "attempt {attempt} of {job_id} was not recorded started within {timeout:?}:\n{}",
+                self.all_logs()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let running: Vec<_> = self
+            .fake
+            .containers()
+            .into_iter()
+            .filter(|c| c["state"] == "running")
+            .collect();
+        assert_eq!(running.len(), 1, "one gated job is running: {running:?}");
+        let lease_dir = running[0]["lease_dir"].as_str().expect("a lease dir");
+        write_file(Path::new(&format!("{lease_dir}.release")), b"");
     }
 
     /// Sends one signed tenant request directly over `tenant.sock` with NIP-98

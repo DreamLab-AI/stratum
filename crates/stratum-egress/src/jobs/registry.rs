@@ -217,17 +217,36 @@ pub(crate) struct TunnelSlot {
 impl TunnelSlot {
     /// Why a tunnel's kill switch was thrown, for the refusal it is recorded
     /// and answered with before any 200: the lease left the view, the
-    /// destination is no longer listed, or else the address it connected to
-    /// no longer passes the LAN policy (the only other cause of a kill).
+    /// destination is no longer listed, or else, for a LAN tunnel only, the
+    /// address it connected to no longer passes the LAN policy.
+    ///
+    /// A kill comes from one of three places: the lease leaving the view
+    /// (its entry closed), a narrowing of the lease's list, or the LAN
+    /// policy judging a LAN tunnel's address again. So an external tunnel
+    /// whose entry is not closed was cut by a narrowing, and is
+    /// `not_listed` even when its destination was listed again before this
+    /// check; only a LAN tunnel can be `address_class`.
     pub(crate) fn kill_refusal(&self, destination: &(String, u16)) -> Refusal {
         let inner = self.entry.inner();
         if inner.closed {
             Refusal::LEASE_GONE
-        } else if !inner.destinations.contains(destination) && !inner.lan.contains(destination) {
+        } else if self.class == Class::External
+            || (!inner.destinations.contains(destination) && !inner.lan.contains(destination))
+        {
             Refusal::NOT_LISTED
         } else {
             Refusal::ADDRESS_CLASS
         }
+    }
+
+    /// Counts a refusal made after admission (resolution, class, connect,
+    /// a kill, the server name) for `destination`, on the entry this
+    /// tunnel was admitted under. When that entry left the view its final
+    /// figures were already taken, so nothing more is reported for it; a
+    /// later entry for the same lease (the lease listed again) is never
+    /// charged with this tunnel's refusal.
+    pub(crate) fn refuse(&self, destination: &(String, u16), reason: &'static str) {
+        self.entry.refuse(destination, reason);
     }
 }
 
@@ -598,19 +617,6 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             id,
             node: Arc::clone(&self.node_tunnels),
         })
-    }
-
-    /// Counts a refusal that happened after admission (resolution, class,
-    /// connect): the tunnel's slot is released by the caller.
-    pub(crate) fn refuse_after(
-        &self,
-        lease: &LeaseId,
-        destination: &(String, u16),
-        reason: &'static str,
-    ) {
-        if let Some(entry) = self.entry(lease) {
-            entry.refuse(destination, reason);
-        }
     }
 
     /// Tunnels open now, node-wide.

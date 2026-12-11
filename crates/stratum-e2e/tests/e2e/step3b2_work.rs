@@ -20,7 +20,9 @@
 //! - E3b.17 (routing): two members, one application, each result in its
 //!   own pod and nowhere else.
 //! - E3b.20: a period runs once; a manual run of it returns the same job.
-//! - E3b.19: a job that exits non-zero ends its attempt and backs off.
+//! - E3b.19: a job that exits non-zero ends its attempt and backs off;
+//!   one that exits before the runner reads its limits is counted
+//!   `limits_not_applied`.
 //! - E3b.6: the administrator sees every installation and its jobs, never
 //!   a result body, and cannot act on a member's installation.
 //! - E3b.30: no lease secret or signing key anywhere after a scenario.
@@ -30,7 +32,9 @@ use std::time::Duration;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::support::work::{image_id, probe_manifest, report_manifest, JobImage, Point, WorkStack};
+use crate::support::work::{
+    gated_exit_script, image_id, probe_manifest, report_manifest, JobImage, Point, WorkStack,
+};
 use crate::support::{eventually, exit, put_acl, root_acl, Tenant};
 
 /// The report's pause file (`stratum_report::report::PAUSE_FILE`), relative
@@ -377,16 +381,21 @@ fn e3b_20_a_period_runs_once_and_a_second_run_of_it_returns_the_same_job() {
 /// result ends its attempt with the exit code recorded and goes back to
 /// `pending`, not eligible again for 30 s; no second lease is claimed in
 /// the meantime. (The real clock makes the later attempts 30 s and 120 s
-/// away; the controller's tests drive them on a manual clock.)
+/// away; the controller's tests drive them on a manual clock.) The job
+/// is held until its lease is recorded started, so it is always the exit
+/// that ends the attempt (see the fast-exit test below for the other order).
 #[test]
 fn e3b_19_a_job_that_exits_non_zero_ends_its_attempt_and_backs_off() {
-    let stack = WorkStack::fresh_with(vec![JobImage::probe("exit3", &["exit-with", "3"])], &[]);
+    let scripts = tempfile::tempdir().expect("script dir");
+    let script = gated_exit_script(scripts.path(), 3);
+    let stack = WorkStack::fresh_with(vec![JobImage::stand_in("exit3", &script)], &[]);
     let app = stack.approve(&probe_manifest("exit3", &image_id("exit3")));
     let a = stack.member("a", b"a's input");
     let installation = installation_of(&stack.install(&a, &app, &[]));
 
     let created = stack.run_period(&a, &installation, 0);
     let job_id = created["job"].as_str().expect("job").to_owned();
+    stack.release_gated_attempt(&job_id, 1, JOB);
     let job = stack.wait_job(&a, &installation, 0, JOB, |job| {
         job["state"] == "pending" && job["attempts"] == 1
     });
@@ -411,6 +420,69 @@ fn e3b_19_a_job_that_exits_non_zero_ends_its_attempt_and_backs_off() {
         1,
         "one claim so far"
     );
+    assert_eq!(stack.audited("job.failed", &job_id), 0, "not final yet");
+}
+
+/// E3b.19, the runner's view of a fast exit: a job that has exited before
+/// the runner reads its limits (its start held at the engine until the
+/// probe is shown exited, so its cgroup scope is gone) has its attempt
+/// counted and its lease expired `limits_not_applied`, not ended: the
+/// runner cannot verify limits it can no longer read, and the contract
+/// fails that closed. The backoff tests hold their job until its lease is
+/// started, so they never meet this order; this test makes it happen.
+#[test]
+fn e3b_19_a_job_that_exits_before_its_limits_are_read_is_counted_limits_not_applied() {
+    let stack = WorkStack::fresh_with(vec![JobImage::probe("exit3", &["exit-with", "3"])], &[]);
+    let app = stack.approve(&probe_manifest("exit3", &image_id("exit3")));
+    let a = stack.member("a", b"a's input");
+    let installation = installation_of(&stack.install(&a, &app, &[]));
+
+    stack.hold_starts();
+    let created = stack.run_period(&a, &installation, 0);
+    let job_id = created["job"].as_str().expect("job").to_owned();
+    stack.wait_for(Point::Held("start_after"), JOB);
+    eventually("the probe exits while its start is held", JOB, || {
+        stack
+            .fake
+            .containers()
+            .iter()
+            .any(|c| c["state"] == "exited" && c["exit_code"] == 3)
+            .then_some(())
+    });
+    stack.fake.behaviour(&serde_json::json!({}));
+    assert_eq!(stack.fake.release(Some("start_after")), 1, "released");
+
+    let job = stack.wait_store_job(&installation, 0, JOB, |job| {
+        job.state() == stratum_store::JobState::Pending && job.attempts() == 1
+    });
+    let expired: Vec<_> = stack
+        .audit()
+        .into_iter()
+        .filter(|(action, detail)| {
+            action == "lease.expired" && detail.values().any(|v| v.contains(&job_id))
+        })
+        .collect();
+    assert_eq!(expired.len(), 1, "one expiry: {expired:?}");
+    let detail = &expired[0].1;
+    assert_eq!(
+        detail.get("cause").map(String::as_str),
+        Some("limits_not_applied"),
+        "{expired:?}"
+    );
+    assert_eq!(detail.get("counted").map(String::as_str), Some("true"));
+    assert_eq!(
+        detail.get("exit_code"),
+        None,
+        "no code is kept: {expired:?}"
+    );
+    assert_eq!(
+        job.outcome(),
+        Some(stratum_store::ResultKind::LimitsNotApplied),
+        "{job:?}"
+    );
+    assert_eq!(job.exit_code(), None, "no code is kept: {job:?}");
+    assert!(job.next_eligible_at().is_some(), "it backs off: {job:?}");
+    assert_eq!(stack.audited("lease.ended", &job_id), 0);
     assert_eq!(stack.audited("job.failed", &job_id), 0, "not final yet");
 }
 
@@ -629,8 +701,10 @@ fn e3b_20_a_scheduled_period_gets_one_job_when_it_ends_and_it_runs() {
 #[test]
 fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
     let t0 = crate::support::now_secs();
+    let scripts = tempfile::tempdir().expect("script dir");
+    let script = gated_exit_script(scripts.path(), 3);
     let stack = WorkStack::fresh_with_clock(
-        vec![JobImage::probe("exit3", &["exit-with", "3"])],
+        vec![JobImage::stand_in("exit3", &script)],
         &[],
         &t0.to_string(),
     );
@@ -644,7 +718,10 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
     let created = stack.run_period(&a, &installation, 0);
     let job_id = created["job"].as_str().expect("job").to_owned();
 
+    // Each attempt's job runs until its lease is recorded started, then
+    // exits 3: the exit is always what ends the attempt.
     // Attempt 1 -> pending with 30 s backoff.
+    stack.release_gated_attempt(&job_id, 1, JOB);
     let first = stack.wait_store_job(&installation, 0, JOB, |job| {
         job.state() == stratum_store::JobState::Pending && job.attempts() == 1
     });
@@ -658,6 +735,7 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
     // Advance past first backoff -> attempt 2 -> pending with 120 s backoff.
     let t1 = next1 + 1;
     stack.set_clock(&t1.to_string());
+    stack.release_gated_attempt(&job_id, 2, JOB);
     let second = stack.wait_store_job(&installation, 0, JOB, |job| {
         job.state() == stratum_store::JobState::Pending && job.attempts() == 2
     });
@@ -671,6 +749,7 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
     // Advance past second backoff -> attempt 3 -> failed.
     let t2 = next2 + 1;
     stack.set_clock(&t2.to_string());
+    stack.release_gated_attempt(&job_id, 3, JOB);
     let third = stack.wait_store_job(&installation, 0, JOB, |job| {
         job.state() == stratum_store::JobState::Failed && job.attempts() == 3
     });
