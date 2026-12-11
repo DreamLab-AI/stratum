@@ -44,7 +44,7 @@ Left out, with where it goes:
 | P6 | A profile with an unknown key or a malformed name is rejected before anything is written. | tests |
 | P7 | A registry-only deployment (no profile) behaves as before, and its earlier state file is migrated without losing ownership. | tests |
 | P8 | Each of the four harnesses starts and lists the projected servers after an attach. | host |
-| P9 | A workspace on a minimal profile shows none of another profile's features. | host |
+| P9 | A workspace on a minimal profile shows none of another profile's features. | host: passed at alpha.17, [record](../evidence/step-4b/alpha17-host-run.md) |
 
 ## Hub (`stratum-hub`)
 
@@ -57,7 +57,7 @@ Left out, with where it goes:
 | H5 | Closing a per-connection socket ends its child. Two connections get two processes. A connection over the configured limit is closed at once. | tests |
 | H6 | An oversized request is refused. Logs carry names, sizes and durations and no request or response content. | tests |
 | H7 | Only the configured uid can connect to a hub socket. | host: passed, [record](../evidence/step-4b/hub-host-run.md) |
-| H8 | From inside a workspace, every server the profile names answers a tool listing, and no projected entry points at a service outside the node's own hub and relay. | second half: **tests** (`h8_no_shipped_registry_entry_names_a_host_outside_the_node`, `cargo test -p stratum-runner`: every URL in the shipped registry is loopback, a Unix socket or a bare relay name; the one external entry, `context7`, was removed from `deploy/workhorse/mcp.json`). First half: host, passed; [record of the alpha.10 run](../evidence/step-4b/alpha10-host-run.md) found the external entry. Second half to be re-run on a host. |
+| H8 | From inside a workspace, every server the profile names answers a tool listing, and no projected entry points at a service outside the node's own hub and relay. | second half: **tests** (`h8_no_shipped_registry_entry_names_a_host_outside_the_node`, `cargo test -p stratum-runner`: every URL in the shipped registry is loopback, a Unix socket or a bare relay name; the one external entry, `context7`, was removed from `deploy/workhorse/mcp.json`). First half: host, passed; [record of the alpha.10 run](../evidence/step-4b/alpha10-host-run.md) found the external entry. At alpha.17 the host run failed the second half on the entry again ([record](../evidence/step-4b/alpha17-host-run.md)); the removal is in PR #15, after the tag, and has not been re-run on a host. |
 
 ## Floor tier (`stratum-runner`)
 
@@ -65,7 +65,7 @@ Left out, with where it goes:
 |---|---|---|
 | F1 | With a floor file set, every workspace container has it read-only at the managed-policy path and the neutral path; a job container has neither; nothing else about the container changes. | tests |
 | F2 | The runner refuses to start on a floor file that is missing, empty, over 64 KiB, not a regular file, or writable by group or others, and never prints its content. | tests |
-| F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host: mount and immutability shown, harness loading not checked, [record](../evidence/step-4b/alpha10-host-run.md) |
+| F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host: mount and immutability shown (alpha.10 and alpha.17), harness loading not checked, [record](../evidence/step-4b/alpha17-host-run.md) |
 
 ## Decline recorder (`stratum-floor`)
 
@@ -90,8 +90,8 @@ A record is kept in two places, both the member's own. The **spool** is a direct
 | D13 | The log holds times, keys, sizes and reasons, and none of the words. | tests |
 | D14 | The shipped workhorse profile projects the three hooks into Claude Code's settings, the ledger records them under the feature `floor-recorder`, and removing the feature from the profile removes exactly those three. The feature requires no service, so it is projected when the store is down. | tests |
 | D15 | In a real workspace, a session and a subagent that end on `DECLINED:` each leave a record that the member retrieves from their own `stratum-memory`, and the member sees the line at their next prompt. | host |
-| D16 | With the member's store forced to fail (case M8), the hook still exits 0, the record is in the spool, the next prompt says it is not stored, and `flush` stores it once the store answers again. | host |
-| D17 | Another member's workspace, and a job granted the same slot on a node that sets `--workspace-auth-root`, can read neither the spool nor the store. A slot handed to another member holds no spool. | host |
+| D16 | With the member's store forced to fail (case M8), the hook still exits 0, the record is in the spool, the next prompt says it is not stored, and `flush` stores it once the store answers again. | host: passed at alpha.17, [record](../evidence/step-4b/alpha17-host-run.md) |
+| D17 | Another member's workspace, and a job granted the same slot on a node that sets `--workspace-auth-root`, can read neither the spool nor the store. A slot handed to another member holds no spool. | host: spool, store and socket directory passed at alpha.17; the job half and the handed-on slot not run, [record](../evidence/step-4b/alpha17-host-run.md) |
 
 What the recorder does not do, stated so that nobody relies on it:
 
@@ -107,7 +107,7 @@ What the recorder does not do, stated so that nobody relies on it:
 |---|---|---|
 | S1 | With a member skill root set, each workspace container has its own slot's directory read-write at the member store path and the variable naming it; no other member's directory is mounted there; a job container has neither; nothing else about the container changes. | tests |
 | S2 | A member skill that takes a reviewed skill's name is refused by `add`, and one written into the store directly is hidden and reported: the reviewed skill is the one served. | tests |
-| S3 | In a real workspace, a skill added with `stratum-skills add` is found by `skills_search` there within a minute, and is still found after the workspace is restarted. | host: first half passed, restart not checked, [record](../evidence/step-4b/alpha10-host-run.md) |
+| S3 | In a real workspace, a skill added with `stratum-skills add` is found by `skills_search` there within a minute, and is still found after the workspace is restarted. | host: passed at alpha.17 (found, and found again after a worker restart), [record](../evidence/step-4b/alpha17-host-run.md) |
 | S4 | Where there is a member store, `check` judges member skills by the same probes as reviewed ones, and every skill in its JSON and Markdown reports carries its origin, decided by the store it was read from and never by what an index claims. A member skill that takes a reviewed skill's name is left out and listed as a clash. A member index that cannot be read is noted and the reviewed skills are still checked. | tests |
 | S5 | A member index entry that names a requirement which is not a plain name is left out and noted by every reader (`serve`, `check`, `project`), so nothing a member wrote reaches a probe or a report as anything but a plain name. | tests |
 | S6 | With no member store named, or nothing at the path named (an empty directory, as in a workspace image with nothing mounted there), `check` and `project` write what they wrote before: the same report keys, the same Markdown, and the same harness files, ledger and projection report, byte for byte. | tests |
@@ -116,7 +116,7 @@ What the recorder does not do, stated so that nobody relies on it:
 | S9 | `add` refuses when it would leave the member store larger than before and over a limit: 268,435,456 bytes of skill trees or 256 skills by default, set by `--member-max-bytes` and `--member-max-skills`, or by `STRATUM_SKILLS_MEMBER_MAX_BYTES` and `STRATUM_SKILLS_MEMBER_MAX_SKILLS` when the flag is absent. The refusal exits 3, names the limit, what the store holds and what it would hold, and writes no tree, link or index: a store that existed is byte for byte as it was. A limit that is not a number is an error (exit 1), never the default. | tests |
 | S10 | The store is measured under the lock `add` already holds: of two `add`s started together that each fit and do not fit together, exactly one succeeds. | tests |
 | S11 | Where there is a member store, `skills_list` and the `check` reports say what it holds (skills and bytes). Without one they carry no such field. | tests |
-| S12 | In a real workspace on a node with a member skill root: the attach-time `check` report lists an added skill as member-made; under a profile with `[skills] member = "link"` the skill is in each harness's skill folder after the next attach and the harness lists it; under the shipped profile it is in none; and an `add` past a lowered limit exits 3 and changes nothing. | host |
+| S12 | In a real workspace on a node with a member skill root: the attach-time `check` report lists an added skill as member-made; under a profile with `[skills] member = "link"` the skill is in each harness's skill folder after the next attach and the harness lists it; under the shipped profile it is in none; and an `add` past a lowered limit exits 3 and changes nothing. | host: link, shipped and limit passed at alpha.17; "the harness lists it" not run (no harness), [record](../evidence/step-4b/alpha17-host-run.md) |
 
 ## Shared memory
 
@@ -129,5 +129,5 @@ What the recorder does not do, stated so that nobody relies on it:
 | M5 | From inside a workspace, a key written by the governed server elsewhere is retrieved with its metadata intact. | host: value retrieved, metadata not inspected, [record](../evidence/step-4b/alpha10-host-run.md) |
 | M6 | A key written from the workspace through the hub is found by semantic search from the governed server's other clients. | host: passed, [record](../evidence/step-4b/alpha10-host-run.md) |
 | M7 | A write to a protected namespace from the workspace is refused. | host |
-| M8 | A forced store failure reaches the decline recorder as a failure. The recorder's half is D5 and D6 (tests) and D16 (host). | host |
+| M8 | A forced store failure reaches the decline recorder as a failure. The recorder's half is D5 and D6 (tests) and D16 (host). | host: passed at alpha.17, [record](../evidence/step-4b/alpha17-host-run.md) |
 | M9 | The workspace holds no database password and has no route to the database. | host: passed, [record](../evidence/step-4b/alpha10-host-run.md) |
