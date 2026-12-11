@@ -61,14 +61,32 @@ struct Cli {
     proxy_body_budget_bytes: u64,
 }
 
-async fn shutdown_signal() -> Result<()> {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing the SIGTERM handler")?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result.context("waiting for ctrl-c")?,
-        _ = term.recv() => {}
+/// SIGTERM and SIGINT, with their handlers already installed.
+///
+/// The handlers go in when this value is made, before the gate binds
+/// anything or logs `started`, so a stop at any later time is held until
+/// `wait` and leads to the graceful shutdown instead of killing the process
+/// by the signal's default action.
+struct StopSignals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn install() -> Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate()).context("installing the SIGTERM handler")?,
+            interrupt: signal(SignalKind::interrupt()).context("installing the SIGINT handler")?,
+        })
     }
-    Ok(())
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -87,11 +105,13 @@ fn run(cli: Cli) -> Result<()> {
         .build()
         .context("starting the async runtime")?;
     runtime.block_on(async move {
+        // Before anything is started or logged: see `StopSignals`.
+        let mut stop = StopSignals::install()?;
         let gate = stratum_gate::start(options)
             .await
             .context("stratum-gate refused to start")?;
         tracing::info!(addr = %gate.local_addr(), boot = gate.boot_id(), "started");
-        shutdown_signal().await?;
+        stop.wait().await;
         gate.shutdown().await;
         Ok(())
     })

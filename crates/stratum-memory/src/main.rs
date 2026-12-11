@@ -193,13 +193,42 @@ struct MemoryState {
     protected_namespaces: Vec<String>,
 }
 
+/// SIGTERM and SIGINT, with their handlers already installed when it is made.
+/// `main` makes it just before the first socket is bound, so a stop at any later
+/// time is held for the accept loop and never kills the process.
+struct StopSignals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    /// Cancel-safe, so the accept loop may select on it.
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
+}
+
 #[tokio::main]
+#[expect(
+    clippy::too_many_lines,
+    reason = "start-up reads in order: flags, signals, database, sockets, serve loop"
+)]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
-
     let args = Args::parse();
     let password = std::fs::read_to_string(&args.pg_password_file)?
         .trim()
@@ -260,6 +289,9 @@ async fn main() -> anyhow::Result<()> {
     let mode = parse_mode(&args.mode)?;
     let grant_mode = parse_mode(&args.grant_socket_mode)?;
 
+    // Just before the first bind, so the unbounded database connect above
+    // keeps the default action: a stop there ends the process at once.
+    let mut stop = StopSignals::install()?;
     let listener = bind_socket(&args.socket, mode)?;
     let grant_listener = args
         .grant_socket
@@ -285,7 +317,7 @@ async fn main() -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            () = stop.wait() => {
                 tracing::info!("shutting down stratum-memory");
                 break;
             }

@@ -153,6 +153,30 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+/// SIGTERM and SIGINT with their handlers installed; see `serve`.
+struct StopSignals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    /// Installs both handlers. Call it with the runtime entered.
+    fn install() -> anyhow::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate()).context("installing the SIGTERM handler")?,
+            interrupt: signal(SignalKind::interrupt()).context("installing the SIGINT handler")?,
+        })
+    }
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
+}
+
 fn serve(
     keys: &std::path::Path,
     secrets: &std::path::Path,
@@ -169,6 +193,17 @@ fn serve(
     for name in &listing.damaged {
         tracing::warn!(file = %name, "damaged keystore entry; it is not used");
     }
+    // The handlers go in before the first socket is bound or any line says the
+    // signer is serving: a stop at any later time is held until `wait`, so it
+    // always reaches `server.shutdown()` and the sockets are removed.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .context("building the signal runtime")?;
+    let mut stop = {
+        let _entered = runtime.enter();
+        StopSignals::install()?
+    };
     let admin_listener = bind_socket(admin).context("binding the administration socket")?;
     let app_listener = bind_socket(app).context("binding the application socket")?;
     let server =
@@ -179,18 +214,7 @@ fn serve(
         app_keys = listing.keys.len(),
         "signer serving"
     );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-        .context("building the signal runtime")?;
-    runtime.block_on(async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            _ = term.recv() => {}
-            result = tokio::signal::ctrl_c() => result?,
-        }
-        anyhow::Ok(())
-    })?;
+    runtime.block_on(stop.wait());
     tracing::info!("signer stopping");
     server.shutdown();
     Ok(())

@@ -316,6 +316,68 @@ fn sigterm_stops_the_signer_cleanly() {
     assert!(status.success(), "exit status {status}");
 }
 
+/// Kills and reaps its child when dropped, so a failed assertion in a test
+/// never leaves a signer running.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The stop-signal handlers are installed before the first socket is bound,
+/// so a SIGTERM sent the instant the socket file appears is held and the
+/// signer stops cleanly (exit status 0, not death by the signal), removing
+/// both of its sockets.
+#[test]
+fn sigterm_at_the_first_sign_of_a_socket_stops_the_signer_cleanly() {
+    for _ in 0..5 {
+        let dirs = dirs();
+        let mut child = Reaped(
+            Command::new(BIN)
+                .arg("serve")
+                .arg("--keys")
+                .arg(&dirs.keys)
+                .arg("--secrets")
+                .arg(&dirs.secrets)
+                .arg("--admin-socket")
+                .arg(&dirs.admin)
+                .arg("--app-socket")
+                .arg(&dirs.app)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn the signer"),
+        );
+        let pid =
+            rustix::process::Pid::from_raw(i32::try_from(child.0.id()).expect("pid")).expect("pid");
+        let started = Instant::now();
+        while !dirs.admin.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the signer did not bind"
+            );
+            std::thread::yield_now();
+        }
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("SIGTERM");
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("wait") {
+                break status;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "did not stop on SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "exit status {status}");
+        assert!(!dirs.admin.exists(), "the admin socket was left behind");
+        assert!(!dirs.app.exists(), "the application socket was left behind");
+    }
+}
+
 #[test]
 fn the_one_offs_set_recipients_and_move_a_keystore() {
     let dirs = dirs();

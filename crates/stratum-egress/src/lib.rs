@@ -4,9 +4,11 @@
 pub mod jobs;
 pub mod policy;
 pub mod proxy;
+pub mod stop;
 
 pub use policy::{default_allowlist, is_public_ip, Allowlist};
 pub use proxy::serve_unix;
+pub use stop::StopSignals;
 
 // `jobs` is the job egress service (Step 4f, slice 3); `proxy` and `policy`
 // are the workspace egress proxy of Step 4c, unchanged.

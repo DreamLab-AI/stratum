@@ -52,8 +52,11 @@ async fn main() -> Result<()> {
         }
         Command::Serve { config } => {
             let config = Config::load(&config).context("configuration")?;
+            // Before the sockets are bound: a stop at any later time is held until
+            // `wait`, so it reaches the graceful shutdown.
+            let mut stop = StopSignals::install()?;
             let gateway = Gateway::start(config).context("start")?;
-            wait_for_signal().await?;
+            stop.wait().await;
             tracing::info!("shutting down");
             gateway.shutdown().await;
             Ok(())
@@ -61,13 +64,25 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn wait_for_signal() -> Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
-    let mut int = signal(SignalKind::interrupt()).context("SIGINT handler")?;
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+/// SIGTERM and SIGINT, with their handlers already installed when it is made.
+struct StopSignals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn install() -> Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate()).context("SIGTERM handler")?,
+            interrupt: signal(SignalKind::interrupt()).context("SIGINT handler")?,
+        })
     }
-    Ok(())
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
 }

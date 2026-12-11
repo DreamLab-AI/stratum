@@ -1040,6 +1040,10 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     .with_workspace_extras(workspace_extras);
     let runner = settle_project_mounts(runner, project_mounts).await?;
     let runner = Arc::new(runner);
+    // Installed before the socket is bound and "runner serving" is logged, not
+    // when `serve` first polls the shutdown future: a stop at any time after
+    // this point is held and leads to the clean stop below.
+    let mut stop = StopSignals::install()?;
     let listener =
         bind_socket(&args.socket).with_context(|| format!("bind {}", args.socket.display()))?;
     tracing::info!(
@@ -1050,7 +1054,7 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         "runner serving"
     );
     let ours = SocketIdentity::of(&args.socket).context("identify the bound runner socket")?;
-    let served = serve(listener, runner, shutdown())
+    let served = serve(listener, runner, async move { stop.wait().await })
         .await
         .context("serve the runner socket");
     // A clean stop leaves no socket in the bridge, so the host's `undo` finds
@@ -1086,18 +1090,26 @@ fn log_project_mounts(mounts: &ProjectMounts) {
     }
 }
 
-async fn shutdown() {
-    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(term) => term,
-        Err(err) => {
-            tracing::warn!(error = %err, "no SIGTERM handler; stopping on SIGINT only");
-            let _ = tokio::signal::ctrl_c().await;
-            return;
+/// SIGTERM and SIGINT, with their handlers already installed when it is made.
+struct StopSignals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn install() -> anyhow::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate()).context("install the SIGTERM handler")?,
+            interrupt: signal(SignalKind::interrupt()).context("install the SIGINT handler")?,
+        })
+    }
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
         }
-    };
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
     }
 }
 

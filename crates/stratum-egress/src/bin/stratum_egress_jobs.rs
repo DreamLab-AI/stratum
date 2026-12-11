@@ -39,6 +39,9 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    // Before any socket is made: a stop at any later time is held for the
+    // select below instead of killing the process by default action.
+    let mut stop = stratum_egress::StopSignals::install()?;
     let boot = BootId::generate().map_err(|err| anyhow::anyhow!("no boot identifier: {err}"))?;
     let egress = Egress::new(SystemResolver, TcpConnector, Limits::default());
     let sockets = Arc::new(Sockets::new(&args.bridge));
@@ -50,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
     };
     tokio::select! {
         () = run_poller(config, egress, Arc::clone(&sockets)) => {}
-        _ = tokio::signal::ctrl_c() => {
+        () = stop.wait() => {
             tracing::info!("shutting down stratum-egress-jobs");
         }
     }

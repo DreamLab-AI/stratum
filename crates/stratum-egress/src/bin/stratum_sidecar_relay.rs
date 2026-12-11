@@ -181,6 +181,9 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    // Before the first socket is bound: a stop at any later time is held until
+    // the wait below, so it never leaves the socket files behind.
+    let mut stop = stratum_egress::StopSignals::install()?;
     fs::create_dir_all(&config.socket_dir)
         .with_context(|| format!("create {}", config.socket_dir.display()))?;
     fs::set_permissions(&config.socket_dir, fs::Permissions::from_mode(0o755))?;
@@ -224,7 +227,7 @@ async fn main() -> Result<()> {
             }
         }));
     }
-    tokio::signal::ctrl_c().await?;
+    stop.wait().await;
     for sc in &config.sidecar {
         let _ = fs::remove_file(sc.socket(&config.socket_dir));
     }
