@@ -115,6 +115,7 @@ struct FakeState {
     data_root: Option<String>,
     refusing: Refusing,
     spoilt: Vec<ContainerId>,
+    missing_sources: Vec<String>,
 }
 
 /// The calls the fake daemon refuses, as a daemon in trouble would.
@@ -165,6 +166,7 @@ impl FakeBackend {
                 data_root: Some(Self::DATA_ROOT.to_owned()),
                 refusing: Refusing::default(),
                 spoilt: Vec::new(),
+                missing_sources: Vec::new(),
             })),
         }
     }
@@ -186,6 +188,12 @@ impl FakeBackend {
     /// Undoes [`FakeBackend::refuse_removals`].
     pub fn allow_removals(&self) {
         self.lock().refusing.removals = false;
+    }
+
+    /// Makes every later create whose spec binds `source` fail as a daemon
+    /// does for a host path that does not exist.
+    pub fn lack_host_path(&self, source: &str) {
+        self.lock().missing_sources.push(source.to_owned());
     }
 
     /// Makes every later `kill` fail and leave the container running, as
@@ -444,6 +452,15 @@ impl RuntimeBackend for FakeBackend {
             tokio::time::sleep(delay).await;
         }
         let mut guard = self.lock();
+        if let Some(source) = spec
+            .mounts
+            .iter()
+            .find(|m| guard.missing_sources.contains(&m.source))
+        {
+            return Err(BackendError::MountSourceMissing {
+                host_path: source.source.clone(),
+            });
+        }
         if !guard.images.contains_key(spec.image.as_str()) {
             return Err(BackendError::Refused { status: 404 });
         }

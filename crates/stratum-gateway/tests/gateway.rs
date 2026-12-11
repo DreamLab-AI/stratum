@@ -13,6 +13,7 @@ use common::{
     Now, ALICE, BOB, BODY_MARK, KEY_MARK,
 };
 use serde_json::{json, Value};
+use stratum_gateway::{LockError, StartError};
 
 /// A local `OpenAI`-style route named `house` offering `house-model`.
 fn house(fake: &Fake, extra: &str) -> String {
@@ -1753,6 +1754,10 @@ async fn g40_a_second_gateway_is_refused_and_the_first_keeps_its_sockets() {
         .collect();
 
     let refused = try_start(dir.path(), &body, &now).expect_err("the first is serving");
+    assert!(
+        matches!(refused, StartError::Lock(LockError::AlreadyServed(_))),
+        "{refused:?}"
+    );
     assert!(refused.to_string().contains("already served"), "{refused}");
 
     for (who, inode) in [ALICE, BOB].iter().zip(inodes) {
@@ -1792,7 +1797,10 @@ async fn g40_a_socket_that_cannot_be_connected_to_is_not_stale_while_the_lock_is
     let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(&path).unwrap());
 
     let refused = try_start(dir.path(), &body, &now).expect_err("the lock is held");
-    assert!(refused.to_string().contains("already served"), "{refused}");
+    assert!(
+        matches!(refused, StartError::Lock(LockError::AlreadyServed(_))),
+        "{refused:?}"
+    );
     let after = std::fs::symlink_metadata(&path).expect("not unlinked");
     assert_eq!(std::os::unix::fs::MetadataExt::ino(&after), inode);
 

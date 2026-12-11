@@ -187,6 +187,28 @@ fn category(err: &BollardError) -> BackendError {
     }
 }
 
+/// The spec's bind source a create refusal says does not exist, if it says
+/// so: status 400, the daemon's "bind source path does not exist" wording,
+/// and a source the spec itself holds. The daemon's text is only matched,
+/// never kept or passed on. Written from the daemon's documented wording; not
+/// yet run against a live daemon.
+fn missing_mount_source(err: &BollardError, spec: &ContainerSpec) -> Option<String> {
+    let BollardError::DockerResponseServerError {
+        status_code: 400,
+        message,
+    } = err
+    else {
+        return None;
+    };
+    if !message.contains("bind source path does not exist") {
+        return None;
+    }
+    spec.mounts
+        .iter()
+        .find(|mount| message.contains(mount.source.as_str()))
+        .map(|mount| mount.source.clone())
+}
+
 /// `true` for a daemon refusal with one of `statuses`.
 fn refused_with(err: &BollardError, statuses: &[u16]) -> bool {
     matches!(err, BollardError::DockerResponseServerError { status_code, .. } if statuses.contains(status_code))
@@ -439,7 +461,12 @@ impl RuntimeBackend for DockerBackend {
             .docker
             .create_container(Some(options), create_body(spec))
             .await
-            .map_err(|e| category(&e))?;
+            .map_err(|e| {
+                missing_mount_source(&e, spec).map_or_else(
+                    || category(&e),
+                    |host_path| BackendError::MountSourceMissing { host_path },
+                )
+            })?;
         let id = ContainerId::parse(&created.id).ok_or(BackendError::Malformed)?;
         Ok(ContainerHandle { id })
     }
@@ -656,6 +683,30 @@ impl RuntimeBackend for DockerBackend {
 mod tests {
     use super::*;
     use crate::backend::{BindMount, BindOptions, SpecEnv};
+
+    #[test]
+    fn a_missing_bind_source_is_named_only_from_the_specs_own_mounts() {
+        let spec = spec();
+        let refusal = |status_code, message: &str| BollardError::DockerResponseServerError {
+            status_code,
+            message: message.to_owned(),
+        };
+        let said = "invalid mount config for type \"bind\": bind source path does not exist: /bridge/lease";
+        assert_eq!(
+            missing_mount_source(&refusal(400, said), &spec).as_deref(),
+            Some("/bridge/lease")
+        );
+        // Another status, other wording, or a path the spec does not hold.
+        assert_eq!(missing_mount_source(&refusal(500, said), &spec), None);
+        assert_eq!(missing_mount_source(&refusal(400, "bad"), &spec), None);
+        assert_eq!(
+            missing_mount_source(
+                &refusal(400, "bind source path does not exist: /elsewhere"),
+                &spec
+            ),
+            None
+        );
+    }
 
     fn spec() -> ContainerSpec {
         ContainerSpec {

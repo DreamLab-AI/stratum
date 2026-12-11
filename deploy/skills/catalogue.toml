@@ -534,20 +534,19 @@ notes = "Talks to ComfyUI over HTTP via scripts/comfy_client.py (requests). The 
 
 [[skill]]
 name = "context7"
-action = "keep"
+action = "drop"
 merge_into = ""
 class = "toolchain"
-tier0 = true
+tier0 = false
 commands = []
 python = []
-node = ["@upstash/context7-mcp"]
+node = []
 sidecars = []
 mcp = []
 credentials = []
 egress_hosts = []
 rewrites = []
-notes = "Runs the Context7 MCP via npx; the API key only raises rate limits, so it is optional."
-override = "no hosted endpoint: the shipped MCP registry names no server outside the node, so the Context7 MCP is not registered"
+notes = "Runs the Context7 MCP via npx or the hosted endpoint; both need a service outside the node, which the shipped registry does not name."
 
 [[skill]]
 name = "cost-estimation"
@@ -594,7 +593,7 @@ node = []
 sidecars = []
 mcp = []
 credentials = []
-egress_hosts = ["mcp.context7.com", "gitmcp.io"]
+egress_hosts = ["gitmcp.io"]
 rewrites = ["Replace `claude mcp add ...` registration lines with harness-neutral MCP registration (or drop the three MCP options and keep only the pattern reference)", "Remove the daisyUI Blueprint option (needs a paid LICENSE/EMAIL/FIGMA key)", "Remove the Codex ~/.codex/config.toml note"]
 notes = "Reference prose plus optional doc MCPs (context7, gitmcp); the useful part works with no MCP. daisyui is installed per project with npm, not globally."
 
