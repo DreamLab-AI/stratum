@@ -253,6 +253,7 @@ fn key_and_consent(
                 grant_sha256: combine(&rows),
                 request: b"{}".to_vec(),
                 event: b"{}".to_vec(),
+                egress_terms_sha256: None,
             },
             &[],
             combine,

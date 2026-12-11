@@ -606,12 +606,13 @@ impl Store {
         &mut self,
         mutation: &Mutation,
         id: &str,
-        external: bool,
+        approval: stratum_node_core::EgressApproval,
         respond: F,
-    ) -> Result<Outcome<bool>, ApplicationError>
+    ) -> Result<Outcome<stratum_node_core::EgressApproval>, ApplicationError>
     where
-        F: FnOnce(bool) -> StoredResponse,
+        F: FnOnce(stratum_node_core::EgressApproval) -> StoredResponse,
     {
+        let external = approval.external;
         let tx = self.write()?;
         let bound = bound(mutation, Some(id));
         if let ReplayCheck::Replayed(stored) =
@@ -650,11 +651,11 @@ impl Store {
                 &detail,
             )?;
         }
-        let response = respond(external);
+        let response = respond(approval);
         mutation::record(&tx, &bound, action::APPLICATION_EGRESS_CHANGED, &response)?;
         tx.commit()?;
         Ok(Outcome::Fresh {
-            value: external,
+            value: approval,
             response,
         })
     }

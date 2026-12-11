@@ -33,10 +33,9 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use stratum_node_core::{
-    ApplicationActionRequest, ApplicationEgressRequest, ApplicationEgressResponse, EgressApproval,
-    ApplicationList, ApplicationStateResponse, ApproveApplicationRequest,
-    ApproveApplicationResponse, DidNostr, ErrorCode, InstallationList, OperationId, UnixTime,
-    ValidManifest,
+    ApplicationActionRequest, ApplicationEgressRequest, ApplicationEgressResponse, ApplicationList,
+    ApplicationStateResponse, ApproveApplicationRequest, ApproveApplicationResponse, DidNostr,
+    EgressApproval, ErrorCode, InstallationList, OperationId, UnixTime, ValidManifest,
 };
 use stratum_store as store;
 use stratum_store::{action, ApplicationError, Mutation, Outcome, StoredResponse};
@@ -176,7 +175,9 @@ fn approve(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             ));
         }
     }
-    let approve_external = request.egress_approval.is_some_and(|approval| approval.external);
+    let approve_external = request
+        .egress_approval
+        .is_some_and(|approval| approval.external);
     if approve_external && manifest.egress.is_none() {
         return Err(Refusal::from(ApiError::bad_request(
             "egress_approval.external is set, and the manifest declares no egress.external list",
@@ -297,29 +298,31 @@ fn disable(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
 fn set_egress(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = application_in_path(ctx, "/egress")?;
     let mut core = app.core();
-    let (mutation, request) = match admin_post::<ApplicationEgressRequest>(
-        app,
-        &core.store,
-        ctx,
-        now,
-        |r| (r.node, r.operation_id.clone()),
-    )? {
-        Ok(parts) => parts,
-        Err(stored) => return Ok(from_stored(stored)),
-    };
+    let (mutation, request) =
+        match admin_post::<ApplicationEgressRequest>(app, &core.store, ctx, now, |r| {
+            (r.node, r.operation_id.clone())
+        })? {
+            Ok(parts) => parts,
+            Err(stored) => return Ok(from_stored(stored)),
+        };
     let outcome = core
         .store
-        .set_application_egress(&mutation, &id, request.external, |external| {
-            stored_json(
-                StatusCode::OK,
-                &ApplicationEgressResponse {
-                    egress_approval: EgressApproval { external },
-                },
-            )
-        })
+        .set_application_egress(
+            &mutation,
+            &id,
+            EgressApproval {
+                external: request.external,
+            },
+            |egress_approval| {
+                stored_json(
+                    StatusCode::OK,
+                    &ApplicationEgressResponse { egress_approval },
+                )
+            },
+        )
         .map_err(application_error)?;
     if let Outcome::Fresh { value, .. } = &outcome {
-        tracing::info!(application = %id, external = *value, "egress approval set");
+        tracing::info!(application = %id, external = value.external, "egress approval set");
     }
     Ok(from_stored(outcome.into_response()))
 }

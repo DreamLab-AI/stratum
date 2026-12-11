@@ -1,0 +1,352 @@
+//! One `CONNECT`: parsing, the order of the checks, the connection and the
+//! counted copy.
+
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use stratum_work_wire::lease::LeaseId;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use tokio::time::{timeout, Instant};
+
+use super::registry::{Egress, LeaseEntry, Refusal, TunnelSlot};
+use crate::policy::is_public_ip;
+
+const MAX_HEAD_BYTES: usize = 8192;
+const CHUNK: usize = 16 * 1024;
+
+/// Resolves a name to addresses. The binary uses [`SystemResolver`]; tests
+/// use a fake of their own.
+pub trait Resolver: Send + Sync + 'static {
+    /// Resolves `host` once; the answer is every address the name has.
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Send;
+}
+
+/// Opens a connection to an address that has been classified. The binary
+/// uses [`TcpConnector`]; tests use a fake of their own.
+pub trait Connector: Send + Sync + 'static {
+    /// The connection.
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    /// Connects to `addr`.
+    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+}
+
+/// The operating system's resolver.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemResolver;
+
+impl Resolver for SystemResolver {
+    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+        Ok(tokio::net::lookup_host((host, port))
+            .await?
+            .map(|addr| addr.ip())
+            .collect())
+    }
+}
+
+/// A plain TCP connection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TcpConnector;
+
+impl Connector for TcpConnector {
+    type Stream = TcpStream;
+
+    async fn connect(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        TcpStream::connect(addr).await
+    }
+}
+
+/// The destination as the report records it: a host in the grammar the
+/// controller accepts, else the bucket the report uses for the rest.
+fn recorded(host: &str, port: u16) -> (String, u16) {
+    let clean = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    if clean && port != 0 {
+        (host.to_owned(), port)
+    } else {
+        ("-".to_owned(), 1)
+    }
+}
+
+/// Splits `host:port` at the last colon; the port is 1 to 65535. An IPv6
+/// literal in brackets is returned without them and is refused later as a
+/// literal.
+fn parse_authority(target: &str) -> Option<(String, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    let port: u16 = port.parse().ok().filter(|port| *port != 0)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<String> {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return String::from_utf8(buf[..pos].to_vec())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"));
+        }
+        if buf.len() >= MAX_HEAD_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn answer<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, text: &str) {
+    let phrase = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let body = format!("{text}\n");
+    let head = format!(
+        "HTTP/1.1 {status} {phrase}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+impl<R: Resolver, C: Connector> Egress<R, C> {
+    /// Serves one connection made to `lease`'s socket: reads its `CONNECT`
+    /// and either refuses it with a status or tunnels it.
+    pub async fn serve_connection<S>(&self, lease: LeaseId, mut client: S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let Ok(Ok(head)) = timeout(self.limits.handshake, read_head(&mut client)).await else {
+            return;
+        };
+        let request = head.lines().next().unwrap_or_default();
+        let mut parts = request.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        if !method.eq_ignore_ascii_case("CONNECT") {
+            answer(&mut client, 405, "only CONNECT is served").await;
+            return;
+        }
+        let Some(destination) = parse_authority(target) else {
+            answer(&mut client, 400, "the target is not host:port").await;
+            return;
+        };
+        let record_as = recorded(&destination.0, destination.1);
+        let slot = match self.admit(&lease, &destination, &record_as) {
+            Ok(slot) => slot,
+            Err(refusal) => {
+                answer(&mut client, refusal.status, refusal.reason).await;
+                return;
+            }
+        };
+        // Past the allowlist and the limits: only now is the name resolved.
+        let addrs = match timeout(
+            self.limits.connect,
+            self.resolver.resolve(&destination.0, destination.1),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) if !addrs.is_empty() => addrs,
+            _ => {
+                return self
+                    .refuse_and_answer(&lease, &destination, &mut client, Refusal::RESOLVE)
+                    .await
+            }
+        };
+        // Every address is classified; one that is not public refuses the
+        // whole answer.
+        if addrs.iter().any(|ip| !is_public_ip(*ip)) {
+            return self
+                .refuse_and_answer(&lease, &destination, &mut client, Refusal::ADDRESS_CLASS)
+                .await;
+        }
+        let mut upstream = None;
+        for ip in addrs {
+            let addr = SocketAddr::new(ip, destination.1);
+            if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
+            {
+                upstream = Some(stream);
+                break;
+            }
+        }
+        let Some(upstream) = upstream else {
+            return self
+                .refuse_and_answer(&lease, &destination, &mut client, Refusal::CONNECT)
+                .await;
+        };
+        if client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = client.flush().await;
+        self.copy(slot, &destination, client, upstream).await;
+    }
+
+    async fn refuse_and_answer<S: AsyncWrite + Unpin>(
+        &self,
+        lease: &LeaseId,
+        destination: &(String, u16),
+        client: &mut S,
+        refusal: Refusal,
+    ) {
+        self.refuse_after(
+            lease,
+            &recorded(&destination.0, destination.1),
+            refusal.reason,
+        );
+        answer(client, refusal.status, refusal.reason).await;
+    }
+
+    /// The counted copy: both directions, the byte cap, the idle limit,
+    /// the lease's deadline and the kill switch. Ends when both directions
+    /// are done or any of them fails.
+    async fn copy<S, U>(
+        &self,
+        mut slot: TunnelSlot,
+        destination: &(String, u16),
+        client: S,
+        upstream: U,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        U: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let idle = self.limits.idle;
+        let touched = AtomicU64::new(0);
+        let started = Instant::now();
+        let (client_r, client_w) = tokio::io::split(client);
+        let (upstream_r, upstream_w) = tokio::io::split(upstream);
+        let entry = Arc::clone(&slot.entry);
+        let up = pump(
+            client_r,
+            upstream_w,
+            &entry,
+            destination,
+            Direction::Up,
+            idle,
+            &touched,
+            started,
+        );
+        let down = pump(
+            upstream_r,
+            client_w,
+            &entry,
+            destination,
+            Direction::Down,
+            idle,
+            &touched,
+            started,
+        );
+        let both = async { tokio::try_join!(up, down) };
+        tokio::select! {
+            _ = both => {}
+            _ = slot.kill.wait_for(|killed| *killed) => {}
+            () = tokio::time::sleep_until(slot.expires) => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Up,
+    Down,
+}
+
+/// Why a direction stopped early.
+#[derive(Debug)]
+enum Stop {
+    Io,
+    Cap,
+    Idle,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one direction of one tunnel: its two ends, its counters and its limits"
+)]
+async fn pump<R, W>(
+    mut reader: R,
+    mut writer: W,
+    entry: &LeaseEntry,
+    destination: &(String, u16),
+    direction: Direction,
+    idle: Duration,
+    touched: &AtomicU64,
+    started: Instant,
+) -> Result<(), Stop>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = match timeout(idle, reader.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => return Err(Stop::Io),
+            Err(_) => {
+                // This direction was quiet for the idle limit; the tunnel
+                // is idle only if the other one was too.
+                let last = started + Duration::from_millis(touched.load(Ordering::SeqCst));
+                if Instant::now().saturating_duration_since(last) >= idle {
+                    return Err(Stop::Idle);
+                }
+                continue;
+            }
+        };
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(());
+        }
+        touched.store(
+            u64::try_from(
+                Instant::now()
+                    .saturating_duration_since(started)
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+        let wanted = u64::try_from(n).unwrap_or(u64::MAX);
+        let allowed = usize::try_from(entry.reserve(wanted)).unwrap_or(0);
+        if allowed == 0 {
+            return Err(Stop::Cap);
+        }
+        match timeout(idle, writer.write_all(&buf[..allowed])).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(Stop::Io),
+            Err(_) => return Err(Stop::Idle),
+        }
+        let carried = u64::try_from(allowed).unwrap_or(u64::MAX);
+        match direction {
+            Direction::Up => entry.count(destination, carried, 0),
+            Direction::Down => entry.count(destination, 0, carried),
+        }
+        if allowed < n {
+            return Err(Stop::Cap);
+        }
+    }
+}

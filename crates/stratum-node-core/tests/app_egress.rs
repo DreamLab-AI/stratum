@@ -34,6 +34,10 @@ fn refused(manifest: &Value) -> (ManifestRule, String) {
     (err.rule(), err.field().to_owned())
 }
 
+fn none() -> Vec<EgressDestination> {
+    Vec::new()
+}
+
 fn dest(host: &str, port: u16) -> EgressDestination {
     EgressDestination::new(host, port).expect("a valid destination")
 }
@@ -45,7 +49,7 @@ fn sj80_a_manifest_may_declare_up_to_eight_exact_destinations_and_round_trips() 
             {"host": "api.example.org", "port": 443},
             {"host": "files.example.org", "port": 8443}
         ],
-        "max_bytes": 1048576
+        "max_bytes": 1_048_576
     });
     let valid =
         ValidManifest::from_value(&with_egress(&egress), &JobCeilings::DEFAULT).expect("valid");
@@ -247,12 +251,7 @@ fn sj81_the_terms_hash_is_order_independent_and_covers_every_part() {
             vec![d1.clone(), dest("b.example.org", 8443)],
             secrets.clone(),
         ),
-        EgressTerms::new(
-            i,
-            a,
-            vec![d1.clone(), dest("c.example.org", 443)],
-            secrets.clone(),
-        ),
+        EgressTerms::new(i, a, vec![d1.clone(), dest("c.example.org", 443)], secrets),
         EgressTerms::new(i, a, vec![d1, d2], vec!["token".to_owned()]),
     ];
     for other in changed {
@@ -322,21 +321,24 @@ fn sj85_what_is_in_force_is_never_wider_than_any_one_of_the_four() {
     let off = EgressApproval::default();
 
     // The approval, the node's switch and the manifest each close it.
-    assert!(egress_offered(Some(&manifest), off, true).is_empty());
-    assert!(egress_offered(Some(&manifest), on, false).is_empty());
-    assert!(egress_offered(None, on, true).is_empty());
+    assert_eq!(egress_offered(Some(&manifest), off, on), none());
+    assert_eq!(egress_offered(Some(&manifest), on, off), none());
+    assert_eq!(egress_offered(None, on, on), none());
     assert_eq!(
-        egress_offered(Some(&manifest), on, true),
+        egress_offered(Some(&manifest), on, on),
         vec![a.clone(), b.clone()]
     );
 
     // The consent narrows, and never widens: a destination the member did
     // not consent to is not in force whatever is offered, and one that is
     // no longer offered is not in force whatever was consented.
-    let offered = egress_offered(Some(&manifest), on, true);
-    assert_eq!(egress_in_force(&offered, &[a.clone()]), vec![a.clone()]);
-    assert!(egress_in_force(&offered, &[c.clone()]).is_empty());
-    assert!(egress_in_force(&[], &[a.clone(), b.clone()]).is_empty());
+    let offered = egress_offered(Some(&manifest), on, on);
+    assert_eq!(
+        egress_in_force(&offered, std::slice::from_ref(&a)),
+        vec![a.clone()]
+    );
+    assert_eq!(egress_in_force(&offered, std::slice::from_ref(&c)), none());
+    assert_eq!(egress_in_force(&[], &[a.clone(), b.clone()]), none());
     assert_eq!(
         egress_in_force(&offered, &[a.clone(), b.clone(), c]),
         vec![a, b],

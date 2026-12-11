@@ -937,7 +937,7 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         event: signature_event(ctx),
     };
     let presented = consent.grant_sha256;
-    let node_offers = crate::egress::offers_egress(core.runtime.running.config(), app.egress());
+    let node_offers = crate::egress::node_egress(core.runtime.running.config(), app.egress());
     let installation_wire = convert::installation_id(&id)?;
     let application_wire = convert::application_id(installation.application_id())?;
     let outcome = core
@@ -948,31 +948,7 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             &consent,
             &slot_names,
             |rows| convert::consent_combine(rows, &presented),
-            |inputs| {
-                // The node's own computation, from the rows the store read
-                // in this transaction, the running configuration and the
-                // tracker: never from the request.
-                let manifest = convert::manifest(&inputs.manifest_json).ok();
-                let terms = manifest.map(|manifest| {
-                    crate::egress::terms_from(
-                        &manifest,
-                        inputs.approved_external,
-                        node_offers,
-                        installation_wire,
-                        application_wire,
-                    )
-                });
-                match terms {
-                    Some(terms) => store::EgressOffer {
-                        destinations: terms.destinations().to_vec(),
-                        secrets: terms.secrets().to_vec(),
-                        terms_sha256: *terms.sha256().as_bytes(),
-                    },
-                    // A manifest that does not read offers nothing; the
-                    // consent then carries no egress.
-                    None => store::EgressOffer::none(),
-                }
-            },
+            |inputs| egress::offer(inputs, node_offers, installation_wire, application_wire),
             |consented| match consented.installation.state().to_wire() {
                 Ok(state) => stored_json(
                     StatusCode::OK,

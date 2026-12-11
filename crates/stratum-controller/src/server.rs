@@ -997,6 +997,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     }
     let (shutdown, _) = watch::channel(false);
     let (runner, proxy_view) = work_state(&options)?;
+    let egress = egress_tracker(&options);
     let (pods, sockets) = pod_setup
         .map(|setup| assemble_pods(setup, &options))
         .transpose()?
@@ -1020,13 +1021,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         runner,
         owners: OwnerLocks::new(stratum_work_wire::lease::MonoNanos::now()),
         proxy_view,
-        egress: crate::egress::EgressTracker::new(
-            options
-                .pods
-                .as_ref()
-                .and_then(PodOptions::work)
-                .is_some_and(|work| work.egress_socket_dir.is_some()),
-        ),
+        egress,
         work: WorkHandles::default(),
         work_state: Arc::default(),
         enforce_state: Arc::default(),
@@ -1129,6 +1124,21 @@ fn work_state(options: &ServeOptions) -> Result<(Option<RunnerHandle>, ProxyView
         ))
     })?;
     Ok((runner, ProxyView::new(epoch, options.clock.monotonic())))
+}
+
+/// The egress service's tracker: with a service when the node has an egress
+/// socket directory, without otherwise (the node then offers no egress).
+fn egress_tracker(options: &ServeOptions) -> crate::egress::EgressTracker {
+    let has_service = options
+        .pods
+        .as_ref()
+        .and_then(PodOptions::work)
+        .is_some_and(|work| work.egress_socket_dir.is_some());
+    if has_service {
+        crate::egress::EgressTracker::with_service()
+    } else {
+        crate::egress::EgressTracker::without_service()
+    }
 }
 
 /// Starts every background task: the pod sockets and tasks on a node with
@@ -1389,7 +1399,10 @@ fn prepare_pods(
 /// bound: its own directory, refused when it is, holds or lies inside any
 /// of `private`, which here also includes the proxy socket directory, so
 /// that neither service's mount reaches the other's socket.
-fn bind_egress_socket(dir: &Path, private: &[&Path]) -> Result<tokio::net::UnixListener, BootError> {
+fn bind_egress_socket(
+    dir: &Path,
+    private: &[&Path],
+) -> Result<tokio::net::UnixListener, BootError> {
     crate::fsutil::create_dir_all(dir).map_err(BootError::Socket)?;
     let shared = std::fs::canonicalize(dir).map_err(BootError::Socket)?;
     for other in private {

@@ -38,7 +38,7 @@ pub const MAX_REFUSALS_PER_LEASE: usize = 9;
 
 /// The most usage rows audited in one call, so that no one transaction is
 /// unbounded.
-const AUDIT_BATCH: usize = 200;
+const AUDIT_BATCH: i64 = 200;
 
 /// Seconds in a UTC day.
 pub const SECS_PER_DAY: u64 = 86_400;
@@ -393,15 +393,26 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if held.is_none() && !room_for(&tx, &row.lease, row.reason.is_empty())? {
+            if held.is_none()
+                && !room_for(
+                    &tx,
+                    &row.lease,
+                    if row.reason.is_empty() {
+                        RowKind::Used
+                    } else {
+                        RowKind::Refused
+                    },
+                )?
+            {
                 done.left_out += 1;
                 continue;
             }
             let (held_up, held_down) = held.unwrap_or((0, 0));
             let up = sql_u64(row.bytes_up);
             let down = sql_u64(row.bytes_down);
-            let grown = up.saturating_sub(held_up).max(0) as u64
-                + down.saturating_sub(held_down).max(0) as u64;
+            let grown = u64::try_from(up.saturating_sub(held_up).max(0))
+                .unwrap_or(0)
+                .saturating_add(u64::try_from(down.saturating_sub(held_down).max(0)).unwrap_or(0));
             tx.execute(
                 "INSERT INTO egress_usage (lease_id, host, port, reason, tunnels, bytes_up, \
                  bytes_down) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
@@ -436,9 +447,18 @@ impl Store {
     }
 }
 
+/// The two kinds of usage row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    /// Bytes carried to a destination.
+    Used,
+    /// A refusal.
+    Refused,
+}
+
 /// Whether a lease may take one more distinct row of the kind.
-fn room_for(conn: &Connection, lease: &str, used: bool) -> Result<bool, DatabaseError> {
-    let (count, limit): (i64, usize) = if used {
+fn room_for(conn: &Connection, lease: &str, kind: RowKind) -> Result<bool, DatabaseError> {
+    let (count, limit): (i64, usize) = if kind == RowKind::Used {
         (
             conn.query_row(
                 "SELECT count(*) FROM egress_usage WHERE lease_id = ?1 AND reason = ''",
@@ -470,7 +490,7 @@ fn audit_ended(conn: &Connection, now: UnixTime) -> Result<usize, DatabaseError>
          ORDER BY u.lease_id, u.host, u.port, u.reason LIMIT ?1",
     )?;
     let rows = stmt
-        .query_map([AUDIT_BATCH as i64], |r| {
+        .query_map([AUDIT_BATCH], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

@@ -641,13 +641,20 @@ async fn sj95_a_create_with_egress_mounts_the_leases_egress_directory_read_only(
     assert_eq!(specs.len(), 2);
     let (with, without) = (&specs[0], &specs[1]);
 
-    assert_eq!(with.mounts.len(), 2, "the lease directory and the egress one");
+    assert_eq!(
+        with.mounts.len(),
+        2,
+        "the lease directory and the egress one"
+    );
     let egress = with
         .mounts
         .iter()
         .find(|mount| mount.target == "/run/stratum-egress")
         .expect("the egress mount");
-    assert_eq!(egress.source, format!("{EGRESS_BRIDGE}/{}", "01".repeat(16)));
+    assert_eq!(
+        egress.source,
+        format!("{EGRESS_BRIDGE}/{}", "01".repeat(16))
+    );
     assert!(egress.read_only, "read-only");
     assert_eq!(
         with.mounts
@@ -669,7 +676,10 @@ async fn sj95_a_create_with_egress_mounts_the_leases_egress_directory_read_only(
         .iter()
         .all(|mount| !mount.source.contains("egress")));
     assert_eq!(
-        without.labels.get("org.stratum.profile").map(String::as_str),
+        without
+            .labels
+            .get("org.stratum.profile")
+            .map(String::as_str),
         Some("job/1")
     );
 }

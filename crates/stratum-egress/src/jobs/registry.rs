@@ -1,0 +1,521 @@
+//! The service's state: the leases it serves, their limits and counters,
+//! and the usage it reports.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use stratum_work_wire::egress::{
+    EgressView, UsageReport, IDLE_SECS, MAX_CONNECTS_PER_MINUTE, MAX_TUNNELS_PER_LEASE,
+    MAX_TUNNELS_PER_NODE,
+};
+use stratum_work_wire::lease::LeaseId;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::tunnel::{Connector, Resolver};
+
+/// The reason that stands for every refusal past the eighth distinct one
+/// of a lease.
+pub const REASON_OTHER: &str = "other";
+
+/// The most distinct refused destinations one lease reports before the
+/// rest are counted together.
+const MAX_DISTINCT_REFUSALS: usize = 8;
+
+/// The most distinct destinations one lease reports bytes for.
+const MAX_DISTINCT_USED: usize = 16;
+
+/// How long a lease's final figures are reported after it leaves the view.
+const FINISHED_KEPT: Duration = Duration::from_secs(600);
+
+/// The most finished leases kept for reporting.
+const FINISHED_MAX: usize = 256;
+
+/// The limits the service enforces. The defaults are the contract's;
+/// tests may use smaller ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Tunnels one lease may have open at once.
+    pub tunnels_per_lease: u32,
+    /// `CONNECT` requests one lease may make in any `connect_window`.
+    pub connects_per_window: u32,
+    /// The window of the rate limit.
+    pub connect_window: Duration,
+    /// Tunnels the whole node may have open at once.
+    pub tunnels_per_node: u32,
+    /// How long a tunnel may carry no byte in either direction.
+    pub idle: Duration,
+    /// How long a connection may take to send its `CONNECT`.
+    pub handshake: Duration,
+    /// How long one connect attempt may take.
+    pub connect: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            tunnels_per_lease: MAX_TUNNELS_PER_LEASE,
+            connects_per_window: MAX_CONNECTS_PER_MINUTE,
+            connect_window: Duration::from_secs(60),
+            tunnels_per_node: MAX_TUNNELS_PER_NODE,
+            idle: Duration::from_secs(IDLE_SECS),
+            handshake: Duration::from_secs(10),
+            connect: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Why a `CONNECT` was refused, with the HTTP status it is answered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal {
+    /// The status line.
+    pub status: u16,
+    /// The reason, as it is reported to the controller: lower-case letters
+    /// and underscores.
+    pub reason: &'static str,
+}
+
+impl Refusal {
+    pub(crate) const NOT_LISTED: Self = Self::new(403, "not_listed");
+    pub(crate) const STALE_VIEW: Self = Self::new(403, "stale_view");
+    pub(crate) const LEASE_GONE: Self = Self::new(403, "lease_gone");
+    pub(crate) const LEASE_EXPIRED: Self = Self::new(403, "lease_expired");
+    pub(crate) const BYTE_CAP: Self = Self::new(403, "byte_cap");
+    pub(crate) const ADDRESS_CLASS: Self = Self::new(403, "address_class");
+    pub(crate) const RATE: Self = Self::new(429, "rate");
+    pub(crate) const LEASE_TUNNELS: Self = Self::new(429, "lease_tunnels");
+    pub(crate) const NODE_TUNNELS: Self = Self::new(503, "node_tunnels");
+    pub(crate) const RESOLVE: Self = Self::new(502, "resolve");
+    pub(crate) const CONNECT: Self = Self::new(502, "connect");
+
+    const fn new(status: u16, reason: &'static str) -> Self {
+        Self { status, reason }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Counts {
+    tunnels: u64,
+    up: u64,
+    down: u64,
+}
+
+/// One open tunnel's handle: its destination and its kill switch.
+#[derive(Debug)]
+struct TunnelHandle {
+    destination: (String, u16),
+    kill: watch::Sender<bool>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    destinations: HashSet<(String, u16)>,
+    expires: Option<Instant>,
+    tunnels: HashMap<u64, TunnelHandle>,
+    next_tunnel: u64,
+    connects: VecDeque<Instant>,
+    /// Bytes carried, per destination.
+    used: HashMap<(String, u16), Counts>,
+    /// Refusals, per destination and reason.
+    refused: HashMap<(String, u16, &'static str), u64>,
+    refused_other: u64,
+    closed: bool,
+}
+
+/// One lease the service serves.
+#[derive(Debug)]
+pub(crate) struct LeaseEntry {
+    /// Bytes carried so far, both ways and every tunnel together.
+    pub(crate) bytes: AtomicU64,
+    /// The cap on `bytes`, as the latest view says.
+    pub(crate) max_bytes: AtomicU64,
+    inner: Mutex<Inner>,
+}
+
+impl LeaseEntry {
+    fn new() -> Self {
+        Self {
+            bytes: AtomicU64::new(0),
+            max_bytes: AtomicU64::new(0),
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes up to `n` bytes of the lease's budget; returns how many were
+    /// taken (0 when the cap is reached).
+    pub(crate) fn reserve(&self, n: u64) -> u64 {
+        let cap = self.max_bytes.load(Ordering::SeqCst);
+        let mut current = self.bytes.load(Ordering::SeqCst);
+        loop {
+            let allowed = n.min(cap.saturating_sub(current));
+            if allowed == 0 {
+                return 0;
+            }
+            match self.bytes.compare_exchange(
+                current,
+                current + allowed,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return allowed,
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// Counts bytes carried to or from `destination`.
+    pub(crate) fn count(&self, destination: &(String, u16), up: u64, down: u64) {
+        let mut inner = self.inner();
+        let known = inner.used.contains_key(destination);
+        if known || inner.used.len() < MAX_DISTINCT_USED {
+            let counts = inner.used.entry(destination.clone()).or_default();
+            counts.up = counts.up.saturating_add(up);
+            counts.down = counts.down.saturating_add(down);
+        }
+    }
+}
+
+/// An open tunnel's registration: dropping it releases the lease's and the
+/// node's slot.
+#[derive(Debug)]
+pub(crate) struct TunnelSlot {
+    pub(crate) entry: Arc<LeaseEntry>,
+    pub(crate) kill: watch::Receiver<bool>,
+    pub(crate) expires: Instant,
+    id: u64,
+    node: Arc<AtomicU32>,
+}
+
+impl Drop for TunnelSlot {
+    fn drop(&mut self) {
+        self.entry.inner().tunnels.remove(&self.id);
+        self.node.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Default)]
+struct Leases {
+    live: HashMap<LeaseId, Arc<LeaseEntry>>,
+    finished: VecDeque<(LeaseId, Instant, Vec<UsageReport>)>,
+}
+
+/// The service: its limits, the leases it serves and its resolver and
+/// connector.
+#[derive(Debug)]
+pub struct Egress<R, C> {
+    pub(crate) resolver: R,
+    pub(crate) connector: C,
+    pub(crate) limits: Limits,
+    leases: Mutex<Leases>,
+    /// When the last view arrived and how long it may be relied on.
+    view: Mutex<Option<(Instant, Duration)>>,
+    node_tunnels: Arc<AtomicU32>,
+}
+
+impl<R: Resolver, C: Connector> Egress<R, C> {
+    /// Makes a service with no leases: it refuses every `CONNECT` until a
+    /// view arrives.
+    pub fn new(resolver: R, connector: C, limits: Limits) -> Arc<Self> {
+        Arc::new(Self {
+            resolver,
+            connector,
+            limits,
+            leases: Mutex::new(Leases::default()),
+            view: Mutex::new(None),
+            node_tunnels: Arc::new(AtomicU32::new(0)),
+        })
+    }
+
+    fn leases(&self) -> MutexGuard<'_, Leases> {
+        self.leases.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Applies a view: serves each lease it lists with its destinations,
+    /// deadline and cap; narrows a lease whose list shrank, closing its
+    /// tunnels to a destination no longer listed; and **drops every lease
+    /// the view does not list**, closing its tunnels at once.
+    pub fn apply_view(&self, view: &EgressView) {
+        let now = Instant::now();
+        *self.view.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((now, Duration::from_secs(view.fresh_secs)));
+        let mut leases = self.leases();
+        let listed: HashSet<LeaseId> = view.leases.iter().map(|l| l.lease).collect();
+        let gone: Vec<LeaseId> = leases
+            .live
+            .keys()
+            .filter(|lease| !listed.contains(lease))
+            .copied()
+            .collect();
+        for lease in gone {
+            if let Some(entry) = leases.live.remove(&lease) {
+                let reports = close_entry(&lease, &entry);
+                leases.finished.push_back((lease, now, reports));
+            }
+        }
+        for item in &view.leases {
+            let entry = Arc::clone(
+                leases
+                    .live
+                    .entry(item.lease)
+                    .or_insert_with(|| Arc::new(LeaseEntry::new())),
+            );
+            entry.max_bytes.store(item.max_bytes, Ordering::SeqCst);
+            let mut inner = entry.inner();
+            inner.closed = false;
+            inner.expires = Some(now + Duration::from_secs(item.expires_in_secs));
+            inner.destinations = item
+                .destinations
+                .iter()
+                .map(|d| (d.host().to_ascii_lowercase(), d.port()))
+                .collect();
+            // Narrowing: a tunnel to a destination no longer listed is
+            // closed now.
+            let narrowed: Vec<u64> = inner
+                .tunnels
+                .iter()
+                .filter(|(_, tunnel)| !inner.destinations.contains(&tunnel.destination))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in narrowed {
+                if let Some(tunnel) = inner.tunnels.get(&id) {
+                    let _ = tunnel.kill.send(true);
+                }
+            }
+        }
+        while leases.finished.len() > FINISHED_MAX {
+            leases.finished.pop_front();
+        }
+        leases
+            .finished
+            .retain(|(_, at, _)| now.saturating_duration_since(*at) < FINISHED_KEPT);
+    }
+
+    /// Closes every lease and refuses everything until the next view: what
+    /// a service does when the controller says a newer service took over.
+    pub fn close_all(&self) {
+        let now = Instant::now();
+        *self.view.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut leases = self.leases();
+        let all: Vec<LeaseId> = leases.live.keys().copied().collect();
+        for lease in all {
+            if let Some(entry) = leases.live.remove(&lease) {
+                let reports = close_entry(&lease, &entry);
+                leases.finished.push_back((lease, now, reports));
+            }
+        }
+    }
+
+    /// The leases the service serves now.
+    pub fn leases_served(&self) -> Vec<LeaseId> {
+        let mut served: Vec<LeaseId> = self.leases().live.keys().copied().collect();
+        served.sort_by_key(|lease| *lease.as_bytes());
+        served
+    }
+
+    /// Whether the last view is still fresh.
+    pub fn view_is_fresh(&self) -> bool {
+        self.view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|(at, fresh)| at.elapsed() <= fresh)
+    }
+
+    /// The cumulative figures for every lease served, and for those that
+    /// left the view within the last ten minutes.
+    pub fn usage_reports(&self) -> Vec<UsageReport> {
+        let leases = self.leases();
+        let mut reports: Vec<UsageReport> = leases
+            .live
+            .iter()
+            .flat_map(|(lease, entry)| entry_reports(lease, entry))
+            .collect();
+        for (_, _, finished) in &leases.finished {
+            reports.extend(finished.iter().cloned());
+        }
+        reports
+    }
+
+    pub(crate) fn entry(&self, lease: &LeaseId) -> Option<Arc<LeaseEntry>> {
+        self.leases().live.get(lease).cloned()
+    }
+
+    /// Admits a `CONNECT` for `destination` on `lease`: everything that is
+    /// decided before the name is resolved. On success the tunnel's slot
+    /// is held until it is dropped.
+    pub(crate) fn admit(
+        &self,
+        lease: &LeaseId,
+        destination: &(String, u16),
+        record_as: &(String, u16),
+    ) -> Result<TunnelSlot, Refusal> {
+        let outcome = self.admit_inner(lease, destination);
+        if let (Err(refusal), Some(entry)) = (&outcome, self.entry(lease)) {
+            entry.refuse(record_as, refusal.reason);
+        }
+        outcome
+    }
+
+    fn admit_inner(
+        &self,
+        lease: &LeaseId,
+        destination: &(String, u16),
+    ) -> Result<TunnelSlot, Refusal> {
+        let now = Instant::now();
+        let entry = self.entry(lease).ok_or(Refusal::LEASE_GONE)?;
+        if !self.view_is_fresh() {
+            return Err(Refusal::STALE_VIEW);
+        }
+        let mut inner = entry.inner();
+        if inner.closed {
+            return Err(Refusal::LEASE_GONE);
+        }
+        let expires = inner.expires.ok_or(Refusal::LEASE_GONE)?;
+        if now >= expires {
+            return Err(Refusal::LEASE_EXPIRED);
+        }
+        // The rate limit counts every attempt, refused ones too.
+        while inner
+            .connects
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= self.limits.connect_window)
+        {
+            inner.connects.pop_front();
+        }
+        let window = usize::try_from(self.limits.connects_per_window).unwrap_or(usize::MAX);
+        if inner.connects.len() >= window {
+            return Err(Refusal::RATE);
+        }
+        inner.connects.push_back(now);
+        // The allowlist, before anything is resolved: exact host and port.
+        if destination.0.parse::<std::net::IpAddr>().is_ok()
+            || !inner.destinations.contains(destination)
+        {
+            return Err(Refusal::NOT_LISTED);
+        }
+        if entry.bytes.load(Ordering::SeqCst) >= entry.max_bytes.load(Ordering::SeqCst) {
+            return Err(Refusal::BYTE_CAP);
+        }
+        let open = u32::try_from(inner.tunnels.len()).unwrap_or(u32::MAX);
+        if open >= self.limits.tunnels_per_lease {
+            return Err(Refusal::LEASE_TUNNELS);
+        }
+        if self.node_tunnels.fetch_add(1, Ordering::SeqCst) >= self.limits.tunnels_per_node {
+            self.node_tunnels.fetch_sub(1, Ordering::SeqCst);
+            return Err(Refusal::NODE_TUNNELS);
+        }
+        let id = inner.next_tunnel;
+        inner.next_tunnel += 1;
+        let (kill, receiver) = watch::channel(false);
+        inner.tunnels.insert(
+            id,
+            TunnelHandle {
+                destination: destination.clone(),
+                kill,
+            },
+        );
+        inner.used.entry(destination.clone()).or_default().tunnels += 1;
+        drop(inner);
+        Ok(TunnelSlot {
+            entry,
+            kill: receiver,
+            expires,
+            id,
+            node: Arc::clone(&self.node_tunnels),
+        })
+    }
+
+    /// Counts a refusal that happened after admission (resolution, class,
+    /// connect): the tunnel's slot is released by the caller.
+    pub(crate) fn refuse_after(
+        &self,
+        lease: &LeaseId,
+        destination: &(String, u16),
+        reason: &'static str,
+    ) {
+        if let Some(entry) = self.entry(lease) {
+            entry.refuse(destination, reason);
+        }
+    }
+
+    /// Tunnels open now, node-wide.
+    pub fn open_tunnels(&self) -> u32 {
+        self.node_tunnels.load(Ordering::SeqCst)
+    }
+}
+
+impl LeaseEntry {
+    /// Counts a refusal for `destination`: the first eight distinct ones
+    /// by name, then together as `other`.
+    pub(crate) fn refuse(&self, destination: &(String, u16), reason: &'static str) {
+        let mut inner = self.inner();
+        let key = (destination.0.clone(), destination.1, reason);
+        if inner.refused.contains_key(&key) || inner.refused.len() < MAX_DISTINCT_REFUSALS {
+            *inner.refused.entry(key).or_insert(0) += 1;
+        } else {
+            inner.refused_other += 1;
+        }
+    }
+}
+
+/// Closes every tunnel of an entry that left the view and returns its
+/// final figures.
+fn close_entry(lease: &LeaseId, entry: &LeaseEntry) -> Vec<UsageReport> {
+    {
+        let mut inner = entry.inner();
+        inner.closed = true;
+        for tunnel in inner.tunnels.values() {
+            let _ = tunnel.kill.send(true);
+        }
+        inner.destinations.clear();
+    }
+    entry_reports(lease, entry)
+}
+
+fn entry_reports(lease: &LeaseId, entry: &LeaseEntry) -> Vec<UsageReport> {
+    let inner = entry.inner();
+    let mut reports: Vec<UsageReport> = inner
+        .used
+        .iter()
+        .map(|((host, port), counts)| UsageReport {
+            lease: *lease,
+            host: host.clone(),
+            port: *port,
+            reason: String::new(),
+            tunnels: counts.tunnels,
+            bytes_up: counts.up,
+            bytes_down: counts.down,
+        })
+        .collect();
+    reports.extend(
+        inner
+            .refused
+            .iter()
+            .map(|((host, port, reason), count)| UsageReport {
+                lease: *lease,
+                host: host.clone(),
+                port: *port,
+                reason: (*reason).to_owned(),
+                tunnels: *count,
+                bytes_up: 0,
+                bytes_down: 0,
+            }),
+    );
+    if inner.refused_other > 0 {
+        reports.push(UsageReport {
+            lease: *lease,
+            host: "-".to_owned(),
+            port: 1,
+            reason: REASON_OTHER.to_owned(),
+            tunnels: inner.refused_other,
+            bytes_up: 0,
+            bytes_down: 0,
+        });
+    }
+    reports
+}

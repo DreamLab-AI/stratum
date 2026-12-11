@@ -1198,6 +1198,11 @@ impl Store {
     /// [`InstallationError::WorkspaceUnavailable`],
     /// [`InstallationError::OperationConflict`] and
     /// [`InstallationError::Database`].
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "the consent is one transaction of guards in a fixed order; the two closures are the node's own computations of the grant hash and of the egress terms"
+    )]
     pub fn consent_installation<C, E, F>(
         &mut self,
         mutation: &Mutation,

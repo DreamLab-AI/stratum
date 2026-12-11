@@ -263,6 +263,7 @@ fn seed(node: &Node, signer_admin: &PathBuf, owner: &NostrSecretKey, app: u8, ta
                 grant_sha256: combine(&rows),
                 request: b"{}".to_vec(),
                 event: b"{}".to_vec(),
+                egress_terms_sha256: None,
             },
             &[],
             combine,

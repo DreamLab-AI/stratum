@@ -44,9 +44,7 @@ use stratum_node_core::{
     UnixTime,
 };
 use stratum_store::{EgressLeaseInput, Store};
-use stratum_work_wire::egress::{
-    EgressLeaseView, EgressView, HOLD_FRESH_SECS, VIEW_FRESH_SECS,
-};
+use stratum_work_wire::egress::{EgressLeaseView, EgressView, HOLD_FRESH_SECS, VIEW_FRESH_SECS};
 use stratum_work_wire::lease::LeaseId;
 use stratum_work_wire::BootId;
 use tokio::sync::watch;
@@ -83,11 +81,18 @@ pub(crate) struct EgressTracker {
 }
 
 impl EgressTracker {
-    /// A tracker for a node that has an egress socket (`configured`) or
-    /// has none.
-    pub(crate) fn new(configured: bool) -> Self {
+    /// A tracker for a node that has an egress socket, and so an egress
+    /// service to enforce what it offers.
+    pub(crate) fn with_service() -> Self {
+        let mut tracker = Self::without_service();
+        tracker.configured = true;
+        tracker
+    }
+
+    /// A tracker for a node with no egress socket: it offers no egress.
+    pub(crate) fn without_service() -> Self {
         Self {
-            configured,
+            configured: false,
             state: Mutex::new(State::default()),
             acks: watch::channel(0).0,
         }
@@ -173,26 +178,23 @@ impl EgressTracker {
     }
 }
 
-/// Whether the node offers external egress: the switch is on and an egress
-/// service is configured to enforce it.
-pub(crate) fn offers_egress(config: &Config, tracker: &EgressTracker) -> bool {
-    config.egress_external_enabled() && tracker.is_configured()
+/// What the node itself offers: the switch is on **and** an egress service
+/// is configured to enforce it. In the shape of the administrator's
+/// approval, so the two are applied by the same function.
+pub(crate) fn node_egress(config: &Config, tracker: &EgressTracker) -> EgressApproval {
+    EgressApproval {
+        external: config.egress_external_enabled() && tracker.is_configured(),
+    }
 }
 
 /// What an application could offer a member now: the manifest's list when
 /// the node offers egress and the class is approved.
 pub(crate) fn offered(
     manifest: &Manifest,
-    approved_external: bool,
-    node_offers: bool,
+    approval: EgressApproval,
+    node: EgressApproval,
 ) -> Vec<EgressDestination> {
-    egress_offered(
-        manifest.egress.as_ref(),
-        EgressApproval {
-            external: approved_external,
-        },
-        node_offers,
-    )
+    egress_offered(manifest.egress.as_ref(), approval, node)
 }
 
 /// The terms the node offers a member for `installation` of
@@ -200,15 +202,15 @@ pub(crate) fn offered(
 /// switch: what a consent must have been shown.
 pub(crate) fn terms_from(
     manifest: &Manifest,
-    approved_external: bool,
-    node_offers: bool,
+    approval: EgressApproval,
+    node: EgressApproval,
     installation: stratum_node_core::InstallationId,
     application: stratum_node_core::ApplicationId,
 ) -> EgressTerms {
     EgressTerms::new(
         installation,
         application,
-        offered(manifest, approved_external, node_offers),
+        offered(manifest, approval, node),
         manifest
             .secrets
             .iter()
@@ -226,7 +228,9 @@ pub(crate) fn byte_cap(
     bytes_so_far: u64,
     day_used: u64,
 ) -> u64 {
-    let day_left = config.egress_bytes_per_tenant_day().saturating_sub(day_used);
+    let day_left = config
+        .egress_bytes_per_tenant_day()
+        .saturating_sub(day_used);
     let mut cap = config
         .egress_bytes_per_lease()
         .min(bytes_so_far.saturating_add(day_left));
@@ -249,8 +253,10 @@ pub(crate) fn lease_view(
     let manifest = crate::convert::manifest(&input.manifest_json).ok()?;
     let offered = offered(
         &manifest,
-        input.approved_external,
-        offers_egress(config, tracker),
+        EgressApproval {
+            external: input.approved_external,
+        },
+        node_egress(config, tracker),
     );
     let destinations = egress_in_force(&offered, &input.consented);
     if destinations.is_empty() {

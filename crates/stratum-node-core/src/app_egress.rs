@@ -322,16 +322,16 @@ impl EgressTerms {
 
     /// Returns the canonical text that is hashed.
     pub fn canonical_text(&self) -> String {
+        use std::fmt::Write as _;
         let mut text = String::new();
-        text.push_str(TERMS_VERSION_LINE);
-        text.push('\n');
-        text.push_str(&format!("installation:{}\n", self.installation));
-        text.push_str(&format!("application:{}\n", self.application));
+        let _ = writeln!(text, "{TERMS_VERSION_LINE}");
+        let _ = writeln!(text, "installation:{}", self.installation);
+        let _ = writeln!(text, "application:{}", self.application);
         for destination in &self.destinations {
-            text.push_str(&format!("external:{destination}\n"));
+            let _ = writeln!(text, "external:{destination}");
         }
         for secret in &self.secrets {
-            text.push_str(&format!("secret:{secret}\n"));
+            let _ = writeln!(text, "secret:{secret}");
         }
         text
     }
@@ -464,13 +464,14 @@ pub struct InstallationEgressView {
     pub day_limit_bytes: u64,
 }
 
-/// What an application's egress could be, before any member has consented:
-/// the manifest's external list if the node's switch is on **and** the
-/// administrator approved the external class, otherwise nothing.
+/// What an application could offer a member before anyone has consented:
+/// the manifest's external list if the administrator approved the class
+/// **and** the node has it switched on, otherwise nothing.
 ///
-/// This is the one function that applies the manifest, the approval and
-/// the node's switch. The consent's terms, the member's view and the egress
-/// service's view all start from it.
+/// `approval` is the administrator's, per application; `node` is the
+/// node's own switch, in the same shape. This is the one function that
+/// applies the manifest, the approval and the switch. The consent's terms,
+/// the member's view and the egress service's view all start from it.
 ///
 /// # Examples
 ///
@@ -481,19 +482,20 @@ pub struct InstallationEgressView {
 ///     external: vec![EgressDestination::new("api.example.org", 443).unwrap()],
 ///     max_bytes: None,
 /// };
-/// let approved = EgressApproval { external: true };
-/// assert_eq!(egress_offered(Some(&manifest), approved, true).len(), 1);
-/// assert!(egress_offered(Some(&manifest), approved, false).is_empty(), "the node's switch");
-/// assert!(egress_offered(Some(&manifest), EgressApproval::default(), true).is_empty(), "the approval");
-/// assert!(egress_offered(None, approved, true).is_empty(), "the manifest");
+/// let on = EgressApproval { external: true };
+/// let off = EgressApproval::default();
+/// assert_eq!(egress_offered(Some(&manifest), on, on).len(), 1);
+/// assert!(egress_offered(Some(&manifest), on, off).is_empty(), "the node's switch");
+/// assert!(egress_offered(Some(&manifest), off, on).is_empty(), "the approval");
+/// assert!(egress_offered(None, on, on).is_empty(), "the manifest");
 /// ```
 pub fn egress_offered(
     manifest: Option<&ManifestEgress>,
     approval: EgressApproval,
-    node_external_enabled: bool,
+    node: EgressApproval,
 ) -> Vec<EgressDestination> {
     match manifest {
-        Some(egress) if approval.external && node_external_enabled => {
+        Some(egress) if approval.external && node.external => {
             let mut offered = egress.external.clone();
             offered.sort();
             offered.dedup();

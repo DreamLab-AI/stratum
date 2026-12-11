@@ -865,6 +865,10 @@ fn probe_consistently(conn: &Connection) -> Result<Probe, OpenError> {
 ///
 /// A fresh file is created at version 1 and taken through every migration,
 /// so a new file and a migrated one hold the same schema text.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per schema version, each a run of the later migrations"
+)]
 fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, OpenError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
