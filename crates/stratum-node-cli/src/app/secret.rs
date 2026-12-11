@@ -55,14 +55,18 @@ use crate::session::{operation_id, to_body, Confirmation, Session};
 /// assert!(statement.contains("cannot recall"));
 /// assert!(statement.contains("could still plant or replace"));
 /// assert!(statement.contains("--node"));
+/// assert!(statement.contains("cause a value to be released to a job container it chooses"));
+/// assert!(!statement.contains("see only an encrypted value"));
 /// ```
 pub const SECRET_STATEMENT: &str =
     "The node's operator can read every secret you set: they hold root on the host, the \
      signer's volume and the memory of the job that is given it. The gate, the tunnel that \
-     carries your request and the node's controller see only an encrypted value, and it is \
-     encrypted for the node DID you named with --node, no other. A compromised controller \
-     could still plant or replace a value, because it chooses which key a job is given, so \
-     that a job reads what you set holds only while the controller is honest. An application \
+     carries your request and the node's controller hold only ciphertext, in transit and at \
+     rest, and it is encrypted for the node DID you named with --node, no other. A \
+     compromised controller could still plant or replace a value, and cause a value to be \
+     released to a job container it chooses, because it chooses which key a job is given and \
+     which container runs: that a job reads what you set holds only while the controller is \
+     honest. An application \
      that is given a secret can send it anywhere it can reach, and Stratum cannot recall it: \
      rotate the credential at the service it belongs to if you doubt the application.";
 

@@ -125,8 +125,16 @@ async fn sj56_a_controller_that_refuses_keeps_the_signer_out_of_it() {
     h.controller
         .answer_releases(404, r#"{"error":{"code":"not_found","message":"x"}}"#);
     assert_eq!(h.send(1, &get(1, "api_token")).await.status, 404);
+    // SJ76 (N2): once the controller has been asked it may have recorded
+    // the release, so a failure of its answer is not one a job retries.
     h.controller.answer_releases(500, "{}");
-    assert_eq!(h.send(1, &get(1, "api_token")).await.status, 502);
+    let failed = h.send(1, &get(1, "api_token")).await;
+    assert_eq!(
+        (failed.status, failed.code().as_deref()),
+        (503, Some("secret_unavailable")),
+        "{}",
+        failed.text()
+    );
     // SJ76: a release the controller has already recorded for this lease
     // and name is the job's own 409, not the lease being over.
     h.controller.answer_releases(
@@ -169,4 +177,19 @@ async fn sj56_what_the_signer_refuses_the_job_sees_as_its_own_refusal() {
             answer.text()
         );
     }
+}
+
+#[tokio::test]
+async fn sj76_a_controller_that_stops_answering_after_the_ask_is_secret_unavailable_not_a_retried_502(
+) {
+    let h = Harness::new(vec![lease(1)]).await;
+    h.controller.stop();
+    let failed = h.send(1, &get(1, "api_token")).await;
+    assert_eq!(
+        (failed.status, failed.code().as_deref()),
+        (503, Some("secret_unavailable")),
+        "{}",
+        failed.text()
+    );
+    assert_eq!(h.signer.calls().len(), 0);
 }

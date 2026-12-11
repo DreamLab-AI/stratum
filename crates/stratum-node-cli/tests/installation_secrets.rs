@@ -280,6 +280,11 @@ fn sj67_set_encrypts_to_the_verified_recipient_prints_the_statement_and_sends_no
     assert!(SECRET_STATEMENT.contains("could still plant or replace"));
     assert!(!SECRET_STATEMENT.contains("cannot plant"));
     assert!(SECRET_STATEMENT.contains("--node"));
+    // The wording is pinned: the controller holds ciphertext, and a
+    // compromised one can still cause a release to a container it chooses.
+    assert!(SECRET_STATEMENT.contains("hold only ciphertext, in transit and at rest"));
+    assert!(SECRET_STATEMENT.contains("cause a value to be released to a job container it chooses"));
+    assert!(!SECRET_STATEMENT.contains("see only an encrypted value"));
 
     // A secret that is set shows so; the list still carries no value.
     let listed = run(

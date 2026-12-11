@@ -320,9 +320,12 @@ async fn secret_route(
         host: "localhost".to_owned(),
         body: asked,
     };
+    // From here the controller may have recorded the release, and a retry
+    // would be told `secret_released`: every failure is `secret_unavailable`,
+    // which a job does not retry (SJ76).
     let answer = exchange(&shared.controller, &request, shared.timeouts.upstream)
         .await
-        .map_err(upstream_refusal)?;
+        .map_err(|_| Refusal::secret_unavailable())?;
     let status = answer.head.status;
     // The answer is `{}` or an error envelope. Only a 409 is read, for its
     // code: `secret_released` (already given on this lease) is not the
@@ -330,7 +333,7 @@ async fn secret_route(
     let body = if status == 409 {
         read_limited(answer, 1024, shared.timeouts.upstream)
             .await
-            .map_err(upstream_refusal)?
+            .map_err(|_| Refusal::secret_unavailable())?
             .unwrap_or_default()
     } else {
         drop(answer);
@@ -345,7 +348,7 @@ async fn secret_route(
         409 => return Err(Refusal::lease_revoked()),
         other => {
             tracing::error!(lease = %lease_id, status = other, "the controller refused to release a secret");
-            return Err(Refusal::bad_gateway());
+            return Err(Refusal::secret_unavailable());
         }
     }
 
