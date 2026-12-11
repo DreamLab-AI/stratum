@@ -895,7 +895,7 @@ sudo rm -rf restore-input
 #    (rootless: docker run --rm -v "$PWD":/w alpine:3 rm -rf /w/restore-input)
 ```
 
-Every restored application key is installed disabled with reason `restore` and is omitted from the gate's `app_keys` until resumed. `verify-restore` challenges the node key and every application key and prints each installation with its owner, state and disable reasons.
+Every restored application key that was not already destroyed is installed disabled with reason `restore` (a destroyed key stays destroyed and keeps the reason it had) and is omitted from the gate's `app_keys` until resumed. `verify-restore` challenges the node key and every application key and prints each installation with its owner, state and disable reasons.
 
 A restore brings back the membership exactly as the backup held it. `restore` and `verify-restore` print it, one `member <did> <state> generation <n>` line per member. A member suspended, removed or purged after the backup was taken is back as they were then. Before the gate starts, while nobody can reach a pod, compare that list with the suspensions and removals made since the backup, and re-apply each one:
 
