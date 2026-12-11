@@ -868,7 +868,8 @@ sudo chown -R 65532:65532 restore-input
 #    Under rootless Docker, UID 65532 in the container is not the host's
 #    65532; hand the directory over from inside a container instead (build
 #    restore-input as the user that runs the daemon, since the chown can only
-#    act on files that user owns):
+#    act on files that user owns; that follows from the user-namespace rules
+#    and was observed only in this form):
 #      docker run --rm -v "$PWD/restore-input":/x alpine:3 chown -R 65532:65532 /x
 
 # 3. Restore offline, then start the signer alone so verify-restore can
