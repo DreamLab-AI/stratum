@@ -765,6 +765,8 @@ fn seed_workspace_install(gate: &StandInGate, min_usable_bytes: Option<u64>) -> 
                 jobs: Vec::new(),
                 egress: None,
                 egress_hash: None,
+                consented: None,
+                reconsents: Vec::new(),
             },
         );
     });

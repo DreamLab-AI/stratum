@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use stratum_node_core::Cidr;
 use stratum_work_wire::egress::{
     EgressPoll, EgressView, EGRESS_POLL_PATH, MAX_HELD, MAX_USAGE_ROWS, POLL_SECS,
 };
@@ -32,6 +33,10 @@ pub struct PollerConfig {
     pub controller_socket: PathBuf,
     /// This service's boot identifier.
     pub boot: BootId,
+    /// Reads the networks this service is attached to, at each poll; the
+    /// binary uses [`read_own_networks`](super::read_own_networks). `None`
+    /// is "could not be read", and then the LAN class reaches nothing.
+    pub own_networks: fn() -> Option<Vec<Cidr>>,
 }
 
 /// What one poll came to.
@@ -113,6 +118,9 @@ pub async fn poll_once<R: Resolver, C: Connector>(
         200 => match serde_json::from_slice::<EgressView>(&body) {
             Ok(view) => {
                 egress.apply_view(&view);
+                if let Some(own) = (config.own_networks)() {
+                    egress.set_own_networks(own);
+                }
                 sockets.sync(egress);
                 PollOutcome::Applied
             }

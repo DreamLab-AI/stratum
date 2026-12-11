@@ -114,6 +114,18 @@ const RESERVED: &[(&str, &str)] = &[
         "it decides whether members' jobs may reach anything outside the node",
     ),
     (
+        "egress.lan_enabled",
+        "it decides whether members' jobs may reach devices on the local network",
+    ),
+    (
+        "egress.lan_cidrs",
+        "it decides which networks members' jobs may reach on the local network",
+    ),
+    (
+        "egress.actuation_enabled",
+        "it decides whether an application that acts on something outside the node may be given egress",
+    ),
+    (
         "limits.egress_bytes_per_lease",
         "it decides how much a job may send outside the node in one run",
     ),

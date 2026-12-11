@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use stratum_node_core::Cidr;
 use stratum_work_wire::egress::{
     EgressView, UsageReport, IDLE_SECS, MAX_CONNECTS_PER_MINUTE, MAX_TUNNELS_PER_LEASE,
     MAX_TUNNELS_PER_NODE,
@@ -84,6 +85,10 @@ impl Refusal {
     pub(crate) const LEASE_EXPIRED: Self = Self::new(403, "lease_expired");
     pub(crate) const BYTE_CAP: Self = Self::new(403, "byte_cap");
     pub(crate) const ADDRESS_CLASS: Self = Self::new(403, "address_class");
+    /// The first bytes of an external tunnel did not name the destination
+    /// (or were not a TLS hello at all). Recorded as a refusal; the tunnel
+    /// is closed with no byte sent on, so there is no status to give.
+    pub(crate) const SERVER_NAME: Self = Self::new(403, "server_name");
     pub(crate) const RATE: Self = Self::new(429, "rate");
     pub(crate) const LEASE_TUNNELS: Self = Self::new(429, "lease_tunnels");
     pub(crate) const NODE_TUNNELS: Self = Self::new(503, "node_tunnels");
@@ -109,9 +114,20 @@ struct TunnelHandle {
     kill: watch::Sender<bool>,
 }
 
+/// Which class of destination a tunnel was admitted to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// An external destination: a name that must resolve to public addresses.
+    External,
+    /// A LAN destination: a name or an IP literal inside the node's ranges.
+    Lan,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     destinations: HashSet<(String, u16)>,
+    /// The LAN destinations, hosts in canonical text.
+    lan: HashSet<(String, u16)>,
     expires: Option<Instant>,
     tunnels: HashMap<u64, TunnelHandle>,
     next_tunnel: u64,
@@ -188,6 +204,7 @@ pub(crate) struct TunnelSlot {
     pub(crate) entry: Arc<LeaseEntry>,
     pub(crate) kill: watch::Receiver<bool>,
     pub(crate) expires: Instant,
+    pub(crate) class: Class,
     id: u64,
     node: Arc<AtomicU32>,
 }
@@ -216,6 +233,14 @@ pub struct Egress<R, C> {
     /// When the last view arrived and how long it may be relied on.
     view: Mutex<Option<(Instant, Duration)>>,
     node_tunnels: Arc<AtomicU32>,
+    /// The ranges the LAN class may reach, as the last view gave them and
+    /// after this service's own rules dropped any that do not pass.
+    lan_ranges: Mutex<Vec<Cidr>>,
+    /// The networks this service is itself attached to: no address in them
+    /// is ever LAN, whatever the ranges say (they hold the bridge's
+    /// gateway, which is the host). `None` until they have been read, and
+    /// then the LAN class reaches nothing: it fails closed.
+    own_networks: Mutex<Option<Vec<Cidr>>>,
 }
 
 impl<R: Resolver, C: Connector> Egress<R, C> {
@@ -229,11 +254,38 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             leases: Mutex::new(Leases::default()),
             view: Mutex::new(None),
             node_tunnels: Arc::new(AtomicU32::new(0)),
+            lan_ranges: Mutex::new(Vec::new()),
+            own_networks: Mutex::new(None),
         })
     }
 
     fn leases(&self) -> MutexGuard<'_, Leases> {
         self.leases.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the service which networks it is itself attached to. Called
+    /// at start and again at each poll: an address in one of them is never
+    /// reached as a LAN address.
+    pub fn set_own_networks(&self, networks: Vec<Cidr>) {
+        *self
+            .own_networks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(networks);
+    }
+
+    /// The ranges and the own networks the LAN class is judged against;
+    /// the own networks are `None` until they were read.
+    pub(crate) fn lan_policy(&self) -> (Vec<Cidr>, Option<Vec<Cidr>>) {
+        (
+            self.lan_ranges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            self.own_networks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
     }
 
     /// Applies a view: serves each lease it lists with its destinations,
@@ -244,6 +296,17 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         let now = Instant::now();
         *self.view.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((now, Duration::from_secs(view.fresh_secs)));
+        // The ranges are taken only if this service's own rules pass them:
+        // inside private space, clear of every address no class may reach.
+        *self
+            .lan_ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = view
+            .lan_cidrs
+            .iter()
+            .copied()
+            .filter(|range| range.lan_refusal().is_none())
+            .collect();
         let mut leases = self.leases();
         let listed: HashSet<LeaseId> = view.leases.iter().map(|l| l.lease).collect();
         let gone: Vec<LeaseId> = leases
@@ -277,12 +340,20 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
                 .iter()
                 .map(|d| (d.host().to_ascii_lowercase(), d.port()))
                 .collect();
-            // Narrowing: a tunnel to a destination no longer listed is
-            // closed now.
+            inner.lan = item
+                .lan_destinations
+                .iter()
+                .map(|d| (d.host().to_ascii_lowercase(), d.port()))
+                .collect();
+            // Narrowing: a tunnel to a destination no longer listed, in
+            // either class, is closed now.
             let narrowed: Vec<u64> = inner
                 .tunnels
                 .iter()
-                .filter(|(_, tunnel)| !inner.destinations.contains(&tunnel.destination))
+                .filter(|(_, tunnel)| {
+                    !inner.destinations.contains(&tunnel.destination)
+                        && !inner.lan.contains(&tunnel.destination)
+                })
                 .map(|(id, _)| *id)
                 .collect();
             for id in narrowed {
@@ -416,13 +487,17 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             return Err(Refusal::RATE);
         }
         inner.connects.push_back(now);
-        // The allowlist, before anything is resolved: exact host and port.
-        // A destination is a DNS name by construction
-        // (`EgressDestination::new` refuses an IP literal), so no literal
-        // can be in the set.
-        if !inner.destinations.contains(destination) {
+        // The allowlist, before anything is resolved: exact host and port,
+        // in either class. An external destination is a DNS name by
+        // construction; a LAN one may be an IP literal in canonical text,
+        // and then it is matched as that text and never resolved.
+        let class = if inner.destinations.contains(destination) {
+            Class::External
+        } else if inner.lan.contains(destination) {
+            Class::Lan
+        } else {
             return Err(Refusal::NOT_LISTED);
-        }
+        };
         if entry.bytes.load(Ordering::SeqCst) >= entry.max_bytes.load(Ordering::SeqCst) {
             return Err(Refusal::BYTE_CAP);
         }
@@ -450,6 +525,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             entry,
             kill: receiver,
             expires,
+            class,
             id,
             node: Arc::clone(&self.node_tunnels),
         })
@@ -498,6 +574,7 @@ fn close_entry(lease: &LeaseId, entry: &LeaseEntry) -> Vec<UsageReport> {
             let _ = tunnel.kill.send(true);
         }
         inner.destinations.clear();
+        inner.lan.clear();
     }
     entry_reports(lease, entry)
 }

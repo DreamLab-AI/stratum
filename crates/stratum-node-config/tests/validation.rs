@@ -1421,3 +1421,83 @@ fn sj83_the_egress_fields_have_schema_entries_defaults_ranges_and_a_live_class()
         assert!(ConfigDocument::parse(text).is_err(), "{text}");
     }
 }
+
+/// SJ134: the LAN class's switches. `egress.lan_enabled` and
+/// `egress.actuation_enabled` are off by default, `egress.lan_cidrs` is
+/// empty; a range is accepted only if it is canonical, inside private space
+/// and clear of everything no class may reach; every one applies live.
+#[test]
+fn sj134_the_lan_switches_default_off_and_the_ranges_are_checked() {
+    let schema = stratum_node_config::schema();
+    let json = serde_json::to_value(schema).expect("schema serialises");
+    let fields = json["fields"].as_array().expect("fields");
+    let shown = |path: &str| {
+        fields
+            .iter()
+            .find(|f| f["path"] == path)
+            .cloned()
+            .expect(path)
+    };
+    for path in ["egress.lan_enabled", "egress.actuation_enabled"] {
+        assert_eq!(shown(path)["default"], false, "{path} is off by default");
+        assert_eq!(shown(path)["apply_class"], "live", "{path}");
+    }
+    assert_eq!(shown("egress.lan_cidrs")["default"], serde_json::json!([]));
+    assert_eq!(shown("egress.lan_cidrs")["apply_class"], "live");
+
+    let seed = ConfigDocument::parse(&schema.seed_text()).expect("seed validates");
+    assert!(!seed.config().egress_lan_enabled());
+    assert!(!seed.config().egress_actuation_enabled());
+    assert!(seed.config().egress_lan_cidrs().is_empty());
+
+    let on = ConfigDocument::parse(
+        "schema_version = 1\n[egress]\nlan_enabled = true\nactuation_enabled = true\nlan_cidrs = [\"192.168.10.0/24\", \"fd12:3456::/48\"]\n",
+    )
+    .expect("valid");
+    assert!(on.config().egress_lan_enabled());
+    assert!(on.config().egress_actuation_enabled());
+    assert_eq!(
+        on.config()
+            .egress_lan_cidrs()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["192.168.10.0/24", "fd12:3456::/48"]
+    );
+    assert_ne!(on.public_hash(), seed.public_hash());
+
+    let many: Vec<String> = (0..17).map(|n| format!("\"10.{n}.0.0/16\"")).collect();
+    for (what, list) in [
+        ("everything", "\"0.0.0.0/0\"".to_owned()),
+        ("loopback", "\"127.0.0.0/8\"".to_owned()),
+        ("the metadata range", "\"169.254.0.0/16\"".to_owned()),
+        ("the metadata address", "\"169.254.169.254/32\"".to_owned()),
+        ("multicast", "\"224.0.0.0/4\"".to_owned()),
+        ("a public range", "\"8.8.8.0/24\"".to_owned()),
+        (
+            "a range that holds a denied one",
+            "\"128.0.0.0/1\"".to_owned(),
+        ),
+        ("host bits", "\"192.168.10.5/24\"".to_owned()),
+        ("no prefix", "\"192.168.10.0\"".to_owned()),
+        ("a leading zero", "\"192.168.010.0/24\"".to_owned()),
+        ("a mapped form", "\"::ffff:192.168.10.0/120\"".to_owned()),
+        (
+            "AWS's IPv6 metadata network",
+            "\"fd00:ec2::/32\"".to_owned(),
+        ),
+        ("all of fc00::/7", "\"fc00::/7\"".to_owned()),
+        ("a repeat", "\"10.0.0.0/8\", \"10.0.0.0/8\"".to_owned()),
+        ("seventeen", many.join(", ")),
+    ] {
+        let text = format!("schema_version = 1\n[egress]\nlan_cidrs = [{list}]\n");
+        assert!(ConfigDocument::parse(&text).is_err(), "{what} is refused");
+    }
+    assert!(ConfigDocument::parse(
+        "schema_version = 1\n[egress]\nlan_cidrs = \"192.168.10.0/24\"\n"
+    )
+    .is_err());
+    assert!(
+        ConfigDocument::parse("schema_version = 1\n[egress]\nlan_enabled = \"yes\"\n").is_err()
+    );
+}

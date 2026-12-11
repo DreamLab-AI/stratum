@@ -1,4 +1,4 @@
-//! Approved egress (Step 4f, slice 3): what the administrator approved,
+//! Approved egress (Step 4f, slices 3 and 4): what the administrator approved,
 //! what each member consented to, what the egress service reports and what
 //! the day's budget has left.
 //!
@@ -23,7 +23,7 @@
 //! it claims.
 
 use rusqlite::{params, Connection, OptionalExtension};
-use stratum_node_core::{DidNostr, EgressDestination, UnixTime};
+use stratum_node_core::{DidNostr, EgressApproval, EgressDestination, LanDestination, UnixTime};
 
 use crate::audit::{self, action, Actor, AuditDetail};
 use crate::db::{did_from_sql, from_sql_int, time_from_sql, time_to_sql, DatabaseError};
@@ -49,16 +49,22 @@ pub const SECS_PER_DAY: u64 = 86_400;
 pub struct EgressInputs {
     /// The application's manifest, as stored at approval.
     pub manifest_json: String,
-    /// Whether the administrator approved the external class.
-    pub approved_external: bool,
+    /// What the administrator approved for the application.
+    pub approval: EgressApproval,
 }
 
 /// The terms the node computed for a consent: what the member must have
 /// agreed to, and the hash to compare with theirs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressOffer {
-    /// The destinations on offer; empty when there is nothing to consent to.
+    /// The external destinations on offer; empty, with `lan` empty, when
+    /// there is nothing to consent to.
     pub destinations: Vec<EgressDestination>,
+    /// The LAN destinations on offer.
+    pub lan: Vec<LanDestination>,
+    /// Whether the application's declaration that it acts on something
+    /// outside the node is on offer.
+    pub actuates: bool,
     /// The secret names the application declares.
     pub secrets: Vec<String>,
     /// The node's hash of the terms.
@@ -72,6 +78,8 @@ impl EgressOffer {
     pub fn none() -> Self {
         Self {
             destinations: Vec::new(),
+            lan: Vec::new(),
+            actuates: false,
             secrets: Vec::new(),
             terms_sha256: [0; 32],
         }
@@ -83,8 +91,13 @@ impl EgressOffer {
 pub struct EgressConsentRecord {
     /// The hash the member presented and the node confirmed.
     pub terms_sha256: [u8; 32],
-    /// The destinations consented to.
+    /// The external destinations consented to.
     pub destinations: Vec<EgressDestination>,
+    /// The LAN destinations consented to.
+    pub lan: Vec<LanDestination>,
+    /// Whether the member consented to the application acting on something
+    /// outside the node.
+    pub actuates: bool,
     /// The secret names the consent covered.
     pub secrets: Vec<String>,
     /// When it was recorded.
@@ -106,10 +119,14 @@ pub struct EgressLeaseInput {
     pub deadline: UnixTime,
     /// The manifest, as stored at approval.
     pub manifest_json: String,
-    /// Whether the external class is approved now.
-    pub approved_external: bool,
-    /// The destinations the member consented to.
+    /// What the administrator has approved now.
+    pub approval: EgressApproval,
+    /// The external destinations the member consented to.
     pub consented: Vec<EgressDestination>,
+    /// The LAN destinations the member consented to.
+    pub consented_lan: Vec<LanDestination>,
+    /// Whether the member consented to actuation.
+    pub consented_actuates: bool,
     /// The bytes the service has reported for this lease so far (carried,
     /// both ways), for the byte cap's arithmetic.
     pub bytes_so_far: u64,
@@ -162,26 +179,25 @@ fn destinations_from_json(text: &str) -> Result<Vec<EgressDestination>, Database
     serde_json::from_str(text).map_err(|_| DatabaseError::corrupt("egress destinations"))
 }
 
+fn lan_from_json(text: &str) -> Result<Vec<LanDestination>, DatabaseError> {
+    serde_json::from_str(text).map_err(|_| DatabaseError::corrupt("egress lan destinations"))
+}
+
 impl Store {
-    /// Returns whether the administrator approved the external class for
-    /// `application`. No row is off; so is a file older than schema 9.
+    /// Returns what the administrator approved for `application`. No row
+    /// is everything off; so is a file older than schema 10.
     ///
     /// # Errors
     ///
     /// [`DatabaseError`].
-    pub fn application_egress_external(&self, application: &str) -> Result<bool, DatabaseError> {
+    pub fn application_egress_approval(
+        &self,
+        application: &str,
+    ) -> Result<EgressApproval, DatabaseError> {
         if self.schema < DB_SCHEMA_VERSION {
-            return Ok(false);
+            return Ok(EgressApproval::default());
         }
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT external FROM application_egress WHERE application_id = ?1",
-                [application],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .is_some_and(|external| external == 1))
+        approval_of(&self.conn, application)
     }
 
     /// Returns what the member consented to for `installation`, if they
@@ -200,8 +216,8 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT terms_sha256, destinations_json, secrets_json, consented_at \
-                 FROM installation_egress WHERE installation_id = ?1",
+                "SELECT terms_sha256, destinations_json, secrets_json, consented_at, \
+                 lan_json, actuates FROM installation_egress WHERE installation_id = ?1",
                 [installation],
                 |row| {
                     Ok((
@@ -209,16 +225,20 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
                     ))
                 },
             )
             .optional()?;
-        row.map(|(sha, destinations, secrets, at)| {
+        row.map(|(sha, destinations, secrets, at, lan, actuates)| {
             Ok(EgressConsentRecord {
                 terms_sha256: sha
                     .try_into()
                     .map_err(|_| DatabaseError::corrupt("terms_sha256"))?,
                 destinations: destinations_from_json(&destinations)?,
+                lan: lan_from_json(&lan)?,
+                actuates: actuates == 1,
                 secrets: serde_json::from_str(&secrets)
                     .map_err(|_| DatabaseError::corrupt("egress secrets"))?,
                 consented_at: time_from_sql(at)?,
@@ -266,7 +286,8 @@ impl Store {
             "SELECT l.id, l.installation_id, a.id, l.owner, l.deadline, a.manifest_json, \
              COALESCE(ae.external, 0), ie.destinations_json, \
              (SELECT COALESCE(SUM(u.bytes_up + u.bytes_down), 0) FROM egress_usage u \
-              WHERE u.lease_id = l.id AND u.reason = '') \
+              WHERE u.lease_id = l.id AND u.reason = ''), \
+             COALESCE(ae.lan, 0), COALESCE(ae.actuation, 0), ie.lan_json, ie.actuates \
              FROM lease l \
              JOIN installation i ON i.id = l.installation_id \
              JOIN member m ON m.did = i.owner \
@@ -292,6 +313,10 @@ impl Store {
                     row.get::<_, i64>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, i64>(12)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -307,6 +332,10 @@ impl Store {
                     approved,
                     consented,
                     so_far,
+                    approved_lan,
+                    approved_actuation,
+                    consented_lan,
+                    consented_actuates,
                 )| {
                     Ok(EgressLeaseInput {
                         lease,
@@ -315,8 +344,14 @@ impl Store {
                         owner: did_from_sql(&owner)?,
                         deadline: time_from_sql(deadline)?,
                         manifest_json,
-                        approved_external: approved == 1,
+                        approval: EgressApproval {
+                            external: approved == 1,
+                            lan: approved_lan == 1,
+                            actuation: approved_actuation == 1,
+                        },
                         consented: destinations_from_json(&consented)?,
+                        consented_lan: lan_from_json(&consented_lan)?,
+                        consented_actuates: consented_actuates == 1,
                         bytes_so_far: from_sql_int(so_far, "egress bytes")?,
                     })
                 },
@@ -554,6 +589,96 @@ pub(crate) enum ConsentTerms {
     Mismatch,
 }
 
+/// What the administrator approved for `application`; no row is all off.
+pub(crate) fn approval_of(
+    conn: &Connection,
+    application: &str,
+) -> Result<EgressApproval, DatabaseError> {
+    let row: Option<(i64, i64, i64)> = conn
+        .query_row(
+            "SELECT external, lan, actuation FROM application_egress WHERE application_id = ?1",
+            [application],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(
+        row.map_or_else(EgressApproval::default, |(external, lan, actuation)| {
+            EgressApproval {
+                external: external == 1,
+                lan: lan == 1,
+                actuation: actuation == 1,
+            }
+        }),
+    )
+}
+
+/// The node's offer for `application`: the rows of this transaction passed
+/// to the closure.
+fn offer_for<E>(
+    conn: &Connection,
+    application: &str,
+    egress: E,
+) -> Result<EgressOffer, DatabaseError>
+where
+    E: FnOnce(&EgressInputs) -> EgressOffer,
+{
+    let manifest_json: String = conn
+        .query_row(
+            "SELECT manifest_json FROM application WHERE id = ?1",
+            [application],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(DatabaseError::corrupt("application"))?;
+    let approval = approval_of(conn, application)?;
+    Ok(egress(&EgressInputs {
+        manifest_json,
+        approval,
+    }))
+}
+
+/// Whether the member's hash is the node's, compared in constant time.
+fn hash_matches(presented: Option<[u8; 32]>, offer: &EgressOffer) -> bool {
+    presented.is_some_and(|presented| {
+        bool::from(subtle::ConstantTimeEq::ct_eq(
+            &presented[..],
+            &offer.terms_sha256[..],
+        ))
+    })
+}
+
+fn offer_is_empty(offer: &EgressOffer) -> bool {
+    offer.destinations.is_empty() && offer.lan.is_empty()
+}
+
+fn record_of(offer: EgressOffer, now: UnixTime) -> EgressConsentRecord {
+    EgressConsentRecord {
+        terms_sha256: offer.terms_sha256,
+        destinations: offer.destinations,
+        lan: offer.lan,
+        actuates: offer.actuates,
+        secrets: offer.secrets,
+        consented_at: now,
+    }
+}
+
+struct Stored {
+    destinations: String,
+    lan: String,
+    secrets: String,
+}
+
+fn stored_json(offer: &EgressOffer) -> Result<Stored, DatabaseError> {
+    Ok(Stored {
+        destinations: serde_json::to_string(&offer.destinations)
+            .map_err(|_| DatabaseError::corrupt("egress destinations"))?,
+        lan: serde_json::to_string(&offer.lan)
+            .map_err(|_| DatabaseError::corrupt("egress lan destinations"))?,
+        secrets: serde_json::to_string(&offer.secrets)
+            .map_err(|_| DatabaseError::corrupt("egress secrets"))?,
+    })
+}
+
 /// The consent's part of [`Store::consent_installation`]: reads the inputs,
 /// asks the closure for the node's terms, compares the member's hash in
 /// constant time and stores the node's computation, never the request's.
@@ -568,50 +693,104 @@ pub(crate) fn consent_terms<E>(
 where
     E: FnOnce(&EgressInputs) -> EgressOffer,
 {
-    let inputs: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT a.manifest_json, COALESCE(ae.external, 0) FROM application a \
-             LEFT JOIN application_egress ae ON ae.application_id = a.id WHERE a.id = ?1",
-            [application],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let (manifest_json, approved) = inputs.ok_or(DatabaseError::corrupt("application"))?;
-    let offer = egress(&EgressInputs {
-        manifest_json,
-        approved_external: approved == 1,
-    });
-    if offer.destinations.is_empty() {
+    let offer = offer_for(conn, application, egress)?;
+    if offer_is_empty(&offer) {
         return Ok(ConsentTerms::Empty);
     }
-    let matches = presented.is_some_and(|presented| {
-        bool::from(subtle::ConstantTimeEq::ct_eq(
-            &presented[..],
-            &offer.terms_sha256[..],
-        ))
-    });
-    if !matches {
+    if !hash_matches(presented, &offer) {
         return Ok(ConsentTerms::Mismatch);
     }
-    let destinations = serde_json::to_string(&offer.destinations)
-        .map_err(|_| DatabaseError::corrupt("egress destinations"))?;
-    let secrets = serde_json::to_string(&offer.secrets)
-        .map_err(|_| DatabaseError::corrupt("egress secrets"))?;
+    let json = stored_json(&offer)?;
     conn.execute(
         "INSERT INTO installation_egress (installation_id, terms_sha256, destinations_json, \
-         secrets_json, consented_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+         secrets_json, consented_at, lan_json, actuates) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             installation,
             &offer.terms_sha256[..],
-            destinations,
-            secrets,
-            time_to_sql(now)?
+            json.destinations,
+            json.secrets,
+            time_to_sql(now)?,
+            json.lan,
+            i64::from(offer.actuates)
         ],
     )?;
-    Ok(ConsentTerms::Recorded(EgressConsentRecord {
-        terms_sha256: offer.terms_sha256,
-        destinations: offer.destinations,
-        secrets: offer.secrets,
-        consented_at: now,
-    }))
+    Ok(ConsentTerms::Recorded(record_of(offer, now)))
+}
+
+/// What a member's second consent did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reconsent {
+    /// The member's hash matched the node's computation; the stored
+    /// consent is now exactly that computation. `before` is the hash it
+    /// replaced, if the installation had consented to egress before.
+    Replaced {
+        /// The consent now stored.
+        record: EgressConsentRecord,
+        /// The hash of the consent it replaced.
+        before: Option<[u8; 32]>,
+    },
+    /// The hash is missing or differs from the node's computation.
+    Mismatch,
+    /// The node offers nothing now: there is nothing to consent to.
+    NothingOffered,
+}
+
+/// A second consent to egress for an `active` installation: the node
+/// computes its offer from the rows of this transaction, compares the
+/// member's hash in constant time, and **replaces** the stored consent with
+/// its own computation (never the request's). It may be narrower than the
+/// one it replaces; what the member is asked to agree to is always the whole
+/// offer, so that what is stored is what the hash covered.
+pub(crate) fn reconsent_terms<E>(
+    conn: &Connection,
+    installation: &str,
+    application: &str,
+    presented: [u8; 32],
+    now: UnixTime,
+    egress: E,
+) -> Result<Reconsent, DatabaseError>
+where
+    E: FnOnce(&EgressInputs) -> EgressOffer,
+{
+    let offer = offer_for(conn, application, egress)?;
+    if offer_is_empty(&offer) {
+        return Ok(Reconsent::NothingOffered);
+    }
+    if !hash_matches(Some(presented), &offer) {
+        return Ok(Reconsent::Mismatch);
+    }
+    let before: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT terms_sha256 FROM installation_egress WHERE installation_id = ?1",
+            [installation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let json = stored_json(&offer)?;
+    conn.execute(
+        "INSERT INTO installation_egress (installation_id, terms_sha256, destinations_json, \
+         secrets_json, consented_at, lan_json, actuates) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT (installation_id) DO UPDATE SET \
+         terms_sha256 = excluded.terms_sha256, destinations_json = excluded.destinations_json, \
+         secrets_json = excluded.secrets_json, consented_at = excluded.consented_at, \
+         lan_json = excluded.lan_json, actuates = excluded.actuates",
+        params![
+            installation,
+            &offer.terms_sha256[..],
+            json.destinations,
+            json.secrets,
+            time_to_sql(now)?,
+            json.lan,
+            i64::from(offer.actuates)
+        ],
+    )?;
+    let before = before
+        .map(|bytes| {
+            <[u8; 32]>::try_from(bytes).map_err(|_| DatabaseError::corrupt("terms_sha256"))
+        })
+        .transpose()?;
+    Ok(Reconsent::Replaced {
+        record: record_of(offer, now),
+        before,
+    })
 }

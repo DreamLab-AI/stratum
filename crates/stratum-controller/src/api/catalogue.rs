@@ -175,16 +175,31 @@ fn approve(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             ));
         }
     }
-    let approve_external = request
-        .egress_approval
-        .is_some_and(|approval| approval.external);
-    if approve_external && manifest.egress.is_none() {
-        return Err(Refusal::from(ApiError::bad_request(
+    let approval = request.egress_approval.unwrap_or_default();
+    let declared = manifest.egress.as_ref();
+    for (asked, declares, field) in [
+        (
+            approval.external,
+            declared.is_some_and(|egress| !egress.external.is_empty()),
             "egress_approval.external is set, and the manifest declares no egress.external list",
-        )));
+        ),
+        (
+            approval.lan,
+            declared.is_some_and(|egress| !egress.lan.is_empty()),
+            "egress_approval.lan is set, and the manifest declares no egress.lan list",
+        ),
+        (
+            approval.actuation,
+            declared.is_some_and(|egress| egress.actuates),
+            "egress_approval.actuation is set, and the manifest does not declare egress.actuates",
+        ),
+    ] {
+        if asked && !declares {
+            return Err(Refusal::from(ApiError::bad_request(field)));
+        }
     }
     let new = store::NewApplication {
-        egress_external: approve_external,
+        egress: approval,
         id: random_id()?,
         name: manifest.name.clone(),
         version: manifest.version.clone(),
@@ -312,6 +327,8 @@ fn set_egress(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             &id,
             EgressApproval {
                 external: request.external,
+                lan: request.lan,
+                actuation: request.actuation,
             },
             |egress_approval| {
                 stored_json(
@@ -322,7 +339,7 @@ fn set_egress(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         )
         .map_err(application_error)?;
     if let Outcome::Fresh { value, .. } = &outcome {
-        tracing::info!(application = %id, external = value.external, "egress approval set");
+        tracing::info!(application = %id, external = value.external, lan = value.lan, actuation = value.actuation, "egress approval set");
     }
     Ok(from_stored(outcome.into_response()))
 }
@@ -337,12 +354,10 @@ fn list_applications(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         .iter()
         .map(|listing| {
             let mut view = convert::application_view(listing)?;
-            view.egress_approval = EgressApproval {
-                external: core
-                    .store
-                    .application_egress_external(listing.application.id())
-                    .map_err(|err| convert::Unmapped::new("egress approval", err.to_string()))?,
-            };
+            view.egress_approval = core
+                .store
+                .application_egress_approval(listing.application.id())
+                .map_err(|err| convert::Unmapped::new("egress approval", err.to_string()))?;
             Ok::<_, convert::Unmapped>(view)
         })
         .collect::<Result<Vec<_>, _>>()?;

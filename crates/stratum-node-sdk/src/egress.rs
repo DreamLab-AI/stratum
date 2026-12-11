@@ -1,4 +1,4 @@
-//! A tunnel through the lease's egress socket (Step 4f, slice 3).
+//! A tunnel through the lease's egress socket (Step 4f, slices 3 and 4).
 //!
 //! A job with approved egress has a second socket, read-only in its
 //! container at `/run/stratum-egress/egress.sock`. It speaks HTTP `CONNECT`
@@ -52,12 +52,32 @@ fn is_plain_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
+/// The `host:port` of a `CONNECT` line: a plain name or IPv4 literal as it
+/// is, an IPv6 literal in brackets, nothing else. `None` for a host that
+/// could break the request or a port of 0.
+fn authority(host: &str, port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    if is_plain_host(host) {
+        Some(format!("{host}:{port}"))
+    } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        Some(format!("[{host}]:{port}"))
+    } else {
+        None
+    }
+}
+
 /// Opens a tunnel to `host:port` through the egress socket at `socket`.
+///
+/// `host` is a DNS name, or, for a LAN destination the manifest lists as one,
+/// an IP literal (IPv6 without brackets). Whether the lease may reach it is
+/// the service's to say.
 ///
 /// # Errors
 ///
 /// [`EgressError::BadDestination`] for a host that is not a plain name or
-/// port 0; [`EgressError::Refused`] with the service's status and reason;
+/// an IP literal, or port 0; [`EgressError::Refused`] with the service's status and reason;
 /// [`EgressError::Io`] and [`EgressError::Malformed`] for the connection.
 pub fn connect(
     socket: &Path,
@@ -65,15 +85,13 @@ pub fn connect(
     port: u16,
     timeout: Duration,
 ) -> Result<UnixStream, EgressError> {
-    if !is_plain_host(host) || port == 0 {
-        return Err(EgressError::BadDestination);
-    }
+    let authority = authority(host, port).ok_or(EgressError::BadDestination)?;
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write!(
         stream,
-        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
     )?;
     stream.flush()?;
     // The answer's head ends at the first blank line; read no further, so

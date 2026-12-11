@@ -1,7 +1,8 @@
-//! Approved egress, the member's side (Step 4f, slice 3): reading the
+//! Approved egress, the member's side (Step 4f, slices 3 and 4): reading the
 //! terms the node offers, recomputing their hash, printing them and
 //! sending **only the client's own hash** at consent; and `stratum app
-//! egress`.
+//! egress`, and `stratum app egress-consent` for the second consent that a
+//! widened approval needs.
 //!
 //! # The consent binds what the node enforces
 //!
@@ -26,15 +27,18 @@
 
 use serde_json::json;
 use stratum_node_core::{
-    ApplicationId, EgressTerms, InstallationEgressView, InstallationId, Manifest, OfferedEgress,
+    ApplicationId, Catalogue, EgressTerms, InstallationEgressView, InstallationId, Manifest,
+    OfferedEgress, OperationId, ReconsentRequest, ReconsentResponse, Sha256Digest,
 };
 
-use super::{Tenant, INSTALLATIONS};
+use super::{Tenant, CATALOGUE, INSTALLATIONS};
 use crate::error::CliError;
 use crate::exit;
 use crate::origin::GateTarget;
 use crate::output::sanitize;
-use crate::session::Session;
+use crate::session::{to_body, Confirmation, Session};
+
+type Json = serde_json::Value;
 
 /// What `app install` prints about an application with approved egress,
 /// before it asks: [`stratum_node_core::EGRESS_STATEMENT`], which the
@@ -85,6 +89,33 @@ pub(super) fn check_offered(
              declare; nothing was written"
         )));
     }
+    let declared_lan = manifest
+        .egress
+        .as_ref()
+        .map(|egress| egress.lan.as_slice())
+        .unwrap_or_default();
+    if let Some(extra) = terms
+        .lan()
+        .iter()
+        .find(|destination| !declared_lan.contains(destination))
+    {
+        return Err(CliError::TermsChanged(format!(
+            "the node offers the LAN destination {extra}, which the application's manifest does \
+             not declare; nothing was written"
+        )));
+    }
+    if terms.actuates()
+        && !manifest
+            .egress
+            .as_ref()
+            .is_some_and(|egress| egress.actuates)
+    {
+        return Err(CliError::TermsChanged(
+            "the node says the application acts on something outside the node, which its \
+             manifest does not declare; nothing was written"
+                .to_owned(),
+        ));
+    }
     let mut names: Vec<&str> = manifest
         .secrets
         .iter()
@@ -112,6 +143,22 @@ pub(super) fn preview(terms: &EgressTerms) -> Vec<String> {
             .iter()
             .map(|destination| format!("  {}", sanitize(&destination.to_string()))),
     );
+    if !terms.lan().is_empty() {
+        lines.push("on your local network (LAN):".to_owned());
+        lines.extend(
+            terms
+                .lan()
+                .iter()
+                .map(|destination| format!("  {}", sanitize(&destination.to_string()))),
+        );
+    }
+    if terms.actuates() {
+        lines.push(
+            "this application says it ACTS on something outside the node (it switches a device \
+             or sends a message): consenting covers that"
+                .to_owned(),
+        );
+    }
     if terms.secrets().is_empty() {
         lines.push("secrets it may be given: none".to_owned());
     } else {
@@ -132,7 +179,7 @@ pub(super) fn preview(terms: &EgressTerms) -> Vec<String> {
 
 /// The lines of `app egress`.
 fn describe(view: &InstallationEgressView) -> Vec<String> {
-    let list = |what: &str, items: &[stratum_node_core::EgressDestination]| {
+    fn list<T: ToString>(what: &str, items: &[T]) -> String {
         if items.is_empty() {
             format!("{what}: none")
         } else {
@@ -145,17 +192,44 @@ fn describe(view: &InstallationEgressView) -> Vec<String> {
                     .join(", ")
             )
         }
-    };
+    }
     let mut lines = vec![
         list("consented", &view.consented),
         list("in force now", &view.in_force),
     ];
+    if !view.consented_lan.is_empty() || !view.in_force_lan.is_empty() {
+        lines.push(list("consented (LAN)", &view.consented_lan));
+        lines.push(list("in force now (LAN)", &view.in_force_lan));
+    }
+    if view.actuates_consented {
+        lines.push(format!(
+            "acts on something outside the node: consented, {}",
+            if view.actuates_in_force {
+                "in force now"
+            } else {
+                "not in force now"
+            }
+        ));
+    }
     if let Some(offered) = &view.offered {
         lines.push(list(
             "offered now (not yet consented)",
             &offered.destinations,
         ));
+        if !offered.lan.is_empty() {
+            lines.push(list("offered now (LAN)", &offered.lan));
+        }
+        if offered.actuates {
+            lines.push("offered now: acts on something outside the node".to_owned());
+        }
         lines.push(format!("offered terms sha256: {}", offered.terms_sha256));
+    }
+    if view.reconsent {
+        lines.push(
+            "the node now offers more than you consented to, and nothing of it is in force: \
+             `stratum app egress-consent` shows it and asks"
+                .to_owned(),
+        );
     }
     if let Some(hash) = &view.terms_sha256 {
         lines.push(format!("consented terms sha256: {hash}"));
@@ -165,6 +239,21 @@ fn describe(view: &InstallationEgressView) -> Vec<String> {
         view.bytes_today, view.day_limit_bytes
     ));
     lines
+}
+
+/// The operation ID of a second consent: derived from the terms it is to,
+/// so that the same terms sent again are the same request (the node answers
+/// the stored response) and other terms are another one.
+fn reconsent_operation_id(
+    installation: &InstallationId,
+    terms: &Sha256Digest,
+) -> Result<OperationId, CliError> {
+    let digest =
+        Sha256Digest::of(format!("stratum app egress-consent\n{installation}\n{terms}").as_bytes())
+            .to_hex();
+    format!("reconsent-{}", &digest[..32])
+        .parse()
+        .map_err(|err| CliError::Local(format!("derived consent operation id: {err}")))
 }
 
 impl Session {
@@ -204,6 +293,121 @@ impl Session {
             } else {
                 exit::OK
             })
+        })
+    }
+}
+
+impl Session {
+    /// `stratum app egress-consent <installation>`: the second consent. When
+    /// the administrator has approved more for the application, or the node
+    /// has switched a class on, since the member consented, nothing of it
+    /// is in force until the member agrees to it. This command reads what
+    /// the node offers now, checks it against the application's manifest
+    /// and its own recomputation of the hash (exit 67 on a difference),
+    /// prints the terms and the statement, asks, and sends **its own hash**.
+    /// With nothing more offered it says so and changes nothing. Signed.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::TermsChanged`] (exit 67) when the node's terms do not
+    /// match what it sent or the manifest, or the node answers
+    /// `terms_changed`; [`CliError::NotConfirmed`]; key, transport,
+    /// protocol and server errors.
+    pub fn app_egress_consent(
+        &self,
+        target: &GateTarget,
+        installation: &InstallationId,
+        confirmation: Confirmation,
+    ) -> Result<u8, CliError> {
+        self.with_tenant(target, |tenant: &Tenant<'_>| {
+            let (view, _raw): (InstallationEgressView, Json) =
+                tenant.get(&format!("{INSTALLATIONS}/{installation}/egress"))?;
+            let offered = match (&view.offered, view.reconsent) {
+                (Some(offered), true) => offered,
+                _ => {
+                    self.output().json(&json!({
+                        "installation": installation,
+                        "reconsent": false,
+                    }))?;
+                    return self
+                        .output()
+                        .line(&format!(
+                            "installation {installation}: the node offers nothing beyond what you \
+                         consented to"
+                        ))
+                        .map(|()| exit::OK);
+                }
+            };
+            let (installation_view, _raw) = tenant.installation(installation)?;
+            let (catalogue, _raw): (Catalogue, Json) = tenant.get(CATALOGUE)?;
+            let Some(entry) = catalogue
+                .applications
+                .iter()
+                .find(|entry| entry.application == installation_view.application)
+            else {
+                return Err(CliError::Usage(format!(
+                    "application {} is not in this node's catalogue, so its manifest cannot be \
+                     checked against what the node offers",
+                    installation_view.application
+                )));
+            };
+            let terms = check_offered(
+                offered,
+                *installation,
+                installation_view.application,
+                &entry.manifest,
+            )?;
+            for line in preview(&terms) {
+                self.output().line(&line)?;
+            }
+            let question = format!(
+                "consent installation {installation} to these egress terms? Jobs of it can then \
+                 reach everything listed above"
+            );
+            if !self.confirmed(&question, confirmation)? {
+                return Err(CliError::NotConfirmed);
+            }
+            let operation = reconsent_operation_id(installation, &terms.sha256())?;
+            tenant.note_operation(&operation, "")?;
+            let body = to_body(&ReconsentRequest {
+                operation_id: operation.clone(),
+                // The client's own hash of the terms it printed.
+                egress_terms_sha256: terms.sha256(),
+            })?;
+            let answer: Result<(ReconsentResponse, Json), CliError> = tenant.post(
+                &format!("{INSTALLATIONS}/{installation}/egress-consent"),
+                &body,
+            );
+            let (answer, _raw) = match answer {
+                Ok(answer) => answer,
+                Err(CliError::Server { code, .. }) if code == "terms_changed" => {
+                    return Err(CliError::TermsChanged(format!(
+                        "the egress terms of installation {installation} are not the ones you \
+                         were shown: nothing was consented. `stratum app egress {installation}` \
+                         shows what the node offers now"
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if answer.terms_sha256 != terms.sha256() {
+                return Err(CliError::Refused(format!(
+                    "the node holds terms with hash {} for installation {installation}, not the \
+                     {} you were shown",
+                    answer.terms_sha256,
+                    terms.sha256()
+                )));
+            }
+            self.output().json(&json!({
+                "operation_id": operation.as_str(),
+                "installation": installation,
+                "reconsent": true,
+                "terms_sha256": answer.terms_sha256,
+            }))?;
+            self.output().line(&format!(
+                "installation {installation}: consented again; egress terms sha256 {}",
+                answer.terms_sha256
+            ))?;
+            Ok(exit::OK)
         })
     }
 }

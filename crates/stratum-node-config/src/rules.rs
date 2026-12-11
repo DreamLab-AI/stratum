@@ -184,6 +184,29 @@ pub(crate) fn age_recipients(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// `egress.lan_cidrs`: at most [`MAX_LAN_CIDRS`](stratum_node_core::MAX_LAN_CIDRS)
+/// ranges, each in canonical form, inside private space, overlapping nothing
+/// no class may reach, none twice; the same rules the egress service applies
+/// to the ranges it is given, so that what is refused here is not honoured
+/// there.
+pub(crate) fn lan_cidrs(value: &Value) -> Result<(), String> {
+    let list = value.as_string_list().unwrap_or_default();
+    stratum_node_core::parse_lan_cidrs(list)
+        .map(|_| ())
+        .map_err(|(index, why)| {
+            if index >= stratum_node_core::MAX_LAN_CIDRS
+                && list.len() > stratum_node_core::MAX_LAN_CIDRS
+            {
+                format!(
+                    "must hold at most {} ranges",
+                    stratum_node_core::MAX_LAN_CIDRS
+                )
+            } else {
+                format!("entry {} {why}", index + 1)
+            }
+        })
+}
+
 pub(crate) fn secret_ref(value: &Value) -> Result<(), String> {
     let s = value.as_str().unwrap_or_default();
     if s.chars().any(|c| c.is_whitespace() || c.is_control()) {

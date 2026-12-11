@@ -1360,7 +1360,9 @@ fn sj110_application_add_sends_the_egress_approval_only_when_asked() {
     );
     assert_eq!(approved.code, 0, "stderr: {}", approved.stderr);
     assert!(
-        approved.stdout.contains("you are approving this list"),
+        approved
+            .stdout
+            .contains("you are approving what is marked above"),
         "{}",
         approved.stdout
     );
@@ -1434,4 +1436,141 @@ fn sj110_application_egress_sends_the_approval_and_checks_the_answer() {
         ],
     );
     assert_eq!(off.code, i32::from(exit::REFUSED), "stderr: {}", off.stderr);
+}
+
+/// SJ156: `application add --approve-egress lan` and `actuation`, and
+/// `application egress --lan on --actuation on`, send each class in the
+/// signed body, say what they approve, refuse a class the manifest does not
+/// declare before sending anything, and the answer must be the approval
+/// asked for.
+#[test]
+fn sj156_the_administrators_commands_carry_the_lan_class_and_the_actuation() {
+    const APPLICATIONS: &str = "/api/v1/applications";
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let image = report_manifest()["image_id"].clone();
+    let mut declared = report_manifest();
+    declared["egress"] = json!({
+        "external": [{"host": "api.example.org", "port": 443}],
+        "lan": [{"host": "192.168.10.7", "port": 8080}],
+        "actuates": true
+    });
+    declared["schedule"] = json!({"missed": "skip"});
+    let file = fx.path("manifest.json");
+    std::fs::write(&file, declared.to_string()).expect("write manifest");
+    let file = file.to_str().expect("utf8");
+    node.force(
+        APPLICATIONS,
+        200,
+        &json!({"application": APP_ID, "state": "approved", "image_id": image}).to_string(),
+    );
+    let added = fx.run(
+        &node.url(),
+        &[
+            "application",
+            "add",
+            file,
+            "--approve-egress",
+            "lan",
+            "--approve-egress",
+            "actuation",
+            "--yes",
+            "--operation-id",
+            "add-3",
+        ],
+    );
+    assert_eq!(added.code, 0, "stderr: {}", added.stderr);
+    for needle in [
+        "egress it declares (LAN):",
+        "192.168.10.7:8080",
+        "it says it ACTS on something outside the node",
+        "you are approving what is marked above",
+    ] {
+        assert!(added.stdout.contains(needle), "{needle}:\n{}", added.stdout);
+    }
+    let sent = posted(&node.take());
+    let body: Json = serde_json::from_str(&sent[0].1).expect("JSON");
+    assert_eq!(
+        body["egress_approval"],
+        json!({"external": false, "lan": true, "actuation": true})
+    );
+
+    // A class the manifest does not declare cannot be approved.
+    let bare = fx.path("bare.json");
+    std::fs::write(&bare, egress_manifest().to_string()).expect("write manifest");
+    for class in ["lan", "actuation"] {
+        let refused = fx.run(
+            &node.url(),
+            &[
+                "application",
+                "add",
+                bare.to_str().expect("utf8"),
+                "--approve-egress",
+                class,
+                "--yes",
+            ],
+        );
+        assert_eq!(refused.code, 64, "{class}: {}", refused.stderr);
+        assert!(posted(&node.take()).is_empty(), "{class}: nothing was sent");
+    }
+
+    // `application egress` states every class it sets; the answer must match.
+    let path = format!("/api/v1/applications/{APP_ID}/egress");
+    let node_did = node.did();
+    node.force(
+        &path,
+        200,
+        &json!({"egress_approval": {"external": true, "lan": true, "actuation": true}}).to_string(),
+    );
+    let on = fx.run(
+        &node.url(),
+        &[
+            "--json",
+            "application",
+            "egress",
+            APP_ID,
+            "--external",
+            "on",
+            "--lan",
+            "on",
+            "--actuation",
+            "on",
+            "--yes",
+            "--operation-id",
+            "egress-3",
+        ],
+    );
+    assert_eq!(on.code, 0, "stderr: {}", on.stderr);
+    let sent = posted(&node.take());
+    assert_eq!(
+        serde_json::from_str::<Json>(&sent[0].1).expect("JSON"),
+        json!({"node": node_did, "operation_id": "egress-3", "external": true, "lan": true, "actuation": true})
+    );
+    // The answer leaves the LAN class off though it was asked for: refused.
+    node.force(
+        &path,
+        200,
+        &json!({"egress_approval": {"external": true, "actuation": true}}).to_string(),
+    );
+    let mismatch = fx.run(
+        &node.url(),
+        &[
+            "application",
+            "egress",
+            APP_ID,
+            "--external",
+            "on",
+            "--lan",
+            "on",
+            "--actuation",
+            "on",
+            "--yes",
+        ],
+    );
+    assert_eq!(
+        mismatch.code,
+        i32::from(exit::REFUSED),
+        "{}",
+        mismatch.stderr
+    );
 }

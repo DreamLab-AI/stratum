@@ -1294,6 +1294,8 @@ impl Store {
                     .join(","),
             );
             egress_detail.insert("secrets".to_owned(), terms.secrets.join(","));
+            egress_detail.insert("lan".to_owned(), lan_text(&terms.lan));
+            egress_detail.insert("actuates".to_owned(), terms.actuates.to_string());
             audit::append(
                 &tx,
                 bound.now(),
@@ -1333,6 +1335,110 @@ impl Store {
         mutation::record(&tx, &bound, action::CONSENT_RECORDED, &response)?;
         tx.commit()?;
         Ok(Outcome::Fresh { value, response })
+    }
+
+    /// Records a member's **second** consent to egress, for an `active`
+    /// installation, in one immediate transaction: the node computes its
+    /// offer from this transaction's rows, compares the member's hash in
+    /// constant time and **replaces** the stored consent with its own
+    /// computation. Nothing widens by itself; this is the one transition
+    /// that can.
+    ///
+    /// The replay check binds the operation ID to
+    /// `installation.egress_reconsented` and the installation. Then: the
+    /// signer is the owner and `active` in the installation's generation, and
+    /// the installation is `active`. One `installation.egress_reconsented`
+    /// record is written, with the hash replaced and the hash now held.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallationError::UnknownInstallation`],
+    /// [`InstallationError::NotOwner`], [`InstallationError::MemberNotActive`],
+    /// [`InstallationError::InvalidTransition`],
+    /// [`InstallationError::TermsChanged`] (the hash differs, or is the hash
+    /// of nothing because the node offers nothing),
+    /// [`InstallationError::OperationConflict`] and
+    /// [`InstallationError::Database`].
+    pub fn reconsent_installation_egress<E, F>(
+        &mut self,
+        mutation: &Mutation,
+        id: &str,
+        presented: [u8; 32],
+        egress: E,
+        respond: F,
+    ) -> Result<Outcome<crate::EgressConsentRecord>, InstallationError>
+    where
+        E: FnOnce(&crate::EgressInputs) -> crate::EgressOffer,
+        F: FnOnce(&crate::EgressConsentRecord) -> StoredResponse,
+    {
+        if self.schema < DB_SCHEMA_VERSION {
+            return Err(InstallationError::InvalidTransition {
+                from: InstallationState::Active,
+            });
+        }
+        let tx = self.write()?;
+        let bound = bound_installation(mutation, id);
+        if let ReplayCheck::Replayed(stored) =
+            mutation::check(&tx, &bound, action::INSTALLATION_EGRESS_RECONSENTED)?
+        {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let found = fetch_installation(&tx, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        let owner = require_owner(&tx, &bound, &found)?;
+        if found.state != InstallationState::Active {
+            return Err(InstallationError::InvalidTransition { from: found.state });
+        }
+        let record = match crate::egress::reconsent_terms(
+            &tx,
+            id,
+            &found.application_id,
+            presented,
+            bound.now(),
+            egress,
+        )? {
+            crate::egress::Reconsent::Replaced { record, before } => (record, before),
+            crate::egress::Reconsent::Mismatch | crate::egress::Reconsent::NothingOffered => {
+                return Err(InstallationError::TermsChanged);
+            }
+        };
+        let (record, before) = record;
+        let mut detail = installation_detail(&mutation_detail(&bound), &found);
+        detail.insert(
+            "terms_sha256_before".to_owned(),
+            before.map_or_else(String::new, |hash| hex_lower(&hash)),
+        );
+        detail.insert("terms_sha256".to_owned(), hex_lower(&record.terms_sha256));
+        detail.insert(
+            "destinations".to_owned(),
+            record
+                .destinations
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        detail.insert("lan".to_owned(), lan_text(&record.lan));
+        detail.insert("actuates".to_owned(), record.actuates.to_string());
+        audit::append(
+            &tx,
+            bound.now(),
+            Actor::Principal(owner.did()),
+            action::INSTALLATION_EGRESS_RECONSENTED,
+            &detail,
+        )?;
+        let response = respond(&record);
+        mutation::record(
+            &tx,
+            &bound,
+            action::INSTALLATION_EGRESS_RECONSENTED,
+            &response,
+        )?;
+        tx.commit()?;
+        Ok(Outcome::Fresh {
+            value: record,
+            response,
+        })
     }
 
     /// Withdraws an installation: `pending_consent` or `active` →
@@ -2030,4 +2136,12 @@ fn hex_lower(bytes: &[u8]) -> String {
             let _ = write!(out, "{byte:02x}");
             out
         })
+}
+
+/// The LAN destinations as an audit detail value.
+fn lan_text(lan: &[stratum_node_core::LanDestination]) -> String {
+    lan.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }

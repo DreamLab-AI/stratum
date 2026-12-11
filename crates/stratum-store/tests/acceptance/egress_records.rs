@@ -3,10 +3,18 @@
 //! view may list), SJ104 to SJ106 (usage, audit, the day), SJ108 (the
 //! migration from schema 8) and SJ109 (the reserved names).
 
-use stratum_node_core::{EgressApproval, EgressDestination, EgressTerms, UnixTime};
+use stratum_node_core::{EgressApproval, EgressDestination, EgressTerms, LanDestination, UnixTime};
 
-const ON: EgressApproval = EgressApproval { external: true };
-const OFF: EgressApproval = EgressApproval { external: false };
+const ON: EgressApproval = EgressApproval {
+    external: true,
+    lan: false,
+    actuation: false,
+};
+const OFF: EgressApproval = EgressApproval {
+    external: false,
+    lan: false,
+    actuation: false,
+};
 use stratum_store::{
     action, Actor, AppendAuditError, AuditDetail, EgressOffer, EgressUsageRow, InstallationError,
     InvalidActionError, JobCreate, NewJob, Outcome, Store, MAX_REFUSALS_PER_LEASE,
@@ -17,7 +25,7 @@ use crate::catalogue::{
     assert_unchanged, claim, combine, consent_for, hex_id, new_application, ok, records, snapshot,
     suspend, World,
 };
-use crate::common::{admin, at, back_to_schema_8, did, raw};
+use crate::common::{admin, at, back_to_schema_8, back_to_schema_9, did, raw};
 
 const OWNER: u8 = 20;
 const APPLICATION: u32 = 1;
@@ -53,6 +61,8 @@ fn application_id() -> stratum_node_core::ApplicationId {
 fn offer_of(terms: &EgressTerms) -> EgressOffer {
     EgressOffer {
         destinations: terms.destinations().to_vec(),
+        lan: terms.lan().to_vec(),
+        actuates: terms.actuates(),
         secrets: terms.secrets().to_vec(),
         terms_sha256: *terms.sha256().as_bytes(),
     }
@@ -65,7 +75,7 @@ fn pending(approval: EgressApproval) -> World {
     crate::app_keys::admit_active_member(&mut world.store, did(OWNER), OWNER);
     let mutation = world.mutation(admin(), "approve-app", "app", at(100));
     let mut new = new_application(&hex_id(APPLICATION));
-    new.egress_external = approval.external;
+    new.egress = approval;
     world
         .store
         .approve_application(&mutation, &new, ok)
@@ -161,7 +171,13 @@ fn row(lease: &str, host: &str, reason: &str, tunnels: u64, up: u64, down: u64) 
 fn sj84_the_approval_is_the_administrators_audited_and_replayed() {
     let mut world = pending(OFF);
     let app = hex_id(APPLICATION);
-    assert!(!world.store.application_egress_external(&app).expect("read"));
+    assert!(
+        !world
+            .store
+            .application_egress_approval(&app)
+            .expect("read")
+            .external
+    );
 
     // A member may not; an unknown application is unknown; neither writes.
     let before = snapshot(world.store.path());
@@ -187,12 +203,18 @@ fn sj84_the_approval_is_the_administrators_audited_and_replayed() {
         .set_application_egress(&mutation, &app, ON, |_| ok(&()))
         .expect("set");
     assert!(matches!(fresh, Outcome::Fresh { value: ON, .. }));
-    assert!(world.store.application_egress_external(&app).expect("read"));
+    assert!(
+        world
+            .store
+            .application_egress_approval(&app)
+            .expect("read")
+            .external
+    );
     let written = records(&world.store, action::APPLICATION_EGRESS_CHANGED);
     assert_eq!(written.len(), 1);
     assert_eq!(written[0].actor(), Actor::Principal(admin()));
-    assert_eq!(written[0].detail()["from"], "false");
-    assert_eq!(written[0].detail()["to"], "true");
+    assert_eq!(written[0].detail()["from_external"], "false");
+    assert_eq!(written[0].detail()["to_external"], "true");
     assert_eq!(written[0].detail()["target"], app);
 
     // A resend answers the stored answer and writes nothing.
@@ -225,7 +247,13 @@ fn sj84_the_approval_is_the_administrators_audited_and_replayed() {
         .store
         .set_application_egress(&mutation, &app, OFF, |_| ok(&()))
         .expect("off");
-    assert!(!world.store.application_egress_external(&app).expect("read"));
+    assert!(
+        !world
+            .store
+            .application_egress_approval(&app)
+            .expect("read")
+            .external
+    );
     assert_eq!(
         records(&world.store, action::APPLICATION_EGRESS_CHANGED).len(),
         2
@@ -237,7 +265,7 @@ fn sj84_an_application_is_approved_with_egress_only_when_asked() {
     let mut world = World::new();
     let mutation = world.mutation(admin(), "approve-a", "a", at(100));
     let mut new = new_application(&hex_id(1));
-    new.egress_external = true;
+    new.egress = ON;
     world
         .store
         .approve_application(&mutation, &new, ok)
@@ -247,14 +275,20 @@ fn sj84_an_application_is_approved_with_egress_only_when_asked() {
         .store
         .approve_application(&mutation, &new_application(&hex_id(2)), ok)
         .expect("approve");
-    assert!(world
-        .store
-        .application_egress_external(&hex_id(1))
-        .expect("on"));
-    assert!(!world
-        .store
-        .application_egress_external(&hex_id(2))
-        .expect("off"));
+    assert!(
+        world
+            .store
+            .application_egress_approval(&hex_id(1))
+            .expect("on")
+            .external
+    );
+    assert!(
+        !world
+            .store
+            .application_egress_approval(&hex_id(2))
+            .expect("off")
+            .external
+    );
     let approved = records(&world.store, action::APPLICATION_APPROVED);
     assert_eq!(approved[0].detail()["egress_external"], "true");
     assert!(!approved[1].detail().contains_key("egress_external"));
@@ -356,7 +390,7 @@ fn sj88_the_closure_sees_the_approval_the_transaction_reads() {
                 &[],
                 combine,
                 |inputs| {
-                    seen.set(Some(inputs.approved_external));
+                    seen.set(Some(inputs.approval.external));
                     assert!(inputs.manifest_json.contains("report"));
                     EgressOffer::none()
                 },
@@ -402,7 +436,10 @@ fn sj89_the_consent_stays_what_it_was_when_the_approval_moves() {
             .set_application_egress(
                 &mutation,
                 &app,
-                EgressApproval { external: on },
+                EgressApproval {
+                    external: on,
+                    ..EgressApproval::default()
+                },
                 |_| ok(&()),
             )
             .expect("flip");
@@ -430,7 +467,7 @@ fn sj92_only_a_current_lease_of_an_active_member_with_a_consent_is_listed() {
     assert_eq!(inputs[0].lease, lease);
     assert_eq!(inputs[0].installation, hex_id(INSTALLATION));
     assert_eq!(inputs[0].owner, did(OWNER));
-    assert!(inputs[0].approved_external);
+    assert!(inputs[0].approval.external);
     assert_eq!(inputs[0].consented, [dest("api.example.org", 443)]);
     assert!(inputs[0].manifest_json.contains("report"));
     assert!(world
@@ -450,7 +487,11 @@ fn sj92_only_a_current_lease_of_an_active_member_with_a_consent_is_listed() {
         .store
         .set_application_egress(&mutation, &hex_id(APPLICATION), OFF, |_| ok(&()))
         .expect("off");
-    assert!(!world.store.egress_lease_inputs().expect("inputs")[0].approved_external);
+    assert!(
+        !world.store.egress_lease_inputs().expect("inputs")[0]
+            .approval
+            .external
+    );
 
     // A suspended member's lease is not listed; a started lease still is;
     // an ended one is not.
@@ -723,7 +764,12 @@ fn sj108_a_schema_8_database_opens_at_schema_9_in_one_transaction() {
     let before = Store::open_read_only(&path).expect("read-only open of a schema 8 file");
     assert_eq!(before.schema_version(), 8);
     // A schema 8 file has no egress to show, and the secrets still work.
-    assert!(!before.application_egress_external(&hex_id(1)).expect("off"));
+    assert!(
+        !before
+            .application_egress_approval(&hex_id(1))
+            .expect("off")
+            .external
+    );
     assert!(before
         .installation_egress(&hex_id(2))
         .expect("none")
@@ -743,7 +789,7 @@ fn sj108_a_schema_8_database_opens_at_schema_9_in_one_transaction() {
     drop(before);
 
     let store = Store::open(&path).expect("migrates");
-    assert_eq!(store.schema_version(), 9);
+    assert_eq!(store.schema_version(), 10);
     store.verify_audit().expect("the chain is whole");
     let migrated: Vec<_> = store
         .audit_entries(0, 10_000)
@@ -754,7 +800,7 @@ fn sj108_a_schema_8_database_opens_at_schema_9_in_one_transaction() {
         .collect();
     let last = migrated.last().expect("a migration record");
     assert_eq!(last.detail()["from"], "8");
-    assert_eq!(last.detail()["to"], "9");
+    assert_eq!(last.detail()["to"], "10");
     assert_eq!(
         store.audit_entries(0, 10_000).expect("audit").len(),
         audit_before + 1,
@@ -886,4 +932,463 @@ fn sj92_the_rows_of_the_member_the_installation_and_the_application_are_asked_to
             "{what}"
         );
     }
+}
+
+// ------------------------------------------------------------ slice 4
+
+fn lan(host: &str, port: u16) -> LanDestination {
+    LanDestination::new(host, port).expect("lan destination")
+}
+
+const ALL: EgressApproval = EgressApproval {
+    external: true,
+    lan: true,
+    actuation: true,
+};
+
+/// The terms of an installation that has the LAN class and acts.
+fn wide_terms() -> EgressTerms {
+    terms(vec![dest("api.example.org", 443)])
+        .with_lan(vec![
+            lan("192.168.10.7", 8080),
+            lan("nas.home.example", 445),
+        ])
+        .with_actuation(true)
+}
+
+/// SJ136: the administrator's approval has three parts, each changed and
+/// audited on its own; setting what is set writes nothing; an approval given
+/// with the application is stored and audited by class.
+#[test]
+fn sj136_the_approval_has_three_parts_each_audited_by_class() {
+    let mut world = pending(OFF);
+    let app = hex_id(APPLICATION);
+    assert_eq!(
+        world.store.application_egress_approval(&app).expect("read"),
+        OFF
+    );
+    let mutation = world.mutation(admin(), "set-1", "set-1", at(110));
+    let fresh = world
+        .store
+        .set_application_egress(&mutation, &app, ALL, |_| ok(&()))
+        .expect("set");
+    assert!(matches!(fresh, Outcome::Fresh { value: ALL, .. }));
+    assert_eq!(
+        world.store.application_egress_approval(&app).expect("read"),
+        ALL
+    );
+    let written = records(&world.store, action::APPLICATION_EGRESS_CHANGED);
+    assert_eq!(written.len(), 1);
+    for class in ["external", "lan", "actuation"] {
+        assert_eq!(written[0].detail()[&format!("from_{class}")], "false");
+        assert_eq!(written[0].detail()[&format!("to_{class}")], "true");
+    }
+    // One class off: only that class is in the record.
+    let mutation = world.mutation(admin(), "set-2", "set-2", at(111));
+    let only_lan_off = EgressApproval { lan: false, ..ALL };
+    world
+        .store
+        .set_application_egress(&mutation, &app, only_lan_off, |_| ok(&()))
+        .expect("set");
+    let written = records(&world.store, action::APPLICATION_EGRESS_CHANGED);
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[1].detail()["from_lan"], "true");
+    assert_eq!(written[1].detail()["to_lan"], "false");
+    assert!(!written[1].detail().contains_key("from_external"));
+    assert!(!written[1].detail().contains_key("from_actuation"));
+    // The same again writes nothing.
+    let before = records(&world.store, action::APPLICATION_EGRESS_CHANGED).len();
+    let mutation = world.mutation(admin(), "set-3", "set-3", at(112));
+    world
+        .store
+        .set_application_egress(&mutation, &app, only_lan_off, |_| ok(&()))
+        .expect("set");
+    assert_eq!(
+        records(&world.store, action::APPLICATION_EGRESS_CHANGED).len(),
+        before
+    );
+    // Given with the application.
+    let mut world = World::new();
+    let mutation = world.mutation(admin(), "approve-app", "app", at(100));
+    let mut new = new_application(&hex_id(APPLICATION));
+    new.egress = EgressApproval {
+        lan: true,
+        actuation: true,
+        ..EgressApproval::default()
+    };
+    world
+        .store
+        .approve_application(&mutation, &new, ok)
+        .expect("approve");
+    let got = world
+        .store
+        .application_egress_approval(&hex_id(APPLICATION))
+        .expect("read");
+    assert_eq!((got.external, got.lan, got.actuation), (false, true, true));
+    let approved = records(&world.store, action::APPLICATION_APPROVED);
+    assert_eq!(approved[0].detail()["egress_lan"], "true");
+    assert_eq!(approved[0].detail()["egress_actuation"], "true");
+    assert!(!approved[0].detail().contains_key("egress_external"));
+}
+
+/// SJ137: a consent to the LAN class and to actuation stores the node's own
+/// computation of both, the hash must cover them, and the record names them.
+#[test]
+fn sj137_the_consent_stores_the_lan_set_and_the_actuation_the_node_computed() {
+    let mut world = pending(ALL);
+    let t = wide_terms();
+    // A hash of the same terms without the LAN class, or without the
+    // actuation line, is not the node's hash.
+    for narrower in [
+        terms(vec![dest("api.example.org", 443)]),
+        terms(vec![dest("api.example.org", 443)]).with_lan(vec![
+            lan("192.168.10.7", 8080),
+            lan("nas.home.example", 445),
+        ]),
+    ] {
+        let before = snapshot(world.store.path());
+        assert_eq!(
+            consent(
+                &mut world,
+                "c-0",
+                Some(*narrower.sha256().as_bytes()),
+                offer_of(&t)
+            )
+            .map(|_| ()),
+            Err(InstallationError::TermsChanged)
+        );
+        assert_unchanged(&world, &before, "a refused consent");
+    }
+    consent(
+        &mut world,
+        "c-1",
+        Some(*t.sha256().as_bytes()),
+        offer_of(&t),
+    )
+    .expect("consent");
+    let stored = world
+        .store
+        .installation_egress(&hex_id(INSTALLATION))
+        .expect("read")
+        .expect("a consent to egress");
+    assert_eq!(stored.destinations, t.destinations());
+    assert_eq!(stored.lan, t.lan());
+    assert!(stored.actuates);
+    assert_eq!(stored.terms_sha256, *t.sha256().as_bytes());
+    let written = records(&world.store, action::INSTALLATION_EGRESS_CONSENTED);
+    assert_eq!(written.len(), 1);
+    assert_eq!(
+        written[0].detail()["lan"],
+        "192.168.10.7:8080,nas.home.example:445"
+    );
+    assert_eq!(written[0].detail()["actuates"], "true");
+    // A consent to LAN destinations alone (no external) is not empty.
+    let mut lan_only = pending(ALL);
+    let t = terms(vec![]).with_lan(vec![lan("192.168.10.7", 8080)]);
+    consent(
+        &mut lan_only,
+        "c-1",
+        Some(*t.sha256().as_bytes()),
+        offer_of(&t),
+    )
+    .expect("a LAN-only consent");
+    assert!(lan_only
+        .store
+        .installation_egress(&hex_id(INSTALLATION))
+        .expect("read")
+        .is_some());
+}
+
+fn reconsent(
+    world: &mut World,
+    operation: &str,
+    who: stratum_node_core::DidNostr,
+    presented: [u8; 32],
+    offer: EgressOffer,
+) -> Result<Outcome<stratum_store::EgressConsentRecord>, InstallationError> {
+    let mutation = world.mutation(who, operation, operation, at(300));
+    world.store.reconsent_installation_egress(
+        &mutation,
+        &hex_id(INSTALLATION),
+        presented,
+        move |_| offer,
+        ok,
+    )
+}
+
+/// SJ138: the second consent. It replaces the stored consent with the node's
+/// own computation of the offer now, only for the owner, only for an `active`
+/// installation, only when the hash is the node's, and it is audited with the
+/// hash it replaced; a resend answers the stored answer and writes nothing.
+#[test]
+fn sj138_a_second_consent_replaces_the_stored_one_by_the_nodes_computation() {
+    let first = terms(vec![dest("api.example.org", 443)]);
+    let mut world = pending(ON);
+    consent(
+        &mut world,
+        "c-1",
+        Some(*first.sha256().as_bytes()),
+        offer_of(&first),
+    )
+    .expect("consent");
+    let wide = wide_terms();
+
+    // A hash that is not the node's, or none of what the node offers.
+    let before = snapshot(world.store.path());
+    for wrong in [*first.sha256().as_bytes(), [0u8; 32]] {
+        assert_eq!(
+            reconsent(&mut world, "r-0", did(OWNER), wrong, offer_of(&wide)).map(|_| ()),
+            Err(InstallationError::TermsChanged)
+        );
+    }
+    assert_eq!(
+        reconsent(
+            &mut world,
+            "r-0",
+            did(OWNER),
+            *wide.sha256().as_bytes(),
+            EgressOffer::none()
+        )
+        .map(|_| ()),
+        Err(InstallationError::TermsChanged),
+        "an offer of nothing asks for nothing"
+    );
+    assert_unchanged(&world, &before, "a refused second consent");
+
+    // Another member, and the administrator, cannot consent for the owner.
+    crate::app_keys::admit_active_member(&mut world.store, did(21), 21);
+    assert_eq!(
+        reconsent(
+            &mut world,
+            "r-1",
+            did(21),
+            *wide.sha256().as_bytes(),
+            offer_of(&wide)
+        )
+        .map(|_| ()),
+        Err(InstallationError::NotOwner)
+    );
+
+    let done = reconsent(
+        &mut world,
+        "r-2",
+        did(OWNER),
+        *wide.sha256().as_bytes(),
+        offer_of(&wide),
+    )
+    .expect("a second consent");
+    assert!(matches!(done, Outcome::Fresh { .. }));
+    let stored = world
+        .store
+        .installation_egress(&hex_id(INSTALLATION))
+        .expect("read")
+        .expect("a consent");
+    assert_eq!(stored.destinations, wide.destinations());
+    assert_eq!(stored.lan, wide.lan());
+    assert!(stored.actuates);
+    assert_eq!(stored.terms_sha256, *wide.sha256().as_bytes());
+    let written = records(&world.store, action::INSTALLATION_EGRESS_RECONSENTED);
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].actor(), Actor::Principal(did(OWNER)));
+    assert_eq!(
+        written[0].detail()["terms_sha256_before"],
+        first.sha256().to_string()
+    );
+    assert_eq!(
+        written[0].detail()["terms_sha256"],
+        wide.sha256().to_string()
+    );
+    assert_eq!(written[0].detail()["actuates"], "true");
+
+    // A resend of the same operation answers the stored answer.
+    let after = snapshot(world.store.path());
+    let again = reconsent(
+        &mut world,
+        "r-2",
+        did(OWNER),
+        *wide.sha256().as_bytes(),
+        offer_of(&wide),
+    )
+    .expect("a replay");
+    assert!(again.is_replayed());
+    let touched: Vec<String> = snapshot(world.store.path())
+        .into_iter()
+        .filter(|row| !after.contains(row))
+        .collect();
+    assert!(
+        touched.iter().all(|row| row.starts_with("request: ")),
+        "a replay touches nothing but the replay table: {touched:?}"
+    );
+
+    // A narrower offer replaces the consent with the narrower terms: what the
+    // member agrees to is always the whole offer.
+    let narrow = terms(vec![dest("api.example.org", 443)]);
+    reconsent(
+        &mut world,
+        "r-3",
+        did(OWNER),
+        *narrow.sha256().as_bytes(),
+        offer_of(&narrow),
+    )
+    .expect("a narrower consent");
+    let stored = world
+        .store
+        .installation_egress(&hex_id(INSTALLATION))
+        .expect("read")
+        .expect("a consent");
+    assert!(stored.lan.is_empty() && !stored.actuates);
+}
+
+/// SJ138: only an `active` installation can consent again.
+#[test]
+fn sj138_a_pending_installation_cannot_consent_again() {
+    let mut world = pending(ON);
+    let t = terms(vec![dest("api.example.org", 443)]);
+    assert!(matches!(
+        reconsent(
+            &mut world,
+            "r-1",
+            did(OWNER),
+            *t.sha256().as_bytes(),
+            offer_of(&t)
+        )
+        .map(|_| ()),
+        Err(InstallationError::InvalidTransition { .. })
+    ));
+}
+
+/// SJ139: a schema 9 file, written by the slice 3 store with an external
+/// approval and a consent, opens at schema 10 in the same transaction and
+/// keeps exactly what it had: the approval's external class on and the
+/// others off, the consent's destinations, secrets and hash, no LAN
+/// destinations and no actuation; the lease inputs read the same set.
+#[test]
+fn sj139_a_schema_9_file_opens_at_schema_10_and_keeps_exactly_what_was_consented() {
+    let t = terms(vec![
+        dest("api.example.org", 443),
+        dest("files.example.org", 8443),
+    ]);
+    let mut world = pending(ON);
+    consent(
+        &mut world,
+        "c-1",
+        Some(*t.sha256().as_bytes()),
+        offer_of(&t),
+    )
+    .expect("consent");
+    let lease = lease_of(&mut world, 5, 6, at(200));
+    let path = world.store.path().to_path_buf();
+    back_to_schema_9(&raw(&path));
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("mode");
+
+    // Read-only, a schema 9 file shows no egress: the new columns are not
+    // there to read.
+    let old = Store::open_read_only(&path).expect("read-only open of a schema 9 file");
+    assert_eq!(old.schema_version(), 9);
+    assert_eq!(
+        old.application_egress_approval(&hex_id(APPLICATION))
+            .expect("off"),
+        OFF
+    );
+    drop(old);
+
+    let store = Store::open(&path).expect("migrates");
+    assert_eq!(store.schema_version(), 10);
+    store.verify_audit().expect("the chain is whole");
+    let migrated: Vec<_> = store
+        .audit_entries(0, 10_000)
+        .expect("entries")
+        .into_iter()
+        .map(|e| e.record().clone())
+        .filter(|r| r.action() == action::STORE_MIGRATED)
+        .collect();
+    let last = migrated.last().expect("a migration record");
+    assert_eq!(last.detail()["from"], "9");
+    assert_eq!(last.detail()["to"], "10");
+    assert_eq!(
+        store
+            .application_egress_approval(&hex_id(APPLICATION))
+            .expect("read"),
+        ON,
+        "the external class stays on, the others off"
+    );
+    let stored = store
+        .installation_egress(&hex_id(INSTALLATION))
+        .expect("read")
+        .expect("the consent");
+    assert_eq!(stored.destinations, t.destinations());
+    assert_eq!(stored.secrets, t.secrets());
+    assert!(stored.lan.is_empty());
+    assert!(!stored.actuates);
+    assert_eq!(stored.terms_sha256, *t.sha256().as_bytes());
+    let inputs = store
+        .egress_lease_input(&lease)
+        .expect("read")
+        .expect("a lease");
+    assert_eq!(inputs.approval, ON);
+    assert_eq!(inputs.consented, t.destinations());
+    assert!(inputs.consented_lan.is_empty() && !inputs.consented_actuates);
+    // The new columns refuse what they are not meant to hold.
+    let conn = raw(&path);
+    assert!(conn
+        .execute(
+            "UPDATE application_egress SET lan = 2 WHERE application_id = ?1",
+            [hex_id(APPLICATION)]
+        )
+        .is_err());
+    assert!(conn
+        .execute(
+            "UPDATE installation_egress SET actuates = 2 WHERE installation_id = ?1",
+            [hex_id(INSTALLATION)]
+        )
+        .is_err());
+}
+
+/// SJ140: the lease inputs carry the LAN approval, the actuation approval and
+/// what the member consented to in each class.
+#[test]
+fn sj140_the_lease_inputs_carry_the_approval_and_the_consent_of_every_class() {
+    let mut world = pending(ALL);
+    let t = wide_terms();
+    consent(
+        &mut world,
+        "c-1",
+        Some(*t.sha256().as_bytes()),
+        offer_of(&t),
+    )
+    .expect("consent");
+    let lease = lease_of(&mut world, 5, 6, at(200));
+    let inputs = world
+        .store
+        .egress_lease_input(&lease)
+        .expect("read")
+        .expect("a lease");
+    assert_eq!(inputs.approval, ALL);
+    assert_eq!(inputs.consented, t.destinations());
+    assert_eq!(inputs.consented_lan, t.lan());
+    assert!(inputs.consented_actuates);
+    // The approval narrows at once; the consent does not move.
+    let mutation = world.mutation(admin(), "narrow", "narrow", at(210));
+    world
+        .store
+        .set_application_egress(
+            &mutation,
+            &hex_id(APPLICATION),
+            EgressApproval {
+                lan: false,
+                actuation: false,
+                ..ALL
+            },
+            |_| ok(&()),
+        )
+        .expect("narrow");
+    let inputs = world
+        .store
+        .egress_lease_input(&lease)
+        .expect("read")
+        .expect("a lease");
+    assert!(!inputs.approval.lan && !inputs.approval.actuation && inputs.approval.external);
+    assert_eq!(inputs.consented_lan, t.lan());
+    assert!(inputs.consented_actuates);
 }

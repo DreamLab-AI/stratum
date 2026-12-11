@@ -177,9 +177,9 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
     // Slice 2 adds schema 8 and slice 3 schema 9; an alpha.12 file is taken
     // through all of them in the one transaction, and the one record names
     // where it started and where it ended.
-    assert_eq!(DB_SCHEMA_VERSION, 9, "schema 9");
-    assert_eq!(store.schema_version(), 9, "current schema");
-    assert_eq!(schema_version(&fx.path), 9, "stored version");
+    assert_eq!(DB_SCHEMA_VERSION, 10, "schema 9");
+    assert_eq!(store.schema_version(), 10, "current schema");
+    assert_eq!(schema_version(&fx.path), 10, "stored version");
 
     // One `store.migrated` record, appended to an unchanged chain.
     let audit_after = audit_rows(&fx.path);
@@ -203,7 +203,7 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
     assert_eq!(migrated.len(), 1, "one store.migrated record");
     assert_eq!(migrated[0].actor(), Actor::System, "actor");
     assert_eq!(migrated[0].detail()["from"], "6", "from");
-    assert_eq!(migrated[0].detail()["to"], "9", "to");
+    assert_eq!(migrated[0].detail()["to"], "10", "to");
     let after_tail = store
         .verify_audit()
         .expect("chain valid after the migration");

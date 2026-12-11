@@ -22,6 +22,8 @@
 //! - SJ91, SJ92, SJ94, SJ95, SJ98, SJ105, SJ107: one installation, one job
 //!   with a socket, the destinations it may reach, and the audit.
 //! - SJ94: a job whose lease no egress service holds gets no container.
+//! - SJ158 to SJ160 (slice 4): the LAN class, a widened approval and the
+//!   member's second consent, and an application that says it acts.
 
 use std::time::Duration;
 
@@ -864,4 +866,285 @@ fn sj106_the_day_is_counted_from_the_reports_and_the_cap_follows_it() {
         &[usage_row(&lease, LISTED, "", 9, 9000, 9000)],
     );
     assert_eq!(stack.audited("egress.used", &lease), 1);
+}
+
+/// The probe's manifest with a LAN list beside the external one.
+fn lan_manifest(name: &str, actuates: bool) -> Value {
+    let mut manifest = manifest(name);
+    manifest["egress"] = json!({
+        "external": [{"host": LISTED, "port": 443}],
+        "lan": [
+            {"host": LAN_NAME, "port": 443},
+            {"host": "192.168.10.7", "port": 8080}
+        ],
+        "actuates": actuates
+    });
+    if actuates {
+        manifest["schedule"] = json!({"missed": "skip"});
+    }
+    manifest
+}
+
+const LAN_NAME: &str = "nas.example.invalid";
+
+/// `application egress` as the administrator, with every class stated.
+fn approve_classes(
+    stack: &WorkStack,
+    application: &str,
+    external: &str,
+    lan: &str,
+    actuation: &str,
+) {
+    stack
+        .node
+        .admin(&[
+            "--json",
+            "application",
+            "egress",
+            application,
+            "--external",
+            external,
+            "--lan",
+            lan,
+            "--actuation",
+            actuation,
+            "--yes",
+        ])
+        .ok();
+}
+
+/// SJ158, SJ159: an approval that widens after a consent adds nothing to
+/// that installation: the view says the node offers more and nothing of it is
+/// in force, the job's attempt at the new LAN name is refused as unlisted,
+/// and only the member's second consent, to the hash of what was shown,
+/// brings it into force; the second consent is audited.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario walked in order: approve, consent, widen, refuse, consent again, run"
+)]
+fn sj158_a_widened_approval_waits_for_the_members_second_consent() {
+    let t0 = now_secs();
+    let mut stack = WorkStack::fresh_with_clock(
+        vec![JobImage::probe("net", &[])],
+        &[
+            "egress.external_enabled=true",
+            "egress.lan_enabled=true",
+            "egress.lan_cidrs=192.168.10.0/24",
+        ],
+        &t0.to_string(),
+    );
+    stack.start(Part::Egress);
+    // Approved for the external class only.
+    let app = approve(&stack, &lan_manifest("net", false), Approval::Egress);
+    let a = stack.member("a", b"a's input");
+    stack
+        .node
+        .put(
+            &a,
+            "reports-input/probe-plan.json",
+            format!(r#"[["egress","--host","{LAN_NAME}"],["egress","--host","{LISTED}"]]"#)
+                .as_bytes(),
+        )
+        .ok();
+    let installed = stack
+        .as_member(&a, &["--json", "app", "install", &app, "--yes"])
+        .ok();
+    let report = installed.json();
+    let ia = installation_of(&report);
+    assert_eq!(
+        report["egress"]["destinations"],
+        json!([{"host": LISTED, "port": 443}])
+    );
+    assert!(
+        report["egress"].get("lan").is_none(),
+        "no LAN offered: {report}"
+    );
+    let shown = |stack: &WorkStack| {
+        stack
+            .as_member(&a, &["--json", "app", "egress", &ia])
+            .ok()
+            .json()
+    };
+    assert_eq!(shown(&stack)["egress"].get("reconsent"), None);
+    // Nothing to consent to yet.
+    let nothing = stack
+        .as_member(&a, &["--json", "app", "egress-consent", &ia, "--yes"])
+        .ok()
+        .json();
+    assert_eq!(nothing["reconsent"], false, "{nothing}");
+
+    // The administrator approves the LAN class.
+    approve_classes(&stack, &app, "on", "on", "off");
+    let view = shown(&stack);
+    assert_eq!(view["egress"]["reconsent"], true, "{view}");
+    assert_eq!(
+        view["egress"]["offered"]["lan"],
+        json!([
+            {"host": "192.168.10.7", "port": 8080},
+            {"host": LAN_NAME, "port": 443}
+        ]),
+        "the literal inside the node's range and the name are offered"
+    );
+    assert!(
+        view["egress"].get("in_force_lan").is_none(),
+        "and none of it is in force: {view}"
+    );
+
+    // A job now: the new LAN name is not listed for this lease.
+    stack.run_period(&a, &ia, 0);
+    stack.wait_store_job(&ia, 0, JOB, |job| {
+        job.state() == JobState::Pending && job.attempts() == 1
+    });
+    let lines = egress_lines(&stack);
+    let by_host = |host: &str| {
+        lines
+            .iter()
+            .find(|line| line["host"] == host)
+            .unwrap_or_else(|| panic!("a line for {host}: {lines:#?}"))
+    };
+    assert_eq!(by_host(LAN_NAME)["reason"], "not_listed", "{lines:#?}");
+    assert_ne!(by_host(LISTED)["reason"], "not_listed");
+
+    // The member consents again, to what the client showed and hashed.
+    let again = stack
+        .as_member(&a, &["--json", "app", "egress-consent", &ia, "--yes"])
+        .ok();
+    let again = again.json();
+    assert_eq!(again["reconsent"], true, "{again}");
+    assert_eq!(stack.audited("installation.egress_reconsented", &ia), 1);
+    let view = shown(&stack);
+    assert!(view["egress"].get("reconsent").is_none(), "{view}");
+    assert_eq!(
+        view["egress"]["in_force_lan"],
+        view["egress"]["consented_lan"]
+    );
+    assert_eq!(
+        view["egress"]["terms_sha256"], again["terms_sha256"],
+        "the node holds the hash the client sent"
+    );
+    // The same consent again is a no-op, not an error.
+    let nothing = stack
+        .as_member(&a, &["--json", "app", "egress-consent", &ia, "--yes"])
+        .ok()
+        .json();
+    assert_eq!(nothing["reconsent"], false);
+
+    // The job's retry (thirty seconds on) runs with the second consent in
+    // force: the LAN name passes the allowlist and is refused later (the
+    // name does not resolve), not as unlisted.
+    stack.set_clock(&(now_secs() + 40).to_string());
+    stack.wait_store_job(&ia, 0, JOB, |job| {
+        job.state() == JobState::Pending && job.attempts() == 2
+    });
+    stack.set_clock(&now_secs().to_string());
+    // Two attempts, two lines each (the engine does not keep their order):
+    // the first for the LAN name was refused as unlisted, the second was not.
+    let lines: Vec<Value> = egress_lines(&stack);
+    let for_lan: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["host"] == LAN_NAME)
+        .collect();
+    assert_eq!(for_lan.len(), 2, "{lines:#?}");
+    assert_eq!(
+        for_lan
+            .iter()
+            .filter(|line| line["reason"] == "not_listed")
+            .count(),
+        1,
+        "only the attempt before the second consent: {lines:#?}"
+    );
+
+    // The administrator takes the LAN class away again: in force at once,
+    // while the consent keeps what it holds.
+    approve_classes(&stack, &app, "on", "off", "off");
+    let view = shown(&stack);
+    assert!(view["egress"].get("in_force_lan").is_none(), "{view}");
+    assert!(view["egress"].get("reconsent").is_none());
+    assert_eq!(view["disabled"], false);
+}
+
+/// SJ160: an application that says it acts on something outside the node is
+/// offered no destination at all until the administrator approves actuation,
+/// and its consent carries the declaration.
+#[test]
+fn sj160_an_application_that_acts_is_offered_nothing_without_its_own_approval() {
+    let t0 = now_secs();
+    let mut stack = WorkStack::fresh_with_clock(
+        vec![JobImage::probe("net", &[])],
+        &[
+            "egress.external_enabled=true",
+            "egress.lan_enabled=true",
+            "egress.lan_cidrs=192.168.10.0/24",
+            "egress.actuation_enabled=true",
+        ],
+        &t0.to_string(),
+    );
+    stack.start(Part::Egress);
+    let manifest = lan_manifest("net", true);
+    let file = stack
+        .node
+        .dirs
+        .work
+        .join(format!("manifest-{}.json", random_hex16()));
+    write_file(&file, manifest.to_string().as_bytes());
+    // Asking to approve actuation for a manifest that does not declare it
+    // is refused; here it declares it.
+    let run = stack
+        .node
+        .admin(&[
+            "--json",
+            "application",
+            "add",
+            path_str(&file),
+            "--approve-egress",
+            "external",
+            "--approve-egress",
+            "lan",
+            "--yes",
+        ])
+        .ok();
+    let app = run.json()["result"]["application"]
+        .as_str()
+        .expect("an application ID")
+        .to_owned();
+    let a = stack.member("a", b"a's input");
+    let created = stack
+        .as_member(&a, &["--json", "app", "install", &app, "--yes"])
+        .ok();
+    let report = created.json();
+    assert!(
+        report.get("egress").is_none_or(Value::is_null),
+        "external and LAN are approved, but actuation is not: nothing is offered: {report}"
+    );
+    let ia = installation_of(&report);
+    let view = stack
+        .as_member(&a, &["--json", "app", "egress", &ia])
+        .ok()
+        .json();
+    assert_eq!(view["egress"]["in_force"], json!([]), "{view}");
+
+    // Approving actuation offers it; the member consents again, to terms
+    // that say the application acts.
+    approve_classes(&stack, &app, "on", "on", "on");
+    let view = stack
+        .as_member(&a, &["--json", "app", "egress", &ia])
+        .ok()
+        .json();
+    assert_eq!(view["egress"]["reconsent"], true, "{view}");
+    assert_eq!(view["egress"]["offered"]["actuates"], true);
+    let consent = stack
+        .as_member(&a, &["--json", "app", "egress-consent", &ia, "--yes"])
+        .ok()
+        .json();
+    assert_eq!(consent["reconsent"], true, "{consent}");
+    let view = stack
+        .as_member(&a, &["--json", "app", "egress", &ia])
+        .ok()
+        .json();
+    assert_eq!(view["egress"]["actuates_in_force"], true, "{view}");
+    assert!(!view["egress"]["in_force"]
+        .as_array()
+        .expect("list")
+        .is_empty());
 }

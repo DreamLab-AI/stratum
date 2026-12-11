@@ -95,9 +95,11 @@ pub struct NewApplication {
     pub image_id: String,
     /// The validated manifest, as JSON text. The store does not parse it.
     pub manifest_json: String,
-    /// Whether the administrator approves the manifest's external egress
-    /// list with the application (Step 4f, slice 3). Off unless asked.
-    pub egress_external: bool,
+    /// What the administrator approves with the application (Step 4f,
+    /// slices 3 and 4): the manifest's external list, its LAN list, and its
+    /// declaration that it acts on something outside the node. Off unless
+    /// asked.
+    pub egress: stratum_node_core::EgressApproval,
 }
 
 /// One stored application.
@@ -316,19 +318,31 @@ impl Store {
                 now
             ],
         )?;
-        if new.egress_external {
+        if !new.egress.is_off() {
             tx.execute(
-                "INSERT INTO application_egress (application_id, external, updated_at) \
-                 VALUES (?1, 1, ?2)",
-                params![new.id, now],
+                "INSERT INTO application_egress (application_id, external, lan, actuation, \
+                 updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    new.id,
+                    i64::from(new.egress.external),
+                    i64::from(new.egress.lan),
+                    i64::from(new.egress.actuation),
+                    now
+                ],
             )?;
         }
         let created =
             fetch_application(&tx, &new.id)?.ok_or(DatabaseError::corrupt("application"))?;
         let mut detail = application_detail(&bound, &created);
         detail.insert("outcome".to_owned(), "approved".to_owned());
-        if new.egress_external {
+        if new.egress.external {
             detail.insert("egress_external".to_owned(), "true".to_owned());
+        }
+        if new.egress.lan {
+            detail.insert("egress_lan".to_owned(), "true".to_owned());
+        }
+        if new.egress.actuation {
+            detail.insert("egress_actuation".to_owned(), "true".to_owned());
         }
         audit::append(
             &tx,
@@ -612,7 +626,6 @@ impl Store {
     where
         F: FnOnce(stratum_node_core::EgressApproval) -> StoredResponse,
     {
-        let external = approval.external;
         let tx = self.write()?;
         let bound = bound(mutation, Some(id));
         if let ReplayCheck::Replayed(stored) =
@@ -623,26 +636,34 @@ impl Store {
         }
         let admin = require_administrator(&tx, &bound).map_err(admin_error)?;
         let current = fetch_application(&tx, id)?.ok_or(ApplicationError::UnknownApplication)?;
-        let before: bool = tx
-            .query_row(
-                "SELECT external FROM application_egress WHERE application_id = ?1",
-                [id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .is_some_and(|external| external == 1);
+        let before = crate::egress::approval_of(&tx, id)?;
         let now = time_to_sql(bound.now())?;
-        if before != external {
+        if before != approval {
             tx.execute(
-                "INSERT INTO application_egress (application_id, external, updated_at) \
-                 VALUES (?1, ?2, ?3) \
+                "INSERT INTO application_egress (application_id, external, lan, actuation, \
+                 updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT (application_id) DO UPDATE SET \
-                 external = excluded.external, updated_at = excluded.updated_at",
-                params![id, i64::from(external), now],
+                 external = excluded.external, lan = excluded.lan, \
+                 actuation = excluded.actuation, updated_at = excluded.updated_at",
+                params![
+                    id,
+                    i64::from(approval.external),
+                    i64::from(approval.lan),
+                    i64::from(approval.actuation),
+                    now
+                ],
             )?;
             let mut detail = application_detail(&bound, &current);
-            detail.insert("from".to_owned(), before.to_string());
-            detail.insert("to".to_owned(), external.to_string());
+            for (class, was, is) in [
+                ("external", before.external, approval.external),
+                ("lan", before.lan, approval.lan),
+                ("actuation", before.actuation, approval.actuation),
+            ] {
+                if was != is {
+                    detail.insert(format!("from_{class}"), was.to_string());
+                    detail.insert(format!("to_{class}"), is.to_string());
+                }
+            }
             audit::append(
                 &tx,
                 bound.now(),

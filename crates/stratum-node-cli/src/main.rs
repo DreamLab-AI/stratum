@@ -630,6 +630,15 @@ enum AppCommand {
         #[command(flatten)]
         gate: GateArgs,
     },
+    /// Consent again to the egress the node now offers an installation.
+    ///
+    /// When the administrator approves more for an application (a class of
+    /// destination, or that it acts on something outside the node) after you
+    /// installed it, nothing of that is in force for your installation: it
+    /// keeps what you consented to. This shows the terms on offer, checks
+    /// them against the application's manifest, asks, and sends the hash of
+    /// what it showed. Exit 67 when the terms are not the ones shown.
+    EgressConsent(EgressConsentArgs),
     /// Withdraw an installation, then remove its authorisation from each
     /// granted container's ACL and report the cleanup.
     Withdraw(InstallationArgs),
@@ -878,6 +887,25 @@ struct CleanupArgs {
 }
 
 #[derive(Debug, Args)]
+struct EgressConsentArgs {
+    /// The installation (32 hex characters).
+    installation: InstallationId,
+
+    #[command(flatten)]
+    gate: GateArgs,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+impl YesFlag for EgressConsentArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
+#[derive(Debug, Args)]
 struct InstallationArgs {
     /// The installation (32 hex characters).
     installation: InstallationId,
@@ -921,6 +949,12 @@ enum ApplicationCommand {
 enum EgressClass {
     /// The destinations the manifest's `egress.external` lists.
     External,
+    /// The destinations the manifest's `egress.lan` lists.
+    Lan,
+    /// The application's declaration that it acts on something outside the
+    /// node. Without it an application that makes the declaration is
+    /// offered no egress at all.
+    Actuation,
 }
 
 /// On or off.
@@ -938,6 +972,15 @@ struct ApplicationEgressArgs {
     /// Approve (on) or withdraw (off) the external egress list.
     #[arg(long, value_enum)]
     external: OnOff,
+
+    /// Approve (on) or withdraw (off) the LAN egress list. Off if omitted.
+    #[arg(long, value_enum)]
+    lan: Option<OnOff>,
+
+    /// Approve (on) or withdraw (off) the application's declaration that it
+    /// acts on something outside the node. Off if omitted.
+    #[arg(long, value_enum)]
+    actuation: Option<OnOff>,
 
     /// Operation ID to reuse when retrying; random when omitted.
     #[arg(long, value_name = "ID")]
@@ -2224,6 +2267,10 @@ fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
         AppCommand::Egress { installation, gate } => {
             session.app_egress(&gate.target()?, &installation)
         }
+        AppCommand::EgressConsent(args) => {
+            let confirmation = args.confirmation();
+            session.app_egress_consent(&args.gate.target()?, &args.installation, confirmation)
+        }
         AppCommand::Secret(command) => run_app_secret(session, command),
         AppCommand::Withdraw(args) => {
             let confirmation = args.confirmation();
@@ -2265,6 +2312,8 @@ fn run_application(session: &Session, command: ApplicationCommand) -> Result<u8,
             &args.manifest,
             EgressApproval {
                 external: args.approve_egress.contains(&EgressClass::External),
+                lan: args.approve_egress.contains(&EgressClass::Lan),
+                actuation: args.approve_egress.contains(&EgressClass::Actuation),
             },
             args.operation_id.as_deref(),
             args.confirmation(),
@@ -2273,6 +2322,8 @@ fn run_application(session: &Session, command: ApplicationCommand) -> Result<u8,
             &args.application,
             EgressApproval {
                 external: args.external == OnOff::On,
+                lan: args.lan == Some(OnOff::On),
+                actuation: args.actuation == Some(OnOff::On),
             },
             args.operation_id.as_deref(),
             args.confirmation(),

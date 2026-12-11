@@ -2699,6 +2699,7 @@ dependencies = [
  "anyhow",
  "clap",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "stratum-node-core",

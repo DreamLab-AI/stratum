@@ -1,6 +1,8 @@
 //! Step 4f, slice 3, the node-core cases: SJ80 (the manifest's `egress`),
 //! SJ81 and SJ82 (the terms of a consent) and SJ88 (the consent body
-//! carries a hash and nothing else).
+//! carries a hash and nothing else). Slice 4 changed the lines that said
+//! the LAN class was refused (SJ80), the offer (SJ85) and the statement
+//! (SJ122); its own cases are in `egress_lan.rs`.
 
 use serde_json::{json, Value};
 use stratum_node_core::{
@@ -144,14 +146,8 @@ fn sj80_refusals_name_their_rule_and_member() {
         (ManifestRule::Egress, "egress.external".to_owned())
     );
 
-    // The LAN class is slice 4: refused, whatever it holds.
-    assert_eq!(
-        refused(&with_egress(&json!({
-            "external": [{"host": "api.example.org", "port": 443}],
-            "lan": [{"host": "printer.example.org", "port": 631}]
-        }))),
-        (ManifestRule::Egress, "egress.lan".to_owned())
-    );
+    // The LAN class is slice 4 (`egress_lan.rs`); an empty list of either
+    // class is still no list.
     assert_eq!(
         refused(&with_egress(&json!({"lan": []}))).0,
         ManifestRule::Egress
@@ -167,8 +163,9 @@ fn sj80_refusals_name_their_rule_and_member() {
         ManifestRule::UnknownMember
     );
     assert_eq!(
-        refused(&with_egress(&json!({"max_bytes": 5}))).0,
-        ManifestRule::MissingMember
+        refused(&with_egress(&json!({"max_bytes": 5}))),
+        (ManifestRule::Egress, "egress".to_owned()),
+        "a ceiling alone names no destination"
     );
     assert_eq!(
         refused(&with_egress(&json!({
@@ -196,6 +193,10 @@ fn sj80_the_host_grammar_is_exact() {
         "example",
         "1.2.3.4",
         "a.b.1",
+        "1.0x2",
+        "0xc0.0xa8.0xa.0x7",
+        "10.1",
+        "a.1b",
         "A.example.org",
         "a_b.example.org",
     ] {
@@ -227,7 +228,7 @@ fn sj81_the_terms_hash_is_order_independent_and_covers_every_part() {
     assert_eq!(
         base.canonical_text(),
         format!(
-            "stratum-egress-terms/v1\nstatement:{}\ninstallation:{i}\napplication:{a}\nexternal:a.example.org:443\nexternal:b.example.org:443\nsecret:extra\nsecret:token\n",
+            "stratum-egress-terms/v2\nstatement:{}\ninstallation:{i}\napplication:{a}\nexternal:a.example.org:443\nexternal:b.example.org:443\nsecret:extra\nsecret:token\n",
             Sha256Digest::of(stratum_node_core::EGRESS_STATEMENT.as_bytes())
         )
     );
@@ -310,30 +311,31 @@ fn sj88_a_consent_body_carries_a_hash_and_no_destinations() {
 
 #[test]
 fn sj85_what_is_in_force_is_never_wider_than_any_one_of_the_four() {
-    use stratum_node_core::{egress_in_force, egress_offered, EgressApproval, ManifestEgress};
+    use stratum_node_core::{egress_in_force, egress_offer, EgressApproval, ManifestEgress};
     let a = dest("a.example.org", 443);
     let b = dest("b.example.org", 443);
     let c = dest("c.example.org", 443);
     let manifest = ManifestEgress {
         external: vec![a.clone(), b.clone()],
-        max_bytes: None,
+        ..ManifestEgress::default()
     };
-    let on = EgressApproval { external: true };
+    let on = EgressApproval {
+        external: true,
+        ..EgressApproval::default()
+    };
     let off = EgressApproval::default();
+    let external = |approval, node| egress_offer(Some(&manifest), approval, node, &[]).external;
 
     // The approval, the node's switch and the manifest each close it.
-    assert_eq!(egress_offered(Some(&manifest), off, on), none());
-    assert_eq!(egress_offered(Some(&manifest), on, off), none());
-    assert_eq!(egress_offered(None, on, on), none());
-    assert_eq!(
-        egress_offered(Some(&manifest), on, on),
-        vec![a.clone(), b.clone()]
-    );
+    assert_eq!(external(off, on), none());
+    assert_eq!(external(on, off), none());
+    assert_eq!(egress_offer(None, on, on, &[]).external, none());
+    assert_eq!(external(on, on), vec![a.clone(), b.clone()]);
 
     // The consent narrows, and never widens: a destination the member did
     // not consent to is not in force whatever is offered, and one that is
     // no longer offered is not in force whatever was consented.
-    let offered = egress_offered(Some(&manifest), on, on);
+    let offered = external(on, on);
     assert_eq!(
         egress_in_force(&offered, std::slice::from_ref(&a)),
         vec![a.clone()]
@@ -361,10 +363,16 @@ fn sj122_the_statement_is_pinned_and_the_terms_hash_covers_it() {
         .join(" ");
     for phrase in [
         "whatever it can read, the secrets you set for it included",
-        "Each is a name, not a place",
-        "whoever publishes the name decides where it points",
+        "An external destination is a name, not a place",
+        "whoever publishes the name decides which public address it points to",
         "a shared host or content network may serve other content under it",
         "not what answers to them",
+        "the first message of an external connection names the same server",
+        "a request addressed to a different site on a shared front end is not caught",
+        "the node refuses its own networks, loopback, link-local and metadata addresses",
+        "a device on the LAN receives whatever the job sends it",
+        "Stratum cannot tell whether an application that does not say so acts",
+        "this installation does not gain it until you consent again",
         "up to 300 seconds to reach connections already open",
         "The node's operator can read the traffic's metadata and the job's memory",
         "the egress service and the host's firewall are trusted to hold to the list",
@@ -391,7 +399,7 @@ fn sj122_the_statement_is_pinned_and_the_terms_hash_covers_it() {
     );
     assert!(text.contains(&line), "{text}");
     assert!(
-        text.starts_with("stratum-egress-terms/v1\nstatement:"),
+        text.starts_with("stratum-egress-terms/v2\nstatement:"),
         "the statement line follows the version line"
     );
     // The hash of the same terms with the statement line taken out is not
@@ -402,10 +410,10 @@ fn sj122_the_statement_is_pinned_and_the_terms_hash_covers_it() {
     // deliberate, visible change of this value.
     assert_eq!(
         Sha256Digest::of(EGRESS_STATEMENT.as_bytes()).to_string(),
-        "ae4ac6b8152ed1c974183c79e9d4a52a5a258f63076e2792a5b3254ac18a6d65"
+        "82ec8e12c3f8b9c04b95ec620ab7d3bc62f83a9adc37cdd57e620dddd1e995e3"
     );
     assert_eq!(
         terms.sha256().to_string(),
-        "d645a8fabaa87414d8f070cb01a5b1ff8cde70f3b6e1c848ce27844dbf154b62"
+        "15a83ee700ab1c7358baf2d184437c049338a985cd8963cecb3fc94e325f57c9"
     );
 }

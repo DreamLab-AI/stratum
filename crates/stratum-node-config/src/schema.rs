@@ -831,6 +831,51 @@ static FIELDS: &[FieldDescriptor] = &[
         rule: None,
     },
     FieldDescriptor {
+        path: "egress.lan_enabled",
+        value_type: ValueType::Boolean,
+        default: StaticDefault::Bool(false),
+        description: "Whether jobs may reach destinations on the local network at all. Off by \
+            default. Even when on, a job reaches only the LAN destinations its application's \
+            manifest declares, the administrator approved for that application's LAN class, \
+            and the member consented to, and only addresses inside egress.lan_cidrs. \
+            Loopback, link-local and metadata addresses, multicast, the egress service's own \
+            networks and any address in a translated form are refused whatever the ranges \
+            say. Needs the egress service and at least one range. Turning it off takes effect \
+            at the egress service's next poll, within seconds.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "egress.lan_cidrs",
+        value_type: ValueType::StringList,
+        default: StaticDefault::List(&[]),
+        description: "The only networks the LAN class may reach, each written address/prefix \
+            in canonical form with no bits set below the prefix (for example 192.168.10.0/24 \
+            or fd12:3456::/48), at most 16, each inside private space (10.0.0.0/8, \
+            172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 or fc00::/7) and overlapping nothing \
+            no class may reach (loopback, link-local, multicast, the metadata addresses, the \
+            reserved and translated blocks). Write the narrowest ranges that hold the devices: \
+            a range that covers the Docker bridge's gateway or the host's own address is \
+            refused at connect by the egress service, but is still a mistake. The network and \
+            broadcast address of each IPv4 range are never reached.",
+        apply_class: ApplyClass::Live,
+        rule: Some(rules::lan_cidrs),
+    },
+    FieldDescriptor {
+        path: "egress.actuation_enabled",
+        value_type: ValueType::Boolean,
+        default: StaticDefault::Bool(false),
+        description: "Whether an application that declares it acts on something outside the \
+            node (switches a device, sends a message) may be given egress at all. Off by \
+            default. An application that makes that declaration is offered no destination \
+            unless this switch is on, the administrator approved actuation for it, and the \
+            member consented to it; the declaration is the author's own and the node cannot \
+            tell whether an application that does not make it acts. Turning it off takes effect \
+            at the egress service's next poll, within seconds.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
         path: "limits.egress_bytes_per_lease",
         value_type: ValueType::Integer {
             min: 1,

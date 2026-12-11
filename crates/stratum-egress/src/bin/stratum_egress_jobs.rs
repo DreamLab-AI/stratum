@@ -1,4 +1,4 @@
-//! `stratum-egress-jobs`: the egress service for jobs (Step 4f, slice 3).
+//! `stratum-egress-jobs`: the egress service for jobs (Step 4f, slices 3 and 4).
 //!
 //! It polls the controller's `egress.sock` once a second, makes a socket
 //! for each lease the controller lists in `<egress bridge>/<lease>/` and
@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use clap::Parser;
 use stratum_egress::jobs::{
-    run_poller, Egress, Limits, PollerConfig, Sockets, SystemResolver, TcpConnector,
+    read_own_networks, run_poller, Egress, Limits, PollerConfig, Sockets, SystemResolver,
+    TcpConnector,
 };
 use stratum_work_wire::BootId;
 
@@ -45,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
     let config = PollerConfig {
         controller_socket: args.controller_socket,
         boot,
+        own_networks: read_own_networks,
     };
     tokio::select! {
         () = run_poller(config, egress, Arc::clone(&sockets)) => {}
