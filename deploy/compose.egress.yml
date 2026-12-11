@@ -23,14 +23,17 @@
 #
 # `egress-out` is the only network with a route out. Compose gives it the
 # host's default masquerading; the host's firewall is where a node narrows
-# what the service itself may reach, and that is host work (SJ115, SJ116).
+# what the service itself may reach, and that is host work (SJ115, SJ116; run once at alpha.18, see
+# docs/evidence/step-4f/alpha18-host-run.md, where the host's own private ports
+# were found reachable from this network).
 #
 # STRATUM_EGRESS_BRIDGE is the host path of the egress bridge, as the tenant
 # daemon resolves it for the runner: <bridge-parent>/<project>/egress, made
 # by root, owned by the runner's user, with no write permission for the
 # service's user on the root itself and a default ACL that gives the
-# directories the runner makes the service's write access (see
-# deploy/tenant-compose.egress.yml), and not the lease bridge or inside it. It is a separate directory because a process that
+# directories the runner makes, and the sockets in them, access for the
+# service's host user and for the jobs' (see deploy/tenant-compose.egress.yml
+# and deploy/README.md), and not the lease bridge or inside it. It is a separate directory because a process that
 # faces the outside must not be able to write where the pod proxy's lease
 # sockets are.
 

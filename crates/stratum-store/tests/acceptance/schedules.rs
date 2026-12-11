@@ -378,7 +378,9 @@ fn sj7_a_schedule_below_the_floor_is_refused_and_a_raised_floor_is_not_retroacti
         ),
         Err(InstallationError::ScheduleTooFrequent {
             gap_secs: 60,
-            floor_secs: 300
+            floor_secs: 300,
+            zone: "UTC".to_owned(),
+            clock_change: None,
         }),
         "every minute is below the fixed floor"
     );
@@ -2829,4 +2831,388 @@ fn sj27_the_schedule_records_cannot_be_written_through_append_audit() {
             "{name} is reserved"
         );
     }
+}
+
+// ------------------------------------------------------------ time zones
+
+/// A calendar schedule read in `zone`.
+fn zoned_calendar(cron: &str, zone: &str, missed: MissedPolicy) -> NewCalendar {
+    NewCalendar {
+        schedule: CalendarSchedule::parse(cron, zone).expect("schedule"),
+        missed,
+    }
+}
+
+/// SJ209 (store): the zone is stored with the schedule, comes back with it,
+/// is what the calendar pass reads the fields in, and a change of zone is a
+/// change of schedule that the audit records with the old and the new.
+#[test]
+fn sj209_the_zone_is_stored_read_by_the_pass_and_changed_with_the_schedule() {
+    let mut world = World::new();
+    let owner = did(OWNER);
+    prepare(&mut world, owner, OWNER);
+    install(
+        &mut world,
+        owner,
+        INST,
+        did(40),
+        0,
+        Some(zoned_calendar(
+            "30 6 * * *",
+            "Asia/Kolkata",
+            MissedPolicy::RunLatest,
+        )),
+    );
+    let stored = installation(&world, INST);
+    assert_eq!(stored.tz(), "Asia/Kolkata", "the zone is stored");
+    let parsed = stored.calendar_schedule().expect("parses").expect("some");
+    assert_eq!(parsed.tz(), "Asia/Kolkata", "and read back with the text");
+    let created = records(&world.store, action::INSTALLATION_CREATED).remove(0);
+    assert_eq!(
+        created.detail()["schedule_tz"],
+        "Asia/Kolkata",
+        "audit zone"
+    );
+
+    // 06:30 in Kolkata (UTC+05:30, all year) is 01:00Z.
+    let first = parsed.next_after(at(120)).expect("an occurrence");
+    assert_eq!(first.as_secs() % 86_400, 3_600, "01:00Z, not 06:30Z");
+    let job = made(consider(&mut world, INST, 10, first));
+    assert_eq!(job.scheduled_for(), Some(first), "the zone's wall clock");
+    assert_eq!(job.period(), period(first), "the period is the UTC minute");
+
+    // A change of zone alone is a change of schedule.
+    let bounds = ScheduleBounds::NONE;
+    let change = world.mutation(owner, "zone-1", "z1", after(first, 400));
+    let Outcome::Fresh { value, .. } = world
+        .store
+        .change_installation_schedule(
+            &change,
+            &hex_id(INST),
+            &ScheduleChange::Set {
+                schedule: CalendarSchedule::parse("30 6 * * *", "Europe/London").expect("zone"),
+                missed: None,
+            },
+            &bounds,
+            ok,
+        )
+        .expect("set")
+    else {
+        panic!("fresh");
+    };
+    assert_eq!(value.tz(), "Europe/London", "the new zone");
+    assert_eq!(
+        value.calendar(),
+        Some("30 6 * * *"),
+        "the text is unchanged"
+    );
+    assert_eq!(value.schedule_rev(), 2, "revision raised");
+    let changed = records(&world.store, action::INSTALLATION_SCHEDULE_CHANGED).remove(0);
+    assert_eq!(changed.detail()["old_tz"], "Asia/Kolkata");
+    assert_eq!(changed.detail()["new_tz"], "Europe/London");
+
+    // Pause and resume keep the zone.
+    for (name, tag, change) in [
+        ("pause", "p1", ScheduleChange::Pause),
+        ("resume", "r1", ScheduleChange::Resume),
+    ] {
+        let mutation = world.mutation(owner, name, tag, after(first, 500));
+        world
+            .store
+            .change_installation_schedule(&mutation, &hex_id(INST), &change, &bounds, ok)
+            .expect(name);
+        assert_eq!(installation(&world, INST).tz(), "Europe/London", "{name}");
+    }
+
+    // An installation without a calendar has the default zone.
+    install(&mut world, owner, 3, did(41), 300, None);
+    assert_eq!(installation(&world, 3).tz(), "UTC", "an interval");
+    world.store.verify_audit().expect("audit chain valid");
+}
+
+/// SJ215 (store): a schedule that is too frequent only on the night the
+/// clocks change is refused with the zone and the change named, from the
+/// time of the request, on both routes, and nothing is written.
+#[test]
+fn sj215_a_refusal_for_a_clock_change_names_the_zone_and_the_change() {
+    const NOW_2026: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+    const NY_FORWARD: u64 = 1_772_953_200; // 2026-03-08T07:00Z
+    let mut world = World::new();
+    let owner = did(OWNER);
+    prepare(&mut world, owner, OWNER);
+    let tight = |zone: &str| zoned_calendar("0,58 1,3 * * *", zone, MissedPolicy::RunLatest);
+    let want = |found: Result<_, InstallationError>| match found {
+        Err(InstallationError::ScheduleTooFrequent {
+            gap_secs: 120,
+            floor_secs: 300,
+            zone,
+            clock_change,
+        }) => {
+            assert_eq!(zone, "America/New_York");
+            assert_eq!(
+                clock_change,
+                Some(stratum_node_core::UnixTime::from_secs(NY_FORWARD))
+            );
+        }
+        other => panic!("{other:?}"),
+    };
+    let before = snapshot(world.store.path());
+    let create = world.mutation(
+        owner,
+        "tight",
+        "t",
+        stratum_node_core::UnixTime::from_secs(NOW_2026),
+    );
+    want(world.store.create_installation(
+        &create,
+        &new_installation(INST, 0, Some(tight("America/New_York"))),
+        &InstallBounds::UNBOUNDED,
+        ok,
+    ));
+    assert_unchanged(&world, &before, "a refused install");
+
+    // The same fields in a zone that does not change are accepted, and so is
+    // a change of schedule to them; the change to New York is refused.
+    install(
+        &mut world,
+        owner,
+        INST,
+        did(40),
+        0,
+        Some(tight("Asia/Kolkata")),
+    );
+    let before = snapshot(world.store.path());
+    let set = world.mutation(
+        owner,
+        "tight-set",
+        "ts",
+        stratum_node_core::UnixTime::from_secs(NOW_2026 + 60),
+    );
+    want(world.store.change_installation_schedule(
+        &set,
+        &hex_id(INST),
+        &ScheduleChange::Set {
+            schedule:
+                CalendarSchedule::parse("0,58 1,3 * * *", "America/New_York").expect("schedule"),
+            missed: None,
+        },
+        &ScheduleBounds::NONE,
+        ok,
+    ));
+    assert_unchanged(&world, &before, "a refused change");
+
+    // Where the fields alone are already below the floor (an hour: 58
+    // minutes apart every day), the clock change is not the reason and is
+    // not named.
+    let hourly = InstallBounds {
+        max_per_member: 10,
+        schedule: ScheduleBounds {
+            min_gap_secs: 3_600,
+            skip_only: false,
+        },
+    };
+    let create = world.mutation(
+        owner,
+        "tight-hourly",
+        "th",
+        stratum_node_core::UnixTime::from_secs(NOW_2026),
+    );
+    match world.store.create_installation(
+        &create,
+        &new_installation(INST + 1, 0, Some(tight("America/New_York"))),
+        &hourly,
+        ok,
+    ) {
+        Err(InstallationError::ScheduleTooFrequent {
+            gap_secs: 120,
+            floor_secs: 3_600,
+            clock_change: None,
+            ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A create request by `owner` for `(id, application, tag)` on `calendar`.
+fn create(
+    world: &mut World,
+    owner: DidNostr,
+    (id, application, tag): (u32, u32, &str),
+    calendar: NewCalendar,
+) -> (stratum_store::Mutation, NewInstallation) {
+    let mutation = world.mutation(
+        owner,
+        &format!("create-{tag}"),
+        tag,
+        stratum_node_core::UnixTime::from_secs(1_767_225_600),
+    );
+    let mut new = new_installation(id, 0, Some(calendar));
+    new.application = hex_id(application);
+    (mutation, new)
+}
+
+/// SJ218 (store): the gap search is the dearest check, so it runs after
+/// every cheap refusal. A schedule that would fail the gap (120 s on the
+/// night New York's clocks go forward, against a floor of 300 s) is refused
+/// with the cheap error when the installation is unknown, belongs to another
+/// member or has a fixed schedule, and when a create would be refused for
+/// its application, its id or the member's limit.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "walks every cheap refusal of two routes"
+)]
+fn sj218_the_gap_search_runs_after_the_cheap_refusals() {
+    const NOW_2026: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+    let now = stratum_node_core::UnixTime::from_secs(NOW_2026);
+    let mut world = World::new();
+    let owner = did(OWNER);
+    prepare(&mut world, owner, OWNER);
+    let stranger = did(21);
+    admit_active_member(&mut world.store, stranger, 21);
+    install(
+        &mut world,
+        owner,
+        INST,
+        did(40),
+        0,
+        Some(zoned_calendar(
+            "0 9 * * *",
+            "Asia/Kolkata",
+            MissedPolicy::RunLatest,
+        )),
+    );
+    install(&mut world, owner, 3, did(41), 300, None);
+    let tight = || {
+        zoned_calendar(
+            "0,58 1,3 * * *",
+            "America/New_York",
+            MissedPolicy::RunLatest,
+        )
+    };
+    let bounds = ScheduleBounds {
+        min_gap_secs: 300,
+        skip_only: false,
+    };
+    let set = || ScheduleChange::Set {
+        schedule: tight().schedule,
+        missed: None,
+    };
+
+    // Control: where nothing cheap refuses, the same schedule does fail the
+    // gap, so the cheap errors below are the order and not an accident.
+    let control = world.mutation(owner, "control", "c0", now);
+    assert!(
+        matches!(
+            world
+                .store
+                .change_installation_schedule(&control, &hex_id(INST), &set(), &bounds, ok),
+            Err(InstallationError::ScheduleTooFrequent { gap_secs: 120, .. })
+        ),
+        "the schedule fails the gap on its own"
+    );
+
+    let before = snapshot(world.store.path());
+    for (who, id, tag, want, what) in [
+        (
+            owner,
+            99,
+            "c1",
+            InstallationError::UnknownInstallation,
+            "an unknown installation",
+        ),
+        (
+            stranger,
+            INST,
+            "c2",
+            InstallationError::NotOwner,
+            "another member's installation",
+        ),
+        (
+            owner,
+            3,
+            "c3",
+            InstallationError::ScheduleFixed,
+            "an interval installation",
+        ),
+    ] {
+        let mutation = world.mutation(who, &format!("cheap-{tag}"), tag, now);
+        assert_eq!(
+            world
+                .store
+                .change_installation_schedule(&mutation, &hex_id(id), &set(), &bounds, ok),
+            Err(want),
+            "{what}"
+        );
+    }
+
+    // The same on create: an existing id, an unknown application and the
+    // member's limit are refused before the search.
+    let (mutation, new) = create(&mut world, owner, (INST, APP, "d1"), tight());
+    assert_eq!(
+        world
+            .store
+            .create_installation(&mutation, &new, &InstallBounds::UNBOUNDED, ok)
+            .map(|_| ()),
+        Err(InstallationError::AlreadyExists),
+        "an existing id"
+    );
+    let (mutation, new) = create(&mut world, owner, (7, APP + 50, "d2"), tight());
+    assert_eq!(
+        world
+            .store
+            .create_installation(&mutation, &new, &InstallBounds::UNBOUNDED, ok)
+            .map(|_| ()),
+        Err(InstallationError::UnknownApplication),
+        "an unknown application"
+    );
+    let (mutation, new) = create(&mut world, owner, (8, APP, "d3"), tight());
+    let full = InstallBounds {
+        max_per_member: 2,
+        schedule: bounds,
+    };
+    assert_eq!(
+        world
+            .store
+            .create_installation(&mutation, &new, &full, ok)
+            .map(|_| ()),
+        Err(InstallationError::MemberLimit { held: 2, limit: 2 }),
+        "the member's limit"
+    );
+    assert_unchanged(&world, &before, "refused requests");
+
+    // The hourly limit is a read too: an owner who has used it up is refused
+    // for that, not for the gap, so the search is not paid for.
+    for n in 0..SCHEDULE_CHANGES_PER_HOUR {
+        let change = if n % 2 == 0 {
+            ScheduleChange::Pause
+        } else {
+            ScheduleChange::Resume
+        };
+        let mutation = world.mutation(
+            owner,
+            &format!("use-{n}"),
+            "u",
+            stratum_node_core::UnixTime::from_secs(NOW_2026 + 10 + n),
+        );
+        world
+            .store
+            .change_installation_schedule(&mutation, &hex_id(INST), &change, &bounds, ok)
+            .expect("within the limit");
+    }
+    let over = world.mutation(
+        owner,
+        "over",
+        "o",
+        stratum_node_core::UnixTime::from_secs(NOW_2026 + 100),
+    );
+    assert!(
+        matches!(
+            world
+                .store
+                .change_installation_schedule(&over, &hex_id(INST), &set(), &bounds, ok),
+            Err(InstallationError::ScheduleChangedTooOften { .. })
+        ),
+        "the limit, not the gap"
+    );
 }

@@ -16,7 +16,7 @@ use stratum_node_core::{
     InstallationView, JobList, MissedPolicy, NostrSecretKey, OfferedGrant, OperationId, PodPath,
     ResumeInstallationResponse, RunRequest, RunResponse, ScheduleAction, ScheduleRequest,
     ScheduleResponse, ScheduleView, Sha256Digest, UnixTime, WithdrawResponse, WorkspaceMode,
-    MISSED_GRACE_SECS,
+    CALENDAR_TZ_UTC, MISSED_GRACE_SECS,
 };
 
 use crate::acl::{self, AclDocument, Authorisation, Governing};
@@ -81,10 +81,11 @@ pub const WORKSPACE_STATEMENT: &str = "the exact size is given after consent. Wo
 /// ```
 /// let statement = stratum_node_cli::SCHEDULE_STATEMENT;
 /// assert!(statement.contains("UTC"));
+/// assert!(statement.contains("--tz"));
 /// assert!(statement.contains("at most the latest missed run"));
 /// assert!(statement.contains("never two runs at once"));
 /// ```
-pub const SCHEDULE_STATEMENT: &str = "Times are UTC and do not follow local or summer time.      After the node was down, or while the member was suspended, at most the latest missed run      is made up, once. There are never two runs at once: a run still going when the next is due      delays it.";
+pub const SCHEDULE_STATEMENT: &str = "Times are read in UTC unless a zone is given with --tz (`app schedule set` keeps the installation's zone unless --tz says otherwise); in a zone they follow its clock changes: a time that does not exist runs once, at the change, and a time that happens twice runs once, at the earlier instant. After the node was down, or while the member was suspended, at most the latest missed run is made up, once. There are never two runs at once: a run still going when the next is due delays it.";
 
 /// What `app install` prints when the node recorded the consent but could
 /// prepare no workspace slot.
@@ -552,6 +553,30 @@ impl Session {
         })
     }
 
+    /// The time zone the installation's calendar schedule is read in now:
+    /// what `schedule set` keeps when `--tz` is not given. The wire form of a
+    /// schedule has no way to say "the zone in force" (an absent `tz` is
+    /// `UTC`), so the client reads it and sends the zone explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Key, transport, protocol and server errors. An installation with no
+    /// calendar schedule answers `UTC`: the node then refuses the change
+    /// itself (`schedule_fixed`, exit 58), as it always has.
+    pub fn app_schedule_zone(
+        &self,
+        target: &GateTarget,
+        installation: &InstallationId,
+    ) -> Result<String, CliError> {
+        let mut zone = None;
+        self.with_tenant(target, |tenant| {
+            let (view, _raw) = tenant.installation(installation)?;
+            zone = view.schedule.map(|schedule| schedule.tz);
+            Ok(exit::OK)
+        })?;
+        Ok(zone.unwrap_or_else(|| CALENDAR_TZ_UTC.to_owned()))
+    }
+
     /// `stratum app schedule <installation> set --calendar "<cron>"
     /// [--missed run-latest|skip]`, `… pause` and `… resume`: changes the
     /// installation's calendar schedule. Asks first. Signed.
@@ -836,7 +861,10 @@ impl Tenant<'_> {
                     ScheduleAction::Set,
                     format!("set this schedule on installation {installation}?"),
                     format!(
-                        " --calendar \"{calendar}\"{}",
+                        " --calendar \"{calendar}\"{}{}",
+                        // A retry names the zone it was made in, UTC too: the
+                        // zone in force is not a thing the wire can say.
+                        format_args!(" --tz \"{}\"", calendar.tz()),
                         missed.map(missed_flag).unwrap_or_default()
                     ),
                 )
@@ -1233,7 +1261,8 @@ impl Tenant<'_> {
         });
         let schedule_flag = match (&options.calendar, options.schedule_secs) {
             (Some(calendar), _) => format!(
-                " --calendar \"{calendar}\"{}",
+                " --calendar \"{calendar}\"{}{}",
+                zone_flag(calendar),
                 options.missed.map(missed_flag).unwrap_or_default()
             ),
             (None, 0) => String::new(),
@@ -2083,7 +2112,7 @@ fn describe_entry(entry: &CatalogueEntry) -> Vec<String> {
 pub enum ScheduleCommand {
     /// Replace the schedule, and the missed-run policy when one is given.
     Set {
-        /// The new schedule, read in UTC.
+        /// The new schedule, read in the zone it carries.
         calendar: CalendarSchedule,
         /// The new policy; `None` keeps the one in force.
         missed: Option<MissedPolicy>,
@@ -2162,6 +2191,15 @@ fn missed_text(policy: MissedPolicy) -> String {
             format!("skip: a run more than {MISSED_GRACE_SECS} s late is not made at all")
         }
         _ => "run-latest: at most the latest missed run is made up, once, however late".to_owned(),
+    }
+}
+
+/// The `--tz` flag that goes with a schedule when it is not read in UTC.
+fn zone_flag(calendar: &CalendarSchedule) -> String {
+    if calendar.tz() == "UTC" {
+        String::new()
+    } else {
+        format!(" --tz \"{}\"", calendar.tz())
     }
 }
 

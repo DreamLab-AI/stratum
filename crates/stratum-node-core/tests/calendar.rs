@@ -178,15 +178,17 @@ fn sj2_each_refusal_has_its_own_rule() {
 }
 
 #[test]
-fn sj2_a_time_zone_other_than_utc_is_refused_by_its_own_rule() {
-    for tz in ["Europe/London", "utc", "Z", "", "UTC+1"] {
+fn sj2_a_time_zone_the_database_does_not_list_is_refused_by_its_own_rule() {
+    // Zones arrived in slice 4 (SJ200 to SJ207, `calendar_zones.rs`): what
+    // is refused is anything that is not a canonical name of the database.
+    for tz in ["Europe/Londn", "utc", "Z", "", "UTC+1"] {
         let err = CalendarSchedule::parse("0 6 * * *", tz).expect_err("zone refused");
         assert_eq!(err.rule(), CalendarRule::TimeZone, "zone {tz:?}");
         assert_eq!(err.field(), None, "the zone is no field");
     }
     assert!(CalendarSchedule::parse("0 6 * * *", "UTC").is_ok(), "UTC");
     assert!(
-        serde_json::from_str::<CalendarSchedule>(r#"{"cron":"0 6 * * *","tz":"Europe/London"}"#)
+        serde_json::from_str::<CalendarSchedule>(r#"{"cron":"0 6 * * *","tz":"Europe/Londn"}"#)
             .is_err(),
         "the wire form refuses it too"
     );

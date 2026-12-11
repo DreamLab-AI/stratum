@@ -65,7 +65,7 @@ Three findings from this run (and the H8 one in [the Step 4b record](../step-4b/
 | **G41**: a member the gateway does not list was refused with no reason. | The runner now matches the daemon's "bind source path does not exist" refusal against the worker's own mounts and tells the member the node's gateway has no socket directory for them (409 `workspace_unavailable`). |
 | **H8**, second half: `context7` in the shipped registry. | Removed from the registry. |
 
-**None of these has been re-run on a host on the fixed code.** G40 (the `CAP_CHOWN` half and the usage directory's mode) and G41 (the daemon's real answer) remain host cases; the fixes are checked by `cargo test` only.
+**None of these has been re-run on a host on the fixed code.** G40 (the `CAP_CHOWN` half and the usage directory's mode) and G41 (the daemon's real answer) remain host cases; the fixes are checked by `cargo test` only. *Update:* G40 and G41 were re-run once on the fixed code at alpha.18 and passed ([record](../step-4f/alpha18-host-run.md)).
 
 ## Not run
 

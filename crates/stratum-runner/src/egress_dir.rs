@@ -27,8 +27,9 @@
 //! what the code can prove. What makes the substitution impossible is the
 //! permission layout of the host's bridge, which is a host step.
 //!
-//! The access control list the service needs on each directory (it must
-//! write `egress.sock` inside) comes from a default ACL on the bridge, so
+//! The access each directory needs for the service (it must write
+//! `egress.sock` inside) and for the job (it must connect to it) comes from
+//! a default ACL on the bridge with an entry for each host user, so
 //! the runner never `chmod`s a lease directory: that would reset the ACL
 //! mask and take the service's access away.
 

@@ -63,7 +63,7 @@
 //! - **Calendar schedules (Step 4f).** [`CalendarSchedule`] is a restricted
 //!   five-field cron read in UTC: [`CalendarSchedule::latest_at_or_before`],
 //!   [`CalendarSchedule::next_after`] and
-//!   [`CalendarSchedule::min_gap_secs`] are what a scheduler and a client's
+//!   [`CalendarSchedule::min_gap_from`] are what a scheduler and a client's
 //!   preview need, and each refusal names its [`CalendarRule`].
 //!   [`MissedPolicy`] says what becomes of occurrences that passed while
 //!   nothing could run, [`ManifestSchedule`] is the bound an application's
@@ -155,6 +155,7 @@ mod schnorr;
 mod secret;
 mod sessions;
 mod workspace;
+mod zone;
 
 pub use admission::{
     admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, CheckAdmissionError,
@@ -177,14 +178,14 @@ pub use app_secrets::{
     SECRET_RECIPIENT_FRESH_SECS, SECRET_RECIPIENT_KIND,
 };
 pub use calendar::{
-    calendar_time_text, CalendarError, CalendarField, CalendarRule, CalendarSchedule, MissedPolicy,
-    Occurrences, ParseMissedPolicyError, CALENDAR_TZ_UTC, MAX_CALENDAR_TEXT_BYTES,
+    calendar_time_text, CalendarError, CalendarField, CalendarRule, CalendarSchedule, MinGap,
+    MissedPolicy, Occurrences, ParseMissedPolicyError, CALENDAR_TZ_UTC, MAX_CALENDAR_TEXT_BYTES,
     MAX_CALENDAR_TIME, MIN_CALENDAR_GAP_SECS, MISSED_COUNT_CAP, MISSED_GRACE_SECS,
 };
 pub use claim::{CheckClaimError, ClaimBody, ClaimFields, ParseClaimError, CLAIM_BODY_VERSION};
 pub use did::{DidNostr, ParseDidError};
 pub use directory::DirectoryAppKey;
-pub use error_code::ErrorCode;
+pub use error_code::{ErrorCode, ASK_THE_OPERATOR};
 pub use event::{ParseEventError, SignedEvent, UnsignedEvent};
 pub use federation::{
     federation_content_encoded_len, federation_content_fits, is_valid_relay_url, AddPeerRequest,

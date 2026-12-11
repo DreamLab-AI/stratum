@@ -6,10 +6,10 @@ use serde_json::{json, Value};
 
 use crate::common::{active, admin, op, tenant_a, tenant_b};
 use crate::helpers::{
-    apply_config, approved, audit, calendar_installation, create_body, image, install_calendar,
-    install_interval, installation_path, jobs, mark, mark0, member_action, plain_installation, run,
-    schedule, schedule_action, tenant_get, tenant_post, view, wait_for, work_node, ACT, FIVE,
-    QUIET,
+    apply_config, approved, audit, calendar_installation, consented, create_body, image,
+    install_calendar, install_interval, installation_path, jobs, mark, mark0, member_action,
+    plain_installation, run, schedule, schedule_action, tenant_get, tenant_post, view, wait_for,
+    work_node, ACT, FIVE, QUIET,
 };
 
 /// The installations the member's list shows.
@@ -63,11 +63,11 @@ fn sj6_an_install_with_a_schedule_stores_and_shows_it_and_an_interval_beside_it_
             ),
         ),
         (
-            "a time zone other than UTC",
+            "a time zone the database does not list",
             create_body(
                 &application,
                 0,
-                &json!({"schedule": {"cron": FIVE, "tz": "Europe/London"}}),
+                &json!({"schedule": {"cron": FIVE, "tz": "Europe/Londn"}}),
             ),
         ),
         (
@@ -792,4 +792,93 @@ fn sj162_the_approval_of_each_egress_class_is_the_administrators_and_refused_unl
     // An unknown member is refused whole.
     let r = set(json!({"external": true, "wan": true}), "set-3");
     assert_eq!(r.status, 400, "{}", r.text());
+}
+
+/// SJ210: a schedule in an IANA zone is stored with its zone, shown with it
+/// in the view and the list, and changed by the schedule route like any
+/// other; a zone the database does not list is 400 on the route too.
+#[test]
+fn sj210_a_schedule_in_a_zone_is_stored_shown_and_changed_by_the_route() {
+    let work = work_node();
+    let node = &work.node;
+    let a = tenant_a();
+    let application = approved(&work, 0xa1, None);
+
+    let body = create_body(
+        &application,
+        0,
+        &json!({"schedule": {"cron": "30 6 * * 1-5", "tz": "Europe/London"}}),
+    );
+    let id = consented(
+        node,
+        &a,
+        &tenant_post(node, &a, "/api/v1/installations", &body),
+    );
+    let shown = view(node, &a, &id);
+    assert_eq!(
+        shown["schedule"],
+        json!({"cron": "30 6 * * 1-5", "tz": "Europe/London", "missed": "run_latest", "paused": false, "rev": 1}),
+        "{shown}"
+    );
+    assert_eq!(listed(node, &a)[0]["schedule"], shown["schedule"]);
+    let stored = node.store().installation(&id).expect("read").expect("row");
+    assert_eq!(stored.tz(), "Europe/London");
+    assert_eq!(
+        audit(node, "installation.created")[0]["schedule_tz"],
+        "Europe/London"
+    );
+
+    let r = schedule_action(
+        node,
+        &a,
+        &id,
+        "set",
+        &json!({"schedule": {"cron": "30 6 * * 1-5", "tz": "Asia/Kolkata"}}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(view(node, &a, &id)["schedule"]["tz"], "Asia/Kolkata");
+    let before = node.audit_len();
+    let r = schedule_action(
+        node,
+        &a,
+        &id,
+        "set",
+        &json!({"schedule": {"cron": "30 6 * * 1-5", "tz": "Mars/Olympus"}}),
+    );
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert_eq!(node.audit_len(), before, "a refused change writes nothing");
+    assert_eq!(view(node, &a, &id)["schedule"]["tz"], "Asia/Kolkata");
+}
+
+/// SJ215 (controller): a schedule that is too frequent only on the night
+/// the clocks change is refused with the zone named, and the same fields in
+/// a zone that never changes are accepted.
+#[test]
+fn sj215_a_refusal_for_a_clock_change_says_so() {
+    let work = work_node();
+    let node = &work.node;
+    let a = tenant_a();
+    let application = approved(&work, 0xa1, None);
+    let before = node.audit_len();
+    let body = create_body(
+        &application,
+        0,
+        &json!({"schedule": {"cron": "0,58 1,3 * * *", "tz": "America/New_York"}}),
+    );
+    let r = tenant_post(node, &a, "/api/v1/installations", &body);
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert_eq!(r.code(), "schedule_too_frequent");
+    let text = r.text();
+    assert!(
+        text.contains("America/New_York") && text.contains("clocks change"),
+        "{text}"
+    );
+    assert_eq!(node.audit_len(), before, "a refused install writes nothing");
+    let body = create_body(
+        &application,
+        0,
+        &json!({"schedule": {"cron": "0,58 1,3 * * *", "tz": "Asia/Kolkata"}}),
+    );
+    let r = tenant_post(node, &a, "/api/v1/installations", &body);
+    assert_eq!(r.status, 200, "{}", r.text());
 }

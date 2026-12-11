@@ -56,12 +56,12 @@ use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
 use stratum_node_config::Config;
 use stratum_node_core::{
-    render_offered, CalendarSchedule, Catalogue, CleanupRequest, CleanupResponse, ConsentRequest,
-    ConsentResponse, ContainerPath, CreateInstallationRequest, CreateInstallationResponse,
-    DidNostr, ErrorCode, GrantState, InstallationActionRequest, InstallationList, InstallationView,
-    JobList, Manifest, MemberState, MissedPolicy, OfferedGrant, ResumeInstallationResponse,
-    RunRequest, RunResponse, ScheduleAction, ScheduleRequest, ScheduleResponse, UnixTime,
-    VerifiedRequest, WithdrawResponse, WorkspaceGrant, WorkspaceMode,
+    calendar_time_text, render_offered, CalendarSchedule, Catalogue, CleanupRequest,
+    CleanupResponse, ConsentRequest, ConsentResponse, ContainerPath, CreateInstallationRequest,
+    CreateInstallationResponse, DidNostr, ErrorCode, GrantState, InstallationActionRequest,
+    InstallationList, InstallationView, JobList, Manifest, MemberState, MissedPolicy, OfferedGrant,
+    ResumeInstallationResponse, RunRequest, RunResponse, ScheduleAction, ScheduleRequest,
+    ScheduleResponse, UnixTime, VerifiedRequest, WithdrawResponse, WorkspaceGrant, WorkspaceMode,
 };
 use stratum_signer::wire::CreateKeyRequest;
 use stratum_store as store;
@@ -235,6 +235,21 @@ fn installation_error(err: InstallationError) -> Refusal {
         InstallationError::ScheduleTooFrequent {
             gap_secs,
             floor_secs,
+            zone,
+            clock_change: Some(change),
+        } => ApiError::coded(
+            ErrorCode::SCHEDULE_TOO_FREQUENT,
+            format!(
+                "the schedule's closest two runs are {gap_secs} s apart, but only on the \
+                 night {zone}'s clocks change (about {}); this application on this node needs \
+                 at least {floor_secs} s",
+                calendar_time_text(change)
+            ),
+        ),
+        InstallationError::ScheduleTooFrequent {
+            gap_secs,
+            floor_secs,
+            ..
         } => ApiError::coded(
             ErrorCode::SCHEDULE_TOO_FREQUENT,
             format!(

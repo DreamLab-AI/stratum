@@ -107,7 +107,7 @@ Contract: [forum tier](../expectations/forum-tier.md), FT2, FT3 and FT7 (review 
 
 ## Step 4f additions: secrets (slice 2)
 
-Contract: [Step 4f, slice 2](../expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease). Guide: [scheduled jobs](../scheduled-jobs.md#secrets). Built; not run on a host. Tests: `cargo test -p stratum-node-core --test app_secrets`.
+Contract: [Step 4f, slice 2](../expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease). Guide: [scheduled jobs](../scheduled-jobs.md#secrets). Built; run once on one rootless host at alpha.18, SJ72 as a scratch-project restore only ([record](../evidence/step-4f/alpha18-host-run.md)). Tests: `cargo test -p stratum-node-core --test app_secrets`.
 
 - **`Manifest.secrets`**: up to 8 `ManifestSecret { name, required, description }`, names `[a-z][a-z0-9_]{0,31}` and unique, a description of at most 200 characters; the new rule `ManifestRule::Secrets`. A manifest without `secrets` serialises exactly as before; a struct literal of `Manifest` needs the new field.
 - **The wire types** of the three member routes (`SecretsResponse`, `SetSecretRequest`, `DeleteSecretRequest`, `SecretResponse`, `SecretView`, `SecretState`) and the constants (`MAX_SECRET_VALUE_BYTES` 4,096, the domain tag `stratum/secret-recipient/v1`). `verify_secret_recipient(event, node, now)` is how a client decides that a recipient is the node's: the node key's signature over an `age1pq1…` string under that domain tag, by the DID the member named (not one read from the node), within `SECRET_RECIPIENT_FRESH_SECS` (300) of `now`.
