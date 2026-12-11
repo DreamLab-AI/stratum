@@ -860,7 +860,7 @@ static FIELDS: &[FieldDescriptor] = &[
             a network it is itself attached to (its Docker bridge, whose gateway is the host), \
             but it does not know the node's address on your LAN or on its other Docker \
             bridges, and a job allowed to reach a range that holds one can reach every port \
-            the node publishes there. No firewall rule is documented or measured for rootless Docker, so under it no range may cover any address the host holds. The network and broadcast address of each IPv4 range are never \
+            the node publishes there. No firewall rule has been run on a host (the rootful rules are documented but unmeasured, and no rootless form exists), so no range may cover any address the host holds. The network and broadcast address of each IPv4 range are never \
             reached.",
         apply_class: ApplyClass::Live,
         rule: Some(rules::lan_cidrs),
