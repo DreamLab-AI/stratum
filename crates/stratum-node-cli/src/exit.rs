@@ -68,6 +68,8 @@
 //! | 64 | Invalid command line, a calendar schedule the parser refuses included: nothing was sent |
 //! | 65 | `app secret`: the secret was refused, locally (the node's signature over its secret recipient does not verify, or the name is not declared) or by the node (`secret_undeclared`, `secret_invalid`, `secret_stale`); nothing was stored |
 //! | 66 | `app secret list`: a secret the application requires has no value (`unset` or `missing`) |
+//! | 67 | Server error `terms_changed`, or the client's own check of the egress terms: the node's hash is not the hash of the terms it sent, or it offers a destination or secret name the application's manifest does not declare, or the terms moved between the offer and the consent; nothing was consented |
+//! | 68 | `app egress`: the member consented to destinations and none is in force now (the node's switch is off, the approval was withdrawn, or the manifest no longer lists them) |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
 //! when that was only the gate's log name for a decision. `lease_expired` is
@@ -409,6 +411,24 @@ pub const USAGE: u8 = 64;
 /// assert_eq!(exit::SECRET_REFUSED, 65);
 /// ```
 pub const SECRET_REFUSED: u8 = 65;
+/// Egress terms that cannot be consented to: `terms_changed` from the node
+/// (the terms moved, or the consent named none), or the client's own check
+/// found the node's hash is not the hash of the terms it sent, or a
+/// destination or secret name the manifest does not declare. Nothing was
+/// consented; the terms are read again with `stratum app egress`.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::exit;
+///
+/// assert_eq!(exit::for_server_code("terms_changed"), exit::TERMS_CHANGED);
+/// assert_eq!(exit::TERMS_CHANGED, 67);
+/// ```
+pub const TERMS_CHANGED: u8 = 67;
+/// `app egress`: the member consented to destinations and none is in force
+/// now. The list was printed.
+pub const EGRESS_DISABLED: u8 = 68;
 /// `app secret list`: a secret the application requires has no value,
 /// because it was never set, it was deleted, or it was lost (a restore
 /// carries no secret values). The list was printed.
@@ -522,6 +542,7 @@ pub fn for_server_code(code: &str) -> u8 {
         "subject_removed" => SUBJECT_REMOVED,
         "subject_is_member" => SUBJECT_IS_MEMBER,
         "secret_undeclared" | "secret_invalid" | "secret_stale" => SECRET_REFUSED,
+        "terms_changed" => TERMS_CHANGED,
         _ => UNKNOWN_SERVER_ERROR,
     }
 }

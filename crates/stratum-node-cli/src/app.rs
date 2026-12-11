@@ -11,7 +11,8 @@ use serde_json::{json, Value as Json};
 use stratum_node_core::{
     calendar_time_text, check_schedule_secs, render_offered, ApplicationId, CalendarSchedule,
     Catalogue, CatalogueEntry, CleanupRequest, CleanupResponse, ConsentRequest, ConsentResponse,
-    ContainerPath, CreateInstallationRequest, CreateInstallationResponse, DidNostr, GrantState,
+    ContainerPath, CreateInstallationRequest, CreateInstallationResponse, DidNostr, EgressTerms,
+    GrantState,
     InstallationActionRequest, InstallationId, InstallationList, InstallationState,
     InstallationView, JobList, MissedPolicy, NostrSecretKey, OfferedGrant, OperationId, PodPath,
     ResumeInstallationResponse, RunRequest, RunResponse, ScheduleAction, ScheduleRequest,
@@ -29,8 +30,10 @@ use crate::output::sanitize;
 use crate::session::{operation_id, to_body, Confirmation, Session};
 use crate::wire::NoticeResponse;
 
+mod egress;
 mod secret;
 
+pub use egress::EGRESS_STATEMENT;
 pub use secret::{SecretDeleteOptions, SecretSetOptions, SecretSource, SECRET_STATEMENT};
 
 /// `GET` route: the catalogue of approved applications.
@@ -1283,6 +1286,17 @@ impl Tenant<'_> {
         }
         let grant: OfferedGrant = created.grant;
         let flags = format!("{schedule_flag}{workspace_flag}");
+        // The egress terms: rebuilt from what will be shown, compared with
+        // the node's hash and with the manifest, and consented to by the
+        // client's own hash.
+        let egress_terms = created
+            .egress
+            .as_ref()
+            .map(|offered| {
+                egress::check_offered(offered, installation, options.application, manifest)
+            })
+            .transpose()?;
+        let egress_hash = egress_terms.as_ref().map(EgressTerms::sha256);
 
         // A run continued with an earlier run's operation ID may find that
         // run's consent recorded: nothing is written, and the same consent
@@ -1320,8 +1334,12 @@ impl Tenant<'_> {
                      was recorded. Nothing is written; asking the node for its answer again"
                 ))?;
                 let read_back = self.verify_granted(&installation, &app, &grant)?;
+                let offer = Offer {
+                    grant: &grant,
+                    egress: egress_hash,
+                };
                 let consent =
-                    self.consent(options, operation, &installation, &grant, &flags, &[])?;
+                    self.consent(options, operation, &installation, &offer, &flags, &[])?;
                 output.json(&json!({
                     "operation_id": operation.as_str(),
                     "installation": installation,
@@ -1394,6 +1412,9 @@ impl Tenant<'_> {
             workspace_preview(options.workspace, created.workspace_min_usable_bytes),
             format!("grant sha256: {}", grant.sha256),
         ]);
+        if let Some(terms) = &egress_terms {
+            preview.extend(egress::preview(terms));
+        }
         for plan in &plans {
             preview.extend(Self::describe_plan(plan));
         }
@@ -1411,6 +1432,8 @@ impl Tenant<'_> {
             "owner": self.owner,
             "app_did": app,
             "grant_sha256": grant.sha256,
+            "egress": created.egress,
+            "egress_statement": created.egress.as_ref().map(|_| EGRESS_STATEMENT),
             "statement": OPERATOR_STATEMENT,
             "schedule_secs": options.schedule_secs,
             "schedule": options.calendar,
@@ -1470,7 +1493,11 @@ impl Tenant<'_> {
             }
         }
 
-        let consent = self.consent(options, operation, &installation, &grant, &flags, &written)?;
+        let offer = Offer {
+            grant: &grant,
+            egress: egress_hash,
+        };
+        let consent = self.consent(options, operation, &installation, &offer, &flags, &written)?;
         report["consented"] = Json::Bool(true);
         report["state"] = json!(consent.state);
         report["workspace"] = json!(consent.workspace);
@@ -1496,20 +1523,36 @@ impl Tenant<'_> {
         options: &InstallOptions,
         operation: &OperationId,
         installation: &InstallationId,
-        grant: &OfferedGrant,
+        offer: &Offer<'_>,
         flags: &str,
         written: &[Written],
     ) -> Result<ConsentResponse, CliError> {
         let output = self.session.output();
+        let grant = offer.grant;
         let body = to_body(&ConsentRequest {
             operation_id: consent_operation_id(operation)?,
             grant_sha256: grant.sha256,
             read_back: true,
+            // The client's own hash of the terms it printed, never the
+            // node's string.
+            egress_terms_sha256: offer.egress,
         })?;
         let consent: Result<(ConsentResponse, Json), CliError> =
             self.post(&format!("{INSTALLATIONS}/{installation}/consent"), &body);
         let consent = match consent {
             Ok((answer, _raw)) => answer,
+            Err(CliError::Server { code, .. }) if code == "terms_changed" => {
+                let left = self.remove_written(written);
+                return Err(with_removal(
+                    CliError::TermsChanged(format!(
+                        "the egress terms of installation {installation} are not the ones you \
+                         were shown: nothing was consented and the ACLs were removed. \
+                         `stratum app egress {installation}` shows the terms the node offers now; \
+                         run install again to read and agree to them"
+                    )),
+                    &left,
+                ));
+            }
             Err(err) if is_definite_refusal(&err) => {
                 let left = self.remove_written(written);
                 return Err(with_removal(
@@ -1954,6 +1997,13 @@ fn workspace_preview(mode: WorkspaceMode, min_usable_bytes: Option<u64>) -> Stri
     }
 }
 
+/// What a consent is for: the grant the member was shown and the client's
+/// hash of the egress terms it printed, if the application has egress.
+struct Offer<'a> {
+    grant: &'a OfferedGrant,
+    egress: Option<Sha256Digest>,
+}
+
 /// Adds what could not be removed to an install failure.
 fn with_removal(err: CliError, left: &[String]) -> CliError {
     if left.is_empty() {
@@ -1965,6 +2015,7 @@ fn with_removal(err: CliError, left: &[String]) -> CliError {
             CliError::ReadBackMismatch(format!("{message}{tail}"))
         }
         CliError::ConsentRefused(message) => CliError::ConsentRefused(format!("{message}{tail}")),
+        CliError::TermsChanged(message) => CliError::TermsChanged(format!("{message}{tail}")),
         CliError::AclNotEvaluated(message) => CliError::AclNotEvaluated(format!("{message}{tail}")),
         CliError::Refused(message) => CliError::Refused(format!("{message}{tail}")),
         other => CliError::ConsentRefused(format!("{other}{tail}")),

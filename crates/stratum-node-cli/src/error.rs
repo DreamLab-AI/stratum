@@ -103,6 +103,11 @@ pub enum CliError {
     /// `secret_invalid` or `secret_stale`. Nothing was stored.
     #[error("refused: {0}")]
     SecretRefused(String),
+    /// The egress terms cannot be consented to: the client's own check of
+    /// what the node offered failed, or the node answered `terms_changed`.
+    /// Nothing was consented.
+    #[error("refused: {0}")]
+    TermsChanged(String),
     /// A preview reported validation errors, so nothing was sent to apply.
     #[error("the previewed configuration is invalid")]
     InvalidPreview {
@@ -195,6 +200,7 @@ impl CliError {
             Self::Server { code, .. } => exit::for_server_code(code),
             Self::Refused(_) => exit::REFUSED,
             Self::SecretRefused(_) => exit::SECRET_REFUSED,
+            Self::TermsChanged(_) => exit::TERMS_CHANGED,
             Self::InvalidPreview { .. } => exit::INVALID,
             Self::NotConfirmed => exit::NOT_CONFIRMED,
             Self::TimedOut(_) => exit::TIMED_OUT,
@@ -226,6 +232,7 @@ impl CliError {
             Self::Server { code, .. } => code,
             Self::Refused(_) => "refused",
             Self::SecretRefused(_) => "secret_refused",
+            Self::TermsChanged(_) => "terms_changed",
             Self::InvalidPreview { .. } => "invalid",
             Self::NotConfirmed => "not_confirmed",
             Self::TimedOut(_) => "timed_out",

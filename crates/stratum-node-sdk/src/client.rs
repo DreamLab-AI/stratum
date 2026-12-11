@@ -180,6 +180,7 @@ pub struct LeaseClient {
     env: JobEnvironment,
     clock: Arc<dyn Clock>,
     timeout: Duration,
+    egress_socket: PathBuf,
 }
 
 impl LeaseClient {
@@ -192,7 +193,33 @@ impl LeaseClient {
             env,
             clock: Arc::new(SystemClock),
             timeout: DEFAULT_EXCHANGE_TIMEOUT,
+            egress_socket: PathBuf::from(stratum_work_wire::egress::JOB_EGRESS_SOCKET_PATH),
         }
+    }
+
+    /// Replaces the path of the egress socket (tests); the job's is
+    /// `/run/stratum-egress/egress.sock`.
+    #[must_use]
+    pub fn with_egress_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.egress_socket = socket.into();
+        self
+    }
+
+    /// Opens a tunnel to `host:port` through the lease's egress socket
+    /// (Step 4f, slice 3), if the application has approved egress and the
+    /// member consented to it. The tunnel is a plain byte stream: the job
+    /// speaks TLS over it with its own trust roots.
+    ///
+    /// # Errors
+    ///
+    /// [`EgressError`](crate::egress::EgressError): the service's refusal
+    /// carries its status and reason.
+    pub fn egress_connect(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<std::os::unix::net::UnixStream, crate::egress::EgressError> {
+        crate::egress::connect(&self.egress_socket, host, port, self.timeout)
     }
 
     /// Replaces the clock (tests).

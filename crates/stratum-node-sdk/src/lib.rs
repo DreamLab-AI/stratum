@@ -53,6 +53,7 @@
 
 pub mod client;
 pub mod clock;
+pub mod egress;
 pub mod env;
 pub mod http;
 

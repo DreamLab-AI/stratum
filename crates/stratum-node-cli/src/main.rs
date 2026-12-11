@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use stratum_node_cli::{
     exit, parse_duration, ApplicationAction, ApplyOptions, AttachOptions, CanonicalOrigin,
     CliError, Confirmation, ConnectAddress, ExportOptions, FederationAddPeerOptions,
@@ -20,7 +20,7 @@ use stratum_node_cli::{
     TlsOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
-    ApplicationId, CalendarSchedule, DidNostr, EventId, FederationDirection, InstallationId,
+    ApplicationId, CalendarSchedule, DidNostr, EgressApproval, EventId, FederationDirection, InstallationId,
     InvitationId, MissedPolicy, Sha256Digest, UnixTime, WorkspaceMode, DEFAULT_FEDERATION_KIND,
     DEFAULT_SESSION_NAME, MEMORY_REMOTE_PENDING_SECS,
 };
@@ -83,6 +83,8 @@ Exit codes:
       recipient did not verify, the name is not declared, or the node
       answered secret_undeclared, secret_invalid or secret_stale)
   66  app secret list: a required secret has no value
+  67  terms_changed: the egress terms cannot be consented to (the node's hash is not the hash of the terms it sent, or they moved)
+  68  app egress: you consented to destinations and none is in force now
 
 Server errors are printed as `code: message`.";
 
@@ -614,6 +616,20 @@ enum AppCommand {
     /// printed. The node's operator can read every secret.
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// Show the egress an installation consented to: the destinations its
+    /// jobs may reach, the secret names the consent covered, what is in
+    /// force now and the bytes carried today.
+    ///
+    /// A job reaches only destinations the application declares, the
+    /// administrator approved, the node allows and you consented to. Exit
+    /// 68 when you consented to destinations and none is in force now.
+    Egress {
+        /// The installation (32 hex characters).
+        installation: InstallationId,
+
+        #[command(flatten)]
+        gate: GateArgs,
+    },
     /// Withdraw an installation, then remove its authorisation from each
     /// granted container's ACL and report the cleanup.
     Withdraw(InstallationArgs),
@@ -884,6 +900,11 @@ enum ApplicationCommand {
     /// unless the image is present on the tenant daemon and declares no
     /// volumes.
     Add(ApplicationAddArgs),
+    /// Approve or withdraw an application's external egress list, which its
+    /// manifest declares: the destinations its jobs may reach once a member
+    /// consents. Off when an application is approved unless
+    /// `application add --approve-egress external` says otherwise.
+    Egress(ApplicationEgressArgs),
     /// List every application with its state and installation count.
     List,
     /// Stop new installations of an application; existing ones keep running.
@@ -895,10 +916,48 @@ enum ApplicationCommand {
     Disable(ApplicationArgs),
 }
 
+/// An egress class the administrator may approve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EgressClass {
+    /// The destinations the manifest's `egress.external` lists.
+    External,
+}
+
+/// On or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+#[derive(Debug, Args)]
+struct ApplicationEgressArgs {
+    /// The application (32 hex characters).
+    application: ApplicationId,
+
+    /// Approve (on) or withdraw (off) the external egress list.
+    #[arg(long, value_enum)]
+    external: OnOff,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    /// Proceed without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
 #[derive(Debug, Args)]
 struct ApplicationAddArgs {
     /// The manifest, JSON (at most 256 KiB).
     manifest: PathBuf,
+
+    /// Approve an egress class for this application, as it is approved: the
+    /// manifest's list for the class, as a whole. Off unless named; it can
+    /// be changed later with `application egress`.
+    #[arg(long, value_enum, value_name = "CLASS")]
+    approve_egress: Vec<EgressClass>,
 
     /// Operation ID to reuse when retrying; random when omitted.
     #[arg(long, value_name = "ID")]
@@ -1635,6 +1694,12 @@ impl YesFlag for MemoryRevokeArgs {
     }
 }
 
+impl YesFlag for ApplicationEgressArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 impl YesFlag for ApplicationAddArgs {
     fn yes(&self) -> bool {
         self.yes
@@ -2156,6 +2221,9 @@ fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
             )
         }
         AppCommand::Schedule(args) => run_app_schedule(session, args),
+        AppCommand::Egress { installation, gate } => {
+            session.app_egress(&gate.target()?, &installation)
+        }
         AppCommand::Secret(command) => run_app_secret(session, command),
         AppCommand::Withdraw(args) => {
             let confirmation = args.confirmation();
@@ -2195,6 +2263,17 @@ fn run_application(session: &Session, command: ApplicationCommand) -> Result<u8,
     match command {
         ApplicationCommand::Add(args) => session.application_add(
             &args.manifest,
+            EgressApproval {
+                external: args.approve_egress.contains(&EgressClass::External),
+            },
+            args.operation_id.as_deref(),
+            args.confirmation(),
+        ),
+        ApplicationCommand::Egress(args) => session.application_egress(
+            &args.application,
+            EgressApproval {
+                external: args.external == OnOff::On,
+            },
             args.operation_id.as_deref(),
             args.confirmation(),
         ),

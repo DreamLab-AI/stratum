@@ -7,9 +7,10 @@ use std::path::Path;
 
 use serde_json::{json, Value as Json};
 use stratum_node_core::{
-    ApplicationActionRequest, ApplicationId, ApplicationList, ApplicationState,
-    ApplicationStateResponse, ApproveApplicationRequest, ApproveApplicationResponse,
-    InstallationList, JobCeilings, MilliCpus, ValidManifest,
+    ApplicationActionRequest, ApplicationEgressRequest, ApplicationEgressResponse, ApplicationId,
+    ApplicationList, ApplicationState, ApplicationStateResponse, ApproveApplicationRequest,
+    ApproveApplicationResponse, EgressApproval, InstallationList, JobCeilings, MilliCpus,
+    ValidManifest,
 };
 
 use crate::app::summary_line;
@@ -108,6 +109,7 @@ impl Session {
     pub fn application_add(
         &self,
         manifest_file: &Path,
+        approval: EgressApproval,
         operation_id_arg: Option<&str>,
         confirmation: Confirmation,
     ) -> Result<u8, CliError> {
@@ -143,6 +145,25 @@ impl Session {
             self.output()
                 .line(&format!("  {}  {}", container.path, modes.join(", ")))?;
         }
+        if let Some(egress) = &shown.egress {
+            self.output().line("egress it declares (external):")?;
+            for destination in &egress.external {
+                self.output()
+                    .line(&format!("  {}", sanitize(&destination.to_string())))?;
+            }
+            self.output().line(if approval.external {
+                "you are approving this list: members may consent to it, and their jobs can \
+                 then send whatever they can read, secrets included, to these destinations"
+            } else {
+                "not approved for egress: members' jobs reach nothing outside the node until \
+                 `stratum application egress <application> --external on`"
+            })?;
+        } else if approval.external {
+            return Err(CliError::Usage(
+                "--approve-egress external: the manifest declares no egress.external list"
+                    .to_owned(),
+            ));
+        }
         if !self.confirmed(
             &format!(
                 "approve {} {} for every member to install?",
@@ -158,6 +179,7 @@ impl Session {
             node: ready.node_did,
             operation_id: operation.clone(),
             manifest,
+            egress_approval: approval.external.then_some(approval),
         })?;
         let (answer, raw): (ApproveApplicationResponse, Json) =
             client.post(APPLICATIONS, &body, Some(&key))?.into_json()?;
@@ -174,6 +196,70 @@ impl Session {
         self.output().line(&format!(
             "application {}: {} (image {})",
             answer.application, answer.state, answer.image_id
+        ))?;
+        Ok(exit::OK)
+    }
+
+    /// `stratum application egress <application> --external on|off [--yes]`:
+    /// the administrator's approval of the application's external egress
+    /// list (Step 4f, slice 3). Asks first. Signed, in a body addressed to
+    /// the node `/readyz` names.
+    ///
+    /// Turning it off takes effect at the egress service's next poll, within
+    /// seconds; turning it on reaches no installation consented earlier,
+    /// which keeps the set it consented to.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::NotConfirmed`], [`CliError::Refused`] when the answer is
+    /// not the approval asked for, and key, transport, protocol and server
+    /// errors.
+    pub fn application_egress(
+        &self,
+        application: &ApplicationId,
+        approval: EgressApproval,
+        operation_id_arg: Option<&str>,
+        confirmation: Confirmation,
+    ) -> Result<u8, CliError> {
+        let operation = operation_id(operation_id_arg)?;
+        let key = self.key()?;
+        let client = self.client()?;
+        let ready = readyz(&client)?;
+        let question = if approval.external {
+            format!(
+                "approve external egress for application {application}? Members may then \
+                 consent to the destinations its manifest declares"
+            )
+        } else {
+            format!("withdraw the approval of external egress for application {application}?")
+        };
+        if !self.confirmed(&question, confirmation)? {
+            return Err(CliError::NotConfirmed);
+        }
+        self.note_admin_operation(&operation)?;
+        let body = to_body(&ApplicationEgressRequest {
+            node: ready.node_did,
+            operation_id: operation.clone(),
+            external: approval.external,
+        })?;
+        let path = format!("{APPLICATIONS}/{application}/egress");
+        let (answer, _raw): (ApplicationEgressResponse, Json) =
+            client.post(&path, &body, Some(&key))?.into_json()?;
+        if answer.egress_approval != approval {
+            return Err(CliError::Refused(format!(
+                "the node reports external egress for application {application} as {}, not {}",
+                onoff(answer.egress_approval),
+                onoff(approval)
+            )));
+        }
+        self.output().json(&json!({
+            "operation_id": operation.as_str(),
+            "application": application,
+            "egress_approval": answer.egress_approval,
+        }))?;
+        self.output().line(&format!(
+            "application {application}: external egress {}",
+            onoff(answer.egress_approval)
         ))?;
         Ok(exit::OK)
     }
@@ -195,8 +281,13 @@ impl Session {
             self.output().line("no applications")?;
         }
         for view in &list.applications {
+            let egress = if view.manifest.egress.is_some() {
+                format!("  external egress {}", onoff(view.egress_approval))
+            } else {
+                String::new()
+            };
             self.output().line(&format!(
-                "{}  {}  {} {}  image {}  approved at {}  installations {}",
+                "{}  {}  {} {}  image {}  approved at {}  installations {}{egress}",
                 view.application,
                 view.state,
                 sanitize(&view.manifest.name),
@@ -289,6 +380,14 @@ impl Session {
             "operation id: {operation} (to retry after a lost response, pass --operation-id \
              {operation}: the retry must send the same request)"
         ))
+    }
+}
+
+fn onoff(approval: EgressApproval) -> &'static str {
+    if approval.external {
+        "on"
+    } else {
+        "off"
     }
 }
 
