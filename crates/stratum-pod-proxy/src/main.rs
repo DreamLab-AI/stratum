@@ -56,6 +56,15 @@ fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> ExitCode {
+    // Before the proxy binds its sockets: a stop at any later time is held
+    // until `wait`, so it reaches `proxy.shutdown()`.
+    let mut stop = match StopSignals::install() {
+        Ok(stop) => stop,
+        Err(err) => {
+            tracing::error!(error = %err, "could not install the stop-signal handlers");
+            return ExitCode::FAILURE;
+        }
+    };
     let options = ProxyOptions::new(
         args.controller_socket,
         args.signer_socket,
@@ -69,30 +78,34 @@ async fn run(args: Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let stopped = wait_for_stop().await;
+    stop.wait().await;
     proxy.shutdown().await;
-    match stopped {
-        Ok(()) => {
-            tracing::info!("pod proxy stopped");
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "could not wait for a stop signal");
-            ExitCode::FAILURE
-        }
-    }
+    tracing::info!("pod proxy stopped");
+    ExitCode::SUCCESS
 }
 
-/// Resolves on SIGTERM or SIGINT.
-async fn wait_for_stop() -> std::io::Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+/// SIGTERM and SIGINT, with their handlers already installed when it is made.
+struct StopSignals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
     }
-    Ok(())
+
+    /// Resolves on SIGTERM or SIGINT.
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
 }
 
 #[cfg(test)]

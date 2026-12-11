@@ -31,10 +31,17 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    // Before the listener binds: a stop at any later time is held until the
+    // wait below, so it reaches the graceful shutdown.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let tls_cfg = server_config(&args.cert, &args.key)?;
     let handle = RelayServer::start(args.listen, tls_cfg).await?;
 
-    tokio::signal::ctrl_c().await?;
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = interrupt.recv() => {}
+    }
     tracing::info!("shutting down stratum-relay");
     handle.shutdown().await;
     Ok(())

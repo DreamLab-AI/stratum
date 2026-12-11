@@ -27,6 +27,9 @@ pub async fn serve_unix(
     socket_mode: u32,
     allowlist: Arc<Allowlist>,
 ) -> anyhow::Result<()> {
+    // Before the socket exists: a stop at any later time is held for the loop
+    // below, so it never kills the process with the socket file left behind.
+    let mut stop = crate::StopSignals::install()?;
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -43,7 +46,7 @@ pub async fn serve_unix(
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            () = stop.wait() => {
                 tracing::info!("shutting down stratum-egress-proxy");
                 break;
             }
