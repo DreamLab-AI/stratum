@@ -74,6 +74,9 @@ struct FakeConnector {
     events: Events,
     far: Arc<Mutex<Vec<(SocketAddr, DuplexStream)>>>,
     refuse: Arc<Mutex<bool>>,
+    /// When set, a connect waits here (after recording that it started)
+    /// until the test notifies it.
+    hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl Connector for FakeConnector {
@@ -81,6 +84,10 @@ impl Connector for FakeConnector {
 
     async fn connect(&self, addr: SocketAddr) -> io::Result<DuplexStream> {
         self.events.push(format!("connect {addr}"));
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         if *self.refuse.lock().unwrap() {
             return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
         }
@@ -111,6 +118,7 @@ fn rig(limits: Limits) -> Rig {
         events: events.clone(),
         far: Arc::default(),
         refuse: Arc::default(),
+        hold: Arc::default(),
     };
     Rig {
         egress: Egress::new(resolver, connector.clone(), limits),
@@ -1524,4 +1532,84 @@ async fn sj149_what_follows_a_correct_hello_is_not_inspected() {
     far.read_exact(&mut got).await.unwrap();
     assert_eq!(got, bytes);
     assert_eq!(hello_len + 18, bytes.len());
+}
+
+/// Starts a `CONNECT` and returns the client end without reading the answer.
+async fn begin_connect(rig: &Rig, n: u8, target: &str) -> DuplexStream {
+    let (mut client, server) = duplex(1 << 20);
+    let egress = Arc::clone(&rig.egress);
+    tokio::spawn(async move { egress.serve_connection(lease(n), server).await });
+    client
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    client
+}
+
+/// F2: a tunnel cut between the connect and the 200 is refused, with no 200
+/// and no payload byte, under the reason that cut it: an administrator
+/// removing the destination is `not_listed`, the lease leaving the view is
+/// `lease_gone` (and leaves no row, the entry being gone), and only a LAN
+/// address that stopped passing is `address_class`.
+#[tokio::test(start_paused = true)]
+async fn a_kill_before_the_200_is_recorded_under_its_real_cause() {
+    for cause in ["delisted", "left", "ranges"] {
+        let rig = lan_rig(
+            &["192.168.10.0/24", "192.168.20.0/24"],
+            &[("api.example.org", 443)],
+            &[("nas.home.example", 445)],
+        );
+        rig.name("api.example.org", &[PUBLIC]);
+        rig.name("nas.home.example", &["192.168.10.7"]);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *rig.connector.hold.lock().unwrap() = Some(Arc::clone(&gate));
+        let target = if cause == "ranges" {
+            "nas.home.example:445"
+        } else {
+            "api.example.org:443"
+        };
+        let mut client = begin_connect(&rig, 1, target).await;
+        while rig.events.count("connect ") == 0 {
+            tokio::task::yield_now().await;
+        }
+        match cause {
+            "delisted" => rig.egress.apply_view(&lan_view(
+                &["192.168.10.0/24", "192.168.20.0/24"],
+                vec![lan_item(1, &[], &[("nas.home.example", 445)])],
+            )),
+            "left" => rig
+                .egress
+                .apply_view(&lan_view(&["192.168.10.0/24"], Vec::new())),
+            _ => rig.egress.apply_view(&lan_view(
+                &["192.168.20.0/24"],
+                vec![lan_item(
+                    1,
+                    &[("api.example.org", 443)],
+                    &[("nas.home.example", 445)],
+                )],
+            )),
+        }
+        gate.notify_one();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with("HTTP/1.1 403"),
+            "{cause}: not a 200: {text}"
+        );
+        let (real, others): (&str, &[&str]) = match cause {
+            "delisted" => ("not_listed", &["address_class"]),
+            "left" => ("lease_gone", &["address_class", "not_listed"]),
+            _ => ("address_class", &["not_listed"]),
+        };
+        assert!(text.contains(real), "{cause}: answered {real}: {text}");
+        for other in others {
+            assert!(!text.contains(other), "{cause}: not {other}: {text}");
+            assert_eq!(reason_count(&rig, 1, other), 0, "{cause}: no {other} row");
+        }
+        if cause != "left" {
+            assert_eq!(reason_count(&rig, 1, real), 1, "{cause}: one {real} row");
+        }
+        assert_eq!(rig.egress.open_tunnels(), 0, "{cause}");
+    }
 }

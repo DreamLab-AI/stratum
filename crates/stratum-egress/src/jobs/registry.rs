@@ -214,6 +214,23 @@ pub(crate) struct TunnelSlot {
     node: Arc<AtomicU32>,
 }
 
+impl TunnelSlot {
+    /// Why a tunnel's kill switch was thrown, for the refusal it is recorded
+    /// and answered with before any 200: the lease left the view, the
+    /// destination is no longer listed, or else the address it connected to
+    /// no longer passes the LAN policy (the only other cause of a kill).
+    pub(crate) fn kill_refusal(&self, destination: &(String, u16)) -> Refusal {
+        let inner = self.entry.inner();
+        if inner.closed {
+            Refusal::LEASE_GONE
+        } else if !inner.destinations.contains(destination) && !inner.lan.contains(destination) {
+            Refusal::NOT_LISTED
+        } else {
+            Refusal::ADDRESS_CLASS
+        }
+    }
+}
+
 impl Drop for TunnelSlot {
     fn drop(&mut self) {
         self.entry.inner().tunnels.remove(&self.id);

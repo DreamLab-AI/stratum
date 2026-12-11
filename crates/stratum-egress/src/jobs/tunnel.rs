@@ -280,17 +280,23 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
                 .refuse_and_answer(&lease, &destination, &mut client, Refusal::ADDRESS_CLASS)
                 .await;
         }
-        let upstream = self.connect_first(&slot, addrs, destination.1).await;
-        let Some(upstream) = upstream else {
-            return self
-                .refuse_and_answer(&lease, &destination, &mut client, Refusal::CONNECT)
-                .await;
+        let upstream = self.connect_first(&slot, addrs, &destination, class).await;
+        let upstream = match upstream {
+            Ok(upstream) => upstream,
+            Err(refusal) => {
+                return self
+                    .refuse_and_answer(&lease, &destination, &mut client, refusal)
+                    .await
+            }
         };
         // `record_address` re-judged the connection against the policy of
-        // this moment; if that cut it, nothing is answered or sent.
+        // this moment; if that (or a narrowing, or the lease leaving the
+        // view) cut it, no 200 and no payload byte is sent. The refusal
+        // recorded is the real cause.
         if *slot.kill.borrow() {
+            let refusal = slot.kill_refusal(&destination);
             return self
-                .refuse_and_answer(&lease, &destination, &mut client, Refusal::ADDRESS_CLASS)
+                .refuse_and_answer(&lease, &destination, &mut client, refusal)
                 .await;
         }
         if client
@@ -334,17 +340,36 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         &self,
         slot: &TunnelSlot,
         addrs: Vec<IpAddr>,
-        port: u16,
-    ) -> Option<C::Stream> {
+        destination: &(String, u16),
+        class: Class,
+    ) -> Result<C::Stream, Refusal> {
+        let mut judged_out = false;
         for ip in addrs {
-            let addr = SocketAddr::new(ip, port);
+            // Each address is judged by the policy of the moment it is
+            // dialled, not that of the resolve: a narrowing during an
+            // earlier address's timeout is honoured, and a kill ends the
+            // attempts. (The dial itself is a TCP handshake that cannot be
+            // recalled once started; no payload follows it.)
+            if *slot.kill.borrow() {
+                return Err(slot.kill_refusal(destination));
+            }
+            let (ranges, own) = self.lan_policy();
+            if !belongs(class, ip, &ranges, own.as_deref()) {
+                judged_out = true;
+                continue;
+            }
+            let addr = SocketAddr::new(ip, destination.1);
             if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
             {
                 self.record_address(slot, ip);
-                return Some(stream);
+                return Ok(stream);
             }
         }
-        None
+        Err(if judged_out {
+            Refusal::ADDRESS_CLASS
+        } else {
+            Refusal::CONNECT
+        })
     }
 
     async fn refuse_and_answer<S: AsyncWrite + Unpin>(

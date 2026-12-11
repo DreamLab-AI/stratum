@@ -28,8 +28,8 @@ fn read_or_empty(path: &str) -> Option<String> {
     }
 }
 
-/// The networks the route tables describe, or `None` when they cannot be
-/// trusted. Two checks keep the LAN class closed on a table this parser did
+/// The networks the route tables and the interface addresses describe, or
+/// `None` when they cannot be trusted. Two checks keep the LAN class closed on a table this parser did
 /// not understand: the IPv4 table must hold an on-link row (every interface
 /// with an address has one), and an IPv6 table that yields no on-link row
 /// while `if_inet6` lists a global-scope address is IPv6 that is live but
@@ -44,7 +44,36 @@ fn own_networks_of(v4: &str, v6: &str, addresses: &str) -> Option<Vec<Cidr>> {
         return None;
     }
     networks.extend(v6_networks);
+    // The interface addresses themselves, independent of the route parser:
+    // each global address with its prefix length is a network of its own.
+    for network in global_ipv6_networks(addresses) {
+        if !networks.contains(&network) {
+            networks.push(network);
+        }
+    }
     Some(networks)
+}
+
+/// The network of every global-scope address of `/proc/net/if_inet6`
+/// (fields: address as 32 hex digits, interface index, prefix length in
+/// hex, scope, flags, name), with its prefix length. A line this cannot
+/// read adds nothing.
+fn global_ipv6_networks(text: &str) -> Vec<Cidr> {
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (address, prefix, scope) = (fields.first()?, fields.get(2)?, fields.get(3)?);
+            if *scope != "00" || address.len() != 32 {
+                return None;
+            }
+            let prefix = u8::from_str_radix(prefix, 16)
+                .ok()
+                .filter(|p| (1..=128).contains(p))?;
+            let bits = u128::from_str_radix(address, 16).ok()?;
+            let mask = u128::MAX << (128 - u32::from(prefix));
+            Cidr::parse(&format!("{}/{prefix}", Ipv6Addr::from(bits & mask))).ok()
+        })
+        .collect()
 }
 
 /// Whether `/proc/net/if_inet6` lists an address of global scope (the scope
@@ -234,5 +263,21 @@ fd340000000000000000000000000000 40 00000000000000000000000000000000 00 fe800000
             own_networks_of(&one_v4(), table, GLOBAL).map(|n| n.len()),
             Some(2)
         );
+    }
+
+    /// A global interface address is a network of its own, whatever the
+    /// route table lists: a table that holds only a local `/128` row and
+    /// lacks the prefix row still excludes the address's whole network.
+    #[test]
+    fn a_global_interface_address_is_excluded_with_its_prefix_length() {
+        let local = "fd120000000000000000000000000002 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000001 00000000 80200001 lo\n";
+        let found = own_networks_of(&one_v4(), local, GLOBAL).unwrap();
+        let text: Vec<String> = found.iter().map(ToString::to_string).collect();
+        assert!(
+            text.contains(&"fd12::/64".to_string()),
+            "the /64 of the address: {text:?}"
+        );
+        assert_eq!(global_ipv6_networks(LOCAL_ONLY).len(), 0);
+        assert_eq!(global_ipv6_networks("not a line\nfd12 02 40 00\n").len(), 0);
     }
 }
