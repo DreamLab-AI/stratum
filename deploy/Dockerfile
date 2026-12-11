@@ -151,7 +151,7 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
 # empty keys directory.
 RUN install -d -o 65532 -g 65532 -m 0700 \
       /vol/state /vol/run /vol/control /vol/pods /vol/keys /vol/secrets /vol/signer-admin \
-      /vol/signer-app /vol/proxy-run
+      /vol/signer-app /vol/proxy-run /vol/egress-run
 
 
 # --- The client, from crates.io with its own lock file. The downloaded
@@ -309,6 +309,10 @@ ENTRYPOINT ["/usr/local/bin/stratum-egress-proxy"]
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS egress-jobs
 
 COPY --from=workspace /build/target/release/stratum-egress-jobs /usr/local/bin/stratum-egress-jobs
+# The controller's egress socket directory (compose.egress.yml mounts it
+# read-only here), so whichever container first mounts the new volume gives it
+# this owner.
+COPY --from=workspace --chown=65532:65532 /vol/egress-run /run/egress
 
 USER 65532:65532
 
@@ -341,6 +345,7 @@ COPY --from=workspace --chown=65532:65532 /vol/keys /keys
 COPY --from=workspace --chown=65532:65532 /vol/signer-admin /run/signer-admin
 COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
 COPY --from=workspace --chown=65532:65532 /vol/proxy-run /run/proxy
+COPY --from=workspace --chown=65532:65532 /vol/egress-run /run/egress
 
 USER 65532:65532
 VOLUME ["/var/lib/stratum"]

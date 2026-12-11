@@ -3283,3 +3283,147 @@ fn sj112_check_refuses_an_egress_service_that_holds_more() {
         "STRATUM_EGRESS_SOCKET_DIR",
     );
 }
+
+// ------------------------------------- named volumes and their image directories
+
+/// A new named volume takes its owner and mode from the directory the image
+/// has at the mount path. For every named-volume mount of a service that runs
+/// as a non-root `user:`, in `compose` or in an overlay (which inherits `user:`
+/// and `build.target` from the base file's service of the same name), the
+/// service's Dockerfile stage must copy a `/vol/...` directory to that path
+/// owned by that user, and the `workspace` stage must create that directory
+/// with `install -d -o <uid>`. Without it the volume is root-owned and a
+/// non-root process cannot write it (the alpha.18 `egress-run` volume).
+fn volume_mount_points_missing(
+    compose: &str,
+    overlays: &[(&str, &str)],
+    dockerfile: &str,
+) -> Vec<String> {
+    let (base, _) = match parse_project(compose) {
+        Ok(parsed) => parsed,
+        Err(err) => return vec![format!("compose.yml: {err}")],
+    };
+    let stages = dockerfile_stages(dockerfile);
+    let mut problems = Vec::new();
+    let mut files = vec![("compose.yml", compose)];
+    files.extend_from_slice(overlays);
+    for (file, text) in files {
+        let project = match parse_project(text) {
+            Ok((project, _)) => project,
+            Err(err) => return vec![format!("{file}: {err}")],
+        };
+        for (name, svc) in &project.services {
+            let inherited = base.services.get(name);
+            let user = svc
+                .user
+                .clone()
+                .or_else(|| inherited.and_then(|b| b.user.clone()));
+            let target = svc
+                .target
+                .clone()
+                .or_else(|| inherited.and_then(|b| b.target.clone()));
+            let (Some(user), Some(target)) = (user, target) else {
+                continue; // no build target here: not an image of this repository
+            };
+            let uid = user.split(':').next().unwrap_or_default();
+            if uid.is_empty() || uid == "0" || uid == "root" {
+                continue;
+            }
+            for mount in svc.mounts.iter().filter(|m| m.kind == Kind::Volume) {
+                let at = format!(
+                    "{file}: {name} mounts volume {} at {}",
+                    mount.source, mount.target
+                );
+                let copied = stages.get(&target).into_iter().flatten().find_map(|line| {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    let is_copy = words
+                        .first()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("COPY"));
+                    let owned = words.contains(&format!("--chown={user}").as_str());
+                    let to = words.last().map(|w| w.trim_end_matches('/'));
+                    let from = words.get(words.len().wrapping_sub(2)).copied();
+                    (is_copy
+                        && owned
+                        && words.contains(&"--from=workspace")
+                        && to == Some(mount.target.trim_end_matches('/')))
+                    .then(|| from.unwrap_or_default().to_owned())
+                });
+                let Some(source) = copied else {
+                    problems.push(format!(
+                        "{at}: the {target} stage has no `COPY --from=workspace --chown={user} /vol/... {}`",
+                        mount.target
+                    ));
+                    continue;
+                };
+                let created = stages.get("workspace").into_iter().flatten().any(|line| {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    words.windows(2).any(|w| w == ["-o", uid])
+                        && words.contains(&"install")
+                        && words.contains(&source.as_str())
+                });
+                if !created {
+                    problems.push(format!(
+                        "{at}: the workspace stage does not `install -d -o {uid}` {source}"
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Every named volume of every shipped node-project file has its mount point
+/// in the image of each service that mounts it, owned by that service's user.
+#[test]
+fn every_named_volume_of_a_non_root_service_has_its_mount_point_in_the_image() {
+    let problems = volume_mount_points_missing(
+        &deploy_file("compose.yml"),
+        &[
+            ("compose.egress.yml", &deploy_file("compose.egress.yml")),
+            (
+                "compose.federation.yml",
+                &deploy_file("compose.federation.yml"),
+            ),
+            ("compose.memory.yml", &deploy_file("compose.memory.yml")),
+        ],
+        &deploy_file("Dockerfile"),
+    );
+    assert!(
+        problems.is_empty(),
+        "a named volume would start root-owned:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// The check sees the alpha.18 fault and each way to repeat it.
+#[test]
+fn volume_mount_point_check_refuses_a_missing_or_wrongly_owned_directory() {
+    let compose = deploy_file("compose.yml");
+    let egress = deploy_file("compose.egress.yml");
+    let dockerfile = deploy_file("Dockerfile");
+    let run = |dockerfile: &str| {
+        volume_mount_points_missing(&compose, &[("compose.egress.yml", &egress)], dockerfile)
+    };
+    let clean = run(&dockerfile);
+    assert!(clean.is_empty(), "{clean:?}");
+    let copy = "COPY --from=workspace --chown=65532:65532 /vol/egress-run /run/egress\n";
+    assert_eq!(dockerfile.matches(copy).count(), 2, "node and egress-jobs");
+    // Gone from both stages, from the node alone, or owned by root.
+    assert_refused(
+        &run(&dockerfile.replace(copy, "")),
+        "egress-run at /run/egress",
+    );
+    assert_refused(
+        &run(&dockerfile.replacen(copy, "", 1)),
+        "egress-run at /run/egress",
+    );
+    assert_refused(
+        &run(&dockerfile.replace(copy, "COPY --from=workspace /vol/egress-run /run/egress\n")),
+        "--chown=65532:65532",
+    );
+    // Copied, but the workspace stage does not make it.
+    assert_refused(
+        &run(&dockerfile.replace(" /vol/egress-run\n", "\n")),
+        "does not `install -d -o 65532`",
+    );
+}

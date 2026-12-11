@@ -42,6 +42,8 @@ Every node-project service runs as UID and GID 65532, with a read-only root file
 | `pods` | `/var/lib/stratum-pods` (the pod server's data root) | read-only | — | — | read-write | read-write | read-write | — | — |
 | `proxy-run` (3b-2) | `/run/proxy` (`proxy.sock`) | read-write | — | — | — | — | — | — | — |
 
+With `compose.egress.yml`, `egress-run` at `/run/egress` (`egress.sock`) is read-write on `node` and read-only on `egress-jobs`; both images carry the mount point.
+
 The proxy mounts `signer-app` and `proxy-run`, both read-only, and no other volume. Two host directories are bind-mounted (3b-2), each a long-form bind with `create_host_path: false`, so a missing directory stops the container instead of being created empty:
 
 | Bind | Variable | Host path | Mounted by |
@@ -152,6 +154,24 @@ docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.egress.yml 
 **Switching it on takes three things**, all off by default: `egress.external_enabled = true` in `stratum.toml` (take effect without a restart), the service running, and the administrator's approval of the application (`stratum application add --approve-egress external`, or `stratum application egress <application> --external on`). The host's firewall is where a node narrows what the service itself may reach (SJ116).
 
 **A launch waits for the service.** With the overlay but no running service, a job with approved egress is given no container and its lease expires; jobs without egress are not delayed.
+
+## Known issue in `0.1.0-alpha.18`: the egress overlay's node does not start
+
+**Symptom.** With `compose.egress.yml` layered over `compose.yml`, the `node` service restarts in a loop on the first `up` and logs `stratumd refused to start: controller socket could not be bound: Permission denied (os error 13)`.
+
+**Cause.** The overlay mounts a new named volume, `egress-run`, at `/run/egress`, where the controller (UID 65532) binds `egress.sock`. The alpha.18 images had no `/run/egress`, so Docker created the volume root-owned and the controller could not write to it. Every other named volume has its mount point in the image, owned by 65532.
+
+**Fix.** The `node` and `egress-jobs` images now carry `/run/egress`, owned by 65532 with mode `0700`, like the other mount points. That repairs a node that has not yet created the volume. It does **not** repair one that already has: Docker takes ownership from the image only when it first populates a volume, and an existing `egress-run` stays root-owned with the new image. (Not tested here; this follows from how Docker populates volumes, and the remedy below does not depend on it.)
+
+**Remedy for a node that already created the volume.** Take the node project down, remove the volume, and bring it up with the fixed images. The volume holds only a socket that the controller makes again at start, so nothing is lost:
+
+```
+docker compose -p <project> -f deploy/compose.yml -f deploy/compose.egress.yml down
+docker volume rm <project>_egress-run
+docker compose -p <project> -f deploy/compose.yml -f deploy/compose.egress.yml up -d --build
+```
+
+Use the same `-f` and `--env-file` arguments as you start the project with. A `down` without `-v` leaves the other volumes alone; do not add `-v`.
 
 ## Upgrading from `0.1.0-alpha.17`
 
