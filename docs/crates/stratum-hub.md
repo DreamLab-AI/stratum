@@ -99,6 +99,9 @@ With `user` set, the hub applies the uid and gid with the standard library's `Co
 
 Left as they are, on purpose:
 
+- **The sidecar relay has no lock.** `crates/stratum-egress/src/bin/stratum_sidecar_relay.rs:197-198` unlinks whatever is at each sidecar socket path in the hub's directory before binding. The hub's lock (`<socket_dir>/.hub.lock`) does not bind the relay, so a second relay, or a sidecar whose socket name equals a hub socket's, can unlink a live socket. Give the relay its own lock and refuse colliding names when it is next changed.
+- **The hub's lock is `flock`,** local to a host; on a network filesystem it may be lost or per-client. The shipped layout does not use one.
+
 - **The socket is owned by the workspace user** (`socket_owner`). The owner of a socket file can `chmod` it, so that user can widen its mode to let others on the host connect. The hub does not check the peer's credentials at accept time. Keep the socket directory out of reach of other accounts.
 - **`env_file` is opened with `File::open`**, which follows a symlink and blocks on a FIFO before the type check. The path is operator-controlled, so this is a hardening note only. The read is also blocking, inside async code; the file is bounded to 1 MiB.
 - **Parent directories of `socket_dir` are not checked.** `socket_dir` itself must be a real directory owned by root or the hub and not writable by others; if a parent is writable by a less trusted user, the directory could be swapped between the check and the bind. The shipped `/var/lib/stratum-sidecars` layout is not exposed to this.

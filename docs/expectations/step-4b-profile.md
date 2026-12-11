@@ -57,7 +57,7 @@ Left out, with where it goes:
 | H5 | Closing a per-connection socket ends its child. Two connections get two processes. A connection over the configured limit is closed at once. | tests |
 | H6 | An oversized request is refused. Logs carry names, sizes and durations and no request or response content. | tests |
 | H7 | Only the configured uid can connect to a hub socket. | host: passed, [record](../evidence/step-4b/hub-host-run.md) |
-| H8 | From inside a workspace, every server the profile names answers a tool listing, and no projected entry points at a service outside the node's own hub and relay. | host: first half passed, second half does not hold as written (one external HTTPS entry), [record](../evidence/step-4b/alpha10-host-run.md) |
+| H8 | From inside a workspace, every server the profile names answers a tool listing, and no projected entry points at a service outside the node's own hub and relay. | second half: **tests** (`h8_no_shipped_registry_entry_names_a_host_outside_the_node`, `cargo test -p stratum-runner`: every URL in the shipped registry is loopback, a Unix socket or a bare relay name; the one external entry, `context7`, was removed from `deploy/workhorse/mcp.json`). First half: host, passed; [record of the alpha.10 run](../evidence/step-4b/alpha10-host-run.md) found the external entry. Second half to be re-run on a host. |
 
 ## Floor tier (`stratum-runner`)
 

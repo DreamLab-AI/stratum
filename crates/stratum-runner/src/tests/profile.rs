@@ -703,6 +703,170 @@ fn the_shipped_skills_server_entry_names_the_member_store_where_the_runner_mount
     assert!(entry.get("env").is_none(), "no environment of its own");
 }
 
+/// The hosts the shipped files may name besides loopback: the relay and
+/// sidecar names the node's own network resolves. Nothing is allowed because
+/// it merely has no dot.
+const NODE_HOSTS: [&str; 4] = [
+    "stratum-hub",
+    "browsercontainer",
+    "email-mcp-gateway",
+    "comfyui",
+];
+
+/// Why `url` points outside the node, or `None` if it does not. Parsed as a
+/// browser would (WHATWG, via the `url` crate), so a scheme in capitals, an
+/// integer or hex address, a percent-encoded dot and a backslash before
+/// userinfo are all read as the host a client would reach.
+fn outside_the_node(found: &str) -> Option<String> {
+    let url = match url::Url::parse(found) {
+        Ok(url) => url,
+        Err(error) => return Some(format!("{found}: not a URL ({error})")),
+    };
+    if url.scheme() == "unix" || url.scheme() == "http+unix" {
+        return None;
+    }
+    let inside = match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(name)) => name == "localhost" || NODE_HOSTS.contains(&name),
+        None => false,
+    };
+    (!inside).then(|| format!("{found}: host {:?} is outside the node", url.host_str()))
+}
+
+/// Every URL in `text`: each `://` with the scheme before it and the run of
+/// URL characters after, wherever it sits (a value, an argument, a flag).
+fn urls_in(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices("://") {
+        let start = text[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+            .map_or(0, |i| i + 1);
+        let end = text[at + 3..]
+            .find(|c: char| c.is_whitespace() || "\"'`<>,;)".contains(c))
+            .map_or(text.len(), |i| at + 3 + i);
+        found.push(text[start..end].to_owned());
+    }
+    found
+}
+
+fn strings_of_json(value: &serde_json::Value, into: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => into.push(text.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|v| strings_of_json(v, into)),
+        serde_json::Value::Object(map) => map.values().for_each(|v| strings_of_json(v, into)),
+        _ => {}
+    }
+}
+
+fn strings_of_toml(value: &toml::Value, into: &mut Vec<String>) {
+    match value {
+        toml::Value::String(text) => into.push(text.clone()),
+        toml::Value::Array(items) => items.iter().for_each(|v| strings_of_toml(v, into)),
+        toml::Value::Table(map) => map.values().for_each(|v| strings_of_toml(v, into)),
+        _ => {}
+    }
+}
+
+/// H8: no entry of anything shipped for a workspace points at a service
+/// outside the node's own hub and relay. The registry, the profile, the
+/// tool lists and the example profiles are each read as data; every URL in
+/// any string, argument or environment value must name loopback, a Unix
+/// socket, or one of [`NODE_HOSTS`]. A stdio entry may not fetch its server
+/// at run time either.
+#[test]
+fn h8_nothing_shipped_for_a_workspace_names_a_host_outside_the_node() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/");
+    let mut checked = 0;
+    for file in [
+        "workhorse/mcp.json",
+        "workhorse/profile.toml",
+        "workhorse/tools.toml",
+        "workhorse/meta-tools.toml",
+        "examples/profile.example.toml",
+        "examples/profile.gateway.example.toml",
+    ] {
+        let text = std::fs::read_to_string(format!("{root}{file}")).expect(file);
+        let mut strings = Vec::new();
+        if std::path::Path::new(file)
+            .extension()
+            .is_some_and(|e| e == "json")
+        {
+            let value: serde_json::Value = serde_json::from_str(&text).expect(file);
+            strings_of_json(&value, &mut strings);
+        } else {
+            let value: toml::Value = toml::from_str(&text).expect(file);
+            strings_of_toml(&value, &mut strings);
+        }
+        for string in &strings {
+            for found in urls_in(string) {
+                checked += 1;
+                if let Some(why) = outside_the_node(&found) {
+                    panic!("{file}: {why}");
+                }
+            }
+        }
+    }
+    assert!(checked >= 10, "the files carry URLs to check: {checked}");
+
+    let registry: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{root}workhorse/mcp.json")).expect("registry"),
+    )
+    .expect("JSON");
+    assert!(registry["mcpServers"].get("context7").is_none());
+    for (name, entry) in registry["mcpServers"].as_object().expect("servers") {
+        let command = entry["command"].as_str().unwrap_or_default();
+        let program = command.rsplit('/').next().unwrap_or_default();
+        assert!(
+            !["npx", "uvx", "bunx", "pnpm", "yarn", "pipx", "curl", "wget"].contains(&program),
+            "{name}: {command} fetches its server from outside the node"
+        );
+    }
+}
+
+#[test]
+fn h8_the_host_check_catches_what_it_is_for() {
+    for outside in [
+        "https://mcp.context7.com/mcp",
+        "HTTPS://mcp.example.com/",
+        "http://127.evil.example/",
+        "http://localhost.evil.example/",
+        "http://3405803777/",
+        "http://0xcb007101/",
+        "https://evil.example\\@127.0.0.1/",
+        "http://evil%2Eexample/",
+        "http://203.0.113.9:80/x",
+        "https://user@example.org/",
+        "http://[2001:db8::1]/",
+        "http://stratum-hub.example/",
+        "http://relay/",
+        "ftp://example.org/",
+    ] {
+        assert!(
+            outside_the_node(outside).is_some(),
+            "{outside} slipped past"
+        );
+    }
+    for inside in [
+        "http://127.0.0.1:8119",
+        "http://127.1/",
+        "http://[::1]:9/x",
+        "http://LOCALHOST/",
+        "http://stratum-hub:9720/perplexity/mcp",
+        "http://browsercontainer:8931/sse",
+        "unix:///run/memory/memory.sock",
+    ] {
+        assert_eq!(outside_the_node(inside), None, "{inside} wrongly refused");
+    }
+    // A URL inside an argument or a flag is found, not skipped.
+    let embedded = urls_in("--url=https://mcp.example.com/x?a=1 and (http://127.0.0.1:1/y)");
+    assert_eq!(
+        embedded,
+        ["https://mcp.example.com/x?a=1", "http://127.0.0.1:1/y"]
+    );
+    assert!(outside_the_node(&embedded[0]).is_some());
+}
+
 /// PM19: a bind whose propagation the daemon reports as its default,
 /// `rprivate`, reads as one with none, so a fixed mount never looks
 /// changed; a project bind's options are read from `HostConfig.Mounts` and

@@ -347,6 +347,15 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
 
 fn map_ensure_error(err: &ClientError) -> ApiError {
     match err.code() {
+        Some("mount_source_missing") => workspace_unavailable(match err.field() {
+            Some("workspace_gateway_dir") => {
+                "the node's model gateway has no socket directory for you; ask the operator"
+            }
+            Some("workspace_memory_dir") => {
+                "the node's shared memory has no directory for you; ask the operator"
+            }
+            _ => "a host directory this workspace needs does not exist; ask the operator",
+        }),
         Some("workspace_mismatch" | "workspace_in_use" | "conflict") => {
             workspace_unavailable("the workspace is not available")
         }
@@ -788,7 +797,29 @@ async fn drain_runner_frames(
 mod tests {
     use stratum_node_core::{DidNostr, NostrSecretKey, UnixTime};
 
-    use super::{AttachTicket, TakeTicket, TicketStore};
+    use super::{map_ensure_error, AttachTicket, TakeTicket, TicketStore};
+
+    /// G41: a member the node's gateway does not list is told so, not that
+    /// "the runner could not start the workspace worker".
+    #[test]
+    fn g41_a_missing_gateway_directory_is_named_to_the_member() {
+        let refused = |field: Option<&str>| stratum_work_wire::runner::ClientError::Refused {
+            status: 409,
+            code: "mount_source_missing".to_owned(),
+            message: String::new(),
+            field: field.map(str::to_owned),
+        };
+        let shown = |field| format!("{:?}", map_ensure_error(&refused(field)));
+        let gateway = shown(Some("workspace_gateway_dir"));
+        assert!(
+            gateway.contains("model gateway has no socket directory for you"),
+            "{gateway}"
+        );
+        assert!(gateway.contains("workspace_unavailable"), "{gateway}");
+        assert!(shown(Some("workspace_memory_dir")).contains("shared memory"));
+        assert!(shown(Some("mount")).contains("host directory"));
+        assert!(!gateway.contains("could not start"), "{gateway}");
+    }
 
     fn test_did(byte: u8) -> DidNostr {
         NostrSecretKey::from_bytes(&[byte; 32])

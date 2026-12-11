@@ -93,12 +93,15 @@ async fn start_replaces_a_stale_socket_but_not_a_file_or_a_live_one() {
     let hub = Hub::start(&Config::parse(&text(dir.path(), GOOD)).expect("config"))
         .expect("a stale socket is replaced");
 
-    // A second hub on the same path must not steal it.
+    // A second hub on the same path must not steal it, nor unlink it.
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(&socket).unwrap());
     let second = Hub::start(&Config::parse(&text(dir.path(), GOOD)).expect("config"));
     assert!(
         matches!(second, Err(StartError::AlreadyServing(_))),
         "{second:?}"
     );
+    let after = std::fs::symlink_metadata(&socket).expect("still there");
+    assert_eq!(std::os::unix::fs::MetadataExt::ino(&after), inode);
     hub.shutdown().await;
 
     // A regular file is never replaced.
@@ -147,4 +150,43 @@ fn the_shipped_example_parses() {
     let names: Vec<&str> = config.servers().iter().map(Server::name).collect();
     assert_eq!(names, ["web-researcher", "estate-memory"]);
     assert_eq!(config.socket_paths().len(), 2);
+}
+
+/// The shipped unit is root without `CAP_DAC_OVERRIDE`, which cannot connect
+/// to a socket given to another user. The lock, not a connect, tells a live
+/// hub from a dead one: a socket that cannot be connected to is not stale
+/// while the lock is held. (Skipped as root, which connects regardless.)
+#[tokio::test]
+async fn a_socket_that_cannot_be_connected_to_is_not_taken_while_the_lock_is_held() {
+    if rustix::process::getuid().is_root() {
+        eprintln!("skipped: root connects to a mode 000 socket");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("stratum-hub-9720.sock");
+    let hub = Hub::start(&Config::parse(&text(dir.path(), GOOD)).expect("config")).expect("start");
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(&socket).unwrap());
+    let second = Hub::start(&Config::parse(&text(dir.path(), GOOD)).expect("config"));
+    assert!(
+        matches!(second, Err(StartError::AlreadyServing(_))),
+        "{second:?}"
+    );
+    let after = std::fs::symlink_metadata(&socket).expect("not unlinked");
+    assert_eq!(std::os::unix::fs::MetadataExt::ino(&after), inode);
+    hub.shutdown().await;
+}
+
+/// A lock file open to group or others is refused, so an account that can
+/// traverse the directory cannot hold it shared and block every restart.
+#[tokio::test]
+async fn a_lock_file_open_to_others_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lock = dir.path().join(".hub.lock");
+    std::fs::write(&lock, b"").expect("lock file");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let refused = Hub::start(&Config::parse(&text(dir.path(), GOOD)).expect("config"));
+    assert!(matches!(refused, Err(StartError::Io { .. })), "{refused:?}");
+    assert!(!dir.path().join("stratum-hub-9720.sock").exists());
 }

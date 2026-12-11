@@ -111,6 +111,12 @@ pub mod codes {
     /// runner cannot read. As with `daemon_unavailable`, the outcome is
     /// unknown.
     pub const DAEMON_ERROR: &str = "daemon_error";
+    /// 409: a workspace worker could not be created because a host
+    /// directory the node mounts for the member does not exist. `field`
+    /// names the setting: `workspace_gateway_dir` (the model gateway does not
+    /// list the member), `workspace_memory_dir` (the shared memory does not),
+    /// or `mount` (any other).
+    pub const MOUNT_SOURCE_MISSING: &str = "mount_source_missing";
     /// 409: a reserve found the slot's usable size below the request's
     /// `min_usable_bytes`. No marker was written.
     pub const SLOT_TOO_SMALL: &str = "slot_too_small";
