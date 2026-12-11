@@ -26,6 +26,7 @@ authors.workspace = true
 base64.workspace = true
 bech32.workspace = true
 hex.workspace = true
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 k256.workspace = true
 serde.workspace = true
 serde_json.workspace = true

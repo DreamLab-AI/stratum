@@ -29,7 +29,8 @@ use std::fmt;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{
-    CalendarSchedule, DidNostr, MemberState, MissedPolicy, UnixTime, MIN_CALENDAR_GAP_SECS,
+    CalendarSchedule, DidNostr, MemberState, MinGap, MissedPolicy, UnixTime, CALENDAR_TZ_UTC,
+    MIN_CALENDAR_GAP_SECS,
 };
 
 use crate::app_key::{self, fetch_app_key, AppKey, KeyDisableReason, NewAppKey};
@@ -259,15 +260,33 @@ impl ScheduleBounds {
     }
 
     /// Checks a calendar schedule and its policy.
+    ///
+    /// `gap` is the schedule's [`MinGap`] from the time of the request,
+    /// worked out by the caller before the write transaction begins: the
+    /// search is cheap (a millisecond at most) but needs no database.
     pub(crate) fn check_calendar(
         &self,
         schedule: &CalendarSchedule,
+        gap: MinGap,
         missed: MissedPolicy,
     ) -> Result<(), InstallationError> {
         if self.skip_only && missed != MissedPolicy::Skip {
             return Err(InstallationError::ScheduleFixed);
         }
-        self.check_gap(schedule.min_gap_secs())
+        let floor_secs = self.floor_secs();
+        if gap.secs < floor_secs {
+            return Err(InstallationError::ScheduleTooFrequent {
+                gap_secs: gap.secs,
+                floor_secs,
+                zone: schedule.tz().to_owned(),
+                // Named only when the clock change is the whole reason: the
+                // fields alone would have passed.
+                clock_change: gap
+                    .clock_change
+                    .filter(|_| schedule.min_gap_secs() >= floor_secs),
+            });
+        }
+        Ok(())
     }
 
     fn check_gap(&self, gap_secs: u64) -> Result<(), InstallationError> {
@@ -276,6 +295,8 @@ impl ScheduleBounds {
             return Err(InstallationError::ScheduleTooFrequent {
                 gap_secs,
                 floor_secs,
+                zone: CALENDAR_TZ_UTC.to_owned(),
+                clock_change: None,
             });
         }
         Ok(())
@@ -367,6 +388,8 @@ pub struct Installation {
     withdrawn_at: Option<UnixTime>,
     removed_at: Option<UnixTime>,
     calendar: Option<String>,
+    /// The zone the calendar schedule is read in; `UTC` without one.
+    tz: String,
     missed: MissedPolicy,
     paused: bool,
     cursor: Option<UnixTime>,
@@ -451,10 +474,17 @@ impl Installation {
         self.calendar
             .as_deref()
             .map(|text| {
-                text.parse()
+                CalendarSchedule::parse(text, &self.tz)
                     .map_err(|_| DatabaseError::corrupt("schedule_cron"))
             })
             .transpose()
+    }
+
+    /// Returns the name of the time zone the calendar schedule is read in:
+    /// `UTC`, or an IANA name; `UTC` for an installation without a calendar
+    /// schedule.
+    pub fn tz(&self) -> &str {
+        &self.tz
     }
 
     /// Returns what becomes of missed occurrences: `run_latest` for every
@@ -648,7 +678,8 @@ pub enum InstallationTarget<'a> {
 pub(crate) const INSTALLATION_SELECT: &str = "
 SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, i.workspace_mode, i.state,
        i.app_pk, i.created_at, i.activated_at, i.withdrawn_at, i.removed_at,
-       i.schedule_cron, i.schedule_missed, i.schedule_paused, i.schedule_cursor, i.schedule_rev
+       i.schedule_cron, i.schedule_missed, i.schedule_paused, i.schedule_cursor, i.schedule_rev,
+       i.schedule_tz
 FROM installation i
 ";
 
@@ -658,7 +689,7 @@ FROM installation i
 const INSTALLATION_SELECT_BEFORE_V7: &str = "
 SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, i.workspace_mode, i.state,
        i.app_pk, i.created_at, i.activated_at, i.withdrawn_at, i.removed_at,
-       NULL, 'run_latest', 0, NULL, 1
+       NULL, 'run_latest', 0, NULL, 1, 'UTC'
 FROM installation i
 ";
 
@@ -708,6 +739,7 @@ fn read_installation(row: &Row<'_>) -> Result<Installation, DatabaseError> {
             .map(time_from_sql)
             .transpose()?,
         schedule_rev: from_sql_int(row.get(16)?, "schedule_rev")?,
+        tz: row.get(17)?,
     })
 }
 
@@ -993,16 +1025,24 @@ impl Store {
             });
         }
         match &new.calendar {
-            Some(calendar) => bounds
-                .schedule
-                .check_calendar(&calendar.schedule, calendar.missed)?,
-            None if new.schedule_secs != 0 => bounds.schedule.check_interval(new.schedule_secs)?,
+            Some(calendar) => {
+                // The search is the dearest check (milliseconds for a sparse
+                // schedule), so it runs last, after every refusal that
+                // costs a lookup; it needs nothing from the database.
+                let gap = calendar.schedule.min_gap_from(mutation.now());
+                bounds
+                    .schedule
+                    .check_calendar(&calendar.schedule, gap, calendar.missed)?;
+            }
+            None if new.schedule_secs != 0 => {
+                bounds.schedule.check_interval(new.schedule_secs)?;
+            }
             None => {}
         }
         tx.execute(
             "INSERT INTO installation (id, application_id, owner, generation, schedule_secs, \
-             workspace_mode, state, created_at, schedule_cron, schedule_missed) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending_consent', ?7, ?8, ?9)",
+             workspace_mode, state, created_at, schedule_cron, schedule_missed, schedule_tz) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending_consent', ?7, ?8, ?9, ?10)",
             params![
                 new.id,
                 new.application,
@@ -1015,7 +1055,10 @@ impl Store {
                 new.calendar
                     .as_ref()
                     .map_or(MissedPolicy::RunLatest, |c| c.missed)
-                    .as_str()
+                    .as_str(),
+                new.calendar
+                    .as_ref()
+                    .map_or(CALENDAR_TZ_UTC, |c| c.schedule.tz())
             ],
         )?;
         let created =
@@ -1680,21 +1723,26 @@ impl Store {
         let Some(old_text) = found.calendar.as_deref() else {
             return Err(InstallationError::ScheduleFixed);
         };
-        let (text, missed, paused) = match change {
+        // The hourly limit is a read, so it comes before the gap search too.
+        let (window_from, window_changes) = change_window(&tx, id, bound.now())?;
+        let (text, tz, missed, paused) = match change {
             ScheduleChange::Set { schedule, missed } => {
                 let missed = missed.unwrap_or(found.missed);
-                bounds.check_calendar(schedule, missed)?;
-                (schedule.as_str(), missed, found.paused)
+                // Last, after the replay, existence, owner, state and
+                // `schedule_fixed` refusals: a request that is refused
+                // cheaply never pays for the search.
+                let gap = schedule.min_gap_from(mutation.now());
+                bounds.check_calendar(schedule, gap, missed)?;
+                (schedule.as_str(), schedule.tz(), missed, found.paused)
             }
-            ScheduleChange::Pause => (old_text, found.missed, true),
-            ScheduleChange::Resume => (old_text, found.missed, false),
+            ScheduleChange::Pause => (old_text, found.tz.as_str(), found.missed, true),
+            ScheduleChange::Resume => (old_text, found.tz.as_str(), found.missed, false),
         };
-        let (window_from, window_changes) = change_window(&tx, id, bound.now())?;
         let changed = tx.execute(
             "UPDATE installation SET schedule_cron = ?2, schedule_missed = ?3, \
              schedule_paused = ?4, schedule_rev = schedule_rev + 1, \
              schedule_cursor = CASE WHEN state = 'active' THEN ?5 ELSE NULL END, \
-             schedule_changes_from = ?6, schedule_changes = ?7 \
+             schedule_changes_from = ?6, schedule_changes = ?7, schedule_tz = ?8 \
              WHERE id = ?1 AND state IN ('pending_consent', 'active') \
                AND schedule_cron IS NOT NULL",
             params![
@@ -1704,7 +1752,8 @@ impl Store {
                 paused,
                 time_to_sql(bound.now())?,
                 time_to_sql(window_from)?,
-                to_sql_int(window_changes)?
+                to_sql_int(window_changes)?,
+                tz
             ],
         )?;
         if changed != 1 {
@@ -1715,6 +1764,8 @@ impl Store {
         detail.insert("change".to_owned(), change.as_str().to_owned());
         detail.insert("old_cron".to_owned(), old_text.to_owned());
         detail.insert("new_cron".to_owned(), text.to_owned());
+        detail.insert("old_tz".to_owned(), found.tz.clone());
+        detail.insert("new_tz".to_owned(), tz.to_owned());
         detail.insert("old_missed".to_owned(), found.missed.as_str().to_owned());
         detail.insert("missed".to_owned(), missed.as_str().to_owned());
         detail.insert("paused".to_owned(), paused.to_string());

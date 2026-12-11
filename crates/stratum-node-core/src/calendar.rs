@@ -1,9 +1,17 @@
-//! Calendar schedules: a restricted five-field cron, evaluated in UTC.
+//! Calendar schedules: a restricted five-field cron, evaluated in UTC or in
+//! an IANA time zone.
 //!
 //! A [`CalendarSchedule`] is the text `minute hour day-of-month month
 //! day-of-week`. Each field is `*`, a number, a list `a,b`, a range `a-b`,
 //! or a step `*/n` or `a-b/n`. Day of week is 0 to 6 with Sunday 0. An
-//! **occurrence** is a whole minute, in UTC, that every field matches.
+//! **occurrence** is a whole minute of the schedule's zone that every field
+//! matches, and is stored and compared as the UTC minute it falls in.
+//!
+//! The zone is `UTC` unless a name from the bundled IANA database is given
+//! (`Europe/London`). Where clocks change, an occurrence in the hour that
+//! does not exist runs once at the change, and one in the hour that happens
+//! twice runs once, at the earlier instant (see the `zone` rules in
+//! [`CalendarSchedule`]).
 //!
 //! The form is narrower than cron on purpose. Names, `@` macros, a sixth
 //! field, `L`, `W`, `#`, `?` and 7 for Sunday are refused, and so is a
@@ -25,8 +33,9 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::id::UnixTime;
+use crate::zone::Zone;
 
-/// The only time zone a calendar schedule may name in this release.
+/// The name of UTC, the zone a schedule reads in when none is given.
 pub const CALENDAR_TZ_UTC: &str = "UTC";
 
 /// The longest schedule text, in bytes.
@@ -58,6 +67,10 @@ const CYCLE_DAYS: u64 = 146_097;
 const SEARCH_DAYS: u64 = 3_000;
 
 const MINUTES_PER_DAY: u64 = 1_440;
+
+/// The most local times a search in a zone walks past before it gives up:
+/// far more than a repeated hour of the busiest schedule holds.
+const WALK_STEPS: usize = 10_000;
 
 /// One of the five fields of a schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,7 +210,7 @@ impl CalendarRule {
                 "day-of-month and day-of-week cannot both be restricted; one of them must be *"
             }
             Self::NoPossibleDate => "no date ever matches this schedule",
-            Self::TimeZone => "the only time zone accepted is UTC",
+            Self::TimeZone => "the time zone is not UTC or an IANA zone name this node knows",
             Self::Syntax => {
                 "each field is *, a number, a list a,b, a range a-b, or a step */n or a-b/n"
             }
@@ -328,6 +341,18 @@ impl FromStr for MissedPolicy {
     }
 }
 
+/// The smallest gap between two occurrences of a schedule, and what set it
+/// (see [`CalendarSchedule::min_gap_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MinGap {
+    /// The smallest distance between two occurrences, in seconds.
+    pub secs: u64,
+    /// The clock change the smallest gap straddles, when the clock change
+    /// makes it smaller than the five fields alone say; `None` when the
+    /// fields set it.
+    pub clock_change: Option<UnixTime>,
+}
+
 /// The occurrences of a schedule in a span of time, as
 /// [`CalendarSchedule::occurrences_between`] counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -375,12 +400,28 @@ pub struct Occurrences {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "CalendarWire", into = "CalendarWire")]
 pub struct CalendarSchedule {
     text: String,
     /// One bit per matching value, bit `v` for value `v`, in field order.
     masks: [u64; 5],
+    zone: Zone,
+}
+
+impl PartialEq for CalendarSchedule {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text && self.zone.name() == other.zone.name()
+    }
+}
+
+impl Eq for CalendarSchedule {}
+
+impl std::hash::Hash for CalendarSchedule {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+        self.zone.name().hash(state);
+    }
 }
 
 /// The wire form of a [`CalendarSchedule`].
@@ -408,7 +449,7 @@ impl From<CalendarSchedule> for CalendarWire {
     fn from(schedule: CalendarSchedule) -> Self {
         Self {
             cron: schedule.text,
-            tz: utc(),
+            tz: schedule.zone.name().to_owned(),
         }
     }
 }
@@ -444,9 +485,9 @@ impl CalendarSchedule {
     /// across fields ([`CalendarRule::BothDays`],
     /// [`CalendarRule::NoPossibleDate`]).
     pub fn parse(cron: &str, tz: &str) -> Result<Self, CalendarError> {
-        if tz != CALENDAR_TZ_UTC {
+        let Some(zone) = Zone::parse(tz) else {
             return Err(CalendarError::of(CalendarRule::TimeZone));
-        }
+        };
         if cron.len() > MAX_CALENDAR_TEXT_BYTES {
             return Err(CalendarError::of(CalendarRule::TooLong));
         }
@@ -475,6 +516,7 @@ impl CalendarSchedule {
         Ok(Self {
             text: fields.join(" "),
             masks,
+            zone,
         })
     }
 
@@ -483,9 +525,10 @@ impl CalendarSchedule {
         &self.text
     }
 
-    /// Returns the time zone the fields are read in: always `UTC`.
-    pub const fn tz(&self) -> &'static str {
-        CALENDAR_TZ_UTC
+    /// Returns the name of the time zone the fields are read in: `UTC` or
+    /// an IANA name from the bundled database.
+    pub fn tz(&self) -> &str {
+        self.zone.name()
     }
 
     /// Returns the period number of the occurrence at `occurrence`: whole
@@ -510,6 +553,31 @@ impl CalendarSchedule {
         if time > MAX_CALENDAR_TIME {
             return None;
         }
+        if self.zone.is_utc() {
+            return self.local_latest(time);
+        }
+        let now = i64::try_from(time.as_secs()).ok()?;
+        let ceiling = self.zone.local_ceiling(now)?;
+        let mut local = self.local_latest(UnixTime::from_secs(u64::try_from(ceiling).ok()?))?;
+        // The instant of a local time never falls as the local time rises, so
+        // the first one at or before `time` going down is the latest.
+        for _ in 0..WALK_STEPS {
+            let at = self.zone.utc_of(i64::try_from(local.as_secs()).ok()?)?;
+            if at <= now {
+                return u64::try_from(at).ok().map(UnixTime::from_secs);
+            }
+            local = self.local_latest(UnixTime::from_secs(local.as_secs().checked_sub(60)?))?;
+        }
+        None
+    }
+
+    /// [`latest_at_or_before`](Self::latest_at_or_before) on the zone's own
+    /// clock: `time` and the answer are wall-clock readings counted from
+    /// 1970-01-01T00:00 as if that clock were UTC.
+    fn local_latest(&self, time: UnixTime) -> Option<UnixTime> {
+        if time > MAX_CALENDAR_TIME {
+            return None;
+        }
         let minute = time.as_secs() / 60;
         let mut day = minute / MINUTES_PER_DAY;
         let mut limit = minute % MINUTES_PER_DAY;
@@ -528,6 +596,38 @@ impl CalendarSchedule {
     /// Returns the earliest occurrence strictly after `time`, or `None`
     /// when it would fall after [`MAX_CALENDAR_TIME`].
     pub fn next_after(&self, time: UnixTime) -> Option<UnixTime> {
+        if time >= MAX_CALENDAR_TIME {
+            return None;
+        }
+        if self.zone.is_utc() {
+            return self.local_next(time);
+        }
+        let now = i64::try_from(time.as_secs()).ok()?;
+        let clock = self.zone.local_of(now)?.max(0);
+        // The first local time after the minute the clock reads now. The
+        // occurrence in that minute itself maps to `time` or earlier, so it
+        // is never the answer, except where the clock reads before its own
+        // epoch (west of UTC, in the first hours of 1970): then the epoch's
+        // own minute is the first candidate.
+        let from = u64::try_from(clock).ok()? / 60 * 60;
+        let mut local = if from == 0 && self.local_latest(UnixTime::from_secs(0)).is_some() {
+            UnixTime::from_secs(0)
+        } else {
+            self.local_next(UnixTime::from_secs(from))?
+        };
+        for _ in 0..WALK_STEPS {
+            let at = self.zone.utc_of(i64::try_from(local.as_secs()).ok()?)?;
+            if at > now {
+                let found = UnixTime::from_secs(u64::try_from(at).ok()?);
+                return (found <= MAX_CALENDAR_TIME).then_some(found);
+            }
+            local = self.local_next(local)?;
+        }
+        None
+    }
+
+    /// [`next_after`](Self::next_after) on the zone's own clock.
+    fn local_next(&self, time: UnixTime) -> Option<UnixTime> {
         if time >= MAX_CALENDAR_TIME {
             return None;
         }
@@ -577,10 +677,98 @@ impl CalendarSchedule {
         })
     }
 
-    /// Returns the smallest distance between two occurrences, in seconds,
-    /// midnight and month ends included: what a node compares with its
-    /// floor. `*/5 * * * *` gives 300 and `59,0 * * * *` gives 60.
+    /// Returns the smallest distance between two occurrences on the fields
+    /// alone, in seconds, midnight and month ends included: what a node
+    /// compares with its floor on a clock that never changes.
+    /// `*/5 * * * *` gives 300 and `59,0 * * * *` gives 60.
+    ///
+    /// In a zone with clock changes this is **not** the whole answer: a
+    /// clock set forward can bring two occurrences closer than the fields
+    /// say. Use [`min_gap_from`](Self::min_gap_from) for the floor check; for
+    /// UTC the two agree.
     pub fn min_gap_secs(&self) -> u64 {
+        self.local_min_gap_secs()
+    }
+
+    /// The smallest distance between two occurrences after `now`, in
+    /// seconds, counting the clock changes the zone makes from `now` until
+    /// 2100: [`min_gap_secs`](Self::min_gap_secs) for UTC.
+    ///
+    /// `0,58 1,3 * * *` in New York is 3 480 s apart on the fields and 120 s
+    /// apart on the night the clocks go forward; `0 9 * * 0` in London is
+    /// 604 800 s apart on the fields and 601 200 s across the change in
+    /// March. Changes before `now` cannot bring two future occurrences
+    /// closer, so they are not read: the answer depends on `now`, and a
+    /// caller that wants a deterministic answer passes the time it was
+    /// given.
+    ///
+    /// The cost is a few occurrence searches per change (at most 208 changes
+    /// from 2026 to 2100, in Hebron and Gaza), independent of how often the
+    /// schedule fires; sparse schedules cost more per search, because each
+    /// scans day by day (see the contract for measured figures).
+    pub fn min_gap_from(&self, now: UnixTime) -> MinGap {
+        self.min_gap_between(now, crate::zone::GAP_SCAN_UNTIL)
+    }
+
+    /// [`min_gap_from`](Self::min_gap_from) with the answer only in seconds.
+    pub fn min_gap_secs_from(&self, now: UnixTime) -> u64 {
+        self.min_gap_from(now).secs
+    }
+
+    /// The smallest gap after `now` over the changes in `now..until`.
+    ///
+    /// Only a pair of consecutive occurrences that straddles a change can be
+    /// closer than the fields say, so for each change `c` it looks at the
+    /// latest occurrence before `c`, `p`, the one after it, `n`, and the next,
+    /// `n2`: `(p, n)` crosses the change (a time in a skipped hour collapses
+    /// into `c`, or the wall clock jumps), and `(n, n2)` is the pair after a
+    /// collapse into `c`. Pairs whose first occurrence is not after `now`
+    /// never both run and are left out.
+    fn min_gap_between(&self, now: UnixTime, until: i64) -> MinGap {
+        let fields = self.local_min_gap_secs();
+        let mut found = MinGap {
+            secs: fields,
+            clock_change: None,
+        };
+        let Ok(from) = i64::try_from(now.as_secs()) else {
+            return found;
+        };
+        for change in self.zone.changes_between(from, until) {
+            let Some(gap) = self.gap_across(change, now) else {
+                continue;
+            };
+            if gap < found.secs {
+                found = MinGap {
+                    secs: gap,
+                    clock_change: u64::try_from(change).ok().map(UnixTime::from_secs),
+                };
+            }
+        }
+        found
+    }
+
+    /// The smaller of the two gaps `(p, n)` and `(n, n2)` around `change`,
+    /// leaving out pairs that begin at or before `now`.
+    fn gap_across(&self, change: i64, now: UnixTime) -> Option<u64> {
+        let before = u64::try_from(change.checked_sub(1)?).ok()?;
+        let p = self.latest_at_or_before(UnixTime::from_secs(before))?;
+        let n = self.next_after(p)?;
+        let mut smallest = None;
+        if p > now {
+            smallest = Some(n.as_secs() - p.as_secs());
+        }
+        if n > now {
+            // A failed lookup after `n` leaves the gap already found.
+            if let Some(n2) = self.next_after(n) {
+                let gap = n2.as_secs() - n.as_secs();
+                smallest = Some(smallest.map_or(gap, |held: u64| held.min(gap)));
+            }
+        }
+        smallest
+    }
+
+    /// The smallest gap the five fields give on a clock without changes.
+    fn local_min_gap_secs(&self) -> u64 {
         let slots: Vec<u64> = (0..MINUTES_PER_DAY)
             .filter(|slot| self.slot_matches(*slot))
             .collect();
@@ -915,5 +1103,117 @@ mod tests {
         assert_eq!(lowest_at_or_above(mask, 6), Some(40), "above 5");
         assert_eq!(lowest_at_or_above(mask, 41), None, "above 40");
         assert_eq!(lowest_at_or_above(mask, 64), None, "past the mask");
+    }
+
+    /// The smallest distance between consecutive occurrences after `now`,
+    /// found by walking every one up to `until`: the exhaustive answer the
+    /// straddling-pair search must equal. Test code only.
+    fn exhaustive_min_gap(schedule: &CalendarSchedule, now: u64, until: u64) -> u64 {
+        let mut smallest = schedule.min_gap_secs();
+        let mut at = schedule.next_after(UnixTime::from_secs(now));
+        while let Some(current) = at.filter(|c| c.as_secs() < until) {
+            at = schedule.next_after(current);
+            if let Some(next) = at {
+                smallest = smallest.min(next.as_secs() - current.as_secs());
+            }
+        }
+        smallest
+    }
+
+    const ZONES: [&str; 13] = [
+        "Europe/London",
+        "Europe/Dublin",
+        "America/New_York",
+        "Australia/Lord_Howe",
+        "Pacific/Apia",
+        "Antarctica/Casey",
+        "Africa/Casablanca",
+        "Asia/Hebron",
+        "Asia/Gaza",
+        "Antarctica/Troll",
+        "Pacific/Chatham",
+        "America/St_Johns",
+        "America/Santiago",
+    ];
+    const NOW_2026: u64 = 1_767_225_600;
+    const NOW_2000: u64 = 946_684_800;
+    const UNTIL_2100: u64 = 4_102_444_800;
+
+    #[test]
+    fn the_search_over_changes_equals_the_exhaustive_walk_for_sparse_schedules() {
+        for text in [
+            "30 1 * * *",
+            "0,58 1,3 * * *",
+            "15 0,1,2,3 * * *",
+            "0 9 * * 0",
+            "0 9 */3 * *",
+            "0 9 * * 1,4",
+            "0 0 1 * *",
+            "0 0 29 2 *",
+            "59 23 * * *",
+            "0 0 * * *",
+        ] {
+            for zone in ZONES {
+                let schedule = CalendarSchedule::parse(text, zone).expect("parses");
+                for now in [NOW_2026, NOW_2000] {
+                    let fast = schedule
+                        .min_gap_between(UnixTime::from_secs(now), crate::zone::GAP_SCAN_UNTIL)
+                        .secs;
+                    let slow = exhaustive_min_gap(&schedule, now, UNTIL_2100);
+                    assert_eq!(fast, slow, "{text:?} in {zone} from {now}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_search_over_changes_equals_the_exhaustive_walk_around_each_change() {
+        // A dense schedule cannot be walked for a century in a debug build,
+        // so each change in 2026 to 2029 is walked three days either side.
+        for text in [
+            "* * * * *",
+            "*/5 * * * *",
+            "*/7 2 * * *",
+            "0,30 * * * *",
+            "0,58 1,3 * * *",
+        ] {
+            for zone in ZONES {
+                let schedule = CalendarSchedule::parse(text, zone).expect("parses");
+                let changes = schedule.zone.changes_between(1_767_225_600, 1_861_920_000);
+                for change in changes.into_iter().take(4) {
+                    let now = u64::try_from(change).expect("positive") - 3 * 86_400;
+                    let until = now + 6 * 86_400;
+                    let fast = schedule
+                        .min_gap_between(
+                            UnixTime::from_secs(now),
+                            i64::try_from(until).expect("fits"),
+                        )
+                        .secs;
+                    let slow = exhaustive_min_gap(&schedule, now, until);
+                    assert_eq!(fast, slow, "{text:?} in {zone} at {change}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_search_over_changes_is_bounded_in_cost() {
+        // The worst case: a schedule that fires every minute, in the zone
+        // with the most changes. The walk this replaced took 1.7 to 2.6 s
+        // in a release build; the bound is generous so a loaded machine and
+        // a debug build do not make it flaky, and it is still far below a
+        // walk (which takes minutes in a debug build).
+        let started = std::time::Instant::now();
+        for zone in ["Asia/Hebron", "America/New_York", "Australia/Lord_Howe"] {
+            let schedule = CalendarSchedule::parse("* * * * *", zone).expect("parses");
+            assert_eq!(
+                schedule.min_gap_secs_from(UnixTime::from_secs(NOW_2000)),
+                60
+            );
+            let schedule = CalendarSchedule::parse("0,58 1,3 * * *", zone).expect("parses");
+            let _ = schedule.min_gap_secs_from(UnixTime::from_secs(NOW_2000));
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "six searches took {took:?}");
     }
 }

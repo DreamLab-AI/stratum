@@ -640,6 +640,12 @@ pub enum InstallationError {
         gap_secs: u64,
         /// The floor in force, in seconds.
         floor_secs: u64,
+        /// The schedule's time zone.
+        zone: String,
+        /// The clock change that brings two runs this close, when the fields
+        /// alone would have passed: the schedule is too frequent only on
+        /// the night the clocks change. `None` when the fields set the gap.
+        clock_change: Option<UnixTime>,
     },
     /// The schedule cannot be what was asked (`schedule_fixed`, 409): the
     /// installation has no calendar schedule to change, or the

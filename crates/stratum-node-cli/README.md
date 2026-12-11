@@ -130,13 +130,13 @@ Nothing waits for the clock.
 | `stratum profile init [--replace]` | Writes your public profile document: the card `profile/card.jsonld` and the ACL beside it, changing nothing already right; see below. |
 | `stratum profile show <did>` | Prints any member's public profile, read with an unsigned `GET` (no key needed, even if one is configured). Exit 13 with "no public profile" when the gate answers 404. |
 | `stratum app catalogue` | Lists the applications the node has approved: name, version, image ID, each granted container with its modes and operations, and the most workspace it may be given. |
-| `stratum app install <application> [--schedule <secs> \| --calendar "<cron>"] [--missed run-latest\|skip] [--workspace none\|read\|write] [--operation-id id] [--yes]` | Installs an application; see [Applications](#applications). `--schedule` is 0 (manual runs only, the default) or 300 to 604800 seconds. `--calendar` is five cron fields read in UTC; see [Calendar schedules](#calendar-schedules). |
+| `stratum app install <application> [--schedule <secs> \| --calendar "<cron>"] [--tz <zone>] [--missed run-latest\|skip] [--workspace none\|read\|write] [--operation-id id] [--yes]` | Installs an application; see [Applications](#applications). `--schedule` is 0 (manual runs only, the default) or 300 to 604800 seconds. `--calendar` is five cron fields read in UTC, or in the IANA zone `--tz` names; see [Calendar schedules](#calendar-schedules). |
 | `stratum app list` | Your installations: state, application, grant, job counts, key-disable reasons and any ACL cleanup still pending. |
 | `stratum app show <installation>` | One installation: state, application key, schedule, workspace, key-disable reasons, grant, pending cleanup, the enforcement parts (`authorisation`, `keys`, `work`) while a withdrawal or suspension is being enforced, and job counts. |
 | `stratum app jobs <installation>` | Its jobs: period, state, attempts, outcome, and the resource, SHA-256 and length the job reported. |
 | `stratum app run <installation> [--period <n>] [--yes]` | Creates the job for period `n` if it has none (a period that has one answers that job). Asks first. Without `--period`, an installation on a calendar schedule runs for the current minute (UTC); a manual or interval installation must name its period. |
 | `stratum app schedule <installation> show` | Prints a calendar schedule: its five fields and zone, the missed-run rule, whether it is paused, its revision and its next three runs in UTC. |
-| `stratum app schedule <installation> set --calendar "<cron>" [--missed run-latest\|skip] [--operation-id id] [--yes]`, `… pause`, `… resume` | Changes a calendar schedule. Asks first. Every change starts the schedule again from the node's time: nothing that fell earlier runs. A paused schedule makes no run; `app run` still works. |
+| `stratum app schedule <installation> set --calendar "<cron>" [--tz <zone>] [--missed run-latest\|skip] [--operation-id id] [--yes]`, `… pause`, `… resume` | Changes a calendar schedule. Asks first. Without `--tz` the installation keeps the zone it has (the client reads it and sends it); `--tz UTC` resets it. Every change starts the schedule again from the node's time: nothing that fell earlier runs. A paused schedule makes no run; `app run` still works. |
 | `stratum app withdraw <installation> [--yes]` | Withdraws the installation, then removes its authorisation from each granted container's ACL and reports the cleanup. Asks first. Exit 43 while any container's cleanup is still pending. |
 | `stratum app cleanup <installation> [--yes]` | Finishes an interrupted cleanup: for each container the node lists as pending, edits the installation's authorisation out of its ACL with `If-Match`, reads it back and reports it at once. Asks first. |
 | `stratum app resume <installation> [--yes]` | After a restore, enables the installation's key again (removes the `restore` reason only). Asks first. |
@@ -566,7 +566,10 @@ stratum app run <installation>
   schedule that restricts both day fields. The schedule is parsed by the
   node's own parser as the command line is read: a refusal is exit 64, names
   the rule, and nothing is sent.
-- **UTC only.** A schedule does not follow local or summer time.
+- **UTC, or an IANA zone.** Fields are read in UTC on install unless `--tz Europe/London`
+  (the database's own spelling) names a zone, and then follow that zone's
+  clock changes: a time that does not exist runs once, at the change, and a
+  time that happens twice runs once, at the earlier instant.
 - **At most the latest missed run.** After the node was down, or while you
   were suspended, one run is made up: the latest. `--missed skip` drops even
   that one if it is more than 300 seconds old; `--missed run-latest` is the

@@ -507,8 +507,9 @@ CREATE INDEX memory_remote_request_updated ON memory_remote_request (updated_at)
 /// Slice 1 (calendar schedules and fair limits) reads and writes
 /// `installation.schedule_cron`, `schedule_missed`, `schedule_paused`,
 /// `schedule_cursor`, `schedule_rev`, `schedule_changes_from` and
-/// `schedule_changes`, and `job.scheduled_for`. `schedule_tz` is written by
-/// its default alone: only `UTC` is accepted until time zones arrive. The
+/// `schedule_changes`, and `job.scheduled_for`. `schedule_tz` holds the zone
+/// the schedule is read in: the default `UTC` until slice 4 let a schedule
+/// name an IANA zone, with no change to the schema. The
 /// migration carries nothing for the later slices of Step 4f (secrets,
 /// egress): each brings its own migration with the code that proves it.
 ///
