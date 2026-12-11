@@ -279,7 +279,11 @@ impl ScheduleBounds {
                 gap_secs: gap.secs,
                 floor_secs,
                 zone: schedule.tz().to_owned(),
-                clock_change: gap.clock_change,
+                // Named only when the clock change is the whole reason: the
+                // fields alone would have passed.
+                clock_change: gap
+                    .clock_change
+                    .filter(|_| schedule.min_gap_secs() >= floor_secs),
             });
         }
         Ok(())

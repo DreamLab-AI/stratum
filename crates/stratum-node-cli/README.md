@@ -566,7 +566,7 @@ stratum app run <installation>
   schedule that restricts both day fields. The schedule is parsed by the
   node's own parser as the command line is read: a refusal is exit 64, names
   the rule, and nothing is sent.
-- **UTC, or an IANA zone.** Fields are read in UTC unless `--tz Europe/London`
+- **UTC, or an IANA zone.** Fields are read in UTC on install unless `--tz Europe/London`
   (the database's own spelling) names a zone, and then follow that zone's
   clock changes: a time that does not exist runs once, at the change, and a
   time that happens twice runs once, at the earlier instant.

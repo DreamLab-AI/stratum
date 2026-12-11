@@ -604,7 +604,7 @@ enum AppCommand {
     Run(RunArgs),
     /// Show, set, pause or resume an installation's calendar schedule.
     ///
-    /// A calendar schedule is five cron fields, read in UTC or in the zone --tz names: minute, hour,
+    /// A calendar schedule is five cron fields, read in UTC or in the zone --tz names (set keeps the zone it has): minute, hour,
     /// day of month, month, day of week (0 to 6, Sunday 0). After downtime
     /// or a suspension at most the latest missed run is made up, once, and
     /// there are never two runs at once.

@@ -3000,4 +3000,35 @@ fn sj215_a_refusal_for_a_clock_change_names_the_zone_and_the_change() {
         ok,
     ));
     assert_unchanged(&world, &before, "a refused change");
+
+    // Where the fields alone are already below the floor (an hour: 58
+    // minutes apart every day), the clock change is not the reason and is
+    // not named.
+    let hourly = InstallBounds {
+        max_per_member: 10,
+        schedule: ScheduleBounds {
+            min_gap_secs: 3_600,
+            skip_only: false,
+        },
+    };
+    let create = world.mutation(
+        owner,
+        "tight-hourly",
+        "th",
+        stratum_node_core::UnixTime::from_secs(NOW_2026),
+    );
+    match world.store.create_installation(
+        &create,
+        &new_installation(INST + 1, 0, Some(tight("America/New_York"))),
+        &hourly,
+        ok,
+    ) {
+        Err(InstallationError::ScheduleTooFrequent {
+            gap_secs: 120,
+            floor_secs: 3_600,
+            clock_change: None,
+            ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
 }

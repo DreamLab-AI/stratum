@@ -907,6 +907,11 @@ fn sj216_set_without_tz_keeps_the_zone_and_tz_utc_resets_it() {
         "{}",
         set.stdout
     );
+    assert!(
+        flat(&set.stderr).contains("--calendar \"0 7 * * *\" --tz \"Europe/London\""),
+        "the retry hint names the zone: {}",
+        set.stderr
+    );
     let bodies = posted(&gate.take(), &route);
     assert_eq!(
         bodies[0]["schedule"],
@@ -960,4 +965,34 @@ fn sj216_set_without_tz_keeps_the_zone_and_tz_utc_resets_it() {
     assert_eq!(set.code, 0, "{}", set.stderr);
     let bodies = posted(&gate.take(), &route);
     assert_eq!(bodies[0]["schedule"]["tz"], "UTC");
+}
+
+/// SJ216: an installation with no calendar schedule is still refused by the
+/// node, `schedule_fixed`, exit 58, when `set` is given no `--tz`.
+#[test]
+fn sj216_set_on_a_manual_installation_is_still_the_nodes_refusal() {
+    let fx = Fixture::new();
+    let gate = setup(&manifest(None));
+    let out = run(&fx, &gate, &["--json", "app", "install", APP_ID, "--yes"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let id = out.json()["installation"].as_str().expect("id").to_owned();
+    let set = run(
+        &fx,
+        &gate,
+        &[
+            "app",
+            "schedule",
+            &id,
+            "set",
+            "--calendar",
+            "0 7 * * *",
+            "--yes",
+        ],
+    );
+    assert_eq!(
+        set.code,
+        i32::from(exit::SCHEDULE_REFUSED),
+        "{}",
+        set.stderr
+    );
 }

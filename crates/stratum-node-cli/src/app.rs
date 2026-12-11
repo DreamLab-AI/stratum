@@ -16,7 +16,7 @@ use stratum_node_core::{
     InstallationView, JobList, MissedPolicy, NostrSecretKey, OfferedGrant, OperationId, PodPath,
     ResumeInstallationResponse, RunRequest, RunResponse, ScheduleAction, ScheduleRequest,
     ScheduleResponse, ScheduleView, Sha256Digest, UnixTime, WithdrawResponse, WorkspaceMode,
-    MISSED_GRACE_SECS,
+    CALENDAR_TZ_UTC, MISSED_GRACE_SECS,
 };
 
 use crate::acl::{self, AclDocument, Authorisation, Governing};
@@ -85,7 +85,7 @@ pub const WORKSPACE_STATEMENT: &str = "the exact size is given after consent. Wo
 /// assert!(statement.contains("at most the latest missed run"));
 /// assert!(statement.contains("never two runs at once"));
 /// ```
-pub const SCHEDULE_STATEMENT: &str = "Times are read in UTC unless a zone is given with --tz; in a zone they follow its clock changes: a time that does not exist runs once, at the change, and a time that happens twice runs once, at the earlier instant. After the node was down, or while the member was suspended, at most the latest missed run is made up, once. There are never two runs at once: a run still going when the next is due delays it.";
+pub const SCHEDULE_STATEMENT: &str = "Times are read in UTC unless a zone is given with --tz (`app schedule set` keeps the installation's zone unless --tz says otherwise); in a zone they follow its clock changes: a time that does not exist runs once, at the change, and a time that happens twice runs once, at the earlier instant. After the node was down, or while the member was suspended, at most the latest missed run is made up, once. There are never two runs at once: a run still going when the next is due delays it.";
 
 /// What `app install` prints when the node recorded the consent but could
 /// prepare no workspace slot.
@@ -560,8 +560,9 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Key, transport, protocol and server errors, and a refusal when the
-    /// installation has no calendar schedule.
+    /// Key, transport, protocol and server errors. An installation with no
+    /// calendar schedule answers `UTC`: the node then refuses the change
+    /// itself (`schedule_fixed`, exit 58), as it always has.
     pub fn app_schedule_zone(
         &self,
         target: &GateTarget,
@@ -573,13 +574,7 @@ impl Session {
             zone = view.schedule.map(|schedule| schedule.tz);
             Ok(exit::OK)
         })?;
-        zone.ok_or_else(|| {
-            CliError::Refused(
-                "this installation has no calendar schedule, and cannot be given one: install \
-                 the application again with --calendar"
-                    .to_owned(),
-            )
-        })
+        Ok(zone.unwrap_or_else(|| CALENDAR_TZ_UTC.to_owned()))
     }
 
     /// `stratum app schedule <installation> set --calendar "<cron>"
