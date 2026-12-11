@@ -235,33 +235,52 @@ impl WorkspaceHostPaths {
     /// bridge, its parent or something inside it would break that, so the
     /// runner refuses to start on one.
     ///
-    /// The three socket flags mount the socket's *parent directory*, so the
-    /// parent is compared as well. Paths are compared as given, lexically
-    /// (`.`, `..` and repeated `/` resolved, no symlinks followed): the paths
-    /// are the tenant daemon's, which the runner cannot see, so a symlink, a
-    /// bind mount or another route to the same directory is not detected.
-    /// Relative and empty paths name nothing here.
+    /// How each flag is mounted decides what is compared. Only
+    /// `--workspace-egress-socket` names a socket file whose *parent
+    /// directory* is bind-mounted (`socket_dir_mount`), so its parent is
+    /// compared as well, unless the parent is `/`, where the runner mounts
+    /// the file itself. Every other flag is compared as given: the memory and
+    /// gateway flags are directories of which only `<dir>/<owner>` is
+    /// mounted, the floor file is mounted as a file, and the rest are
+    /// directories or roots with a directory per slot beneath them. A path
+    /// apart from a bridge has everything under it apart too.
+    ///
+    /// The runner bridge (`<parent of --lease-bridge>/runner`, the layout the
+    /// Compose files require) is compared with the other two, since it holds
+    /// the runner socket. Paths are compared as given, lexically (`.`, `..`
+    /// and repeated `/` resolved, no symlinks followed): the paths are the
+    /// tenant daemon's, which the runner cannot see, so a symlink, a bind
+    /// mount or another route to the same directory is not detected. Relative
+    /// and empty paths name nothing here.
     pub fn bridge_overlaps(&self, lease_bridge: &str, egress_bridge: &str) -> Vec<String> {
-        let bridges: Vec<(&str, PathBuf)> = [
+        let mut bridges: Vec<(&str, PathBuf)> = [
             ("--lease-bridge", lease_bridge),
             ("--egress-bridge", egress_bridge),
         ]
         .into_iter()
         .filter_map(|(flag, value)| lexical_absolute(value).map(|path| (flag, path)))
         .collect();
-        let sockets = [
-            "--workspace-egress-socket",
-            "--workspace-memory-dir",
-            "--workspace-gateway-dir",
-        ];
+        let runner = bridges
+            .first()
+            .filter(|(flag, _)| *flag == "--lease-bridge")
+            .and_then(|(_, lease)| lease.parent())
+            .filter(|parent| *parent != Path::new("/"))
+            .map(|parent| parent.join("runner"));
+        if let Some(runner) = runner {
+            bridges.push(("the runner bridge beside --lease-bridge", runner));
+        }
         let mut problems = Vec::new();
         for (flag, value) in self.mounted() {
             let Some(path) = lexical_absolute(value) else {
                 continue;
             };
             let mut candidates = vec![path.clone()];
-            if sockets.contains(&flag) {
-                candidates.extend(path.parent().map(Path::to_path_buf));
+            if flag == "--workspace-egress-socket" {
+                candidates.extend(
+                    path.parent()
+                        .filter(|parent| *parent != Path::new("/"))
+                        .map(Path::to_path_buf),
+                );
             }
             for (bridge_flag, bridge) in &bridges {
                 if candidates
@@ -1084,6 +1103,8 @@ async fn shutdown() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use clap::Parser;
 
     use super::{check_egress_bridge, check_probe, ProbeKind, ServeArgs};
@@ -1129,8 +1150,8 @@ mod tests {
     }
 
     /// A workspace host path that equals, contains or lies inside a bridge is
-    /// refused, in each direction and for each bridge; the socket flags are
-    /// compared by their parent directory too; paths are compared lexically.
+    /// refused, in each direction and for each bridge; the egress socket flag is
+    /// compared by its parent directory too; paths are compared lexically.
     #[test]
     fn a_workspace_path_that_reaches_a_bridge_is_refused() {
         let lease = "/srv/b/stratum/lease";
@@ -1156,10 +1177,14 @@ mod tests {
                     "--workspace-egress-socket",
                     format!("{bridge}/x/y/egress.sock"),
                 ),
-                ("--workspace-memory-dir", format!("{bridge}/memory.sock")),
+                ("--workspace-memory-dir", bridge.to_owned()),
+                ("--workspace-memory-dir", format!("{bridge}/memory")),
+                ("--workspace-gateway-dir", "/srv/b/stratum".to_owned()),
+                ("--workspace-gateway-dir", format!("{bridge}/gateway")),
+                // The socket flag's parent is what is mounted.
                 (
-                    "--workspace-gateway-dir",
-                    "/srv/b/stratum/gateway.sock".to_owned(),
+                    "--workspace-egress-socket",
+                    "/srv/b/stratum/egress.sock".to_owned(),
                 ),
             ];
             for (flag, value) in cases {
@@ -1171,6 +1196,16 @@ mod tests {
                     "{flag} {value} was not refused against {bridge}"
                 );
             }
+        }
+        // The runner bridge sits beside the lease bridge.
+        for value in ["/srv/b/stratum/runner", "/srv/b/stratum/runner/x"] {
+            let flag = format!("--workspace-sidecar-dir={value}");
+            let args = parse(&[&flag]).expect("parses");
+            assert_ne!(
+                args.host_paths.bridge_overlaps(lease, egress),
+                no_problems(),
+                "{value} was not refused against the runner bridge"
+            );
         }
         // The slot source as given, also the one flag that is an Option.
         let args = parse(&["--workspace-source", egress]).expect("parses");
@@ -1187,7 +1222,8 @@ mod tests {
         let args = parse(&[
             "--workspace-source=/srv/w/slots",
             "--workspace-egress-socket=/srv/w/sockets/egress/egress.sock",
-            "--workspace-memory-dir=/srv/w/sockets/memory/memory.sock",
+            "--workspace-memory-dir=/srv/b/stratum-memory",
+            "--workspace-gateway-dir=/srv/b/stratum-gateway",
             "--workspace-sidecar-dir=/srv/b/stratum/egress-other",
             "--workspace-skills-dir=/srv/b/stratum/lease2",
         ])
@@ -1207,6 +1243,130 @@ mod tests {
                 .bridge_overlaps("/srv/b/stratum/lease", "/srv/b/stratum/egress"),
             no_problems()
         );
+    }
+
+    /// A socket directly under `/` is mounted as the file, never `/`, so it
+    /// is not refused for its parent.
+    #[test]
+    fn an_egress_socket_directly_under_the_root_is_not_refused_for_its_parent() {
+        let args = parse(&["--workspace-egress-socket=/egress.sock"]).expect("parses");
+        assert_eq!(
+            args.host_paths
+                .bridge_overlaps("/srv/b/stratum/lease", "/srv/b/stratum/egress"),
+            no_problems()
+        );
+    }
+
+    /// The `deploy/` files are read here, so a path they ship that the runner
+    /// would refuse is caught as soon as either side drifts. The flag each
+    /// `STRATUM_WORKSPACE_*` variable feeds comes from the tenant Compose
+    /// file; the values come from the env examples and the READMEs; each
+    /// value is checked against the bridges of every env example (lease and
+    /// runner as shipped, egress beside them, as the README lays it out).
+    #[test]
+    fn every_shipped_workspace_path_is_accepted_beside_the_shipped_bridges() {
+        let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+        let read = |name: &str| {
+            std::fs::read_to_string(deploy.join(name)).unwrap_or_else(|err| panic!("{name}: {err}"))
+        };
+        // variable -> flag, from the arguments the runner is started with.
+        let compose = read("tenant-compose.defaults.yml");
+        let mut flags: Vec<(String, String)> = Vec::new();
+        let lines: Vec<&str> = compose.lines().map(str::trim).collect();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(arg) = line.strip_prefix("- --workspace-") else {
+                continue;
+            };
+            let (name, rest) = match arg.split_once('=') {
+                Some((name, rest)) => (name, rest.to_owned()),
+                None => (
+                    arg,
+                    lines.get(i + 1).copied().unwrap_or_default().to_owned(),
+                ),
+            };
+            if let Some(var) = rest
+                .split("${")
+                .nth(1)
+                .and_then(|r| r.split([':', '}']).next())
+            {
+                flags.push((var.to_owned(), format!("--workspace-{name}")));
+            }
+        }
+        assert!(flags.len() >= 11, "the compose file names {flags:?}");
+
+        let var = |line: &str| -> Option<(String, String)> {
+            let line = line.trim_start().trim_start_matches('#').trim_start();
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let (name, rest) = line.split_once('=')?;
+            let value = rest.split_whitespace().next()?;
+            (name.starts_with("STRATUM_") && value.starts_with('/'))
+                .then(|| (name.to_owned(), value.to_owned()))
+        };
+        let sources = [
+            "examples/tenant.env.example",
+            "examples/node.env.example",
+            "examples/instance.env.example",
+            "examples/telemetry.example.env",
+            "README.md",
+            "host/README.md",
+        ];
+        let mut bridge_sets: Vec<(String, String)> = Vec::new();
+        let mut workspace: Vec<(String, String)> = Vec::new();
+        for source in sources {
+            for (name, value) in read(source).lines().filter_map(var) {
+                if name == "STRATUM_LEASE_BRIDGE" {
+                    bridge_sets.push((value, source.to_owned()));
+                } else if let Some((_, flag)) = flags.iter().find(|(v, _)| *v == name) {
+                    workspace.push((format!("{flag}={value}"), source.to_owned()));
+                }
+            }
+        }
+        assert!(
+            bridge_sets.len() >= 3,
+            "lease bridges found: {bridge_sets:?}"
+        );
+        for needle in [
+            "gateway-dir=/var/lib/stratum-gateway",
+            "source=/var/lib/stratum-workspaces",
+        ] {
+            assert!(
+                workspace.iter().any(|(arg, _)| arg.contains(needle)),
+                "no shipped value for {needle} was read: {workspace:?}"
+            );
+        }
+        let mut arguments: Vec<String> = workspace.iter().map(|(arg, _)| arg.clone()).collect();
+        arguments.sort();
+        arguments.dedup();
+        // Every value together, so the combined set is also accepted.
+        // (a flag shipped with several values takes the first here; each value
+        // is also checked alone below).
+        let mut all: Vec<&str> = Vec::new();
+        for arg in &arguments {
+            let flag = arg.split('=').next().unwrap_or_default();
+            if !all.iter().any(|seen| seen.split('=').next() == Some(flag)) {
+                all.push(arg);
+            }
+        }
+        let combined = parse(&all).expect("every shipped value parses together");
+        for (lease, source) in &bridge_sets {
+            let egress = format!(
+                "{}/egress",
+                Path::new(lease).parent().expect("a parent").display()
+            );
+            assert_eq!(
+                combined.host_paths.bridge_overlaps(lease, &egress),
+                no_problems(),
+                "the paths shipped in deploy/ are refused beside the bridges of {source}"
+            );
+            for arg in &arguments {
+                let args = parse(&[arg]).expect("parses");
+                assert_eq!(
+                    args.host_paths.bridge_overlaps(lease, &egress),
+                    no_problems(),
+                    "{arg} is refused beside {lease} ({source})"
+                );
+            }
+        }
     }
 
     #[test]
