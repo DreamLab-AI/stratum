@@ -251,13 +251,15 @@ and per-tenant MCP bridges:
 
 ## 7. Multi-Repo Workspaces With meta (Opt-In, Off by Default)
 
-**Built, not image-built and not run on a host.** A workhorse image built
+**Run on one host, on a labelled overlay image and not the release image;
+the harness, network and plugin-in-workspace halves were not run.** A workhorse image built
 with `--build-arg WITH_META=1` carries [meta](https://github.com/gitkb/meta)
 (`meta`, `meta-mcp`, `meta-git`, `meta-cargo`), built from a pinned commit.
 The default image carries none of it, and nothing below applies to it.
 Details, limits and what is still unconfirmed:
 [multi-repo workspaces](multi-repo-workspaces.md) ·
-[contract](expectations/multi-repo-workspaces.md).
+[contract](expectations/multi-repo-workspaces.md) ·
+[host run record](evidence/multi-repo-workspaces/alpha19-host-run.md).
 
 - **MCP server, read-only by default:** on an image with meta, the profile
   feature `meta` gives every harness one server, `meta`, started through
@@ -273,9 +275,14 @@ Details, limits and what is still unconfirmed:
   the slot's credential directory: it outlives the container, and what
   `meta plugin install` puts there is run.
 - **A cloned `.meta.yaml` is untrusted:** meta runs the `worktree.hooks` a
-  configuration names and the executables in a workspace's `.meta/plugins/`,
-  and has no setting that stops either. Read both before running `meta` in a
-  workspace somebody else made.
+  configuration names and tries to start the executables in a workspace's
+  `.meta/plugins/`, and has no setting that stops either. A hook runs
+  (`noexec` does not stop it, and `noexec` is not a security boundary; seen in
+  throwaway containers of the image). A plugin under
+  `/workspace` cannot start, because the mount is `noexec`, and a
+  `.meta/plugins/meta-git` there makes every `meta git` command in that
+  workspace fail. Read both before running `meta` in a workspace somebody
+  else made.
 - **Remotes:** no new egress. `meta` runs `git`, which goes through the same
   allowlist proxy as before; repository URLs must be `https` on an
   allowlisted host.
