@@ -481,7 +481,15 @@ async fn sj100_no_tunnel_outlives_the_lease_deadline_and_none_opens_after_it() {
             }
         }
     });
-    tokio::time::advance(Duration::from_secs(101)).await;
+    // Ten seconds at a time, so that it is never idle for 60: it is open
+    // at 90 s, past the idle limit, and the deadline is the only thing
+    // that can end it at 100 s.
+    for _ in 0..9 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.egress.open_tunnels(), 1, "still open at 90 s of 100");
+    tokio::time::advance(Duration::from_secs(11)).await;
     let mut seen = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut seen)).await;
     assert_eq!(rig.egress.open_tunnels(), 0, "closed at the deadline");

@@ -794,3 +794,42 @@ fn sj92_a_withdrawn_installation_a_disabled_application_and_an_ended_lease_are_n
         "an ended lease"
     );
 }
+
+/// SJ92: the view also asks the rows themselves, not only the lease's state:
+/// a lease still `claimed` whose member is suspended, whose installation is
+/// withdrawn or whose application is disabled in the store (as a crash or a
+/// restore could leave it) is not listed. Written straight into the file,
+/// because the store's own transitions revoke the lease first.
+#[test]
+fn sj92_the_rows_of_the_member_the_installation_and_the_application_are_asked_too() {
+    for (statement, what) in [
+        (
+            "UPDATE member SET state = 'suspended', suspended_from = 'active', suspended_at = 1",
+            "a suspended member",
+        ),
+        (
+            "UPDATE installation SET state = 'withdrawn'",
+            "a withdrawn installation",
+        ),
+        (
+            "UPDATE application SET state = 'disabled'",
+            "a disabled application",
+        ),
+        (
+            "UPDATE installation SET generation = generation + 1",
+            "another generation",
+        ),
+    ] {
+        let mut world = active_with_egress(vec![dest("api.example.org", 443)]);
+        lease_of(&mut world, 10, 50, at(200));
+        assert_eq!(world.store.egress_lease_inputs().expect("inputs").len(), 1);
+        raw(world.store.path())
+            .execute_batch(statement)
+            .expect("the file is changed");
+        assert_eq!(
+            world.store.egress_lease_inputs().expect("inputs"),
+            Vec::<stratum_store::EgressLeaseInput>::new(),
+            "{what}"
+        );
+    }
+}
