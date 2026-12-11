@@ -390,8 +390,22 @@ fn sj92_only_a_current_lease_of_an_active_member_with_a_consent_is_listed() {
 fn sj92_an_installation_that_consented_to_nothing_has_no_listed_lease() {
     let mut world = pending(true);
     consent(&mut world, "c-1", None, EgressOffer::none()).expect("consent");
-    lease_of(&mut world, 10, 50, at(200));
+    let lease = lease_of(&mut world, 10, 50, at(200));
     assert!(world.store.egress_lease_inputs().expect("inputs").is_empty());
+    // Such a lease can be given no usage either: a service that reports
+    // for it is not believed.
+    let done = world
+        .store
+        .record_egress_usage(at(300), &[row(&lease, "api.example.org", "", 1, 500, 500)])
+        .expect("record");
+    assert_eq!((done.taken, done.left_out, done.day_bytes_added), (0, 1, 0));
+    assert_eq!(
+        world
+            .store
+            .egress_day_bytes(did(OWNER), at(300).as_secs() / SECS_PER_DAY)
+            .expect("day"),
+        0
+    );
 }
 
 #[test]

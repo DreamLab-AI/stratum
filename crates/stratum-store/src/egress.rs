@@ -110,6 +110,9 @@ pub struct EgressLeaseInput {
     pub approved_external: bool,
     /// The destinations the member consented to.
     pub consented: Vec<EgressDestination>,
+    /// The bytes the service has reported for this lease so far (carried,
+    /// both ways), for the byte cap's arithmetic.
+    pub bytes_so_far: u64,
 }
 
 /// One cumulative figure the egress service reports.
@@ -254,7 +257,9 @@ impl Store {
         }
         let mut stmt = self.conn.prepare(
             "SELECT l.id, l.installation_id, a.id, l.owner, l.deadline, a.manifest_json, \
-             COALESCE(ae.external, 0), ie.destinations_json \
+             COALESCE(ae.external, 0), ie.destinations_json, \
+             (SELECT COALESCE(SUM(u.bytes_up + u.bytes_down), 0) FROM egress_usage u \
+              WHERE u.lease_id = l.id AND u.reason = '') \
              FROM lease l \
              JOIN installation i ON i.id = l.installation_id \
              JOIN member m ON m.did = i.owner \
@@ -279,6 +284,7 @@ impl Store {
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -293,6 +299,7 @@ impl Store {
                     manifest_json,
                     approved,
                     consented,
+                    so_far,
                 )| {
                     Ok(EgressLeaseInput {
                         lease,
@@ -303,6 +310,7 @@ impl Store {
                         manifest_json,
                         approved_external: approved == 1,
                         consented: destinations_from_json(&consented)?,
+                        bytes_so_far: from_sql_int(so_far, "egress bytes")?,
                     })
                 },
             )
@@ -358,10 +366,16 @@ impl Store {
         let mut done = EgressRecorded::default();
         let day = now.as_secs() / SECS_PER_DAY;
         for row in rows {
+            // Only a lease of an installation that consented to egress has
+            // anything to report; no other lease can be given usage.
             let owner: Option<String> = tx
-                .query_row("SELECT owner FROM lease WHERE id = ?1", [&row.lease], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT l.owner FROM lease l \
+                     JOIN installation_egress ie ON ie.installation_id = l.installation_id \
+                     WHERE l.id = ?1",
+                    [&row.lease],
+                    |r| r.get(0),
+                )
                 .optional()?;
             let Some(owner) = owner else {
                 done.left_out += 1;

@@ -35,6 +35,7 @@ fn create(secret: LeaseSecret) -> CreateRequest {
         limits: RunLimits::from(JobLimits::DEFAULT),
         env: env(secret),
         workspace: None,
+        egress: false,
         not_after: not_after(),
     }
 }

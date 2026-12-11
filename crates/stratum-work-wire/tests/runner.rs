@@ -43,6 +43,7 @@ fn request(lease: u8, secret: LeaseSecret) -> CreateRequest {
             period_end: None,
         },
         workspace: None,
+        egress: false,
         not_after: not_after(),
     }
 }

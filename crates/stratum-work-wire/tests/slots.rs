@@ -90,6 +90,7 @@ fn create(lease: u8, generation: u64, workspace: Option<WorkspaceMount>) -> Crea
             period_end: None,
         },
         workspace,
+        egress: false,
         not_after: not_after(),
     }
 }

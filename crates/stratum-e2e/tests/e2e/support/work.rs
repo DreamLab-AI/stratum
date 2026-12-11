@@ -2338,6 +2338,7 @@ mod tests {
                 period_end: None,
             },
             workspace: None,
+            egress: false,
             not_after: not_after(),
         };
         (request, hex)

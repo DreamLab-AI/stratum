@@ -724,6 +724,14 @@ pub struct CreateRequest {
     pub env: JobEnv,
     /// The workspace mount; `null` for a job without a workspace.
     pub workspace: Option<WorkspaceMount>,
+    /// Whether the job has approved egress (Step 4f, slice 3): the runner
+    /// then mounts the lease's directory of the egress bridge, read-only,
+    /// at `/run/stratum-egress`. The container keeps no network. Absent
+    /// (false) it is not serialised, so a create without egress is the
+    /// body it always was; a runner older than slice 3 refuses a create
+    /// that carries it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub egress: bool,
     /// The controller's `CLOCK_MONOTONIC` reading plus 30 s: the runner
     /// does not begin the create after it (409 `create_expired`).
     pub not_after: MonoNanos,
