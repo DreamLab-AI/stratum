@@ -17,8 +17,8 @@
 #
 # Build context is the repository root. deploy/compose.yml builds the first
 # five, deploy/tenant-compose.yml the runner; the two job images by hand:
-#   docker build -f deploy/Dockerfile --target node -t stratum-node:0.1.0-alpha.17 .
-#   docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.17 .
+#   docker build -f deploy/Dockerfile --target node -t stratum-node:0.1.0-alpha.18 .
+#   docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.18 .
 # No stage declares a VOLUME except node (Step 1's state volume): Docker
 # gives every declared VOLUME an anonymous writable volume, and an image
 # that declares one is refused by the runner and at approval.
@@ -44,7 +44,7 @@
 # digest together. Each version string lives in one ARG below; after a bump,
 # run deploy/refresh-lock.sh (see deploy/README.md).
 
-ARG STRATUM_VERSION=0.1.0-alpha.17
+ARG STRATUM_VERSION=0.1.0-alpha.18
 ARG SOLID_POD_RS_SERVER_VERSION=0.5.0-alpha.28
 ARG CARGO_AUDITABLE_VERSION=0.7.8
 

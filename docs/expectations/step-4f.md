@@ -8,7 +8,7 @@ Revision 2 (9 December 2026) follows a review of the build ([what changed](#revi
 
 **Slice 1 is built and released in `0.1.0-alpha.13`, and three of its five host cases have been run** ([host run](../evidence/step-4/step-4f-slice-1-host-run.md)). The only figures for delay and audit growth are the ones measured there.
 
-Step 4f has four slices. This contract, down to the line below the rule, covers the first. Secrets (slice 2) have [their own contract below it](#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease), built and not released. External egress (slice 3), and LAN egress, time zones and the rest (slice 4) are not built, and nothing here is evidence for them.
+Step 4f has four slices. This contract, down to the line below the rule, covers the first. Secrets (slice 2) have [their own contract below it](#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease), released in `0.1.0-alpha.18` and not run on a host. External egress (slice 3) has [its own contract](#step-4f-slice-3-approved-egress-for-jobs), released in `0.1.0-alpha.18` and not run on a host. LAN egress, time zones and the rest (slice 4) are not built, and nothing here is evidence for them.
 
 How each case is checked:
 
@@ -399,7 +399,7 @@ So the largest value that passes the signer's request bound is about **9,700 byt
 
 # Step 4f, slice 3: approved egress for jobs
 
-**Status: built, not released, not run on a host.** The contract was written before the code; the cases below name the tests that check them, each of which exists (every backticked test name in this slice was looked up in the tree). SJ115 to SJ118 are host cases and are **not claimed**: the real service refuses every non-public address, so no automated test sends a byte through a tunnel to a real destination (SJ116, SJ117), and the bridge's ownership and ACLs, the firewall and DNS rebinding with a real resolver have not been run (SJ115, SJ118). What the automated tests do prove is stated at [the test seam](#the-test-seam).
+**Status: released in `0.1.0-alpha.18`, not run on a host.** The contract was written before the code; the cases below name the tests that check them, each of which exists (every backticked test name in this slice was looked up in the tree). SJ115 to SJ118 are host cases and are **not claimed**: the real service refuses every non-public address, so no automated test sends a byte through a tunnel to a real destination (SJ116, SJ117), and the bridge's ownership and ACLs, the firewall and DNS rebinding with a real resolver have not been run (SJ115, SJ118). What the automated tests do prove is stated at [the test seam](#the-test-seam).
 
 "Checked by" names the layer first. **unit** names the crate; **store** is an acceptance test of `stratum-store`; **e2e** runs the real binaries; **egress** is a test of the egress service's library with an injected resolver and connector (see [the test seam](#the-test-seam)); **host** needs the target host and is **not claimed**.
 

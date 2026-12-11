@@ -1,6 +1,6 @@
 {
   "name": "stratum-probe",
-  "version": "0.1.0-alpha.17",
+  "version": "0.1.0-alpha.18",
   "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
   "profile": "job",
   "containers": [
