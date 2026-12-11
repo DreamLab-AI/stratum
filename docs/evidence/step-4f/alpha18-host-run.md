@@ -65,7 +65,7 @@ In the third run, with both entries, the facts were:
 |---|---|
 | **The `egress-run` volume's mount point is missing from the images.** With `compose.egress.yml` over `compose.yml` at alpha.18, the node did not report ready on its first start. The volume at the controller's egress socket directory had been made root-owned, because the images had no such directory, as the other named volumes do. The operator worked round it by changing the volume's owner by hand. The log line and the command were not captured in the run's output. | Fixed in this PR (the images carry the directory; a test over every named volume of every service). **The fix has not been run on a host.** Whether it also repairs an `egress-run` volume already made root-owned and empty was not tested. |
 | **The alpha.18 host step for the egress bridge had no entry for the jobs' user.** A job could not connect to the lease socket (SJ115 above). | The step in `deploy/README.md` now names both entries. Run on the host with the entry added by a single-entry command (above); the documented one-line form was not run. |
-| Minor, not addressed here: after the G41 refusal the client appends its generic "no workspace slot" hint, which contradicts the message that says why. | Open. |
+| Minor, not addressed here: after the G41 refusal the client appends its generic "no workspace slot" hint, which contradicts the message that says why. | Fixed in #23: the client no longer appends the no-slot hint to a refusal that sends the member to the operator, and gives advice that fits. |
 
 ## Observation: what `egress-out` can reach
 
