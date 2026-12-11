@@ -415,7 +415,11 @@ fn server_hint(code: &str) -> Option<&'static str> {
                  same --operation-id (or `stratum app list`) to finish it; after a consent the \
                  node keeps trying, and `stratum app show` reports when it is active"
             }
-            _ => return schedule_hint(code).or_else(|| secret_hint(code)),
+            _ => {
+                return schedule_hint(code)
+                    .or_else(|| secret_hint(code))
+                    .or_else(|| egress_hint(code))
+            }
         }
     };
     Some(hint)
@@ -437,6 +441,19 @@ fn secret_hint(code: &str) -> Option<&'static str> {
         "secret_stale" => Some(
             "a request signed later than this one is already stored for the secret, so this \
              one was not applied: set it again to replace what is stored",
+        ),
+        _ => None,
+    }
+}
+
+/// The advice for the server error code of Step 4f, slice 3 (approved
+/// egress), or `None`.
+fn egress_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "terms_changed" => Some(
+            "the egress terms are not the ones you were shown, or the consent carried none: \
+             nothing was consented. `stratum app egress <installation>` shows the terms the node \
+             offers now; run install again to read and agree to them",
         ),
         _ => None,
     }
