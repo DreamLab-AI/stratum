@@ -1491,7 +1491,15 @@ fn sj134_the_lan_switches_default_off_and_the_ranges_are_checked() {
         ("seventeen", many.join(", ")),
     ] {
         let text = format!("schema_version = 1\n[egress]\nlan_cidrs = [{list}]\n");
-        assert!(ConfigDocument::parse(&text).is_err(), "{what} is refused");
+        let errors = ConfigDocument::parse(&text).expect_err(what);
+        let said = errors.to_string();
+        // The rule of the field names the entry (or the bound); the second
+        // check, when the configuration is read, would not.
+        assert!(
+            said.contains("egress.lan_cidrs")
+                && (said.contains("entry ") || said.contains("at most 16 ranges")),
+            "{what}: {said}"
+        );
     }
     assert!(ConfigDocument::parse(
         "schema_version = 1\n[egress]\nlan_cidrs = \"192.168.10.0/24\"\n"

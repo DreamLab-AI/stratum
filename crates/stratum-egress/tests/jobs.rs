@@ -1127,6 +1127,10 @@ async fn sj148_the_table_does_not_come_from_the_view() {
             "224.0.0.1",
             "fd00:ec2::254",
             "::1",
+            // Private space is only reached through a range that passes.
+            "10.1.2.3",
+            "192.168.1.1",
+            "fd12::1",
         ] {
             rig.name("nas.home.example", &[answer]);
             let (status, _) = connect(&rig, 1, "nas.home.example:80").await;

@@ -26,7 +26,7 @@ use tokio::time::timeout;
 /// The most bytes read looking for a `ClientHello`: far more than any
 /// `ClientHello`, post-quantum key shares included, and bounded so that a job
 /// cannot hold the service's memory.
-pub(crate) const MAX_HELLO_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HELLO_BYTES: usize = 32 * 1024;
 
 /// What the first bytes of a tunnel were.
 #[derive(Debug, PartialEq, Eq)]
@@ -89,4 +89,51 @@ pub(crate) async fn read_hello<S: AsyncRead + Unpin>(
 pub(crate) fn names_match(sent: &str, host: &str) -> bool {
     sent.trim_end_matches('.')
         .eq_ignore_ascii_case(host.trim_end_matches('.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stream of valid-looking handshake records that never completes a
+    /// `ClientHello`: the handshake header promises 65 535 bytes and the
+    /// records carry zeros.
+    fn endless_handshake() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for record in 0..8 {
+            bytes.extend_from_slice(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+            let mut body = vec![0_u8; 16_384];
+            if record == 0 {
+                body[..4].copy_from_slice(&[0x01, 0x00, 0xff, 0xff]);
+            }
+            bytes.extend_from_slice(&body);
+        }
+        bytes
+    }
+
+    /// SJ149: the reader stops at its bound, however much a client sends
+    /// that never becomes a whole hello, and says what it was: not a hello.
+    #[tokio::test]
+    async fn sj149_the_reader_stops_at_its_bound() {
+        let stream = endless_handshake();
+        let mut client = std::io::Cursor::new(stream.as_slice());
+        let (seen, hello) = read_hello(&mut client, Vec::new(), Duration::from_secs(5)).await;
+        assert_eq!(hello, Hello::Other);
+        assert!(
+            seen.len() >= MAX_HELLO_BYTES && seen.len() < MAX_HELLO_BYTES + 4096,
+            "{} bytes were read",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn a_server_name_matches_ignoring_case_and_a_trailing_dot() {
+        assert!(names_match("API.example.org", "api.example.org"));
+        assert!(names_match("api.example.org.", "api.example.org"));
+        assert!(!names_match(
+            "api.example.org.evil.example",
+            "api.example.org"
+        ));
+        assert!(!names_match("xapi.example.org", "api.example.org"));
+    }
 }
