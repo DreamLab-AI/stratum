@@ -116,7 +116,11 @@ struct ServeArgs {
     /// egress.sock is bound alone (in Compose, /run/egress). It must be
     /// apart from the run, control, state and proxy socket directories.
     /// Without it the node offers no egress to jobs.
-    #[arg(long, requires_all = ["runner_socket", "proxy_socket_dir"])]
+    #[arg(
+        long,
+        env = "STRATUM_EGRESS_SOCKET_DIR",
+        requires_all = ["runner_socket", "proxy_socket_dir"]
+    )]
     egress_socket_dir: Option<PathBuf>,
     /// PEM CA bundle trusted for TLS 1.3 LAN federation relays (Step 4a).
     #[arg(long)]

@@ -56,7 +56,7 @@ pub struct ServeArgs {
     /// and a job with approved egress gets that directory read-only at
     /// `/run/stratum-egress`. Empty: no job may have egress. It must be
     /// absolute and apart from `--lease-bridge`.
-    #[arg(long, default_value = "")]
+    #[arg(long, env = "STRATUM_EGRESS_BRIDGE", default_value = "")]
     pub egress_bridge: String,
     /// The read-only mount of the tenant user manager's container slice.
     #[arg(long, default_value = "/run/cgroup-tenant")]

@@ -1,0 +1,21 @@
+# Approved egress for jobs (Step 4f, slice 3), the tenant daemon's side:
+# tells the runner where the egress bridge is, so that a job with approved
+# egress gets its lease's directory of it, read-only, at
+# /run/stratum-egress. Used with the tenant project's file:
+#
+#     docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.egress.yml up -d
+#
+# STRATUM_EGRESS_BRIDGE is the same host path deploy/compose.egress.yml
+# names: <bridge-parent>/<project>/egress, as the tenant daemon resolves it,
+# and not the lease bridge or inside it (the runner refuses to start if it
+# is). The runner only builds a mount source from it; it does not mount the
+# bridge itself.
+#
+# Without this file the runner has no egress bridge and refuses every
+# create that asks for egress (409), so a job with approved egress is never
+# started without its socket.
+
+services:
+  runner:
+    environment:
+      STRATUM_EGRESS_BRIDGE: ${STRATUM_EGRESS_BRIDGE:?set STRATUM_EGRESS_BRIDGE to <bridge-parent>/<project>/egress}

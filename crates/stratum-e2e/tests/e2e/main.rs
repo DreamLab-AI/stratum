@@ -30,6 +30,7 @@ mod removal;
 mod repair;
 mod restart;
 mod restore3a;
+mod egress;
 mod secrets;
 mod step3b1;
 mod step3b2_enforce;

@@ -1,0 +1,76 @@
+# Approved egress for jobs (Step 4f, slice 3): the one service of a Stratum
+# node with a route to the outside, and the controller's side of its
+# socket. Used with the node project's file:
+#
+#     docker compose -f deploy/compose.yml -f deploy/compose.egress.yml up -d
+#
+# and, on the tenant daemon, with deploy/tenant-compose.egress.yml, which
+# tells the runner where the egress bridge is. A node that never uses this
+# file has no process with a route out, as before; with the file but with
+# egress.external_enabled left false, the service runs and every lease is
+# refused everything.
+#
+# What the service holds: nothing but its network and two directories. It
+# mounts the controller's egress socket directory read-only (the one place
+# it asks what each lease may reach), and the egress bridge read-write (the
+# one place it makes a socket for each lease). It mounts neither the proxy's
+# directory nor the lease bridge, the run volume, the keys, the secrets or
+# any signer socket, so it holds no key, no lease secret and no secret
+# value, and can reach no store or signer. The controller binds egress.sock
+# in its own directory, apart from proxy.sock's.
+#
+# `egress-out` is the only network with a route out. Compose gives it the
+# host's default masquerading; the host's firewall is where a node narrows
+# what the service itself may reach, and that is host work (SJ115, SJ116).
+#
+# STRATUM_EGRESS_BRIDGE is the host path of the egress bridge, as the tenant
+# daemon resolves it for the runner: <bridge-parent>/<project>/egress, made
+# by root with the lease bridge's ownership and ACLs, and not the lease
+# bridge or inside it. It is a separate directory because a process that
+# faces the outside must not be able to write where the pod proxy's lease
+# sockets are.
+
+services:
+  node:
+    environment:
+      STRATUM_EGRESS_SOCKET_DIR: /run/egress
+    volumes:
+      # The controller binds egress.sock here (mode 0600); only the egress
+      # service mounts it besides, read-only.
+      - egress-run:/run/egress
+
+  egress-jobs:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: egress-jobs
+    image: stratum-egress-jobs:0.1.0-alpha.17
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    command:
+      - --controller-socket
+      - /run/egress/egress.sock
+      - --bridge
+      - /run/egress-bridge
+    volumes:
+      - egress-run:/run/egress:ro
+      - type: bind
+        source: ${STRATUM_EGRESS_BRIDGE:?set STRATUM_EGRESS_BRIDGE to <bridge-parent>/<project>/egress}
+        target: /run/egress-bridge
+        bind:
+          create_host_path: false
+    networks:
+      - egress-out
+
+volumes:
+  egress-run:
+
+networks:
+  egress-out:

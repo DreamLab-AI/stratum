@@ -264,6 +264,11 @@ fn installation_error(err: InstallationError) -> Refusal {
         InstallationError::GrantMismatch => {
             ApiError::conflict("grant_sha256 is not the grant this node offered")
         }
+        InstallationError::TermsChanged => ApiError::coded(
+            ErrorCode::TERMS_CHANGED,
+            "the egress terms are not the ones this node computes now, or the consent named \
+             none: read them again at GET …/egress; nothing was committed",
+        ),
         InstallationError::UnknownContainer { .. } => {
             ApiError::bad_request("a named container is not granted by this installation")
         }

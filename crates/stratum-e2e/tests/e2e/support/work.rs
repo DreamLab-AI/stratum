@@ -64,6 +64,9 @@ pub(crate) enum Part {
     Proxy,
     /// `stratum-runner serve`.
     Runner,
+    /// `stratum-egress-jobs` (Step 4f, slice 3): started only when a
+    /// scenario asks for it.
+    Egress,
     /// `stratum-fake-docker`, the tenant daemon's stand-in.
     Fake,
 }
@@ -594,6 +597,12 @@ pub(crate) struct WorkDirs {
     pub(crate) runner: PathBuf,
     /// The controller's `--proxy-socket-dir`, holding `proxy.sock`.
     pub(crate) proxy: PathBuf,
+    /// The controller's `--egress-socket-dir`, holding `egress.sock`
+    /// (Step 4f, slice 3): its own directory, apart from `proxy`.
+    pub(crate) egress_run: PathBuf,
+    /// The egress bridge: the egress service's `--bridge` and the runner's
+    /// `--egress-bridge`, apart from `leases`.
+    pub(crate) egress_bridge: PathBuf,
     /// The cgroup slice stand-in: the fake's and the runner's
     /// `--cgroup-root`.
     pub(crate) cgroup: PathBuf,
@@ -625,14 +634,22 @@ impl WorkDirs {
             leases: at("leases"),
             runner: at("runner"),
             proxy: at("proxy"),
+            egress_run: at("egress"),
+            egress_bridge: at("ebridge"),
             cgroup: at("cgroup"),
             docker: at("docker"),
             logs: at("logs"),
             root,
         };
         let lease_socket = dirs.leases.join("0".repeat(32)).join("pod.sock");
+        let egress_lease_socket = dirs
+            .egress_bridge
+            .join("0".repeat(32))
+            .join("egress.sock");
         for socket in [
             lease_socket,
+            egress_lease_socket,
+            dirs.egress_socket(),
             dirs.runner_socket(),
             dirs.proxy_socket(),
             dirs.docker.join("docker.sock"),
@@ -656,6 +673,11 @@ impl WorkDirs {
         self.proxy.join("proxy.sock")
     }
 
+    /// `egress.sock`, which the controller binds.
+    pub(crate) fn egress_socket(&self) -> PathBuf {
+        self.egress_run.join("egress.sock")
+    }
+
     /// The test clock file for debug `stratumd serve --test-clock-file`.
     pub(crate) fn clock_file(&self) -> PathBuf {
         self.root.path().join("clock.txt")
@@ -668,6 +690,8 @@ impl WorkDirs {
             self.runner_socket().into_os_string(),
             "--proxy-socket-dir".into(),
             self.proxy.clone().into_os_string(),
+            "--egress-socket-dir".into(),
+            self.egress_run.clone().into_os_string(),
         ]
     }
 
@@ -917,6 +941,8 @@ pub(crate) struct WorkStack {
     pub(crate) fake: FakeDocker,
     runner: Service,
     proxy: Service,
+    /// `stratum-egress-jobs`, when a scenario starts it.
+    egress: Service,
     /// The gate proxy-listener address the running proxy was given.
     proxy_gate: Option<SocketAddr>,
     /// Every client run the scenario helpers made, as printed (status,
@@ -966,6 +992,7 @@ impl WorkStack {
             fake,
             runner: Service::new("runner", &dirs.logs),
             proxy: Service::new("proxy", &dirs.logs),
+            egress: Service::new("egress", &dirs.logs),
             proxy_gate: None,
             transcript: std::cell::RefCell::default(),
             node,
@@ -1001,6 +1028,7 @@ impl WorkStack {
             fake,
             runner: Service::new("runner", &dirs.logs),
             proxy: Service::new("proxy", &dirs.logs),
+            egress: Service::new("egress", &dirs.logs),
             proxy_gate: None,
             transcript: std::cell::RefCell::default(),
             node,
@@ -1034,6 +1062,7 @@ impl WorkStack {
             fake,
             runner: Service::new("runner", &dirs.logs),
             proxy: Service::new("proxy", &dirs.logs),
+            egress: Service::new("egress", &dirs.logs),
             proxy_gate: None,
             transcript: std::cell::RefCell::default(),
             node,
@@ -1106,6 +1135,7 @@ impl WorkStack {
             fake,
             runner: Service::new("runner", &dirs.logs),
             proxy: Service::new("proxy", &dirs.logs),
+            egress: Service::new("egress", &dirs.logs),
             proxy_gate: None,
             transcript: std::cell::RefCell::default(),
             node,
@@ -1124,6 +1154,9 @@ impl WorkStack {
 
     /// Stops every process of the work stack cleanly.
     pub(crate) fn stop_all(&mut self) {
+        if self.egress.running() {
+            self.egress.stop();
+        }
         if self.proxy.running() {
             self.proxy.stop();
         }
@@ -1146,6 +1179,7 @@ impl WorkStack {
             fake,
             runner: Service::new("runner", &dirs.logs),
             proxy: Service::new("proxy", &dirs.logs),
+            egress: Service::new("egress", &dirs.logs),
             proxy_gate: None,
             transcript: std::cell::RefCell::default(),
             node,
@@ -1205,6 +1239,21 @@ impl WorkStack {
                     client.info().ok()
                 });
             }
+            Part::Egress => {
+                let mut command = Command::new(work_binaries().egress_jobs());
+                command
+                    .arg("--controller-socket")
+                    .arg(self.dirs.egress_socket())
+                    .arg("--bridge")
+                    .arg(&self.dirs.egress_bridge);
+                self.egress.start(command);
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(
+                    self.egress.running(),
+                    "the egress service exited:\n{}",
+                    self.egress.log()
+                );
+            }
             Part::Proxy => {
                 let mut command = Command::new(work_binaries().proxy());
                 command
@@ -1233,6 +1282,7 @@ impl WorkStack {
     pub(crate) fn kill(&mut self, part: Part) {
         match part {
             Part::Proxy => self.proxy.kill(),
+            Part::Egress => self.egress.kill(),
             Part::Runner => self.runner.kill(),
             Part::Fake => self.fake.kill(),
             Part::Pod => self.node.stop_pod(),
@@ -1251,6 +1301,7 @@ impl WorkStack {
             Part::Pod => self.node.stop_pod(),
             Part::Gate => self.node.stop_gate(),
             Part::Proxy => self.proxy.stop(),
+            Part::Egress => self.egress.stop(),
             Part::Runner => self.runner.stop(),
             Part::Fake => self.fake.stop(),
         }
@@ -1332,6 +1383,7 @@ impl WorkStack {
     pub(crate) fn log(&self, part: Part) -> String {
         match part {
             Part::Proxy => self.proxy.log(),
+            Part::Egress => self.egress.log(),
             Part::Runner => self.runner.log(),
             Part::Fake => self.fake.log(),
             Part::Signer | Part::Controller | Part::Pod | Part::Gate => {
@@ -1356,6 +1408,7 @@ impl WorkStack {
             Part::Pod,
             Part::Gate,
             Part::Proxy,
+            Part::Egress,
             Part::Runner,
             Part::Fake,
         ]
@@ -1740,6 +1793,7 @@ impl WorkStack {
             Part::Pod,
             Part::Gate,
             Part::Proxy,
+            Part::Egress,
             Part::Runner,
             Part::Fake,
         ]
@@ -2056,6 +2110,8 @@ fn serve_command(binary: &Path, dirs: &WorkDirs, docker_socket: &Path, node: &st
         .arg(node)
         .arg("--lease-bridge")
         .arg(&dirs.leases)
+        .arg("--egress-bridge")
+        .arg(&dirs.egress_bridge)
         .arg("--cgroup-root")
         .arg(&dirs.cgroup);
     command
