@@ -159,7 +159,7 @@ See [the deployment notes](../deploy/README.md). The store moves to schema 7, on
 
 ## Secrets
 
-**Status: built, not released, not run on a host.** This is the second slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) (SJ45 to SJ79). A job often needs a credential for a service outside the node: an API token, a password. A member sets one for an installation; the node's signer holds it; a running job is given it once.
+**Status: released in `0.1.0-alpha.18`, not run on a host.** This is the second slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) (SJ45 to SJ79). A job often needs a credential for a service outside the node: an API token, a password. A member sets one for an installation; the node's signer holds it; a running job is given it once.
 
 ### The one thing to read first
 
@@ -242,7 +242,7 @@ No record carries a value, a ciphertext or any part of one.
 
 ## Approved egress
 
-**Status: built, not released, not run on a host.** This is the third slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-3-approved-egress-for-jobs) (SJ80 to SJ118). A job has no network. With egress it has one more socket, and through it can open a tunnel to **named destinations** and to nothing else. This slice has the **external** class only (names on the internet): the LAN class, wildcards and time zones are slice 4, and a manifest that names `egress.lan` is refused.
+**Status: released in `0.1.0-alpha.18`, not run on a host.** This is the third slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-3-approved-egress-for-jobs) (SJ80 to SJ118). A job has no network. With egress it has one more socket, and through it can open a tunnel to **named destinations** and to nothing else. This slice has the **external** class only (names on the internet): the LAN class, wildcards and time zones are slice 4, and a manifest that names `egress.lan` is refused.
 
 ### The one thing to read first
 

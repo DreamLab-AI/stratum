@@ -2690,7 +2690,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stratum-controller"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "age",
  "anyhow",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-e2e"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "age",
  "base64",
@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-egress"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2769,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-fake-docker"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-federation"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "base64",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-floor"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-gate"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-gateway"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2869,7 +2869,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-hub"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-memory"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-cli"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "age",
  "base64",
@@ -2934,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-config"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "bech32",
  "k256",
@@ -2950,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-core"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "base64",
  "bech32",
@@ -2968,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-sdk"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "hex",
  "serde",
@@ -2983,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-pod-launch"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "clap",
  "rustix",
@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-pod-proxy"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "clap",
  "rustix",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-report"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -3030,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-runner"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-sessions"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-signer"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "age",
  "anyhow",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-skills"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-store"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "hex",
  "rusqlite",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-telemetry"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-web"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
@@ -3168,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-web-core"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "base64",
  "hex",
@@ -3180,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-work-wire"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "getrandom 0.3.4",
  "hex",
