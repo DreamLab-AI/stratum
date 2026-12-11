@@ -21,8 +21,7 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 /// let mut stop = stratum_egress::StopSignals::install()?;
 /// // ... bind sockets here ...
 /// # // Stop ourselves, to show that a signal sent before `wait` is held.
-/// # let pid = std::process::id().to_string();
-/// # std::process::Command::new("kill").args(["-TERM", &pid]).status()?;
+/// # rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)?;
 /// stop.wait().await;
 /// # Ok(())
 /// # }

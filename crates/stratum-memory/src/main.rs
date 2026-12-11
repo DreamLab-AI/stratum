@@ -194,7 +194,7 @@ struct MemoryState {
 }
 
 /// SIGTERM and SIGINT, with their handlers already installed when it is made.
-/// `main` makes it before the database and the sockets, so a stop at any later
+/// `main` makes it just before the first socket is bound, so a stop at any later
 /// time is held for the accept loop and never kills the process.
 struct StopSignals {
     term: tokio::signal::unix::Signal,
@@ -230,7 +230,6 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    let mut stop = StopSignals::install()?;
     let password = std::fs::read_to_string(&args.pg_password_file)?
         .trim()
         .to_owned();
@@ -290,6 +289,9 @@ async fn main() -> anyhow::Result<()> {
     let mode = parse_mode(&args.mode)?;
     let grant_mode = parse_mode(&args.grant_socket_mode)?;
 
+    // Just before the first bind, so the unbounded database connect above
+    // keeps the default action: a stop there ends the process at once.
+    let mut stop = StopSignals::install()?;
     let listener = bind_socket(&args.socket, mode)?;
     let grant_listener = args
         .grant_socket

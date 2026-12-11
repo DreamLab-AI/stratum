@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -101,8 +101,10 @@ pub fn bind_socket(path: &Path) -> io::Result<BoundSocket> {
         let _ = fs::remove_file(&temporary);
         return Err(err);
     }
+    let identity = SocketIdentity::of(path).ok();
     Ok(BoundSocket {
         path: path.to_path_buf(),
+        identity,
         listener,
     })
 }
@@ -113,6 +115,7 @@ pub fn bind_socket(path: &Path) -> io::Result<BoundSocket> {
 #[derive(Debug)]
 pub struct BoundSocket {
     path: PathBuf,
+    identity: Option<SocketIdentity>,
     listener: UnixListener,
 }
 
@@ -123,12 +126,31 @@ impl BoundSocket {
     }
 }
 
+/// Which file a path named when this process bound it, so that a clean stop
+/// removes only its own socket and never one a restarted signer has since
+/// put at the same path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketIdentity {
+    fn of(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
 /// The running sockets. Dropping it leaves them running; call
 /// [`shutdown`](Self::shutdown) to stop accepting.
 #[derive(Debug)]
 pub struct Server {
     stop: Arc<AtomicBool>,
-    accepts: Vec<(PathBuf, JoinHandle<()>)>,
+    accepts: Vec<(PathBuf, Option<SocketIdentity>, JoinHandle<()>)>,
 }
 
 impl Server {
@@ -141,25 +163,34 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let mut accepts = Vec::with_capacity(2);
         for (socket, bound) in [(Socket::Admin, admin), (Socket::App, app)] {
-            let BoundSocket { path, listener } = bound;
+            let BoundSocket {
+                path,
+                identity,
+                listener,
+            } = bound;
             let custody = Arc::clone(custody);
             let stop = Arc::clone(&stop);
             let handle = thread::Builder::new()
                 .name(format!("signer-{}-accept", socket.name()))
                 .spawn(move || accept_loop(socket, &listener, &custody, &stop))?;
-            accepts.push((path, handle));
+            accepts.push((path, identity, handle));
         }
         Ok(Self { stop, accepts })
     }
 
     /// Stops accepting on both sockets and waits for the accept threads.
-    /// Connections already accepted finish their request.
+    /// Connections already accepted finish their request. Each socket file
+    /// this server bound is then removed, once its listener is closed; a file
+    /// another process has since put at the path is left alone.
     pub fn shutdown(self) {
         self.stop.store(true, Ordering::SeqCst);
-        for (path, handle) in self.accepts {
+        for (path, identity, handle) in self.accepts {
             // Wake the blocked accept; the connection is closed at once.
             let _ = UnixStream::connect(&path);
             let _ = handle.join();
+            if identity.is_some() && SocketIdentity::of(&path).ok() == identity {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
 
@@ -167,7 +198,7 @@ impl Server {
     /// [`shutdown`](Self::shutdown) from another handle or a fatal accept
     /// error.
     pub fn wait(self) {
-        for (_, handle) in self.accepts {
+        for (_, _, handle) in self.accepts {
             let _ = handle.join();
         }
     }

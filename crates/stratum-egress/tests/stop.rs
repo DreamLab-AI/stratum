@@ -10,21 +10,34 @@ use rustix::process::{kill_process, Pid, Signal};
 
 const BIN: &str = env!("CARGO_BIN_EXE_stratum-egress-proxy");
 
-fn spawn(socket: &Path) -> Child {
-    Command::new(BIN)
-        .arg("--socket")
-        .arg(socket)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the egress proxy")
+/// Kills and reaps its child when dropped, so a failed assertion never leaves
+/// a proxy running.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn(socket: &Path) -> Reaped {
+    Reaped(
+        Command::new(BIN)
+            .arg("--socket")
+            .arg(socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the egress proxy"),
+    )
 }
 
 fn stop_at_first_sight_of_the_socket(signal: Signal) {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("egress.sock");
     let mut child = spawn(&socket);
-    let pid = Pid::from_raw(i32::try_from(child.id()).expect("pid")).expect("pid");
+    let pid = Pid::from_raw(i32::try_from(child.0.id()).expect("pid")).expect("pid");
     let started = Instant::now();
     while !socket.exists() {
         assert!(
@@ -35,13 +48,13 @@ fn stop_at_first_sight_of_the_socket(signal: Signal) {
     }
     kill_process(pid, signal).expect("signal the proxy");
     let status = loop {
-        if let Some(status) = child.try_wait().expect("wait") {
+        if let Some(status) = child.0.try_wait().expect("wait") {
             break status;
         }
-        if started.elapsed() > Duration::from_secs(30) {
-            child.kill().expect("kill");
-            panic!("the proxy did not stop on the signal");
-        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the proxy did not stop on the signal"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(status.success(), "exit status {status}");
