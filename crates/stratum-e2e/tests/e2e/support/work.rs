@@ -998,6 +998,7 @@ impl WorkStack {
         };
         stack.start(Part::Runner);
         stack.start(Part::Proxy);
+        stack.catch_up_clock(Some(initial_clock));
         stack.node.claim_fresh(sets);
         stack
     }
@@ -1034,6 +1035,7 @@ impl WorkStack {
         };
         stack.start(Part::Runner);
         stack.start(Part::Proxy);
+        stack.catch_up_clock(initial_clock);
         stack.node.claim_fresh(sets);
         stack
     }
@@ -1147,6 +1149,24 @@ impl WorkStack {
     /// Atomically updates the file-backed test clock (`--test-clock-file`).
     pub(crate) fn set_clock(&self, value: &str) {
         write_clock_atomic(&self.dirs.clock_file(), value);
+    }
+
+    /// Brings a pinned test clock up to the real time, once the stack has
+    /// started and just before the claim. `stratum setup` is signed with the
+    /// real time and the node refuses a request more than 60 s from its own
+    /// clock, so a clock pinned before a slow start (a loaded machine, many
+    /// stacks at once) would refuse the claim. The clock only moves forward,
+    /// so a test's later arithmetic from its own earlier `t0` still holds. A
+    /// clock that is not a plain number (`real <offset>`) follows real time
+    /// already and is left alone.
+    fn catch_up_clock(&self, initial_clock: Option<&str>) {
+        let Some(pinned) = initial_clock.and_then(|clock| clock.parse::<u64>().ok()) else {
+            return;
+        };
+        let now = super::now_secs();
+        if now > pinned {
+            write_clock_atomic(&self.dirs.clock_file(), &now.to_string());
+        }
     }
 
     /// Stops every process of the work stack cleanly.

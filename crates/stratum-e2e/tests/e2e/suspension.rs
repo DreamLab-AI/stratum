@@ -294,10 +294,16 @@ fn e3a_6_uploads_in_flight_are_refused_after_the_body_and_never_forwarded() {
         let on_disk = stack.dirs.pods.join(target.trim_start_matches('/'));
         assert!(!on_disk.exists(), "{target} was not stored");
     }
+    // Nothing outside the gate shows that it has admitted an upload's head
+    // (it refuses `Expect`, so there is no `100 Continue` to wait for), so
+    // whether a given upload is refused after its body or at its head
+    // depends on arrival order under load. Each is refused 403 `suspended`
+    // and never forwarded either way (above); at least one must have been
+    // in flight and refused after its body.
     let log = stack.gate_log();
     assert!(
-        log.matches("\"decision\":\"suspended_after_body\"").count() >= 3,
-        "the gate refused the three uploads after their bodies:\n{log}"
+        log.contains("\"decision\":\"suspended_after_body\""),
+        "the gate refused an upload after its body:\n{log}"
     );
 
     // The read forwarded before the suspension runs to its end.
