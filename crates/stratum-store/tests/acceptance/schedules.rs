@@ -378,7 +378,9 @@ fn sj7_a_schedule_below_the_floor_is_refused_and_a_raised_floor_is_not_retroacti
         ),
         Err(InstallationError::ScheduleTooFrequent {
             gap_secs: 60,
-            floor_secs: 300
+            floor_secs: 300,
+            zone: "UTC".to_owned(),
+            clock_change: None,
         }),
         "every minute is below the fixed floor"
     );
@@ -2926,4 +2928,76 @@ fn sj209_the_zone_is_stored_read_by_the_pass_and_changed_with_the_schedule() {
     install(&mut world, owner, 3, did(41), 300, None);
     assert_eq!(installation(&world, 3).tz(), "UTC", "an interval");
     world.store.verify_audit().expect("audit chain valid");
+}
+
+/// SJ215 (store): a schedule that is too frequent only on the night the
+/// clocks change is refused with the zone and the change named, from the
+/// time of the request, on both routes, and nothing is written.
+#[test]
+fn sj215_a_refusal_for_a_clock_change_names_the_zone_and_the_change() {
+    const NOW_2026: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+    const NY_FORWARD: u64 = 1_772_953_200; // 2026-03-08T07:00Z
+    let mut world = World::new();
+    let owner = did(OWNER);
+    prepare(&mut world, owner, OWNER);
+    let tight = |zone: &str| zoned_calendar("0,58 1,3 * * *", zone, MissedPolicy::RunLatest);
+    let want = |found: Result<_, InstallationError>| match found {
+        Err(InstallationError::ScheduleTooFrequent {
+            gap_secs: 120,
+            floor_secs: 300,
+            zone,
+            clock_change,
+        }) => {
+            assert_eq!(zone, "America/New_York");
+            assert_eq!(
+                clock_change,
+                Some(stratum_node_core::UnixTime::from_secs(NY_FORWARD))
+            );
+        }
+        other => panic!("{other:?}"),
+    };
+    let before = snapshot(world.store.path());
+    let create = world.mutation(
+        owner,
+        "tight",
+        "t",
+        stratum_node_core::UnixTime::from_secs(NOW_2026),
+    );
+    want(world.store.create_installation(
+        &create,
+        &new_installation(INST, 0, Some(tight("America/New_York"))),
+        &InstallBounds::UNBOUNDED,
+        ok,
+    ));
+    assert_unchanged(&world, &before, "a refused install");
+
+    // The same fields in a zone that does not change are accepted, and so is
+    // a change of schedule to them; the change to New York is refused.
+    install(
+        &mut world,
+        owner,
+        INST,
+        did(40),
+        0,
+        Some(tight("Asia/Kolkata")),
+    );
+    let before = snapshot(world.store.path());
+    let set = world.mutation(
+        owner,
+        "tight-set",
+        "ts",
+        stratum_node_core::UnixTime::from_secs(NOW_2026 + 60),
+    );
+    want(world.store.change_installation_schedule(
+        &set,
+        &hex_id(INST),
+        &ScheduleChange::Set {
+            schedule:
+                CalendarSchedule::parse("0,58 1,3 * * *", "America/New_York").expect("schedule"),
+            missed: None,
+        },
+        &ScheduleBounds::NONE,
+        ok,
+    ));
+    assert_unchanged(&world, &before, "a refused change");
 }

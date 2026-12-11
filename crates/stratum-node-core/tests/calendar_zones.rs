@@ -260,22 +260,91 @@ fn sj205_period_numbers_are_unique_across_a_clock_change() {
     }
 }
 
+/// 2026-01-01T00:00:00Z: the request time the gap tests pass in, so that
+/// the answer does not depend on the day they run.
+const NOW_2026: u64 = 1_767_225_600;
+
 #[test]
 fn sj206_the_smallest_gap_covers_the_night_the_clocks_change() {
+    let gap = |cron: &str, zone: &str| zoned(cron, zone).min_gap_secs_from(t(NOW_2026));
     // On the fields alone `0,58 1,3 * * *` is 58 minutes apart or more.
     let tight = zoned("0,58 1,3 * * *", "America/New_York");
+    assert_eq!(tight.min_gap_secs(), 58 * 60, "the fields alone");
     // 01:58 EST, then 03:00 EDT, two minutes later: the hour between
-    // vanishes. The scan finds it.
-    assert_eq!(tight.min_gap_secs(), 120);
+    // vanishes. The search over the changes finds it, and says where.
+    let found = tight.min_gap_from(t(NOW_2026));
+    assert_eq!(found.secs, 120);
+    // The first change after 2026-01-01 is the one that sets it.
+    assert_eq!(found.clock_change, Some(t(NY_CHANGE_FORWARD)));
     // The same fields in UTC, which never changes, are as the fields say.
-    assert_eq!(zoned("0,58 1,3 * * *", "UTC").min_gap_secs(), 58 * 60);
-    // A schedule whose occurrences are far from a change is unaffected.
-    assert_eq!(zoned("*/5 * * * *", "America/New_York").min_gap_secs(), 300);
+    assert_eq!(gap("0,58 1,3 * * *", "UTC"), 58 * 60);
     assert_eq!(
-        zoned("30 6 * * *", "Europe/London").min_gap_secs(),
-        86_400 - 3_600
+        zoned("0,58 1,3 * * *", "UTC")
+            .min_gap_from(t(NOW_2026))
+            .clock_change,
+        None
     );
-    assert_eq!(zoned("30 6 * * *", "Asia/Kolkata").min_gap_secs(), 86_400);
+    // A schedule far from a change is unaffected.
+    assert_eq!(gap("*/5 * * * *", "America/New_York"), 300);
+    assert_eq!(gap("30 6 * * *", "Europe/London"), 86_400 - 3_600);
+    assert_eq!(gap("30 6 * * *", "Asia/Kolkata"), 86_400);
+}
+
+#[test]
+fn sj212_a_weekly_schedule_loses_the_hour_across_a_change() {
+    // Sunday 09:00 GMT to the next Sunday 09:00 BST is a week less an hour.
+    // The fields say 604 800; a window of two days around the change missed
+    // the pair, because only one occurrence fell inside it.
+    let weekly = zoned("0 9 * * 0", "Europe/London");
+    assert_eq!(weekly.min_gap_secs(), 604_800);
+    assert_eq!(weekly.min_gap_secs_from(t(NOW_2026)), 601_200);
+    // Where the clock goes back the week is an hour longer, so it is the
+    // March change that sets the answer, and the answer names a March change.
+    let change = weekly
+        .min_gap_from(t(NOW_2026))
+        .clock_change
+        .expect("a change");
+    assert!(change.as_secs() > NOW_2026);
+    // Lord Howe's change is 30 minutes.
+    assert_eq!(
+        zoned("0 9 * * 0", "Australia/Lord_Howe").min_gap_secs_from(t(NOW_2026)),
+        604_800 - 1_800
+    );
+    assert_eq!(
+        zoned("0 9 * * 0", "America/New_York").min_gap_secs_from(t(NOW_2026)),
+        601_200
+    );
+}
+
+#[test]
+fn sj213_the_clock_changes_that_ended_before_the_request_do_not_count() {
+    // Hebron and St John's had changes at instants that are not on a
+    // five-minute mark (00:01 local, in 2000 to 2011), which put two
+    // `*/5` occurrences 60 s apart on those nights. Nothing from before
+    // the request can run, so it is not held against a schedule made now.
+    for zone in ["Asia/Hebron", "Asia/Gaza", "America/St_Johns"] {
+        let schedule = zoned("*/5 * * * *", zone);
+        assert_eq!(schedule.min_gap_secs_from(t(NOW_2026)), 300, "{zone}");
+        // From 2000 the same schedule really was closer at one change.
+        assert_eq!(schedule.min_gap_secs_from(t(946_684_800)), 60, "{zone}");
+    }
+}
+
+#[test]
+fn sj214_a_pair_of_which_the_first_has_passed_is_not_counted() {
+    // `0,58 1,3 * * *` in New York puts 06:58Z and 07:00Z, 120 s apart, on
+    // either side of the change at 2026-03-08T07:00Z.
+    let schedule = zoned("0,58 1,3 * * *", "America/New_York");
+    let before = schedule.min_gap_from(t(NY_CHANGE_FORWARD - 121));
+    assert_eq!(
+        (before.secs, before.clock_change),
+        (120, Some(t(NY_CHANGE_FORWARD)))
+    );
+    // Asked at the first of the two, only the second can run: this year's
+    // night no longer counts, and the next year's does.
+    let at = schedule.min_gap_from(t(NY_CHANGE_FORWARD - 120));
+    assert_eq!(at.secs, 120);
+    assert!(at.clock_change.expect("a change") > t(NY_CHANGE_FORWARD));
 }
 
 #[test]

@@ -751,16 +751,17 @@ enum ScheduleAction {
 
 #[derive(Debug, Args)]
 struct ScheduleSetArgs {
-    /// The new schedule: five cron fields, read in UTC, "minute hour
-    /// day-of-month month day-of-week" (weekday 0 to 6, Sunday 0). Times
-    /// are UTC unless --tz names a zone.
+    /// The new schedule: five cron fields, "minute hour day-of-month month
+    /// day-of-week" (weekday 0 to 6, Sunday 0). Times are read in the zone
+    /// the installation has now unless --tz names one.
     #[arg(long, value_name = "CRON")]
     calendar: CalendarSchedule,
 
     /// The IANA time zone the fields are read in, such as Europe/London.
-    /// UTC if omitted. Where clocks change, a time that does not exist runs
-    /// once at the change and a time that happens twice runs once, at the
-    /// earlier instant.
+    /// Omitted, the installation keeps the zone it has now; UTC resets it.
+    /// Where clocks change, a time that does not exist runs once at the
+    /// change and a time that happens twice runs once, at the earlier
+    /// instant.
     #[arg(long, value_name = "ZONE")]
     tz: Option<String>,
 
@@ -2137,17 +2138,25 @@ fn run_profile(session: &Session, command: ProfileCommand) -> Result<u8, CliErro
 /// Runs `app schedule`.
 fn run_app_schedule(session: &Session, args: ScheduleArgs) -> Result<u8, CliError> {
     let installation = args.installation;
-    let (gate, options) = match args.action {
+    let (target, options) = match args.action {
         ScheduleAction::Show { gate } => {
             return session.app_schedule_show(&gate.target()?, &installation);
         }
         ScheduleAction::Set(set) => {
             let confirmation = set.confirmation();
+            // Without --tz the schedule keeps the zone it is read in now
+            // (`--tz UTC` resets it): the wire reads an absent zone as UTC,
+            // so the client asks and sends the zone it means.
+            let target = set.gate.target()?;
+            let zone = match &set.tz {
+                Some(tz) => tz.clone(),
+                None => session.app_schedule_zone(&target, &installation)?,
+            };
             (
-                set.gate,
+                target,
                 ScheduleOptions {
                     command: ScheduleCommand::Set {
-                        calendar: with_zone(set.calendar, set.tz.as_deref())?,
+                        calendar: with_zone(set.calendar, Some(&zone))?,
                         missed: set.missed,
                     },
                     operation_id: set.operation_id,
@@ -2158,7 +2167,7 @@ fn run_app_schedule(session: &Session, args: ScheduleArgs) -> Result<u8, CliErro
         ScheduleAction::Pause(toggle) => {
             let confirmation = toggle.confirmation();
             (
-                toggle.gate,
+                toggle.gate.target()?,
                 ScheduleOptions {
                     command: ScheduleCommand::Pause,
                     operation_id: toggle.operation_id,
@@ -2169,7 +2178,7 @@ fn run_app_schedule(session: &Session, args: ScheduleArgs) -> Result<u8, CliErro
         ScheduleAction::Resume(toggle) => {
             let confirmation = toggle.confirmation();
             (
-                toggle.gate,
+                toggle.gate.target()?,
                 ScheduleOptions {
                     command: ScheduleCommand::Resume,
                     operation_id: toggle.operation_id,
@@ -2178,7 +2187,7 @@ fn run_app_schedule(session: &Session, args: ScheduleArgs) -> Result<u8, CliErro
             )
         }
     };
-    session.app_schedule_change(&gate.target()?, &installation, &options)
+    session.app_schedule_change(&target, &installation, &options)
 }
 
 /// Runs `app secret`.

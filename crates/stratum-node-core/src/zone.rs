@@ -26,10 +26,15 @@ use jiff::Timestamp;
 /// The longest zone name accepted, in bytes.
 pub(crate) const MAX_ZONE_NAME_BYTES: usize = 64;
 
-/// The first and last year in which a schedule's smallest gap is checked
-/// across clock changes.
-const GAP_SCAN_FROM: i64 = 946_684_800; // 2000-01-01T00:00:00Z
-const GAP_SCAN_UNTIL: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+/// The end of the span in which a schedule's smallest gap is checked across
+/// clock changes: 2100-01-01T00:00:00Z. The span begins at the instant the
+/// check is made.
+///
+/// Beyond the last explicit transition the database repeats a rule whose
+/// dates depend only on the weekday the year starts on and on leap years,
+/// and every such year type occurs well before 2100, so a later year cannot
+/// bring two occurrences closer than one inside the span.
+pub(crate) const GAP_SCAN_UNTIL: i64 = 4_102_444_800;
 
 /// A time zone: UTC, or a named zone of the bundled database.
 #[derive(Clone)]
@@ -142,18 +147,21 @@ impl Zone {
         Some(ceiling)
     }
 
-    /// The instants of this zone's clock changes from the year 2000 to 2099,
-    /// oldest first. Empty for UTC and for a zone that never changes.
-    pub(crate) fn changes(&self) -> Vec<i64> {
+    /// The instants of this zone's clock changes in `from..until`, oldest
+    /// first. Empty for UTC and for a zone that never changes in the span.
+    pub(crate) fn changes_between(&self, from: i64, until: i64) -> Vec<i64> {
         let Some(tz) = &self.tz else {
             return Vec::new();
         };
-        let Ok(start) = Timestamp::from_second(GAP_SCAN_FROM) else {
+        let Some(before) = from.checked_sub(1) else {
+            return Vec::new();
+        };
+        let Ok(start) = Timestamp::from_second(before) else {
             return Vec::new();
         };
         tz.following(start)
             .map(|transition| transition.timestamp().as_second())
-            .take_while(|at| *at < GAP_SCAN_UNTIL)
+            .take_while(|at| *at < until)
             .collect()
     }
 }
@@ -209,14 +217,22 @@ mod tests {
 
     #[test]
     fn the_changes_of_a_zone_are_listed_and_utc_has_none() {
-        assert_eq!(Zone::utc().changes(), Vec::<i64>::new());
+        assert_eq!(
+            Zone::utc().changes_between(0, GAP_SCAN_UNTIL),
+            Vec::<i64>::new()
+        );
         let london = Zone::parse("Europe/London").expect("listed");
-        let changes = london.changes();
+        // 2000 to 2099: about two changes a year.
+        let changes = london.changes_between(946_684_800, GAP_SCAN_UNTIL);
         assert!(
             changes.len() >= 190 && changes.len() <= 200,
             "{}",
             changes.len()
         );
         assert!(changes.windows(2).all(|pair| pair[0] < pair[1]));
+        // The start is inclusive: a change at `from` is listed.
+        let first = changes[0];
+        assert_eq!(london.changes_between(first, GAP_SCAN_UNTIL)[0], first);
+        assert_ne!(london.changes_between(first + 1, GAP_SCAN_UNTIL)[0], first);
     }
 }

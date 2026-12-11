@@ -29,7 +29,7 @@ use std::fmt;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{
-    CalendarSchedule, DidNostr, MemberState, MissedPolicy, UnixTime, CALENDAR_TZ_UTC,
+    CalendarSchedule, DidNostr, MemberState, MinGap, MissedPolicy, UnixTime, CALENDAR_TZ_UTC,
     MIN_CALENDAR_GAP_SECS,
 };
 
@@ -260,15 +260,29 @@ impl ScheduleBounds {
     }
 
     /// Checks a calendar schedule and its policy.
+    ///
+    /// `gap` is the schedule's [`MinGap`] from the time of the request,
+    /// worked out by the caller before the write transaction begins: the
+    /// search is cheap (a millisecond at most) but needs no database.
     pub(crate) fn check_calendar(
         &self,
         schedule: &CalendarSchedule,
+        gap: MinGap,
         missed: MissedPolicy,
     ) -> Result<(), InstallationError> {
         if self.skip_only && missed != MissedPolicy::Skip {
             return Err(InstallationError::ScheduleFixed);
         }
-        self.check_gap(schedule.min_gap_secs())
+        let floor_secs = self.floor_secs();
+        if gap.secs < floor_secs {
+            return Err(InstallationError::ScheduleTooFrequent {
+                gap_secs: gap.secs,
+                floor_secs,
+                zone: schedule.tz().to_owned(),
+                clock_change: gap.clock_change,
+            });
+        }
+        Ok(())
     }
 
     fn check_gap(&self, gap_secs: u64) -> Result<(), InstallationError> {
@@ -277,6 +291,8 @@ impl ScheduleBounds {
             return Err(InstallationError::ScheduleTooFrequent {
                 gap_secs,
                 floor_secs,
+                zone: CALENDAR_TZ_UTC.to_owned(),
+                clock_change: None,
             });
         }
         Ok(())
@@ -964,6 +980,12 @@ impl Store {
     where
         F: FnOnce(&Installation) -> StoredResponse,
     {
+        // The smallest gap is worked out before the transaction: it needs
+        // nothing from the database.
+        let calendar_gap = new
+            .calendar
+            .as_ref()
+            .map(|calendar| calendar.schedule.min_gap_from(mutation.now()));
         let tx = self.write()?;
         let owner = member(&tx, mutation.actor())?;
         let bound =
@@ -1005,10 +1027,16 @@ impl Store {
             });
         }
         match &new.calendar {
-            Some(calendar) => bounds
-                .schedule
-                .check_calendar(&calendar.schedule, calendar.missed)?,
-            None if new.schedule_secs != 0 => bounds.schedule.check_interval(new.schedule_secs)?,
+            Some(calendar) => {
+                let gap =
+                    calendar_gap.unwrap_or_else(|| calendar.schedule.min_gap_from(mutation.now()));
+                bounds
+                    .schedule
+                    .check_calendar(&calendar.schedule, gap, calendar.missed)?;
+            }
+            None if new.schedule_secs != 0 => {
+                bounds.schedule.check_interval(new.schedule_secs)?;
+            }
             None => {}
         }
         tx.execute(
@@ -1676,6 +1704,12 @@ impl Store {
     where
         F: FnOnce(&Installation) -> StoredResponse,
     {
+        // The smallest gap is worked out before the transaction: it needs
+        // nothing from the database.
+        let set_gap = match change {
+            ScheduleChange::Set { schedule, .. } => Some(schedule.min_gap_from(mutation.now())),
+            ScheduleChange::Pause | ScheduleChange::Resume => None,
+        };
         let tx = self.write()?;
         let bound = bound_installation(mutation, id);
         if let ReplayCheck::Replayed(stored) =
@@ -1698,7 +1732,8 @@ impl Store {
         let (text, tz, missed, paused) = match change {
             ScheduleChange::Set { schedule, missed } => {
                 let missed = missed.unwrap_or(found.missed);
-                bounds.check_calendar(schedule, missed)?;
+                let gap = set_gap.unwrap_or_else(|| schedule.min_gap_from(mutation.now()));
+                bounds.check_calendar(schedule, gap, missed)?;
                 (schedule.as_str(), schedule.tz(), missed, found.paused)
             }
             ScheduleChange::Pause => (old_text, found.tz.as_str(), found.missed, true),

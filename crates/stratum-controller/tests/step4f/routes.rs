@@ -740,3 +740,36 @@ fn sj210_a_schedule_in_a_zone_is_stored_shown_and_changed_by_the_route() {
     assert_eq!(node.audit_len(), before, "a refused change writes nothing");
     assert_eq!(view(node, &a, &id)["schedule"]["tz"], "Asia/Kolkata");
 }
+
+/// SJ215 (controller): a schedule that is too frequent only on the night
+/// the clocks change is refused with the zone named, and the same fields in
+/// a zone that never changes are accepted.
+#[test]
+fn sj215_a_refusal_for_a_clock_change_says_so() {
+    let work = work_node();
+    let node = &work.node;
+    let a = tenant_a();
+    let application = approved(&work, 0xa1, None);
+    let before = node.audit_len();
+    let body = create_body(
+        &application,
+        0,
+        &json!({"schedule": {"cron": "0,58 1,3 * * *", "tz": "America/New_York"}}),
+    );
+    let r = tenant_post(node, &a, "/api/v1/installations", &body);
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert_eq!(r.code(), "schedule_too_frequent");
+    let text = r.text();
+    assert!(
+        text.contains("America/New_York") && text.contains("clocks change"),
+        "{text}"
+    );
+    assert_eq!(node.audit_len(), before, "a refused install writes nothing");
+    let body = create_body(
+        &application,
+        0,
+        &json!({"schedule": {"cron": "0,58 1,3 * * *", "tz": "Asia/Kolkata"}}),
+    );
+    let r = tenant_post(node, &a, "/api/v1/installations", &body);
+    assert_eq!(r.status, 200, "{}", r.text());
+}

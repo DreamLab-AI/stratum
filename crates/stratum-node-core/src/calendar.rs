@@ -341,6 +341,18 @@ impl FromStr for MissedPolicy {
     }
 }
 
+/// The smallest gap between two occurrences of a schedule, and what set it
+/// (see [`CalendarSchedule::min_gap_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MinGap {
+    /// The smallest distance between two occurrences, in seconds.
+    pub secs: u64,
+    /// The clock change the smallest gap straddles, when the clock change
+    /// makes it smaller than the five fields alone say; `None` when the
+    /// fields set it.
+    pub clock_change: Option<UnixTime>,
+}
+
 /// The occurrences of a schedule in a span of time, as
 /// [`CalendarSchedule::occurrences_between`] counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -665,42 +677,88 @@ impl CalendarSchedule {
         })
     }
 
-    /// Returns the smallest distance between two occurrences, in seconds,
-    /// midnight and month ends included: what a node compares with its
-    /// floor. `*/5 * * * *` gives 300 and `59,0 * * * *` gives 60.
+    /// Returns the smallest distance between two occurrences on the fields
+    /// alone, in seconds, midnight and month ends included: what a node
+    /// compares with its floor on a clock that never changes.
+    /// `*/5 * * * *` gives 300 and `59,0 * * * *` gives 60.
     ///
-    /// In a zone with clock changes the answer also covers every change
-    /// from 2000 to 2099: when clocks go forward, an occurrence just before
-    /// the change and the next just after it can be closer than the
-    /// fields alone say (`0,58 1,3 * * *` in New York is 120 s apart that
-    /// night, and 3 480 s apart otherwise).
+    /// In a zone with clock changes this is **not** the whole answer: a
+    /// clock set forward can bring two occurrences closer than the fields
+    /// say. Use [`min_gap_from`](Self::min_gap_from) for the floor check; for
+    /// UTC the two agree.
     pub fn min_gap_secs(&self) -> u64 {
-        let fields = self.local_min_gap_secs();
-        if self.zone.is_utc() {
-            return fields;
-        }
-        self.zone
-            .changes()
-            .into_iter()
-            .filter_map(|change| self.gap_near(change))
-            .fold(fields, u64::min)
+        self.local_min_gap_secs()
     }
 
-    /// The smallest distance between two consecutive occurrences within two
-    /// days either side of the instant `change`, in seconds.
-    fn gap_near(&self, change: i64) -> Option<u64> {
-        let end = change.checked_add(2 * 86_400)?;
-        let mut at = self.next_after(UnixTime::from_secs(
-            u64::try_from(change.checked_sub(2 * 86_400)?).ok()?,
-        ))?;
-        let mut smallest = None;
-        while i64::try_from(at.as_secs()).ok()? <= end {
-            let Some(next) = self.next_after(at) else {
-                break;
+    /// The smallest distance between two occurrences after `now`, in
+    /// seconds, counting the clock changes the zone makes from `now` until
+    /// 2100: [`min_gap_secs`](Self::min_gap_secs) for UTC.
+    ///
+    /// `0,58 1,3 * * *` in New York is 3 480 s apart on the fields and 120 s
+    /// apart on the night the clocks go forward; `0 9 * * 0` in London is
+    /// 604 800 s apart on the fields and 601 200 s across the change in
+    /// March. Changes before `now` cannot bring two future occurrences
+    /// closer, so they are not read: the answer depends on `now`, and a
+    /// caller that wants a deterministic answer passes the time it was
+    /// given.
+    ///
+    /// The cost is a few occurrence searches per change (about 150 changes
+    /// to 2100), independent of how often the schedule fires.
+    pub fn min_gap_from(&self, now: UnixTime) -> MinGap {
+        self.min_gap_between(now, crate::zone::GAP_SCAN_UNTIL)
+    }
+
+    /// [`min_gap_from`](Self::min_gap_from) with the answer only in seconds.
+    pub fn min_gap_secs_from(&self, now: UnixTime) -> u64 {
+        self.min_gap_from(now).secs
+    }
+
+    /// The smallest gap after `now` over the changes in `now..until`.
+    ///
+    /// Only a pair of consecutive occurrences that straddles a change can be
+    /// closer than the fields say, so for each change `c` it looks at the
+    /// latest occurrence before `c`, `p`, the one after it, `n`, and the next,
+    /// `n2`: `(p, n)` crosses the change (a time in a skipped hour collapses
+    /// into `c`, or the wall clock jumps), and `(n, n2)` is the pair after a
+    /// collapse into `c`. Pairs whose first occurrence is not after `now`
+    /// never both run and are left out.
+    fn min_gap_between(&self, now: UnixTime, until: i64) -> MinGap {
+        let fields = self.local_min_gap_secs();
+        let mut found = MinGap {
+            secs: fields,
+            clock_change: None,
+        };
+        let Ok(from) = i64::try_from(now.as_secs()) else {
+            return found;
+        };
+        for change in self.zone.changes_between(from, until) {
+            let Some(gap) = self.gap_across(change, now) else {
+                continue;
             };
-            let gap = next.as_secs() - at.as_secs();
+            if gap < found.secs {
+                found = MinGap {
+                    secs: gap,
+                    clock_change: u64::try_from(change).ok().map(UnixTime::from_secs),
+                };
+            }
+        }
+        found
+    }
+
+    /// The smaller of the two gaps `(p, n)` and `(n, n2)` around `change`,
+    /// leaving out pairs that begin at or before `now`.
+    fn gap_across(&self, change: i64, now: UnixTime) -> Option<u64> {
+        let before = u64::try_from(change.checked_sub(1)?).ok()?;
+        let p = self.latest_at_or_before(UnixTime::from_secs(before))?;
+        let n = self.next_after(p)?;
+        let mut smallest = None;
+        if p > now {
+            smallest = Some(n.as_secs() - p.as_secs());
+        }
+        if n > now {
+            let n2 = self.next_after(n)?;
+            let gap = n2.as_secs() - n.as_secs();
             smallest = Some(smallest.map_or(gap, |held: u64| held.min(gap)));
-            at = next;
         }
         smallest
     }
@@ -1041,5 +1099,117 @@ mod tests {
         assert_eq!(lowest_at_or_above(mask, 6), Some(40), "above 5");
         assert_eq!(lowest_at_or_above(mask, 41), None, "above 40");
         assert_eq!(lowest_at_or_above(mask, 64), None, "past the mask");
+    }
+
+    /// The smallest distance between consecutive occurrences after `now`,
+    /// found by walking every one up to `until`: the exhaustive answer the
+    /// straddling-pair search must equal. Test code only.
+    fn exhaustive_min_gap(schedule: &CalendarSchedule, now: u64, until: u64) -> u64 {
+        let mut smallest = schedule.min_gap_secs();
+        let mut at = schedule.next_after(UnixTime::from_secs(now));
+        while let Some(current) = at.filter(|c| c.as_secs() < until) {
+            at = schedule.next_after(current);
+            if let Some(next) = at {
+                smallest = smallest.min(next.as_secs() - current.as_secs());
+            }
+        }
+        smallest
+    }
+
+    const ZONES: [&str; 13] = [
+        "Europe/London",
+        "Europe/Dublin",
+        "America/New_York",
+        "Australia/Lord_Howe",
+        "Pacific/Apia",
+        "Antarctica/Casey",
+        "Africa/Casablanca",
+        "Asia/Hebron",
+        "Asia/Gaza",
+        "Antarctica/Troll",
+        "Pacific/Chatham",
+        "America/St_Johns",
+        "America/Santiago",
+    ];
+    const NOW_2026: u64 = 1_767_225_600;
+    const NOW_2000: u64 = 946_684_800;
+    const UNTIL_2100: u64 = 4_102_444_800;
+
+    #[test]
+    fn the_search_over_changes_equals_the_exhaustive_walk_for_sparse_schedules() {
+        for text in [
+            "30 1 * * *",
+            "0,58 1,3 * * *",
+            "15 0,1,2,3 * * *",
+            "0 9 * * 0",
+            "0 9 */3 * *",
+            "0 9 * * 1,4",
+            "0 0 1 * *",
+            "0 0 29 2 *",
+            "59 23 * * *",
+            "0 0 * * *",
+        ] {
+            for zone in ZONES {
+                let schedule = CalendarSchedule::parse(text, zone).expect("parses");
+                for now in [NOW_2026, NOW_2000] {
+                    let fast = schedule
+                        .min_gap_between(UnixTime::from_secs(now), crate::zone::GAP_SCAN_UNTIL)
+                        .secs;
+                    let slow = exhaustive_min_gap(&schedule, now, UNTIL_2100);
+                    assert_eq!(fast, slow, "{text:?} in {zone} from {now}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_search_over_changes_equals_the_exhaustive_walk_around_each_change() {
+        // A dense schedule cannot be walked for a century in a debug build,
+        // so each change in 2026 to 2029 is walked three days either side.
+        for text in [
+            "* * * * *",
+            "*/5 * * * *",
+            "*/7 2 * * *",
+            "0,30 * * * *",
+            "0,58 1,3 * * *",
+        ] {
+            for zone in ZONES {
+                let schedule = CalendarSchedule::parse(text, zone).expect("parses");
+                let changes = schedule.zone.changes_between(1_767_225_600, 1_861_920_000);
+                for change in changes.into_iter().take(4) {
+                    let now = u64::try_from(change).expect("positive") - 3 * 86_400;
+                    let until = now + 6 * 86_400;
+                    let fast = schedule
+                        .min_gap_between(
+                            UnixTime::from_secs(now),
+                            i64::try_from(until).expect("fits"),
+                        )
+                        .secs;
+                    let slow = exhaustive_min_gap(&schedule, now, until);
+                    assert_eq!(fast, slow, "{text:?} in {zone} at {change}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_search_over_changes_is_bounded_in_cost() {
+        // The worst case: a schedule that fires every minute, in the zone
+        // with the most changes. The walk this replaced took 1.7 to 2.6 s
+        // in a release build; the bound is generous so a loaded machine and
+        // a debug build do not make it flaky, and it is still far below a
+        // walk (which takes minutes in a debug build).
+        let started = std::time::Instant::now();
+        for zone in ["Asia/Hebron", "America/New_York", "Australia/Lord_Howe"] {
+            let schedule = CalendarSchedule::parse("* * * * *", zone).expect("parses");
+            assert_eq!(
+                schedule.min_gap_secs_from(UnixTime::from_secs(NOW_2000)),
+                60
+            );
+            let schedule = CalendarSchedule::parse("0,58 1,3 * * *", zone).expect("parses");
+            let _ = schedule.min_gap_secs_from(UnixTime::from_secs(NOW_2000));
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "six searches took {took:?}");
     }
 }

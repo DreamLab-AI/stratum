@@ -744,7 +744,7 @@ fn sj33_the_help_texts_say_utc_at_most_the_latest_missed_run_and_never_two_runs_
         );
     }
     let set = help(&["app", "schedule", APP_ID, "set", "--help"]);
-    for phrase in ["read in UTC", "at most the latest missed run"] {
+    for phrase in ["keeps the zone", "at most the latest missed run"] {
         assert!(
             set.contains(phrase),
             "app schedule set --help: {phrase}: {set}"
@@ -858,4 +858,106 @@ fn sj208_tz_names_the_zone_in_the_preview_and_the_request_and_a_bad_zone_sends_n
         &["app", "install", APP_ID, "--tz", "Europe/London", "--yes"],
     );
     assert_eq!(out.code, i32::from(exit::USAGE), "{}", out.stderr);
+}
+
+/// SJ216: `app schedule set` without `--tz` keeps the zone the installation
+/// has (the wire reads an absent zone as UTC, so the client sends the zone it
+/// read), `--tz UTC` resets it, and the zone is always in the preview.
+#[test]
+fn sj216_set_without_tz_keeps_the_zone_and_tz_utc_resets_it() {
+    let fx = Fixture::new();
+    let gate = setup(&manifest(None));
+    let out = run(
+        &fx,
+        &gate,
+        &[
+            "--json",
+            "app",
+            "install",
+            APP_ID,
+            "--calendar",
+            "0 9 * * *",
+            "--tz",
+            "Europe/London",
+            "--yes",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let id = out.json()["installation"].as_str().expect("id").to_owned();
+    let route = format!("/api/v1/installations/{id}/schedule");
+    gate.take();
+
+    // No --tz: the hour changes, the zone stays.
+    let set = run(
+        &fx,
+        &gate,
+        &[
+            "app",
+            "schedule",
+            &id,
+            "set",
+            "--calendar",
+            "0 7 * * *",
+            "--yes",
+        ],
+    );
+    assert_eq!(set.code, 0, "{}", set.stderr);
+    assert!(
+        flat(&set.stdout).contains("new schedule: 0 7 * * * (Europe/London)"),
+        "{}",
+        set.stdout
+    );
+    let bodies = posted(&gate.take(), &route);
+    assert_eq!(
+        bodies[0]["schedule"],
+        json!({"cron": "0 7 * * *", "tz": "Europe/London"}),
+        "the zone is kept and sent"
+    );
+
+    // --tz UTC resets it.
+    let set = run(
+        &fx,
+        &gate,
+        &[
+            "app",
+            "schedule",
+            &id,
+            "set",
+            "--calendar",
+            "0 7 * * *",
+            "--tz",
+            "UTC",
+            "--yes",
+        ],
+    );
+    assert_eq!(set.code, 0, "{}", set.stderr);
+    let bodies = posted(&gate.take(), &route);
+    assert_eq!(
+        bodies[0]["schedule"],
+        json!({"cron": "0 7 * * *", "tz": "UTC"}),
+        "UTC on request"
+    );
+    assert!(
+        flat(&set.stdout).contains("new schedule: 0 7 * * * (UTC)"),
+        "{}",
+        set.stdout
+    );
+
+    // Without --tz again: now UTC is the zone kept.
+    let set = run(
+        &fx,
+        &gate,
+        &[
+            "app",
+            "schedule",
+            &id,
+            "set",
+            "--calendar",
+            "0 6 * * *",
+            "--yes",
+        ],
+    );
+    assert_eq!(set.code, 0, "{}", set.stderr);
+    let bodies = posted(&gate.take(), &route);
+    assert_eq!(bodies[0]["schedule"]["tz"], "UTC");
 }

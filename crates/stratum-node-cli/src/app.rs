@@ -553,6 +553,35 @@ impl Session {
         })
     }
 
+    /// The time zone the installation's calendar schedule is read in now:
+    /// what `schedule set` keeps when `--tz` is not given. The wire form of a
+    /// schedule has no way to say "the zone in force" (an absent `tz` is
+    /// `UTC`), so the client reads it and sends the zone explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Key, transport, protocol and server errors, and a refusal when the
+    /// installation has no calendar schedule.
+    pub fn app_schedule_zone(
+        &self,
+        target: &GateTarget,
+        installation: &InstallationId,
+    ) -> Result<String, CliError> {
+        let mut zone = None;
+        self.with_tenant(target, |tenant| {
+            let (view, _raw) = tenant.installation(installation)?;
+            zone = view.schedule.map(|schedule| schedule.tz);
+            Ok(exit::OK)
+        })?;
+        zone.ok_or_else(|| {
+            CliError::Refused(
+                "this installation has no calendar schedule, and cannot be given one: install \
+                 the application again with --calendar"
+                    .to_owned(),
+            )
+        })
+    }
+
     /// `stratum app schedule <installation> set --calendar "<cron>"
     /// [--missed run-latest|skip]`, `… pause` and `… resume`: changes the
     /// installation's calendar schedule. Asks first. Signed.
@@ -838,7 +867,9 @@ impl Tenant<'_> {
                     format!("set this schedule on installation {installation}?"),
                     format!(
                         " --calendar \"{calendar}\"{}{}",
-                        zone_flag(calendar),
+                        // A retry names the zone it was made in, UTC too: the
+                        // zone in force is not a thing the wire can say.
+                        format_args!(" --tz \"{}\"", calendar.tz()),
                         missed.map(missed_flag).unwrap_or_default()
                     ),
                 )
@@ -2086,7 +2117,7 @@ fn describe_entry(entry: &CatalogueEntry) -> Vec<String> {
 pub enum ScheduleCommand {
     /// Replace the schedule, and the missed-run policy when one is given.
     Set {
-        /// The new schedule, read in UTC.
+        /// The new schedule, read in the zone it carries.
         calendar: CalendarSchedule,
         /// The new policy; `None` keeps the one in force.
         missed: Option<MissedPolicy>,
