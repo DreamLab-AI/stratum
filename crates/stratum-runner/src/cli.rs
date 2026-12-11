@@ -224,6 +224,83 @@ pub struct WorkspaceHostPaths {
 }
 
 impl WorkspaceHostPaths {
+    /// The workspace host paths that equal, contain or lie inside a bridge
+    /// (`--lease-bridge`, `--egress-bridge`), each as a message.
+    ///
+    /// Every job and workspace container on the tenant daemon runs as the
+    /// same mapped UID, and that UID holds an access entry on the egress
+    /// bridge's lease directories (and the lease bridge's), so what keeps one
+    /// lease's socket from another job is that no container is given the
+    /// bridge, only its own lease's directory. A workspace flag that names a
+    /// bridge, its parent or something inside it would break that, so the
+    /// runner refuses to start on one.
+    ///
+    /// The three socket flags mount the socket's *parent directory*, so the
+    /// parent is compared as well. Paths are compared as given, lexically
+    /// (`.`, `..` and repeated `/` resolved, no symlinks followed): the paths
+    /// are the tenant daemon's, which the runner cannot see, so a symlink, a
+    /// bind mount or another route to the same directory is not detected.
+    /// Relative and empty paths name nothing here.
+    pub fn bridge_overlaps(&self, lease_bridge: &str, egress_bridge: &str) -> Vec<String> {
+        let bridges: Vec<(&str, PathBuf)> = [
+            ("--lease-bridge", lease_bridge),
+            ("--egress-bridge", egress_bridge),
+        ]
+        .into_iter()
+        .filter_map(|(flag, value)| lexical_absolute(value).map(|path| (flag, path)))
+        .collect();
+        let sockets = [
+            "--workspace-egress-socket",
+            "--workspace-memory-dir",
+            "--workspace-gateway-dir",
+        ];
+        let mut problems = Vec::new();
+        for (flag, value) in self.mounted() {
+            let Some(path) = lexical_absolute(value) else {
+                continue;
+            };
+            let mut candidates = vec![path.clone()];
+            if sockets.contains(&flag) {
+                candidates.extend(path.parent().map(Path::to_path_buf));
+            }
+            for (bridge_flag, bridge) in &bridges {
+                if candidates
+                    .iter()
+                    .any(|c| c.starts_with(bridge) || bridge.starts_with(c))
+                {
+                    problems.push(format!(
+                        "{flag} {value} equals, contains or lies inside {bridge_flag} {}",
+                        bridge.display()
+                    ));
+                }
+            }
+        }
+        problems
+    }
+
+    /// Every workspace flag that names a host path, with its value.
+    fn mounted(&self) -> [(&'static str, &str); 11] {
+        [
+            (
+                "--workspace-source",
+                self.workspace_source.as_deref().unwrap_or(""),
+            ),
+            ("--workspace-egress-socket", &self.workspace_egress_socket),
+            ("--workspace-memory-dir", &self.workspace_memory_dir),
+            ("--workspace-gateway-dir", &self.workspace_gateway_dir),
+            ("--workspace-telemetry-dir", &self.workspace_telemetry_dir),
+            ("--workspace-sidecar-dir", &self.workspace_sidecar_dir),
+            ("--workspace-skills-dir", &self.workspace_skills_dir),
+            ("--workspace-floor-file", &self.workspace_floor_file),
+            ("--workspace-cache-root", &self.workspace_cache_root),
+            ("--workspace-auth-root", &self.workspace_auth_root),
+            (
+                "--workspace-member-skills-root",
+                &self.workspace_member_skills_root,
+            ),
+        ]
+    }
+
     /// The paths no project mount's source may equal, lie under or
     /// contain: the lease bridge and the project bridge directory that
     /// holds it (and the runner bridge), the slot root, every workspace
@@ -812,6 +889,25 @@ async fn settle_project_mounts<B: RuntimeBackend, C: CgroupReader>(
     Ok(runner)
 }
 
+/// `path` as an absolute path with `.`, `..` and repeated `/` resolved
+/// lexically; `None` for an empty or relative path. No file is touched.
+fn lexical_absolute(path: &str) -> Option<PathBuf> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut out = PathBuf::from("/");
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            name => out.push(name),
+        }
+    }
+    Some(out)
+}
+
 /// Refuses an `--egress-bridge` that is not an absolute path or that is,
 /// holds or lies inside `--lease-bridge`: a job's egress mount must not be
 /// able to reach a lease directory, nor a lease's directory an egress
@@ -866,6 +962,15 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         );
     }
     check_egress_bridge(&args.lease_bridge, &args.egress_bridge)?;
+    let overlaps = args
+        .host_paths
+        .bridge_overlaps(&args.lease_bridge, &args.egress_bridge);
+    if !overlaps.is_empty() {
+        bail!(
+            "a workspace host path reaches a bridge: {}",
+            overlaps.join("; ")
+        );
+    }
     let egress_bridge = egress_bridge_of(&args)?;
     let backend = DockerBackend::connect(&args.docker_socket)
         .context("the tenant daemon socket is missing")?;
@@ -1017,6 +1122,91 @@ mod tests {
         let mut args = vec!["runner", "--node", NODE, "--lease-bridge", "/srv/bridge"];
         args.extend_from_slice(extra);
         Harness::try_parse_from(args).map(|harness| harness.serve)
+    }
+
+    fn no_problems() -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A workspace host path that equals, contains or lies inside a bridge is
+    /// refused, in each direction and for each bridge; the socket flags are
+    /// compared by their parent directory too; paths are compared lexically.
+    #[test]
+    fn a_workspace_path_that_reaches_a_bridge_is_refused() {
+        let lease = "/srv/b/stratum/lease";
+        let egress = "/srv/b/stratum/egress";
+        for bridge in [lease, egress] {
+            let inside = format!("{bridge}/slot");
+            let cases = [
+                ("--workspace-sidecar-dir", bridge.to_owned()),
+                ("--workspace-sidecar-dir", format!("{bridge}/")),
+                ("--workspace-skills-dir", inside.clone()),
+                ("--workspace-sidecar-dir", "/srv/b/stratum".to_owned()),
+                ("--workspace-skills-dir", "/".to_owned()),
+                ("--workspace-sidecar-dir", format!("{bridge}/x/..")),
+                (
+                    "--workspace-sidecar-dir",
+                    format!(
+                        "/srv//b/./stratum/../stratum/{}",
+                        bridge.rsplit('/').next().unwrap_or_default()
+                    ),
+                ),
+                ("--workspace-egress-socket", format!("{bridge}/egress.sock")),
+                (
+                    "--workspace-egress-socket",
+                    format!("{bridge}/x/y/egress.sock"),
+                ),
+                ("--workspace-memory-dir", format!("{bridge}/memory.sock")),
+                (
+                    "--workspace-gateway-dir",
+                    "/srv/b/stratum/gateway.sock".to_owned(),
+                ),
+            ];
+            for (flag, value) in cases {
+                let flag_arg = format!("{flag}={value}");
+                let args = parse(&[&flag_arg]).expect("parses");
+                let found = args.host_paths.bridge_overlaps(lease, egress);
+                assert!(
+                    !found.is_empty(),
+                    "{flag} {value} was not refused against {bridge}"
+                );
+            }
+        }
+        // The slot source as given, also the one flag that is an Option.
+        let args = parse(&["--workspace-source", egress]).expect("parses");
+        assert_ne!(
+            args.host_paths.bridge_overlaps(lease, egress),
+            no_problems()
+        );
+    }
+
+    /// Paths apart from both bridges, a sibling with a shared name prefix,
+    /// empty flags and an unset egress bridge are accepted.
+    #[test]
+    fn workspace_paths_apart_from_the_bridges_are_accepted() {
+        let args = parse(&[
+            "--workspace-source=/srv/w/slots",
+            "--workspace-egress-socket=/srv/w/sockets/egress/egress.sock",
+            "--workspace-memory-dir=/srv/w/sockets/memory/memory.sock",
+            "--workspace-sidecar-dir=/srv/b/stratum/egress-other",
+            "--workspace-skills-dir=/srv/b/stratum/lease2",
+        ])
+        .expect("parses");
+        let host = &args.host_paths;
+        assert_eq!(
+            host.bridge_overlaps("/srv/b/stratum/lease", "/srv/b/stratum/egress"),
+            no_problems()
+        );
+        assert_eq!(
+            host.bridge_overlaps("/srv/b/stratum/lease", ""),
+            no_problems()
+        );
+        let none = parse(&[]).expect("no flags");
+        assert_eq!(
+            none.host_paths
+                .bridge_overlaps("/srv/b/stratum/lease", "/srv/b/stratum/egress"),
+            no_problems()
+        );
     }
 
     #[test]

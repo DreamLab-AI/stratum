@@ -159,7 +159,7 @@ See [the deployment notes](../deploy/README.md). The store moves to schema 7, on
 
 ## Secrets
 
-**Status: released in `0.1.0-alpha.18`, not run on a host.** This is the second slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) (SJ45 to SJ79). A job often needs a credential for a service outside the node: an API token, a password. A member sets one for an installation; the node's signer holds it; a running job is given it once.
+**Status: released in `0.1.0-alpha.18`; SJ71 and SJ72 passed on one rootless host (SJ72 on a scratch-project analogue, no job run after the restore).** This is the second slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) (SJ45 to SJ79). A job often needs a credential for a service outside the node: an API token, a password. A member sets one for an installation; the node's signer holds it; a running job is given it once.
 
 ### The one thing to read first
 
@@ -242,7 +242,7 @@ No record carries a value, a ciphertext or any part of one.
 
 ## Approved egress
 
-**Status: released in `0.1.0-alpha.18`, not run on a host.** This is the third slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-3-approved-egress-for-jobs) (SJ80 to SJ118). A job has no network. With egress it has one more socket, and through it can open a tunnel to **named destinations** and to nothing else. This slice has the **external** class only (names on the internet): the LAN class, wildcards and time zones are slice 4, and a manifest that names `egress.lan` is refused.
+**Status: released in `0.1.0-alpha.18`; run on one rootless host (see the last bullet below).** This is the third slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-3-approved-egress-for-jobs) (SJ80 to SJ118). A job has no network. With egress it has one more socket, and through it can open a tunnel to **named destinations** and to nothing else. This slice has the **external** class only (names on the internet): the LAN class, wildcards and time zones are slice 4, and a manifest that names `egress.lan` is refused.
 
 ### The one thing to read first
 
@@ -315,7 +315,7 @@ If the application has egress the administrator approved and the node offers, `i
 ### Limits
 
 - **External only.** No LAN class, no wildcards, no time zones, no per-destination approval (the administrator approves the whole list), and no re-consent when an approval widens: an installation consented earlier keeps what it consented to, and a member who wants a wider list installs again.
-- **Nothing here has run on a host.** The service refuses every address that is not public, so a tunnel to a listener on the same machine cannot be made; the automated tests of a tunnel use an injected resolver and connector, and the end-to-end tests prove the consent, the view, the mount, the wait and the refusals, not a byte to a real destination (SJ115 to SJ118).
+- **Run on one host only.** The service refuses every address that is not public, so a tunnel to a listener on the same machine cannot be made; the automated tests of a tunnel use an injected resolver and connector, and the end-to-end tests prove the consent, the view, the mount, the wait and the refusals. On one rootless-Docker host at alpha.18, SJ116 to SJ118 passed and SJ115 passed once the jobs' ACL entry was added to the egress bridge (the full documented ACL form is being run). A rootful host and the service's inability to write the bridge root have not been run.
 - **A change reaches the service within a second, and a job's open tunnels close at its next poll**: the controller does not wait for the service to confirm. If the service cannot reach the controller, then once its last answer is 300 seconds old it **closes every open tunnel** and refuses every `CONNECT`.
 - **The byte cap is checked per chunk** as it is copied, so a run cannot carry more than its cap; **the day's limit is counted from reports once a second**, so a run already going can carry past it by what one poll interval allows, and several runs of one member at once can each take what remains. A service that restarts is told what the controller already counted for each lease, so a run's own cap holds across the restart; **the day's total undercounts across it**, because the store keeps the larger figure and the restarted service starts again from zero.
 - **A launch waits for the egress service**: with the overlay but no running service, a job with approved egress is given no container and its lease expires; a job without egress is not delayed.

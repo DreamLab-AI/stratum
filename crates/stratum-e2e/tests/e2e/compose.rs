@@ -3294,6 +3294,18 @@ fn sj112_check_refuses_an_egress_service_that_holds_more() {
 /// owned by that user, and the `workspace` stage must create that directory
 /// with `install -d -o <uid>`. Without it the volume is root-owned and a
 /// non-root process cannot write it (the alpha.18 `egress-run` volume).
+/// Services in the node project's files that this check does not read, each
+/// with its reason: an image this repository does not build.
+const IMAGE_NOT_BUILT_HERE: &[(&str, &str, &str)] = &[(
+    "compose.memory.yml",
+    "ruvector-postgres",
+    "a third-party image; its own volume handling is the vendor's",
+)];
+
+/// Services that run as root, each with its reason. None ship in the node
+/// project's files.
+const ROOT_SERVICES: &[(&str, &str, &str)] = &[];
+
 fn volume_mount_points_missing(
     compose: &str,
     overlays: &[(&str, &str)],
@@ -3322,11 +3334,35 @@ fn volume_mount_points_missing(
                 .target
                 .clone()
                 .or_else(|| inherited.and_then(|b| b.target.clone()));
+            // A service is skipped only on this list, with its reason; any
+            // other service without a build target or without a `user:` is a
+            // problem, so a new service cannot go unchecked by default.
             let (Some(user), Some(target)) = (user, target) else {
-                continue; // no build target here: not an image of this repository
+                let reason = IMAGE_NOT_BUILT_HERE
+                    .iter()
+                    .find(|(f, n, _)| f == &file && n == name)
+                    .map(|(_, _, reason)| *reason);
+                if reason.is_none() {
+                    problems.push(format!(
+                        "{file}: {name} has no build target or no `user:` and is not on the allowlist"
+                    ));
+                }
+                continue;
             };
             let uid = user.split(':').next().unwrap_or_default();
-            if uid.is_empty() || uid == "0" || uid == "root" {
+            if uid.is_empty() {
+                problems.push(format!("{file}: {name} has an empty user"));
+                continue;
+            }
+            if uid == "0" || uid == "root" {
+                if !ROOT_SERVICES
+                    .iter()
+                    .any(|(f, n, _)| f == &file && n == name)
+                {
+                    problems.push(format!(
+                        "{file}: {name} runs as root and is not on the allowlist"
+                    ));
+                }
                 continue;
             }
             for mount in svc.mounts.iter().filter(|m| m.kind == Kind::Volume) {
@@ -3376,16 +3412,25 @@ fn volume_mount_points_missing(
 /// in the image of each service that mounts it, owned by that service's user.
 #[test]
 fn every_named_volume_of_a_non_root_service_has_its_mount_point_in_the_image() {
+    // Every `compose.*.yml` beside compose.yml, so a new overlay is read.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read deploy/")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("compose.") && name.ends_with("yml"))
+        .filter(|name| name != "compose.yml")
+        .collect();
+    names.sort();
+    assert!(names.len() >= 3, "overlays found: {names:?}");
+    let texts: Vec<String> = names.iter().map(|name| deploy_file(name)).collect();
+    let overlays: Vec<(&str, &str)> = names
+        .iter()
+        .map(String::as_str)
+        .zip(texts.iter().map(String::as_str))
+        .collect();
     let problems = volume_mount_points_missing(
         &deploy_file("compose.yml"),
-        &[
-            ("compose.egress.yml", &deploy_file("compose.egress.yml")),
-            (
-                "compose.federation.yml",
-                &deploy_file("compose.federation.yml"),
-            ),
-            ("compose.memory.yml", &deploy_file("compose.memory.yml")),
-        ],
+        &overlays,
         &deploy_file("Dockerfile"),
     );
     assert!(
@@ -3408,14 +3453,30 @@ fn volume_mount_point_check_refuses_a_missing_or_wrongly_owned_directory() {
     assert!(clean.is_empty(), "{clean:?}");
     let copy = "COPY --from=workspace --chown=65532:65532 /vol/egress-run /run/egress\n";
     assert_eq!(dockerfile.matches(copy).count(), 2, "node and egress-jobs");
-    // Gone from both stages, from the node alone, or owned by root.
-    assert_refused(
-        &run(&dockerfile.replace(copy, "")),
-        "egress-run at /run/egress",
+    // Gone from both stages; from the node stage alone (the alpha.18 fault,
+    // where the overlay's `node` takes its `user:` and target from
+    // compose.yml); from the egress-jobs stage alone; or owned by root.
+    let both = run(&dockerfile.replace(copy, ""));
+    assert_refused(&both, "node mounts volume egress-run at /run/egress");
+    assert_refused(&both, "egress-jobs mounts volume egress-run at /run/egress");
+    // The egress-jobs stage precedes the node stage: the last copy is the node's.
+    let at = dockerfile.rfind(copy).expect("the node's copy");
+    let mut node_only = dockerfile.clone();
+    node_only.replace_range(at..at + copy.len(), "");
+    let problems = run(&node_only);
+    assert_refused(&problems, "node mounts volume egress-run at /run/egress");
+    assert!(
+        !problems.iter().any(|p| p.contains("egress-jobs mounts")),
+        "{problems:?}"
     );
+    let problems = run(&dockerfile.replacen(copy, "", 1));
     assert_refused(
-        &run(&dockerfile.replacen(copy, "", 1)),
-        "egress-run at /run/egress",
+        &problems,
+        "egress-jobs mounts volume egress-run at /run/egress",
+    );
+    assert!(
+        !problems.iter().any(|p| p.contains("node mounts")),
+        "{problems:?}"
     );
     assert_refused(
         &run(&dockerfile.replace(copy, "COPY --from=workspace /vol/egress-run /run/egress\n")),
@@ -3426,4 +3487,20 @@ fn volume_mount_point_check_refuses_a_missing_or_wrongly_owned_directory() {
         &run(&dockerfile.replace(" /vol/egress-run\n", "\n")),
         "does not `install -d -o 65532`",
     );
+}
+
+/// A service that has a build target but no `user:`, or that runs as root, or
+/// that is new and unlisted, is a problem, not a skip.
+#[test]
+fn volume_mount_point_check_does_not_skip_a_service_silently() {
+    let compose = deploy_file("compose.yml");
+    let dockerfile = deploy_file("Dockerfile");
+    let overlay = "services:\n  fresh:\n    image: example/fresh:1\n    volumes:\n      - data:/data\nvolumes:\n  data:\n";
+    let problems =
+        volume_mount_points_missing(&compose, &[("compose.fresh.yml", overlay)], &dockerfile);
+    assert_refused(&problems, "fresh has no build target or no `user:`");
+    let rooted = "services:\n  fresh:\n    user: \"0:0\"\n    build:\n      target: node\n    volumes:\n      - data:/data\nvolumes:\n  data:\n";
+    let problems =
+        volume_mount_points_missing(&compose, &[("compose.fresh.yml", rooted)], &dockerfile);
+    assert_refused(&problems, "fresh runs as root and is not on the allowlist");
 }
