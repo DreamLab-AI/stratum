@@ -25,6 +25,8 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 - **Isolated jobs.** Approved container images run on a separate rootless Docker daemon with no network. Each installation gets its own key, held by the node's signer.
 - **One way out.** A job reaches a pod only through a socket opened for that run, and only the pod of the member who installed it.
 - **On your schedule.** Run an application on a calendar you choose, written as a cron line. After downtime a run is made up once, not in a burst, and an application that must never run late can say so. [Guide](docs/scheduled-jobs.md)
+- **Secrets that stay out of the image.** A member gives an application a secret with `stratum app secret set`. The node's signer holds it on its own volume and releases it once per run to the job over its lease socket: never in the environment or the image, and never in the audit log. A restore onto a fresh node leaves secrets marked `missing` rather than guessing. [Guide](docs/scheduled-jobs.md#secrets)
+- **Egress you approve, name by name.** Off by default. A job reaches an external destination only when four things hold: the manifest declares it, the administrator approves it for that application, the node's switch is on, and the member consents to the exact terms by hash. A separate service makes the connection. It refuses private, loopback, link-local, metadata and translated address forms, including a listed name that answers with one, and counts bytes per run and per day. [Guide](docs/scheduled-jobs.md#approved-egress)
 - **A fair share.** One run per installation at a time and a cap on each member's concurrent jobs, so nobody's work crowds out anyone else's.
 
 ### AI coding workspaces
@@ -32,7 +34,7 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 - **A private, persistent workspace.** `stratum attach` opens your own `tmux` session in your own container: read-only root, no network interface, your files on a fixed-size slot.
 - **Four harnesses, ready to use.** `claude`, `codex`, `agy` and `opencode` in a default tab layout, with logins that persist. [Workspace defaults](docs/workspace-defaults.md)
 - **One profile, every harness.** A single TOML document declares the MCP servers, hooks, settings and instructions a workspace gets, and is written into each harness on attach.
-- **Tools without the secrets.** The MCP hub runs servers on the host and serves them over Unix sockets, so credentials never enter a workspace.
+- **Tools without the secrets.** The MCP hub runs servers on the host and serves them over Unix sockets, so credentials never enter a workspace. No shipped registry entry names a host outside the node.
 - **Models on a budget.** The model gateway keeps API keys on the host, gives each member their own routes, asks consent for remote ones and meters tokens or cost per member.
 - **Your projects, mounted.** The operator can mount named host directories into one member's workspace, read-only or read-write, and a mount that is withdrawn is gone at the next start. [Guide](docs/project-mounts.md)
 - **Memory of your own.** A per-member memory server with its own database, plus governed access to an operator's shared memory.
@@ -47,10 +49,11 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 ### Operations you can account for
 
 - **Encrypted backups.** Store, configuration and pods are encrypted with `age`; signer keys go only to post-quantum hybrid recipients. Restore runs offline and is verified before the node starts.
-- **A hash-chained audit trail** of every administrative change.
+- **A hash-chained audit trail** of every administrative change. Secret releases and egress use (bytes and refusals per run and destination) are recorded as well, never a value or any content.
 - **Signed exports you can check offline.** The `stratum-rvf` sidecar (a separate Cargo workspace, off by default) seals records into a signed RVF store with a separate pin record and refuses a changed, truncated, rolled-back or re-signed copy; it can also serve both over a local MCP socket. No node or network needed. [Guide](docs/rvf-exports.md)
 - **Suspension that takes effect at once.** Suspending a member stops their jobs and closes their sessions.
 - **Stewards who can invite.** Members the administrator names may invite new keys while the node has room, and hold no other power. [Guide](deploy/README.md#naming-a-steward)
+- **One gateway and one hub per node.** A second copy refuses to start instead of taking over the first one's sockets, and a workspace whose mount source is missing is refused with a plain message.
 - **Several nodes on one host.** Each node has one instance file, and `stratum-instance` refuses to start two that would share a port, project name or directory. [Guide](deploy/host/README.md#several-nodes-on-one-host-stratum-instance)
 
 ## How it works
@@ -73,15 +76,17 @@ Members control their pod permissions and can export their data. The operator ca
 
 The operator has root on the host and can read data stored there. Members who need confidentiality from the operator should encrypt that data on their own devices. Backups hold every pod; workspaces are scratch storage and are left out.
 
-Three limits of the current release are worth knowing:
+Five limits of the current release are worth knowing:
 
 - The MCP hub is shared by the whole node and suits a node with one operator. It authenticates callers by socket owner and file mode.
 - A job granted a member's workspace slot can read harness logins stored in it, unless the operator keeps them outside the slot (`--workspace-auth-root`).
 - Federation payloads are encrypted on a classical curve inside the hybrid TLS link, so federation is designed to carry no secrets or private member content.
+- The operator can read every application secret, since they hold root. A compromised controller cannot read a stored secret, but it can plant or replace one and can have one released to a job it chooses. An application given a secret can send it anywhere it can reach, so rotate the credential if you doubt the application. [Details](docs/scheduled-jobs.md#secrets)
+- Egress limits the names a job can ask for, not what answers to them, and a job that can reach a destination can send it anything it can read, secrets included. A compromised controller can allow any destination for a run. The operator sees the metadata of the traffic. [Details](docs/scheduled-jobs.md#approved-egress)
 
 ## Maturity
 
-Stratum is alpha software. The core has passed acceptance runs on real hosts, with the records in this repository: install, membership and pods, isolated jobs and grants, workspace slots, interactive workspaces, backup and restore, and federation between two nodes. Memory grants between nodes and calendar schedules have been run on real hosts with a few cases outstanding. Newer parts, including the model gateway, the MCP hub, the workspace profile, the web front page, browser origins, stewards and project mounts, pass their automated tests and are at different stages of host verification.
+Stratum is alpha software. The core has passed acceptance runs on real hosts, with the records in this repository: install, membership and pods, isolated jobs and grants, workspace slots, interactive workspaces, backup and restore, and federation between two nodes. Memory grants between nodes and calendar schedules have been run on real hosts with a few cases outstanding. A second node run at `0.1.0-alpha.17` exercised the memory server, the egress proxy, the model gateway (against a stand-in model, with no harness) and parts of the profile, skills and recorder. Its two failures, a second gateway taking over the first one's sockets and a refusal that gave no reason, were fixed afterwards and have not been run again. Newer parts, including secrets and approved egress for jobs (released in `0.1.0-alpha.18`), the MCP hub, the web front page, browser origins, stewards and project mounts, pass their automated tests and are at different stages of host verification. Nothing has yet sent a byte through approved egress or released a secret to a job on a real host.
 
 The [roadmap](docs/design/roadmap.md) gives the state of every feature, the [contracts](docs/expectations/) say what each must do, and the [evidence](docs/evidence/) holds the host-run records.
 
