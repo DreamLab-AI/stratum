@@ -399,7 +399,9 @@ So the largest value that passes the signer's request bound is about **9,700 byt
 
 # Step 4f, slice 3: approved egress for jobs
 
-Written before the code. "Checked by" names the layer first; the test names are filled in as the tests are written and the last section lists any that never were. **unit** names the crate; **store** is an acceptance test of `stratum-store`; **e2e** runs the real binaries; **egress** is a test of the egress service's library with an injected resolver and connector (see [the test seam](#the-test-seam)); **host** needs the target host and is **not claimed**.
+**Status: built, not released, not run on a host.** The contract was written before the code; the cases below name the tests that check them, each of which exists (every backticked test name in this slice was looked up in the tree). SJ115 to SJ118 are host cases and are **not claimed**: the real service refuses every non-public address, so no automated test sends a byte through a tunnel to a real destination (SJ116, SJ117), and the bridge's ownership and ACLs, the firewall and DNS rebinding with a real resolver have not been run (SJ115, SJ118). What the automated tests do prove is stated at [the test seam](#the-test-seam).
+
+"Checked by" names the layer first. **unit** names the crate; **store** is an acceptance test of `stratum-store`; **e2e** runs the real binaries; **egress** is a test of the egress service's library with an injected resolver and connector (see [the test seam](#the-test-seam)); **host** needs the target host and is **not claimed**.
 
 ## Scope
 
@@ -531,3 +533,70 @@ The enforcement point is the egress service, never the job; **the controller is 
 - **The wire.** `Manifest` gains `egress`; `ApproveApplicationRequest` gains `egress_approval`; `ApplicationView` gains `egress_approval`; `CreateInstallationResponse` gains `egress`; `ConsentRequest` gains `egress_terms_sha256`; `ErrorCode::ALL` gains `terms_changed`; the runner's `CreateRequest` gains `egress`, which a runner older than this slice refuses. Each is absent when empty, so a body without egress serialises as before.
 - **The runner** takes `--egress-bridge` (or `STRATUM_EGRESS_BRIDGE`); **the controller** takes `--egress-socket-dir` (or `STRATUM_EGRESS_SOCKET_DIR`); the probe takes `--egress-dir` and a step `egress`; the fake engine mounts `/run/stratum-egress` as `--egress-dir`.
 - **Guided setup** may not set the three new configuration fields.
+
+## Mutation checks
+
+Each of these was made by hand in the source, the test named run and seen to fail, and the source restored (`git status` empty afterwards). The script is `4f-egress-mutate.py`, in the run directory of the build; each row's log is kept beside it. A row that says a mutation was not noticed at first says what was changed in the test, not in the claim.
+
+| # | The check removed | Noticed by |
+|---|---|---|
+| M01 | node-core: a wildcard passes the host grammar | `sj80_refusals_name_their_rule_and_member` |
+| M02 | node-core: an IP literal passes the host grammar | `sj80_refusals_name_their_rule_and_member`, `sj80_the_host_grammar_is_exact` |
+| M03 | manifest: egress.lan is not refused as such | `sj80_refusals_name_their_rule_and_member` |
+| M04 | node-core: the node's switch is not part of what is offered | `sj85_what_is_in_force_is_never_wider_than_any_one_of_the_four` |
+| M05 | node-core: the approval is not part of what is offered | `sj85_what_is_in_force_is_never_wider_than_any_one_of_the_four` |
+| M06 | node-core: the consent does not narrow what is in force | `sj85_what_is_in_force_is_never_wider_than_any_one_of_the_four` |
+| M07 | store: the member's hash is not compared | `sj87_a_consent_without_the_hash_or_with_another_is_refused_and_commits_nothing` |
+| M08 | store: a mismatch is not refused | `sj87_a_consent_without_the_hash_or_with_another_is_refused_and_commits_nothing` |
+| M09 | store: a report may lower a counter | `sj104_a_report_only_grows_and_names_only_leases_that_exist` |
+| M10 | store: usage is taken for a lease of an installation that did not consent | `sj92_an_installation_that_consented_to_nothing_has_no_listed_lease` |
+| M11 | store: no bound on the rows of one lease | `sj104_one_lease_cannot_hold_more_rows_than_the_bounds` |
+| M12 | store: audit records for a lease that is still running | `sj105_the_audit_records_are_written_once_when_the_lease_has_ended` |
+| M13 | store: an audited row is audited again | `sj105_the_audit_records_are_written_once_when_the_lease_has_ended` |
+| M14 | store: a suspended member's lease is listed | `sj92_the_rows_of_the_member_the_installation_and_the_application_are_asked_too` |
+| M15 | store: a withdrawn installation's lease is listed | `sj92_the_rows_of_the_member_the_installation_and_the_application_are_asked_too` |
+| M16 | store: a disabled application's lease is listed | `sj92_the_rows_of_the_member_the_installation_and_the_application_are_asked_too` |
+| M17 | store: the approval read is not the current one | `sj92_only_a_current_lease_of_an_active_member_with_a_consent_is_listed` |
+| M18 | controller: the node offers egress with no service to enforce it | `a_node_without_a_service_offers_nothing`, `sj85_the_view_is_the_intersection_of_the_four` |
+| M19 | controller: the proxy's directory is not kept apart from the egress one | `sj91_an_egress_directory_beside_a_private_or_the_proxy_directory_refuses_the_start` |
+| M20 | controller: a launch does not wait for the egress service | `sj94_without_a_service_the_lease_expires_and_without_egress_nothing_waits` |
+| M21 | controller: a stale poll still holds a lease | `sj96_the_newest_service_wins_and_a_stale_one_holds_nothing` |
+| M22 | controller: a replaced service is not refused | `sj96_the_newest_service_wins_and_a_stale_one_holds_nothing` |
+| M23 | controller: the day's remainder is not in the cap | `sj93_the_byte_cap_is_the_smallest_of_the_three_and_the_days_remainder` |
+| M24 | controller: terms_changed is not 409 | `sj87_sj88_sj89_the_consent_binds_what_the_node_computes` |
+| M25 | controller: the consent is not narrowing the view | `sj85_the_view_is_the_intersection_of_the_four` |
+| M26 | runner: a create with egress is served without a bridge | `sj95_a_create_with_egress_is_refused_by_a_runner_without_a_bridge` |
+| M27 | runner: the source is not under the runner's own bridge | `sj95_a_create_with_egress_mounts_the_leases_egress_directory_read_only` |
+| M28 | runner: the egress bridge may hold the lease bridge | `sj95_the_egress_bridge_is_absolute_and_apart_from_the_lease_bridge` |
+| M29 | service: no allowlist | `sj98_a_tunnel_is_made_only_to_an_exact_host_and_port` |
+| M30 | service: one non-public address among public ones is dropped, not refused | `sj99_one_address_that_is_not_public_refuses_the_whole_answer` |
+| M31 | service: no rate limit | `sj100_thirty_connects_in_a_minute_and_the_thirty_first_is_refused_whether_or_not_it_would_open` |
+| M32 | service: no per-lease tunnel limit | `sj100_a_lease_may_have_four_tunnels_open_and_no_fifth` |
+| M33 | service: no per-node tunnel limit | `sj100_the_node_may_have_thirty_two_tunnels_and_no_thirty_third` |
+| M34 | service: the byte cap is not enforced while copying | `sj100_the_byte_cap_counts_both_directions_and_every_tunnel_together` |
+| M35 | service: no idle limit | `sj100_an_idle_tunnel_is_closed_after_sixty_seconds_and_a_busy_one_is_not` |
+| M36 | service: a tunnel outlives the lease's deadline | `sj100_no_tunnel_outlives_the_lease_deadline_and_none_opens_after_it` |
+| M37 | service: a narrowed lease keeps its tunnel to a dropped destination | `sj101_a_lease_whose_list_narrows_has_only_the_tunnels_to_the_dropped_destination_closed` |
+| M38 | service: a lease that leaves the view keeps its tunnels | `sj101_a_lease_that_leaves_the_view_has_its_tunnels_closed` |
+| M39 | service: a stale view is served | `sj101_after_three_hundred_seconds_without_a_view_every_connect_is_refused` |
+| M40 | service: a lease past its deadline opens a tunnel | `sj100_no_tunnel_outlives_the_lease_deadline_and_none_opens_after_it` |
+| M41 | service: a lease at its cap opens a tunnel | `sj100_a_cap_of_zero_stops_every_tunnel` |
+| M42 | service: a restarted service forgets what the lease carried | `the_cap_holds_across_a_restart_because_the_view_says_what_was_carried` |
+| M43 | client: the node's hash is not checked against the terms it sent | `sj90_terms_the_client_cannot_verify_are_refused_before_anything_is_written` |
+| M44 | client: a destination the manifest does not declare is shown | `sj90_terms_the_client_cannot_verify_are_refused_before_anything_is_written` |
+| M45 | client: secret names other than the manifest's are shown | `sj90_terms_the_client_cannot_verify_are_refused_before_anything_is_written` |
+| M46 | client: the consent does not carry the client's hash | `sj90_the_client_prints_the_terms_and_consents_to_the_hash_it_computed` |
+| M47 | sdk: a host that could end the request line is sent | `sj114_a_host_that_could_break_the_request_is_refused_before_anything_is_sent` |
+| M48 | store: the approval is not the administrator's | `sj84_the_approval_is_the_administrators_audited_and_replayed` |
+| M49 | service: the name is resolved before the allowlist is asked | `sj98_a_lease_not_in_the_view_gets_nothing`, `sj98_a_tunnel_is_made_only_to_an_exact_host_and_port` |
+
+What the first run found, and what was done:
+
+- **M14, M15, M16 were not noticed.** The store's own transitions (suspend, withdraw, disable) revoke a lease before they change the row the view asks about, so no test that used them could reach the filter. `sj92_the_rows_of_the_member_the_installation_and_the_application_are_asked_too` writes the file directly, as a crash or a restore could leave it, and all three are now noticed (and a fourth, the generation).
+- **M36 was not noticed.** `sj100_no_tunnel_outlives_the_lease_deadline_…` advanced time in one jump, so the tunnel was closed for being idle, not for its deadline. It now advances ten seconds at a time, asserts the tunnel is open at 90 s of 100, and then that it is closed at the deadline.
+- **M01's first pattern did not match** the formatted source; the pattern, not the test, was wrong.
+- **A check that nothing could fail was deleted, not tested.** `admit` also refused an IP literal; a destination is a DNS name by construction (`EgressDestination::new` refuses a literal, and so does the manifest), so no literal can be in a lease's set, and the line was removed.
+- **A real defect the end-to-end test found before any mutation**: the controller answered a consent whose terms had moved as **500** `internal`, because `InstallationError::TermsChanged` had no arm in the controller's error map (M24 is the mutation of that arm). `sj87_sj88_sj89_…` found it.
+- **Another found by a controller wiring test**: a refused egress directory inside the proxy's mount left an empty directory in it; the start now removes a directory it made.
+
+Not mutated: the secret-name and manifest grammar shared with slice 2; the published `verify_request`; the compose checker's own rows other than those in `sj112_check_refuses_an_egress_service_that_holds_more`.
