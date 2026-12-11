@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.17 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.18 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 

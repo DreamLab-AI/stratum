@@ -2347,7 +2347,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stratum-controller"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "age",
  "anyhow",
@@ -2384,13 +2384,16 @@ dependencies = [
 
 [[package]]
 name = "stratum-egress"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
  "rustix",
  "serde",
  "serde_json",
+ "stratum-node-core",
+ "stratum-work-wire",
+ "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
@@ -2399,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-federation"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "base64",
@@ -2420,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-gate"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -2440,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-memory"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2455,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-config"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8530da6ea9dd5d12f6c5d8778c145e1b6f70bd8548808f33cc92566a5b415f8"
+checksum = "a86b6816939c0cba78d01157f674cde89d61a8aed3e5933568b0255ca2ff343e"
 dependencies = [
  "bech32",
  "k256",
@@ -2471,9 +2474,9 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-core"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "279f728891ab7ea87e2d8f22ca59d013a0e9f11553542d7471fb0e068107265e"
+checksum = "637d17424750d75a641b0693d16a8df5554ee5d9074c539c6ed332c1c18a1e6d"
 dependencies = [
  "base64",
  "bech32",
@@ -2488,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-sdk"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "hex",
  "serde",
@@ -2503,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-pod-launch"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "clap",
  "rustix",
@@ -2515,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-pod-proxy"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "clap",
  "rustix",
@@ -2530,11 +2533,12 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
 name = "stratum-report"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2549,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-runner"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -2572,12 +2576,13 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zeroize",
 ]
 
 [[package]]
 name = "stratum-signer"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "age",
  "anyhow",
@@ -2607,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-store"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "hex",
  "rusqlite",
@@ -2623,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-work-wire"
-version = "0.1.0-alpha.17"
+version = "0.1.0-alpha.18"
 dependencies = [
  "getrandom 0.3.4",
  "hex",
