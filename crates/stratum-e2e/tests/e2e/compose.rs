@@ -3306,6 +3306,10 @@ const IMAGE_NOT_BUILT_HERE: &[(&str, &str, &str)] = &[(
 /// project's files.
 const ROOT_SERVICES: &[(&str, &str, &str)] = &[];
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass over every service and mount: each check adds a rule to the same loop"
+)]
 fn volume_mount_points_missing(
     compose: &str,
     overlays: &[(&str, &str)],
@@ -3382,15 +3386,28 @@ fn volume_mount_points_missing(
                         && owned
                         && words.contains(&"--from=workspace")
                         && to == Some(mount.target.trim_end_matches('/')))
-                    .then(|| from.unwrap_or_default().to_owned())
+                    .then(|| {
+                        (
+                            from.unwrap_or_default().to_owned(),
+                            words.contains(&"--chmod=0700"),
+                        )
+                    })
                 });
-                let Some(source) = copied else {
+                let Some((source, chmod_0700)) = copied else {
                     problems.push(format!(
                         "{at}: the {target} stage has no `COPY --from=workspace --chown={user} /vol/... {}`",
                         mount.target
                     ));
                     continue;
                 };
+                // A `COPY` of a directory creates the destination with the
+                // default mode (0755), whatever the source's mode, so the
+                // flag is what makes the mount point 0700 in the image.
+                if !chmod_0700 {
+                    problems.push(format!(
+                        "{at}: the {target} stage copies {source} without `--chmod=0700`, so the mount point is mode 0755, not 0700"
+                    ));
+                }
                 let created = stages.get("workspace").into_iter().flatten().any(|line| {
                     let words: Vec<&str> = line.split_whitespace().collect();
                     words.windows(2).any(|w| w == ["-o", uid])
@@ -3451,7 +3468,8 @@ fn volume_mount_point_check_refuses_a_missing_or_wrongly_owned_directory() {
     };
     let clean = run(&dockerfile);
     assert!(clean.is_empty(), "{clean:?}");
-    let copy = "COPY --from=workspace --chown=65532:65532 /vol/egress-run /run/egress\n";
+    let copy =
+        "COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/egress-run /run/egress\n";
     assert_eq!(dockerfile.matches(copy).count(), 2, "node and egress-jobs");
     // Gone from both stages; from the node stage alone (the alpha.18 fault,
     // where the overlay's `node` takes its `user:` and target from
@@ -3479,9 +3497,33 @@ fn volume_mount_point_check_refuses_a_missing_or_wrongly_owned_directory() {
         "{problems:?}"
     );
     assert_refused(
-        &run(&dockerfile.replace(copy, "COPY --from=workspace /vol/egress-run /run/egress\n")),
+        &run(&dockerfile.replace(
+            copy,
+            "COPY --from=workspace --chmod=0700 /vol/egress-run /run/egress\n",
+        )),
         "--chown=65532:65532",
     );
+    // Owned by the right user but left at the default mode: refused, in the
+    // stage that lacks the flag and in no other.
+    let unmoded = "COPY --from=workspace --chown=65532:65532 /vol/egress-run /run/egress\n";
+    let problems = run(&dockerfile.replacen(copy, unmoded, 1));
+    assert_refused(
+        &problems,
+        "egress-jobs mounts volume egress-run at /run/egress: the egress-jobs stage copies /vol/egress-run without `--chmod=0700`",
+    );
+    assert!(
+        !problems.iter().any(|p| p.contains("node mounts")),
+        "{problems:?}"
+    );
+    // The same for every mount point of every stage: stripping the flag from
+    // the whole file is refused once for each mounting service.
+    let stripped = dockerfile.replace(" --chmod=0700", "");
+    let problems = run(&stripped);
+    assert!(
+        problems.iter().all(|p| p.contains("--chmod=0700")),
+        "{problems:?}"
+    );
+    assert_refused(&problems, "node mounts volume state at /var/lib/stratum");
     // Copied, but the workspace stage does not make it.
     assert_refused(
         &run(&dockerfile.replace(" /vol/egress-run\n", "\n")),

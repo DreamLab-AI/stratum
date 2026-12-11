@@ -149,6 +149,14 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
 # mounts a volume carries its mount point in exactly this form. Nothing may
 # be created inside them: restore needs an empty pod data directory and an
 # empty keys directory.
+#
+# The mode set here does not reach the runtime images by itself. A `COPY` of a
+# directory copies its contents and creates the destination with the default
+# mode (0755), whatever the source's mode, so every runtime stage below copies
+# each mount point with `--chmod=0700` as well as `--chown`. Measured at
+# alpha.19, without the flag: every mount point was 0755. `--chmod` on `COPY`
+# needs BuildKit (the `syntax` line above selects the current frontend). An
+# existing volume keeps the mode it was first given.
 RUN install -d -o 65532 -g 65532 -m 0700 \
       /vol/state /vol/run /vol/control /vol/pods /vol/keys /vol/secrets /vol/signer-admin \
       /vol/signer-app /vol/proxy-run /vol/egress-run
@@ -187,7 +195,7 @@ RUN echo "$(cat /pins/solid-pod-rs-server.sha256)  solid-pod-rs-server.crate" | 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS gate
 
 COPY --from=workspace /build/target/release/stratum-gate /usr/local/bin/stratum-gate
-COPY --from=workspace --chown=65532:65532 /vol/run /var/lib/stratum-run
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/run /var/lib/stratum-run
 
 USER 65532:65532
 EXPOSE 7461 7462
@@ -203,8 +211,8 @@ FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57
 
 COPY --from=workspace /build/target/release/stratum-pod-launch /usr/local/bin/stratum-pod-launch
 COPY --from=podserver /out/solid-pod-rs-server /usr/local/bin/solid-pod-rs-server
-COPY --from=workspace --chown=65532:65532 /vol/control /var/lib/stratum-control
-COPY --from=workspace --chown=65532:65532 /vol/pods /var/lib/stratum-pods
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/control /var/lib/stratum-control
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/pods /var/lib/stratum-pods
 
 USER 65532:65532
 
@@ -221,10 +229,10 @@ ENTRYPOINT ["/usr/local/bin/stratum-pod-launch"]
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS signer
 
 COPY --from=workspace /build/target/release/stratum-signer /usr/local/bin/stratum-signer
-COPY --from=workspace --chown=65532:65532 /vol/keys /keys
-COPY --from=workspace --chown=65532:65532 /vol/secrets /secrets
-COPY --from=workspace --chown=65532:65532 /vol/signer-admin /run/signer-admin
-COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/keys /keys
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/secrets /secrets
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/signer-admin /run/signer-admin
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/signer-app /run/signer-app
 
 USER 65532:65532
 
@@ -238,8 +246,8 @@ ENTRYPOINT ["/usr/local/bin/stratum-signer"]
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS pod-proxy
 
 COPY --from=workspace /build/target/release/stratum-pod-proxy /usr/local/bin/stratum-pod-proxy
-COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
-COPY --from=workspace --chown=65532:65532 /vol/proxy-run /run/proxy
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/signer-app /run/signer-app
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/proxy-run /run/proxy
 
 USER 65532:65532
 
@@ -312,7 +320,7 @@ COPY --from=workspace /build/target/release/stratum-egress-jobs /usr/local/bin/s
 # The controller's egress socket directory (compose.egress.yml mounts it
 # read-only here), so whichever container first mounts the new volume gives it
 # this owner.
-COPY --from=workspace --chown=65532:65532 /vol/egress-run /run/egress
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/egress-run /run/egress
 
 USER 65532:65532
 
@@ -337,15 +345,15 @@ FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57
 COPY --from=workspace /build/target/release/stratumd /usr/local/bin/stratumd
 COPY --from=workspace /build/target/release/stratum-signer /usr/local/bin/stratum-signer
 COPY --from=client /out/bin/stratum /usr/local/bin/stratum
-COPY --from=workspace --chown=65532:65532 /vol/state /var/lib/stratum
-COPY --from=workspace --chown=65532:65532 /vol/run /var/lib/stratum-run
-COPY --from=workspace --chown=65532:65532 /vol/control /var/lib/stratum-control
-COPY --from=workspace --chown=65532:65532 /vol/pods /var/lib/stratum-pods
-COPY --from=workspace --chown=65532:65532 /vol/keys /keys
-COPY --from=workspace --chown=65532:65532 /vol/signer-admin /run/signer-admin
-COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
-COPY --from=workspace --chown=65532:65532 /vol/proxy-run /run/proxy
-COPY --from=workspace --chown=65532:65532 /vol/egress-run /run/egress
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/state /var/lib/stratum
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/run /var/lib/stratum-run
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/control /var/lib/stratum-control
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/pods /var/lib/stratum-pods
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/keys /keys
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/signer-admin /run/signer-admin
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/signer-app /run/signer-app
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/proxy-run /run/proxy
+COPY --from=workspace --chown=65532:65532 --chmod=0700 /vol/egress-run /run/egress
 
 USER 65532:65532
 VOLUME ["/var/lib/stratum"]
