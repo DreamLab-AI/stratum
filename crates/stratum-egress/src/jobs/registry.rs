@@ -329,6 +329,27 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             .is_some_and(|(at, fresh)| at.elapsed() <= fresh)
     }
 
+    /// Resolves when the view is stale, missing or closed: at once if it
+    /// already is, else when it next could be, looked at again each time a
+    /// fresh view moves it. Open tunnels end on it, so that "no answer from
+    /// the controller for the view's freshness" closes them, not only
+    /// refuses new ones.
+    pub(crate) async fn view_gone(&self) {
+        loop {
+            let expiry = self
+                .view
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .map(|(at, fresh)| at + fresh);
+            match expiry {
+                Some(expiry) if self.view_is_fresh() => {
+                    tokio::time::sleep_until(expiry + Duration::from_millis(1)).await;
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// The cumulative figures for every lease served, and for those that
     /// left the view within the last ten minutes.
     pub fn usage_reports(&self) -> Vec<UsageReport> {

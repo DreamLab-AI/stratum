@@ -643,6 +643,42 @@ async fn sj101_after_three_hundred_seconds_without_a_view_every_connect_is_refus
     assert_eq!(status, 200);
 }
 
+/// SJ101: a tunnel that is open when the view goes stale is closed within
+/// the view's freshness (300 s) of the last answer, not left to run to its
+/// own limits; a fresh view in between moves the bound.
+#[tokio::test(start_paused = true)]
+async fn sj101_a_tunnel_open_when_the_view_goes_stale_is_closed() {
+    let rig = standard();
+    let (_, mut client) = connect(&rig, 1, "api.example.org:443").await;
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    // Traffic keeps the tunnel off the idle limit; the view is 299 s old.
+    for _ in 0..29 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        client.write_all(b"x").await.unwrap();
+        far.read_exact(&mut [0u8; 1]).await.unwrap();
+    }
+    // A fresh view moves the bound out by its own 300 s.
+    rig.egress.apply_view(&view(vec![item(
+        1,
+        &[("api.example.org", 443)],
+        3600,
+        1 << 20,
+    )]));
+    for _ in 0..29 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        client.write_all(b"x").await.unwrap();
+        far.read_exact(&mut [0u8; 1]).await.unwrap();
+    }
+    // 290 s after the last view: still open. Then past 300 s with no view.
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut rest)).await;
+    assert!(
+        ended.is_ok(),
+        "the tunnel was closed once the view went stale"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn sj101_close_all_refuses_everything_until_the_next_view() {
     let rig = standard();

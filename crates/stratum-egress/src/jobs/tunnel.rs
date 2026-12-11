@@ -57,12 +57,54 @@ pub fn absolute_name(host: &str) -> String {
     }
 }
 
+/// Resolves `host` through `lookup`, which is given the absolute name. The
+/// only path from [`SystemResolver`] to the operating system's resolver, so
+/// that a test can see what name it is given.
+async fn resolve_via<F, Fut>(host: &str, port: u16, lookup: F) -> io::Result<Vec<IpAddr>>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = io::Result<Vec<IpAddr>>>,
+{
+    lookup(absolute_name(host), port).await
+}
+
 impl Resolver for SystemResolver {
     async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
-        Ok(tokio::net::lookup_host((absolute_name(host), port))
-            .await?
-            .map(|addr| addr.ip())
-            .collect())
+        resolve_via(host, port, |name, port| async move {
+            Ok(tokio::net::lookup_host((name, port))
+                .await?
+                .map(|addr| addr.ip())
+                .collect())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_via;
+
+    /// SJ124: whatever name the allowlist matched, the operating system's
+    /// resolver is asked for the absolute one, so the container's search
+    /// list cannot apply.
+    #[tokio::test]
+    async fn sj124_the_resolver_is_given_the_absolute_name() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        for host in ["api.example.org", "api.example.org."] {
+            resolve_via(host, 443, |name, port| {
+                seen.lock().unwrap().push((name, port));
+                async { Ok(Vec::new()) }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("api.example.org.".to_owned(), 443),
+                ("api.example.org.".to_owned(), 443)
+            ]
+        );
     }
 }
 
@@ -287,6 +329,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             _ = both => {}
             _ = slot.kill.wait_for(|killed| *killed) => {}
             () = tokio::time::sleep_until(slot.expires) => {}
+            () = self.view_gone() => {}
         }
     }
 }
