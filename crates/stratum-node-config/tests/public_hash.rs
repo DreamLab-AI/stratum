@@ -22,8 +22,11 @@ fn canonical_text_of_the_defaults_is_pinned() {
         seed_doc().public_config().canonical_text(),
         "schema_version = 1
 backup.age_recipients = []
+egress.external_enabled = false
 federation.egress_enabled = false
 limits.admission_requests_per_minute = 30
+limits.egress_bytes_per_lease = 268435456
+limits.egress_bytes_per_tenant_day = 1073741824
 limits.installations_per_tenant = 16
 limits.job_max_cpus = 4
 limits.job_max_memory_bytes = 4294967296
@@ -96,7 +99,7 @@ fn public_hash_of_the_defaults_is_pinned() {
 }
 
 const PINNED_DEFAULT_HASH: &str =
-    "099032ce72bc9a75d4239e31eb277ce5d7d50b12bd13cfca7d5aafb4204907ea";
+    "012a11b08d4ef959f4a7c4ccd84f735f911ca33dca60dbdd36040a3107197997";
 
 #[test]
 fn secret_reference_is_excluded_from_view_and_hash() {
@@ -155,6 +158,9 @@ fn changing_any_public_field_changes_the_hash() {
         Change::new("limits.installations_per_tenant", 4),
         Change::new("limits.job_min_interval_secs", 3600),
         Change::new("runner.max_concurrent_jobs_per_tenant", 1),
+        Change::new("egress.external_enabled", true),
+        Change::new("limits.egress_bytes_per_lease", 1_048_576),
+        Change::new("limits.egress_bytes_per_tenant_day", 2_097_152),
         Change::new("membership.steward_invitation_ttl_secs", 3600),
         Change::new(
             "membership.stewards",

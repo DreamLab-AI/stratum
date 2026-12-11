@@ -78,6 +78,9 @@ fn step_one_field_set_and_classes() {
             ("limits.installations_per_tenant", ApplyClass::Live),
             ("limits.job_min_interval_secs", ApplyClass::Live),
             ("runner.max_concurrent_jobs_per_tenant", ApplyClass::Live),
+            ("egress.external_enabled", ApplyClass::Live),
+            ("limits.egress_bytes_per_lease", ApplyClass::Live),
+            ("limits.egress_bytes_per_tenant_day", ApplyClass::Live),
         ],
         "field set"
     );
