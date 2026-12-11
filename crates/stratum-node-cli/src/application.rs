@@ -106,6 +106,10 @@ impl Session {
     /// [`CliError::NotConfirmed`], and key, transport, protocol and server
     /// errors (`invalid` naming the failed rule, `image_absent`,
     /// `image_has_volumes`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one command: read the manifest, print what it declares, ask, send and check the answer"
+    )]
     pub fn application_add(
         &self,
         manifest_file: &Path,
@@ -145,24 +149,64 @@ impl Session {
             self.output()
                 .line(&format!("  {}  {}", container.path, modes.join(", ")))?;
         }
-        if let Some(egress) = &shown.egress {
-            self.output().line("egress it declares (external):")?;
-            for destination in &egress.external {
-                self.output()
-                    .line(&format!("  {}", sanitize(&destination.to_string())))?;
+        let declared = shown.egress.as_ref();
+        let wanted = [
+            (
+                approval.external,
+                "external",
+                "--approve-egress external",
+                declared.is_some_and(|e| !e.external.is_empty()),
+            ),
+            (
+                approval.lan,
+                "LAN",
+                "--approve-egress lan",
+                declared.is_some_and(|e| !e.lan.is_empty()),
+            ),
+            (
+                approval.actuation,
+                "actuation",
+                "--approve-egress actuation",
+                declared.is_some_and(|e| e.actuates),
+            ),
+        ];
+        for (asked, class, flag, declares) in wanted {
+            if asked && !declares {
+                return Err(CliError::Usage(format!(
+                    "{flag}: the manifest declares no {class} egress"
+                )));
             }
-            self.output().line(if approval.external {
-                "you are approving this list: members may consent to it, and their jobs can \
-                 then send whatever they can read, secrets included, to these destinations"
-            } else {
+        }
+        if let Some(egress) = declared {
+            if !egress.external.is_empty() {
+                self.output().line("egress it declares (external):")?;
+                for destination in &egress.external {
+                    self.output()
+                        .line(&format!("  {}", sanitize(&destination.to_string())))?;
+                }
+            }
+            if !egress.lan.is_empty() {
+                self.output().line("egress it declares (LAN):")?;
+                for destination in &egress.lan {
+                    self.output()
+                        .line(&format!("  {}", sanitize(&destination.to_string())))?;
+                }
+            }
+            if egress.actuates {
+                self.output().line(
+                    "it says it ACTS on something outside the node (it switches a device or \
+                     sends a message): it is offered no egress at all unless you approve actuation \
+                     as well, and `--approve-egress actuation` is that approval",
+                )?;
+            }
+            self.output().line(if approval.is_off() {
                 "not approved for egress: members' jobs reach nothing outside the node until \
-                 `stratum application egress <application> --external on`"
+                 `stratum application egress <application> --external on` (or --lan, --actuation)"
+            } else {
+                "you are approving what is marked above: members may consent to it, and their \
+                 jobs can then send whatever they can read, secrets included, to those \
+                 destinations"
             })?;
-        } else if approval.external {
-            return Err(CliError::Usage(
-                "--approve-egress external: the manifest declares no egress.external list"
-                    .to_owned(),
-            ));
         }
         if !self.confirmed(
             &format!(
@@ -179,7 +223,7 @@ impl Session {
             node: ready.node_did,
             operation_id: operation.clone(),
             manifest,
-            egress_approval: approval.external.then_some(approval),
+            egress_approval: (!approval.is_off()).then_some(approval),
         })?;
         let (answer, raw): (ApproveApplicationResponse, Json) =
             client.post(APPLICATIONS, &body, Some(&key))?.into_json()?;
@@ -225,14 +269,13 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
-        let question = if approval.external {
-            format!(
-                "approve external egress for application {application}? Members may then \
-                 consent to the destinations its manifest declares"
-            )
-        } else {
-            format!("withdraw the approval of external egress for application {application}?")
-        };
+        let question = format!(
+            "set the egress approval of application {application} to {}? Members may then \
+             consent to the destinations its manifest declares for each class that is on; an \
+             installation consented earlier keeps what it consented to until its member consents \
+             again",
+            approval_text(approval)
+        );
         if !self.confirmed(&question, confirmation)? {
             return Err(CliError::NotConfirmed);
         }
@@ -241,15 +284,17 @@ impl Session {
             node: ready.node_did,
             operation_id: operation.clone(),
             external: approval.external,
+            lan: approval.lan,
+            actuation: approval.actuation,
         })?;
         let path = format!("{APPLICATIONS}/{application}/egress");
         let (answer, _raw): (ApplicationEgressResponse, Json) =
             client.post(&path, &body, Some(&key))?.into_json()?;
         if answer.egress_approval != approval {
             return Err(CliError::Refused(format!(
-                "the node reports external egress for application {application} as {}, not {}",
-                onoff(answer.egress_approval),
-                onoff(approval)
+                "the node reports egress for application {application} as {}, not {}",
+                approval_text(answer.egress_approval),
+                approval_text(approval)
             )));
         }
         self.output().json(&json!({
@@ -258,8 +303,8 @@ impl Session {
             "egress_approval": answer.egress_approval,
         }))?;
         self.output().line(&format!(
-            "application {application}: external egress {}",
-            onoff(answer.egress_approval)
+            "application {application}: egress {}",
+            approval_text(answer.egress_approval)
         ))?;
         Ok(exit::OK)
     }
@@ -282,7 +327,7 @@ impl Session {
         }
         for view in &list.applications {
             let egress = if view.manifest.egress.is_some() {
-                format!("  external egress {}", onoff(view.egress_approval))
+                format!("  egress {}", approval_text(view.egress_approval))
             } else {
                 String::new()
             };
@@ -383,12 +428,15 @@ impl Session {
     }
 }
 
-fn onoff(approval: EgressApproval) -> &'static str {
-    if approval.external {
-        "on"
-    } else {
-        "off"
-    }
+/// An approval in words: each class and whether it is on.
+fn approval_text(approval: EgressApproval) -> String {
+    let word = |on: bool| if on { "on" } else { "off" };
+    format!(
+        "external {}, LAN {}, actuation {}",
+        word(approval.external),
+        word(approval.lan),
+        word(approval.actuation)
+    )
 }
 
 /// Reads a manifest file: a regular file of at most 256 KiB.

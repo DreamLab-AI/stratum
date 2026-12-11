@@ -22,7 +22,10 @@ fn canonical_text_of_the_defaults_is_pinned() {
         seed_doc().public_config().canonical_text(),
         "schema_version = 1
 backup.age_recipients = []
+egress.actuation_enabled = false
 egress.external_enabled = false
+egress.lan_cidrs = []
+egress.lan_enabled = false
 federation.egress_enabled = false
 limits.admission_requests_per_minute = 30
 limits.egress_bytes_per_lease = 268435456
@@ -99,7 +102,7 @@ fn public_hash_of_the_defaults_is_pinned() {
 }
 
 const PINNED_DEFAULT_HASH: &str =
-    "012a11b08d4ef959f4a7c4ccd84f735f911ca33dca60dbdd36040a3107197997";
+    "f387686230592ad0d3f8055111654b71f9bfdd8066739426410de2b3dc27a5c1";
 
 #[test]
 fn secret_reference_is_excluded_from_view_and_hash() {
@@ -159,6 +162,12 @@ fn changing_any_public_field_changes_the_hash() {
         Change::new("limits.job_min_interval_secs", 3600),
         Change::new("runner.max_concurrent_jobs_per_tenant", 1),
         Change::new("egress.external_enabled", true),
+        Change::new("egress.lan_enabled", true),
+        Change::new("egress.actuation_enabled", true),
+        Change::new(
+            "egress.lan_cidrs",
+            Value::from(vec!["192.168.10.0/24".to_owned()]),
+        ),
         Change::new("limits.egress_bytes_per_lease", 1_048_576),
         Change::new("limits.egress_bytes_per_tenant_day", 2_097_152),
         Change::new("membership.steward_invitation_ttl_secs", 3600),

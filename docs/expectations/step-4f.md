@@ -8,7 +8,7 @@ Revision 2 (9 December 2026) follows a review of the build ([what changed](#revi
 
 **Slice 1 is built and released in `0.1.0-alpha.13`, and three of its five host cases have been run** ([host run](../evidence/step-4/step-4f-slice-1-host-run.md)). The only figures for delay and audit growth are the ones measured there.
 
-Step 4f has four slices. This contract, down to the line below the rule, covers the first. Secrets (slice 2) have [their own contract below it](#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease), released in `0.1.0-alpha.18` and not run on a host. External egress (slice 3) has [its own contract](#step-4f-slice-3-approved-egress-for-jobs), released in `0.1.0-alpha.18` and not run on a host. LAN egress, time zones and the rest (slice 4) are not built, and nothing here is evidence for them.
+Step 4f has four slices. This contract, down to the line below the rule, covers the first. Secrets (slice 2) have [their own contract below it](#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease), released in `0.1.0-alpha.18` and not run on a host. External egress (slice 3) has [its own contract](#step-4f-slice-3-approved-egress-for-jobs), released in `0.1.0-alpha.18` and not run on a host. The LAN class, re-consent, the server-name check and the actuation class (slice 4b) have [their own contract](#step-4f-slice-4b-the-lan-class-re-consent-the-server-name-check-and-the-actuation-class), built and not released; time zones (slice 4a) have [theirs](step-4f-zones.md). The job's gateway socket is left out, with the reason given there. Nothing in the contracts above is evidence for slice 4.
 
 How each case is checked:
 
@@ -665,3 +665,305 @@ Made by `4f-egress-mutate-r2.py` in the same way (the source restored; `git stat
 
 | R38 | service: an open tunnel is not closed when the view goes stale | `sj101_a_tunnel_open_when_the_view_goes_stale_is_closed` |
 | R39 | service: the resolver is given the bare name | `sj124_the_resolver_is_given_the_absolute_name` |
+
+---
+
+# Step 4f, slice 4b: the LAN class, re-consent, the server-name check and the actuation class
+
+**Status: built, not released, not run on a host.** This is the egress half of the last slice of [Step 4f](../design/roadmap.md); the other half, IANA time zones, is [its own contract](step-4f-zones.md) (SJ200 to SJ211) and its own pull request, because it changes no consent text. The contract was written before the code; every case below names the tests that check it, and each exists. SJ170 to SJ174 are host cases and are **not claimed**. **Left out, with the reason:** the job's gateway socket (see [Where this differs](#where-slice-4b-differs-from-the-design)).
+
+The ids are SJ127 to SJ162, SJ170 to SJ174; **SJ144, SJ159 and SJ163 to SJ169 are not used** (the numbers were reserved while the cases were written and nothing was put under them).
+
+"Checked by" names the layer first. **unit** names the crate; **store** is an acceptance test of `stratum-store`; **controller** is a test of the controller (its own unit tests, or the integration tests of one controller); **egress** is a test of the egress service's library with an injected resolver and connector (the seam of slice 3 is unchanged: no flag, variable or feature turns classification off); **client** is a test of `stratum-node-cli` against its stand-in gate; **e2e** runs the real binaries; **host** needs the target host and is **not claimed**.
+
+## Scope
+
+Slice 4b adds four things to approved egress, and changes what the member consents to, once, for all four:
+
+1. **The LAN class.** A manifest may declare `egress.lan`: up to eight destinations, each a DNS name or an IP literal. The administrator approves the class per application (`--lan`), the node switches it on (`egress.lan_enabled`, off) and holds it to ranges the operator wrote (`egress.lan_cidrs`, empty), and the member consents. An address is LAN only if it lies in one of those ranges **and** in none of the addresses no class may reach.
+2. **Re-consent.** When what the node offers widens after a member consented, nothing is added to that installation; the member's view says so and `stratum app egress-consent` shows the terms, recomputes their hash and consents to them.
+3. **The server-name check.** The first bytes of an external tunnel must be a TLS `ClientHello` whose server name is the destination's host.
+4. **The actuation class.** A manifest may say `egress.actuates`; it then needs its own approval (`--actuation`), its own node switch (`egress.actuation_enabled`, off) and its own line in the consent, and without all three it is offered **no** destination at all.
+
+**The terms are version 2.** The version line is `stratum-egress-terms/v2`, the canonical text gains `lan:` lines and an `actuates:true` line, and the statement the member is shown is new (and hashed, as in slice 3). An installation consented under version 1 keeps exactly what it consented to (SJ139): its stored hash is the version 1 hash and its in-force set is unchanged. An older client cannot consent to version 2 terms: its hash differs from the node's and the node answers `terms_changed` (exit 67).
+
+**The store moves to schema 10, one way** (four columns on two tables of slice 3; every existing row reads as LAN off, actuation off, no LAN destinations). Upgrade the **egress service before the controller turns the LAN class on**: with the class off, the view the controller sends is byte for byte the slice 3 view (the new members are left out when empty), so an older service keeps working until then.
+
+## The rules, in one place
+
+| Question | Answer |
+|---|---|
+| What is an address no class may ever reach? | `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16` (the metadata address among it), `224.0.0.0/4`, `240.0.0.0/4` (the broadcast address among it); IPv6 `::/8` (which holds `::`, `::1`, the IPv4-compatible block and the IPv4-**mapped** block), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), `100::/64`, Teredo (`2001::/32`), 6to4 (`2002::/16`), `fe80::/10`, `fec0::/10`, `ff00::/8`, `fd00:ec2::/32` (the IPv6 metadata network) and the documentation block. A mapped, compatible, NAT64, 6to4 or Teredo form is refused **whatever IPv4 address it carries**; it is never unwrapped, because the gateway that translates it may reach what the node must not |
+| What may `egress.lan_cidrs` hold? | At most 16 ranges, each written `address/prefix` in canonical text with no bit set below the prefix, each **inside private space** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) and overlapping nothing in the row above, none twice. `/0`, `0.0.0.0/1`, `128.0.0.0/1` and `fc00::/7` itself are refused (each holds a denied range). Refused when the configuration is read, and again by the service, which does not believe the view for it |
+| Which metadata addresses? | A **named list**, refused by address and not as ranges, so that `100.64.0.0/10` and `fc00::/7` ranges stay writable: `169.254.169.254` and `fd00:ec2::254` (in the table), `100.100.100.200` (Alibaba Cloud) and `fd20:ce::254` (Google Cloud), both confirmed against the vendors' own documentation. A metadata address not on this list and not link-local is **not** excluded |
+| What is a LAN address? | An address in one of the ranges, not in the table, not the network or directed-broadcast address of an IPv4 range of 30 bits or fewer, and **not on a network the egress service is itself attached to** (read from the kernel's routing tables at each poll, inside the service's own network namespace: its bridge, whose gateway is the host). **The node's own addresses on the operator's LAN and on its other Docker bridges are not excluded**: the service does not know them. If the service has not read its own networks, the LAN class reaches nothing |
+| What may a manifest list as a LAN destination? | An exact DNS name, or an IP literal in the **canonical text** of its family (`192.168.10.7`, `fd12:3456::7`) that is in private space and not in the table. Refused: leading zeros, `0x` or decimal forms, brackets, a zone (`%eth0`), upper case, non-compressed IPv6, a mapped or translated form, public addresses. A host in both lists is refused. A DNS name's last label must now **start with a letter**, so that `0xc0.0xa8.0xa.0x7` is not a name some resolvers read as an address |
+| What is offered? | Per class: the manifest's list **and** the administrator's approval of the class **and** the node's switch. A LAN literal the ranges do not hold is not offered; a LAN name is offered only if there is a range; an application that says it acts is offered **nothing** unless actuation is approved and switched on |
+| What is in force? | What is offered **and** consented to, class by class; an acting application also needs the consent to have covered the declaration |
+| How is a LAN destination reached? | A literal is connected to as written and never resolved; a name is resolved once, after the allowlist, and **every** answer must be a LAN address (one that is not refuses the whole answer, `address_class`); the connection is made to an address that was classified. No TLS is required of a LAN destination and none is checked |
+| How is an external destination checked now? | As in slice 3 (every answer public), and then the first bytes through the tunnel must be a `ClientHello` naming the host (`server_name` otherwise) before anything is sent on |
+
+## Cases
+
+### The manifest and the address table
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ127 | A manifest may declare `egress.lan`; each host is a DNS name or a canonical IP literal in private space; every form listed above as refused is refused with the rule `egress` and the member `egress.lan[i].host`; port 0 is refused at `…port` | unit (node-core, `tests/egress_lan.rs`): `sj127_a_manifest_may_declare_lan_destinations_by_name_or_canonical_literal`; `tests/app_egress.rs`: `sj80_the_host_grammar_is_exact`; doc test of `is_valid_lan_host` |
+| SJ128 | At most eight of each class, at least one in all, no repeat, no host in both classes, no other member of a destination; a manifest with neither class serialises as before slice 4 | unit: `sj128_the_lists_are_bounded_disjoint_and_not_both_empty` |
+| SJ129 | `egress.actuates` is a boolean; `true` needs a destination and `schedule.missed: "skip"` (rule `egress`, member `egress.actuates`); `false` is not written back | unit: `sj129_an_actuating_manifest_must_say_skip_and_name_a_destination` |
+| SJ135 | The address table, the ranges and the LAN predicate: every row of the table is refused and never LAN; a range must be canonical, private, clear of the table, at most 16, unique; the edges of a range are not hosts; an own network is never LAN; a public range written by hand is never honoured | unit (node-core, `src/lan.rs`): `a_range_is_canonical_with_no_host_bits`, `a_lan_range_must_be_private_and_clear_of_the_table`, `the_table_holds_what_it_says`, `an_address_is_lan_only_inside_a_range_and_clear_of_the_edges_and_own_networks`, `a_list_of_ranges_is_bounded_and_has_no_repeat`; doc tests of `lan` |
+| SJ134 | `egress.lan_enabled` and `egress.actuation_enabled` default off, `egress.lan_cidrs` empty, all live; a range that is not acceptable makes the document invalid; the three are public (the hash moves; the default hash is pinned, recomputed with `sha256sum`) and none is offered to a guided setup | unit (node-config): `sj134_the_lan_switches_default_off_and_the_ranges_are_checked`, `canonical_text_of_the_defaults_is_pinned`, `public_hash_of_the_defaults_is_pinned`, `changing_any_public_field_changes_the_hash`, `tests/schema.rs` |
+| SJ161 | The three fields are reserved from a guided setup (classified once, in `RESERVED`), with the reason each is shown | unit (node-cli): `every_schema_field_is_classified_once` |
+
+### The offer, the terms and the consent
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ130 | What is offered is the intersection class by class; an IP literal the ranges do not hold is not offered; a name needs a range; a range that does not pass is dropped; the edges of a range are not offered; an acting manifest is offered nothing without approval **and** switch; `actuates` is offered only with a destination | unit: `sj130_the_offer_is_the_intersection_class_by_class`; `tests/app_egress.rs`: `sj85_what_is_in_force_is_never_wider_than_any_one_of_the_four`; controller: `sj141_the_view_lists_the_lan_class_only_through_every_gate`, `the_node_offers_lan_only_with_a_switch_a_service_and_a_range` |
+| SJ131 | A widening (a destination of either class, or the actuation, the consent does not hold) is seen; a narrowing is not | unit: `sj131_a_widening_is_seen_and_a_narrowing_is_not` |
+| SJ132 | The terms are version 2: `lan:` lines, `actuates:true`, the statement by its hash, `v2` first; order does not matter; a LAN destination is not an external one; what the node offers rebuilds the same terms on the client; the statement text is pinned, and the hashes are recomputed outside the crate | unit: `sj132_the_terms_cover_the_lan_class_and_the_actuation_declaration`; `tests/app_egress.rs`: `sj81_the_terms_hash_is_order_independent_and_covers_every_part`, `sj122_the_statement_is_pinned_and_the_terms_hash_covers_it` |
+| SJ133 | The approval body takes `lan` and `actuation`, default off; an old body reads as before; an unknown member is refused; only a class that is on is written | unit: `sj133_the_approval_body_takes_lan_and_actuation_and_defaults_them_off` |
+| SJ136 | The approval has three parts, each audited by class (`from_<class>`, `to_<class>`), setting what is set writes nothing, a replay answers the stored answer; an approval given with the application is stored and audited by class | store: `sj136_the_approval_has_three_parts_each_audited_by_class` |
+| SJ137 | A consent to the LAN class and to actuation stores the node's own computation of both, the hash must cover them (a hash without the LAN list, or without the actuation, is `terms_changed` and commits nothing), and the record names them; a consent to LAN destinations alone is not empty | store: `sj137_the_consent_stores_the_lan_set_and_the_actuation_the_node_computed` |
+| SJ140 | The lease inputs carry the approval of every class and the consent of every class; the approval narrows at once while the consent does not move | store: `sj140_the_lease_inputs_carry_the_approval_and_the_consent_of_every_class` |
+| SJ162 | Through the routes: a class the manifest does not declare cannot be approved (400, nothing written); each class is approved on its own at `…/egress`; a client that sends only `external` turns the others off; the listing shows all three; an unknown member is 400 | controller: `sj162_the_approval_of_each_egress_class_is_the_administrators_and_refused_unless_declared` |
+
+### What is in force, and re-consent
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ141 | The lease view lists LAN destinations only through the approval, the node's switch, a range and the service, narrowed by the consent; the external list beside it is unchanged; a lease with only LAN destinations is listed | controller: `sj141_the_view_lists_the_lan_class_only_through_every_gate` |
+| SJ142 | An acting application reaches nothing without the approval, the switch and the member's consent to it; one that does not say so is not affected by them; the terms carry the declaration | controller: `sj142_an_actuating_application_reaches_nothing_without_its_own_three_gates` |
+| SJ143 | The view the service is polled with carries the ranges only while the class is on and a service is configured | controller: `sj143_the_poll_view_carries_the_ranges_only_while_the_class_is_on` |
+| SJ138 | The second consent: the node computes its offer in the transaction, compares the hash in constant time and **replaces** the stored consent with its own computation; only the owner, only an `active` installation, only the node's hash (anything else, and an offer of nothing, is `terms_changed` with nothing written); audited with the hash it replaced; a resend replays; a narrower offer replaces the consent with the narrower terms | store: `sj138_a_second_consent_replaces_the_stored_one_by_the_nodes_computation`, `sj138_a_pending_installation_cannot_consent_again` |
+| SJ139 | A schema 9 file opens at schema 10 in one transaction and keeps exactly what was consented: the external approval on and the others off, the consent's destinations, secrets and hash, no LAN destinations and no actuation; the new columns refuse values they are not meant to hold | store: `sj139_a_schema_9_file_opens_at_schema_10_and_keeps_exactly_what_was_consented`, `sj108_a_schema_8_database_opens_at_schema_9_in_one_transaction`, `sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation`, `sj66_a_schema_7_database_opens_at_schema_8_in_one_transaction` |
+| SJ158 | End to end: an application approved for the external class only is installed; the administrator then approves the LAN class; the view says the node offers more (`reconsent`, the literal inside the node's range and the name offered) and nothing of it is in force; a job's attempt at the LAN name is refused `not_listed`; the member's second consent brings it into force and is audited once; the hash the node holds is the client's; the same again changes nothing; the job's retry passes the allowlist; the administrator taking the class away puts it out of force at once | e2e: `sj158_a_widened_approval_waits_for_the_members_second_consent` |
+| SJ160 | End to end: an application that acts is offered nothing when external and LAN are approved but actuation is not; approving actuation makes the node offer it and the member consents again, to terms that carry it, after which it is in force | e2e: `sj160_an_application_that_acts_is_offered_nothing_without_its_own_approval` |
+
+### The egress service
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ145 | A LAN literal inside the ranges is connected to as written and never resolved, needs no TLS hello, and its bytes pass; one listed but outside the ranges is `address_class` and nothing is connected to; unlisted forms (leading zeros, hex, decimal, mapped) are `not_listed` and nothing is resolved | egress: `sj145_a_lan_literal_inside_the_ranges_is_connected_to_as_written_and_never_resolved` |
+| SJ146 | A LAN name is resolved once, after the allowlist; every answer must be a LAN address; seventeen answers that must each refuse the whole answer (a public address beside it, loopback, metadata, the range's network and broadcast addresses, next to the range, private but outside it, mapped, compatible, NAT64, 6to4, the IPv6 metadata network, link-local, multicast, unspecified), with nothing connected to | egress: `sj146_a_lan_name_must_resolve_only_inside_the_ranges` |
+| SJ147 | An address on a network the service is attached to is never LAN, whatever the ranges say; until the service has read its own networks the LAN class reaches nothing; the external class is unaffected | egress: `sj147_the_services_own_networks_are_never_lan_and_unread_means_closed` |
+| SJ148 | The table is the service's own: a view that lists a table address as a LAN destination does not parse; a view whose ranges are `169.254.0.0/16`, `127.0.0.0/8`, `0.0.0.0/0`, a public range, multicast, `::/0` or the IPv6 metadata network is not believed, and a name resolving into any of them is refused | egress: `sj148_the_table_does_not_come_from_the_view` (it also asks of every hostile range whether a name answering with an address in private space is refused, which is what makes the service's own re-check of the ranges observable) |
+| SJ149 | An external tunnel must open with a `ClientHello` that names the destination: the right name passes whole or in pieces of one byte, and is forwarded unchanged and counted; another name, a name that only starts the same, not TLS, a record that is not a hello, a hello with no name, silence for the handshake time and a flood past the bound (32 KiB) are each refused with nothing sent on, nothing counted as carried, the slot released and `server_name` recorded. The hellos are made by rustls's own client (post-quantum key share and all) | egress: `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination`, `sj149_the_reader_stops_at_its_bound` and `a_server_name_matches_ignoring_case_and_a_trailing_dot` (unit, `src/jobs/hello.rs`); `tests/sockets.rs`: `sj101_sockets_follow_the_view_and_a_tunnel_runs_through_a_real_socket` |
+| SJ150 | What a client sends right behind its `CONNECT` is the tunnel's first bytes, not lost (review finding L3 of slice 3): for an external destination it is the hello; for a LAN one it is forwarded as it is | egress: `sj150_bytes_behind_the_connect_are_the_tunnels_and_are_counted` |
+| SJ151 | A lease whose LAN list narrows has its tunnels to the dropped LAN destination closed and the others kept; the ranges narrowing to nothing refuses the rest; and a tunnel still waiting for its hello is closed as well, at once and with nothing sent on, when its lease leaves the view, its destination is narrowed away or the view goes stale | egress: `sj151_a_narrowed_lan_list_closes_the_dropped_tunnels`, `sj151_a_tunnel_waiting_for_its_hello_is_closed_when_its_lease_goes`; `sj101_a_lease_that_leaves_the_view_has_its_tunnels_closed` |
+| SJ152 | The classes lend each other no address: an external name answering with a LAN address, and a LAN name answering with a public one, are each refused | egress: `sj152_the_classes_do_not_lend_each_other_addresses` |
+| SJ153 | The service's own networks are the on-link routes of `/proc/net/route` and `/proc/net/ipv6_route`: no default route, nothing behind a gateway, ragged masks and short rows left out | egress (unit, `src/jobs/own.rs`): `the_on_link_routes_are_the_networks`, `a_ragged_mask_or_a_short_row_is_left_out`, `the_on_link_ipv6_routes_are_the_networks` |
+
+### The client
+
+| # | Expectation | Checked by |
+|---|---|---|
+| SJ154 | The client prints the LAN destinations and says that the application acts, sends its own hash of terms that cover both and nothing else about egress; terms that go beyond the manifest it holds (a LAN destination, or the declaration) are exit 67 before anything is consented; an acting application with no approval of actuation is offered nothing | client: `sj154_the_client_prints_the_lan_class_and_the_actuation_and_hashes_them`, `sj154_terms_that_go_beyond_the_manifest_are_refused` |
+| SJ155 | `app egress` says when the node offers more than was consented to; `app egress-consent` with nothing more offered changes nothing; with more offered it shows the terms and the statement, recomputes the hash, asks (declined: nothing sent), and sends **only its own hash** and an operation ID derived from the terms (so the same terms are the same request); afterwards nothing is waiting; a hash that is not the hash of the terms, or `terms_changed`, is exit 67. The operation ID is derived from the installation, **the hash the node holds** and the hash of the terms, so that offering the same terms again after another consent in between (consent to A, then T2, then T3, then T2) is a new request and not the replay of the first | client: `sj155_the_second_consent_shows_the_terms_and_sends_the_clients_own_hash`, `sj155_a_second_consent_the_client_cannot_verify_is_refused`, `sj155_the_second_consent_operation_depends_on_what_is_held` |
+| SJ156 | `application add --approve-egress lan` and `actuation`, and `application egress --lan on --actuation on`, send each class in the signed body, say what they approve, refuse a class the manifest does not declare before sending anything, and refuse an answer that is not the approval asked for | client: `sj156_the_administrators_commands_carry_the_lan_class_and_the_actuation`, `sj110_application_add_sends_the_egress_approval_only_when_asked`, `sj110_application_egress_sends_the_approval_and_checks_the_answer` |
+| SJ157 | The SDK sends an IPv4 literal as it is and an IPv6 literal in brackets, and refuses anything else with a colon, a bracket or a zone | sdk: `sj157_an_ip_literal_is_sent_in_the_form_the_service_reads` |
+
+### On the host (not run, not claimed)
+
+| # | What it would show |
+|---|---|
+| SJ170 | A job reaches a real device on the operator's LAN through the service, through masquerade, under rootless Docker (the design's host spike left LAN reachability unmeasured, and it still is) |
+| SJ171 | The service, attached to `egress-out`, refuses the bridge's gateway (the host) and another container on that bridge as LAN addresses on the real host, whatever `lan_cidrs` says; and what **the node's own addresses** on the LAN and on **every other Docker bridge** (the gate, SSH, any port a container publishes on them; a packet to a bridge gateway is addressed to the host and is delivered locally, so Docker's inter-bridge isolation, which filters forwarded traffic, does not apply) can reach through a range that holds them (closed, for rootful Docker with the iptables backend, by the host's INPUT rule for listeners and a `DOCKER-USER` rule for published container ports, both documented and neither run; no rootless form is documented. The case tests a host listener and a published container port, each on the LAN address and on another bridge's gateway, with and without the rules, and **each run states its Docker mode**: rootful with the iptables backend, or rootless with slirp4netns or pasta; one mode says nothing about the other) |
+| SJ172 | A real TLS handshake through a tunnel to a real server completes with the hello forwarded unchanged, and a job asking for one name with another is cut |
+| SJ173 | From inside the service's container, `169.254.169.254` and the host's loopback services are unreachable even with a hostile view (the firewall as a second line; the run states its Docker mode, rootful with the iptables backend or rootless with slirp4netns or pasta) |
+| SJ174 | Revocation of a LAN approval closes open LAN tunnels within the poll interval on the real node |
+
+## What a compromised controller, egress service, job, member client or author could and could not do
+
+| Adversary | Could not | Could |
+|---|---|---|
+| **A compromised job** | Reach an address that is not LAN or public for the class it was listed in; reach the table (loopback, link-local, metadata, multicast, the service's own networks) by any spelling or translated form; have a name resolved that is not listed; send a byte on an external tunnel before naming the destination; open more tunnels, rate or bytes than before | Send anything it can read, secrets included, to any listed destination; talk to a LAN device in the clear; address another site on a shared front end after naming the right server (the statement says so) |
+| **A compromised member client** | Widen anything (the consent and the second consent carry a hash only; the node stores its own computation); consent for another member | Consent or not, to what it was shown |
+| **A compromised egress service** | Know a key, a lease secret or a secret value | Connect anywhere its own network reaches; misreport usage; refuse everything |
+| **A compromised controller** | Make the service reach the table: the table is the service's own, the ranges it is given are re-checked, and the service excludes its own networks; read a secret value | Write the view: allow any destination in a range it states, for any lease; record a consent it computed itself |
+| **An application's author** | Be offered egress as an acting application without the administrator's approval and the node's switch | Not say that it acts. **The declaration is the author's own**: the node cannot detect an application that does not make it, and the statement the member is shown says so |
+| **A host actor with write access to the bridge or a firewall rule** | (Out of scope) | |
+
+## Where slice 4b differs from the design
+
+1. **The gateway socket for jobs is left out, and not built.** The design said "a job has no gateway socket" (`ADR.md:18`) and decision 12 asked for the choice to be made "with the gateway's host run". That run (`docs/evidence/step-4c/alpha17-host-run.md`) used a stub upstream and did **not** claim G35 (no harness completed a turn against a real model). More to the point, the gateway identifies a caller by **the member's socket**, so a job given that socket would act with the member's whole route grants and budget, with nothing to bound it to one installation; doing it safely needs a per-job identity in the gateway, which is a change to a different component and a different contract. It would also be an egress channel (a remote route reaches a provider) and so would need its own manifest declaration, approval, switch and consent line. The runner still never mounts the gateway directory in a job (`crates/stratum-runner/src/cli.rs`, "Never mounted in a job"). Not claimed, not stubbed.
+2. **The server-name check is for the external class only**, and the first message of an external tunnel must be a TLS `ClientHello` naming the destination: a tunnel that opens with anything else is cut (`server_name`), while what follows a correct hello is forwarded and **not inspected** (so plaintext after a hello is not refused). The design called the check "a candidate for a later slice" and said nothing of plaintext; a plaintext tunnel to the internet would carry secrets in the clear, and the check cannot be made on bytes that are not a hello.
+3. **Re-consent replaces the consent with the whole current offer**, which may be narrower than the one it replaces (the member is always agreeing to exactly what the hash covers). The design said only "re-consent when an approval widens".
+4. **The actuation class has three gates and forces the missed-run policy**: the manifest's `egress.actuates` needs `schedule.missed: "skip"` at validation (decision 3), the approval (`--actuation`) and the switch (`egress.actuation_enabled`) are separate from the classes', and the application is offered **nothing** without them (the design said "a manifest flag shown at approval and consent"). The member's consent carries the declaration as a line of the terms.
+5. **The service holds its own table of addresses no class may reach** and its own reading of its own networks; the design had the LAN class judged by `lan_cidrs` alone. A name's last label must start with a letter (a hardening of the slice-3 grammar, which review had left as an optional tightening).
+6. **No new column on `application`, `installation` or `job`**: four columns on the two tables of slice 3.
+7. **The `egress-out` network's subnet is not pinned in the compose overlay.** The service reads its own networks at run time instead, which is true of whatever subnet Docker gives the network; pinning one adds a failure (a clash with the host's LAN) for a check the service already makes.
+
+## Known limits
+
+- **A compromised controller writes the view**, so it can allow any destination inside the ranges it states for any lease; it cannot reach the table or the service's own networks. The member consents to what the node says it will do.
+- **The host's own addresses on its other networks.** The service excludes the networks **it is attached to**, and no others, so the rule that the LAN class never reaches "the node's own bridge networks or container gateways" is **met only for the service's own bridge**. The host's **own addresses on its other Docker bridges** (the gateway of each, which is the host) are addressed to the host itself, so the host delivers them locally and Docker's isolation rules between bridges, which filter forwarded traffic, do not apply to them. A range that covers the host's address on **any** of its networks, the LAN or a Docker bridge, lets a job reach every port the host listens on there, and, unless a rule stops it, the ports other containers publish. **Until a rule is measured on your host, keep `egress.lan_cidrs` off every address the host holds, on the LAN and on every bridge.** Two host firewall rules are written down below for **rootful Docker with the iptables backend only**; Stratum does not write them and has not run them. (1) For the host's own listeners and every address it holds, which are delivered locally: an INPUT rule on the `egress-out` bridge interface, for example `iptables -I INPUT -i <egress-out bridge> -j DROP`, with an exception for any host service the egress service must reach. (2) For ports that **other containers publish** on those addresses: a connection to `host-address:published-port` is rewritten to the container in `nat/PREROUTING` and then takes the **FORWARD** path, which the INPUT rule does not see, so it needs its own rule in the `DOCKER-USER` chain, for example `iptables -I DOCKER-USER -i <egress-out bridge> -m conntrack --ctstate DNAT -j DROP`. `DOCKER-USER` does not exist under Docker's nftables backend, where rule (2) has no such form. Both rules are repeated under `ip6tables`. Whether Docker's own isolation chains already drop that rewritten cross-bridge packet depends on the Docker version, the firewall backend and `userland-proxy`, and it has **not been measured** here, so nothing is claimed for it. **Neither rule is shown to act under rootless Docker, which is the documented deployment of the egress service, and no rootless form is documented or measured yet.** There the `egress-out` bridge exists only inside rootlesskit's network namespace, so `iptables -I INPUT -i <egress-out bridge>` run on the host matches nothing and is accepted silently, and the host's `DOCKER-USER` chain is not the one that daemon manages; the path out of that namespace depends on the network driver (slirp4netns or pasta). One observation, at `0.1.0-alpha.18` on one rootless host and not a guarantee: from the `egress-out` network the host's own TCP ports on its private network were reachable at network level, while the service's classifier refused those addresses. The service cannot enforce this itself: it sees only its own network namespace, not the host's addresses on the LAN or on other bridges. Host cases SJ171 and SJ173 test both paths (a host listener and a published container port, each on the host's LAN address and on another bridge's gateway) and each run **says which Docker mode it covers**: rootful with the iptables backend, or rootless with slirp4netns or pasta. A run in one mode says nothing about the other.
+- **The node's own address on the LAN is not excluded.** With `egress.lan_cidrs = 192.168.1.0/24` and the node at `192.168.1.10`, a job allowed to reach the range can reach every port the node publishes on that address (the gate, SSH, other containers' published ports). The service excludes the networks it is attached to, not the host's address on the network the operator names. **Keep the ranges off the node's own address** (a `/32` per device, or a range that does not hold it) and off every address the host holds; the host firewall rules (below) are for rootful Docker with the iptables backend only and no rootless form is documented or measured yet. The consent statement says the node's own addresses are not excluded.
+- **A LAN device receives whatever the job sends**, in the clear if the job sends it so; nothing checks a LAN name's TLS.
+- **The server-name check does not see inside TLS**: a `Host` header or `:authority` that differs from the server name on a shared front end is not caught, and a `ClientHello` with Encrypted Client Hello shows only its outer name and is refused unless that is the destination. The statement says both.
+- **The declaration that an application acts is the author's own.** An application that acts and does not say so is offered whatever its approvals allow, as before.
+- **The service's own networks are read at each poll** (a second); an address change between polls is not seen until the next. A host without `/proc/net/route` gives no reading and no LAN.
+- **The IPv4 `ndots` and search-list exposure** is closed as in slice 3 (the absolute name); the resolver is still the container's.
+- **Unmeasured:** the cost of the range checks (a few comparisons per address); LAN reachability and masquerade on the host.
+- **The existing limits of slice 3 stand** (open tunnels outliving a stale view until the next poll, the day's total across a restart, 300 s without a view).
+
+## Changes to earlier contracts
+
+- **SJ80**: `egress.lan` is no longer refused; a name's last label must start with a letter (the test adds `1.0x2`, `0xc0.0xa8.0xa.0x7`, `10.1` and `a.1b`); a manifest may have either list, and a ceiling alone names no destination (`egress`, not `MissingMember`).
+- **SJ85**: the offer is `egress_offer` (three results by class), not `egress_offered`.
+- **SJ122 and SJ81**: the version line is `v2` and the statement is new; the pinned hashes were recomputed outside the crate.
+- **SJ83**: three more fields (`egress.lan_enabled`, `egress.lan_cidrs`, `egress.actuation_enabled`).
+- **SJ84, SJ110**: the approval has three parts; `application egress` states `--lan` and `--actuation` (off if omitted) and answers in words for every class; `application add` prints what it declares per class.
+- **SJ94 and the service's tests**: an external tunnel must now open with a `ClientHello` naming the destination. **This breaks behaviour released in `0.1.0-alpha.18`**: an approved application that sends plaintext (or anything that is not a TLS hello) through an external tunnel used to be tunnelled and now gets a 200 and then a closed connection, recorded as `server_name`. The tests that sent arbitrary bytes now send a real hello and count it.
+- **The statement** the member is shown (`EGRESS_STATEMENT`) changed; it says what the check does and does not do, what a LAN destination is, what actuation is and that a widening needs a second consent.
+
+## Enforcement points
+
+At the node, never at the job (file and line at the head of the pull request).
+
+| What | Where |
+|---|---|
+| The table of addresses no class may reach | `crates/stratum-node-core/src/lan.rs:65` |
+| A range: canonical text, host bits | `crates/stratum-node-core/src/lan.rs:146` |
+| A range: inside private space and clear of the table | `crates/stratum-node-core/src/lan.rs:252` |
+| The list of ranges: at most 16, no repeat | `crates/stratum-node-core/src/lan.rs:316` |
+| A LAN literal in a manifest: canonical, private, not in the table | `crates/stratum-node-core/src/lan.rs:372` |
+| The LAN predicate: ranges, table, edges, own networks | `crates/stratum-node-core/src/lan.rs:384` |
+| A manifest host: DNS name or canonical literal | `crates/stratum-node-core/src/app_egress.rs:265` |
+| A name's last label starts with a letter | `crates/stratum-node-core/src/app_egress.rs:157` |
+| The offer: classes, ranges, actuation gate | `crates/stratum-node-core/src/app_egress.rs:884` |
+| A widening is seen | `crates/stratum-node-core/src/app_egress.rs:1014` |
+| The terms: version 2 | `crates/stratum-node-core/src/app_egress.rs:62` |
+| The terms: LAN lines | `crates/stratum-node-core/src/app_egress.rs:577` |
+| The terms: the actuation line | `crates/stratum-node-core/src/app_egress.rs:580` |
+| The statement the member is shown | `crates/stratum-node-core/src/app_egress.rs:83` |
+| The manifest: lists, disjoint, at least one | `crates/stratum-node-core/src/manifest.rs:1300` |
+| The manifest: an actuating application must say skip | `crates/stratum-node-core/src/manifest.rs:1278` |
+| Configuration: the ranges | `crates/stratum-node-config/src/rules.rs:192` |
+| Configuration: the three switches | `crates/stratum-node-config/src/schema.rs:834` |
+| Store: the migration (schema 10) | `crates/stratum-store/src/schema.rs:554` |
+| Store: the approval has three parts | `crates/stratum-store/src/application.rs:639` |
+| Store: the first consent stores the node's computation | `crates/stratum-store/src/egress.rs:685` |
+| Store: the second consent compares the hash and replaces | `crates/stratum-store/src/egress.rs:744` |
+| Store: the second consent: owner, active, audited | `crates/stratum-store/src/installation.rs:1362` |
+| Store: the lease inputs carry every class | `crates/stratum-store/src/egress.rs:290` |
+| Controller: what the node offers (switch, service, range) | `crates/stratum-controller/src/egress.rs:215` |
+| Controller: the lease view, class by class, the actuation gate | `crates/stratum-controller/src/egress.rs:294` |
+| Controller: the ranges go to the service only while the class is on | `crates/stratum-controller/src/egress.rs:351` |
+| Controller: the member's view says a widening needs a second consent | `crates/stratum-controller/src/api/installations/egress.rs:92` |
+| Controller: the second consent route | `crates/stratum-controller/src/api/installations/egress.rs:138` |
+| Controller: the node's own computation of the terms | `crates/stratum-controller/src/api/installations/egress.rs:187` |
+| Controller: a class the manifest does not declare cannot be approved | `crates/stratum-controller/src/api/catalogue.rs:201` |
+| Service: the ranges the view gives are re-checked | `crates/stratum-egress/src/jobs/registry.rs:308` |
+| Service: the allowlist in either class, before resolution | `crates/stratum-egress/src/jobs/registry.rs:494` |
+| Service: a LAN literal is not resolved | `crates/stratum-egress/src/jobs/tunnel.rs:253` |
+| Service: every address belongs to the class (own networks unread = closed) | `crates/stratum-egress/src/jobs/tunnel.rs:129` |
+| Service: the server-name check before anything is sent on | `crates/stratum-egress/src/jobs/tunnel.rs:303` |
+| Service: the hello wait ends with the lease | `crates/stratum-egress/src/jobs/tunnel.rs:310` |
+| Service: the first bytes are counted against the cap | `crates/stratum-egress/src/jobs/tunnel.rs:373` |
+| Service: the hello reader and its bound | `crates/stratum-egress/src/jobs/hello.rs:46` |
+| Service: the server name must equal the host | `crates/stratum-egress/src/jobs/hello.rs:89` |
+| Service: its own networks | `crates/stratum-egress/src/jobs/own.rs:26` |
+| Service: narrowing closes LAN tunnels | `crates/stratum-egress/src/jobs/registry.rs:355` |
+| Client: the offered terms are checked against the manifest (LAN, actuation) | `crates/stratum-node-cli/src/app/egress.rs:92` |
+| Client: the second consent: its own hash, held hash in the operation | `crates/stratum-node-cli/src/app/egress.rs:252` |
+| Client: the second consent asks first | `crates/stratum-node-cli/src/app/egress.rs:324` |
+| SDK: an IPv6 literal is bracketed, anything else refused | `crates/stratum-node-sdk/src/egress.rs:58` |
+
+## Mutation checks
+
+Made by `4f-s4-mutate.py`, one enforcement point at a time: the check removed or weakened, the named test run, the source restored. **All 54 are noticed.** What the first run found, and what was done about it:
+
+- **M01 and M02** did not build (a fixed-size table cannot lose an entry); the mutation now swaps the entry for a harmless one, and both are noticed.
+- **M26** (the configuration's rule for `egress.lan_cidrs`) was **not noticed**: the second check made when the configuration is read gives the same refusal. The test now requires the **rule's own message** (the entry, or the bound), so a rule that is bypassed is seen.
+- **M38** (the service re-checking the ranges the view gives) was **not noticed**: no test put an address in private space under a range that does not pass, and every address the earlier cases used was refused by the per-address checks anyway. SJ148 now asks it, and `0.0.0.0/0` and `::/0` make the difference.
+- **M48** (the bound on the hello) was **not noticed**: rustls's own limit refused the flood the test sent before the bound did. The bound is now 32 KiB, below what rustls would read, and a unit test feeds a valid-looking endless handshake to the reader and counts what it read.
+- Two checks the pass run through the tests of a different layer: M36 (the view's `reconsent`) is noticed by the end-to-end test only, and M37 by the controller's route test.
+
+| # | The check removed | Noticed by |
+|---|---|---|
+| M01 | lan: the metadata range is not in the table | `lan::tests::the_table_holds_what_it_says` |
+| M02 | lan: the mapped and compatible block is not in the table | `lan::tests::the_table_holds_what_it_says` |
+| M03 | lan: any address is private space | `lan::tests::an_address_is_lan_only_inside_a_range_and_clear_of_the_edges_and_own_networks` |
+| M04 | lan: the service's own networks are not excluded | `lan::tests::an_address_is_lan_only_inside_a_range_and_clear_of_the_edges_and_own_networks` |
+| M05 | lan: the network and broadcast addresses are hosts | `lan::tests::an_address_is_lan_only_inside_a_range_and_clear_of_the_edges_and_own_networks` |
+| M06 | lan: host bits are accepted | `lan::tests::a_range_is_canonical_with_no_host_bits` |
+| M07 | lan: a range need not be in canonical text | `lan::tests::a_range_is_canonical_with_no_host_bits` |
+| M08 | lan: a range may overlap the table | `lan::tests::a_lan_range_must_be_private_and_clear_of_the_table` |
+| M09 | lan: a range need not be private | `lan::tests::a_lan_range_must_be_private_and_clear_of_the_table` |
+| M10 | lan: the list of ranges is unbounded | `lan::tests::a_list_of_ranges_is_bounded_and_has_no_repeat` |
+| M11 | node-core: a LAN literal need not be canonical | `sj127_a_manifest_may_declare_lan_destinations_by_name_or_canonical_literal` |
+| M12 | node-core: a LAN literal may be public or denied | `sj127_a_manifest_may_declare_lan_destinations_by_name_or_canonical_literal` |
+| M13 | node-core: a name whose last label starts with a digit is a host | `sj80_the_host_grammar_is_exact` |
+| M14 | node-core: an actuating manifest is offered without its approval | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M15 | node-core: a LAN literal outside the ranges is offered | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M16 | node-core: the node's LAN switch is not part of the offer | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M17 | node-core: a LAN name is offered with no range | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M18 | node-core: a range that does not pass is believed | `sj130_the_offer_is_the_intersection_class_by_class` |
+| M19 | node-core: a widened LAN list is not seen | `sj131_a_widening_is_seen_and_a_narrowing_is_not` |
+| M20 | node-core: a widened actuation is not seen | `sj131_a_widening_is_seen_and_a_narrowing_is_not` |
+| M21 | node-core: the terms do not carry the LAN class | `sj132_the_terms_cover_the_lan_class_and_the_actuation_declaration` |
+| M22 | node-core: the terms do not carry the actuation | `sj132_the_terms_cover_the_lan_class_and_the_actuation_declaration` |
+| M23 | node-core: the terms version is not bumped | `sj122_the_statement_is_pinned_and_the_terms_hash_covers_it` |
+| M24 | manifest: the same host may be in both classes | `sj128_the_lists_are_bounded_disjoint_and_not_both_empty` |
+| M25 | manifest: an actuating application need not say skip | `sj129_an_actuating_manifest_must_say_skip_and_name_a_destination` |
+| M26 | config: any range is accepted | `sj134_the_lan_switches_default_off_and_the_ranges_are_checked` |
+| M27 | store: the second consent does not compare the hash | `egress_records::sj138_a_second_consent_replaces_the_stored_one_by_the_nodes_computation` |
+| M28 | store: the second consent does not replace the consent | `egress_records::sj138_a_second_consent_replaces_the_stored_one_by_the_nodes_computation` |
+| M29 | store: the first consent stores no LAN set | `egress_records::sj140_the_lease_inputs_carry_the_approval_and_the_consent_of_every_class` |
+| M30 | store: a pending installation can consent again | `egress_records::sj138_a_pending_installation_cannot_consent_again` |
+| M31 | store: the lease inputs ignore the LAN approval | `egress_records::sj140_the_lease_inputs_carry_the_approval_and_the_consent_of_every_class` |
+| M32 | controller: an actuating lease needs no consent to it | `egress::tests::sj142_an_actuating_application_reaches_nothing_without_its_own_three_gates` |
+| M33 | controller: the LAN list ignores the consent | `egress::tests::sj141_the_view_lists_the_lan_class_only_through_every_gate` |
+| M34 | controller: the LAN class is offered with no range | `egress::tests::the_node_offers_lan_only_with_a_switch_a_service_and_a_range` |
+| M35 | controller: the ranges go to the service while the class is off | `egress::tests::sj143_the_poll_view_carries_the_ranges_only_while_the_class_is_on` |
+| M36 | controller: the view never says a widening needs a second consent | `egress::sj158_a_widened_approval_waits_for_the_members_second_consent` |
+| M37 | controller: a class the manifest does not declare can be approved | `routes::sj162_the_approval_of_each_egress_class_is_the_administrators_and_refused_unless_declared` |
+| M38 | service: the ranges the view gives are believed | `sj148_the_table_does_not_come_from_the_view` |
+| M39 | service: the service's own networks are not read | `sj147_the_services_own_networks_are_never_lan_and_unread_means_closed` |
+| M40 | service: a LAN literal is resolved | `sj145_a_lan_literal_inside_the_ranges_is_connected_to_as_written_and_never_resolved` |
+| M41 | service: the external class takes a LAN address | `sj152_the_classes_do_not_lend_each_other_addresses` |
+| M42 | service: no server-name check | `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination` |
+| M43 | service: any name passes the server-name check | `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination` |
+| M44 | service: a hello with no name passes | `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination` |
+| M45 | service: bytes that are not a hello pass | `sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination` |
+| M46 | service: the hello wait ignores a lease that leaves | `sj151_a_tunnel_waiting_for_its_hello_is_closed_when_its_lease_goes` |
+| M47 | service: the hello bytes are not counted | `a_lease_that_left_the_view_keeps_reporting_its_final_figures` |
+| M48 | service: no bound on the hello | `jobs::hello::tests::sj149_the_reader_stops_at_its_bound` |
+| M49 | service: a narrowed LAN list keeps its tunnels | `sj151_a_tunnel_waiting_for_its_hello_is_closed_when_its_lease_goes` |
+| M50 | client: the LAN destinations are not checked against the manifest | `sj154_terms_that_go_beyond_the_manifest_are_refused` |
+| M51 | client: the actuation is not checked against the manifest | `sj154_terms_that_go_beyond_the_manifest_are_refused` |
+| M52 | client: the second consent does not ask | `sj155_the_second_consent_shows_the_terms_and_sends_the_clients_own_hash` |
+| M53 | client: the LAN class is not printed | `sj154_the_client_prints_the_lan_class_and_the_actuation_and_hashes_them` |
+| M54 | sdk: an IPv6 literal is not bracketed | `sj157_an_ip_literal_is_sent_in_the_form_the_service_reads` |
+
+## Revision: what the security review of the pull request changed
+
+| Finding | What changed | Where |
+|---|---|---|
+| M1 | The named metadata hosts `100.100.100.200` and `fd20:ce::254` are refused by address (the Alibaba and Google documentation name them; checked); the statement and the guide name the list and say it is a list; ranges that hold them stay writable | `lan.rs` `METADATA_HOSTS`, `is_never_reachable`; test `metadata_hosts_inside_private_space_are_refused_by_address` |
+| M2 | Stated limit, no code: the host's own address on **any** bridge is delivered locally; the INPUT rule (host listeners) and a `DOCKER-USER` rule (published container ports, which take the FORWARD path) are documented for rootful Docker with the iptables backend only, not run, with no rootless form documented or measured, and host cases (SJ171, SJ173) that state their Docker mode; whether Docker's own chains drop the rewritten cross-bridge packet is not measured; a service-side refusal is not possible from inside its namespace | deploy README, guide, known limits |
+| L1 | The route parser decodes with native bytes (endianness-neutral) and a table with no on-link row is no reading | `own.rs` `parse_route_table`, `own_networks_of` |
+| L2 | A failed reading replaces the last good one; only a missing IPv6 table is empty | `own.rs` `read_own_networks`, `poller.rs`, `registry.rs` `set_own_networks_reading` |
+| L3 | Each tunnel keeps the address it was connected to; ranges or own networks moving close tunnels that no longer pass (SJ163) | `registry.rs` `recheck_lan`, `record_address` |
+| L4, L5 | The statement says a LAN name can be pointed by its publisher, and that only the first message is checked; the guide and deploy notes match | `app_egress.rs` `EGRESS_STATEMENT` |
+| L6 | The IPv6 network address (Subnet-Router anycast) is not a host, for a range of 126 bits or fewer | `lan.rs` `is_edge` |
+
+## Revision: the re-review of the pull request
+
+| Item | What changed | Where |
+|---|---|---|
+| R1 | The host rule is two rules: INPUT for the host's own listeners, and `DOCKER-USER` for ports other containers publish (DNAT in `PREROUTING`, then FORWARD). Whether Docker's own chains already drop that packet is **not measured** and is not claimed. The two contradictory paragraphs are one; SJ171 tests a host listener and a published container port on the LAN address and on another bridge's gateway | this file, `scheduled-jobs.md`, `deploy/README.md` |
+| R2 | The LAN policy is read after the name is resolved, and a tunnel cut by `record_address` is answered 403 before any 200 or payload byte is written (the TCP handshake to the address has completed); the copy gives the kill arm priority. Test `sj163_ranges_that_narrow_during_the_resolve_judge_the_answer` (a resolver held until the ranges change); mutation: reading the policy before the resolve fails it. The kill check after `record_address` has no test of its own (the window between classification and recording holds no await a test can stop in) and is stated as such | `tunnel.rs` |
+| R3 | Chosen: **fail closed**. An IPv6 table that yields no on-link row while `/proc/net/if_inet6` lists a global-scope address is "no reading", so the LAN class stays closed; no IPv6 at all (both files absent), or only loopback and link-local, is no IPv6 networks. Test `live_ipv6_that_reads_as_no_routes_is_no_reading`; mutation: dropping the guard fails it. A service on an IPv6-only network has no IPv4 on-link row, so the LAN class is permanently closed there (fails closed; stated in the deploy notes) | `own.rs` |
+| R4 | The plaintext and own-address wording is corrected everywhere it was found (see the table above: first message only; the node's addresses on the LAN **and on its other Docker bridges**) | this file, `scheduled-jobs.md` |
+
+## Revision: the final check of the pull request
+
+| Item | What changed | Where |
+|---|---|---|
+| F1 | The two host firewall rules are stated for rootful Docker with the iptables backend only (`DOCKER-USER` does not exist under the nftables backend). No rootless form is documented or measured: under rootless Docker the `egress-out` bridge exists only in rootlesskit's namespace, so a host `INPUT` rule on it matches nothing and is accepted silently, and the path out depends on the network driver (slirp4netns or pasta). Until one is measured, `egress.lan_cidrs` must not cover any address the host holds. SJ171 and SJ173 state which Docker mode a run covers. One observation at `0.1.0-alpha.18` on one rootless host, not a guarantee: the host's own TCP ports on its private network were reachable at network level from `egress-out`, while the classifier refused them. The consent statement claims nothing false here and is unchanged | this file, `scheduled-jobs.md`, `deploy/README.md`, the `egress.lan_cidrs` field description |
+| F2 | A tunnel cut before the 200 is refused under its real cause: `lease_gone` (the lease left the view), `not_listed` (the destination was removed), else `address_class` | `tunnel.rs`, `registry.rs` `kill_refusal`; test `a_kill_before_the_200_is_recorded_under_its_real_cause` |
+| F3 | The claim is "before any 200 or payload byte": the handshake to the address completes. Each address of an answer is now judged by the policy at the moment it is dialled (one out of policy refuses the whole answer, `address_class`), and a kill ends the attempts; test `an_address_judged_out_after_the_resolve_refuses_the_answer_before_the_dial` | `tunnel.rs` `connect_first` |
+| F4 | Every global-scope address of `/proc/net/if_inet6`, with its prefix length, is an own network directly; the live-IPv6-reads-empty guard stays. **Residual:** if both `ipv6_route` and `if_inet6` are missing while IPv6 is live (a runtime that masks both), that cannot be told from no IPv6, and the IPv6 gateway is not excluded (also in the deploy notes) | `own.rs` `global_ipv6_networks`, `own_networks_of` |

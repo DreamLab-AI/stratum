@@ -21,6 +21,11 @@ tokio = { workspace = true, features = ["io-util", "io-std"] }
 # namespace switch for container-loopback targets.
 rustix = { workspace = true, features = ["thread"] }
 serde.workspace = true
+# Only `rustls::server::Acceptor`, which reads a TLS ClientHello far enough
+# to give the server name and does nothing else: no provider, no
+# certificate, no handshake. Not the workspace's feature set, so that this
+# service links no cryptography library.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 stratum-work-wire.workspace = true
 stratum-node-core.workspace = true
 serde_json.workspace = true
@@ -29,8 +34,12 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# The tests make their ClientHellos with rustls's own client, so that what
+# the service reads is what a real TLS client sends, post-quantum key shares
+# and all, and not bytes this repository wrote.
+rustls.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "io-std", "test-util", "macros", "rt", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "io-std", "test-util", "macros", "rt", "net", "time", "sync"] }
 
 [[bin]]
 name = "stratum-egress-jobs"

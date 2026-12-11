@@ -17,7 +17,7 @@
 //! lease's tunnels and removes its socket.
 
 use serde::{Deserialize, Serialize};
-use stratum_node_core::EgressDestination;
+use stratum_node_core::{Cidr, EgressDestination, LanDestination};
 
 use crate::ids::BootId;
 use crate::lease::LeaseId;
@@ -141,8 +141,14 @@ pub struct EgressLeaseView {
     /// Seconds until the lease's deadline, as the controller reads its own
     /// clock: the service counts them on its own, so no clock is shared.
     pub expires_in_secs: u64,
-    /// The destinations the lease may reach, exactly.
+    /// The external destinations the lease may reach, exactly.
     pub destinations: Vec<EgressDestination>,
+    /// The LAN destinations the lease may reach, exactly: a name that must
+    /// resolve only inside [`EgressView::lan_cidrs`], or an IP literal that
+    /// must lie inside them. The service holds these to its own table of
+    /// addresses no class may reach as well, whatever this view says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_destinations: Vec<LanDestination>,
     /// The most bytes, both ways and every tunnel together, the lease may
     /// carry in all, counted from its first tunnel. At 0 no tunnel passes.
     pub max_bytes: u64,
@@ -172,6 +178,12 @@ pub struct EgressLeaseView {
 pub struct EgressView {
     /// How long the answer may be relied on: [`VIEW_FRESH_SECS`].
     pub fresh_secs: u64,
+    /// The networks the LAN class may reach (`egress.lan_cidrs`), empty
+    /// when the node has the class off. The service drops any entry that
+    /// does not pass its own rules (inside private space, clear of the
+    /// table of addresses no class may reach).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_cidrs: Vec<Cidr>,
     /// The leases to serve; every other lease is closed.
     pub leases: Vec<EgressLeaseView>,
 }

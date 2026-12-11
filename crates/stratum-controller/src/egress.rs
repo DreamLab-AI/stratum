@@ -1,13 +1,16 @@
-//! Approved egress for jobs (Step 4f, slice 3): the egress service's
+//! Approved egress for jobs (Step 4f, slices 3 and 4): the egress service's
 //! tracker and the one place that works out what a lease may reach.
 //!
 //! # What a lease may reach
 //!
 //! [`lease_view`] is the only function that turns rows into the view the
-//! egress service enforces. It starts from [`stratum_node_core::egress_offered`]
-//! (the manifest's list, if the node's switch is on and the administrator
-//! approved the class), narrows it to what the member consented to
-//! ([`stratum_node_core::egress_in_force`]) and sets the lease's byte cap.
+//! egress service enforces. It starts from [`stratum_node_core::egress_offer`]
+//! (the manifest's lists, class by class, if the node's switch is on and the
+//! administrator approved the class), narrows it to what the member
+//! consented to ([`stratum_node_core::egress_in_force`] and
+//! [`stratum_node_core::lan_in_force`]) and sets the lease's byte cap. An
+//! application that says it acts on something outside the node is listed
+//! only if the offer **and** the consent both cover that declaration.
 //! Nothing a request says is read: the consent was stored from the node's
 //! own computation, the approval and the manifest are rows, and the switch
 //! is the running configuration.
@@ -41,8 +44,8 @@ use std::time::Duration;
 
 use stratum_node_config::Config;
 use stratum_node_core::{
-    egress_in_force, egress_offered, EgressApproval, EgressDestination, EgressTerms, Manifest,
-    UnixTime,
+    egress_in_force, egress_offer, lan_in_force, EgressApproval, EgressOffered, EgressTerms,
+    Manifest, UnixTime,
 };
 use stratum_store::{EgressLeaseInput, Store};
 use stratum_work_wire::egress::{EgressLeaseView, EgressView, HOLD_FRESH_SECS, VIEW_FRESH_SECS};
@@ -206,21 +209,32 @@ impl EgressTracker {
 
 /// What the node itself offers: the switch is on **and** an egress service
 /// is configured to enforce it. In the shape of the administrator's
-/// approval, so the two are applied by the same function.
+/// approval, so the two are applied by the same function. The LAN class
+/// also needs at least one range in `egress.lan_cidrs`: without one nothing
+/// could be reached, so nothing is offered.
 pub(crate) fn node_egress(config: &Config, tracker: &EgressTracker) -> EgressApproval {
+    let served = tracker.is_configured();
     EgressApproval {
-        external: config.egress_external_enabled() && tracker.is_configured(),
+        external: config.egress_external_enabled() && served,
+        lan: config.egress_lan_enabled() && served && !config.egress_lan_cidrs().is_empty(),
+        actuation: config.egress_actuation_enabled() && served,
     }
 }
 
-/// What an application could offer a member now: the manifest's list when
+/// What an application could offer a member now: the manifest's lists when
 /// the node offers egress and the class is approved.
 pub(crate) fn offered(
     manifest: &Manifest,
     approval: EgressApproval,
     node: EgressApproval,
-) -> Vec<EgressDestination> {
-    egress_offered(manifest.egress.as_ref(), approval, node)
+    config: &Config,
+) -> EgressOffered {
+    egress_offer(
+        manifest.egress.as_ref(),
+        approval,
+        node,
+        config.egress_lan_cidrs(),
+    )
 }
 
 /// The terms the node offers a member for `installation` of
@@ -230,19 +244,27 @@ pub(crate) fn terms_from(
     manifest: &Manifest,
     approval: EgressApproval,
     node: EgressApproval,
+    config: &Config,
     installation: stratum_node_core::InstallationId,
     application: stratum_node_core::ApplicationId,
 ) -> EgressTerms {
-    EgressTerms::new(
+    let offer = offered(manifest, approval, node, config);
+    let terms = EgressTerms::new(
         installation,
         application,
-        offered(manifest, approval, node),
+        offer.external,
         manifest
             .secrets
             .iter()
             .map(|secret| secret.name.clone())
             .collect(),
     )
+    .with_lan(offer.lan);
+    if offer.actuates {
+        terms.with_actuation()
+    } else {
+        terms
+    }
 }
 
 /// The byte cap of a lease: the smaller of the manifest's ceiling and the
@@ -277,15 +299,26 @@ pub(crate) fn lease_view(
     now: UnixTime,
 ) -> Option<EgressLeaseView> {
     let manifest = crate::convert::manifest(&input.manifest_json).ok()?;
-    let offered = offered(
+    let offer = offered(
         &manifest,
-        EgressApproval {
-            external: input.approved_external,
-        },
+        input.approval,
         node_egress(config, tracker),
+        config,
     );
-    let destinations = egress_in_force(&offered, &input.consented);
-    if destinations.is_empty() {
+    // An application that says it acts on something outside the node
+    // reaches nothing unless the offer covers that and the member consented
+    // to it.
+    if manifest
+        .egress
+        .as_ref()
+        .is_some_and(|egress| egress.actuates)
+        && !(offer.actuates && input.consented_actuates)
+    {
+        return None;
+    }
+    let destinations = egress_in_force(&offer.external, &input.consented);
+    let lan_destinations = lan_in_force(&offer.lan, &input.consented_lan);
+    if destinations.is_empty() && lan_destinations.is_empty() {
         return None;
     }
     let day = now.as_secs() / stratum_store::SECS_PER_DAY;
@@ -295,12 +328,14 @@ pub(crate) fn lease_view(
         lease,
         expires_in_secs: input.deadline.as_secs().saturating_sub(now.as_secs()),
         destinations,
+        lan_destinations,
         max_bytes: byte_cap(&manifest, config, input.bytes_so_far, day_used),
         carried: input.bytes_so_far,
     })
 }
 
-/// The view for every current lease with something to reach.
+/// The view for every current lease with something to reach, with the LAN
+/// ranges the service holds the LAN class to.
 pub(crate) fn build_view(
     store: &Store,
     config: &Config,
@@ -313,8 +348,14 @@ pub(crate) fn build_view(
         .filter_map(|input| lease_view(store, config, tracker, input, now))
         .collect();
     leases.sort_by(|a, b| a.lease.as_bytes().cmp(b.lease.as_bytes()));
+    let lan_cidrs = if node_egress(config, tracker).lan {
+        config.egress_lan_cidrs().to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(EgressView {
         fresh_secs: VIEW_FRESH_SECS,
+        lan_cidrs,
         leases,
     })
 }
@@ -354,8 +395,16 @@ mod tests {
         config(&[Change::new("egress.external_enabled", true)])
     }
 
-    const YES: EgressApproval = EgressApproval { external: true };
-    const NO: EgressApproval = EgressApproval { external: false };
+    const YES: EgressApproval = EgressApproval {
+        external: true,
+        lan: false,
+        actuation: false,
+    };
+    const NO: EgressApproval = EgressApproval {
+        external: false,
+        lan: false,
+        actuation: false,
+    };
 
     fn dest(host: &str) -> EgressDestination {
         EgressDestination::new(host, 443).expect("a destination")
@@ -379,6 +428,7 @@ mod tests {
         manifest.egress = Some(ManifestEgress {
             external: vec![dest("a.example.org"), dest("b.example.org")],
             max_bytes,
+            ..ManifestEgress::default()
         });
         manifest
     }
@@ -398,8 +448,10 @@ mod tests {
             .expect("a DID"),
             deadline: UnixTime::from_secs(1_000),
             manifest_json: serde_json::to_string(&manifest(None)).expect("json"),
-            approved_external: approval.external,
+            approval,
             consented,
+            consented_lan: Vec::new(),
+            consented_actuates: false,
             bytes_so_far: so_far,
         }
     }
@@ -587,5 +639,312 @@ mod tests {
         assert!(node_egress(&on, &EgressTracker::with_service()).external);
         assert!(!node_egress(&on, &EgressTracker::without_service()).external);
         assert!(!node_egress(&config(&[]), &EgressTracker::with_service()).external);
+    }
+
+    // ------------------------------------------------------ slice 4
+
+    use stratum_node_core::LanDestination;
+
+    fn lan_on() -> Config {
+        config(&[
+            Change::new("egress.external_enabled", true),
+            Change::new("egress.lan_enabled", true),
+            Change::new("egress.actuation_enabled", true),
+            Change::new(
+                "egress.lan_cidrs",
+                stratum_node_config::Value::from(vec!["192.168.10.0/24".to_owned()]),
+            ),
+        ])
+    }
+
+    fn lan_dest(host: &str, port: u16) -> LanDestination {
+        LanDestination::new(host, port).expect("a LAN destination")
+    }
+
+    fn lan_egress() -> ManifestEgress {
+        ManifestEgress {
+            external: vec![dest("a.example.org")],
+            lan: vec![
+                lan_dest("192.168.10.7", 8080),
+                lan_dest("192.168.99.7", 8080),
+                lan_dest("nas.home.example", 445),
+            ],
+            actuates: false,
+            max_bytes: None,
+        }
+    }
+
+    fn manifest_with(egress: ManifestEgress) -> Manifest {
+        let mut manifest = manifest(None);
+        manifest.egress = Some(egress);
+        manifest
+    }
+
+    fn lan_manifest() -> Manifest {
+        manifest_with(lan_egress())
+    }
+
+    /// A manifest that says it acts on something outside the node.
+    fn acting_manifest() -> Manifest {
+        manifest_with(ManifestEgress {
+            actuates: true,
+            ..lan_egress()
+        })
+    }
+
+    /// What a member consented to in the LAN class and the actuation.
+    struct Consent {
+        lan: Vec<LanDestination>,
+        actuates: bool,
+    }
+
+    impl Consent {
+        fn lan(lan: Vec<LanDestination>) -> Self {
+            Self {
+                lan,
+                actuates: false,
+            }
+        }
+
+        fn acting(lan: Vec<LanDestination>) -> Self {
+            Self {
+                lan,
+                actuates: true,
+            }
+        }
+    }
+
+    const ALL: EgressApproval = EgressApproval {
+        external: true,
+        lan: true,
+        actuation: true,
+    };
+
+    fn lan_input(
+        manifest: &Manifest,
+        approval: EgressApproval,
+        consent: Consent,
+    ) -> EgressLeaseInput {
+        EgressLeaseInput {
+            manifest_json: serde_json::to_string(manifest).expect("json"),
+            consented: vec![dest("a.example.org")],
+            consented_lan: consent.lan,
+            consented_actuates: consent.actuates,
+            ..input(approval, vec![dest("a.example.org")], 0)
+        }
+    }
+
+    /// SJ141: the LAN class and the actuation declaration are each a gate of
+    /// their own in the view: the approval, the node's switch, the node's
+    /// ranges and the service all have to be there, and an IP literal the
+    /// ranges do not hold is not listed.
+    #[test]
+    fn sj141_the_view_lists_the_lan_class_only_through_every_gate() {
+        let (_dir, store) = store();
+        let on = lan_on();
+        let service = EgressTracker::with_service();
+        let now = UnixTime::from_secs(900);
+        let manifest = lan_manifest();
+        let consented = vec![
+            lan_dest("192.168.10.7", 8080),
+            lan_dest("192.168.99.7", 8080),
+            lan_dest("nas.home.example", 445),
+        ];
+        let listed = |config: &Config, tracker: &EgressTracker, input: &EgressLeaseInput| {
+            lease_view(&store, config, tracker, input, now)
+                .map(|view| view.lan_destinations)
+                .unwrap_or_default()
+        };
+        let input = lan_input(&manifest, ALL, Consent::lan(consented.clone()));
+        assert_eq!(
+            listed(&on, &service, &input),
+            vec![
+                lan_dest("192.168.10.7", 8080),
+                lan_dest("nas.home.example", 445)
+            ],
+            "the literal the ranges do not hold is not listed"
+        );
+        let ranges_empty = config(&[
+            Change::new("egress.external_enabled", true),
+            Change::new("egress.lan_enabled", true),
+        ]);
+        assert!(
+            listed(&ranges_empty, &service, &input).is_empty(),
+            "no range"
+        );
+        let lan_off = config(&[
+            Change::new("egress.external_enabled", true),
+            Change::new(
+                "egress.lan_cidrs",
+                stratum_node_config::Value::from(vec!["192.168.10.0/24".to_owned()]),
+            ),
+        ]);
+        assert!(listed(&lan_off, &service, &input).is_empty(), "the switch");
+        assert!(
+            listed(&on, &EgressTracker::without_service(), &input).is_empty(),
+            "no service to enforce it"
+        );
+        let not_approved = lan_input(&manifest, YES, Consent::lan(consented.clone()));
+        assert!(
+            listed(&on, &service, &not_approved).is_empty(),
+            "the approval"
+        );
+        let not_consented = lan_input(&manifest, ALL, Consent::lan(Vec::new()));
+        assert!(
+            listed(&on, &service, &not_consented).is_empty(),
+            "the consent"
+        );
+        // The consent narrows: only what was consented to is listed.
+        let some = lan_input(
+            &manifest,
+            ALL,
+            Consent::lan(vec![lan_dest("nas.home.example", 445)]),
+        );
+        assert_eq!(
+            listed(&on, &service, &some),
+            vec![lan_dest("nas.home.example", 445)]
+        );
+        // The external list of the same lease is still listed beside it.
+        let view = lease_view(&store, &on, &service, &input, now).expect("a view");
+        assert_eq!(view.destinations, vec![dest("a.example.org")]);
+        // A view with only LAN destinations is still a view.
+        let only_lan = EgressLeaseInput {
+            consented: Vec::new(),
+            ..lan_input(&manifest, ALL, Consent::lan(consented))
+        };
+        assert!(lease_view(&store, &on, &service, &only_lan, now).is_some());
+    }
+
+    /// SJ142: an application that says it acts on something outside the node
+    /// reaches nothing unless the administrator approved actuation, the node
+    /// switched it on **and** the member consented to it; an application that
+    /// does not say so is not helped or hindered by any of the three.
+    #[test]
+    fn sj142_an_actuating_application_reaches_nothing_without_its_own_three_gates() {
+        let (_dir, store) = store();
+        let on = lan_on();
+        let service = EgressTracker::with_service();
+        let now = UnixTime::from_secs(900);
+        let acts = acting_manifest();
+        let consented = vec![lan_dest("192.168.10.7", 8080)];
+        let reaches = |config: &Config, input: &EgressLeaseInput| {
+            lease_view(&store, config, &service, input, now).is_some()
+        };
+        assert!(reaches(
+            &on,
+            &lan_input(&acts, ALL, Consent::acting(consented.clone()))
+        ));
+        assert!(
+            !reaches(&on, &lan_input(&acts, ALL, Consent::lan(consented.clone()))),
+            "the member did not consent to the actuation"
+        );
+        assert!(
+            !reaches(
+                &on,
+                &lan_input(
+                    &acts,
+                    EgressApproval {
+                        actuation: false,
+                        ..ALL
+                    },
+                    Consent::acting(consented.clone())
+                )
+            ),
+            "the administrator did not approve it"
+        );
+        let switch_off = config(&[
+            Change::new("egress.external_enabled", true),
+            Change::new("egress.lan_enabled", true),
+            Change::new(
+                "egress.lan_cidrs",
+                stratum_node_config::Value::from(vec!["192.168.10.0/24".to_owned()]),
+            ),
+        ]);
+        assert!(
+            !reaches(
+                &switch_off,
+                &lan_input(&acts, ALL, Consent::acting(consented.clone()))
+            ),
+            "the node's switch is off: not even the external list"
+        );
+        // An application that does not say so is not affected by them.
+        let quiet = lan_manifest();
+        assert!(reaches(
+            &switch_off,
+            &lan_input(&quiet, ALL, Consent::lan(consented))
+        ));
+        // The terms carry the declaration, so that the member's hash covers it.
+        let terms = terms_from(
+            &acts,
+            ALL,
+            node_egress(&on, &service),
+            &on,
+            stratum_node_core::InstallationId::from_bytes([1; 16]),
+            stratum_node_core::ApplicationId::from_bytes([2; 16]),
+        );
+        assert!(terms.actuates());
+        assert_eq!(
+            terms.lan().len(),
+            2,
+            "the literal outside the range is not offered"
+        );
+        let without = terms_from(
+            &acts,
+            EgressApproval {
+                actuation: false,
+                ..ALL
+            },
+            node_egress(&on, &service),
+            &on,
+            stratum_node_core::InstallationId::from_bytes([1; 16]),
+            stratum_node_core::ApplicationId::from_bytes([2; 16]),
+        );
+        assert!(
+            without.is_empty(),
+            "nothing is offered without the approval"
+        );
+    }
+
+    /// SJ143: the view the service is polled with carries the ranges only
+    /// while the node has the LAN class on and an egress service to enforce
+    /// it.
+    #[test]
+    fn sj143_the_poll_view_carries_the_ranges_only_while_the_class_is_on() {
+        let (_dir, store) = store();
+        let now = UnixTime::from_secs(900);
+        let service = EgressTracker::with_service();
+        let view = build_view(&store, &lan_on(), &service, now).expect("a view");
+        assert_eq!(
+            view.lan_cidrs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["192.168.10.0/24"]
+        );
+        assert_eq!(
+            build_view(&store, &config(&[]), &service, now)
+                .expect("a view")
+                .lan_cidrs,
+            Vec::<stratum_node_core::Cidr>::new()
+        );
+        assert_eq!(
+            build_view(&store, &lan_on(), &EgressTracker::without_service(), now)
+                .expect("a view")
+                .lan_cidrs,
+            Vec::<stratum_node_core::Cidr>::new()
+        );
+    }
+
+    /// The node offers the LAN class only with the switch, a service and a
+    /// range.
+    #[test]
+    fn the_node_offers_lan_only_with_a_switch_a_service_and_a_range() {
+        let service = EgressTracker::with_service();
+        assert!(node_egress(&lan_on(), &service).lan);
+        assert!(node_egress(&lan_on(), &service).actuation);
+        assert!(!node_egress(&lan_on(), &EgressTracker::without_service()).lan);
+        let no_range = config(&[Change::new("egress.lan_enabled", true)]);
+        assert!(!node_egress(&no_range, &service).lan);
+        assert!(!node_egress(&config(&[]), &service).lan);
     }
 }

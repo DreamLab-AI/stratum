@@ -14,7 +14,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
 
-use crate::app_egress::{EgressDestination, ManifestEgress, MAX_EGRESS_DESTINATIONS};
+use crate::app_egress::{
+    EgressDestination, LanDestination, ManifestEgress, MAX_EGRESS_DESTINATIONS,
+    MAX_LAN_DESTINATIONS,
+};
 use crate::app_secrets::{
     is_valid_secret_name, ManifestSecret, MAX_MANIFEST_SECRETS, MAX_SECRET_DESCRIPTION_CHARS,
 };
@@ -1061,10 +1064,13 @@ pub enum ManifestRule {
     /// a repeated name, or a description over 200 characters or holding a
     /// control character.
     Secrets,
-    /// `egress` is not an object with one to eight exact `external`
-    /// destinations (a DNS name and a port; no wildcard, no IP literal, no
-    /// duplicate) and an optional positive `max_bytes`; or it names `lan`,
-    /// which this node does not offer.
+    /// `egress` is not an object whose `external` (up to eight exact DNS
+    /// names and ports; no wildcard, no IP literal) and `lan` (up to eight
+    /// DNS names or canonical IP literals in private space, with ports; no
+    /// wildcard) lists hold at least one destination between them, with no
+    /// duplicate and no host in both lists; or `max_bytes` is not
+    /// positive; or `actuates` is not a boolean, or is `true` without a
+    /// destination or without `schedule.missed` being `"skip"`.
     Egress,
 }
 
@@ -1155,9 +1161,8 @@ const MANIFEST_MEMBERS: [&str; 11] = [
     "egress",
 ];
 
-/// The members of `egress`. `lan` is not among them: the LAN class is not
-/// offered, and a manifest that names it is refused as `egress`.
-const EGRESS_MEMBERS: [&str; 2] = ["external", "max_bytes"];
+/// The members of `egress`.
+const EGRESS_MEMBERS: [&str; 4] = ["external", "lan", "actuates", "max_bytes"];
 
 /// The members of a destination.
 const DESTINATION_MEMBERS: [&str; 2] = ["host", "port"];
@@ -1269,6 +1274,11 @@ fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         None => Vec::new(),
     };
     let egress = map.get("egress").map(read_egress).transpose()?;
+    if egress.as_ref().is_some_and(|egress| egress.actuates)
+        && schedule.as_ref().and_then(|schedule| schedule.missed) != Some(MissedPolicy::Skip)
+    {
+        return Err(ManifestError::new(ManifestRule::Egress, "egress.actuates"));
+    }
     Ok(Manifest {
         name,
         version,
@@ -1284,23 +1294,79 @@ fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
     })
 }
 
-/// Reads `egress`: one to eight exact external destinations and an
-/// optional positive byte ceiling. `lan` is refused.
+/// Reads `egress`: up to eight exact external destinations, up to eight LAN
+/// destinations (at least one destination in all), whether the application
+/// says it actuates, and an optional positive byte ceiling.
 fn read_egress(value: &Value) -> Result<ManifestEgress, ManifestError> {
     let map = object(value, "egress")?;
-    if map.contains_key("lan") {
+    no_unknown(map, &EGRESS_MEMBERS, "egress")?;
+    let external: Vec<EgressDestination> = match map.get("external") {
+        None => Vec::new(),
+        Some(list) => read_destinations(
+            list,
+            "egress.external",
+            MAX_EGRESS_DESTINATIONS,
+            |host, port| EgressDestination::new(host, port).map_err(egress_field),
+        )?,
+    };
+    let lan: Vec<LanDestination> = match map.get("lan") {
+        None => Vec::new(),
+        Some(list) => read_destinations(list, "egress.lan", MAX_LAN_DESTINATIONS, |host, port| {
+            LanDestination::new(host, port).map_err(egress_field)
+        })?,
+    };
+    if external.is_empty() && lan.is_empty() {
+        return Err(ManifestError::new(ManifestRule::Egress, "egress"));
+    }
+    if external
+        .iter()
+        .any(|outside| lan.iter().any(|inside| inside.host() == outside.host()))
+    {
         return Err(ManifestError::new(ManifestRule::Egress, "egress.lan"));
     }
-    no_unknown(map, &EGRESS_MEMBERS, "egress")?;
-    let entries = required(map, "external", "egress.external")?
-        .as_array()
-        .ok_or_else(|| ManifestError::new(ManifestRule::WrongType, "egress.external"))?;
-    if entries.is_empty() || entries.len() > MAX_EGRESS_DESTINATIONS {
-        return Err(ManifestError::new(ManifestRule::Egress, "egress.external"));
+    let actuates = match map.get("actuates") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| ManifestError::new(ManifestRule::WrongType, "egress.actuates"))?,
+    };
+    let max_bytes = match map.get("max_bytes") {
+        None => None,
+        Some(value) => Some(positive(value, "egress.max_bytes", ManifestRule::Egress)?),
+    };
+    Ok(ManifestEgress {
+        external,
+        lan,
+        actuates,
+        max_bytes,
+    })
+}
+
+/// Which part of a destination a refusal names.
+fn egress_field(err: crate::EgressDestinationError) -> &'static str {
+    match err {
+        crate::EgressDestinationError::Port => "port",
+        _ => "host",
     }
-    let mut external: Vec<EgressDestination> = Vec::with_capacity(entries.len());
+}
+
+/// Reads one list of destinations: an array of at most `max` objects with
+/// exactly a `host` and a `port`, each made by `make`, none repeated.
+fn read_destinations<T: PartialEq>(
+    value: &Value,
+    list_field: &str,
+    max: usize,
+    make: impl Fn(String, u16) -> Result<T, &'static str>,
+) -> Result<Vec<T>, ManifestError> {
+    let entries = value
+        .as_array()
+        .ok_or_else(|| ManifestError::new(ManifestRule::WrongType, list_field))?;
+    if entries.is_empty() || entries.len() > max {
+        return Err(ManifestError::new(ManifestRule::Egress, list_field));
+    }
+    let mut found: Vec<T> = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
-        let prefix = format!("egress.external[{index}]");
+        let prefix = format!("{list_field}[{index}]");
         let entry = object(entry, &prefix)?;
         no_unknown(entry, &DESTINATION_MEMBERS, &prefix)?;
         let host_field = format!("{prefix}.host");
@@ -1310,26 +1376,20 @@ fn read_egress(value: &Value) -> Result<ManifestEgress, ManifestError> {
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
             .ok_or_else(|| ManifestError::new(ManifestRule::Egress, port_field.clone()))?;
-        let destination = EgressDestination::new(host, port).map_err(|err| {
-            let field = match err {
-                crate::EgressDestinationError::Port => port_field,
-                _ => host_field,
+        let destination = make(host.to_owned(), port).map_err(|part| {
+            let field = if part == "port" {
+                port_field
+            } else {
+                host_field
             };
             ManifestError::new(ManifestRule::Egress, field)
         })?;
-        if external.contains(&destination) {
+        if found.contains(&destination) {
             return Err(ManifestError::new(ManifestRule::Egress, prefix));
         }
-        external.push(destination);
+        found.push(destination);
     }
-    let max_bytes = match map.get("max_bytes") {
-        None => None,
-        Some(value) => Some(positive(value, "egress.max_bytes", ManifestRule::Egress)?),
-    };
-    Ok(ManifestEgress {
-        external,
-        max_bytes,
-    })
+    Ok(found)
 }
 
 /// Reads `secrets`: up to eight objects, each with a unique name.

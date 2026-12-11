@@ -57,6 +57,24 @@ impl Connector for Echo {
     }
 }
 
+/// A real `ClientHello` naming `host`, made by rustls's own client.
+fn hello(host: &str) -> Vec<u8> {
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let mut connection = rustls::ClientConnection::new(
+        std::sync::Arc::new(config),
+        rustls::pki_types::ServerName::try_from(host.to_owned()).unwrap(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    connection.write_tls(&mut out).unwrap();
+    out
+}
+
 fn lease(n: u8) -> LeaseId {
     LeaseId::from_bytes([n; 16])
 }
@@ -64,12 +82,14 @@ fn lease(n: u8) -> LeaseId {
 fn view_of(leases: &[u8]) -> EgressView {
     EgressView {
         fresh_secs: 300,
+        lan_cidrs: Vec::new(),
         leases: leases
             .iter()
             .map(|n| EgressLeaseView {
                 lease: lease(*n),
                 expires_in_secs: 600,
                 destinations: vec![EgressDestination::new("api.example.org", 443).unwrap()],
+                lan_destinations: Vec::new(),
                 max_bytes: 1 << 20,
                 carried: 0,
             })
@@ -245,10 +265,13 @@ async fn sj101_sockets_follow_the_view_and_a_tunnel_runs_through_a_real_socket()
         "{}",
         String::from_utf8_lossy(&head)
     );
-    stream.write_all(b"hello").await.unwrap();
-    let mut echoed = [0u8; 5];
+    // An external tunnel opens with a TLS hello naming the destination; the
+    // echo gives it back.
+    let first = hello("api.example.org");
+    stream.write_all(&first).await.unwrap();
+    let mut echoed = vec![0u8; first.len()];
     stream.read_exact(&mut echoed).await.unwrap();
-    assert_eq!(&echoed, b"hello");
+    assert_eq!(echoed, first);
 
     // Lease 2 leaves the view: its socket goes, its directory stays; lease
     // 1's socket stays.
@@ -336,6 +359,7 @@ async fn the_poll_reports_what_is_held_and_applies_the_view_it_is_answered_with(
     let config = PollerConfig {
         controller_socket: socket,
         boot: BootId::from_bytes([5; 16]),
+        own_networks: || Some(Vec::new()),
     };
     let egress = Egress::new(Public, Echo, Limits::default());
     let sockets = Sockets::new(&bridge);
@@ -382,6 +406,7 @@ async fn an_unreachable_or_garbled_controller_changes_nothing() {
     let config = PollerConfig {
         controller_socket: socket.clone(),
         boot: BootId::from_bytes([5; 16]),
+        own_networks: || Some(Vec::new()),
     };
     let egress = Egress::new(Public, Echo, Limits::default());
     let sockets = Sockets::new(dir.path().join("bridge"));

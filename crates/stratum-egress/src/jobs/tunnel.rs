@@ -13,7 +13,10 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Instant};
 
-use super::registry::{Egress, LeaseEntry, Refusal, TunnelSlot};
+use stratum_node_core::{lan_address_allowed, Cidr};
+
+use super::hello::{names_match, read_hello, Hello};
+use super::registry::{Class, Egress, LeaseEntry, Refusal, TunnelSlot};
 use crate::policy::is_public_ip;
 
 const MAX_HEAD_BYTES: usize = 8192;
@@ -120,6 +123,18 @@ impl Connector for TcpConnector {
     }
 }
 
+/// Whether `ip` belongs to `class`: public for an external destination;
+/// inside the node's LAN ranges, clear of the table of addresses no class
+/// may reach and of this service's own networks, for a LAN one.
+fn belongs(class: Class, ip: IpAddr, lan_ranges: &[Cidr], own_networks: Option<&[Cidr]>) -> bool {
+    match class {
+        Class::External => is_public_ip(ip),
+        // Without a reading of its own networks the service cannot tell
+        // the host's gateway from a device: it reaches no LAN address.
+        Class::Lan => own_networks.is_some_and(|own| lan_address_allowed(ip, lan_ranges, own)),
+    }
+}
+
 /// The destination as the report records it, and so as the audit log shows
 /// it: a host name in the grammar of RFC 1123 (labels of 1 to 63 lower-case
 /// letters, digits and hyphens, none starting or ending with a hyphen, 253
@@ -156,13 +171,17 @@ fn parse_authority(target: &str) -> Option<(String, u16)> {
     Some((host.to_ascii_lowercase(), port))
 }
 
-async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<String> {
+/// Reads the request head. Returns it and whatever the client sent behind
+/// it: a client that does not wait for the answer sends its first bytes
+/// right after the head, and they are the tunnel's, not the head's.
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<(String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            return String::from_utf8(buf[..pos].to_vec())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"));
+            let head = String::from_utf8(buf[..pos].to_vec())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))?;
+            return Ok((head, buf[pos + 4..].to_vec()));
         }
         if buf.len() >= MAX_HEAD_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
@@ -201,7 +220,8 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let Ok(Ok(head)) = timeout(self.limits.handshake, read_head(&mut client)).await else {
+        let Ok(Ok((head, behind))) = timeout(self.limits.handshake, read_head(&mut client)).await
+        else {
             return;
         };
         let request = head.lines().next().unwrap_or_default();
@@ -217,48 +237,68 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             return;
         };
         let record_as = recorded(&destination.0, destination.1);
-        let slot = match self.admit(&lease, &destination, &record_as) {
+        let mut slot = match self.admit(&lease, &destination, &record_as) {
             Ok(slot) => slot,
             Err(refusal) => {
                 answer(&mut client, refusal.status, refusal.reason).await;
                 return;
             }
         };
-        // Past the allowlist and the limits: only now is the name resolved.
-        let addrs = match timeout(
-            self.limits.connect,
-            self.resolver.resolve(&destination.0, destination.1),
-        )
-        .await
-        {
-            Ok(Ok(addrs)) if !addrs.is_empty() => addrs,
-            _ => {
-                return self
-                    .refuse_and_answer(&lease, &destination, &mut client, Refusal::RESOLVE)
-                    .await
-            }
+        let class = slot.class;
+        let addrs = match (class, destination.0.parse::<IpAddr>()) {
+            // A LAN destination that is an IP literal is connected to as
+            // written: there is no name to resolve, and what it says is
+            // judged below like any other address.
+            (Class::Lan, Ok(ip)) => vec![ip],
+            // Past the allowlist and the limits: only now is the name
+            // resolved.
+            _ => match timeout(
+                self.limits.connect,
+                self.resolver.resolve(&destination.0, destination.1),
+            )
+            .await
+            {
+                Ok(Ok(addrs)) if !addrs.is_empty() => addrs,
+                _ => {
+                    return self
+                        .refuse_and_answer(&lease, &destination, &mut client, Refusal::RESOLVE)
+                        .await
+                }
+            },
         };
-        // Every address is classified; one that is not public refuses the
-        // whole answer.
-        if addrs.iter().any(|ip| !is_public_ip(*ip)) {
+        // The policy is read only now, after the resolve (which may take as
+        // long as `connect`): an address is judged by what the ranges and
+        // the service's own networks say when it is about to be used.
+        let (lan_ranges, own_networks) = self.lan_policy();
+        // Every address is classified, by the class the destination was
+        // listed in; one that does not belong refuses the whole answer.
+        if addrs
+            .iter()
+            .any(|ip| !belongs(class, *ip, &lan_ranges, own_networks.as_deref()))
+        {
             return self
                 .refuse_and_answer(&lease, &destination, &mut client, Refusal::ADDRESS_CLASS)
                 .await;
         }
-        let mut upstream = None;
-        for ip in addrs {
-            let addr = SocketAddr::new(ip, destination.1);
-            if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
-            {
-                upstream = Some(stream);
-                break;
+        let upstream = self.connect_first(&slot, addrs, &destination, class).await;
+        let upstream = match upstream {
+            Ok(upstream) => upstream,
+            Err(refusal) => {
+                return self
+                    .refuse_and_answer(&lease, &destination, &mut client, refusal)
+                    .await
             }
-        }
-        let Some(upstream) = upstream else {
-            return self
-                .refuse_and_answer(&lease, &destination, &mut client, Refusal::CONNECT)
-                .await;
         };
+        // `record_address` re-judged the connection against the policy of
+        // this moment; if that (or a narrowing, or the lease leaving the
+        // view) cut it, no 200 and no payload byte is sent. The refusal
+        // recorded is the real cause.
+        if *slot.kill.borrow() {
+            let refusal = slot.kill_refusal(&destination);
+            return self
+                .refuse_and_answer(&lease, &destination, &mut client, refusal)
+                .await;
+        }
         if client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -267,7 +307,65 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             return;
         }
         let _ = client.flush().await;
-        self.copy(slot, &destination, client, upstream).await;
+        let mut first = behind;
+        if class == Class::External {
+            // The first bytes must be a TLS hello that names this very
+            // destination; nothing is sent on until they do. The wait ends
+            // at once if the lease leaves the view or narrows past this
+            // destination, at its deadline, or when the view goes stale.
+            let read = tokio::select! {
+                read = read_hello(&mut client, first, self.limits.handshake) => read,
+                _ = slot.kill.wait_for(|killed| *killed) => return,
+                () = tokio::time::sleep_until(slot.expires) => return,
+                () = self.view_gone() => return,
+            };
+            match read {
+                (bytes, Hello::Name(name)) if names_match(&name, &destination.0) => first = bytes,
+                _ => {
+                    self.refuse_after(
+                        &lease,
+                        &recorded(&destination.0, destination.1),
+                        Refusal::SERVER_NAME.reason,
+                    );
+                    return;
+                }
+            }
+        }
+        self.copy(slot, &destination, client, upstream, first).await;
+    }
+
+    /// Connects to the first address that answers and records it, which
+    /// judges the connection again against the policy of this moment.
+    async fn connect_first(
+        &self,
+        slot: &TunnelSlot,
+        addrs: Vec<IpAddr>,
+        destination: &(String, u16),
+        class: Class,
+    ) -> Result<C::Stream, Refusal> {
+        for ip in addrs {
+            // Each address is judged by the policy of the moment it is
+            // dialled, not that of the resolve: a narrowing during an
+            // earlier address's timeout is honoured, and a kill ends the
+            // attempts. (The dial itself is a TCP handshake that cannot be
+            // recalled once started; no payload follows it.)
+            if *slot.kill.borrow() {
+                return Err(slot.kill_refusal(destination));
+            }
+            let (ranges, own) = self.lan_policy();
+            if !belongs(class, ip, &ranges, own.as_deref()) {
+                // One address out of policy refuses the whole answer, as at
+                // the resolve.
+                return Err(Refusal::ADDRESS_CLASS);
+            }
+            let addr = SocketAddr::new(ip, destination.1);
+            if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
+            {
+                self.record_address(slot, ip);
+                return Ok(stream);
+            }
+        }
+        Err(Refusal::CONNECT)
     }
 
     async fn refuse_and_answer<S: AsyncWrite + Unpin>(
@@ -294,6 +392,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         destination: &(String, u16),
         client: S,
         upstream: U,
+        first: Vec<u8>,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send,
         U: AsyncRead + AsyncWrite + Unpin + Send,
@@ -302,8 +401,26 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         let touched = AtomicU64::new(0);
         let started = Instant::now();
         let (client_r, client_w) = tokio::io::split(client);
-        let (upstream_r, upstream_w) = tokio::io::split(upstream);
+        let (upstream_r, mut upstream_w) = tokio::io::split(upstream);
         let entry = Arc::clone(&slot.entry);
+        // What the client sent before the tunnel was running (its first
+        // bytes), counted against the cap like any other.
+        if *slot.kill.borrow() {
+            return;
+        }
+        if !first.is_empty() {
+            let wanted = u64::try_from(first.len()).unwrap_or(u64::MAX);
+            let allowed = usize::try_from(entry.reserve(wanted)).unwrap_or(0);
+            let sent = timeout(idle, upstream_w.write_all(&first[..allowed]))
+                .await
+                .is_ok_and(|written| written.is_ok());
+            if sent {
+                entry.count(destination, u64::try_from(allowed).unwrap_or(0), 0);
+            }
+            if !sent || allowed < first.len() {
+                return;
+            }
+        }
         let up = pump(
             client_r,
             upstream_w,
@@ -326,8 +443,9 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         );
         let both = async { tokio::try_join!(up, down) };
         tokio::select! {
-            _ = both => {}
+            biased;
             _ = slot.kill.wait_for(|killed| *killed) => {}
+            _ = both => {}
             () = tokio::time::sleep_until(slot.expires) => {}
             () = self.view_gone() => {}
         }

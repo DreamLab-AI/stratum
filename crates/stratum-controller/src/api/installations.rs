@@ -14,7 +14,8 @@
 //! | `POST /api/v1/installations/{id}/withdraw` | → `withdrawn`, answered `enforcing` |
 //! | `POST /api/v1/installations/{id}/cleanup` | reports cleaned containers |
 //! | `POST /api/v1/installations/{id}/resume` | removes the key's `restore` reason |
-//! | `GET /api/v1/installations/{id}/egress` | what the member consented to, what is in force now and the day's bytes (Step 4f, slice 3) |
+//! | `GET /api/v1/installations/{id}/egress` | what the member consented to, what is in force now and the day's bytes (Step 4f, slice 3); whether the node now offers more than the consent covers (slice 4) |
+//! | `POST /api/v1/installations/{id}/egress-consent` | the member's second consent, to the terms on offer now, of an `active` installation (Step 4f, slice 4) |
 //! | `GET /api/v1/installations/{id}/secrets` | the declared secrets, their states, and the signer's recipient with the node's signature (Step 4f, slice 2) |
 //! | `POST /api/v1/installations/{id}/secret` | sets or replaces one secret: the value is an `age` file for the signer's recipient |
 //! | `POST /api/v1/installations/{id}/secret-delete` | removes one secret |
@@ -893,6 +894,10 @@ fn signature_event(ctx: &RequestCtx) -> Vec<u8> {
 /// free, and in both cases nothing is committed. The stored answer says
 /// `workspace: null`; [`confirmed`] then finishes the reservation at the
 /// runner and answers from the slot row.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the consent is one ordered procedure: authenticate, replay, slots, hash, commit, confirm"
+)]
 fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = installation_in_path(ctx, "/consent")?;
     let signer = signer_of(ctx, now)?;
@@ -957,7 +962,8 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         event: signature_event(ctx),
     };
     let presented = consent.grant_sha256;
-    let node_offers = crate::egress::node_egress(core.runtime.running.config(), app.egress());
+    let config = core.runtime.running.config().clone();
+    let node_offers = crate::egress::node_egress(&config, app.egress());
     let installation_wire = convert::installation_id(&id)?;
     let application_wire = convert::application_id(installation.application_id())?;
     let outcome = core
@@ -968,7 +974,15 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             &consent,
             &slot_names,
             |rows| convert::consent_combine(rows, &presented),
-            |inputs| egress::offer(inputs, node_offers, installation_wire, application_wire),
+            |inputs| {
+                egress::offer(
+                    inputs,
+                    node_offers,
+                    &config,
+                    installation_wire,
+                    application_wire,
+                )
+            },
             |consented| match consented.installation.state().to_wire() {
                 Ok(state) => stored_json(
                     StatusCode::OK,
@@ -1512,6 +1526,10 @@ async fn egress_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, egress::show).await
 }
 
+async fn egress_consent_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, egress::reconsent).await
+}
+
 async fn secrets_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, secrets::list).await
 }
@@ -1539,6 +1557,10 @@ pub(super) fn router() -> Router<App> {
         .route("/api/v1/installations/{id}/cleanup", post(cleanup_route))
         .route("/api/v1/installations/{id}/resume", post(resume_route))
         .route("/api/v1/installations/{id}/egress", get(egress_route))
+        .route(
+            "/api/v1/installations/{id}/egress-consent",
+            post(egress_consent_route),
+        )
         .route("/api/v1/installations/{id}/secrets", get(secrets_route))
         .route("/api/v1/installations/{id}/secret", post(secret_route))
         .route(

@@ -20,8 +20,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustls::pki_types::ServerName;
 use stratum_egress::jobs::{Connector, Egress, Limits, Resolver};
-use stratum_node_core::EgressDestination;
+use stratum_node_core::{Cidr, EgressDestination, LanDestination};
 use stratum_work_wire::egress::{EgressLeaseView, EgressView};
 use stratum_work_wire::lease::LeaseId;
 use tokio::io::{duplex, AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
@@ -46,11 +47,18 @@ impl Events {
 struct FakeResolver {
     table: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
     events: Events,
+    /// When set, a resolve waits here (after recording that it started)
+    /// until the test notifies it.
+    hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl Resolver for FakeResolver {
     async fn resolve(&self, host: &str, _port: u16) -> io::Result<Vec<IpAddr>> {
         self.events.push(format!("resolve {host}"));
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         self.table
             .lock()
             .unwrap()
@@ -66,6 +74,9 @@ struct FakeConnector {
     events: Events,
     far: Arc<Mutex<Vec<(SocketAddr, DuplexStream)>>>,
     refuse: Arc<Mutex<bool>>,
+    /// When set, a connect waits here (after recording that it started)
+    /// until the test notifies it.
+    hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl Connector for FakeConnector {
@@ -73,6 +84,10 @@ impl Connector for FakeConnector {
 
     async fn connect(&self, addr: SocketAddr) -> io::Result<DuplexStream> {
         self.events.push(format!("connect {addr}"));
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         if *self.refuse.lock().unwrap() {
             return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
         }
@@ -87,25 +102,30 @@ struct Rig {
     events: Events,
     connector: FakeConnector,
     names: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+    hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 fn rig(limits: Limits) -> Rig {
     let events = Events::default();
     let names: Arc<Mutex<HashMap<String, Vec<IpAddr>>>> = Arc::default();
+    let hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>> = Arc::default();
     let resolver = FakeResolver {
         table: Arc::clone(&names),
         events: events.clone(),
+        hold: Arc::clone(&hold),
     };
     let connector = FakeConnector {
         events: events.clone(),
         far: Arc::default(),
         refuse: Arc::default(),
+        hold: Arc::default(),
     };
     Rig {
         egress: Egress::new(resolver, connector.clone(), limits),
         events,
         connector,
         names,
+        hold,
     }
 }
 
@@ -129,6 +149,7 @@ fn dest(host: &str, port: u16) -> EgressDestination {
 fn view(leases: Vec<EgressLeaseView>) -> EgressView {
     EgressView {
         fresh_secs: 300,
+        lan_cidrs: Vec::new(),
         leases,
     }
 }
@@ -138,6 +159,7 @@ fn item(n: u8, destinations: &[(&str, u16)], expires_in: u64, max_bytes: u64) ->
         lease: lease(n),
         expires_in_secs: expires_in,
         destinations: destinations.iter().map(|(h, p)| dest(h, *p)).collect(),
+        lan_destinations: Vec::new(),
         max_bytes,
         carried: 0,
     }
@@ -177,6 +199,47 @@ async fn connect(rig: &Rig, n: u8, target: &str) -> (u16, DuplexStream) {
 }
 
 const PUBLIC: &str = "93.184.216.34";
+
+/// The first message a real TLS client sends to `host`: a `ClientHello` made
+/// by rustls's own client, with its post-quantum key share, so that it is
+/// about two kilobytes and may arrive in pieces.
+fn hello(host: &str) -> Vec<u8> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let mut connection = rustls::ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from(host.to_owned()).unwrap(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    connection.write_tls(&mut out).unwrap();
+    out
+}
+
+fn len(bytes: &[u8]) -> u64 {
+    u64::try_from(bytes.len()).unwrap()
+}
+
+/// A tunnel made the way a job makes one to an external destination: the
+/// `CONNECT`, the 200, then a TLS hello naming the host, read at the far
+/// end. Returns the client end, the far end and the hello's length, which
+/// the service has counted.
+async fn tunnel(rig: &Rig, n: u8, target: &str) -> (DuplexStream, DuplexStream, u64) {
+    let (status, mut client) = connect(rig, n, target).await;
+    assert_eq!(status, 200, "{target}");
+    let host = target.rsplit_once(':').unwrap().0;
+    let bytes = hello(host);
+    client.write_all(&bytes).await.unwrap();
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let mut got = vec![0u8; bytes.len()];
+    far.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, bytes, "the hello is forwarded unchanged");
+    (client, far, len(&bytes))
+}
 
 fn standard() -> Rig {
     let rig = rig(Limits::default());
@@ -274,7 +337,12 @@ async fn sj98_a_tunnel_is_made_only_to_an_exact_host_and_port() {
         before,
         "no name was resolved for a refusal"
     );
-    assert_eq!(refused_total(&rig, 1), 11);
+    // The two connections that were answered 200 earlier never sent a
+    // hello and were let go; they are not among these refusals.
+    assert_eq!(
+        refused_total(&rig, 1) - reason_count(&rig, 1, "server_name"),
+        11
+    );
     assert!(reason_count(&rig, 1, "not_listed") >= 8);
 }
 
@@ -459,9 +527,7 @@ async fn sj100_the_node_may_have_thirty_two_tunnels_and_no_thirty_third() {
 #[tokio::test(start_paused = true)]
 async fn sj100_an_idle_tunnel_is_closed_after_sixty_seconds_and_a_busy_one_is_not() {
     let rig = standard();
-    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
-    assert_eq!(status, 200);
-    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let (mut client, mut far, _) = tunnel(&rig, 1, "api.example.org:443").await;
     // Traffic in one direction keeps it open past 60 s in all.
     for _ in 0..4 {
         tokio::time::advance(Duration::from_secs(30)).await;
@@ -492,9 +558,7 @@ async fn sj100_no_tunnel_outlives_the_lease_deadline_and_none_opens_after_it() {
         100,
         1 << 20,
     )]));
-    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
-    assert_eq!(status, 200);
-    let far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let (mut client, far, _) = tunnel(&rig, 1, "api.example.org:443").await;
     // Keep it busy so only the deadline can end it.
     let keep = tokio::spawn(async move {
         let mut far = far;
@@ -527,12 +591,12 @@ async fn sj100_no_tunnel_outlives_the_lease_deadline_and_none_opens_after_it() {
 async fn sj100_the_byte_cap_counts_both_directions_and_every_tunnel_together() {
     let rig = rig(Limits::default());
     rig.name("api.example.org", &[PUBLIC]);
+    let first_hello = len(&hello("api.example.org"));
+    let cap = first_hello + 100;
     rig.egress
-        .apply_view(&view(vec![item(1, &[("api.example.org", 443)], 600, 100)]));
-    let (status, mut first) = connect(&rig, 1, "api.example.org:443").await;
-    assert_eq!(status, 200);
-    let mut far_first = rig.connector.far.lock().unwrap().pop().unwrap().1;
-    // 60 up, 30 down: 90 of 100.
+        .apply_view(&view(vec![item(1, &[("api.example.org", 443)], 600, cap)]));
+    let (mut first, mut far_first, _) = tunnel(&rig, 1, "api.example.org:443").await;
+    // The hello and 60 up, 30 down: 90 more than the hello of 100.
     first.write_all(&[1u8; 60]).await.unwrap();
     let mut got = [0u8; 60];
     far_first.read_exact(&mut got).await.unwrap();
@@ -540,11 +604,12 @@ async fn sj100_the_byte_cap_counts_both_directions_and_every_tunnel_together() {
     let mut back = [0u8; 30];
     first.read_exact(&mut back).await.unwrap();
 
-    // A second tunnel shares the cap: 10 more pass, the rest do not.
+    // A second tunnel shares the cap: 10 more pass, the rest do not, and
+    // its own hello is cut at the cap.
     let (status, mut second) = connect(&rig, 1, "api.example.org:443").await;
     assert_eq!(status, 200);
     let mut far_second = rig.connector.far.lock().unwrap().pop().unwrap().1;
-    second.write_all(&[3u8; 50]).await.unwrap();
+    second.write_all(&hello("api.example.org")).await.unwrap();
     let mut passed = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), far_second.read_to_end(&mut passed)).await;
     assert_eq!(passed.len(), 10, "only what the cap leaves");
@@ -559,7 +624,7 @@ async fn sj100_the_byte_cap_counts_both_directions_and_every_tunnel_together() {
         .filter(|r| r.reason.is_empty())
         .map(|r| r.bytes_up + r.bytes_down)
         .sum();
-    assert_eq!(carried, 100, "the report counts exactly what passed");
+    assert_eq!(carried, cap, "the report counts exactly what passed");
 }
 
 #[tokio::test(start_paused = true)]
@@ -577,8 +642,7 @@ async fn sj100_a_cap_of_zero_stops_every_tunnel() {
 #[tokio::test(start_paused = true)]
 async fn sj101_a_lease_that_leaves_the_view_has_its_tunnels_closed() {
     let rig = standard();
-    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
-    assert_eq!(status, 200);
+    let (mut client, _far, _) = tunnel(&rig, 1, "api.example.org:443").await;
     assert_eq!(rig.egress.leases_served(), [lease(1)]);
     rig.egress.apply_view(&view(vec![]));
     let mut rest = Vec::new();
@@ -601,8 +665,8 @@ async fn sj101_a_lease_whose_list_narrows_has_only_the_tunnels_to_the_dropped_de
         600,
         1 << 20,
     )]));
-    let (_, mut to_a) = connect(&rig, 1, "a.example.org:443").await;
-    let (_, mut to_b) = connect(&rig, 1, "b.example.org:443").await;
+    let (mut to_a, _far_a, _) = tunnel(&rig, 1, "a.example.org:443").await;
+    let (mut to_b, _far_b, _) = tunnel(&rig, 1, "b.example.org:443").await;
     assert_eq!(rig.egress.open_tunnels(), 2);
     rig.egress.apply_view(&view(vec![item(
         1,
@@ -649,8 +713,7 @@ async fn sj101_after_three_hundred_seconds_without_a_view_every_connect_is_refus
 #[tokio::test(start_paused = true)]
 async fn sj101_a_tunnel_open_when_the_view_goes_stale_is_closed() {
     let rig = standard();
-    let (_, mut client) = connect(&rig, 1, "api.example.org:443").await;
-    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let (mut client, mut far, _) = tunnel(&rig, 1, "api.example.org:443").await;
     // Traffic keeps the tunnel off the idle limit; the view is 299 s old.
     for _ in 0..29 {
         tokio::time::advance(Duration::from_secs(10)).await;
@@ -682,7 +745,7 @@ async fn sj101_a_tunnel_open_when_the_view_goes_stale_is_closed() {
 #[tokio::test(start_paused = true)]
 async fn sj101_close_all_refuses_everything_until_the_next_view() {
     let rig = standard();
-    let (_, mut client) = connect(&rig, 1, "api.example.org:443").await;
+    let (mut client, _far, _) = tunnel(&rig, 1, "api.example.org:443").await;
     rig.egress.close_all();
     let mut rest = Vec::new();
     assert!(
@@ -710,8 +773,7 @@ async fn the_report_counts_tunnels_and_bytes_each_way_and_bounds_the_refusals() 
         600,
         1 << 20,
     )]));
-    let (_, mut client) = connect(&rig, 1, "api.example.org:443").await;
-    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let (mut client, mut far, first) = tunnel(&rig, 1, "api.example.org:443").await;
     client.write_all(&[0u8; 40]).await.unwrap();
     far.read_exact(&mut [0u8; 40]).await.unwrap();
     far.write_all(&[0u8; 25]).await.unwrap();
@@ -724,7 +786,7 @@ async fn the_report_counts_tunnels_and_bytes_each_way_and_bounds_the_refusals() 
     assert_eq!(used.len(), 1);
     assert_eq!(
         (used[0].tunnels, used[0].bytes_up, used[0].bytes_down),
-        (1, 40, 25)
+        (1, first + 40, 25)
     );
     let refused: Vec<_> = reports.iter().filter(|r| !r.reason.is_empty()).collect();
     assert_eq!(refused.len(), 9, "eight named and one bucket");
@@ -745,15 +807,14 @@ async fn the_report_counts_tunnels_and_bytes_each_way_and_bounds_the_refusals() 
 #[tokio::test(start_paused = true)]
 async fn a_lease_that_left_the_view_keeps_reporting_its_final_figures() {
     let rig = standard();
-    let (_, mut client) = connect(&rig, 1, "api.example.org:443").await;
-    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let (mut client, mut far, first) = tunnel(&rig, 1, "api.example.org:443").await;
     client.write_all(&[0u8; 7]).await.unwrap();
     far.read_exact(&mut [0u8; 7]).await.unwrap();
     rig.egress.apply_view(&view(vec![]));
     let reports = rig.egress.usage_reports();
     assert!(reports
         .iter()
-        .any(|r| r.lease == lease(1) && r.bytes_up == 7 && r.reason.is_empty()));
+        .any(|r| r.lease == lease(1) && r.bytes_up == first + 7 && r.reason.is_empty()));
 }
 
 /// A service that restarted is told what the controller already counted for
@@ -762,18 +823,23 @@ async fn a_lease_that_left_the_view_keeps_reporting_its_final_figures() {
 async fn the_cap_holds_across_a_restart_because_the_view_says_what_was_carried() {
     let rig = rig(Limits::default());
     rig.name("api.example.org", &[PUBLIC]);
-    let mut resumed = item(1, &[("api.example.org", 443)], 600, 100);
-    resumed.carried = 90;
+    let hello_len = len(&hello("api.example.org"));
+    let mut resumed = item(1, &[("api.example.org", 443)], 600, hello_len + 100);
+    resumed.carried = hello_len + 90;
     rig.egress.apply_view(&view(vec![resumed]));
     let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
     assert_eq!(status, 200);
     let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
-    client.write_all(&[7u8; 50]).await.unwrap();
+    client.write_all(&hello("api.example.org")).await.unwrap();
     let mut passed = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), far.read_to_end(&mut passed)).await;
-    assert_eq!(passed.len(), 10, "only what the 90 already carried leave");
+    assert_eq!(
+        passed.len(),
+        10,
+        "only what the bytes already carried leave"
+    );
     // A lower figure in a later view never lowers the counter.
-    let mut lower = item(1, &[("api.example.org", 443)], 600, 100);
+    let mut lower = item(1, &[("api.example.org", 443)], 600, hello_len + 100);
     lower.carried = 0;
     rig.egress.apply_view(&view(vec![lower]));
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -831,4 +897,751 @@ async fn sj125_a_refused_name_is_recorded_only_as_a_host_name() {
         reports.iter().any(|r| r.host == "-" && r.tunnels >= 1),
         "the rest is the bucket"
     );
+}
+
+// ------------------------------------------------------------ slice 4: LAN
+
+fn cidrs(texts: &[&str]) -> Vec<Cidr> {
+    texts
+        .iter()
+        .map(|text| Cidr::parse(text).unwrap())
+        .collect()
+}
+
+fn lan_dest(host: &str, port: u16) -> LanDestination {
+    LanDestination::new(host, port).unwrap()
+}
+
+/// A view that lists LAN destinations and the ranges they must lie in.
+fn lan_view(ranges: &[&str], leases: Vec<EgressLeaseView>) -> EgressView {
+    EgressView {
+        fresh_secs: 300,
+        lan_cidrs: cidrs(ranges),
+        leases,
+    }
+}
+
+fn lan_item(n: u8, external: &[(&str, u16)], lan: &[(&str, u16)]) -> EgressLeaseView {
+    EgressLeaseView {
+        lan_destinations: lan.iter().map(|(h, p)| lan_dest(h, *p)).collect(),
+        ..item(n, external, 600, 1 << 20)
+    }
+}
+
+/// A rig whose service has read its own networks (none) and been given the
+/// ranges `ranges` and the LAN destinations `lan` for lease 1.
+fn lan_rig(ranges: &[&str], external: &[(&str, u16)], lan: &[(&str, u16)]) -> Rig {
+    let rig = rig(Limits::default());
+    rig.egress.set_own_networks(Vec::new());
+    rig.egress
+        .apply_view(&lan_view(ranges, vec![lan_item(1, external, lan)]));
+    rig
+}
+
+/// SJ145: a LAN destination that is an IP literal is connected to as written
+/// and never resolved; it needs no TLS hello; one outside the ranges, or not
+/// listed, is refused before anything is connected to.
+#[tokio::test(start_paused = true)]
+async fn sj145_a_lan_literal_inside_the_ranges_is_connected_to_as_written_and_never_resolved() {
+    let rig = lan_rig(
+        &["192.168.10.0/24", "fd12:3456::/48"],
+        &[],
+        &[
+            ("192.168.10.7", 8080),
+            ("192.168.99.7", 8080),
+            ("fd12:3456::7", 443),
+        ],
+    );
+    let (status, mut client) = connect(&rig, 1, "192.168.10.7:8080").await;
+    assert_eq!(status, 200);
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    // Plain bytes, with no hello, pass: a device on the LAN need not speak TLS.
+    client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut got = [0u8; 18];
+    far.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"GET / HTTP/1.1\r\n\r\n");
+    assert_eq!(
+        rig.events.count("resolve"),
+        0,
+        "a literal is never resolved"
+    );
+    assert_eq!(rig.events.count("connect 192.168.10.7:8080"), 1);
+
+    // The brackets are the request's; the address is judged as written.
+    let (status, _) = connect(&rig, 1, "[fd12:3456::7]:443").await;
+    assert_eq!(status, 200);
+    assert_eq!(rig.events.count("connect [fd12:3456::7]:443"), 1);
+
+    // Listed, but outside the ranges the view gives: refused, not connected.
+    let (status, _) = connect(&rig, 1, "192.168.99.7:8080").await;
+    assert_eq!(status, 403);
+    assert_eq!(reason_count(&rig, 1, "address_class"), 1);
+    assert_eq!(rig.events.count("connect 192.168.99.7"), 0);
+    // Not listed, a listed host on another port, a literal in another
+    // spelling: not listed, and nothing was resolved or connected.
+    for target in [
+        "192.168.10.8:8080",
+        "192.168.10.7:80",
+        "192.168.010.007:8080",
+        "0xc0.0xa8.0xa.0x7:8080",
+        "3232238087:8080",
+        "[::ffff:192.168.10.7]:8080",
+    ] {
+        let (status, _) = connect(&rig, 1, target).await;
+        assert_eq!(status, 403, "{target}");
+    }
+    assert_eq!(rig.events.count("resolve"), 0);
+    assert_eq!(
+        rig.events.count("connect"),
+        2,
+        "only the two that were listed"
+    );
+}
+
+/// SJ146: a LAN name is resolved once, after the allowlist, and every answer
+/// must lie in the ranges and clear of everything no class may reach; one
+/// that does not refuses the whole answer, whatever else came with it.
+#[tokio::test(start_paused = true)]
+async fn sj146_a_lan_name_must_resolve_only_inside_the_ranges() {
+    let rig = lan_rig(
+        &["192.168.10.0/24", "fd12:3456::/48"],
+        &[],
+        &[("nas.home.example", 445)],
+    );
+    rig.name("nas.home.example", &["192.168.10.7"]);
+    let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
+    assert_eq!(status, 200);
+    assert_eq!(rig.events.count("resolve nas.home.example"), 1);
+    assert_eq!(rig.events.count("connect 192.168.10.7:445"), 1);
+
+    for (answer, why) in [
+        (
+            vec!["192.168.10.7", "93.184.216.34"],
+            "a public address beside it",
+        ),
+        (vec!["93.184.216.34"], "only a public address"),
+        (vec!["127.0.0.1"], "loopback"),
+        (vec!["169.254.169.254"], "the metadata address"),
+        (vec!["192.168.10.0"], "the network address of the range"),
+        (vec!["192.168.10.255"], "its broadcast address"),
+        (vec!["192.168.11.7"], "next to the range"),
+        (vec!["10.0.0.5"], "private, but not in the ranges"),
+        (
+            vec!["::ffff:192.168.10.7"],
+            "the mapped form of an address in the range",
+        ),
+        (vec!["::192.168.10.7"], "the compatible form"),
+        (vec!["64:ff9b::c0a8:a07"], "NAT64"),
+        (vec!["2002:c0a8:a07::1"], "6to4"),
+        (vec!["fd00:ec2::254"], "the IPv6 metadata network"),
+        (vec!["fe80::1"], "link-local"),
+        (vec!["ff02::1"], "multicast"),
+        (vec!["224.0.0.1"], "multicast"),
+        (vec!["0.0.0.0"], "unspecified"),
+    ] {
+        let rig = lan_rig(
+            &["192.168.10.0/24", "fd12:3456::/48"],
+            &[],
+            &[("nas.home.example", 445)],
+        );
+        rig.name("nas.home.example", &answer);
+        let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
+        assert_eq!(status, 403, "{why}");
+        assert_eq!(reason_count(&rig, 1, "address_class"), 1, "{why}");
+        assert_eq!(
+            rig.events.count("connect"),
+            0,
+            "{why}: nothing connected to"
+        );
+    }
+}
+
+/// SJ147: no address on a network the service is itself attached to is a LAN
+/// address, whatever the ranges say; and until the service has read its own
+/// networks the LAN class reaches nothing.
+#[tokio::test(start_paused = true)]
+async fn sj147_the_services_own_networks_are_never_lan_and_unread_means_closed() {
+    let rig = lan_rig(
+        &["192.168.0.0/16"],
+        &[],
+        &[
+            ("192.168.10.7", 80),
+            ("192.168.10.129", 80),
+            ("192.168.10.1", 80),
+        ],
+    );
+    rig.egress
+        .set_own_networks(cidrs(&["192.168.10.128/25", "192.168.10.0/30"]));
+    let (status, _) = connect(&rig, 1, "192.168.10.7:80").await;
+    assert_eq!(status, 200, "a device on the LAN");
+    for target in ["192.168.10.129:80", "192.168.10.1:80"] {
+        let (status, _) = connect(&rig, 1, target).await;
+        assert_eq!(status, 403, "{target} is on the service's own network");
+    }
+    assert_eq!(reason_count(&rig, 1, "address_class"), 2);
+
+    // A service that has not read its own networks reaches no LAN address.
+    let unread = rig_without_own();
+    let (status, _) = connect(&unread, 1, "192.168.10.7:80").await;
+    assert_eq!(status, 403);
+    assert_eq!(unread.events.count("connect"), 0);
+    // The external class is unaffected by that.
+    unread.name("api.example.org", &[PUBLIC]);
+    let (status, _) = connect(&unread, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+}
+
+fn rig_without_own() -> Rig {
+    let rig = rig(Limits::default());
+    rig.egress.apply_view(&lan_view(
+        &["192.168.0.0/16"],
+        vec![lan_item(
+            1,
+            &[("api.example.org", 443)],
+            &[("192.168.10.7", 80)],
+        )],
+    ));
+    rig
+}
+
+/// SJ148: the table of addresses no class may reach is the service's own
+/// and does not come from the view. A view that names such an address as a
+/// destination does not parse; one that gives such a range as a LAN range is
+/// not believed; and a name that resolves to one is refused.
+#[tokio::test(start_paused = true)]
+async fn sj148_the_table_does_not_come_from_the_view() {
+    for host in [
+        "169.254.169.254",
+        "127.0.0.1",
+        "0.0.0.0",
+        "::1",
+        "fe80::1",
+        "224.0.0.1",
+    ] {
+        let text = format!(
+            r#"{{"fresh_secs":300,"leases":[{{"lease":"{}","expires_in_secs":600,"destinations":[],"lan_destinations":[{{"host":"{host}","port":80}}],"max_bytes":1}}]}}"#,
+            "01".repeat(16)
+        );
+        assert!(
+            serde_json::from_str::<EgressView>(&text).is_err(),
+            "{host} cannot be listed"
+        );
+    }
+    // Ranges a hostile view gives are filtered by the service's own rules:
+    // none of these survives, so a name that resolves into them is refused.
+    for hostile in [
+        "169.254.0.0/16",
+        "127.0.0.0/8",
+        "0.0.0.0/0",
+        "8.8.8.0/24",
+        "224.0.0.0/4",
+        "::/0",
+        "fd00:ec2::/32",
+    ] {
+        let rig = lan_rig(&[hostile], &[], &[("nas.home.example", 80)]);
+        for answer in [
+            "169.254.169.254",
+            "127.0.0.1",
+            "8.8.8.8",
+            "224.0.0.1",
+            "fd00:ec2::254",
+            "::1",
+            // Private space is only reached through a range that passes.
+            "10.1.2.3",
+            "192.168.1.1",
+            "fd12::1",
+        ] {
+            rig.name("nas.home.example", &[answer]);
+            let (status, _) = connect(&rig, 1, "nas.home.example:80").await;
+            assert_eq!(status, 403, "{hostile} then {answer}");
+        }
+        assert_eq!(rig.events.count("connect"), 0, "{hostile}");
+    }
+}
+
+/// SJ149: an external tunnel's first bytes must be a TLS hello naming the
+/// destination; anything else is refused with no byte sent on: another name,
+/// no name, not TLS, nothing at all, or too much.
+#[tokio::test(start_paused = true)]
+async fn sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination() {
+    // The right name, whole, in one piece and in pieces of one byte.
+    let rig = standard();
+    let (client, far, first) = tunnel(&rig, 1, "api.example.org:443").await;
+    assert!(first > 512, "a real hello is not a few bytes: {first}");
+    drop((client, far));
+    let rig = standard();
+    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    let bytes = hello("api.example.org");
+    for byte in &bytes {
+        client.write_all(std::slice::from_ref(byte)).await.unwrap();
+    }
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let mut got = vec![0u8; bytes.len()];
+    far.read_exact(&mut got).await.unwrap();
+    assert_eq!(
+        got, bytes,
+        "a hello that arrived in pieces is forwarded whole"
+    );
+
+    // Each of the refusals, with nothing at the far end.
+    let refusals: Vec<(&str, Vec<u8>)> = vec![
+        ("another name", hello("other.example.org")),
+        (
+            "a name that only starts the same",
+            hello("api.example.org.evil.example"),
+        ),
+        (
+            "not TLS",
+            b"GET / HTTP/1.1\r\nHost: api.example.org\r\n\r\n".to_vec(),
+        ),
+        (
+            "garbage that looks like a record",
+            vec![0x16, 0x03, 0x01, 0x00, 0x04, 1, 2, 3, 4],
+        ),
+        ("a hello with no name", hello_without_name()),
+    ];
+    for (why, bytes) in refusals {
+        let rig = standard();
+        let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+        assert_eq!(status, 200, "{why}");
+        client.write_all(&bytes).await.unwrap();
+        let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(20), far.read_to_end(&mut seen)).await;
+        assert!(seen.is_empty(), "{why}: nothing is sent on");
+        assert_eq!(reason_count(&rig, 1, "server_name"), 1, "{why}");
+        assert_eq!(rig.egress.open_tunnels(), 0, "{why}: the slot is released");
+        let carried: u64 = rig
+            .egress
+            .usage_reports()
+            .iter()
+            .filter(|r| r.reason.is_empty())
+            .map(|r| r.bytes_up)
+            .sum();
+        assert_eq!(carried, 0, "{why}: not a byte counted as carried");
+    }
+
+    // Nothing at all within the handshake time.
+    let rig = standard();
+    let (status, _client) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(rig.egress.open_tunnels(), 0, "a silent client is let go");
+    assert_eq!(reason_count(&rig, 1, "server_name"), 1);
+
+    // Far more than any hello holds.
+    let rig = standard();
+    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    let mut flood = vec![0x16, 0x03, 0x01, 0xff, 0xff];
+    flood.resize(200_000, 0);
+    let _ = client.write_all(&flood).await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(rig.egress.open_tunnels(), 0);
+    assert_eq!(reason_count(&rig, 1, "server_name"), 1);
+}
+
+/// A hello for an IP address: the client sends no server name.
+fn hello_without_name() -> Vec<u8> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let mut connection = rustls::ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from("93.184.216.34").unwrap(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    connection.write_tls(&mut out).unwrap();
+    out
+}
+
+/// SJ150: what a client sends right behind its `CONNECT`, without waiting
+/// for the answer, is the tunnel's first bytes, not lost: for an external
+/// destination it is the hello; for a LAN one it is forwarded as it is.
+#[tokio::test(start_paused = true)]
+async fn sj150_bytes_behind_the_connect_are_the_tunnels_and_are_counted() {
+    let rig = standard();
+    let bytes = hello("api.example.org");
+    let mut request =
+        b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org:443\r\n\r\n".to_vec();
+    request.extend_from_slice(&bytes);
+    let (mut client, server) = duplex(1 << 20);
+    let egress = Arc::clone(&rig.egress);
+    tokio::spawn(async move { egress.serve_connection(lease(1), server).await });
+    client.write_all(&request).await.unwrap();
+    let mut head = vec![0u8; 39];
+    client.read_exact(&mut head).await.unwrap();
+    assert!(head.starts_with(b"HTTP/1.1 200"));
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let mut got = vec![0u8; bytes.len()];
+    far.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, bytes);
+    let carried: u64 = rig
+        .egress
+        .usage_reports()
+        .iter()
+        .filter(|r| r.reason.is_empty())
+        .map(|r| r.bytes_up)
+        .sum();
+    assert_eq!(carried, len(&bytes));
+
+    // A LAN destination: the bytes behind the head go through as they are.
+    let rig = lan_rig(&["192.168.10.0/24"], &[], &[("192.168.10.7", 80)]);
+    let (mut client, server) = duplex(1 << 20);
+    let egress = Arc::clone(&rig.egress);
+    tokio::spawn(async move { egress.serve_connection(lease(1), server).await });
+    client
+        .write_all(b"CONNECT 192.168.10.7:80 HTTP/1.1\r\n\r\nPING")
+        .await
+        .unwrap();
+    let mut head = vec![0u8; 39];
+    client.read_exact(&mut head).await.unwrap();
+    assert!(head.starts_with(b"HTTP/1.1 200"));
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let mut got = [0u8; 4];
+    far.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"PING");
+}
+
+/// SJ151: a lease whose LAN list narrows has its tunnels to the dropped LAN
+/// destination closed, and the others kept; the LAN list and the external
+/// one are narrowed alike.
+#[tokio::test(start_paused = true)]
+async fn sj151_a_narrowed_lan_list_closes_the_dropped_tunnels() {
+    let rig = lan_rig(
+        &["192.168.10.0/24"],
+        &[("api.example.org", 443)],
+        &[("192.168.10.7", 80), ("192.168.10.8", 80)],
+    );
+    rig.name("api.example.org", &[PUBLIC]);
+    let (status, mut to_7) = connect(&rig, 1, "192.168.10.7:80").await;
+    assert_eq!(status, 200);
+    let (status, mut to_8) = connect(&rig, 1, "192.168.10.8:80").await;
+    assert_eq!(status, 200);
+    assert_eq!(rig.egress.open_tunnels(), 2);
+    rig.egress.apply_view(&lan_view(
+        &["192.168.10.0/24"],
+        vec![lan_item(
+            1,
+            &[("api.example.org", 443)],
+            &[("192.168.10.8", 80)],
+        )],
+    ));
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(5), to_7.read_to_end(&mut rest)).await;
+    assert!(end.is_ok(), "the tunnel to .7 is closed");
+    assert_eq!(rig.egress.open_tunnels(), 1);
+    let probe = tokio::time::timeout(Duration::from_millis(50), to_8.read(&mut [0u8; 1])).await;
+    assert!(probe.is_err(), ".8 is still open and quiet");
+    let (status, _) = connect(&rig, 1, "192.168.10.7:80").await;
+    assert_eq!(status, 403);
+    // The ranges narrowing to nothing refuses the rest at the next tunnel.
+    rig.egress.apply_view(&lan_view(
+        &[],
+        vec![lan_item(
+            1,
+            &[("api.example.org", 443)],
+            &[("192.168.10.8", 80)],
+        )],
+    ));
+    let (status, _) = connect(&rig, 1, "192.168.10.8:80").await;
+    assert_eq!(status, 403, "no range, no LAN");
+}
+
+/// SJ152: the external class still needs its addresses public, and a LAN
+/// address is not public: the two classes do not lend each other addresses.
+#[tokio::test(start_paused = true)]
+async fn sj152_the_classes_do_not_lend_each_other_addresses() {
+    let rig = lan_rig(
+        &["192.168.10.0/24"],
+        &[("api.example.org", 443)],
+        &[("nas.home.example", 445)],
+    );
+    rig.name("api.example.org", &["192.168.10.7"]);
+    rig.name("nas.home.example", &[PUBLIC]);
+    let (status, _) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 403, "an external name answering with a LAN address");
+    let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
+    assert_eq!(status, 403, "a LAN name answering with a public address");
+    assert_eq!(reason_count(&rig, 1, "address_class"), 2);
+    assert_eq!(rig.events.count("connect"), 0);
+}
+
+/// SJ151: a tunnel that has been answered 200 and is still waiting for its
+/// hello is closed at once, not after the handshake time, when its lease
+/// leaves the view, when its destination is narrowed away and when the view
+/// goes stale; and it is closed without a byte sent on.
+#[tokio::test(start_paused = true)]
+async fn sj151_a_tunnel_waiting_for_its_hello_is_closed_when_its_lease_goes() {
+    for how in ["leaves", "narrowed", "close_all"] {
+        let rig = standard();
+        let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+        assert_eq!(status, 200, "{how}");
+        let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+        assert_eq!(rig.egress.open_tunnels(), 1, "{how}");
+        match how {
+            "leaves" => rig.egress.apply_view(&view(vec![])),
+            "narrowed" => rig.egress.apply_view(&view(vec![item(
+                1,
+                &[("other.example.org", 443)],
+                600,
+                1 << 20,
+            )])),
+            _ => rig.egress.close_all(),
+        }
+        let before = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest)).await;
+        assert!(end.is_ok(), "{how}: closed at once");
+        assert!(
+            tokio::time::Instant::now() - before < Duration::from_secs(2),
+            "{how}: well before the handshake time"
+        );
+        assert_eq!(rig.egress.open_tunnels(), 0, "{how}");
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), far.read_to_end(&mut seen)).await;
+        assert!(seen.is_empty(), "{how}: nothing was sent on");
+    }
+}
+
+/// SJ163: an open LAN tunnel is judged again when the ranges narrow past the
+/// address it was connected to, when that address falls in a network the
+/// service is attached to, and when the service's reading of its own networks
+/// fails; a name that stays inside the ranges keeps its tunnel; and a failed
+/// reading after a good one means no LAN, not the last reading.
+#[tokio::test(start_paused = true)]
+async fn sj163_an_open_lan_tunnel_is_judged_again_when_the_ranges_or_own_networks_move() {
+    for how in ["ranges", "own", "unread"] {
+        let rig = lan_rig(
+            &["192.168.10.0/24", "192.168.20.0/24"],
+            &[],
+            &[("nas.home.example", 445), ("tv.home.example", 445)],
+        );
+        rig.name("nas.home.example", &["192.168.10.7"]);
+        rig.name("tv.home.example", &["192.168.20.9"]);
+        let (status, mut nas) = connect(&rig, 1, "nas.home.example:445").await;
+        assert_eq!(status, 200, "{how}");
+        let (status, mut tv) = connect(&rig, 1, "tv.home.example:445").await;
+        assert_eq!(status, 200, "{how}");
+        assert_eq!(rig.egress.open_tunnels(), 2, "{how}");
+        let still = lan_item(
+            1,
+            &[],
+            &[("nas.home.example", 445), ("tv.home.example", 445)],
+        );
+        match how {
+            // The view still lists both names; only the ranges narrow.
+            "ranges" => rig
+                .egress
+                .apply_view(&lan_view(&["192.168.20.0/24"], vec![still])),
+            "own" => rig.egress.set_own_networks(cidrs(&["192.168.10.0/24"])),
+            _ => rig.egress.set_own_networks_reading(None),
+        }
+        let mut rest = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), nas.read_to_end(&mut rest)).await;
+        assert!(end.is_ok(), "{how}: the tunnel to .10.7 is closed");
+        if how == "unread" {
+            let end = tokio::time::timeout(Duration::from_secs(2), tv.read_to_end(&mut rest)).await;
+            assert!(end.is_ok(), "{how}: every LAN tunnel is closed");
+            assert_eq!(rig.egress.open_tunnels(), 0);
+            // A new tunnel is refused until a reading succeeds again.
+            let (status, _) = connect(&rig, 1, "tv.home.example:445").await;
+            assert_eq!(status, 403, "{how}");
+            rig.egress.set_own_networks_reading(Some(Vec::new()));
+            let (status, _) = connect(&rig, 1, "tv.home.example:445").await;
+            assert_eq!(status, 200, "a good reading opens it again");
+        } else {
+            assert_eq!(
+                rig.egress.open_tunnels(),
+                1,
+                "{how}: the tunnel to .20.9 stays"
+            );
+            let probe =
+                tokio::time::timeout(Duration::from_millis(50), tv.read(&mut [0u8; 1])).await;
+            assert!(probe.is_err(), "{how}: and it is still quiet");
+        }
+    }
+}
+
+/// SJ163 (the race): ranges that narrow while a LAN name is still being
+/// resolved are the ranges the answer is judged by. Nothing is connected to,
+/// and no 200 is written, for an address the policy no longer holds.
+#[tokio::test(start_paused = true)]
+async fn sj163_ranges_that_narrow_during_the_resolve_judge_the_answer() {
+    let rig = lan_rig(
+        &["192.168.10.0/24", "192.168.20.0/24"],
+        &[],
+        &[("nas.home.example", 445)],
+    );
+    rig.name("nas.home.example", &["192.168.10.7"]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *rig.hold.lock().unwrap() = Some(Arc::clone(&gate));
+    let asking = {
+        let (mut client, server) = duplex(1 << 20);
+        let egress = Arc::clone(&rig.egress);
+        tokio::spawn(async move { egress.serve_connection(lease(1), server).await });
+        let target = "nas.home.example:445";
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        client
+    };
+    // The resolve has started and is held.
+    while rig.events.count("resolve nas.home.example") == 0 {
+        tokio::task::yield_now().await;
+    }
+    rig.egress.apply_view(&lan_view(
+        &["192.168.20.0/24"],
+        vec![lan_item(1, &[], &[("nas.home.example", 445)])],
+    ));
+    gate.notify_one();
+    let mut client = asking;
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 403"), "refused, not 200: {text}");
+    assert_eq!(
+        rig.events.count("connect "),
+        0,
+        "no connection to an address the ranges no longer hold"
+    );
+}
+
+/// SJ149 (the stated limit): once a hello that names the destination has
+/// been read, what is in the same write and what follows is forwarded and
+/// counted, not inspected.
+#[tokio::test(start_paused = true)]
+async fn sj149_what_follows_a_correct_hello_is_not_inspected() {
+    let rig = standard();
+    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    let mut bytes = hello("api.example.org");
+    let hello_len = bytes.len();
+    bytes.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+    client.write_all(&bytes).await.unwrap();
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let mut got = vec![0u8; bytes.len()];
+    far.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, bytes);
+    assert_eq!(hello_len + 18, bytes.len());
+}
+
+/// Starts a `CONNECT` and returns the client end without reading the answer.
+async fn begin_connect(rig: &Rig, n: u8, target: &str) -> DuplexStream {
+    let (mut client, server) = duplex(1 << 20);
+    let egress = Arc::clone(&rig.egress);
+    tokio::spawn(async move { egress.serve_connection(lease(n), server).await });
+    client
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    client
+}
+
+/// F2: a tunnel cut between the connect and the 200 is refused, with no 200
+/// and no payload byte, under the reason that cut it: an administrator
+/// removing the destination is `not_listed`, the lease leaving the view is
+/// `lease_gone` (and leaves no row, the entry being gone), and only a LAN
+/// address that stopped passing is `address_class`.
+#[tokio::test(start_paused = true)]
+async fn a_kill_before_the_200_is_recorded_under_its_real_cause() {
+    for cause in ["delisted", "left", "ranges"] {
+        let rig = lan_rig(
+            &["192.168.10.0/24", "192.168.20.0/24"],
+            &[("api.example.org", 443)],
+            &[("nas.home.example", 445)],
+        );
+        rig.name("api.example.org", &[PUBLIC]);
+        rig.name("nas.home.example", &["192.168.10.7"]);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *rig.connector.hold.lock().unwrap() = Some(Arc::clone(&gate));
+        let target = if cause == "ranges" {
+            "nas.home.example:445"
+        } else {
+            "api.example.org:443"
+        };
+        let mut client = begin_connect(&rig, 1, target).await;
+        while rig.events.count("connect ") == 0 {
+            tokio::task::yield_now().await;
+        }
+        match cause {
+            "delisted" => rig.egress.apply_view(&lan_view(
+                &["192.168.10.0/24", "192.168.20.0/24"],
+                vec![lan_item(1, &[], &[("nas.home.example", 445)])],
+            )),
+            "left" => rig
+                .egress
+                .apply_view(&lan_view(&["192.168.10.0/24"], Vec::new())),
+            _ => rig.egress.apply_view(&lan_view(
+                &["192.168.20.0/24"],
+                vec![lan_item(
+                    1,
+                    &[("api.example.org", 443)],
+                    &[("nas.home.example", 445)],
+                )],
+            )),
+        }
+        gate.notify_one();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with("HTTP/1.1 403"),
+            "{cause}: not a 200: {text}"
+        );
+        let (real, others): (&str, &[&str]) = match cause {
+            "delisted" => ("not_listed", &["address_class"]),
+            "left" => ("lease_gone", &["address_class", "not_listed"]),
+            _ => ("address_class", &["not_listed"]),
+        };
+        assert!(text.contains(real), "{cause}: answered {real}: {text}");
+        for other in others {
+            assert!(!text.contains(other), "{cause}: not {other}: {text}");
+            assert_eq!(reason_count(&rig, 1, other), 0, "{cause}: no {other} row");
+        }
+        if cause != "left" {
+            assert_eq!(reason_count(&rig, 1, real), 1, "{cause}: one {real} row");
+        }
+        assert_eq!(rig.egress.open_tunnels(), 0, "{cause}");
+    }
+}
+
+/// F3: an answer of two addresses, the ranges narrowing so that the second
+/// is out while the first is being dialled: the first attempt fails, and the
+/// second is not dialled. The answer is refused as `address_class`.
+#[tokio::test(start_paused = true)]
+async fn an_address_judged_out_after_the_resolve_refuses_the_answer_before_the_dial() {
+    let rig = lan_rig(
+        &["192.168.10.0/24", "192.168.20.0/24"],
+        &[],
+        &[("nas.home.example", 445)],
+    );
+    rig.name("nas.home.example", &["192.168.10.7", "192.168.20.9"]);
+    *rig.connector.refuse.lock().unwrap() = true;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *rig.connector.hold.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut client = begin_connect(&rig, 1, "nas.home.example:445").await;
+    while rig.events.count("connect ") == 0 {
+        tokio::task::yield_now().await;
+    }
+    rig.egress.apply_view(&lan_view(
+        &["192.168.10.0/24"],
+        vec![lan_item(1, &[], &[("nas.home.example", 445)])],
+    ));
+    gate.notify_one();
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(text.contains("address_class"), "{text}");
+    assert_eq!(rig.events.count("connect "), 1, "the second is not dialled");
+    assert_eq!(reason_count(&rig, 1, "address_class"), 1);
 }

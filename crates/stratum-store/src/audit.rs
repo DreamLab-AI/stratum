@@ -197,11 +197,17 @@ pub mod action {
     pub const SECRET_LOST: &str = "secret.lost";
 
     /// The administrator changed an application's egress approval (Step 4f,
-    /// slice 3): `from` and `to`, for the external class.
+    /// slices 3 and 4): `from` and `to` for each class that changed
+    /// (`external`, `lan`, `actuation`), written as `from_<class>` and
+    /// `to_<class>`.
     pub const APPLICATION_EGRESS_CHANGED: &str = "application.egress_changed";
     /// A member's consent recorded the egress terms the node computed:
     /// the destinations, the secret names and the hash (Step 4f, slice 3).
     pub const INSTALLATION_EGRESS_CONSENTED: &str = "installation.egress_consented";
+    /// A member consented again, to the terms the node offered once its
+    /// offer had widened (Step 4f, slice 4): the hash replaced and the hash
+    /// now held, the destinations and whether the job may act.
+    pub const INSTALLATION_EGRESS_RECONSENTED: &str = "installation.egress_reconsented";
     /// What one lease carried to one destination, written once when the
     /// lease has ended: host, port, tunnels, bytes each way. Never content.
     pub const EGRESS_USED: &str = "egress.used";
@@ -230,7 +236,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 75] = [
+    pub(crate) const RESERVED: [&str; 76] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -304,6 +310,7 @@ pub mod action {
         SECRET_LOST,
         APPLICATION_EGRESS_CHANGED,
         INSTALLATION_EGRESS_CONSENTED,
+        INSTALLATION_EGRESS_RECONSENTED,
         EGRESS_USED,
         EGRESS_REFUSED,
     ];

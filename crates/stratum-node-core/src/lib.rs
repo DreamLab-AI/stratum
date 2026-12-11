@@ -142,6 +142,7 @@ mod federation;
 mod grant;
 mod id;
 mod installations;
+mod lan;
 mod manifest;
 mod members;
 mod memory;
@@ -162,10 +163,12 @@ pub use admission::{
     ADMISSION_CLAIM_PURPOSE, ADMISSION_NOTICE_V1,
 };
 pub use app_egress::{
-    egress_in_force, egress_offered, is_valid_egress_host, ApplicationEgressRequest,
-    ApplicationEgressResponse, EgressApproval, EgressDestination, EgressDestinationError,
-    EgressTerms, InstallationEgressView, ManifestEgress, OfferedEgress, EGRESS_STATEMENT,
-    MAX_EGRESS_DESTINATIONS, MAX_EGRESS_HOST_LEN,
+    egress_in_force, egress_offer, egress_widens, is_valid_egress_host, is_valid_lan_host,
+    lan_in_force, ApplicationEgressRequest, ApplicationEgressResponse, EgressApproval,
+    EgressConsented, EgressDestination, EgressDestinationError, EgressOffered, EgressTerms,
+    InstallationEgressView, LanDestination, ManifestEgress, OfferedEgress, ReconsentRequest,
+    ReconsentResponse, EGRESS_STATEMENT, MAX_EGRESS_DESTINATIONS, MAX_EGRESS_HOST_LEN,
+    MAX_LAN_DESTINATIONS,
 };
 pub use app_secrets::{
     is_valid_secret_name, verify_secret_recipient, DeleteSecretRequest, ManifestSecret,
@@ -206,6 +209,10 @@ pub use installations::{
     KeyReason, KeyStatus, KeysPart, LeaseState, ResumeInstallationResponse, RunRequest,
     RunResponse, ScheduleAction, ScheduleRequest, ScheduleResponse, ScheduleView, WithdrawResponse,
     WorkPart, WorkspaceGrant, WorkspaceSlotState, WorkspaceView,
+};
+pub use lan::{
+    is_never_reachable, is_private_space, lan_address_allowed, lan_literal_allowed,
+    parse_lan_cidrs, Cidr, LanCidrError, MAX_LAN_CIDRS,
 };
 pub use manifest::{
     AclMode, ContainerGrant, ContainerPath, ContainerPathError, ImageId, JobCeilings, JobLimits,

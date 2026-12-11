@@ -167,7 +167,7 @@ fn seed(
                     version: "1.0.0".to_owned(),
                     image_id: image().as_str().to_owned(),
                     manifest_json: manifest(),
-                    egress_external: false,
+                    egress: stratum_node_core::EgressApproval::default(),
                 },
                 ok,
             )

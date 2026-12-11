@@ -207,6 +207,20 @@ pub(crate) fn back_to_schema_7(conn: &rusqlite::Connection) {
     .expect("back to schema 7");
 }
 
+/// Takes a current file back to what the schema 9 (Step 4f, slice 3) store
+/// wrote: drops the four columns the schema 10 migration added and writes
+/// version 9. The rows stay, as the slice 3 store left them.
+pub(crate) fn back_to_schema_9(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "ALTER TABLE installation_egress DROP COLUMN actuates;
+         ALTER TABLE installation_egress DROP COLUMN lan_json;
+         ALTER TABLE application_egress DROP COLUMN actuation;
+         ALTER TABLE application_egress DROP COLUMN lan;
+         UPDATE meta SET value = 9 WHERE key = 'schema_version';",
+    )
+    .expect("back to schema 9");
+}
+
 /// Takes a current file back to what the schema 8 (Step 4f, slice 2) store
 /// wrote: drops what the schema 9 migration added and writes version 8.
 /// Only for a file that holds no egress row.

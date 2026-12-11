@@ -4,12 +4,12 @@
 
 use serde_json::{json, Value};
 
-use crate::common::{active, op, tenant_a, tenant_b};
+use crate::common::{active, admin, op, tenant_a, tenant_b};
 use crate::helpers::{
-    apply_config, approved, audit, calendar_installation, consented, create_body, install_calendar,
-    install_interval, installation_path, jobs, mark, mark0, member_action, plain_installation, run,
-    schedule, schedule_action, tenant_get, tenant_post, view, wait_for, work_node, ACT, FIVE,
-    QUIET,
+    apply_config, approved, audit, calendar_installation, consented, create_body, image,
+    install_calendar, install_interval, installation_path, jobs, mark, mark0, member_action,
+    plain_installation, run, schedule, schedule_action, tenant_get, tenant_post, view, wait_for,
+    work_node, ACT, FIVE, QUIET,
 };
 
 /// The installations the member's list shows.
@@ -683,6 +683,115 @@ fn sj44_the_eleventh_schedule_change_within_an_hour_is_429_rate_limited() {
     node.clock.advance(3_600);
     let r = schedule_action(node, &a, &id, "pause", &json!({}));
     assert_eq!(r.status, 200, "the next hour: {}", r.text());
+}
+
+/// SJ162: the administrator's approval of an application, and of the three
+/// egress classes, through the routes. A class the manifest does not
+/// declare cannot be approved with the application (400, nothing written);
+/// each class is approved on its own at `…/egress`, with `lan` and
+/// `actuation` off if a client that knows only `external` leaves them out;
+/// and the listing shows all three.
+#[test]
+fn sj162_the_approval_of_each_egress_class_is_the_administrators_and_refused_unless_declared() {
+    let work = work_node();
+    let node = &work.node;
+    let mut declared = crate::helpers::manifest(&image(0xb1), Some(&json!({"missed": "skip"})));
+    declared["egress"] = json!({
+        "external": [{"host": "api.example.org", "port": 443}],
+        "lan": [{"host": "192.168.10.7", "port": 8080}],
+        "actuates": true
+    });
+    work.runner.add_image(image(0xb1), Vec::new());
+    let add = |manifest: &Value, approval: &Value, operation: &str| {
+        let body = json!({
+            "node": node.did.to_string(),
+            "operation_id": op(operation),
+            "manifest": manifest,
+            "egress_approval": approval,
+        })
+        .to_string();
+        node.admin_post(&admin(), "/api/v1/applications", body.as_bytes())
+    };
+    // The manifest of the other kind: external only.
+    work.runner.add_image(image(0xb2), Vec::new());
+    let mut plain = crate::helpers::manifest(&image(0xb2), None);
+    plain["egress"] = json!({"external": [{"host": "api.example.org", "port": 443}]});
+    let before = node.audit_len();
+    for (approval, why) in [
+        (json!({"lan": true}), "LAN approved, none declared"),
+        (
+            json!({"actuation": true}),
+            "actuation approved, none declared",
+        ),
+        (
+            json!({"external": true, "lan": true}),
+            "one of two declared",
+        ),
+    ] {
+        let r = add(&plain, &approval, "refused");
+        assert_eq!(r.status, 400, "{why}: {}", r.text());
+    }
+    assert_eq!(
+        node.audit_len(),
+        before,
+        "a refused approval writes nothing"
+    );
+
+    let r = add(&declared, &json!({"lan": true, "actuation": true}), "ok");
+    assert_eq!(r.status, 200, "{}", r.text());
+    let app = r.json()["application"].as_str().expect("id").to_owned();
+    let listing = |node: &crate::common::Node| {
+        let r = node.admin_get(&admin(), "/api/v1/applications");
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()["applications"]
+            .as_array()
+            .expect("applications")
+            .iter()
+            .find(|a| a["application"] == app)
+            .expect("listed")["egress_approval"]
+            .clone()
+    };
+    assert_eq!(
+        listing(node),
+        json!({"external": false, "lan": true, "actuation": true})
+    );
+    let approvals = audit(node, "application.approved");
+    assert_eq!(approvals[0]["egress_lan"], "true");
+    assert_eq!(approvals[0]["egress_actuation"], "true");
+    assert!(!approvals[0].contains_key("egress_external"));
+
+    // A client that sends only `external` turns the others off.
+    let set = |body: Value, operation: &str| {
+        let mut body = body;
+        body["node"] = json!(node.did.to_string());
+        body["operation_id"] = json!(op(operation));
+        node.admin_post(
+            &admin(),
+            &format!("/api/v1/applications/{app}/egress"),
+            body.to_string().as_bytes(),
+        )
+    };
+    let r = set(json!({"external": true}), "set-1");
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["egress_approval"], json!({"external": true}));
+    assert_eq!(listing(node), json!({"external": true}));
+    let r = set(
+        json!({"external": true, "lan": true, "actuation": true}),
+        "set-2",
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        listing(node),
+        json!({"external": true, "lan": true, "actuation": true})
+    );
+    let changed = audit(node, "application.egress_changed");
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert_eq!(changed[0]["from_lan"], "true");
+    assert_eq!(changed[0]["to_lan"], "false");
+    assert_eq!(changed[1]["to_lan"], "true");
+    // An unknown member is refused whole.
+    let r = set(json!({"external": true, "wan": true}), "set-3");
+    assert_eq!(r.status, 400, "{}", r.text());
 }
 
 /// SJ210: a schedule in an IANA zone is stored with its zone, shown with it
