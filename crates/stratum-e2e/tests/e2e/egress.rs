@@ -750,9 +750,21 @@ fn sj106_the_day_is_counted_from_the_reports_and_the_cap_follows_it() {
         stack.fake.creates().is_empty(),
         "the service does not hold it yet"
     );
-    // The stand-in makes the lease's directory as the service would, and
-    // says so.
-    std::fs::create_dir_all(stack.dirs.egress_bridge.join(&lease)).expect("the lease's directory");
+    // The runner, asked by the controller, makes the lease's directory (the
+    // service cannot); the stand-in then says it holds the lease.
+    let made = stack.dirs.egress_bridge.join(&lease);
+    crate::support::eventually(
+        "the runner makes the directory",
+        Duration::from_secs(20),
+        || made.is_dir().then_some(()),
+    );
+    assert!(
+        !std::fs::symlink_metadata(&made)
+            .expect("metadata")
+            .file_type()
+            .is_symlink(),
+        "SJ119: a directory the runner made"
+    );
     poll(&stack, &boot, &[&lease], &[]);
     crate::support::eventually("the container", Duration::from_secs(20), || {
         (stack.fake.creates().len() == 1).then_some(())

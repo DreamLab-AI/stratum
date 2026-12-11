@@ -8,8 +8,22 @@
 # STRATUM_EGRESS_BRIDGE is the same host path deploy/compose.egress.yml
 # names: <bridge-parent>/<project>/egress, as the tenant daemon resolves it,
 # and not the lease bridge or inside it (the runner refuses to start if it
-# is). The runner only builds a mount source from it; it does not mount the
-# bridge itself.
+# is). The runner builds the source of a job's mount from it, and also
+# mounts the bridge itself (read-write, at /run/egress-bridge): the RUNNER
+# makes <bridge>/<lease>/ before the job is created and checks it through a
+# descriptor (a directory, not a symlink, owned by the runner's user), and
+# the egress service, which faces the outside, only binds egress.sock inside
+# a directory that is already there. The service cannot rename, remove or
+# replace a lease's directory, because the bridge root must not be writable
+# by it: the runner refuses to start if the root is writable by its group or
+# by others, is not a directory, or belongs to neither the runner's user
+# nor root.
+#
+# Host step (SJ115, not run): the bridge root is owned by the runner's user
+# (container UID 0 here) with mode 0755 or 0750 and NO write permission for
+# the egress service's user; a default ACL on the root
+# (setfacl -d -m u:<egress user>:rwx) gives each directory the runner makes
+# the write access the service needs for its socket.
 #
 # Without this file the runner has no egress bridge and refuses every
 # create that asks for egress (409), so a job with approved egress is never
@@ -19,3 +33,9 @@ services:
   runner:
     environment:
       STRATUM_EGRESS_BRIDGE: ${STRATUM_EGRESS_BRIDGE:?set STRATUM_EGRESS_BRIDGE to <bridge-parent>/<project>/egress}
+    volumes:
+      - type: bind
+        source: ${STRATUM_EGRESS_BRIDGE:?set STRATUM_EGRESS_BRIDGE to <bridge-parent>/<project>/egress}
+        target: /run/egress-bridge
+        bind:
+          create_host_path: false

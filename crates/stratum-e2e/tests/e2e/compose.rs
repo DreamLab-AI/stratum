@@ -3147,8 +3147,10 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
     problems
 }
 
-/// SJ112: `deploy/tenant-compose.egress.yml` gives the runner one
-/// environment variable and nothing else.
+/// SJ112, SJ119: `deploy/tenant-compose.egress.yml` gives the runner one
+/// environment variable and one mount, the egress bridge read-write at
+/// `/run/egress-bridge` (long form, `create_host_path: false`): the runner
+/// makes each lease's directory there, so the service cannot.
 fn check_tenant_egress_overlay(overlay: &str) -> Vec<String> {
     let (project, mut problems) = match parse_project(overlay) {
         Ok(parsed) => parsed,
@@ -3160,15 +3162,32 @@ fn check_tenant_egress_overlay(overlay: &str) -> Vec<String> {
     }
     if let Some(runner) = project.services.get("runner") {
         let keys: Vec<&str> = runner.keys.iter().map(String::as_str).collect();
-        if keys != ["environment"] {
+        if keys != ["environment", "volumes"] {
             problems.push(format!(
-                "overlay runner keys {keys:?}, expected [\"environment\"]"
+                "overlay runner keys {keys:?}, expected [\"environment\", \"volumes\"]"
             ));
         }
-        if !runner.mounts.is_empty() {
-            problems.push(
-                "the runner mounts nothing for egress: it builds a source path only".to_owned(),
-            );
+        let mounts: Vec<(Kind, &str, &str, bool)> = runner
+            .mounts
+            .iter()
+            .map(|m| (m.kind, m.source.as_str(), m.target.as_str(), m.read_only))
+            .collect();
+        let want = [(
+            Kind::Bind,
+            "${STRATUM_EGRESS_BRIDGE}",
+            "/run/egress-bridge",
+            false,
+        )];
+        if mounts != want {
+            problems.push(format!("runner mounts {mounts:?}, expected {want:?}"));
+        }
+        for bind in &runner.binds {
+            if bind.create_host_path != Some(false) || !bind.long {
+                problems.push(format!(
+                    "the runner's bridge bind {} is not the long form with create_host_path: false",
+                    bind.raw_source
+                ));
+            }
         }
     }
     if !overlay.contains("STRATUM_EGRESS_BRIDGE: ${STRATUM_EGRESS_BRIDGE:?") {

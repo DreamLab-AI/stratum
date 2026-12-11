@@ -147,6 +147,13 @@ pub struct EgressRecorded {
     pub day_bytes_added: u64,
 }
 
+/// The most a single usage counter (a destination's bytes up, bytes down or
+/// tunnels on one lease) may report: 2^40, one tebibyte. A row above it is
+/// left out, never stored: the service is not trusted with its own counters,
+/// and a value near `i64::MAX` would overflow the sums the caps are
+/// computed from and stop egress for every lease on the node.
+pub const MAX_REPORTED_COUNTER: u64 = 1 << 40;
+
 fn sql_u64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -381,7 +388,12 @@ impl Store {
                 done.left_out += 1;
                 continue;
             };
-            if row.host.is_empty() || row.port == 0 {
+            if row.host.is_empty()
+                || row.port == 0
+                || row.bytes_up > MAX_REPORTED_COUNTER
+                || row.bytes_down > MAX_REPORTED_COUNTER
+                || row.tunnels > MAX_REPORTED_COUNTER
+            {
                 done.left_out += 1;
                 continue;
             }

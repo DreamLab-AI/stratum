@@ -77,16 +77,24 @@ fn view_of(leases: &[u8]) -> EgressView {
     }
 }
 
+/// What the runner does before it creates the job: makes the lease's
+/// directory. The service never does.
+fn runner_makes(bridge: &Path, n: u8) {
+    std::fs::create_dir(bridge.join(lease(n).to_hex())).unwrap();
+}
+
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
 #[test]
-fn sj102_a_lease_directory_and_socket_have_the_modes_the_bridge_expects() {
+fn sj102_a_lease_socket_has_the_mode_the_bridge_expects_and_the_directory_is_left_as_made() {
     let dir = tempfile::tempdir().unwrap();
-    let _listener = bind_lease(dir.path(), &lease(1)).unwrap();
+    runner_makes(dir.path(), 1);
     let lease_dir = dir.path().join(lease(1).to_hex());
-    assert_eq!(mode(&lease_dir), 0o750);
+    std::fs::set_permissions(&lease_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let _listener = bind_lease(dir.path(), &lease(1)).unwrap();
+    assert_eq!(mode(&lease_dir), 0o770, "the service does not chmod it");
     let socket = lease_dir.join("egress.sock");
     assert!(std::fs::symlink_metadata(&socket)
         .unwrap()
@@ -98,6 +106,7 @@ fn sj102_a_lease_directory_and_socket_have_the_modes_the_bridge_expects() {
 #[test]
 fn sj102_a_stale_socket_is_replaced_and_anything_else_is_refused() {
     let dir = tempfile::tempdir().unwrap();
+    runner_makes(dir.path(), 1);
     drop(bind_lease(dir.path(), &lease(1)).unwrap());
     // The listener is gone, its socket file is stale: bound again.
     bind_lease(dir.path(), &lease(1)).unwrap();
@@ -125,18 +134,60 @@ fn sj102_a_stale_socket_is_replaced_and_anything_else_is_refused() {
         .exists());
 }
 
+/// SJ120: the service never makes a lease's directory: a lease whose
+/// directory the runner has not made is not bound, and no directory appears.
 #[test]
-fn sj102_only_lease_named_directories_are_listed_and_removed_without_recursion() {
+fn sj120_the_service_does_not_make_the_lease_directory() {
     let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        bind_lease(dir.path(), &lease(1)).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert!(
+        !dir.path().join(lease(1).to_hex()).exists(),
+        "nothing was made"
+    );
+}
+
+/// SJ120: a symlink at the lease's entry, where the runner made a
+/// directory, is refused and not followed: nothing is bound through it.
+#[test]
+fn sj120_a_symlink_at_the_lease_entry_is_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dir.path().join(lease(1).to_hex())).unwrap();
+    assert_eq!(
+        bind_lease(dir.path(), &lease(1)).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert!(
+        std::fs::read_dir(elsewhere.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "nothing was bound through the link"
+    );
+    assert!(remove_lease(dir.path(), &lease(1)).is_err());
+}
+
+/// SJ120: removal takes the socket and leaves the directory, which is the
+/// runner's; only lease-named directories are listed.
+#[test]
+fn sj120_removal_takes_the_socket_and_leaves_the_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    runner_makes(dir.path(), 1);
     drop(bind_lease(dir.path(), &lease(1)).unwrap());
     std::fs::create_dir(dir.path().join("lost+found")).unwrap();
     std::fs::create_dir(dir.path().join(lease(0xab).to_hex().to_uppercase())).unwrap();
     std::fs::write(dir.path().join(lease(3).to_hex()), b"x").unwrap();
     assert_eq!(lease_dirs(dir.path()).unwrap(), [lease(1)]);
-    // A directory with something else in it is not removed recursively.
-    std::fs::write(dir.path().join(lease(1).to_hex()).join("keep"), b"x").unwrap();
-    assert!(remove_lease(dir.path(), &lease(1)).is_err());
-    assert!(dir.path().join(lease(1).to_hex()).join("keep").exists());
+    remove_lease(dir.path(), &lease(1)).unwrap();
+    assert!(dir.path().join(lease(1).to_hex()).is_dir(), "kept");
+    assert!(!dir
+        .path()
+        .join(lease(1).to_hex())
+        .join("egress.sock")
+        .exists());
     assert!(
         remove_lease(dir.path(), &lease(9)).is_ok(),
         "an absent one is not an error"
@@ -148,16 +199,37 @@ async fn sj101_sockets_follow_the_view_and_a_tunnel_runs_through_a_real_socket()
     let dir = tempfile::tempdir().unwrap();
     let egress = Egress::new(Public, Echo, Limits::default());
     let sockets = Sockets::new(dir.path());
-    // A directory a stopped service left, for a lease nobody lists.
+    // A socket a stopped service left, for a lease nobody lists.
+    runner_makes(dir.path(), 7);
     drop(bind_lease(dir.path(), &lease(7)).unwrap());
 
+    // The runner has made the directories of leases 1 and 2.
+    runner_makes(dir.path(), 1);
+    runner_makes(dir.path(), 2);
+    egress.apply_view(&view_of(&[1, 2, 3]));
+    sockets.sync(&egress);
+    assert_eq!(
+        sockets.held(),
+        [lease(1), lease(2)],
+        "lease 3 has no directory yet and is not held"
+    );
+    assert!(
+        !dir.path()
+            .join(lease(7).to_hex())
+            .join("egress.sock")
+            .exists(),
+        "the stale socket is swept"
+    );
+    assert!(
+        dir.path().join(lease(7).to_hex()).is_dir(),
+        "and its directory, the runner's, stays"
+    );
+    // The runner makes lease 3's directory: the next sync binds it.
+    runner_makes(dir.path(), 3);
+    sockets.sync(&egress);
+    assert_eq!(sockets.held(), [lease(1), lease(2), lease(3)]);
     egress.apply_view(&view_of(&[1, 2]));
     sockets.sync(&egress);
-    assert_eq!(sockets.held(), [lease(1), lease(2)]);
-    assert!(
-        !dir.path().join(lease(7).to_hex()).exists(),
-        "the stale directory is swept"
-    );
 
     let mut stream = UnixStream::connect(dir.path().join(lease(1).to_hex()).join("egress.sock"))
         .await
@@ -178,20 +250,31 @@ async fn sj101_sockets_follow_the_view_and_a_tunnel_runs_through_a_real_socket()
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"hello");
 
-    // Lease 2 leaves the view: its socket and directory go; lease 1's stay.
+    // Lease 2 leaves the view: its socket goes, its directory stays; lease
+    // 1's socket stays.
     egress.apply_view(&view_of(&[1]));
     sockets.sync(&egress);
     assert_eq!(sockets.held(), [lease(1)]);
-    assert!(!dir.path().join(lease(2).to_hex()).exists());
+    assert!(!dir
+        .path()
+        .join(lease(2).to_hex())
+        .join("egress.sock")
+        .exists());
+    assert!(dir.path().join(lease(2).to_hex()).is_dir());
     assert!(dir
         .path()
         .join(lease(1).to_hex())
         .join("egress.sock")
         .exists());
 
-    // Dropping the manager removes what it made.
+    // Dropping the manager removes its sockets and no directory.
     drop(sockets);
-    assert!(!dir.path().join(lease(1).to_hex()).exists());
+    assert!(!dir
+        .path()
+        .join(lease(1).to_hex())
+        .join("egress.sock")
+        .exists());
+    assert!(dir.path().join(lease(1).to_hex()).is_dir());
 }
 
 /// A stand-in controller: records each poll body and answers as told.
@@ -247,6 +330,7 @@ async fn the_poll_reports_what_is_held_and_applies_the_view_it_is_answered_with(
     let dir = tempfile::tempdir().unwrap();
     let bridge = dir.path().join("bridge");
     std::fs::create_dir(&bridge).unwrap();
+    runner_makes(&bridge, 1);
     let socket = dir.path().join("egress.sock");
     let controller = controller(&socket, 200, &view_of(&[1]));
     let config = PollerConfig {
@@ -283,6 +367,12 @@ async fn the_poll_reports_what_is_held_and_applies_the_view_it_is_answered_with(
     assert_eq!(egress.leases_served(), Vec::<LeaseId>::new());
     assert_eq!(sockets.held(), Vec::<LeaseId>::new());
     assert!(!egress.view_is_fresh());
+    // SJ120: and the bridge is left alone: the newer service's socket is at
+    // the same path and is not unlinked from under it.
+    assert!(
+        bridge.join(lease(1).to_hex()).join("egress.sock").exists(),
+        "a replaced service does not touch the bridge"
+    );
 }
 
 #[tokio::test]

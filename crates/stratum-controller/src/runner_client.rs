@@ -129,6 +129,18 @@ impl RunnerHandle {
             .await
     }
 
+    /// `POST /v1/egress/{lease}`: the runner makes the lease's directory of
+    /// the egress bridge, for the egress service to bind its socket in.
+    ///
+    /// # Errors
+    ///
+    /// [`RunnerError`] when the call fails.
+    pub(crate) async fn prepare_egress(&self, lease: LeaseId) -> Result<(), RunnerError> {
+        self.call(move |client| client.prepare_egress(&lease))
+            .await
+            .map(|_| ())
+    }
+
     /// `DELETE /v1/containers/{lease}`.
     ///
     /// # Errors

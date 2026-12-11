@@ -57,4 +57,4 @@ mod tunnel;
 pub use poller::{poll_once, run_poller, PollOutcome, PollerConfig};
 pub use registry::{Egress, Limits, Refusal, REASON_OTHER};
 pub use sockets::{bind_lease, lease_dirs, remove_lease, Sockets};
-pub use tunnel::{Connector, Resolver, SystemResolver, TcpConnector};
+pub use tunnel::{absolute_name, Connector, Resolver, SystemResolver, TcpConnector};

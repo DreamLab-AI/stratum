@@ -49,6 +49,7 @@ fn usage_row(report: stratum_work_wire::egress::UsageReport) -> Option<EgressUsa
     let bucket = report.host == "-" && report.port == 1 && !report.reason.is_empty();
     let named = report.host.len() <= 253
         && !report.host.is_empty()
+        && report.host != "-"
         && report
             .host
             .bytes()
@@ -57,6 +58,14 @@ fn usage_row(report: stratum_work_wire::egress::UsageReport) -> Option<EgressUsa
         return None;
     }
     if !report.reason.is_empty() && !is_reason(&report.reason) {
+        return None;
+    }
+    // One bad counter drops its row, never the poll: a value near the
+    // integer limit would overflow the sums the byte caps are made from.
+    if [report.tunnels, report.bytes_up, report.bytes_down]
+        .iter()
+        .any(|counter| *counter > stratum_store::MAX_REPORTED_COUNTER)
+    {
         return None;
     }
     Some(EgressUsageRow {
@@ -110,5 +119,106 @@ async fn poll(State(app): State<App>, request: Request) -> Response {
     match serde_json::to_vec(&view) {
         Ok(bytes) => json_bytes(StatusCode::OK, bytes),
         Err(err) => ApiError::internal(&err).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratum_work_wire::egress::UsageReport;
+    use stratum_work_wire::lease::LeaseId;
+
+    use super::{is_reason, usage_row};
+
+    fn report(host: &str, port: u16, reason: &str) -> UsageReport {
+        UsageReport {
+            lease: LeaseId::from_bytes([1; 16]),
+            host: host.to_owned(),
+            port,
+            reason: reason.to_owned(),
+            tunnels: 1,
+            bytes_up: 10,
+            bytes_down: 20,
+        }
+    }
+
+    /// SJ123: a well-formed row is kept, and a malformed one is dropped
+    /// on its own: the host grammar, the port, the reason grammar and the
+    /// refusal bucket.
+    #[test]
+    fn sj123_a_report_is_kept_only_in_the_grammar_the_store_keeps() {
+        assert!(usage_row(report("api.example.org", 443, "")).is_some());
+        assert!(usage_row(report("api.example.org", 443, "not_listed")).is_some());
+        assert!(
+            usage_row(report("-", 1, "not_listed")).is_some(),
+            "the bucket"
+        );
+        assert!(usage_row(report("a-b.c0.example", 8443, "")).is_some());
+
+        assert!(
+            usage_row(report("-", 1, "")).is_none(),
+            "the bucket is a refusal"
+        );
+        assert!(usage_row(report("-", 2, "not_listed")).is_none());
+        assert!(usage_row(report("", 443, "")).is_none(), "no host");
+        assert!(
+            usage_row(report("api.example.org", 0, "")).is_none(),
+            "port 0"
+        );
+        assert!(
+            usage_row(report(&"a".repeat(254), 443, "")).is_none(),
+            "too long"
+        );
+        assert!(usage_row(report(&"a".repeat(253), 443, "")).is_some());
+        for bad in [
+            "API.example.org",
+            "api.example.org\n",
+            "api example",
+            "api.example.org:443",
+            "api_example.org",
+            "api.exämple.org",
+            "api.example.org\"}",
+            "../etc",
+            "api.example.org\0",
+        ] {
+            assert!(usage_row(report(bad, 443, "")).is_none(), "{bad:?}");
+        }
+        for bad in [
+            "Not_Listed",
+            "not listed",
+            "not-listed",
+            "not_listed\n",
+            "x1",
+            &"a".repeat(33),
+        ] {
+            assert!(
+                usage_row(report("api.example.org", 443, bad)).is_none(),
+                "{bad:?}"
+            );
+            assert!(!is_reason(bad), "{bad:?}");
+        }
+        assert!(is_reason("a"));
+        assert!(is_reason(&"a".repeat(32)));
+        assert!(!is_reason(""));
+    }
+
+    /// SJ123: one counter at the integer limit drops its row and nothing
+    /// else; a counter at the ceiling is kept.
+    #[test]
+    fn sj123_a_counter_beyond_the_ceiling_drops_its_row() {
+        let ceiling = stratum_store::MAX_REPORTED_COUNTER;
+        let mut row = report("api.example.org", 443, "");
+        row.bytes_up = ceiling;
+        row.bytes_down = ceiling;
+        row.tunnels = ceiling;
+        assert!(usage_row(row).is_some(), "the ceiling itself");
+        for field in 0..3 {
+            let mut row = report("api.example.org", 443, "");
+            match field {
+                0 => row.bytes_up = u64::MAX,
+                1 => row.bytes_down = ceiling + 1,
+                _ => row.tunnels = u64::MAX,
+            }
+            assert!(usage_row(row).is_none(), "counter {field}");
+        }
     }
 }

@@ -2109,6 +2109,8 @@ fn serve_command(binary: &Path, dirs: &WorkDirs, docker_socket: &Path, node: &st
         .arg(&dirs.leases)
         .arg("--egress-bridge")
         .arg(&dirs.egress_bridge)
+        .arg("--egress-bridge-dir")
+        .arg(&dirs.egress_bridge)
         .arg("--cgroup-root")
         .arg(&dirs.cgroup);
     command

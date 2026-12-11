@@ -605,9 +605,17 @@ async fn e3b_22_an_unreachable_daemon_is_never_reported_as_stopped() {
 
 const EGRESS_BRIDGE: &str = "/bridge/egress";
 
+/// A bridge directory of the kind the host prepares: ours, 0755.
+fn local_bridge() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
+    dir
+}
+
 async fn runner_with_egress_bridge(
     backend: &FakeBackend,
-    bridge: Option<&str>,
+    bridge: Option<&std::path::Path>,
 ) -> Arc<Runner<FakeBackend, FakeCgroup>> {
     let config = RunnerConfig {
         node: node(),
@@ -618,7 +626,9 @@ async fn runner_with_egress_bridge(
         Runner::start(config, backend.clone(), FakeCgroup::new(backend))
             .await
             .expect("the fake daemon passes the start checks")
-            .with_egress_bridge(bridge.map(str::to_owned)),
+            .with_egress_bridge(
+                bridge.map(|local| crate::egress_dir::EgressBridge::new(EGRESS_BRIDGE, local)),
+            ),
     )
 }
 
@@ -629,7 +639,8 @@ async fn runner_with_egress_bridge(
 #[tokio::test]
 async fn sj95_a_create_with_egress_mounts_the_leases_egress_directory_read_only() {
     let backend = daemon();
-    let runner = runner_with_egress_bridge(&backend, Some(EGRESS_BRIDGE)).await;
+    let local = local_bridge();
+    let runner = runner_with_egress_bridge(&backend, Some(local.path())).await;
     let mut with = request(did(2), lease(1));
     with.egress = true;
     runner.create(with).await.expect("created");
@@ -700,6 +711,44 @@ async fn sj95_a_create_with_egress_is_refused_by_a_runner_without_a_bridge() {
         .create(request(did(2), lease(2)))
         .await
         .expect("created");
+}
+
+/// SJ119: a create with egress over a lease entry that is a symlink is
+/// refused and creates nothing, whatever the link points at.
+#[tokio::test]
+async fn sj119_a_create_with_egress_over_a_symlinked_entry_is_refused_and_creates_nothing() {
+    let backend = daemon();
+    let local = local_bridge();
+    let runner = runner_with_egress_bridge(&backend, Some(local.path())).await;
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    std::os::unix::fs::symlink(elsewhere.path(), local.path().join(lease(1).to_hex()))
+        .expect("symlink");
+    let mut asked = request(did(2), lease(1));
+    asked.egress = true;
+    let refused = runner.create(asked).await.expect_err("refused");
+    assert_eq!(refused.status, 409);
+    assert_eq!(creates(&backend), 0, "nothing was created");
+}
+
+/// SJ119: `prepare_egress` is refused without a bridge, and with one makes
+/// the lease's directory, again and again, before any create.
+#[tokio::test]
+async fn sj119_prepare_is_refused_without_a_bridge_and_answers_once_it_has_one() {
+    let backend = daemon();
+    let none = runner_with_egress_bridge(&backend, None).await;
+    assert_eq!(
+        none.prepare_egress(&lease(1))
+            .expect_err("no bridge")
+            .status,
+        409
+    );
+
+    let local = local_bridge();
+    let runner = runner_with_egress_bridge(&backend, Some(local.path())).await;
+    runner.prepare_egress(&lease(1)).expect("made");
+    runner.prepare_egress(&lease(1)).expect("again");
+    assert!(local.path().join(lease(1).to_hex()).is_dir());
+    assert_eq!(creates(&backend), 0, "no container for a prepare");
 }
 
 /// SJ95: the source is the runner's own bridge and the lease; nothing in

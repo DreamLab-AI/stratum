@@ -12,8 +12,10 @@
 #
 # What the service holds: nothing but its network and two directories. It
 # mounts the controller's egress socket directory read-only (the one place
-# it asks what each lease may reach), and the egress bridge read-write (the
-# one place it makes a socket for each lease). It mounts neither the proxy's
+# it asks what each lease may reach), and the egress bridge read-write, in
+# which it places egress.sock inside each lease's directory. The RUNNER makes
+# those directories (the service cannot make, rename, remove or replace one:
+# the bridge root must not be writable by the service). It mounts neither the proxy's
 # directory nor the lease bridge, the run volume, the keys, the secrets or
 # any signer socket, so it holds no key, no lease secret and no secret
 # value, and can reach no store or signer. The controller binds egress.sock
@@ -25,8 +27,10 @@
 #
 # STRATUM_EGRESS_BRIDGE is the host path of the egress bridge, as the tenant
 # daemon resolves it for the runner: <bridge-parent>/<project>/egress, made
-# by root with the lease bridge's ownership and ACLs, and not the lease
-# bridge or inside it. It is a separate directory because a process that
+# by root, owned by the runner's user, with no write permission for the
+# service's user on the root itself and a default ACL that gives the
+# directories the runner makes the service's write access (see
+# deploy/tenant-compose.egress.yml), and not the lease bridge or inside it. It is a separate directory because a process that
 # faces the outside must not be able to write where the pod proxy's lease
 # sockets are.
 

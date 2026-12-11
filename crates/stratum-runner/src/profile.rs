@@ -122,19 +122,16 @@ pub fn build_spec(node: &DidNostr, lease_bridge: &str, request: &CreateRequest) 
 }
 
 /// Adds the egress mount to a job's spec (Step 4f, slice 3): one more
-/// bind mount, `<egress_bridge>/<lease>` at `/run/stratum-egress`,
-/// read-only, and the profile label `job/2`.
+/// bind mount, `source` at `/run/stratum-egress`, read-only, and the profile
+/// label `job/2`.
 ///
-/// The source is built from the runner's own `egress_bridge` and the
-/// lease identifier the request was validated to carry, never from any
-/// path in the request. The container's network mode stays `none`.
-pub fn mount_egress(
-    spec: &mut ContainerSpec,
-    egress_bridge: &str,
-    lease: &stratum_work_wire::lease::LeaseId,
-) {
+/// `source` is [`crate::egress_dir::EgressBridge::source_of`]: the runner's
+/// own bridge and the lease identifier the request was validated to carry,
+/// never a path from the request, and a directory the runner has just made
+/// or checked. The container's network mode stays `none`.
+pub fn mount_egress(spec: &mut ContainerSpec, source: &str) {
     spec.mounts.push(BindMount {
-        source: format!("{}/{}", egress_bridge.trim_end_matches('/'), lease.to_hex()),
+        source: source.to_owned(),
         target: stratum_work_wire::egress::JOB_EGRESS_DIR.to_owned(),
         read_only: true,
         options: BindOptions::Default,

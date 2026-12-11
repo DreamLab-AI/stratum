@@ -859,6 +859,10 @@ pub struct ContainerList {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Removed {}
 
+/// The answer to `POST /v1/egress/{lease}`: `{}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EgressPrepared {}
+
 /// An error answer on an internal socket:
 /// `{"error":{"code","message","field"?,"blocked"?}}`.
 ///
@@ -1175,6 +1179,20 @@ impl RunnerClient {
             None,
         )
         .map(|_| ())
+    }
+
+    /// `POST /v1/egress/{lease}`: the runner makes `<egress bridge>/<lease>`,
+    /// a directory it owns and the egress service cannot replace, so that
+    /// the service can place the lease's `egress.sock` inside it. Idempotent.
+    /// Call it before the create of a job with approved egress.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `conflict` when the runner has no
+    /// egress bridge or the bridge is not as the runner requires;
+    /// [`ClientError::Io`] and [`ClientError::Protocol`].
+    pub fn prepare_egress(&self, lease: &LeaseId) -> Result<EgressPrepared, ClientError> {
+        self.post(&format!("/v1/egress/{lease}"), None)
     }
 
     /// `POST /v1/slots/{slot}/reserve`: checks that the slot is mounted,

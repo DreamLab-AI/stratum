@@ -52,6 +52,32 @@ pub const MAX_EGRESS_HOST_LEN: usize = 253;
 /// The first line of the canonical text of the terms.
 const TERMS_VERSION_LINE: &str = "stratum-egress-terms/v1";
 
+/// What a member is told about approved egress, before consent, in addition
+/// to the destinations and secret names themselves. The client prints it and
+/// the node's terms hash covers it (as `statement:<SHA-256 of this text>`
+/// in the canonical text), so a client that prints other words computes
+/// another hash and the node answers `terms_changed`: the member consents to
+/// the words the node holds.
+///
+/// It says what the list is: names, not endpoints.
+///
+/// # Examples
+///
+/// ```
+/// assert!(stratum_node_core::EGRESS_STATEMENT.contains("whatever it can read"));
+/// assert!(stratum_node_core::EGRESS_STATEMENT.contains("300 seconds"));
+/// ```
+pub const EGRESS_STATEMENT: &str = "While it runs, this application's job can send whatever it \
+     can read, the secrets you set for it included, to the destinations listed here. Each is a \
+     name, not a place: whoever publishes the name decides where it points, and a shared host \
+     or content network may serve other content under it, so the list limits the names the job \
+     can ask for and not what answers to them. The node's controller decides what the egress \
+     service allows; if it stops answering, a change made to the list can take up to 300 \
+     seconds to reach connections already open. The node's operator can read the traffic's \
+     metadata and the job's memory, and the egress service and the host's firewall are trusted \
+     to hold to the list; Stratum states this and does not prevent it. Nothing is stored on \
+     this machine about it.";
+
 /// Whether `host` is a destination name a manifest may declare: DNS labels
 /// of lower-case letters, digits and hyphens (not at either end), each of
 /// 1 to 63 bytes, at least two labels, at most 253 bytes in all, and a last
@@ -325,6 +351,11 @@ impl EgressTerms {
         use std::fmt::Write as _;
         let mut text = String::new();
         let _ = writeln!(text, "{TERMS_VERSION_LINE}");
+        let _ = writeln!(
+            text,
+            "statement:{}",
+            Sha256Digest::of(EGRESS_STATEMENT.as_bytes())
+        );
         let _ = writeln!(text, "installation:{}", self.installation);
         let _ = writeln!(text, "application:{}", self.application);
         for destination in &self.destinations {

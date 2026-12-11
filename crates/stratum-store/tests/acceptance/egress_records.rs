@@ -549,6 +549,60 @@ fn sj104_a_report_only_grows_and_names_only_leases_that_exist() {
     );
 }
 
+/// SJ123: a counter beyond the ceiling is left out, row by row, and the
+/// lease still lists, with the caps computed from what was kept.
+#[test]
+fn sj123_a_counter_beyond_the_ceiling_is_left_out_and_the_node_still_lists_the_lease() {
+    use stratum_store::MAX_REPORTED_COUNTER;
+    let mut world = active_with_egress(vec![dest("api.example.org", 443)]);
+    let lease = lease_of(&mut world, 10, 50, at(200));
+    let done = world
+        .store
+        .record_egress_usage(
+            at(300),
+            &[
+                row(&lease, "api.example.org", "", 1, u64::MAX, u64::MAX),
+                row(&lease, "b.example.org", "", 1, MAX_REPORTED_COUNTER + 1, 0),
+                row(&lease, "c.example.org", "", u64::MAX, 1, 1),
+                row(&lease, "d.example.org", "", 1, 7, 8),
+            ],
+        )
+        .expect("a bad row does not fail the call");
+    assert_eq!((done.taken, done.left_out), (1, 3));
+    assert_eq!(done.day_bytes_added, 15);
+    // At the ceiling itself, twice over: kept, and the sum still reads.
+    let done = world
+        .store
+        .record_egress_usage(
+            at(301),
+            &[
+                row(
+                    &lease,
+                    "e.example.org",
+                    "",
+                    1,
+                    MAX_REPORTED_COUNTER,
+                    MAX_REPORTED_COUNTER,
+                ),
+                row(
+                    &lease,
+                    "f.example.org",
+                    "",
+                    1,
+                    MAX_REPORTED_COUNTER,
+                    MAX_REPORTED_COUNTER,
+                ),
+            ],
+        )
+        .expect("record");
+    assert_eq!(done.taken, 2);
+    let inputs = world
+        .store
+        .egress_lease_inputs()
+        .expect("the node still lists");
+    assert_eq!(inputs.len(), 1, "the lease is still listed");
+}
+
 #[test]
 fn sj104_one_lease_cannot_hold_more_rows_than_the_bounds() {
     let mut world = active_with_egress(vec![dest("api.example.org", 443)]);

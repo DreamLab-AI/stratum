@@ -152,8 +152,17 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
     if !wait_held(app, &launch).await {
         return Ended::GaveUp;
     }
-    if launch.egress && !wait_egress_held(app, &launch).await {
-        return Ended::GaveUp;
+    if launch.egress {
+        // The runner makes the lease's directory of the egress bridge, so
+        // that the service, which cannot, has somewhere to bind its socket;
+        // then the launch waits for the service to say it did.
+        if let Err(err) = runner.prepare_egress(lease).await {
+            tracing::warn!(lease = %lease, error = %err, "the runner could not prepare the lease's egress directory; the lease will expire");
+            return Ended::GaveUp;
+        }
+        if !wait_egress_held(app, &launch).await {
+            return Ended::GaveUp;
+        }
     }
     let mut guard = app.owners().lock(launch.owner).await;
     if !launchable(app, lease).await {

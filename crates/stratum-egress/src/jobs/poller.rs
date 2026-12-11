@@ -119,8 +119,10 @@ pub async fn poll_once<R: Resolver, C: Connector>(
             Err(_) => PollOutcome::Failed("the answer is not an egress view".to_owned()),
         },
         409 => {
+            // A newer service has the same socket paths: close ours and
+            // leave the bridge alone, so as not to unlink its sockets.
             egress.close_all();
-            sockets.sync(egress);
+            sockets.forget_all();
             PollOutcome::Replaced
         }
         other => PollOutcome::Failed(format!("the controller answered {other}")),

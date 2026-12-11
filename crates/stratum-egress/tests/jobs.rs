@@ -321,6 +321,22 @@ async fn sj99_one_address_that_is_not_public_refuses_the_whole_answer() {
         "::ffff:10.0.0.1",
         "::ffff:127.0.0.1",
         "::",
+        // The ranges that translate to, or embed, an IPv4 address, and the
+        // other special-purpose ranges (every one has its own row in the
+        // policy's table test).
+        "64:ff9b::a00:1",
+        "64:ff9b:1::1",
+        "::10.0.0.1",
+        "2002:a00:1::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "2001:db8::1",
+        "fec0::1",
+        "192.0.0.9",
+        "198.18.0.1",
+        "198.51.100.5",
+        "203.0.113.5",
+        "240.0.0.1",
+        "255.255.255.255",
     ] {
         rig.name("api.example.org", &[PUBLIC, bad]);
         let before = rig.events.count("connect");
@@ -342,8 +358,8 @@ async fn sj99_one_address_that_is_not_public_refuses_the_whole_answer() {
     }
     assert_eq!(
         refused_total(&rig, 1),
-        48,
-        "three refusals for each of sixteen classes"
+        87,
+        "three refusals for each of twenty-nine classes"
     );
 }
 
@@ -719,4 +735,56 @@ async fn the_cap_holds_across_a_restart_because_the_view_says_what_was_carried()
     tokio::time::advance(Duration::from_secs(1)).await;
     let (status, _) = connect(&rig, 1, "api.example.org:443").await;
     assert_eq!(status, 403, "the lease is at its cap");
+}
+
+// ---------------------------------------------------------------- SJ124, SJ125
+
+/// SJ124: the resolver is given an absolute name, so the container's search
+/// list cannot turn `name` into `name.<search-domain>`; a name that already
+/// ends in a dot is left alone.
+#[test]
+fn sj124_the_system_resolver_asks_for_an_absolute_name() {
+    use stratum_egress::jobs::absolute_name;
+    assert_eq!(absolute_name("api.example.org"), "api.example.org.");
+    assert_eq!(absolute_name("api.example.org."), "api.example.org.");
+}
+
+/// SJ125: a refused name a job chose reaches the report, and so the audit
+/// log, only as a host name in the RFC 1123 grammar; anything else is the
+/// bucket.
+#[tokio::test(start_paused = true)]
+async fn sj125_a_refused_name_is_recorded_only_as_a_host_name() {
+    let rig = standard();
+    let long_label = format!("{}.example.org", "a".repeat(64));
+    let long_name = format!("{}.org", "a.".repeat(130));
+    let bad = [
+        "a..example.org",
+        "-a.example.org",
+        "a-.example.org",
+        ".example.org",
+        "ex_ample.org",
+        long_label.as_str(),
+        long_name.as_str(),
+        "a.example.org\"}",
+    ];
+    for name in bad {
+        let _ = connect(&rig, 1, &format!("{name}:443")).await;
+    }
+    let _ = connect(&rig, 1, "fine-name.example.org:443").await;
+    let reports = rig.egress.usage_reports();
+    for report in reports.iter().filter(|r| !r.reason.is_empty()) {
+        assert!(
+            report.host == "-" || report.host == "fine-name.example.org",
+            "{:?} reached the report",
+            report.host
+        );
+    }
+    assert!(
+        reports.iter().any(|r| r.host == "fine-name.example.org"),
+        "a valid name is recorded as sent"
+    );
+    assert!(
+        reports.iter().any(|r| r.host == "-" && r.tunnels >= 1),
+        "the rest is the bucket"
+    );
 }

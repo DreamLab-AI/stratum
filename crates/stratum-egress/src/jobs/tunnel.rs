@@ -44,9 +44,22 @@ pub trait Connector: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemResolver;
 
+/// `host` as an absolute name, with the root label: `getaddrinfo` applies
+/// the container's `resolv.conf` search list and `ndots` to a name without
+/// one, so `api.example.org` could be tried as
+/// `api.example.org.<search-domain>` first. The allowlist is matched on the
+/// bare name, before this; only the resolver call sees the dot.
+pub fn absolute_name(host: &str) -> String {
+    if host.ends_with('.') {
+        host.to_owned()
+    } else {
+        format!("{host}.")
+    }
+}
+
 impl Resolver for SystemResolver {
     async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
-        Ok(tokio::net::lookup_host((host, port))
+        Ok(tokio::net::lookup_host((absolute_name(host), port))
             .await?
             .map(|addr| addr.ip())
             .collect())
@@ -65,14 +78,22 @@ impl Connector for TcpConnector {
     }
 }
 
-/// The destination as the report records it: a host in the grammar the
-/// controller accepts, else the bucket the report uses for the rest.
+/// The destination as the report records it, and so as the audit log shows
+/// it: a host name in the grammar of RFC 1123 (labels of 1 to 63 lower-case
+/// letters, digits and hyphens, none starting or ending with a hyphen, 253
+/// characters at most), else the bucket the report uses for the rest. A job
+/// chooses the names it asks for, so nothing else reaches the log.
 fn recorded(host: &str, port: u16) -> (String, u16) {
     let clean = !host.is_empty()
         && host.len() <= 253
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
     if clean && port != 0 {
         (host.to_owned(), port)
     } else {

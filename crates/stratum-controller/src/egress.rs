@@ -20,9 +20,10 @@
 //! # The tracker
 //!
 //! One service at a time, as for the proxy: the newest boot identifier
-//! wins and a replaced one is refused with 409 for the rest of the epoch
-//! (up to [`REPLACED_REMEMBERED`] of them, beyond which a new identifier
-//! is refused, so the bound fails closed). The service *holds* a lease when
+//! wins and a replaced one is refused with 409 (the last
+//! [`REPLACED_REMEMBERED`] of them are remembered; beyond that the oldest is
+//! forgotten and an error is logged, so a crash-looping service cannot
+//! turn egress off until the controller restarts). The service *holds* a lease when
 //! the tracked boot's last poll, no more than
 //! [`HOLD_FRESH_SECS`](stratum_work_wire::egress::HOLD_FRESH_SECS) ago,
 //! reported its socket. A launch waits for that before the container is
@@ -34,7 +35,7 @@
 //! closed by the service at its next poll, and the service refuses every
 //! tunnel after 300 s without an answer.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -50,7 +51,9 @@ use stratum_work_wire::BootId;
 use tokio::sync::watch;
 
 /// How many replaced service boot identifiers are remembered and refused;
-/// beyond that a new identifier is refused rather than taking over.
+/// beyond that the oldest is forgotten, with an error in the log. (A
+/// forgotten boot that came back would take over again, which needs a
+/// replaced service to outlive this many restarts of its successors.)
 pub(crate) const REPLACED_REMEMBERED: usize = 65_536;
 
 /// A poll from a service that a newer one has replaced.
@@ -69,12 +72,16 @@ struct Tracked {
 struct State {
     tracked: Option<Tracked>,
     replaced: HashSet<BootId>,
+    /// The replaced boots, oldest first: what is forgotten at the bound.
+    order: VecDeque<BootId>,
 }
 
 /// The egress service's tracker, held in `App`.
 #[derive(Debug)]
 pub(crate) struct EgressTracker {
     configured: bool,
+    /// How many replaced boots are remembered.
+    replaced_bound: usize,
     state: Mutex<State>,
     /// Counts changes to what the tracked service holds; launches wait on it.
     acks: watch::Sender<u64>,
@@ -89,10 +96,18 @@ impl EgressTracker {
         tracker
     }
 
+    /// The same tracker remembering `bound` replaced boots, for a test.
+    #[cfg(test)]
+    fn with_replaced_bound(mut self, bound: usize) -> Self {
+        self.replaced_bound = bound;
+        self
+    }
+
     /// A tracker for a node with no egress socket: it offers no egress.
     pub(crate) fn without_service() -> Self {
         Self {
             configured: false,
+            replaced_bound: REPLACED_REMEMBERED,
             state: Mutex::new(State::default()),
             acks: watch::channel(0).0,
         }
@@ -120,11 +135,22 @@ impl EgressTracker {
         if state.tracked.as_ref().is_some_and(|t| t.boot == boot) {
             return Ok(());
         }
-        if state.replaced.contains(&boot) || state.replaced.len() >= REPLACED_REMEMBERED {
+        if state.replaced.contains(&boot) {
             return Err(Replaced);
         }
         if let Some(old) = state.tracked.take() {
-            state.replaced.insert(old.boot);
+            if state.replaced.insert(old.boot) {
+                state.order.push_back(old.boot);
+            }
+            while state.order.len() > self.replaced_bound {
+                if let Some(forgotten) = state.order.pop_front() {
+                    state.replaced.remove(&forgotten);
+                    tracing::error!(
+                        remembered = self.replaced_bound,
+                        "the egress service has restarted more often than the controller remembers: the oldest replaced boot is forgotten (is the service crash-looping?)"
+                    );
+                }
+            }
         }
         state.tracked = Some(Tracked {
             boot,
@@ -528,6 +554,29 @@ mod tests {
         assert_eq!(tracker.admit(boot(1), t(30)), Err(Replaced));
         tracker.admit(boot(3), t(31)).expect("a newer boot again");
         assert_eq!(tracker.admit(boot(2), t(32)), Err(Replaced));
+    }
+
+    /// SJ126: the bound on replaced boots does not turn egress off: past
+    /// it the oldest is forgotten and a new service still takes over.
+    #[test]
+    fn sj126_a_crash_looping_service_does_not_turn_egress_off() {
+        let tracker = EgressTracker::with_service().with_replaced_bound(4);
+        let t = Duration::from_secs;
+        for n in 1..=20u8 {
+            tracker
+                .admit(boot(n), t(u64::from(n)))
+                .expect("a new boot takes over, however many came before");
+            tracker
+                .report(boot(n), [lease(1)], t(u64::from(n)))
+                .expect("tracked");
+            assert!(tracker.holds(&lease(1), t(u64::from(n))), "boot {n}");
+        }
+        // The newest of the replaced are still refused; the oldest are
+        // forgotten.
+        assert_eq!(tracker.admit(boot(19), t(30)), Err(Replaced));
+        assert_eq!(tracker.admit(boot(16), t(30)), Err(Replaced));
+        assert_eq!(tracker.state().replaced.len(), 4, "bounded");
+        assert_eq!(tracker.state().order.len(), 4, "bounded");
     }
 
     /// A node without an egress socket offers no egress, whatever the

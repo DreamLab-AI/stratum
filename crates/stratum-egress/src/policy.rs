@@ -97,10 +97,30 @@ impl Allowlist {
     }
 }
 
-/// Returns `true` strictly for globally routable public IP addresses, refusing
-/// loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local / cloud
-/// metadata (`169.254.0.0/16`), multicast, documentation, and IPv6 ULA/mapped
-/// private addresses.
+/// Returns `true` strictly for globally routable public IP addresses.
+///
+/// The test is positive: an address is public only when it is in a range
+/// that is allocated to be reached across the Internet and in none of the
+/// special-purpose ranges inside it.
+///
+/// - IPv4 refuses `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`,
+///   `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`,
+///   `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`,
+///   `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4` and
+///   the broadcast address.
+/// - IPv6 is public only inside `2000::/3`, minus `2001::/23` (Teredo,
+///   benchmarking, `ORCHID`, and the other special-purpose blocks),
+///   `2001:db8::/32` (documentation), `2002::/16` (6to4) and `3fff::/20`
+///   (documentation). Everything else is refused, which covers `::`, `::1`,
+///   the IPv4-compatible `::/96`, NAT64 (`64:ff9b::/96` and
+///   `64:ff9b:1::/48`), `fc00::/7`, `fe80::/10`, `fec0::/10` and
+///   `ff00::/8`.
+/// - An IPv4-mapped address (`::ffff:a.b.c.d`) is judged as the IPv4 address
+///   it carries.
+///
+/// A range that translates to or embeds an IPv4 address (NAT64, 6to4,
+/// Teredo, IPv4-compatible) is refused rather than judged by the embedded
+/// address: the translating gateway may reach what the node cannot.
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
@@ -109,30 +129,33 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    let is_cgnat = a == 100 && (64..=127).contains(&b);
-    let is_benchmark = a == 198 && (b == 18 || b == 19);
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_broadcast()
-        && !ip.is_documentation()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && a != 0
-        && a < 240
-        && !is_cgnat
-        && !is_benchmark
+    let [a, b, c, _] = ip.octets();
+    let special = matches!(
+        (a, b, c),
+        (0 | 10 | 127 | 224..=255, _, _)
+            | (100, 64..=127, _)
+            | (169, 254, _)
+            | (172, 16..=31, _)
+            | (192, 0, 0 | 2)
+            | (192, 88, 99)
+            | (192, 168, _)
+            | (198, 18 | 19, _)
+            | (198, 51, 100)
+            | (203, 0, 113)
+    );
+    !special
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_v4(v4);
     }
-    let seg0 = ip.segments()[0];
-    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_ula && !is_link_local
+    let [s0, s1, ..] = ip.segments();
+    let global_unicast = (s0 & 0xe000) == 0x2000;
+    let special = (s0 == 0x2001 && (s1 < 0x0200 || s1 == 0x0db8))
+        || s0 == 0x2002
+        || (s0 == 0x3fff && (s1 & 0xf000) == 0);
+    global_unicast && !special
 }
 
 #[cfg(test)]
@@ -189,6 +212,139 @@ mod tests {
         for allowed in ["1.1.1.1", "8.8.8.8", "140.82.121.4", "2606:4700:4700::1111"] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(is_public_ip(ip), "{allowed} must be allowed");
+        }
+    }
+
+    /// SJ99: every special-purpose range is refused, at its first and last
+    /// address and one inside; the neighbours that are public are not.
+    #[test]
+    fn sj99_every_special_purpose_range_is_refused() {
+        let refused = [
+            // IPv4
+            "0.0.0.0",
+            "0.255.255.255",
+            "10.0.0.1",
+            "10.255.255.255",
+            "100.64.0.0",
+            "100.127.255.255",
+            "127.0.0.1",
+            "127.255.255.255",
+            "169.254.0.0",
+            "169.254.169.254",
+            "172.16.0.0",
+            "172.31.255.255",
+            "192.0.0.0",
+            "192.0.0.255",
+            "192.0.2.0",
+            "192.0.2.255",
+            "192.88.99.1",
+            "192.168.0.1",
+            "192.168.255.255",
+            "198.18.0.0",
+            "198.19.255.255",
+            "198.51.100.0",
+            "198.51.100.255",
+            "203.0.113.0",
+            "203.0.113.255",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.0",
+            "255.255.255.254",
+            "255.255.255.255",
+            // IPv4-mapped carrying a refused address
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+            // IPv6: unspecified, loopback, IPv4-compatible, NAT64, 6to4, Teredo
+            "::",
+            "::1",
+            "::10.0.0.1",
+            "::8.8.8.8",
+            "64:ff9b::a00:1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::1",
+            "64:ff9b:1:ffff::1",
+            "2002::1",
+            "2002:a00:1::1",
+            "2002:808:808::1",
+            "2001:0::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:1::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:1ff::1",
+            // IPv6: documentation, site-local, unique-local, link-local, multicast, discard
+            "2001:db8::1",
+            "2001:db8:ffff::1",
+            "3fff::1",
+            "3fff:fff::1",
+            "fec0::1",
+            "feff::1",
+            "fc00::1",
+            "fd00::1",
+            "fdff::1",
+            "fe80::1",
+            "febf::1",
+            "ff00::1",
+            "ff02::1",
+            "100::1",
+            "5f00::1",
+            "4000::1",
+            "8000::1",
+            "e000::1",
+        ];
+        for text in refused {
+            let ip: IpAddr = text.parse().expect(text);
+            assert!(!is_public_ip(ip), "{text} must be refused");
+        }
+    }
+
+    /// SJ99: the neighbours of each special-purpose range, and ordinary
+    /// global unicast addresses, are public.
+    #[test]
+    fn sj99_the_neighbours_of_the_special_ranges_are_public() {
+        let public = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "9.255.255.255",
+            "11.0.0.0",
+            "100.63.255.255",
+            "100.128.0.0",
+            "126.255.255.255",
+            "128.0.0.1",
+            "169.253.255.255",
+            "169.255.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.0.1.1",
+            "192.0.3.1",
+            "192.88.98.1",
+            "192.88.100.1",
+            "192.167.255.255",
+            "192.169.0.0",
+            "198.17.255.255",
+            "198.20.0.0",
+            "198.51.99.1",
+            "198.51.101.1",
+            "203.0.112.1",
+            "203.0.114.1",
+            "223.255.255.255",
+            "::ffff:8.8.8.8",
+            "2001:200::1",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            "2a00:1450:4009:81f::200e",
+            "2003::1",
+            "2400:cb00::1",
+            "3ffe::1",
+            "3ffe:ffff::1",
+            "2000::1",
+        ];
+        for text in public {
+            let ip: IpAddr = text.parse().expect(text);
+            assert!(is_public_ip(ip), "{text} must be allowed");
         }
     }
 }

@@ -37,18 +37,16 @@ use crate::output::sanitize;
 use crate::session::Session;
 
 /// What `app install` prints about an application with approved egress,
-/// before it asks.
+/// before it asks: [`stratum_node_core::EGRESS_STATEMENT`], which the
+/// node's terms hash covers, so the words printed are the words consented
+/// to.
 ///
 /// # Examples
 ///
 /// ```
 /// assert!(stratum_node_cli::EGRESS_STATEMENT.contains("whatever it can read"));
 /// ```
-pub const EGRESS_STATEMENT: &str = "While it runs, this application's job can send whatever it \
-     can read, the secrets you set for it included, to exactly these destinations, and to no \
-     others. The node's controller decides what the egress service allows, and the node's \
-     operator can read the traffic's metadata and the job's memory; Stratum states this and \
-     does not prevent it. Nothing is stored on this machine about it.";
+pub use stratum_node_core::EGRESS_STATEMENT;
 
 /// Recomputes the terms the node offered for `installation` of
 /// `application` and checks them against the manifest the client holds.

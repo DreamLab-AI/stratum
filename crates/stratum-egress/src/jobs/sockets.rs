@@ -1,20 +1,23 @@
 //! The per-lease sockets: `<bridge>/<lease>/egress.sock`.
 //!
-//! The bridge is the one directory the egress service writes and the
-//! runner reads (it mounts one lease's subdirectory into that lease's
-//! container, read-only). It is a different directory from the lease
-//! bridge, which the pod proxy writes and which holds the lease sockets
-//! through which a job can sign: a process facing the outside must not be
-//! able to replace `pod.sock` or collect what a lease holds.
+//! The bridge is the one directory the runner prepares and the egress
+//! service writes into: the runner makes `<bridge>/<lease>/` before the job
+//! is created and mounts that directory into that lease's container,
+//! read-only. It is a different directory from the lease bridge, which the
+//! pod proxy writes and which holds the lease sockets through which a job
+//! can sign: a process facing the outside must not be able to replace
+//! `pod.sock` or collect what a lease holds.
 //!
-//! Each lease has `<bridge>/<lease>/` (mode 0750) holding `egress.sock`
-//! (mode 0660), set with `chmod` after the directory is made and the
-//! socket bound, because the kernel applies the umask first. A directory
-//! that already exists is kept and only its socket is replaced, so a
-//! restarted service rebinds at the path a running container has mounted.
-//! Only entries whose names are lease identifiers are touched, and a
-//! directory is removed by unlinking its socket and then `rmdir`, never
-//! recursively.
+//! **The service never makes, renames, removes or replaces a lease
+//! directory.** It has no write permission on the bridge itself (that is
+//! what the runner requires of it), and only places `egress.sock`
+//! (mode 0660, set with `chmod` after the bind, because the kernel applies
+//! the umask first) in a directory that is already there. If the directory
+//! is not there yet the lease is simply not bound, and the next poll tries
+//! again. A restarted service rebinds at the path a running container has
+//! mounted, because the directory stays. Only sockets named
+//! `egress.sock`, in directories whose names are lease identifiers, are
+//! touched.
 
 use std::collections::HashMap;
 use std::fs;
@@ -33,9 +36,6 @@ use tokio::task::JoinHandle;
 use super::registry::Egress;
 use super::tunnel::{Connector, Resolver};
 
-/// The mode of a lease directory.
-const DIR_MODE: u32 = 0o750;
-
 /// The mode of a lease socket.
 const SOCKET_MODE: u32 = 0o660;
 
@@ -47,27 +47,25 @@ fn lease_path(dir: &Path, lease: &LeaseId) -> PathBuf {
     dir.join(lease.to_hex())
 }
 
-/// Makes (or keeps) `<dir>/<lease>/`, sets it to 0750, replaces a stale
-/// socket, binds `egress.sock` and sets it to 0660. Refuses a lease entry
-/// that is not a directory, or an `egress.sock` that is not a socket.
+/// Binds `<dir>/<lease>/egress.sock` in the directory the runner made, and
+/// sets it to 0660. A stale socket there is replaced. Refuses a lease entry
+/// that is not a directory (a symlink included), a missing one (the runner
+/// has not made it yet: `NotFound`), and an `egress.sock` that is not a
+/// socket.
 ///
 /// # Errors
 ///
-/// An I/O error, including `AlreadyExists` for an entry of the wrong kind.
+/// An I/O error, including `NotFound` for a directory not yet made and
+/// `AlreadyExists` for an entry of the wrong kind.
 pub fn bind_lease(dir: &Path, lease: &LeaseId) -> io::Result<StdUnixListener> {
     let lease_dir = lease_path(dir, lease);
-    match fs::symlink_metadata(&lease_dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "the lease entry exists and is not a directory",
-            ))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&lease_dir)?,
-        Err(err) => return Err(err),
+    let meta = fs::symlink_metadata(&lease_dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the lease entry exists and is not a directory",
+        ));
     }
-    fs::set_permissions(&lease_dir, fs::Permissions::from_mode(DIR_MODE))?;
     let socket = lease_dir.join(LEASE_EGRESS_SOCKET_NAME);
     remove_socket(&socket)?;
     let listener = StdUnixListener::bind(&socket)?;
@@ -88,8 +86,8 @@ fn remove_socket(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Removes `<dir>/<lease>/`: its socket, then the directory. A directory
-/// that is already gone is not an error.
+/// Removes `<dir>/<lease>/egress.sock` and nothing else: the directory is
+/// the runner's. A directory or socket already gone is not an error.
 ///
 /// # Errors
 ///
@@ -108,11 +106,7 @@ pub fn remove_lease(dir: &Path, lease: &LeaseId) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     }
-    remove_socket(&lease_dir.join(LEASE_EGRESS_SOCKET_NAME))?;
-    match fs::remove_dir(&lease_dir) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
+    remove_socket(&lease_dir.join(LEASE_EGRESS_SOCKET_NAME))
 }
 
 /// The lease directories present under `dir`: directories whose names are
@@ -172,10 +166,11 @@ impl Sockets {
     }
 
     /// Brings the sockets in line with the leases `egress` serves: binds a
-    /// socket for each lease that has none, and unlinks the socket and
-    /// directory of each that is no longer served. The first call also
-    /// removes the directories of leases that are not served, which a
-    /// stopped service left.
+    /// socket for each lease that has none (in the directory the runner
+    /// made; a lease whose directory is not there yet is tried again at the
+    /// next call), and unlinks the socket of each that is no longer served.
+    /// The first call also unlinks the sockets of leases that are not
+    /// served, which a stopped service left. No directory is ever removed.
     ///
     /// Must be called inside a Tokio runtime.
     pub fn sync<R: Resolver, C: Connector>(&self, egress: &Arc<Egress<R, C>>) {
@@ -215,6 +210,10 @@ impl Sockets {
             }
             let listener = match bind_lease(&self.dir, &lease).and_then(UnixListener::from_std) {
                 Ok(listener) => listener,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    tracing::debug!(%lease, "the runner has not made the lease's egress directory yet");
+                    continue;
+                }
                 Err(err) => {
                     tracing::warn!(%lease, error = %err, "a lease's egress socket was not bound");
                     continue;
@@ -222,6 +221,18 @@ impl Sockets {
             };
             let service = Arc::clone(egress);
             bound.insert(lease, tokio::spawn(accept_loop(service, lease, listener)));
+        }
+    }
+}
+
+impl Sockets {
+    /// Stops serving every socket and **leaves the bridge as it is**: used
+    /// when a newer service has taken over, whose sockets are at the same
+    /// paths and must not be unlinked from under it.
+    pub fn forget_all(&self) {
+        let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, task) in bound.drain() {
+            task.abort();
         }
     }
 }

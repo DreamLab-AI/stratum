@@ -66,6 +66,7 @@ pub mod backend;
 pub mod cgroup;
 pub mod cli;
 pub mod docker;
+pub mod egress_dir;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod profile;

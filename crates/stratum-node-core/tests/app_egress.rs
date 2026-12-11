@@ -227,7 +227,8 @@ fn sj81_the_terms_hash_is_order_independent_and_covers_every_part() {
     assert_eq!(
         base.canonical_text(),
         format!(
-            "stratum-egress-terms/v1\ninstallation:{i}\napplication:{a}\nexternal:a.example.org:443\nexternal:b.example.org:443\nsecret:extra\nsecret:token\n"
+            "stratum-egress-terms/v1\nstatement:{}\ninstallation:{i}\napplication:{a}\nexternal:a.example.org:443\nexternal:b.example.org:443\nsecret:extra\nsecret:token\n",
+            Sha256Digest::of(stratum_node_core::EGRESS_STATEMENT.as_bytes())
         )
     );
 
@@ -343,5 +344,68 @@ fn sj85_what_is_in_force_is_never_wider_than_any_one_of_the_four() {
         egress_in_force(&offered, &[a.clone(), b.clone(), c]),
         vec![a, b],
         "a consented destination the manifest never offered is not in force"
+    );
+}
+
+/// SJ122: what the member is told is part of what the hash covers. The
+/// wording says the list is of names, that a shared host can serve other
+/// content, that a change can take up to 300 seconds to reach open
+/// connections, and whom the member trusts; the canonical text carries the
+/// statement's own SHA-256, so other words are another hash.
+#[test]
+fn sj122_the_statement_is_pinned_and_the_terms_hash_covers_it() {
+    use stratum_node_core::{Sha256Digest, EGRESS_STATEMENT};
+    let flat = EGRESS_STATEMENT
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for phrase in [
+        "whatever it can read, the secrets you set for it included",
+        "Each is a name, not a place",
+        "whoever publishes the name decides where it points",
+        "a shared host or content network may serve other content under it",
+        "not what answers to them",
+        "up to 300 seconds to reach connections already open",
+        "The node's operator can read the traffic's metadata and the job's memory",
+        "the egress service and the host's firewall are trusted to hold to the list",
+        "Nothing is stored on this machine about it.",
+    ] {
+        assert!(flat.contains(phrase), "the statement says: {phrase}");
+    }
+    assert!(
+        !flat.contains("and to no others"),
+        "the claim the review found too strong is gone"
+    );
+
+    let (installation, application) = ids();
+    let terms = EgressTerms::new(
+        installation,
+        application,
+        vec![dest("a.example.org", 443)],
+        vec![],
+    );
+    let text = terms.canonical_text();
+    let line = format!(
+        "statement:{}\n",
+        Sha256Digest::of(EGRESS_STATEMENT.as_bytes())
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(
+        text.starts_with("stratum-egress-terms/v1\nstatement:"),
+        "the statement line follows the version line"
+    );
+    // The hash of the same terms with the statement line taken out is not
+    // the hash: the statement is covered.
+    let without = text.replace(&line, "");
+    assert_ne!(Sha256Digest::of(without.as_bytes()), terms.sha256());
+    // Pinned: a change to the wording or to the canonical text is a
+    // deliberate, visible change of this value.
+    assert_eq!(
+        Sha256Digest::of(EGRESS_STATEMENT.as_bytes()).to_string(),
+        "ae4ac6b8152ed1c974183c79e9d4a52a5a258f63076e2792a5b3254ac18a6d65"
+    );
+    assert_eq!(
+        terms.sha256().to_string(),
+        "d645a8fabaa87414d8f070cb01a5b1ff8cde70f3b6e1c848ce27844dbf154b62"
     );
 }

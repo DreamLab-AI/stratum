@@ -230,6 +230,16 @@ async fn remove<B: RuntimeBackend, C: CgroupReader>(
     }
 }
 
+async fn prepare_egress<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    UrlPath(lease): UrlPath<String>,
+) -> Response {
+    match lease_param(&lease) {
+        Ok(lease) => answer(runner.prepare_egress(&lease)),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 async fn no_route() -> Response {
     Refusal::not_found("no such route").into_response()
 }
@@ -356,6 +366,7 @@ pub fn router<B: RuntimeBackend, C: CgroupReader>(runner: Arc<Runner<B, C>>) -> 
         .route("/v1/images/{image_id}", get(image::<B, C>))
         .route("/v1/containers", post(create::<B, C>).get(list::<B, C>))
         .route("/v1/containers/{lease}/stop", post(stop::<B, C>))
+        .route("/v1/egress/{lease}", post(prepare_egress::<B, C>))
         .route(
             "/v1/containers/{lease}",
             axum::routing::delete(remove::<B, C>),

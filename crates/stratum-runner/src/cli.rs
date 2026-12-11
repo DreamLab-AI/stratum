@@ -58,6 +58,18 @@ pub struct ServeArgs {
     /// absolute and apart from `--lease-bridge`.
     #[arg(long, env = "STRATUM_EGRESS_BRIDGE", default_value = "")]
     pub egress_bridge: String,
+    /// Where the egress bridge is mounted in the runner's own namespace
+    /// (read-write). The runner makes `<dir>/<lease>/` there and checks it
+    /// through a descriptor; the egress service cannot. Used only with
+    /// `--egress-bridge`; the runner refuses to start when the directory is
+    /// missing, is a symlink, belongs to neither the runner's user nor
+    /// root, or is writable by its group or by others.
+    #[arg(
+        long,
+        env = "STRATUM_EGRESS_BRIDGE_DIR",
+        default_value = crate::egress_dir::DEFAULT_LOCAL_DIR
+    )]
+    pub egress_bridge_dir: PathBuf,
     /// The read-only mount of the tenant user manager's container slice.
     #[arg(long, default_value = "/run/cgroup-tenant")]
     pub cgroup_root: PathBuf,
@@ -819,6 +831,26 @@ fn check_egress_bridge(lease_bridge: &str, egress_bridge: &str) -> anyhow::Resul
     Ok(())
 }
 
+/// The egress bridge the runner was started with, checked as the runner
+/// sees it: `None` without `--egress-bridge`.
+fn egress_bridge_of(args: &ServeArgs) -> anyhow::Result<Option<crate::egress_dir::EgressBridge>> {
+    if args.egress_bridge.is_empty() {
+        return Ok(None);
+    }
+    let bridge = crate::egress_dir::EgressBridge::new(
+        args.egress_bridge.clone(),
+        args.egress_bridge_dir.clone(),
+    );
+    bridge.check().map_err(|fault| {
+        anyhow::anyhow!(
+            "the egress bridge {} is refused: {}",
+            args.egress_bridge_dir.display(),
+            fault.message()
+        )
+    })?;
+    Ok(Some(bridge))
+}
+
 async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     let ceilings = args.ceilings()?;
     let slots = args.slots_config()?;
@@ -834,6 +866,7 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         );
     }
     check_egress_bridge(&args.lease_bridge, &args.egress_bridge)?;
+    let egress_bridge = egress_bridge_of(&args)?;
     let backend = DockerBackend::connect(&args.docker_socket)
         .context("the tenant daemon socket is missing")?;
     let config = RunnerConfig {
@@ -859,7 +892,7 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     }
     .context("the runner refuses to start")?
     .with_workspace_image(workspace_image)
-    .with_egress_bridge((!args.egress_bridge.is_empty()).then(|| args.egress_bridge.clone()))
+    .with_egress_bridge(egress_bridge)
     .with_workspace_egress_socket(if args.host_paths.workspace_egress_socket.is_empty() {
         None
     } else {

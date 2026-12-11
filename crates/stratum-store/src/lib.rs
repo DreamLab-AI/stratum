@@ -327,7 +327,8 @@ pub use audit::{
 pub use db::DatabaseError;
 pub use egress::{
     EgressConsentRecord, EgressInputs, EgressLeaseInput, EgressOffer, EgressRecorded,
-    EgressUsageRow, MAX_REFUSALS_PER_LEASE, MAX_USAGE_DESTINATIONS_PER_LEASE, SECS_PER_DAY,
+    EgressUsageRow, MAX_REFUSALS_PER_LEASE, MAX_REPORTED_COUNTER, MAX_USAGE_DESTINATIONS_PER_LEASE,
+    SECS_PER_DAY,
 };
 pub use error::{
     ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, FederationError,
