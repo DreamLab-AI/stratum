@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 814" width="800" height="814" role="img" aria-labelledby="t d">
   <title id="t">Stratum roadmap as strata</title>
-  <desc id="d">The roadmap at 0.1.0-alpha.19 drawn as rock layers, oldest at the bottom, each in one of four states. Verified on a host: steps 0 to 2 and the public origin (one case, the signature refusal for another origin, is open), steps 3a, 3b and 4a, and step 4b slice 1 with guided setup. Released and run on a host in part: step 4b slice 2 (the workspace profile, MCP hub, floor file, decline recorder and declared tabs), step 4c (the model gateway against a stand-in upstream, the member memory server and the egress proxy), skills added at run time, step 4e (memory grants between nodes, one case outstanding), step 4f slices 1 to 3 (calendar schedules, secrets held by the signer, approved external egress) and step 4f slice 4b in part (the server-name check, the consent terms version 2 and the network half of SJ173 at 0.1.0-alpha.19). Released and not run on a host: step 4f slice 4a (time zones) and the LAN class of slice 4b (both 0.1.0-alpha.19), the forum tier and project mounts (0.1.0-alpha.14), the JSON-LD profile card (0.1.0-alpha.16) and multi-repo workspaces (0.1.0-alpha.10); the RVF export sidecar is built and tested, in no image and not published, and not run on a node. Not built: step 4d (optional sidecars), service nodes and governed corpus packages, and step 5. Step 4a-live, the Agentbox exchange, is deferred.</desc>
+  <desc id="d">The roadmap at 0.1.0-alpha.19 drawn as rock layers, oldest at the bottom, each in one of four states. Verified on a host: steps 0 to 2 and the public origin (one case, the signature refusal for another origin, is open), steps 3a, 3b and 4a, and step 4b slice 1 with guided setup. Released and run on a host in part: step 4b slice 2 (the workspace profile, MCP hub, floor file, decline recorder and declared tabs), step 4c (the model gateway against a stand-in upstream, the member memory server and the egress proxy), skills added at run time, step 4e (memory grants between nodes, one case outstanding), step 4f slices 1 to 3 (calendar schedules, secrets held by the signer, approved external egress) step 4f slice 4b in part (the server-name check, the consent terms version 2 and the network half of SJ173 at 0.1.0-alpha.19) and multi-repo workspaces (0.1.0-alpha.10) in part: run on one host on an overlay image, not the release image, with the harness, network and plugin-in-workspace halves not run. Released and not run on a host: step 4f slice 4a (time zones) and the LAN class of slice 4b (both 0.1.0-alpha.19), the forum tier and project mounts (0.1.0-alpha.14) and the JSON-LD profile card (0.1.0-alpha.16); the RVF export sidecar is built and tested, in no image and not published, and not run on a node. Not built: step 4d (optional sidecars), service nodes and governed corpus packages, and step 5. Step 4a-live, the Agentbox exchange, is deferred.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -93,9 +93,9 @@
   <g>
     <polygon points="30,440 600,440 618,432 48,432" fill="#5a4628"/>
     <polygon points="600,440 618,432 618,462 600,470" fill="#1d180f"/>
-    <rect x="30" y="440" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" stroke-dasharray="6 3"/>
-    <text x="46" y="460" class="sans lbl" fill="#f4d9a0">Multi-repo workspaces, using meta (alpha.10)</text>
-    <text x="636" y="460" class="sans tag" fill="#f4d9a0">not run</text>
+    <rect x="30" y="440" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
+    <text x="46" y="460" class="sans lbl" fill="#f4d9a0">Multi-repo workspaces, using meta (alpha.10, overlay run)</text>
+    <text x="636" y="460" class="sans tag" fill="#f4d9a0">run in part</text>
   </g>
   <g>
     <polygon points="30,480 600,480 618,472 48,472" fill="#5a4628"/>
