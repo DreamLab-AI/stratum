@@ -268,6 +268,18 @@ impl CliError {
     pub fn hint(&self) -> Option<&'static str> {
         let code =
             match self {
+                // A refusal that sends the member to the operator (a host
+                // directory the workspace needs is missing) is not about
+                // slots, so the slot advice would contradict its message.
+                Self::Server { code, message, .. }
+                    if code == "workspace_unavailable" && message.ends_with("ask the operator") =>
+                {
+                    return Some(
+                        "the node cannot start your workspace because of how it is set up, not \
+                         because of your request: tell the node's administrator the message \
+                         above, then start the session again",
+                    )
+                }
                 Self::Server { code, .. } => code.as_str(),
                 Self::ReadBackMismatch(_) => return Some(
                     "a granted container's ACL did not read back as written, so consent was not \

@@ -816,6 +816,33 @@ fn no_step_3a_error_code_is_unknown_to_the_client() {
     assert_eq!(person_facing, 22, "suspended, archive_required, pod_data_present, app_forbidden, rate_limited, application_unavailable, image_has_volumes, image_absent, workspace_unavailable, runner_unavailable, signer_unavailable, workspace_present, workspace_in_use, workspace_mismatch, workspace_wipe_incomplete, schedule_too_frequent, schedule_fixed, member_limit, secret_undeclared, secret_invalid, secret_stale, terms_changed");
 }
 
+/// A session refused because a host directory the workspace needs is missing
+/// (409 `workspace_unavailable`, "...ask the operator") is not about slots, so
+/// the client must not tell the member there is no workspace slot; the slot
+/// refusals keep their hint.
+#[test]
+fn a_missing_mount_source_refusal_does_not_get_the_no_slot_hint() {
+    let refusal = |message: &str| CliError::Server {
+        status: 409,
+        code: "workspace_unavailable".to_owned(),
+        message: message.to_owned(),
+        details: Vec::new(),
+    };
+    for message in [
+        "the node's model gateway has no socket directory for you; ask the operator",
+        "the node's shared memory has no directory for you; ask the operator",
+        "a host directory this workspace needs does not exist; ask the operator",
+    ] {
+        let hint = refusal(message).hint().expect("the refusal has a hint");
+        assert!(
+            !hint.contains("slot"),
+            "{message}: the hint is about slots: {hint}"
+        );
+    }
+    let slot = refusal("no free workspace slot is available").hint();
+    assert!(slot.is_some_and(|hint| hint.contains("no workspace slot")));
+}
+
 /// Runs with `--json`.
 fn run_json(fx: &Fixture, node: &FakeNode, args: &[&str]) -> Run {
     let mut all = vec!["--json"];
