@@ -825,12 +825,14 @@ stratum --key-file ./operator.nsec backup
 
 Run the backup with all four services up. The node verifies signer-vs-store application-key consistency, pauses pod writes at the gate, waits for it to drain, exports the encrypted keystore from `stratum-signer`, and archives the pod data with the store. Without a gate the backup fails with `gate_unavailable` and writes nothing.
 
-Backups are written inside the state volume. Copy each one off it, and keep `age-identity.txt` somewhere other than this host:
+Backups are written inside the state volume, and each one stays there until you delete it, including one you took only to test a restore. Copy each one off it, and keep `age-identity.txt` somewhere other than this host:
 
 ```sh
 docker cp "$(docker compose -f deploy/compose.yml ps -q node)":/var/lib/stratum/backups - | tar -tf - | grep -E '^backups/[^/]+/$'
 docker compose -f deploy/compose.yml cp node:/var/lib/stratum/backups/<backup directory> ./<backup directory>
 ```
+
+The first command streams every backup through `tar` just to print the directory names. If you can read the state volume's data directory on the host, listing its `backups/` directory is cheaper; the host run in [the restore record](../docs/evidence/step-5/alpha19-restore-host-run.md) listed it that way.
 
 ## Restore
 
@@ -850,6 +852,10 @@ restore-input/
 ```sh
 # 1. Stop everything and remove the three volumes being replaced. Copy every
 #    backup off the state volume first: removing it removes them.
+#    The volumes are those of the project you restore INTO, named
+#    <project>_state, <project>_keys and <project>_pods; the default project
+#    is `stratum`. Restoring into a separate project? Skip this step: run
+#    against a live node's volumes it deletes them.
 docker compose -f deploy/compose.yml down
 docker volume rm stratum_state stratum_keys stratum_pods
 
@@ -860,7 +866,10 @@ install -m 0600 age-identity.txt restore-input/identity
 install -m 0600 age-identity.txt restore-input/signer-identity   # the signer's identity, if it differs
 sudo chown -R 65532:65532 restore-input
 #    Under rootless Docker, UID 65532 in the container is not the host's
-#    65532; hand the directory over from inside a container instead:
+#    65532; hand the directory over from inside a container instead (build
+#    restore-input as the user that runs the daemon, since the chown can only
+#    act on files that user owns; that follows from the user-namespace rules
+#    and was observed only in this form):
 #      docker run --rm -v "$PWD/restore-input":/x alpine:3 chown -R 65532:65532 /x
 
 # 3. Restore offline, then start the signer alone so verify-restore can
@@ -886,7 +895,7 @@ sudo rm -rf restore-input
 #    (rootless: docker run --rm -v "$PWD":/w alpine:3 rm -rf /w/restore-input)
 ```
 
-Every restored application key is installed disabled with reason `restore` and is omitted from the gate's `app_keys` until resumed. `verify-restore` challenges the node key and every application key and prints each installation with its owner, state and disable reasons.
+Every restored application key that was not already destroyed is installed disabled with reason `restore` (a destroyed key stays destroyed and keeps the reason it had) and is omitted from the gate's `app_keys` until resumed. `verify-restore` challenges the node key and every application key and prints each installation with its owner, state and disable reasons.
 
 A restore brings back the membership exactly as the backup held it. `restore` and `verify-restore` print it, one `member <did> <state> generation <n>` line per member. A member suspended, removed or purged after the backup was taken is back as they were then. Before the gate starts, while nobody can reach a pod, compare that list with the suspensions and removals made since the backup, and re-apply each one:
 
@@ -905,7 +914,13 @@ The `run`, `control` and `pods` volumes do not need to be restored:
 - The pod admin key in `control` is never backed up. The node keeps the one there, or makes a new one if the volume is new.
 - `pods` is restored from the backup's pod archive. A Step 1 backup has no pod archive and restores with the same command, leaving the pod data empty.
 
-To restore into a separate project instead (for example, to test a backup without touching the running one), add `-p <name>` to every command and skip step 1.
+To restore into a separate project instead (for example, to test a backup without touching the running one), add `-p <name>` to every command and skip step 1. Also:
+
+- Use a scratch env file, as every command here needs `--env-file` (see [Start](#start)), and name bridge directories and published ports in it that differ from the live node's.
+- `docker compose run node verify-restore` attaches a one-off node container to the node's networks (`node-pod` and `node-edge`). The host run made the outward networks internal with an overlay file, so that container could not reach out.
+- Start only the signer in the scratch project. Do not start its node beside the live one: it has the same identity.
+
+The restore, `verify-restore` and an offline comparison of the restored store and pods with a live node were run this way on one host at `0.1.0-alpha.19` ([record](../docs/evidence/step-5/alpha19-restore-host-run.md)). That run did not start a restored node, so it does not show one serving, the gate, federation, jobs resuming or the tenant side (workspace slots, the runner), and it did not try the `sudo chown` form or the `nsenter` form above.
 
 ## Upgrading a Step 3b-1 deployment
 
