@@ -464,6 +464,10 @@ pub fn unlink_if_ours(path: &Path, ours: SocketIdentity) -> io::Result<bool> {
 
 /// Serves `runner` on `listener` until `shutdown` completes.
 ///
+/// `shutdown` is first polled here, after the socket is bound. A caller that
+/// stops on signals must therefore install its handlers before it binds and
+/// pass a future that only waits on them, as `cli::run` does.
+///
 /// # Errors
 ///
 /// An accept or serve error from the listener.
