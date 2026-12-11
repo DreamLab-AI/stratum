@@ -353,14 +353,22 @@ async fn sj99_one_address_that_is_not_public_refuses_the_whole_answer() {
             before,
             "{bad}: nothing was connected"
         );
-        // The limit of 30 CONNECT a minute is not what refused these.
+        // The limit of 30 CONNECT a minute is not what refused these, and
+        // neither is a stale view: a fresh one is applied for each class.
         tokio::time::advance(Duration::from_secs(61)).await;
+        rig.egress.apply_view(&view(vec![item(
+            1,
+            &[("api.example.org", 443)],
+            600,
+            1 << 20,
+        )]));
     }
     assert_eq!(
-        refused_total(&rig, 1),
+        reason_count(&rig, 1, "address_class"),
         87,
-        "three refusals for each of twenty-nine classes"
+        "three address_class refusals for each of twenty-nine classes, and no other reason"
     );
+    assert_eq!(refused_total(&rig, 1), 87);
 }
 
 #[tokio::test(start_paused = true)]
