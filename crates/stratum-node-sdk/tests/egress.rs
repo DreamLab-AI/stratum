@@ -9,7 +9,17 @@ use std::time::Duration;
 
 use stratum_node_sdk::egress::{connect, EgressError};
 
-fn serve(answer: &'static [u8], echo: bool) -> (tempfile::TempDir, PathBuf, std::thread::JoinHandle<String>) {
+/// Whether the stand-in echoes five bytes of the tunnel after its answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tunnel {
+    Echo,
+    None,
+}
+
+fn serve(
+    answer: &'static [u8],
+    tunnel: Tunnel,
+) -> (tempfile::TempDir, PathBuf, std::thread::JoinHandle<String>) {
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("egress.sock");
     let listener = UnixListener::bind(&path).expect("bind");
@@ -22,7 +32,7 @@ fn serve(answer: &'static [u8], echo: bool) -> (tempfile::TempDir, PathBuf, std:
             head.push(byte[0]);
         }
         stream.write_all(answer).expect("answer");
-        if echo {
+        if tunnel == Tunnel::Echo {
             let mut buf = [0u8; 5];
             stream.read_exact(&mut buf).expect("tunnel bytes");
             stream.write_all(&buf).expect("echo");
@@ -34,8 +44,12 @@ fn serve(answer: &'static [u8], echo: bool) -> (tempfile::TempDir, PathBuf, std:
 
 #[test]
 fn sj114_a_200_returns_the_tunnel_with_nothing_of_it_read() {
-    let (_dir, path, handle) = serve(b"HTTP/1.1 200 Connection Established\r\n\r\nearly", true);
-    let mut tunnel = connect(&path, "api.example.org", 443, Duration::from_secs(5)).expect("tunnel");
+    let (_dir, path, handle) = serve(
+        b"HTTP/1.1 200 Connection Established\r\n\r\nearly",
+        Tunnel::Echo,
+    );
+    let mut tunnel =
+        connect(&path, "api.example.org", 443, Duration::from_secs(5)).expect("tunnel");
     // The bytes after the head are the tunnel's: none was consumed.
     let mut early = [0u8; 5];
     tunnel.read_exact(&mut early).expect("early");
@@ -49,14 +63,17 @@ fn sj114_a_200_returns_the_tunnel_with_nothing_of_it_read() {
         sent,
         "CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org:443\r\n\r\n"
     );
-    assert!(!sent.contains("Authorization"), "the socket takes no lease secret");
+    assert!(
+        !sent.contains("Authorization"),
+        "the socket takes no lease secret"
+    );
 }
 
 #[test]
 fn sj114_a_refusal_carries_its_status_and_reason() {
     let (_dir, path, handle) = serve(
         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\n\r\nnot_listed\n",
-        false,
+        Tunnel::None,
     );
     match connect(&path, "evil.example.org", 443, Duration::from_secs(5)) {
         Err(EgressError::Refused { status, reason }) => {
@@ -94,7 +111,7 @@ fn sj114_a_host_that_could_break_the_request_is_refused_before_anything_is_sent(
 
 #[test]
 fn sj114_an_answer_that_is_not_http_is_malformed() {
-    let (_dir, path, handle) = serve(b"garbage\r\n\r\n", false);
+    let (_dir, path, handle) = serve(b"garbage\r\n\r\n", Tunnel::None);
     assert!(matches!(
         connect(&path, "a.example.org", 443, Duration::from_secs(5)),
         Err(EgressError::Malformed)

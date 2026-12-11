@@ -737,3 +737,60 @@ fn sj109_the_egress_records_cannot_be_written_through_append_audit() {
         );
     }
 }
+
+/// SJ92: a lease of a withdrawn installation, of a disabled application and
+/// a lease that has ended are not listed; a started one is.
+#[test]
+fn sj92_a_withdrawn_installation_a_disabled_application_and_an_ended_lease_are_not_listed() {
+    let none = Vec::<stratum_store::EgressLeaseInput>::new;
+    // A withdrawn installation.
+    let mut world = active_with_egress(vec![dest("api.example.org", 443)]);
+    lease_of(&mut world, 10, 50, at(200));
+    assert_eq!(world.store.egress_lease_inputs().expect("inputs").len(), 1);
+    let mutation = world.mutation(did(OWNER), "withdraw", "withdraw", at(210));
+    world
+        .store
+        .withdraw_installation(&mutation, &hex_id(INSTALLATION), |_| ok(&()))
+        .expect("withdraw");
+    assert_eq!(
+        world.store.egress_lease_inputs().expect("inputs"),
+        none(),
+        "a withdrawn installation"
+    );
+
+    // A disabled application.
+    let mut world = active_with_egress(vec![dest("api.example.org", 443)]);
+    lease_of(&mut world, 10, 50, at(200));
+    let mutation = world.mutation(admin(), "disable", "disable", at(210));
+    world
+        .store
+        .disable_application(&mutation, &hex_id(APPLICATION), |_| ok(&()))
+        .expect("disable");
+    assert_eq!(
+        world.store.egress_lease_inputs().expect("inputs"),
+        none(),
+        "a disabled application"
+    );
+
+    // An ended lease; a started one is listed.
+    let mut world = active_with_egress(vec![dest("api.example.org", 443)]);
+    let lease = lease_of(&mut world, 10, 50, at(200));
+    world
+        .store
+        .start_lease(&lease, "stratum-node-lease", at(201))
+        .expect("start");
+    assert_eq!(
+        world.store.egress_lease_inputs().expect("inputs").len(),
+        1,
+        "a started lease is listed"
+    );
+    world
+        .store
+        .end_lease_without_result(&lease, Some(0), at(210))
+        .expect("end");
+    assert_eq!(
+        world.store.egress_lease_inputs().expect("inputs"),
+        none(),
+        "an ended lease"
+    );
+}

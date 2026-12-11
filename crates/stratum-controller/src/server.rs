@@ -1403,6 +1403,7 @@ fn bind_egress_socket(
     dir: &Path,
     private: &[&Path],
 ) -> Result<tokio::net::UnixListener, BootError> {
+    let existed = dir.exists();
     crate::fsutil::create_dir_all(dir).map_err(BootError::Socket)?;
     let shared = std::fs::canonicalize(dir).map_err(BootError::Socket)?;
     for other in private {
@@ -1410,6 +1411,11 @@ fn bind_egress_socket(
             continue;
         };
         if shared.starts_with(&other) || other.starts_with(&shared) {
+            // A refused start leaves no empty directory in what another
+            // service mounts.
+            if !existed {
+                let _ = std::fs::remove_dir(&shared);
+            }
             return Err(BootError::Socket(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "the egress socket directory must be its own directory, apart from the run, control, state and proxy socket directories",

@@ -146,6 +146,12 @@ pub struct EgressLeaseView {
     /// The most bytes, both ways and every tunnel together, the lease may
     /// carry in all, counted from its first tunnel. At 0 no tunnel passes.
     pub max_bytes: u64,
+    /// The bytes, both ways, the controller has already counted for this
+    /// lease from the service's earlier reports. A service that restarted
+    /// starts its own counter at this figure (if it is higher), so the cap
+    /// holds across a restart.
+    #[serde(default)]
+    pub carried: u64,
 }
 
 /// The answer to `POST /internal/v1/egress`.

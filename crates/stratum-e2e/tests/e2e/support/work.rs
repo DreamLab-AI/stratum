@@ -642,10 +642,7 @@ impl WorkDirs {
             root,
         };
         let lease_socket = dirs.leases.join("0".repeat(32)).join("pod.sock");
-        let egress_lease_socket = dirs
-            .egress_bridge
-            .join("0".repeat(32))
-            .join("egress.sock");
+        let egress_lease_socket = dirs.egress_bridge.join("0".repeat(32)).join("egress.sock");
         for socket in [
             lease_socket,
             egress_lease_socket,

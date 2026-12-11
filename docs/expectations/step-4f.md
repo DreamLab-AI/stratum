@@ -489,3 +489,45 @@ Enforcement is at the node. The job holds no policy: it has a Unix socket and no
 | SJ116 | The egress service on `egress-out` reaches an external HTTPS destination under the host's rootless Docker and a masqueraded bridge, and reaches no address in a private range. | host |
 | SJ117 | A real job in a real container opens a tunnel and fetches a page from an approved destination and is refused for another. | host |
 | SJ118 | DNS rebinding: a name that returns a public address and then a private one is refused on the second tunnel. | host |
+
+## What a compromised controller, egress service, job or member client could and could not do
+
+| Party | Could not | Could |
+|---|---|---|
+| **The job** (an approved image behaving badly) | Reach a destination the four things do not agree on; resolve a name that is not listed; connect to a non-public address; open more than four tunnels, more than 30 `CONNECT` a minute, or carry more than its cap; make the service hold a lease it was not listed; read another lease's socket | Send what it can read, secrets included, to a listed destination; use a listed destination that hosts other parties' content |
+| **A member's client** | Widen any list: the consent body carries a hash, nothing a request says is stored, and a hash of another set is `terms_changed`; read or change another member's egress | Consent, or not, to what the node offers; exhaust its own day |
+| **The egress service** | Learn a key, a lease secret or a secret value; reach the store, the signer, a lease socket or the proxy's socket; lower a counter, report for a lease of an installation that did not consent, or add more than the bytes it claims | Connect anywhere its own network reaches (it is the enforcement point); misreport its own usage for a lease that did consent, which spends that member's day and nothing else's |
+| **The controller** (the process, not root) | Read a secret value (the signer holds it); reach a lease socket | **Write the egress view, and so allow any destination for any lease**; record a consent it computed itself; deny service. Nothing in this slice defends the member against it: the member's consent is to what the node says it will do |
+| **The administrator** | Widen a member's consent after it is given | Approve, for everyone who then consents, a list the manifest declares; withdraw it |
+
+The enforcement point is the egress service, never the job; **the controller is the policy point**, and this contract does not claim otherwise.
+
+## Where this differs from the design
+
+1. **A consent is bound by a hash the client computes, not by a list.** Design §5 has the create answer carry `terms_sha256` and consent carry the hash (409 `terms_changed`); it does not say who computes it. Here the client rebuilds the terms from what it prints and sends **its own** hash (SJ90), refuses a node whose hash is not the hash of the terms it sent, and refuses destinations or secret names the manifest does not declare. The node compares in constant time against its own computation, in the consent's transaction, and **stores its own computation**, never anything from the request (SJ87, SJ88).
+2. **`terms_sha256` covers the installation and the application, and the secret names**, as the design says; the node asks for it only when there are destinations. An application with secrets and no egress consents exactly as at slice 2 (SJ82).
+3. **Four new tables, no new column** (schema 9). The design has columns on `installation`, `application` and `job`; separate tables leave the earlier selects, and the schema 7 and 8 reads of a read-only file, untouched. `egress_usage` has no `class` (external only) and a `reason` (`''` for bytes carried) and an `audited` flag instead; `egress_day` is as designed.
+4. **The poll is a plain request once a second, not a long poll with revisions** (SJ96). The design asks to copy `proxyview`'s revisions and acknowledgements; here there is no revision to keep, a change reaches the service within a second, and the fail-closed behaviour is simple enough to prove: **one boot at a time, the newest wins, a replaced one is refused with 409 and closes everything, and a lease is held only while the tracked boot's last poll is under 10 s old.** There is no "enforced" acknowledgement for a narrowed lease: the controller does not wait for the service to confirm that tunnels closed.
+5. **Usage is accepted for a lease of an installation that consented to egress**, not "for a lease the controller listed to that boot": the stateless check survives a controller restart, which an in-memory list would not (SJ104).
+6. **Overlays, not a profile.** The design says "a profile-gated `egress` service in `deploy/compose.yml`". `compose.yml` and `tenant-compose.yml` are unchanged (their checked tables are exact), and the egress is two overlay files, as `compose.federation.yml` and `tenant-compose.workspace.yml` are; the controller and the runner take their paths from `STRATUM_EGRESS_SOCKET_DIR` and `STRATUM_EGRESS_BRIDGE` so that the overlays add environment, not command words (SJ112).
+7. **`egress.sock` has no `egress_unavailable` code at the runner**: a create the runner cannot serve is 409 `conflict`.
+8. **Exit codes 67 and 68, not 62 and 63** (the forum tier and slice 2 took 58 to 66).
+9. **A tunnel to the outside is not run here.** The real service refuses every address that is not public, so no listener on the machine is reachable through it. The service's own tests inject the resolver and the connector, which exist only in the tests; there is no flag, variable or feature that turns classification off.
+
+## Known limits
+
+1. **A compromised controller writes the egress view** (above).
+2. **Open tunnels outlive a stale or narrowed view until the next poll or their own limits.** A service that cannot reach the controller refuses new `CONNECT` after 300 s, but a tunnel already open stays until its idle limit (60 s of silence), its byte cap or the lease's deadline.
+3. **Egress withdrawn after a claim** (approval off, switch off) leaves the launch waiting for the service until the lease's deadline: the lease then expires uncounted and the job is tried again, and now has nothing in force.
+4. **The day's total undercounts across a service restart**: the store keeps the larger of what it holds and what is reported, and a restarted service starts its counters at zero. The service is given the bytes a lease has already carried (the view's `carried`), so **a lease's own cap is kept across a restart**; the day total is not.
+5. **The day's limit is counted from reports once a second**, so a run already going can carry past it by what one poll interval allows, and runs of one member at once can each take what remains.
+6. **A host name that is a number in an older notation** (`1.0x2`, or a single decimal) passes the name grammar. Classification forces public addresses on whatever it resolves to, so it is not a bypass; a stricter grammar is an optional tightening.
+7. **Not run on a host**: the bridge's ownership and ACLs, the job's access to the socket through the mount, a real tunnel to a real destination, the firewall, DNS rebinding with a real resolver (SJ115 to SJ118).
+8. **The deployment lock is not refreshed.** `deploy/Cargo.lock` is written at release by `deploy/refresh-lock.sh`; the image build uses the published `stratum-node-core` and `stratum-node-config`, so the images build only from the release that publishes them.
+
+## Changes to earlier contracts
+
+- **Schema 9.** The migration tests of slices 1 and 2 end at 9, and the snapshot helper dumps the four new tables. SJ29's assertion that the egress tables are absent (the slice 1 review's A5) is now that they are present and empty, as slice 3's; `application` still has no egress columns.
+- **The wire.** `Manifest` gains `egress`; `ApproveApplicationRequest` gains `egress_approval`; `ApplicationView` gains `egress_approval`; `CreateInstallationResponse` gains `egress`; `ConsentRequest` gains `egress_terms_sha256`; `ErrorCode::ALL` gains `terms_changed`; the runner's `CreateRequest` gains `egress`, which a runner older than this slice refuses. Each is absent when empty, so a body without egress serialises as before.
+- **The runner** takes `--egress-bridge` (or `STRATUM_EGRESS_BRIDGE`); **the controller** takes `--egress-socket-dir` (or `STRATUM_EGRESS_SOCKET_DIR`); the probe takes `--egress-dir` and a step `egress`; the fake engine mounts `/run/stratum-egress` as `--egress-dir`.
+- **Guided setup** may not set the three new configuration fields.

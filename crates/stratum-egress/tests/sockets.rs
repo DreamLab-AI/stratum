@@ -71,6 +71,7 @@ fn view_of(leases: &[u8]) -> EgressView {
                 expires_in_secs: 600,
                 destinations: vec![EgressDestination::new("api.example.org", 443).unwrap()],
                 max_bytes: 1 << 20,
+                carried: 0,
             })
             .collect(),
     }

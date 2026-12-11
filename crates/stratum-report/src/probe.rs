@@ -72,7 +72,8 @@ pub fn secret(client: &LeaseClient, name: &str) -> Value {
 /// once), or the service's status and reason, or the error. Never a byte of
 /// a tunnel.
 pub fn egress(egress_dir: &std::path::Path, host: &str, port: u16) -> Value {
-    let socket = egress_dir.join(stratum_node_sdk::stratum_work_wire::egress::LEASE_EGRESS_SOCKET_NAME);
+    let socket =
+        egress_dir.join(stratum_node_sdk::stratum_work_wire::egress::LEASE_EGRESS_SOCKET_NAME);
     match stratum_node_sdk::egress::connect(&socket, host, port, Duration::from_secs(20)) {
         Ok(tunnel) => {
             drop(tunnel);
@@ -81,7 +82,9 @@ pub fn egress(egress_dir: &std::path::Path, host: &str, port: u16) -> Value {
         Err(stratum_node_sdk::egress::EgressError::Refused { status, reason }) => {
             json!({ "probe": "egress", "host": host, "port": port, "status": status, "reason": reason })
         }
-        Err(err) => json!({ "probe": "egress", "host": host, "port": port, "error": err.to_string() }),
+        Err(err) => {
+            json!({ "probe": "egress", "host": host, "port": port, "error": err.to_string() })
+        }
     }
 }
 

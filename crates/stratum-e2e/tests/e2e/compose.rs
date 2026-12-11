@@ -2984,6 +2984,10 @@ fn resolve_merges_follows_merge_key_rules() {
 /// secrets or a signer socket; it is the only service on `egress-out`, the
 /// only network not shared with another service; and the node gains one
 /// volume and one environment variable and nothing else.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table checked row by row, as the other overlay checks are"
+)]
 fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<String> {
     let (project, mut problems) = match parse_project(overlay) {
         Ok(parsed) => parsed,
@@ -3002,11 +3006,15 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
     }
     let volumes: Vec<&str> = project.volumes.keys().map(String::as_str).collect();
     if volumes != ["egress-run"] {
-        problems.push(format!("overlay volumes {volumes:?}, expected [\"egress-run\"]"));
+        problems.push(format!(
+            "overlay volumes {volumes:?}, expected [\"egress-run\"]"
+        ));
     }
     let networks: Vec<&str> = project.networks.keys().map(String::as_str).collect();
     if networks != ["egress-out"] {
-        problems.push(format!("overlay networks {networks:?}, expected [\"egress-out\"]"));
+        problems.push(format!(
+            "overlay networks {networks:?}, expected [\"egress-out\"]"
+        ));
     }
     if let Some(egress_out) = project.networks.get("egress-out") {
         if egress_out["internal"].as_bool() == Some(true) {
@@ -3014,8 +3022,12 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
         }
     }
     for (name, svc) in &base.services {
-        if svc.networks.contains("egress-out") || svc.mounts.iter().any(|m| m.source == "egress-run") {
-            problems.push(format!("base service {name} is on egress-out or mounts egress-run"));
+        if svc.networks.contains("egress-out")
+            || svc.mounts.iter().any(|m| m.source == "egress-run")
+        {
+            problems.push(format!(
+                "base service {name} is on egress-out or mounts egress-run"
+            ));
         }
     }
     if base.networks.contains_key("egress-out") {
@@ -3029,7 +3041,11 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
             problems.push(format!("egress-jobs: {what}"));
         }
     };
-    expect(&mut problems, "user 65532:65532", egress.user.as_deref() == Some("65532:65532"));
+    expect(
+        &mut problems,
+        "user 65532:65532",
+        egress.user.as_deref() == Some("65532:65532"),
+    );
     expect(&mut problems, "read_only", egress.read_only == Some(true));
     expect(&mut problems, "cap_drop ALL", egress.cap_drop == ["ALL"]);
     expect(
@@ -3037,16 +3053,37 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
         "no-new-privileges",
         egress.security_opt == ["no-new-privileges:true"],
     );
-    expect(&mut problems, "no host network mode", egress.network_mode.is_none());
+    expect(
+        &mut problems,
+        "no host network mode",
+        egress.network_mode.is_none(),
+    );
     expect(
         &mut problems,
         "on egress-out alone",
-        egress.networks.iter().map(String::as_str).collect::<Vec<_>>() == ["egress-out"],
+        egress
+            .networks
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            == ["egress-out"],
     );
     expect(&mut problems, "no published ports", egress.ports.is_empty());
-    expect(&mut problems, "no depends_on", !egress.keys.contains("depends_on"));
-    expect(&mut problems, "no environment", !egress.keys.contains("environment"));
-    expect(&mut problems, "no privileged key", !egress.keys.contains("privileged"));
+    expect(
+        &mut problems,
+        "no depends_on",
+        !egress.keys.contains("depends_on"),
+    );
+    expect(
+        &mut problems,
+        "no environment",
+        !egress.keys.contains("environment"),
+    );
+    expect(
+        &mut problems,
+        "no privileged key",
+        !egress.keys.contains("privileged"),
+    );
     expect(
         &mut problems,
         "its own target in the Dockerfile",
@@ -3061,7 +3098,12 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
         .map(|m| (m.kind, m.source.as_str(), m.target.as_str(), m.read_only))
         .collect();
     let want = [
-        (Kind::Bind, "${STRATUM_EGRESS_BRIDGE}", "/run/egress-bridge", false),
+        (
+            Kind::Bind,
+            "${STRATUM_EGRESS_BRIDGE}",
+            "/run/egress-bridge",
+            false,
+        ),
         (Kind::Volume, "egress-run", "/run/egress", true),
     ];
     let mut got = mounts.clone();
@@ -3084,7 +3126,9 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
         Some(node) => {
             let keys: Vec<&str> = node.keys.iter().map(String::as_str).collect();
             if keys != ["environment", "volumes"] {
-                problems.push(format!("overlay node keys {keys:?}, expected environment and volumes"));
+                problems.push(format!(
+                    "overlay node keys {keys:?}, expected environment and volumes"
+                ));
             }
             let node_mounts: Vec<(Kind, &str, &str, bool)> = node
                 .mounts
@@ -3117,10 +3161,14 @@ fn check_tenant_egress_overlay(overlay: &str) -> Vec<String> {
     if let Some(runner) = project.services.get("runner") {
         let keys: Vec<&str> = runner.keys.iter().map(String::as_str).collect();
         if keys != ["environment"] {
-            problems.push(format!("overlay runner keys {keys:?}, expected [\"environment\"]"));
+            problems.push(format!(
+                "overlay runner keys {keys:?}, expected [\"environment\"]"
+            ));
         }
         if !runner.mounts.is_empty() {
-            problems.push("the runner mounts nothing for egress: it builds a source path only".to_owned());
+            problems.push(
+                "the runner mounts nothing for egress: it builds a source path only".to_owned(),
+            );
         }
     }
     if !overlay.contains("STRATUM_EGRESS_BRIDGE: ${STRATUM_EGRESS_BRIDGE:?") {
@@ -3156,7 +3204,12 @@ fn sj112_the_egress_overlay_holds_nothing_but_its_network_and_two_directories() 
 fn sj112_the_base_files_know_nothing_of_the_egress_bridge() {
     for name in ["compose.yml", "tenant-compose.yml"] {
         let text = deploy_file(name);
-        for word in ["egress-run", "egress-out", "STRATUM_EGRESS_BRIDGE", "egress-jobs"] {
+        for word in [
+            "egress-run",
+            "egress-out",
+            "STRATUM_EGRESS_BRIDGE",
+            "egress-jobs",
+        ] {
             assert!(!text.contains(word), "{name} names {word}");
         }
     }
@@ -3189,7 +3242,11 @@ fn sj112_check_refuses_an_egress_service_that_holds_more() {
         "    networks:\n      - egress-out\n      - node-pod",
         "on egress-out alone",
     );
-    refused("    user: \"65532:65532\"", "    user: \"0:0\"", "user 65532:65532");
+    refused(
+        "    user: \"65532:65532\"",
+        "    user: \"0:0\"",
+        "user 65532:65532",
+    );
     refused("    read_only: true", "    read_only: false", "read_only");
     refused(
         "        create_host_path: false",

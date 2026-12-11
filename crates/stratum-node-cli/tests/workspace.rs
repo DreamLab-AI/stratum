@@ -763,6 +763,8 @@ fn seed_workspace_install(gate: &StandInGate, min_usable_bytes: Option<u64>) -> 
                 app,
                 grant,
                 jobs: Vec::new(),
+                egress: None,
+                egress_hash: None,
             },
         );
     });

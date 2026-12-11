@@ -44,7 +44,14 @@ fn manifest() -> Json {
     })
 }
 
-fn gate_with(manifest: &Json, approved: bool) -> StandInGate {
+/// Whether the administrator approved the application's external list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    Approved,
+    NotApproved,
+}
+
+fn gate_with(manifest: &Json, approval: Approval) -> StandInGate {
     let gate = StandInGate::start(node());
     gate.add_member(tenant(), MemberState::Active);
     let pk = tenant().to_hex();
@@ -55,7 +62,7 @@ fn gate_with(manifest: &Json, approved: bool) -> StandInGate {
     );
     gate.put(&format!("/pods/{pk}.acl"), "text/turtle", root.as_bytes());
     gate.approve(APP_ID, manifest);
-    gate.with(|st| st.apps.egress.approved = approved);
+    gate.with(|st| st.apps.egress.approved = approval == Approval::Approved);
     gate
 }
 
@@ -73,7 +80,10 @@ fn expected_terms(installation: &str) -> EgressTerms {
     EgressTerms::new(
         installation.parse::<InstallationId>().expect("id"),
         APP_ID.parse::<ApplicationId>().expect("id"),
-        vec![dest("api.example.org", 443), dest("files.example.org", 8443)],
+        vec![
+            dest("api.example.org", 443),
+            dest("files.example.org", 8443),
+        ],
         vec!["api_token".to_owned(), "extra".to_owned()],
     )
 }
@@ -87,7 +97,7 @@ fn consents(gate: &StandInGate) -> Vec<Json> {
 /// printed; and sends no destination in the consent.
 #[test]
 fn sj90_the_client_prints_the_terms_and_consents_to_the_hash_it_computed() {
-    let gate = gate_with(&manifest(), true);
+    let gate = gate_with(&manifest(), Approval::Approved);
     let fx = Fixture::new();
     let out = run(&fx, &gate, &["--json", "app", "install", APP_ID, "--yes"]);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
@@ -95,8 +105,12 @@ fn sj90_the_client_prints_the_terms_and_consents_to_the_hash_it_computed() {
     let terms = expected_terms(&installation);
 
     // The human preview, from a second install of the same application.
-    let second_gate = gate_with(&manifest(), true);
-    let second = run(&Fixture::new(), &second_gate, &["app", "install", APP_ID, "--yes"]);
+    let second_gate = gate_with(&manifest(), Approval::Approved);
+    let second = run(
+        &Fixture::new(),
+        &second_gate,
+        &["app", "install", APP_ID, "--yes"],
+    );
     assert_eq!(second.code, 0, "stderr: {}", second.stderr);
     let flat: String = format!("{} {}", second.stdout, second.stderr)
         .split_whitespace()
@@ -110,7 +124,10 @@ fn sj90_the_client_prints_the_terms_and_consents_to_the_hash_it_computed() {
         "api.example.org:443",
         "files.example.org:8443",
         "api_token, extra",
-        &EGRESS_STATEMENT.split_whitespace().collect::<Vec<_>>().join(" "),
+        &EGRESS_STATEMENT
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
         &terms_second.sha256().to_string(),
     ] {
         assert!(flat.contains(needle), "{needle} is printed:\n{flat}");
@@ -123,7 +140,12 @@ fn sj90_the_client_prints_the_terms_and_consents_to_the_hash_it_computed() {
     let members: Vec<&String> = sent[0].as_object().expect("object").keys().collect();
     assert_eq!(
         members,
-        ["egress_terms_sha256", "grant_sha256", "operation_id", "read_back"],
+        [
+            "egress_terms_sha256",
+            "grant_sha256",
+            "operation_id",
+            "read_back"
+        ],
         "the hash and nothing else about egress: {members:?}"
     );
 }
@@ -133,7 +155,7 @@ fn sj90_the_client_prints_the_terms_and_consents_to_the_hash_it_computed() {
 fn sj90_an_application_without_egress_consents_exactly_as_before() {
     let mut plain = manifest();
     plain.as_object_mut().expect("object").remove("egress");
-    let gate = gate_with(&plain, true);
+    let gate = gate_with(&plain, Approval::Approved);
     let fx = Fixture::new();
     let out = run(&fx, &gate, &["--json", "app", "install", APP_ID, "--yes"]);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
@@ -146,7 +168,7 @@ fn sj90_an_application_without_egress_consents_exactly_as_before() {
 /// approved it: nothing is offered, and the consent says nothing of it.
 #[test]
 fn sj90_egress_not_approved_is_not_offered_and_not_consented() {
-    let gate = gate_with(&manifest(), false);
+    let gate = gate_with(&manifest(), Approval::NotApproved);
     let fx = Fixture::new();
     let out = run(&fx, &gate, &["--json", "app", "install", APP_ID, "--yes"]);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
@@ -161,19 +183,27 @@ fn sj90_egress_not_approved_is_not_offered_and_not_consented() {
 #[test]
 fn sj90_terms_the_client_cannot_verify_are_refused_before_anything_is_written() {
     for tamper in [Tamper::Hash, Tamper::ExtraDestination, Tamper::ExtraSecret] {
-        let gate = gate_with(&manifest(), true);
+        let gate = gate_with(&manifest(), Approval::Approved);
         gate.with(|st| st.apps.egress.tamper = tamper);
         let fx = Fixture::new();
         let out = run(&fx, &gate, &["app", "install", APP_ID, "--yes"]);
-        assert_eq!(out.code, i32::from(exit::TERMS_CHANGED), "{tamper:?}: {}", out.stderr);
-        assert!(consents(&gate).is_empty(), "{tamper:?}: nothing was consented");
+        assert_eq!(
+            out.code,
+            i32::from(exit::TERMS_CHANGED),
+            "{tamper:?}: {}",
+            out.stderr
+        );
+        assert!(
+            consents(&gate).is_empty(),
+            "{tamper:?}: nothing was consented"
+        );
         let writes: Vec<_> = gate
             .take()
             .into_iter()
             .filter(|request| request.method == "PUT")
             .collect();
-        assert!(writes.is_empty(), "{tamper:?}: no ACL was written");
-        assert!(gate.violations().is_empty());
+        assert_eq!(writes.len(), 0, "{tamper:?}: no ACL was written");
+        assert_eq!(gate.violations(), Vec::<String>::new());
     }
 }
 
@@ -181,16 +211,32 @@ fn sj90_terms_the_client_cannot_verify_are_refused_before_anything_is_written() 
 /// wrote, exits 67 and says how to read the terms again.
 #[test]
 fn sj90_a_node_that_says_terms_changed_is_exit_67_and_the_acls_are_removed() {
-    let gate = gate_with(&manifest(), true);
+    let gate = gate_with(&manifest(), Approval::Approved);
     gate.with(|st| st.apps.egress.terms_changed_next = true);
     let fx = Fixture::new();
     let out = run(&fx, &gate, &["app", "install", APP_ID, "--yes"]);
-    assert_eq!(out.code, i32::from(exit::TERMS_CHANGED), "stderr: {}", out.stderr);
+    assert_eq!(
+        out.code,
+        i32::from(exit::TERMS_CHANGED),
+        "stderr: {}",
+        out.stderr
+    );
     assert!(out.stderr.contains("stratum app egress"), "{}", out.stderr);
     let requests = gate.take();
-    assert!(requests.iter().any(|r| r.method == "PUT"), "the ACLs were written");
     assert!(
-        requests.iter().any(|r| r.method == "DELETE" || r.method == "PUT" && r.path().ends_with(".acl")),
+        requests.iter().any(|r| r.method == "PUT"),
+        "the ACLs were written"
+    );
+    // After the consent was refused, each ACL was taken back: a write or a
+    // delete follows the consent request.
+    let consent_at = requests
+        .iter()
+        .position(|r| r.method == "POST" && r.path().ends_with("/consent"))
+        .expect("the consent was sent");
+    assert!(
+        requests[consent_at + 1..]
+            .iter()
+            .any(|r| r.method == "DELETE" || r.method == "PUT"),
         "and taken back"
     );
 }
@@ -200,7 +246,7 @@ fn sj90_a_node_that_says_terms_changed_is_exit_67_and_the_acls_are_removed() {
 /// force now.
 #[test]
 fn sj107_app_egress_shows_the_consent_and_exits_68_when_nothing_is_in_force() {
-    let gate = gate_with(&manifest(), true);
+    let gate = gate_with(&manifest(), Approval::Approved);
     let fx = Fixture::new();
     let out = run(&fx, &gate, &["--json", "app", "install", APP_ID, "--yes"]);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
@@ -211,8 +257,14 @@ fn sj107_app_egress_shows_the_consent_and_exits_68_when_nothing_is_in_force() {
     let shown = run(&fx, &gate, &["--json", "app", "egress", &installation]);
     assert_eq!(shown.code, 0, "stderr: {}", shown.stderr);
     let body = shown.json();
-    assert_eq!(body["egress"]["consented"].as_array().expect("list").len(), 2);
-    assert_eq!(body["egress"]["in_force"].as_array().expect("list").len(), 2);
+    assert_eq!(
+        body["egress"]["consented"].as_array().expect("list").len(),
+        2
+    );
+    assert_eq!(
+        body["egress"]["in_force"].as_array().expect("list").len(),
+        2
+    );
     assert_eq!(body["egress"]["bytes_today"], 4096);
     assert_eq!(body["disabled"], false);
     let human = run(&fx, &gate, &["app", "egress", &installation]);
@@ -225,7 +277,12 @@ fn sj107_app_egress_shows_the_consent_and_exits_68_when_nothing_is_in_force() {
     // The administrator withdrew the approval since.
     gate.with(|st| st.apps.egress.in_force = Some(Vec::new()));
     let off = run(&fx, &gate, &["--json", "app", "egress", &installation]);
-    assert_eq!(off.code, i32::from(exit::EGRESS_DISABLED), "stderr: {}", off.stderr);
+    assert_eq!(
+        off.code,
+        i32::from(exit::EGRESS_DISABLED),
+        "stderr: {}",
+        off.stderr
+    );
     assert_eq!(off.json()["disabled"], true);
     let requests = gate.take();
     assert!(requests.iter().all(|r| r.method == "GET"), "a read only");
@@ -235,7 +292,7 @@ fn sj107_app_egress_shows_the_consent_and_exits_68_when_nothing_is_in_force() {
 /// way to read the terms again after `terms_changed`.
 #[test]
 fn sj107_app_egress_for_a_pending_installation_shows_the_offer() {
-    let gate = gate_with(&manifest(), true);
+    let gate = gate_with(&manifest(), Approval::Approved);
     let fx = Fixture::new();
     // Stop at the question: no `--yes`, no terminal: the install stays
     // pending and prints its preview.
@@ -246,7 +303,13 @@ fn sj107_app_egress_for_a_pending_installation_shows_the_offer() {
     assert_eq!(shown.code, 0, "stderr: {}", shown.stderr);
     let view = &shown.json()["egress"];
     assert_eq!(view["consented"], json!([]));
-    assert_eq!(view["offered"]["destinations"].as_array().expect("list").len(), 2);
+    assert_eq!(
+        view["offered"]["destinations"]
+            .as_array()
+            .expect("list")
+            .len(),
+        2
+    );
 }
 
 /// SJ110: the exit codes and the help.

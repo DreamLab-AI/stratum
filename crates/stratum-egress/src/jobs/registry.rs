@@ -266,6 +266,9 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
                     .or_insert_with(|| Arc::new(LeaseEntry::new())),
             );
             entry.max_bytes.store(item.max_bytes, Ordering::SeqCst);
+            // A service that restarted counts from what the controller
+            // already has, so the cap holds across the restart.
+            entry.bytes.fetch_max(item.carried, Ordering::SeqCst);
             let mut inner = entry.inner();
             inner.closed = false;
             inner.expires = Some(now + Duration::from_secs(item.expires_in_secs));
@@ -393,9 +396,10 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         }
         inner.connects.push_back(now);
         // The allowlist, before anything is resolved: exact host and port.
-        if destination.0.parse::<std::net::IpAddr>().is_ok()
-            || !inner.destinations.contains(destination)
-        {
+        // A destination is a DNS name by construction
+        // (`EgressDestination::new` refuses an IP literal), so no literal
+        // can be in the set.
+        if !inner.destinations.contains(destination) {
             return Err(Refusal::NOT_LISTED);
         }
         if entry.bytes.load(Ordering::SeqCst) >= entry.max_bytes.load(Ordering::SeqCst) {

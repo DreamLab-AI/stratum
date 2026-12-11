@@ -230,16 +230,15 @@ pub(crate) fn work_binaries() -> &'static WorkBinaries {
             .into_iter()
             .find_map(|(name, path)| (name == "stratum-fake-docker").then_some(path))
             .expect("cargo reports the stratum-fake-docker executable");
-        let (built, build_error) =
-            match cargo_bins(&[
-                "stratum-runner",
-                "stratum-pod-proxy",
-                "stratum-report",
-                "stratum-egress",
-            ]) {
-                Ok(built) => (built, None),
-                Err(err) => (Vec::new(), Some(err)),
-            };
+        let (built, build_error) = match cargo_bins(&[
+            "stratum-runner",
+            "stratum-pod-proxy",
+            "stratum-report",
+            "stratum-egress",
+        ]) {
+            Ok(built) => (built, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
         let find = |wanted: &str| {
             built
                 .iter()

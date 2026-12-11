@@ -270,6 +270,7 @@ pub(crate) fn lease_view(
         expires_in_secs: input.deadline.as_secs().saturating_sub(now.as_secs()),
         destinations,
         max_bytes: byte_cap(&manifest, config, input.bytes_so_far, day_used),
+        carried: input.bytes_so_far,
     })
 }
 
@@ -306,4 +307,236 @@ pub(crate) fn lease_has_egress(
         .flatten()
         .and_then(|input| lease_view(store, config, tracker, &input, now))
         .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stratum_node_config::{preview, schema, Change};
+    use stratum_node_core::{DidNostr, EgressDestination, ManifestEgress};
+
+    fn config(changes: &[Change]) -> Config {
+        preview(&schema().seed_text(), changes)
+            .expect("a preview")
+            .into_document()
+            .expect("a valid configuration")
+            .config()
+            .clone()
+    }
+
+    fn switched_on() -> Config {
+        config(&[Change::new("egress.external_enabled", true)])
+    }
+
+    const YES: EgressApproval = EgressApproval { external: true };
+    const NO: EgressApproval = EgressApproval { external: false };
+
+    fn dest(host: &str) -> EgressDestination {
+        EgressDestination::new(host, 443).expect("a destination")
+    }
+
+    fn manifest(max_bytes: Option<u64>) -> Manifest {
+        let value = serde_json::json!({
+            "name": "report",
+            "version": "1.0.0",
+            "image_id": format!("sha256:{}", "ab".repeat(32)),
+            "profile": "job",
+            "containers": [
+                {"path": "reports/", "modes": ["Read"], "operations": ["GET"]}
+            ],
+            "workspace": "none",
+            "max_body_bytes": 65536,
+            "egress": {"external": [{"host": "a.example.org", "port": 443},
+                                    {"host": "b.example.org", "port": 443}]}
+        });
+        let mut manifest: Manifest = serde_json::from_value(value).expect("a manifest");
+        manifest.egress = Some(ManifestEgress {
+            external: vec![dest("a.example.org"), dest("b.example.org")],
+            max_bytes,
+        });
+        manifest
+    }
+
+    fn input(
+        approval: EgressApproval,
+        consented: Vec<EgressDestination>,
+        so_far: u64,
+    ) -> EgressLeaseInput {
+        EgressLeaseInput {
+            lease: "01".repeat(16),
+            installation: "02".repeat(16),
+            application: "03".repeat(16),
+            owner: DidNostr::from_hex(
+                "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            )
+            .expect("a DID"),
+            deadline: UnixTime::from_secs(1_000),
+            manifest_json: serde_json::to_string(&manifest(None)).expect("json"),
+            approved_external: approval.external,
+            consented,
+            bytes_so_far: so_far,
+        }
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = Store::open(dir.path().join("stratum.db")).expect("a store");
+        (dir, store)
+    }
+
+    /// SJ85: what a lease may reach is the manifest's list, the approval,
+    /// the node's switch and the service, and the consented set, and never
+    /// wider than any one of them.
+    #[test]
+    fn sj85_the_view_is_the_intersection_of_the_four() {
+        let (_dir, store) = store();
+        let on = switched_on();
+        let off = config(&[]);
+        let with_service = EgressTracker::with_service();
+        let without_service = EgressTracker::without_service();
+        let now = UnixTime::from_secs(900);
+        let both = vec![dest("a.example.org"), dest("b.example.org")];
+        let listed = |config: &Config, tracker: &EgressTracker, input: &EgressLeaseInput| {
+            lease_view(&store, config, tracker, input, now)
+                .map(|view| view.destinations)
+                .unwrap_or_default()
+        };
+
+        assert_eq!(
+            listed(&on, &with_service, &input(YES, both.clone(), 0)),
+            both
+        );
+        // Each of the four, alone, empties it.
+        assert!(
+            listed(&off, &with_service, &input(YES, both.clone(), 0)).is_empty(),
+            "the switch"
+        );
+        assert!(
+            listed(&on, &without_service, &input(YES, both.clone(), 0)).is_empty(),
+            "no service to enforce it"
+        );
+        assert!(
+            listed(&on, &with_service, &input(NO, both.clone(), 0)).is_empty(),
+            "the approval"
+        );
+        assert!(
+            listed(&on, &with_service, &input(YES, Vec::new(), 0)).is_empty(),
+            "the consent"
+        );
+        // The consent narrows, and a destination consented to that the
+        // manifest does not list is not in force.
+        assert_eq!(
+            listed(
+                &on,
+                &with_service,
+                &input(YES, vec![dest("a.example.org")], 0)
+            ),
+            vec![dest("a.example.org")]
+        );
+        assert!(
+            listed(
+                &on,
+                &with_service,
+                &input(YES, vec![dest("c.example.org")], 0)
+            )
+            .is_empty(),
+            "not in the manifest"
+        );
+        // The entry carries the seconds left and what was already carried,
+        // and no secret of any kind.
+        let view =
+            lease_view(&store, &on, &with_service, &input(YES, both, 700), now).expect("a view");
+        assert_eq!(view.expires_in_secs, 100);
+        assert_eq!(view.carried, 700);
+        assert!(!format!("{view:?}").to_lowercase().contains("secret"));
+        // A lease past its deadline is listed with no time left.
+        let late = lease_view(
+            &store,
+            &on,
+            &with_service,
+            &input(YES, vec![dest("a.example.org")], 0),
+            UnixTime::from_secs(2_000),
+        )
+        .expect("a view");
+        assert_eq!(late.expires_in_secs, 0);
+    }
+
+    /// SJ93: the cap is the smallest of the manifest's ceiling, the node's
+    /// per-lease limit and the day's remainder (counting what the lease
+    /// already carried), and 0 when the day is spent.
+    #[test]
+    fn sj93_the_byte_cap_is_the_smallest_of_the_three_and_the_days_remainder() {
+        let config = config(&[
+            Change::new("limits.egress_bytes_per_lease", 1000),
+            Change::new("limits.egress_bytes_per_tenant_day", 5000),
+        ]);
+        // Per-lease limit alone.
+        assert_eq!(byte_cap(&manifest(None), &config, 0, 0), 1000);
+        // The manifest asks for less, or for more.
+        assert_eq!(byte_cap(&manifest(Some(400)), &config, 0, 0), 400);
+        assert_eq!(byte_cap(&manifest(Some(9000)), &config, 0, 0), 1000);
+        // The day has 300 left: the lease may carry 300 more than it has.
+        assert_eq!(byte_cap(&manifest(None), &config, 100, 4700), 400);
+        // The day is spent: the lease's cap is what it already carried.
+        assert_eq!(byte_cap(&manifest(None), &config, 100, 5000), 100);
+        assert_eq!(byte_cap(&manifest(None), &config, 0, 6000), 0);
+        // Never above the per-lease limit.
+        assert_eq!(byte_cap(&manifest(None), &config, 900, 0), 1000);
+    }
+
+    fn boot(n: u8) -> BootId {
+        BootId::from_bytes([n; 16])
+    }
+
+    fn lease(n: u8) -> LeaseId {
+        LeaseId::from_bytes([n; 16])
+    }
+
+    /// SJ96: the newest boot wins and a replaced one is refused, including
+    /// one that comes back; a lease is held only while the tracked boot's
+    /// last poll is under ten seconds old and reported its socket.
+    #[test]
+    fn sj96_the_newest_service_wins_and_a_stale_one_holds_nothing() {
+        let tracker = EgressTracker::with_service();
+        let t = |secs: u64| Duration::from_secs(secs);
+        assert!(!tracker.holds(&lease(1), t(0)), "nothing before any poll");
+
+        tracker.admit(boot(1), t(0)).expect("the first boot");
+        tracker.report(boot(1), [lease(1)], t(0)).expect("tracked");
+        assert!(tracker.holds(&lease(1), t(5)));
+        assert!(!tracker.holds(&lease(2), t(5)), "only what was reported");
+        assert!(tracker.holds(&lease(1), t(10)), "ten seconds old is fresh");
+        assert!(!tracker.holds(&lease(1), t(11)), "eleven seconds is not");
+
+        // A newer boot takes over; the old one is refused, and so is a
+        // report it still had in flight. The new boot holds nothing until
+        // it reports.
+        tracker.admit(boot(2), t(20)).expect("a newer boot");
+        assert!(!tracker.holds(&lease(1), t(20)));
+        assert_eq!(tracker.admit(boot(1), t(21)), Err(Replaced));
+        assert_eq!(tracker.report(boot(1), [lease(1)], t(21)), Err(Replaced));
+        assert!(
+            !tracker.holds(&lease(1), t(21)),
+            "a refused report records nothing"
+        );
+        tracker
+            .report(boot(2), [lease(1), lease(3)], t(22))
+            .expect("tracked");
+        assert!(tracker.holds(&lease(3), t(22)));
+        // The replaced boot stays refused for the rest of the epoch, and a
+        // boot never seen takes over again.
+        assert_eq!(tracker.admit(boot(1), t(30)), Err(Replaced));
+        tracker.admit(boot(3), t(31)).expect("a newer boot again");
+        assert_eq!(tracker.admit(boot(2), t(32)), Err(Replaced));
+    }
+
+    /// A node without an egress socket offers no egress, whatever the
+    /// switch says.
+    #[test]
+    fn a_node_without_a_service_offers_nothing() {
+        let on = switched_on();
+        assert!(node_egress(&on, &EgressTracker::with_service()).external);
+        assert!(!node_egress(&on, &EgressTracker::without_service()).external);
+        assert!(!node_egress(&config(&[]), &EgressTracker::with_service()).external);
+    }
 }

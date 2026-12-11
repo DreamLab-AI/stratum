@@ -1363,10 +1363,7 @@ fn scripted_terms(
     if st.apps.egress.tamper == Tamper::Hash {
         offered["terms_sha256"] = json!(Sha256Digest::of(b"another"));
     }
-    (
-        Some(offered),
-        Some(true_terms.sha256().to_string()),
-    )
+    (Some(offered), Some(true_terms.sha256().to_string()))
 }
 
 /// `GET …/egress` of the scripted controller (Step 4f, slice 3).
@@ -1382,8 +1379,8 @@ fn egress_view(st: &mut GateState, id: &str, signer: DidNostr) -> Reply {
         .map(|o| o["destinations"].clone())
         .unwrap_or(json!([]));
     let mut view = json!({
-        "consented": if consented { destinations.clone() } else { json!([]) },
-        "in_force": in_force.map_or(if consented { destinations } else { json!([]) }, Json::Array),
+        "in_force": in_force.map_or(if consented { destinations.clone() } else { json!([]) }, Json::Array),
+        "consented": if consented { destinations } else { json!([]) },
         "secrets": offered.as_ref().map_or(json!([]), |o| o["secrets"].clone()),
         "bytes_today": bytes_today,
         "day_limit_bytes": 1_073_741_824_u64,

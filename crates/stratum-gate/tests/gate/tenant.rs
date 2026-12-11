@@ -816,14 +816,18 @@ async fn sj68_the_secret_routes_are_forwarded_under_the_existing_tenant_rule() {
 /// carries the egress hash, byte for byte: the gate reads no part of the
 /// member's signed body. The administrator's route is not a tenant route.
 #[tokio::test]
-async fn sj111_the_egress_route_and_a_consent_with_the_hash_are_forwarded_under_the_existing_rule() {
+async fn sj111_the_egress_route_and_a_consent_with_the_hash_are_forwarded_under_the_existing_rule()
+{
     let h = harness().await;
     let target = format!("{INSTALLATION}/egress");
     let r = get(&h, &h.a, &target).await;
     assert_eq!(r.status, 200, "egress: forwarded");
     let got = h.controller.tenant_requests();
     let last = got.last().expect("it reached tenant.sock");
-    assert_eq!((last.method.as_str(), last.uri.as_str()), ("GET", target.as_str()));
+    assert_eq!(
+        (last.method.as_str(), last.uri.as_str()),
+        ("GET", target.as_str())
+    );
 
     let consent = format!(
         r#"{{"operation_id":"c-1","grant_sha256":"{}","read_back":true,"egress_terms_sha256":"{}"}}"#,
@@ -840,6 +844,13 @@ async fn sj111_the_egress_route_and_a_consent_with_the_hash_are_forwarded_under_
     let before = h.controller.tenant_requests().len();
     let admin = "/api/v1/applications/0123456789abcdef0123456789abcdef/egress";
     let r = post(&h, &h.a, admin, b"{}").await;
-    assert_ne!(r.status, 200, "the administrator's route is not a tenant route");
-    assert_eq!(h.controller.tenant_requests().len(), before, "and was not forwarded");
+    assert_ne!(
+        r.status, 200,
+        "the administrator's route is not a tenant route"
+    );
+    assert_eq!(
+        h.controller.tenant_requests().len(),
+        before,
+        "and was not forwarded"
+    );
 }

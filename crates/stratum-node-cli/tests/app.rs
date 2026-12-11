@@ -1326,7 +1326,14 @@ fn sj110_application_add_sends_the_egress_approval_only_when_asked() {
     );
     let plain = fx.run(
         &node.url(),
-        &["application", "add", file, "--yes", "--operation-id", "add-1"],
+        &[
+            "application",
+            "add",
+            file,
+            "--yes",
+            "--operation-id",
+            "add-1",
+        ],
     );
     assert_eq!(plain.code, 0, "stderr: {}", plain.stderr);
     assert!(
@@ -1341,8 +1348,14 @@ fn sj110_application_add_sends_the_egress_approval_only_when_asked() {
     let approved = fx.run(
         &node.url(),
         &[
-            "application", "add", file, "--approve-egress", "external", "--yes",
-            "--operation-id", "add-2",
+            "application",
+            "add",
+            file,
+            "--approve-egress",
+            "external",
+            "--yes",
+            "--operation-id",
+            "add-2",
         ],
     );
     assert_eq!(approved.code, 0, "stderr: {}", approved.stderr);
@@ -1361,7 +1374,11 @@ fn sj110_application_add_sends_the_egress_approval_only_when_asked() {
     let refused = fx.run(
         &node.url(),
         &[
-            "application", "add", bare.to_str().expect("utf8"), "--approve-egress", "external",
+            "application",
+            "add",
+            bare.to_str().expect("utf8"),
+            "--approve-egress",
+            "external",
             "--yes",
         ],
     );
@@ -1377,12 +1394,23 @@ fn sj110_application_egress_sends_the_approval_and_checks_the_answer() {
     let node = FakeNode::start_bound();
     let node_did = node.did();
     let path = format!("/api/v1/applications/{APP_ID}/egress");
-    node.force(&path, 200, &json!({"egress_approval": {"external": true}}).to_string());
+    node.force(
+        &path,
+        200,
+        &json!({"egress_approval": {"external": true}}).to_string(),
+    );
     let on = fx.run(
         &node.url(),
         &[
-            "--json", "application", "egress", APP_ID, "--external", "on", "--yes",
-            "--operation-id", "egress-1",
+            "--json",
+            "application",
+            "egress",
+            APP_ID,
+            "--external",
+            "on",
+            "--yes",
+            "--operation-id",
+            "egress-1",
         ],
     );
     assert_eq!(on.code, 0, "stderr: {}", on.stderr);
@@ -1396,7 +1424,14 @@ fn sj110_application_egress_sends_the_approval_and_checks_the_answer() {
     // The node answers "on" to a request for "off": refused.
     let off = fx.run(
         &node.url(),
-        &["application", "egress", APP_ID, "--external", "off", "--yes"],
+        &[
+            "application",
+            "egress",
+            APP_ID,
+            "--external",
+            "off",
+            "--yes",
+        ],
     );
     assert_eq!(off.code, i32::from(exit::REFUSED), "stderr: {}", off.stderr);
 }

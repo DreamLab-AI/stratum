@@ -139,6 +139,7 @@ fn item(n: u8, destinations: &[(&str, u16)], expires_in: u64, max_bytes: u64) ->
         expires_in_secs: expires_in,
         destinations: destinations.iter().map(|(h, p)| dest(h, *p)).collect(),
         max_bytes,
+        carried: 0,
     }
 }
 
@@ -685,4 +686,29 @@ async fn a_lease_that_left_the_view_keeps_reporting_its_final_figures() {
     assert!(reports
         .iter()
         .any(|r| r.lease == lease(1) && r.bytes_up == 7 && r.reason.is_empty()));
+}
+
+/// A service that restarted is told what the controller already counted for
+/// the lease, and the cap holds across the restart.
+#[tokio::test(start_paused = true)]
+async fn the_cap_holds_across_a_restart_because_the_view_says_what_was_carried() {
+    let rig = rig(Limits::default());
+    rig.name("api.example.org", &[PUBLIC]);
+    let mut resumed = item(1, &[("api.example.org", 443)], 600, 100);
+    resumed.carried = 90;
+    rig.egress.apply_view(&view(vec![resumed]));
+    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    client.write_all(&[7u8; 50]).await.unwrap();
+    let mut passed = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), far.read_to_end(&mut passed)).await;
+    assert_eq!(passed.len(), 10, "only what the 90 already carried leave");
+    // A lower figure in a later view never lowers the counter.
+    let mut lower = item(1, &[("api.example.org", 443)], 600, 100);
+    lower.carried = 0;
+    rig.egress.apply_view(&view(vec![lower]));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (status, _) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 403, "the lease is at its cap");
 }

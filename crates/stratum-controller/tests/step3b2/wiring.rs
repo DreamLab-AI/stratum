@@ -212,6 +212,67 @@ fn e3b2_wiring_a_proxy_directory_beside_a_private_directory_refuses_the_start() 
     node.stop();
 }
 
+fn start_with_egress_dir(volume: &Volume, pod: &PodStandIn, dir: &Path) -> Result<Node, BootError> {
+    let pods = PodOptions::new(&volume.run, &volume.control, pod.upstream(), &volume.pods)
+        .with_work(WorkOptions::new(runner_socket(volume), proxy_dir(volume)).with_egress(dir));
+    Start::new(volume, pod)
+        .tune(move |options| options.with_pods(pods))
+        .try_run()
+}
+
+/// SJ91: an egress socket directory that is, holds or lies inside the run,
+/// control or state directory **or the proxy's directory** refuses the
+/// start (the egress service must reach no secret-release route and the
+/// proxy no egress one); its own directory binds `egress.sock` alone, mode
+/// 0600.
+#[test]
+fn sj91_an_egress_directory_beside_a_private_or_the_proxy_directory_refuses_the_start() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    for (dir, what) in [
+        (volume.run.clone(), "the run directory itself"),
+        (
+            volume.control.join("egress"),
+            "inside the control directory",
+        ),
+        (
+            volume.dir.path().to_path_buf(),
+            "holding the state directory",
+        ),
+        (proxy_dir(&volume), "the proxy's directory itself"),
+        (
+            proxy_dir(&volume).join("egress"),
+            "inside the proxy's directory",
+        ),
+    ] {
+        match start_with_egress_dir(&volume, &pod, &dir) {
+            Err(BootError::Socket(err)) => assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{what}: {err}"
+            ),
+            Err(other) => panic!("{what}: refused for another reason: {other}"),
+            Ok(node) => {
+                node.stop();
+                panic!("{what}: the start was not refused");
+            }
+        }
+    }
+    let own = volume.dir.path().join("egress-run");
+    let node = start_with_egress_dir(&volume, &pod, &own).expect("its own directory");
+    let socket = own.join("egress.sock");
+    let meta = std::fs::symlink_metadata(&socket).expect("stat egress.sock");
+    assert!(meta.file_type().is_socket(), "a socket");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600, "owner-only");
+    assert_eq!(listing(&own), vec!["egress.sock".to_owned()], "alone");
+    assert_eq!(
+        listing(&proxy_dir(&volume)),
+        vec![PROXY_SOCKET_NAME.to_owned()],
+        "the proxy's directory holds proxy.sock only"
+    );
+    node.stop();
+}
+
 /// A node without work behaves as before: no `proxy.sock`, no runner.
 #[test]
 fn e3b2_wiring_a_node_without_work_is_unchanged() {

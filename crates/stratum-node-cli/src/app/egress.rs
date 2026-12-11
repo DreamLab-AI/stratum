@@ -153,7 +153,10 @@ fn describe(view: &InstallationEgressView) -> Vec<String> {
         list("in force now", &view.in_force),
     ];
     if let Some(offered) = &view.offered {
-        lines.push(list("offered now (not yet consented)", &offered.destinations));
+        lines.push(list(
+            "offered now (not yet consented)",
+            &offered.destinations,
+        ));
         lines.push(format!("offered terms sha256: {}", offered.terms_sha256));
     }
     if let Some(hash) = &view.terms_sha256 {
