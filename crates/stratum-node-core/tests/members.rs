@@ -50,6 +50,8 @@ fn error_codes_have_the_contract_statuses() {
         ("secret_undeclared", 400),
         ("secret_invalid", 400),
         ("secret_stale", 409),
+        // Step 4f, slice 3.
+        ("terms_changed", 409),
     ];
     assert_eq!(ErrorCode::ALL.len(), expected.len(), "defined error codes");
     for (code, status) in expected {

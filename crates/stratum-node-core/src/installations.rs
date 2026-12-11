@@ -18,6 +18,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::app_egress::{EgressApproval, OfferedEgress};
 use crate::calendar::{CalendarError, CalendarSchedule, MissedPolicy};
 use crate::did::DidNostr;
 use crate::encoding;
@@ -734,6 +735,7 @@ impl JobCounts {
 ///     node,
 ///     operation_id: "app-1".parse()?,
 ///     manifest: serde_json::json!({"name":"x"}),
+///     egress_approval: None,
 /// };
 /// assert_eq!(
 ///     serde_json::to_string(&body)?,
@@ -754,6 +756,11 @@ pub struct ApproveApplicationRequest {
     pub operation_id: OperationId,
     /// The manifest, as JSON.
     pub manifest: serde_json::Value,
+    /// The egress classes the administrator approves for the application
+    /// (Step 4f, slice 3); absent, none. A node older than slice 3 refuses
+    /// a body that carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_approval: Option<EgressApproval>,
 }
 
 /// The answer to `POST /api/v1/applications`.
@@ -823,6 +830,9 @@ pub struct ApplicationView {
     pub approved_at: UnixTime,
     /// How many installations it has, in any state.
     pub installations: u64,
+    /// What the administrator has approved for egress; absent when nothing.
+    #[serde(default, skip_serializing_if = "EgressApproval::is_off")]
+    pub egress_approval: EgressApproval,
 }
 
 /// The answer to `GET /api/v1/applications`.
@@ -941,6 +951,12 @@ pub struct CreateInstallationResponse {
     /// will give; absent when the request asked for no workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_min_usable_bytes: Option<u64>,
+    /// The egress the application would have, when it is not empty: the
+    /// destinations, the secret names and the node's hash of them. The
+    /// client recomputes the hash and consents to its own (Step 4f,
+    /// slice 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<OfferedEgress>,
 }
 
 /// The body of `POST /api/v1/installations/{id}/consent`.
@@ -954,7 +970,7 @@ pub struct CreateInstallationResponse {
 /// use stratum_node_core::{ConsentRequest, Sha256Digest};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let body = ConsentRequest { operation_id: "c-1".parse()?, grant_sha256: Sha256Digest::of(b"t"), read_back: true };
+/// let body = ConsentRequest { operation_id: "c-1".parse()?, grant_sha256: Sha256Digest::of(b"t"), read_back: true, egress_terms_sha256: None };
 /// let text = serde_json::to_string(&body)?;
 /// assert!(text.starts_with(r#"{"operation_id":"c-1","grant_sha256":""#));
 /// assert!(text.ends_with(r#","read_back":true}"#));
@@ -970,6 +986,13 @@ pub struct ConsentRequest {
     pub grant_sha256: Sha256Digest,
     /// Always `true`.
     pub read_back: bool,
+    /// The hash of the egress terms the client computed from what it
+    /// showed the member. Required when the installation's egress is not
+    /// empty, and refused with 409 `terms_changed` when it differs from the
+    /// node's own computation at that moment. Only the hash travels: what
+    /// is enforced is what the node computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_terms_sha256: Option<Sha256Digest>,
 }
 
 /// The answer to `POST /api/v1/installations/{id}/consent`.
