@@ -27,7 +27,8 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use stratum_node_core::{
     clamp_term_size, is_valid_session_name, ws, AttachControl, AttachRequest, AttachTicketResponse,
-    DidNostr, ErrorCode, MemberState, UnixTime, ATTACH_TICKET_HEADER, MAX_WS_PAYLOAD_BYTES,
+    DidNostr, ErrorCode, MemberState, UnixTime, ASK_THE_OPERATOR, ATTACH_TICKET_HEADER,
+    MAX_WS_PAYLOAD_BYTES,
 };
 use stratum_store::{SlotError, SlotState};
 use stratum_work_wire::runner::{
@@ -138,7 +139,7 @@ async fn attach_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     blocking(app, move |app, now| attach(app, &ctx, now)).await
 }
 
-fn workspace_unavailable(message: &'static str) -> ApiError {
+fn workspace_unavailable(message: impl Into<std::borrow::Cow<'static, str>>) -> ApiError {
     ApiError::coded(ErrorCode::WORKSPACE_UNAVAILABLE, message)
 }
 
@@ -347,15 +348,18 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
 
 fn map_ensure_error(err: &ClientError) -> ApiError {
     match err.code() {
-        Some("mount_source_missing") => workspace_unavailable(match err.field() {
-            Some("workspace_gateway_dir") => {
-                "the node's model gateway has no socket directory for you; ask the operator"
+        Some("mount_source_missing") => workspace_unavailable(format!(
+            "{}; {ASK_THE_OPERATOR}",
+            match err.field() {
+                Some("workspace_gateway_dir") => {
+                    "the node's model gateway has no socket directory for you"
+                }
+                Some("workspace_memory_dir") => {
+                    "the node's shared memory has no directory for you"
+                }
+                _ => "a host directory this workspace needs does not exist",
             }
-            Some("workspace_memory_dir") => {
-                "the node's shared memory has no directory for you; ask the operator"
-            }
-            _ => "a host directory this workspace needs does not exist; ask the operator",
-        }),
+        )),
         Some("workspace_mismatch" | "workspace_in_use" | "conflict") => {
             workspace_unavailable("the workspace is not available")
         }
@@ -819,16 +823,18 @@ mod tests {
         assert!(shown(Some("workspace_memory_dir")).contains("shared memory"));
         assert!(shown(Some("mount")).contains("host directory"));
         assert!(!gateway.contains("could not start"), "{gateway}");
-        // The client (`CliError::hint` in stratum-node-cli) recognises these
-        // refusals by this ending and gives them operator advice, not the
-        // no-slot advice.
+        // The client (`CliError::hint` in stratum-node-cli) keys its operator
+        // advice on this phrase, so every such refusal must carry it.
         for field in [
             Some("workspace_gateway_dir"),
             Some("workspace_memory_dir"),
             None,
         ] {
             let shown = shown(field);
-            assert!(shown.contains("ask the operator\""), "{shown}");
+            assert!(
+                shown.contains(stratum_node_core::ASK_THE_OPERATOR),
+                "{shown}"
+            );
         }
     }
 

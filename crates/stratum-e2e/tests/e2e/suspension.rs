@@ -200,12 +200,14 @@ fn signed_ms(from: Instant, to: Instant) -> i128 {
 }
 
 /// E3a.6, as far as it runs here: uploads in flight in each direction when
-/// B's suspension lands are refused after the body and never forwarded; a
-/// read already forwarded completes. The time from the suspension to the
-/// first 403 `suspended` is measured for a request by B and one to B's pod
-/// (the 2 s bound is the host trial's).
+/// B's suspension lands are each refused 403 `suspended` and never forwarded
+/// or stored, and at least one `PUT` is refused after its body (how many are
+/// refused after the body rather than at the head depends on arrival order,
+/// which the gate does not expose); a read already forwarded completes. The
+/// time from the suspension to the first 403 `suspended` is measured for a
+/// request by B and one to B's pod (the 2 s bound is the host trial's).
 #[test]
-fn e3a_6_uploads_in_flight_are_refused_after_the_body_and_never_forwarded() {
+fn e3a_6_uploads_in_flight_are_refused_suspended_and_never_forwarded() {
     let stack = Stack::fresh_with(Upstream::Recorded, &[]);
     let a = stack.new_tenant("a");
     let b = stack.new_tenant("b");
@@ -298,12 +300,23 @@ fn e3a_6_uploads_in_flight_are_refused_after_the_body_and_never_forwarded() {
     // (it refuses `Expect`, so there is no `100 Continue` to wait for), so
     // whether a given upload is refused after its body or at its head
     // depends on arrival order under load. Each is refused 403 `suspended`
-    // and never forwarded either way (above); at least one must have been
-    // in flight and refused after its body.
+    // and never forwarded either way (above); at least one `PUT` with a
+    // body must have been in flight and refused after it. Only a `PUT`
+    // counts: a control `GET` admitted just before the suspension is also
+    // logged `suspended_after_body`.
     let log = stack.gate_log();
+    let after_body_puts = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|entry| {
+            entry["method"] == "PUT"
+                && entry["decision"] == "suspended_after_body"
+                && entry["bytes_in"].as_u64().is_some_and(|n| n >= 128 * 1024)
+        })
+        .count();
     assert!(
-        log.contains("\"decision\":\"suspended_after_body\""),
-        "the gate refused an upload after its body:\n{log}"
+        after_body_puts >= 1,
+        "the gate refused no upload after its body:\n{log}"
     );
 
     // The read forwarded before the suspension runs to its end.

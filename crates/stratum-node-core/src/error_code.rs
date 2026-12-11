@@ -513,3 +513,13 @@ impl fmt::Display for ErrorCode {
         f.write_str(self.code)
     }
 }
+
+/// The closing words of a refusal that only the node's operator can put
+/// right (a host directory the workspace needs is missing). The controller
+/// ends such a `workspace_unavailable` message with it and the client keys
+/// its advice on it, so both name this one constant.
+///
+/// ```
+/// assert!(stratum_node_core::ASK_THE_OPERATOR.starts_with("ask"));
+/// ```
+pub const ASK_THE_OPERATOR: &str = "ask the operator";

@@ -1157,8 +1157,9 @@ impl WorkStack {
     /// clock, so a clock pinned before a slow start (a loaded machine, many
     /// stacks at once) would refuse the claim. The clock only moves forward,
     /// so a test's later arithmetic from its own earlier `t0` still holds. A
-    /// clock that is not a plain number (`real <offset>`) follows real time
-    /// already and is left alone.
+    /// clock that is not a plain number (`real <offset>`, or the two-part
+    /// `<now> <mono>` form) is left alone: the first follows real time already
+    /// and no caller pins the second.
     fn catch_up_clock(&self, initial_clock: Option<&str>) {
         let Some(pinned) = initial_clock.and_then(|clock| clock.parse::<u64>().ok()) else {
             return;
@@ -1167,6 +1168,19 @@ impl WorkStack {
         if now > pinned {
             write_clock_atomic(&self.dirs.clock_file(), &now.to_string());
         }
+    }
+
+    /// The pinned test clock as it stands now (a plain number of seconds).
+    /// Read straight after the stack is built it is the clock the node
+    /// started its work on, which [`WorkStack::catch_up_clock`] may have
+    /// moved past the `t0` a test took before the start-up; a test's lower
+    /// bounds measure from this value, not from `t0`.
+    pub(crate) fn pinned_clock(&self) -> u64 {
+        std::fs::read_to_string(self.dirs.clock_file())
+            .expect("read the test clock")
+            .trim()
+            .parse()
+            .expect("a numeric pinned clock")
     }
 
     /// Stops every process of the work stack cleanly.

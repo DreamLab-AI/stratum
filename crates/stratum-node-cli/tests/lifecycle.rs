@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use gate_support::StandInGate;
 use serde_json::{json, Value as Json};
 use stratum_node_cli::{exit, CliError};
-use stratum_node_core::{DidNostr, ErrorCode};
+use stratum_node_core::{DidNostr, ErrorCode, ASK_THE_OPERATOR};
 use support::{
     assert_signed_by_operator, key, lifecycle_member, FakeNode, Fixture, Recorded, Run,
     NODE_SECRET_HEX, OTHER_SECRET_HEX,
@@ -828,12 +828,15 @@ fn a_missing_mount_source_refusal_does_not_get_the_no_slot_hint() {
         message: message.to_owned(),
         details: Vec::new(),
     };
+    // The controller's wording ends with the shared phrase; the client adds
+    // " (retry after N)" on the admission route.
     for message in [
-        "the node's model gateway has no socket directory for you; ask the operator",
-        "the node's shared memory has no directory for you; ask the operator",
-        "a host directory this workspace needs does not exist; ask the operator",
+        format!("a host directory this workspace needs does not exist; {ASK_THE_OPERATOR}"),
+        format!(
+            "the node's shared memory has no directory for you; {ASK_THE_OPERATOR} (retry after 5)"
+        ),
     ] {
-        let hint = refusal(message).hint().expect("the refusal has a hint");
+        let hint = refusal(&message).hint().expect("the refusal has a hint");
         assert!(
             !hint.contains("slot"),
             "{message}: the hint is about slots: {hint}"

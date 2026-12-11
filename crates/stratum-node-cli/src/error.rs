@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use stratum_node_core::ASK_THE_OPERATOR;
+
 use crate::exit;
 use crate::key::KeyFileError;
 use crate::private_file::PrivateFileError;
@@ -272,12 +274,12 @@ impl CliError {
                 // directory the workspace needs is missing) is not about
                 // slots, so the slot advice would contradict its message.
                 Self::Server { code, message, .. }
-                    if code == "workspace_unavailable" && message.ends_with("ask the operator") =>
+                    if code == "workspace_unavailable" && message.contains(ASK_THE_OPERATOR) =>
                 {
                     return Some(
                         "the node cannot start your workspace because of how it is set up, not \
-                         because of your request: tell the node's administrator the message \
-                         above, then start the session again",
+                         because of your request: tell the node's administrator what the error says, \
+                         then start the session again",
                     )
                 }
                 Self::Server { code, .. } => code.as_str(),
