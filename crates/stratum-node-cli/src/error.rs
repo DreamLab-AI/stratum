@@ -415,11 +415,7 @@ fn server_hint(code: &str) -> Option<&'static str> {
                  same --operation-id (or `stratum app list`) to finish it; after a consent the \
                  node keeps trying, and `stratum app show` reports when it is active"
             }
-            _ => {
-                return schedule_hint(code)
-                    .or_else(|| secret_hint(code))
-                    .or_else(|| egress_hint(code))
-            }
+            _ => return step_4f_hint(code),
         }
     };
     Some(hint)
@@ -444,6 +440,14 @@ fn secret_hint(code: &str) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// The advice for the server error codes of Step 4f: schedules, secrets and
+/// approved egress.
+fn step_4f_hint(code: &str) -> Option<&'static str> {
+    schedule_hint(code)
+        .or_else(|| secret_hint(code))
+        .or_else(|| egress_hint(code))
 }
 
 /// The advice for the server error code of Step 4f, slice 3 (approved
