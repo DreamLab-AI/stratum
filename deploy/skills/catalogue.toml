@@ -542,12 +542,12 @@ commands = []
 python = []
 node = ["@upstash/context7-mcp"]
 sidecars = []
-mcp = ["context7"]
+mcp = []
 credentials = []
-egress_hosts = ["mcp.context7.com", "context7.com"]
+egress_hosts = []
 rewrites = []
 notes = "Runs the Context7 MCP via npx; the API key only raises rate limits, so it is optional."
-override = "use the hosted MCP endpoint over the proxy instead of npx at runtime"
+override = "no hosted endpoint: the shipped MCP registry names no server outside the node, so the Context7 MCP is not registered"
 
 [[skill]]
 name = "cost-estimation"

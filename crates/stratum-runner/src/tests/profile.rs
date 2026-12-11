@@ -703,6 +703,107 @@ fn the_shipped_skills_server_entry_names_the_member_store_where_the_runner_mount
     assert!(entry.get("env").is_none(), "no environment of its own");
 }
 
+/// Where a registry URL points, as far as H8 needs: `None` for a Unix
+/// socket, otherwise the host with any userinfo and port removed.
+fn registry_url_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    if scheme.contains("unix") || url.starts_with("unix:") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    Some(host.to_ascii_lowercase())
+}
+
+/// Loopback, or a bare relay name: no dot, no colon, no variable.
+fn inside_node(host: &str) -> bool {
+    host == "localhost"
+        || host == "::1"
+        || host.starts_with("127.")
+        || (!host.is_empty() && !host.contains(['.', ':', '$']))
+}
+
+fn registry_urls(value: &serde_json::Value, found: &mut Vec<(String, String)>, at: &str) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map {
+                registry_urls(inner, found, &format!("{at}/{key}"));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for inner in items {
+                registry_urls(inner, found, at);
+            }
+        }
+        serde_json::Value::String(text)
+            if text.starts_with("http://")
+                || text.starts_with("https://")
+                || text.starts_with("ws://")
+                || text.starts_with("wss://")
+                || text.starts_with("unix:") =>
+        {
+            found.push((at.to_owned(), text.clone()));
+        }
+        _ => {}
+    }
+}
+
+/// H8: no entry of the shipped registry points at a service outside the
+/// node's own hub and relay. Every URL in it, in any field, names a loopback
+/// address, a Unix socket, or a bare relay name (no dot, so never a public
+/// DNS name).
+#[test]
+fn h8_no_shipped_registry_entry_names_a_host_outside_the_node() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/workhorse/mcp.json"
+    );
+    let text = std::fs::read_to_string(path).expect("the shipped registry");
+    let registry: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let mut urls = Vec::new();
+    registry_urls(&registry["mcpServers"], &mut urls, "");
+    assert!(!urls.is_empty(), "the registry has URL entries to check");
+    for (at, url) in &urls {
+        let Some(host) = registry_url_host(url) else {
+            continue;
+        };
+        assert!(
+            inside_node(&host),
+            "{at}: {url} names {host}, outside the node"
+        );
+    }
+    assert!(
+        registry["mcpServers"].get("context7").is_none(),
+        "the hosted Context7 server is not shipped"
+    );
+}
+
+#[test]
+fn h8_the_host_check_catches_what_it_is_for() {
+    for outside in [
+        "https://mcp.context7.com/mcp",
+        "http://203.0.113.9:80/x",
+        "https://user@example.org/",
+        "http://[2001:db8::1]/",
+    ] {
+        let host = registry_url_host(outside).expect("a network URL");
+        assert!(
+            !inside_node(&host),
+            "{outside} must read as outside the node ({host})"
+        );
+    }
+    assert_eq!(
+        registry_url_host("http://browsercontainer:8931/sse").as_deref(),
+        Some("browsercontainer")
+    );
+    assert_eq!(registry_url_host("unix:///run/x.sock"), None);
+}
+
 /// PM19: a bind whose propagation the daemon reports as its default,
 /// `rprivate`, reads as one with none, so a fixed mount never looks
 /// changed; a project bind's options are read from `HostConfig.Mounts` and

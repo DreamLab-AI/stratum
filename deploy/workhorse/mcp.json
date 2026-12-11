@@ -36,10 +36,6 @@
         "CBM_RUNTIME_DIR": "/home/stratum/.cbm-run"
       }
     },
-    "context7": {
-      "type": "http",
-      "url": "https://mcp.context7.com/mcp"
-    },
     "blender-mcp": {
       "command": "node",
       "args": [

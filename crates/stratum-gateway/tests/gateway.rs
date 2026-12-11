@@ -1726,3 +1726,126 @@ async fn g24_an_answer_compressed_unasked_is_not_passed_on() {
     );
     gateway.shutdown().await;
 }
+
+/// G40, the part that needs no root: a second start on a live gateway's
+/// configuration is refused by the lock, leaves every socket in place and
+/// still answering, and a shutdown of the refused start's error path removes
+/// nothing of the first's.
+#[tokio::test]
+async fn g40_a_second_gateway_is_refused_and_the_first_keeps_its_sockets() {
+    let dir = scratch();
+    let fake = answering().await;
+    let body = format!(
+        "{}{}{}",
+        house(&fake, ""),
+        member(ALICE, &["house"], ""),
+        member(BOB, &["house"], "")
+    );
+    let now = Now::noon();
+    let first = start(dir.path(), &body, &now);
+    let inodes: Vec<u64> = [ALICE, BOB]
+        .iter()
+        .map(|who| {
+            std::os::unix::fs::MetadataExt::ino(
+                &std::fs::symlink_metadata(socket(dir.path(), who)).expect("a socket"),
+            )
+        })
+        .collect();
+
+    let refused = try_start(dir.path(), &body, &now).expect_err("the first is serving");
+    assert!(refused.to_string().contains("already served"), "{refused}");
+
+    for (who, inode) in [ALICE, BOB].iter().zip(inodes) {
+        let path = socket(dir.path(), who);
+        let meta = std::fs::symlink_metadata(&path).expect("the socket is still there");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&meta),
+            inode,
+            "{who}: the very socket the first bound"
+        );
+        assert_eq!(get(&path, "/healthz").await.status, 200, "{who} answers");
+    }
+    first.shutdown().await;
+    assert!(!socket(dir.path(), ALICE).exists());
+}
+
+/// G40's original cause: a socket this process cannot connect to is not
+/// taken for a stale one while a gateway holds the lock. Run as root a
+/// mode-000 socket still connects, so the case is skipped there.
+#[tokio::test]
+async fn g40_a_socket_that_cannot_be_connected_to_is_not_stale_while_the_lock_is_held() {
+    if rustix::process::getuid().is_root() {
+        eprintln!("skipped: root connects to a mode 000 socket");
+        return;
+    }
+    let dir = scratch();
+    let fake = answering().await;
+    let body = format!("{}{}", house(&fake, ""), member(ALICE, &["house"], ""));
+    let now = Now::noon();
+    let first = start(dir.path(), &body, &now);
+    let path = socket(dir.path(), ALICE);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    assert!(
+        std::os::unix::net::UnixStream::connect(&path).is_err(),
+        "the probe the old code relied on fails here"
+    );
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(&path).unwrap());
+
+    let refused = try_start(dir.path(), &body, &now).expect_err("the lock is held");
+    assert!(refused.to_string().contains("already served"), "{refused}");
+    let after = std::fs::symlink_metadata(&path).expect("not unlinked");
+    assert_eq!(std::os::unix::fs::MetadataExt::ino(&after), inode);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(get(&path, "/healthz").await.status, 200);
+    first.shutdown().await;
+}
+
+/// A gateway that died leaves its sockets and its lock file, but not the
+/// lock: the next start replaces the sockets and serves.
+#[tokio::test]
+async fn g40_a_crashed_gateways_stale_sockets_are_replaced() {
+    let dir = scratch();
+    let fake = answering().await;
+    let body = format!(
+        "{}{}{}",
+        house(&fake, ""),
+        member(ALICE, &["house"], ""),
+        member(BOB, &["house"], "")
+    );
+    let now = Now::noon();
+    let first = start(dir.path(), &body, &now);
+    // The listeners are tokio tasks, so a crash is simulated by leaving the
+    // files as a killed process does: sockets nobody answers on, an unlocked
+    // lock file.
+    first.shutdown().await;
+    for who in [ALICE, BOB] {
+        drop(std::os::unix::net::UnixListener::bind(socket(dir.path(), who)).expect("stale"));
+    }
+    assert!(dir.path().join("state/gateway.lock").exists());
+    let second = start(dir.path(), &body, &now);
+    for who in [ALICE, BOB] {
+        assert_eq!(
+            get(&socket(dir.path(), who), "/healthz").await.status,
+            200,
+            "{who}"
+        );
+    }
+    second.shutdown().await;
+}
+
+/// The lock file is opened without following a symlink.
+#[tokio::test]
+async fn g40_a_symlinked_lock_file_is_refused() {
+    let dir = scratch();
+    let fake = answering().await;
+    let body = format!("{}{}", house(&fake, ""), member(ALICE, &["house"], ""));
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).expect("state");
+    let target = dir.path().join("elsewhere");
+    std::fs::write(&target, b"").expect("target");
+    std::os::unix::fs::symlink(&target, state.join("gateway.lock")).expect("symlink");
+    let refused = try_start(dir.path(), &body, &Now::noon()).expect_err("a symlink");
+    assert!(refused.to_string().contains("symlink"), "{refused}");
+    assert!(!socket(dir.path(), ALICE).exists(), "nothing was bound");
+}
