@@ -58,8 +58,8 @@ use stratum_node_core::{
     Schedule, UnixTime, ValidManifest,
 };
 use stratum_store::{
-    CalendarPass, ClaimArgs, IntervalPass, JobError, LeaseState, SlotState, Store,
-    WorkspaceMode as StoreWorkspaceMode,
+    CalendarPass, ClaimArgs, IntervalPass, JobError, LeaseState, SecretRecordState, SlotState,
+    Store, WorkspaceMode as StoreWorkspaceMode,
 };
 use stratum_work_wire::lease::{LeaseId, LeaseSecret, MonoNanos, NOT_AFTER_MARGIN};
 use stratum_work_wire::runner::WorkspaceMount;
@@ -236,6 +236,9 @@ enum Refused {
     /// can be mounted in the job's generation (none, or one that waits for
     /// a wipe or is quarantined): the job is failed.
     Workspace,
+    /// Its manifest requires a secret that is not set for its
+    /// installation: the job is failed, with no lease and no container.
+    SecretMissing(String),
     /// Anything else (a store or conversion failure): the job stays
     /// pending and the refusal is logged.
     Other(String),
@@ -330,6 +333,20 @@ fn candidates(
                     tracing::warn!(job = job.id(), error = %err, "a job without a workspace slot could not be failed");
                 }
             },
+            Err(Refused::SecretMissing(name)) => {
+                match store.fail_job_secret_missing(job.id(), now) {
+                    Ok(_) => tracing::warn!(
+                        job = job.id(),
+                        secret = name,
+                        "a required secret is not set; job failed"
+                    ),
+                    Err(err) => tracing::warn!(
+                        job = job.id(),
+                        error = %err,
+                        "a job without a required secret could not be failed"
+                    ),
+                }
+            }
             Err(Refused::Other(err)) => {
                 tracing::warn!(job = job.id(), error = %err, "a job cannot be launched");
             }
@@ -371,6 +388,28 @@ fn candidate(
                 Refused::Other(format!("manifest refused at launch: {}", e.rule().as_str()))
             }
         })?;
+    // A required secret that is not set fails the job here, before a lease
+    // or a container, as a limit above the ceiling does. The store is the
+    // authority: no signer call is made in the scheduler's pass.
+    let required: Vec<&str> = manifest
+        .manifest()
+        .secrets
+        .iter()
+        .filter(|secret| secret.required)
+        .map(|secret| secret.name.as_str())
+        .collect();
+    if !required.is_empty() {
+        let set: Vec<String> = store
+            .installation_secrets(installation.id())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|row| row.state() == SecretRecordState::Set)
+            .map(|row| row.name().to_owned())
+            .collect();
+        if let Some(missing) = required.iter().find(|name| !set.iter().any(|s| s == *name)) {
+            return Err(Refused::SecretMissing((*missing).to_owned()));
+        }
+    }
     let image = crate::convert::image_id(application.image_id()).map_err(|u| u.what.to_owned())?;
     let installation_id =
         crate::convert::installation_id(installation.id()).map_err(|u| u.what.to_owned())?;

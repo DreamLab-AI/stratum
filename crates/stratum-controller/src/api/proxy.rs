@@ -41,8 +41,8 @@ use axum::routing::{get, post};
 use axum::Router;
 use stratum_node_core::UnixTime;
 use stratum_work_wire::proxy::{
-    LeaseView, LeaseViewQuery, ResultReport, ViewLease, ENDED_RETENTION_SECS, LEASES_PATH,
-    LEASE_SECS, MAX_RESULT_BYTES, RESULTS_PATH,
+    LeaseView, LeaseViewQuery, ResultReport, SecretReleaseRequest, ViewLease, ENDED_RETENTION_SECS,
+    LEASES_PATH, LEASE_SECS, MAX_RESULT_BYTES, RESULTS_PATH, SECRET_RELEASE_PATH,
 };
 
 use super::error::{json_bytes, ApiError};
@@ -56,6 +56,7 @@ pub(super) fn router() -> Router<App> {
     Router::new()
         .route(LEASES_PATH, get(leases).head(method_not_allowed))
         .route(RESULTS_PATH, post(result))
+        .route(SECRET_RELEASE_PATH, post(secret_release))
 }
 
 /// `HEAD` on the lease view: 405, so axum does not answer it with the
@@ -188,6 +189,65 @@ async fn result(State(app): State<App>, request: Request) -> Response {
         Err(RecordError::Invalid) => {
             ApiError::bad_request("the result's fields do not fit its outcome").into_response()
         }
+        Err(err) => ApiError::internal(&err).into_response(),
+    }
+}
+
+/// The largest body of `POST /internal/v1/secrets/release`: a lease and a
+/// name.
+const MAX_SECRET_RELEASE_BYTES: usize = 1024;
+
+/// `POST /internal/v1/secrets/release`: the proxy asks whether a secret
+/// may be released to a lease (Step 4f, slice 2).
+///
+/// The controller re-checks, in one store transaction, that the lease is
+/// `started` and still allowed (its job running, its installation and
+/// owner `active` in the lease's generation, its key enabled, its
+/// application not disabled, its deadline not past) and that the
+/// application's manifest declares the name, and writes `secret.released`
+/// **before** it answers 200: the proxy asks the signer only after that,
+/// so the log can say a secret was released that the signer then refused,
+/// and never the other way. 409 `conflict` for a lease that may not be
+/// given a secret, 404 for a name the manifest does not declare, and 409
+/// `secret_released` when a release is already recorded for that lease and
+/// name (once per lease and name is kept in the store, so it holds across a
+/// signer restart and a window that opens again, and a job that keeps
+/// asking writes no more records). The answer carries no value: the value
+/// never passes through the controller.
+async fn secret_release(State(app): State<App>, request: Request) -> Response {
+    let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_SECRET_RELEASE_BYTES).await else {
+        return ApiError::payload_too_large().into_response();
+    };
+    let Ok(asked) = serde_json::from_slice::<SecretReleaseRequest>(&body) else {
+        return ApiError::bad_request("the body is not a secret release request").into_response();
+    };
+    let worker = app.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let now = worker.clock.now();
+        let mut core = worker.core();
+        core.store
+            .record_secret_release(&asked.lease.to_string(), &asked.name, now, |manifest| {
+                crate::convert::manifest(manifest).is_ok_and(|manifest| {
+                    manifest
+                        .secrets
+                        .iter()
+                        .any(|declared| declared.name == asked.name)
+                })
+            })
+    })
+    .await;
+    match done {
+        Ok(Ok(())) => json_bytes(StatusCode::OK, b"{}".to_vec()),
+        Ok(Err(stratum_store::SecretReleaseError::LeaseNotCurrent)) => {
+            ApiError::conflict("the lease may not be given a secret").into_response()
+        }
+        Ok(Err(stratum_store::SecretReleaseError::NotDeclared)) => {
+            ApiError::not_found().into_response()
+        }
+        Ok(Err(stratum_store::SecretReleaseError::AlreadyReleased)) => {
+            ApiError::secret_released().into_response()
+        }
+        Ok(Err(err)) => ApiError::internal(&err).into_response(),
         Err(err) => ApiError::internal(&err).into_response(),
     }
 }

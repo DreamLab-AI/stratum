@@ -174,9 +174,12 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
     let audit_before = audit_rows(&fx.path);
 
     let store = Store::open(&fx.path).expect("migrate the alpha.12 file");
-    assert_eq!(DB_SCHEMA_VERSION, 7, "schema 7");
-    assert_eq!(store.schema_version(), 7, "current schema");
-    assert_eq!(schema_version(&fx.path), 7, "stored version");
+    // Slice 2 adds schema 8; an alpha.12 file is taken through both in the
+    // one transaction, and the one record names where it started and where
+    // it ended.
+    assert_eq!(DB_SCHEMA_VERSION, 8, "schema 8");
+    assert_eq!(store.schema_version(), 8, "current schema");
+    assert_eq!(schema_version(&fx.path), 8, "stored version");
 
     // One `store.migrated` record, appended to an unchanged chain.
     let audit_after = audit_rows(&fx.path);
@@ -200,7 +203,7 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
     assert_eq!(migrated.len(), 1, "one store.migrated record");
     assert_eq!(migrated[0].actor(), Actor::System, "actor");
     assert_eq!(migrated[0].detail()["from"], "6", "from");
-    assert_eq!(migrated[0].detail()["to"], "7", "to");
+    assert_eq!(migrated[0].detail()["to"], "8", "to");
     let after_tail = store
         .verify_audit()
         .expect("chain valid after the migration");
@@ -293,9 +296,27 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
             "no application.{column}"
         );
     }
-    for table in ["installation_secret", "egress_usage", "egress_day"] {
+    for table in ["egress_usage", "egress_day"] {
         assert!(!has_object(&fx.path, "table", table), "no table {table}");
     }
+    // Slice 2's table is there, and empty.
+    assert!(
+        has_object(&fx.path, "table", "installation_secret"),
+        "installation_secret"
+    );
+    assert!(
+        has_object(&fx.path, "table", "secret_release"),
+        "secret_release"
+    );
+    assert_eq!(
+        raw(&fx.path)
+            .query_row("SELECT count(*) FROM installation_secret", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("count"),
+        0,
+        "empty"
+    );
 
     // The scheduler's indexes exist (review A4).
     for index in SCHEMA_7_INDEXES {
@@ -466,16 +487,18 @@ fn sj29_a_populated_alpha_12_store_keeps_every_row_of_every_table() {
 
     // Table by table: the same rows in every column the file had. Only
     // `meta` (the version) and `audit` (one record more) differ.
+    let mut expected_tables: Vec<String> = before.iter().map(|(name, _, _)| name.clone()).collect();
+    expected_tables.push("installation_secret".to_owned());
+    expected_tables.push("secret_release".to_owned());
+    expected_tables.sort();
+    let mut found_tables: Vec<String> = tables(&fx.path)
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    found_tables.sort();
     assert_eq!(
-        tables(&fx.path)
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>(),
-        before
-            .iter()
-            .map(|(name, _, _)| name.clone())
-            .collect::<Vec<_>>(),
-        "the migration adds and drops no table"
+        found_tables, expected_tables,
+        "the migration adds the secrets table and drops none"
     );
     for (table, columns, rows_before) in &before {
         let rows_after = rows(&fx.path, table, columns);

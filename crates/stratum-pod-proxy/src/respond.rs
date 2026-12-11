@@ -146,6 +146,31 @@ impl Refusal {
         )
     }
 
+    /// 409 on the secret route: this lease has been given this secret.
+    pub(crate) fn secret_released() -> Self {
+        Self::new(
+            409,
+            "secret_released",
+            "this lease has been given this secret",
+        )
+    }
+
+    /// 503 `secret_unavailable`, after the controller agreed and recorded
+    /// the release but the signer did not give the value (its windows were
+    /// not open yet after a restart, or it did not answer). It is **not**
+    /// one of the 503 codes a job retries, because the controller has
+    /// recorded this lease's release of the name and refuses a second ask
+    /// with 409 `secret_released`: a retry would be told the lease has the
+    /// secret when it does not. The attempt should end; the next lease is
+    /// given the value.
+    pub(crate) fn secret_unavailable() -> Self {
+        Self::new(
+            503,
+            "secret_unavailable",
+            "the secret could not be released to this lease; it will not be offered again on it",
+        )
+    }
+
     pub(crate) fn bad_gateway() -> Self {
         Self::new(502, "bad_gateway", "upstream did not answer")
     }

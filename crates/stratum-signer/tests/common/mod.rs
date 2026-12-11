@@ -42,6 +42,10 @@ impl Harness {
         self.dir.path().join("keys")
     }
 
+    pub(crate) fn secrets(&self) -> PathBuf {
+        self.dir.path().join("secrets")
+    }
+
     /// Starts a signer on a fresh keys directory.
     pub(crate) fn start() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -55,7 +59,10 @@ impl Harness {
     pub(crate) fn start_in(dir: tempfile::TempDir) -> Self {
         let (clock, handle) = Clock::manual(UnixTime::from_secs(T0));
         let custody = Arc::new(
-            Custody::open_with_clock(&dir.path().join("keys"), clock).expect("custody opens"),
+            Custody::open_with_clock(&dir.path().join("keys"), clock)
+                .expect("custody opens")
+                .with_secrets(&dir.path().join("secrets"))
+                .expect("secrets open"),
         );
         let admin_path = dir.path().join("admin").join("signer-admin.sock");
         let app_path = dir.path().join("app").join("signer-app.sock");

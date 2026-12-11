@@ -45,7 +45,7 @@ use crate::lease::{revoke_and_cancel, LeaseRef, Scope};
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schedule::{self, MissedReason};
-use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION};
+use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION, STEP7_SCHEMA_VERSION};
 use crate::slot::{self, Reservation, WorkspaceSlot};
 use crate::store::{mutation_detail, Store};
 
@@ -660,7 +660,7 @@ FROM installation i
 
 /// The installation columns for a file at `schema`.
 const fn installation_select(schema: u32) -> &'static str {
-    if schema < DB_SCHEMA_VERSION {
+    if schema < STEP7_SCHEMA_VERSION {
         INSTALLATION_SELECT_BEFORE_V7
     } else {
         INSTALLATION_SELECT
@@ -1706,7 +1706,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn calendar_installations(&self) -> Result<Vec<Installation>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP7_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let sql = format!(

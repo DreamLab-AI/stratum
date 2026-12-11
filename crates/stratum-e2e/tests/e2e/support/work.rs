@@ -1859,6 +1859,48 @@ impl WorkStack {
     }
 }
 
+impl WorkStack {
+    /// Asserts that none of `needles` is in any log, in the fake engine's
+    /// record of every request (so no container configuration), in the
+    /// client runs, in any audit record, or in any file under the node's
+    /// or the work directories, **the signer's `secrets` volume included**:
+    /// what a secret's value looks like in the clear is nowhere, whatever
+    /// else is there (Step 4f, slice 2: the gate, the controller, the
+    /// store and the logs see ciphertext only, and the signer holds none
+    /// in the clear).
+    pub(crate) fn assert_nothing_holds(&self, needles: &[&[u8]]) {
+        let mut haystacks: Vec<(String, Vec<u8>)> = vec![
+            ("logs".to_owned(), self.all_logs().into_bytes()),
+            (
+                "fake engine record".to_owned(),
+                serde_json::to_vec(&self.fake.requests()).expect("json"),
+            ),
+            (
+                "client runs".to_owned(),
+                self.transcript.borrow().join("\n").into_bytes(),
+            ),
+        ];
+        for (action, detail) in self.audit() {
+            haystacks.push((
+                format!("audit {action}"),
+                format!("{action} {detail:?}").into_bytes(),
+            ));
+        }
+        for root in [self.node.dirs.root(), self.dirs.root()] {
+            collect_files(root, &[], &mut haystacks);
+        }
+        let mut hits = Vec::new();
+        for (what, haystack) in &haystacks {
+            for needle in needles {
+                if contains_bytes(haystack, needle) {
+                    hits.push(format!("{:?} in {what}", String::from_utf8_lossy(needle)));
+                }
+            }
+        }
+        assert!(hits.is_empty(), "a secret value was found: {hits:#?}");
+    }
+}
+
 /// Every encoding of 32 secret bytes a log or a file could carry.
 fn secret_encodings(raw: &[u8]) -> Vec<Vec<u8>> {
     use base64::Engine as _;

@@ -23,7 +23,9 @@ use stratum_signer::wire::{
     FederationUnwrapRequest, FederationUnwrapResponse, FederationWrapRequest,
     FederationWrapResponse, KeyListResponse, KeyState, KeyStateResponse, LeaseId, NodeSignRequest,
 };
-use stratum_store::{Actor, AppKey, ConfirmedKeyState, KeyConfirmation, KeyDisableReason, Store};
+use stratum_store::{
+    Actor, AppKey, ConfirmedKeyState, HeldSecret, KeyConfirmation, KeyDisableReason, Store,
+};
 use tokio::sync::Notify;
 
 /// Default socket path for `stratum-signer`'s administration socket.
@@ -387,6 +389,73 @@ impl SignerBridge {
         self.client.export()
     }
 
+    /// Signs the post-quantum recipient secrets are encrypted to, through
+    /// `POST /v1/node/sign` with the purpose `secret_recipient`.
+    ///
+    /// The signer's boot identifier is read first, so that a signer that
+    /// restarted (with or without its secrets volume) is noticed and the
+    /// key sync worker, which also reconciles the secret rows (SJ65), is
+    /// woken.
+    pub(crate) fn secret_recipient(&self) -> Result<SignedEvent, ClientError> {
+        let _ = self.list_keys();
+        self.client.sign_node(&NodeSignRequest::SecretRecipient)
+    }
+
+    /// Gives the signer a member's signed secret request to verify and
+    /// store, through `POST /v1/secrets`.
+    pub(crate) fn set_secret(
+        &self,
+        request: &wire::SetSecretWire,
+    ) -> Result<wire::SetSecretAnswer, ClientError> {
+        self.client.set_secret(request)
+    }
+
+    /// Removes one secret at the signer, through `DELETE /v1/secrets/…`.
+    pub(crate) fn delete_secret(
+        &self,
+        pk: &DidNostr,
+        name: &str,
+    ) -> Result<wire::DeleteSecretAnswer, ClientError> {
+        self.client.delete_secret(pk, name)
+    }
+
+    /// Brings the store's secret rows into line with what the signer
+    /// holds (SJ65). A signer without a secrets volume, or one that does
+    /// not answer, leaves the rows as they are: a list that could not be
+    /// read must not mark every secret lost.
+    fn reconcile_secrets(&self, store: &mut Store, keys: &KeyListResponse, now: UnixTime) {
+        let held = match self.client.list_secrets() {
+            Ok(list) => list.secrets,
+            Err(err) => {
+                tracing::warn!(error = %err, "the signer's secrets could not be listed; rows left as they are");
+                return;
+            }
+        };
+        let installation_of: HashMap<DidNostr, &str> = keys
+            .keys
+            .iter()
+            .map(|entry| (entry.pk, entry.installation.as_str()))
+            .collect();
+        let held: Vec<HeldSecret> = held
+            .into_iter()
+            .filter_map(|entry| {
+                Some(HeldSecret {
+                    installation: (*installation_of.get(&entry.pk)?).to_owned(),
+                    name: entry.name,
+                    event_id: entry.event_id,
+                })
+            })
+            .collect();
+        match store.reconcile_secrets(&held, now) {
+            Ok(done) => {
+                for (installation, name) in &done.lost {
+                    tracing::warn!(installation, name, "the signer no longer holds a secret");
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "secret rows could not be reconciled"),
+        }
+    }
+
     /// Creates a key at the signer (starts disabled at rev 1).
     pub(crate) fn create_key(
         &self,
@@ -592,6 +661,8 @@ impl SignerBridge {
                 guard.reconciled_boot = Some(boot);
             }
         }
+
+        self.reconcile_secrets(store, &list, now);
 
         Ok(ReconcileSummary {
             boot,

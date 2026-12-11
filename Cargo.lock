@@ -2848,6 +2848,7 @@ dependencies = [
 name = "stratum-node-cli"
 version = "0.1.0-alpha.17"
 dependencies = [
+ "age",
  "base64",
  "bech32",
  "clap",
@@ -2948,6 +2949,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

@@ -32,6 +32,41 @@ use stratum_node_sdk::http::{Method, Request};
 use stratum_node_sdk::stratum_node_core::DidNostr;
 use stratum_node_sdk::stratum_work_wire::lease::LeaseSecret;
 
+/// Asks for the secret `name` once, with no retry, and reports what came
+/// back: the status, and for a 200 the value's length and SHA-256 (never
+/// the value), otherwise the error code.
+pub fn secret(client: &LeaseClient, name: &str) -> Value {
+    let request = match Request::new(
+        Method::Get,
+        &format!(
+            "{}{name}",
+            stratum_node_sdk::stratum_work_wire::proxy::LEASE_SECRETS_PREFIX
+        ),
+    ) {
+        Ok(request) => request,
+        Err(err) => return json!({ "probe": "secret", "name": name, "error": err.to_string() }),
+    };
+    match client.send_once(&request) {
+        Ok(response) if response.status() == 200 => {
+            let body = response.into_body();
+            json!({
+                "probe": "secret",
+                "name": name,
+                "status": 200,
+                "length": body.len(),
+                "sha256": hex::encode(Sha256::digest(&body)),
+            })
+        }
+        Ok(response) => json!({
+            "probe": "secret",
+            "name": name,
+            "status": response.status(),
+            "code": response.error_code(),
+        }),
+        Err(err) => json!({ "probe": "secret", "name": name, "error": err.to_string() }),
+    }
+}
+
 /// The container the probe may only read (`Read`; `GET`, `HEAD`).
 pub const READ_CONTAINER: &str = "reports-input/";
 /// The container the probe may read and write (`Read`, `Write`; `GET`,

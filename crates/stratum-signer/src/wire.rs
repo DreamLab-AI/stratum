@@ -69,6 +69,19 @@ pub mod codes {
     pub const BAD_CHALLENGE: &str = "bad_challenge";
     /// 409: no export recipient is configured.
     pub const NO_RECIPIENTS: &str = "no_recipients";
+    /// 400: a secret is refused: the name is outside the grammar, the
+    /// request is not the owner's signed request for this installation, the
+    /// value is not an `age` file for the signer's recipient of 1 to 4,096
+    /// bytes, or the bytes hold a line break. The message never says which.
+    pub const SECRET_INVALID: &str = "secret_invalid";
+    /// 409: a request signed no later than the one stored for the name.
+    pub const SECRET_STALE: &str = "secret_stale";
+    /// 409: this lease has already been given this secret.
+    pub const SECRET_RELEASED: &str = "secret_released";
+    /// 404: no secret of this name is held for the key.
+    pub const NO_SECRET: &str = "no_secret";
+    /// 503: the signer was started without a secrets directory.
+    pub const SECRETS_UNAVAILABLE: &str = "secrets_unavailable";
     /// 500: the signer failed; the message never names a secret.
     pub const INTERNAL: &str = "internal";
 }
@@ -434,6 +447,10 @@ pub enum NodeSignRequest {
     RestoreProof(RestoreProofContent),
     /// Sign a member archive manifest.
     ArchiveManifest(ArchiveManifest),
+    /// Sign the post-quantum recipient secrets are encrypted to. The
+    /// signer builds the content from its own identity; the caller sends
+    /// nothing but the purpose.
+    SecretRecipient,
 }
 
 /// Whose key answers a `POST /v1/challenge`.
@@ -754,5 +771,102 @@ mod tests {
         ] {
             assert!(bad.parse::<LeaseId>().is_err(), "refused: {bad}");
         }
+    }
+}
+
+/// `POST /v1/secrets` on the administration socket: the member's signed
+/// request, as the controller received it.
+///
+/// The signer builds the URL it expects from its own record of the
+/// installation; the controller states only the installation, so the
+/// controller cannot point the signature at another route. `body` is the
+/// request's exact body, a JSON text without a line break, carried as a
+/// JSON string so that its bytes are preserved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSecretWire {
+    /// The installation the member addressed.
+    pub installation: String,
+    /// The request's `Authorization` header.
+    pub authorization: String,
+    /// The request's body, byte for byte.
+    pub body: String,
+}
+
+/// The answer to `POST /v1/secrets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSecretAnswer {
+    /// The key the secret is held for.
+    #[serde(with = "hex_pk")]
+    pub pk: DidNostr,
+    /// The secret's name.
+    pub name: String,
+    /// The event identifier of the request that is stored.
+    pub event_id: String,
+    /// That request's `created_at`.
+    pub created_at: u64,
+    /// `true` when a record was written, `false` when the request stored
+    /// was sent again.
+    pub written: bool,
+}
+
+/// One record in `GET /v1/secrets`: never a value, never a ciphertext.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretListEntry {
+    /// The key.
+    #[serde(with = "hex_pk")]
+    pub pk: DidNostr,
+    /// The secret's name.
+    pub name: String,
+    /// The event identifier of the stored request.
+    pub event_id: String,
+    /// That request's `created_at`.
+    pub created_at: u64,
+}
+
+/// The answer to `GET /v1/secrets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretListResponse {
+    /// Every record, ordered by key and name.
+    pub secrets: Vec<SecretListEntry>,
+}
+
+/// The answer to `DELETE /v1/secrets/{pk}/{name}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSecretAnswer {
+    /// Whether a record was there.
+    pub deleted: bool,
+}
+
+/// `POST /v1/secret` on the application socket: one secret for one lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSecretRequest {
+    /// The application key.
+    #[serde(with = "hex_pk")]
+    pub pk: DidNostr,
+    /// The lease the value is released to.
+    pub lease: LeaseId,
+    /// The secret's name.
+    pub name: String,
+}
+
+/// The answer to `POST /v1/secret`: the value, in standard base64.
+///
+/// The text is cleared when the answer is dropped.
+#[derive(Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSecretResponse {
+    /// The value, base64 with padding.
+    pub value: String,
+}
+
+impl std::fmt::Debug for ReleaseSecretResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReleaseSecretResponse(<redacted>)")
     }
 }

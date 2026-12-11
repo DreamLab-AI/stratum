@@ -31,6 +31,7 @@ struct Signer {
 struct Dirs {
     _root: tempfile::TempDir,
     keys: PathBuf,
+    secrets: PathBuf,
     admin: PathBuf,
     app: PathBuf,
 }
@@ -47,6 +48,7 @@ fn dirs() -> Dirs {
         admin: root.path().join("admin").join("signer-admin.sock"),
         app: root.path().join("app").join("signer-app.sock"),
         keys,
+        secrets: root.path().join("secrets"),
         _root: root,
     }
 }
@@ -56,6 +58,8 @@ fn spawn(dirs: &Dirs) -> Signer {
         .arg("serve")
         .arg("--keys")
         .arg(&dirs.keys)
+        .arg("--secrets")
+        .arg(&dirs.secrets)
         .arg("--admin-socket")
         .arg(&dirs.admin)
         .arg("--app-socket")

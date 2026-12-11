@@ -96,6 +96,7 @@ pub(crate) fn lease(n: u8) -> ViewLease {
             ),
             grant("inputs/", &[AclMode::Read], &[PodMethod::Get]),
         ],
+        secrets: vec!["api_token".to_owned(), "extra".to_owned()],
     }
 }
 
@@ -156,6 +157,10 @@ struct ControllerState {
     polls: Vec<Poll>,
     results: Vec<Vec<u8>>,
     result_answer: (u16, Vec<u8>),
+    /// The `POST /internal/v1/secrets/release` bodies received, and what
+    /// the controller answers them.
+    releases: Vec<Vec<u8>>,
+    release_answer: (u16, Vec<u8>),
     /// Real delay before every answer while set.
     delay: Option<Duration>,
     /// Seconds the manual clock advances before the next answer.
@@ -195,6 +200,8 @@ impl Controller {
                     200,
                     format!(r#"{{"job":"{}","state":"succeeded"}}"#, "ab".repeat(16)).into_bytes(),
                 ),
+                releases: Vec::new(),
+                release_answer: (200, b"{}".to_vec()),
                 delay: None,
                 advance: None,
             })),
@@ -277,6 +284,12 @@ impl Controller {
                     &body,
                 )
             }
+            ("POST", "/internal/v1/secrets/release") => {
+                let mut state = lock(&self.state);
+                state.releases.push(body);
+                let (status, body) = state.release_answer.clone();
+                response(status, &[("Content-Type", "application/json")], &body)
+            }
             _ => response(404, &[], b"{}"),
         };
         let _ = conn.write_all_within(&answer, STEP).await;
@@ -354,6 +367,20 @@ impl Controller {
     }
 
     /// Sets the answer to the next result reports.
+    /// What the controller answers a secret release request.
+    pub(crate) fn answer_releases(&self, status: u16, body: &str) {
+        lock(&self.state).release_answer = (status, body.as_bytes().to_vec());
+    }
+
+    /// Every secret release request the controller received.
+    pub(crate) fn releases(&self) -> Vec<serde_json::Value> {
+        lock(&self.state)
+            .releases
+            .iter()
+            .map(|body| serde_json::from_slice(body).unwrap_or_default())
+            .collect()
+    }
+
     pub(crate) fn answer_results(&self, status: u16, body: &str) {
         lock(&self.state).result_answer = (status, body.as_bytes().to_vec());
     }
@@ -399,7 +426,12 @@ impl Controller {
 #[derive(Debug, Clone)]
 pub(crate) enum SignerAnswer {
     Sign,
-    Refuse { status: u16, code: String },
+    /// The value of a secret, as the base64 text the signer sends.
+    Value(String),
+    Refuse {
+        status: u16,
+        code: String,
+    },
 }
 
 #[derive(Debug)]
@@ -440,14 +472,17 @@ impl Signer {
 
     async fn connection(&self, stream: UnixStream) {
         let mut conn = Conn::new(stream);
-        let Some((raw, _head, body)) = read_request(&mut conn).await else {
+        let Some((raw, head, body)) = read_request(&mut conn).await else {
             return;
         };
+        let secret_route = head.path() == "/v1/secret";
         let answer = {
             let mut state = lock(&self.state);
-            state
-                .calls
-                .push(serde_json::from_slice(&body).unwrap_or_default());
+            let mut call: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            if secret_route {
+                call["route"] = "secret".into();
+            }
+            state.calls.push(call);
             let mut all = raw;
             all.extend_from_slice(&body);
             state.raw.push(all);
@@ -458,6 +493,11 @@ impl Signer {
                 200,
                 &[("Content-Type", "application/json")],
                 format!(r#"{{"authorization":"{SIGNED}"}}"#).as_bytes(),
+            ),
+            SignerAnswer::Value(text) => response(
+                200,
+                &[("Content-Type", "application/json")],
+                format!(r#"{{"value":"{text}"}}"#).as_bytes(),
             ),
             SignerAnswer::Refuse { status, code } => response(
                 status,

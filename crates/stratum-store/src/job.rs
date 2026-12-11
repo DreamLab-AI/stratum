@@ -35,7 +35,7 @@ use crate::error::JobError;
 use crate::installation::{fetch_installation, Installation, InstallationState};
 use crate::membership::member;
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION};
+use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION, STEP7_SCHEMA_VERSION};
 use crate::store::{mutation_detail, Store};
 use stratum_node_core::MemberState;
 
@@ -119,11 +119,11 @@ impl fmt::Display for JobState {
 
 /// What a job's last attempt came to (`job.outcome`): one of the five
 /// outcomes a job reports through the proxy (`outcome` in the result body,
-/// [`ResultKind::REPORTED`]), or one of the four the controller records
+/// [`ResultKind::REPORTED`]), or one of the five the controller records
 /// itself ([`LimitsNotApplied`](Self::LimitsNotApplied),
 /// [`LimitAboveCeiling`](Self::LimitAboveCeiling),
 /// [`WorkspaceUnavailable`](Self::WorkspaceUnavailable),
-/// [`Late`](Self::Late)), which [`Store::record_result`] refuses.
+/// [`Late`](Self::Late), [`SecretMissing`](Self::SecretMissing)), which [`Store::record_result`] refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResultKind {
@@ -159,11 +159,15 @@ pub enum ResultKind {
     /// 300 s of its scheduled time ([`Store::skip_late_jobs`]). Never
     /// reported by a job.
     Late,
+    /// The job was failed without a lease because its application's
+    /// manifest requires a secret and none is set for the installation
+    /// ([`Store::fail_job_secret_missing`]). Never reported by a job.
+    SecretMissing,
 }
 
 impl ResultKind {
     /// Every outcome, reported or recorded by the controller.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Created,
         Self::Existing,
         Self::Conflict,
@@ -173,6 +177,7 @@ impl ResultKind {
         Self::LimitAboveCeiling,
         Self::WorkspaceUnavailable,
         Self::Late,
+        Self::SecretMissing,
     ];
 
     /// The outcomes a job may report through the proxy.
@@ -196,6 +201,7 @@ impl ResultKind {
             Self::LimitAboveCeiling => "limit_above_ceiling",
             Self::WorkspaceUnavailable => "workspace_unavailable",
             Self::Late => "late",
+            Self::SecretMissing => "secret_missing",
         }
     }
 
@@ -208,6 +214,7 @@ impl ResultKind {
                 | Self::LimitAboveCeiling
                 | Self::WorkspaceUnavailable
                 | Self::Late
+                | Self::SecretMissing
         )
     }
 
@@ -237,7 +244,8 @@ impl ResultKind {
             | Self::NotGranted
             | Self::LimitsNotApplied
             | Self::LimitAboveCeiling
-            | Self::WorkspaceUnavailable => JobState::Failed,
+            | Self::WorkspaceUnavailable
+            | Self::SecretMissing => JobState::Failed,
             Self::Late => JobState::Skipped,
         }
     }
@@ -451,7 +459,7 @@ const JOB_COLUMNS_BEFORE_V7: &str = "j.id, j.installation_id, j.period, j.genera
 
 /// `SELECT … FROM job j` for a file at `schema`.
 fn job_select(schema: u32) -> String {
-    let columns = if schema < DB_SCHEMA_VERSION {
+    let columns = if schema < STEP7_SCHEMA_VERSION {
         JOB_COLUMNS_BEFORE_V7
     } else {
         JOB_COLUMNS
@@ -897,7 +905,7 @@ impl Store {
         limit: usize,
         max_per_member: u64,
     ) -> Result<Vec<Job>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP7_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -971,6 +979,22 @@ impl Store {
         now: UnixTime,
     ) -> Result<Job, JobError> {
         self.fail_pending_job(job, ResultKind::WorkspaceUnavailable, now)
+    }
+
+    /// Fails a `pending` job whose application's manifest requires a secret
+    /// that is not set for its installation (Step 4f, slice 2).
+    /// `pending → failed` with outcome [`ResultKind::SecretMissing`], no
+    /// next attempt and no lease, and `job.failed` (actor `system`,
+    /// `reason = secret_missing`), in one immediate transaction. The caller
+    /// reads the manifest and [`Store::installation_secrets`]; the store
+    /// only guards the job's state.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::UnknownJob`], [`JobError::JobNotPending`] (nothing is
+    /// written) and [`JobError::Database`].
+    pub fn fail_job_secret_missing(&mut self, job: &str, now: UnixTime) -> Result<Job, JobError> {
+        self.fail_pending_job(job, ResultKind::SecretMissing, now)
     }
 
     /// Fails a `pending` job that holds no current lease, with `outcome`

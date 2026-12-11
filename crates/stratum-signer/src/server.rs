@@ -28,7 +28,8 @@ use crate::http::{self, ReadError, Request, READ_DEADLINE, WRITE_DEADLINE};
 use crate::wire::{
     codes, BootResponse, ChallengeRequest, CreateKeyRequest, ErrorBody, ErrorDetail, ExportRequest,
     FederationUnwrapRequest, FederationWrapRequest, LeaseId, Nip98Request, Nip98Response,
-    Nip98Wire, NodeSignRequest, OpenWindowRequest, RevisionRequest,
+    Nip98Wire, NodeSignRequest, OpenWindowRequest, ReleaseSecretRequest, RevisionRequest,
+    SetSecretWire,
 };
 
 /// The most connections each socket serves at once.
@@ -282,6 +283,7 @@ fn serve_connection(socket: Socket, mut stream: UnixStream, custody: &Custody) {
             "the request breaks the http grammar",
         )),
     };
+    let body = zeroize::Zeroizing::new(body);
     let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
     if http::write_response(&mut stream, status, &body).is_err() {
         tracing::debug!(socket = socket.name(), "client went away before the answer");
@@ -369,6 +371,35 @@ fn answer<T: Serialize>(result: Result<T, Refusal>) -> (u16, Vec<u8>) {
     }
 }
 
+/// `POST /v1/secret` on the application socket. The answer is built by
+/// hand so that the value never sits in a buffer this function does not
+/// clear: the base64 text is a [`Zeroizing`](zeroize::Zeroizing) string and
+/// the body is cleared by the connection once it is written.
+fn release(request: &Request, custody: &Custody) -> (u16, Vec<u8>) {
+    use base64::Engine as _;
+
+    match json::<ReleaseSecretRequest>(request).and_then(|body| custody.release_secret(&body)) {
+        Ok(value) => {
+            let text = zeroize::Zeroizing::new(
+                base64::engine::general_purpose::STANDARD.encode(value.as_slice()),
+            );
+            let mut body = Vec::with_capacity(text.len() + 16);
+            body.extend_from_slice(br#"{"value":""#);
+            body.extend_from_slice(text.as_bytes());
+            body.extend_from_slice(br#""}"#);
+            (200, body)
+        }
+        Err(refused) => {
+            tracing::debug!(
+                code = refused.code,
+                status = refused.status,
+                "release refused"
+            );
+            refusal(&refused)
+        }
+    }
+}
+
 /// Routes one request. A method and path not listed for this socket is
 /// 404, whatever the request carries; a body on one of this socket's `GET`
 /// or `DELETE` routes is 400.
@@ -390,13 +421,14 @@ fn route(socket: Socket, request: &Request, custody: &Custody) -> (u16, Vec<u8>)
                     .sign_nip98(&body)
                     .map(|authorization| Nip98Response { authorization })
             })),
+            ("POST", ["v1", "secret"]) => release(request, custody),
             _ => not_found(),
         },
         Socket::Admin => match (method, segments.as_slice()) {
             ("POST", ["v1", "keys"]) => {
                 answer(json::<CreateKeyRequest>(request).and_then(|body| custody.create_key(&body)))
             }
-            ("GET", ["v1", "keys"]) if has_body => refusal(&bad_request()),
+            ("GET", ["v1", "keys" | "secrets"]) if has_body => refusal(&bad_request()),
             ("GET", ["v1", "keys"]) => ok(&custody.list_keys()),
             ("POST", ["v1", "keys", pk, action]) => {
                 let change = match *action {
@@ -438,6 +470,19 @@ fn route(socket: Socket, request: &Request, custody: &Custody) -> (u16, Vec<u8>)
             }
             ("POST", ["v1", "node", "sign"]) => {
                 answer(json::<NodeSignRequest>(request).and_then(|body| custody.sign_node(&body)))
+            }
+            ("POST", ["v1", "secrets"]) => {
+                answer(json::<SetSecretWire>(request).and_then(|body| custody.set_secret(&body)))
+            }
+            ("GET", ["v1", "secrets"]) => answer(custody.list_secrets()),
+            ("DELETE", ["v1", "secrets", pk, name]) => {
+                let Some(pk) = pk_segment(pk) else {
+                    return not_found();
+                };
+                if has_body {
+                    return refusal(&bad_request());
+                }
+                answer(custody.delete_secret(&pk, name))
             }
             ("POST", ["v1", "challenge"]) => answer(
                 json::<ChallengeRequest>(request)

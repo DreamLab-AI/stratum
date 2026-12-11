@@ -154,8 +154,8 @@ mod workspace;
 
 pub use admin::{parse_duration, InviteOptions, MAX_INVITATION_LIFETIME};
 pub use app::{
-    InstallOptions, ScheduleCommand, ScheduleOptions, OPERATOR_STATEMENT, SCHEDULE_STATEMENT,
-    WORKSPACE_STATEMENT,
+    InstallOptions, ScheduleCommand, ScheduleOptions, SecretDeleteOptions, SecretSetOptions,
+    SecretSource, OPERATOR_STATEMENT, SCHEDULE_STATEMENT, SECRET_STATEMENT, WORKSPACE_STATEMENT,
 };
 pub use application::ApplicationAction;
 pub use attach::AttachOptions;

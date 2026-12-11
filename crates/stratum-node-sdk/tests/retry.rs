@@ -8,7 +8,8 @@ mod support;
 use std::time::Duration;
 
 use stratum_node_sdk::client::{
-    socket_in, JobError, LeaseClient, BACKOFF, CUT_OFF, DEFAULT_LEASE_DIR, RETRIED_503_CODES,
+    classify, socket_in, JobError, LeaseClient, Verdict, BACKOFF, CUT_OFF, DEFAULT_LEASE_DIR,
+    RETRIED_503_CODES,
 };
 use stratum_node_sdk::clock::ManualClock;
 use stratum_node_sdk::env::JobEnvironment;
@@ -352,4 +353,29 @@ fn e3b_19_a_head_answer_has_no_body_so_503_is_retried_and_403_ends_the_job() {
         Err(JobError::Refused { status: 403, .. })
     ));
     assert_eq!(server.recorded().len(), 1);
+}
+
+/// SJ76: `secret_unavailable` is the pod proxy's answer when the controller
+/// has recorded a lease's release of a name but the signer did not give the
+/// value. A retry would be told `secret_released`, so it is not retried: it
+/// is the caller's to read, and the attempt should end.
+#[test]
+fn sj76_a_secret_that_could_not_be_released_is_not_retried() {
+    let unavailable = stratum_node_sdk::http::Response::new(
+        503,
+        vec![],
+        br#"{"error":{"code":"secret_unavailable","message":"m"}}"#.to_vec(),
+    );
+    assert_eq!(classify(Method::Get, &unavailable), Verdict::Answer);
+    assert!(!RETRIED_503_CODES.contains(&"secret_unavailable"));
+    // The code a job is told to retry is for a lease that has not started.
+    let starting = stratum_node_sdk::http::Response::new(
+        503,
+        vec![],
+        br#"{"error":{"code":"lease_starting","message":"m"}}"#.to_vec(),
+    );
+    assert!(matches!(
+        classify(Method::Get, &starting),
+        Verdict::Retry { .. }
+    ));
 }

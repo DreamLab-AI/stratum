@@ -37,3 +37,7 @@ There is no typed get, put or delete: a job builds a `Request` and calls `send`.
 
 - The number of retries has no cap but the cut-off, so a lease with a long timeout can retry for most of it.
 - The proxy's own 400, 408 and 413 go back to the caller, and the contract does not say what a job should do with them.
+
+## Step 4f additions: secrets (slice 2)
+
+`LeaseClient::secret(name)` asks `GET /_lease/v1/secrets/<name>` under the retry table and returns the value in a buffer that is cleared when dropped. It is given once per lease and name (a second ask is 409 `secret_released`), so a job keeps it; it is the job's own memory from there on, and the application writes it nowhere, puts it in no result and no log. 404 is a name the manifest does not declare or no value set. The HTTP buffer inside the exchange is not cleared.

@@ -148,8 +148,8 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
 # be created inside them: restore needs an empty pod data directory and an
 # empty keys directory.
 RUN install -d -o 65532 -g 65532 -m 0700 \
-      /vol/state /vol/run /vol/control /vol/pods /vol/keys /vol/signer-admin /vol/signer-app \
-      /vol/proxy-run
+      /vol/state /vol/run /vol/control /vol/pods /vol/keys /vol/secrets /vol/signer-admin \
+      /vol/signer-app /vol/proxy-run
 
 
 # --- The client, from crates.io with its own lock file. The downloaded
@@ -210,15 +210,17 @@ ENTRYPOINT ["/usr/local/bin/stratum-pod-launch"]
 
 
 # --- Runtime: signer. The long-running signer and the signer-recipients
-# one-off. It carries stratum-signer and the mount points of its three
-# volumes, and declares no VOLUME: the node image's VOLUME at
-# /var/lib/stratum would give the signer an anonymous writable volume beyond
-# keys, signer-admin and signer-app (review S26), and Compose cannot remove
-# a VOLUME an image declares.
+# one-off. It carries stratum-signer and the mount points of its four
+# volumes (keys, secrets, signer-admin, signer-app), and declares no VOLUME:
+# the node image's VOLUME at /var/lib/stratum would give the signer an
+# anonymous writable volume beyond them (review S26), and Compose cannot
+# remove a VOLUME an image declares. The secrets volume is mounted by the
+# signer alone: no other image carries its mount point.
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS signer
 
 COPY --from=workspace /build/target/release/stratum-signer /usr/local/bin/stratum-signer
 COPY --from=workspace --chown=65532:65532 /vol/keys /keys
+COPY --from=workspace --chown=65532:65532 /vol/secrets /secrets
 COPY --from=workspace --chown=65532:65532 /vol/signer-admin /run/signer-admin
 COPY --from=workspace --chown=65532:65532 /vol/signer-app /run/signer-app
 

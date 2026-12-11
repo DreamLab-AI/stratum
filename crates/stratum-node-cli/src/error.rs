@@ -97,6 +97,12 @@ pub enum CliError {
     /// profile card that does not name its owner.
     #[error("refused: {0}")]
     Refused(String),
+    /// A secret was refused locally or by the node: the node's signature
+    /// over its secret recipient did not verify, the name is not one the
+    /// application declares, or the node answered `secret_undeclared`,
+    /// `secret_invalid` or `secret_stale`. Nothing was stored.
+    #[error("refused: {0}")]
+    SecretRefused(String),
     /// A preview reported validation errors, so nothing was sent to apply.
     #[error("the previewed configuration is invalid")]
     InvalidPreview {
@@ -188,6 +194,7 @@ impl CliError {
             Self::Protocol(_) => exit::PROTOCOL,
             Self::Server { code, .. } => exit::for_server_code(code),
             Self::Refused(_) => exit::REFUSED,
+            Self::SecretRefused(_) => exit::SECRET_REFUSED,
             Self::InvalidPreview { .. } => exit::INVALID,
             Self::NotConfirmed => exit::NOT_CONFIRMED,
             Self::TimedOut(_) => exit::TIMED_OUT,
@@ -218,6 +225,7 @@ impl CliError {
             Self::Protocol(_) => "protocol",
             Self::Server { code, .. } => code,
             Self::Refused(_) => "refused",
+            Self::SecretRefused(_) => "secret_refused",
             Self::InvalidPreview { .. } => "invalid",
             Self::NotConfirmed => "not_confirmed",
             Self::TimedOut(_) => "timed_out",
@@ -400,10 +408,31 @@ fn server_hint(code: &str) -> Option<&'static str> {
                  same --operation-id (or `stratum app list`) to finish it; after a consent the \
                  node keeps trying, and `stratum app show` reports when it is active"
             }
-            _ => return schedule_hint(code),
+            _ => return schedule_hint(code).or_else(|| secret_hint(code)),
         }
     };
     Some(hint)
+}
+
+/// The advice for the server error codes of Step 4f, slice 2 (secrets),
+/// or `None`.
+fn secret_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "secret_undeclared" => Some(
+            "the application's manifest does not declare a secret of that name: \
+             `stratum app secret list <installation>` shows the ones it does. Nothing was stored",
+        ),
+        "secret_invalid" => Some(
+            "the node's signer did not accept the value: it must be 1 to 4096 bytes, encrypted \
+             for the signer's recipient, in a request signed by you and not more than a minute \
+             old. Check the clock of this machine and set it again. Nothing was stored",
+        ),
+        "secret_stale" => Some(
+            "a request signed later than this one is already stored for the secret, so this \
+             one was not applied: set it again to replace what is stored",
+        ),
+        _ => None,
+    }
 }
 
 /// The advice for the server error codes of Step 4f (calendar schedules

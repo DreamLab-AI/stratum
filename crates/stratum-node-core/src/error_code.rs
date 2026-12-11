@@ -349,6 +349,60 @@ impl ErrorCode {
         status: 409,
     };
 
+    /// `secret_undeclared`, 400: the secret's name is not one the
+    /// application's manifest declares (Step 4f, slice 2). Nothing was
+    /// stored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::SECRET_UNDECLARED.as_str(), "secret_undeclared");
+    /// assert_eq!(ErrorCode::SECRET_UNDECLARED.status(), 400);
+    /// ```
+    pub const SECRET_UNDECLARED: Self = Self {
+        code: "secret_undeclared",
+        status: 400,
+    };
+
+    /// `secret_invalid`, 400: the signer refused the secret: the name is
+    /// outside its grammar, the request is not the owner's, the value is
+    /// not an `age` file for the signer's recipient or its length is
+    /// outside 1 to 4,096 bytes (Step 4f, slice 2). The message never
+    /// says which, so a refusal teaches nothing about the signer's
+    /// identity or about any stored value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::SECRET_INVALID.as_str(), "secret_invalid");
+    /// assert_eq!(ErrorCode::SECRET_INVALID.status(), 400);
+    /// ```
+    pub const SECRET_INVALID: Self = Self {
+        code: "secret_invalid",
+        status: 400,
+    };
+
+    /// `secret_stale`, 409: the signer holds a secret of this name that
+    /// was set by a request signed later than this one (Step 4f, slice
+    /// 2). A resend of the request that is stored is not stale.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::SECRET_STALE.as_str(), "secret_stale");
+    /// assert_eq!(ErrorCode::SECRET_STALE.status(), 409);
+    /// ```
+    pub const SECRET_STALE: Self = Self {
+        code: "secret_stale",
+        status: 409,
+    };
+
     /// Every code this type defines.
     ///
     /// # Examples
@@ -358,7 +412,7 @@ impl ErrorCode {
     ///
     /// assert!(ErrorCode::ALL.iter().all(|c| ErrorCode::from_code(c.as_str()) == Some(*c)));
     /// ```
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 33] = [
         Self::SUSPENDED,
         Self::ARCHIVE_REQUIRED,
         Self::POD_DATA_PRESENT,
@@ -389,6 +443,9 @@ impl ErrorCode {
         Self::SCHEDULE_TOO_FREQUENT,
         Self::SCHEDULE_FIXED,
         Self::MEMBER_LIMIT,
+        Self::SECRET_UNDECLARED,
+        Self::SECRET_INVALID,
+        Self::SECRET_STALE,
     ];
 
     /// Returns the code as it appears in `error.code`.

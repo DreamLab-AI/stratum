@@ -1,7 +1,7 @@
 //! The signer's operations, independent of any socket: the keys, their
 //! revisions and windows, and every signature the signer makes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use stratum_node_core::{
     federation_content_fits, DidNostr, FederationRumor, PodPath, SignedEvent, UnixTime,
-    UnsignedEvent, HTTP_AUTH_KIND, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+    UnsignedEvent, HTTP_AUTH_KIND, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND, SECRET_RECIPIENT_DOMAIN,
+    SECRET_RECIPIENT_KIND,
 };
 use zeroize::Zeroizing;
 
@@ -23,6 +24,7 @@ use crate::keys::{
     MAX_APP_KEYS,
 };
 use crate::keystore::{Created, KeyMaterial};
+use crate::secrets::Secrets;
 use crate::signer::{
     APP_DATA_KIND, ARCHIVE_MANIFEST_DOMAIN, BACKUP_MANIFEST_DOMAIN, MAX_CHALLENGE_LEN,
     MIN_CHALLENGE_LEN, RESTORE_PROOF_DOMAIN,
@@ -44,6 +46,8 @@ pub const MAX_WINDOW_SECS: u64 = 86_400;
 /// How many times signing draws fresh auxiliary randomness when the derived
 /// BIP-340 nonce is zero, which has negligible probability.
 const MAX_SIGN_ATTEMPTS: usize = 2;
+
+mod secret_ops;
 
 /// The HTTP methods an application key may sign.
 const APP_METHODS: [&str; 4] = ["GET", "HEAD", "PUT", "DELETE"];
@@ -119,6 +123,10 @@ struct AppKey {
     record: AppRecord,
     /// Open windows by lease, each with the Unix second it closes at.
     windows: BTreeMap<LeaseId, u64>,
+    /// The secrets already released, by lease and name. Dropped with the
+    /// lease's window, so it holds at most as many leases as there are
+    /// windows.
+    released: BTreeSet<(LeaseId, String)>,
     /// Set once the record is unlinked; the entry may still be held by a
     /// request that looked it up before.
     destroyed: bool,
@@ -132,6 +140,9 @@ struct AppKey {
 impl AppKey {
     fn open_windows(&mut self, now: u64) -> usize {
         self.windows.retain(|_, until| *until > now);
+        let windows = &self.windows;
+        self.released
+            .retain(|(lease, _)| windows.contains_key(lease));
         self.windows.len()
     }
 }
@@ -253,6 +264,8 @@ pub struct Custody {
     clock: Clock,
     /// How many NIP-98 signatures this process has made.
     nip98_signed: AtomicU64,
+    /// The secrets volume, when the signer was started with one.
+    secrets: Option<Secrets>,
 }
 
 impl fmt::Debug for Custody {
@@ -305,6 +318,7 @@ impl Custody {
                 let key = AppKey {
                     record,
                     windows: BTreeMap::new(),
+                    released: BTreeSet::new(),
                     destroyed: false,
                     halted: false,
                 };
@@ -321,6 +335,7 @@ impl Custody {
             boot: BootId::from_bytes(boot),
             clock,
             nip98_signed: AtomicU64::new(0),
+            secrets: None,
         })
     }
 
@@ -449,6 +464,7 @@ impl Custody {
             Arc::new(KeyLock::new(AppKey {
                 record,
                 windows: BTreeMap::new(),
+                released: BTreeSet::new(),
                 destroyed: false,
                 halted: false,
             })),
@@ -535,6 +551,7 @@ impl Custody {
         if change != KeyChange::Enable {
             key.halted = true;
             key.windows.clear();
+            key.released.clear();
         }
         match change {
             KeyChange::Enable | KeyChange::Disable => {
@@ -551,6 +568,11 @@ impl Custody {
                 key.halted = false;
             }
             KeyChange::Destroy => {
+                // The records go first: if this fails the key is still
+                // there and the retry removes them; if the key's own
+                // record cannot then be unlinked, the retry finds the
+                // records already gone.
+                self.remove_secrets(pk)?;
                 if self.dir.remove(&pk.to_hex()).is_err() {
                     return Err(Refusal::internal());
                 }
@@ -616,6 +638,7 @@ impl Custody {
                 // A record under this name may still be on disk, listed as
                 // damaged; destroy unlinks it all the same, and syncs the
                 // directory whether or not it was there.
+                self.remove_secrets(pk)?;
                 let removed = self
                     .dir
                     .remove(&pk.to_hex())
@@ -709,7 +732,9 @@ impl Custody {
             return Err(Refusal::unknown_key());
         }
         if let Some(entry) = self.app(pk) {
-            entry.lock().windows.remove(&lease);
+            let mut key = entry.lock();
+            key.windows.remove(&lease);
+            key.released.retain(|(held, _)| *held != lease);
         }
         Ok(self.boot)
     }
@@ -879,6 +904,12 @@ impl Custody {
                     .with_content(json)
             }
             NodeSignRequest::RestoreProof(content) => restore_proof_event(&content.challenge, now)?,
+            NodeSignRequest::SecretRecipient => {
+                let secrets = self.secrets_volume()?;
+                UnsignedEvent::new(SECRET_RECIPIENT_KIND, now)
+                    .with_tag(["d", SECRET_RECIPIENT_DOMAIN])
+                    .with_content(secrets.recipient().to_string())
+            }
         };
         sign_with(&self.node, &event)
     }

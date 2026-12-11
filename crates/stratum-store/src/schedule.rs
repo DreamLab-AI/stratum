@@ -69,7 +69,7 @@ use crate::job::{
     fetch_job, has_job_in_progress, insert_job, job_detail, job_for_period, query_jobs,
     require_runnable, Job, JobOrigin, NewJob, ResultKind, JOB_COLUMNS,
 };
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP7_SCHEMA_VERSION;
 use crate::store::Store;
 
 /// How far past the node's time a schedule's position may lie before it is
@@ -926,7 +926,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn skip_late_jobs(&mut self, now: UnixTime) -> Result<Vec<Job>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP7_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let Some(cutoff) = now.as_secs().checked_sub(MISSED_GRACE_SECS) else {

@@ -14,6 +14,9 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
 
+use crate::app_secrets::{
+    is_valid_secret_name, ManifestSecret, MAX_MANIFEST_SECRETS, MAX_SECRET_DESCRIPTION_CHARS,
+};
 use crate::calendar::{MissedPolicy, MIN_CALENDAR_GAP_SECS};
 use crate::did::DidNostr;
 use crate::encoding;
@@ -832,6 +835,12 @@ pub struct Manifest {
     /// The bounds on a member's schedule; absent, the node's own apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<ManifestSchedule>,
+    /// The secrets a member may set for an installation, at most
+    /// [`MAX_MANIFEST_SECRETS`](crate::MAX_MANIFEST_SECRETS) (Step 4f).
+    /// Absent, the manifest declares none and serialises without the
+    /// member, byte for byte as before it existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<ManifestSecret>,
 }
 
 /// The bounds an application's manifest sets on the schedule a member may
@@ -1038,6 +1047,12 @@ pub enum ManifestRule {
     ScheduleInterval,
     /// `schedule.missed` is not `"skip"`.
     ScheduleMissed,
+    /// `secrets` holds more than eight entries, or an entry is neither an
+    /// object with a name and the optional `required` and `description`
+    /// nor within their bounds: the name outside `[a-z][a-z0-9_]{0,31}`,
+    /// a repeated name, or a description over 200 characters or holding a
+    /// control character.
+    Secrets,
 }
 
 impl ManifestRule {
@@ -1069,6 +1084,7 @@ impl ManifestRule {
             Self::TimeoutTooShort => "timeout_too_short",
             Self::ScheduleInterval => "schedule_interval",
             Self::ScheduleMissed => "schedule_missed",
+            Self::Secrets => "secrets",
         }
     }
 }
@@ -1111,7 +1127,7 @@ impl ManifestError {
 }
 
 /// The members of a manifest, in order.
-const MANIFEST_MEMBERS: [&str; 9] = [
+const MANIFEST_MEMBERS: [&str; 10] = [
     "name",
     "version",
     "image_id",
@@ -1121,7 +1137,11 @@ const MANIFEST_MEMBERS: [&str; 9] = [
     "max_body_bytes",
     "limits",
     "schedule",
+    "secrets",
 ];
+
+/// The members of a `secrets` entry.
+const SECRET_MEMBERS: [&str; 3] = ["name", "required", "description"];
 
 /// The members of `schedule`.
 const SCHEDULE_MEMBERS: [&str; 2] = ["min_interval_secs", "missed"];
@@ -1222,6 +1242,10 @@ fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         None => ManifestLimits::default(),
     };
     let schedule = map.get("schedule").map(read_schedule).transpose()?;
+    let secrets = match map.get("secrets") {
+        Some(value) => read_secrets(value)?,
+        None => Vec::new(),
+    };
     Ok(Manifest {
         name,
         version,
@@ -1232,7 +1256,54 @@ fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         max_body_bytes,
         limits,
         schedule,
+        secrets,
     })
+}
+
+/// Reads `secrets`: up to eight objects, each with a unique name.
+fn read_secrets(value: &Value) -> Result<Vec<ManifestSecret>, ManifestError> {
+    let entries = value
+        .as_array()
+        .ok_or_else(|| ManifestError::new(ManifestRule::WrongType, "secrets"))?;
+    if entries.len() > MAX_MANIFEST_SECRETS {
+        return Err(ManifestError::new(ManifestRule::Secrets, "secrets"));
+    }
+    let mut secrets: Vec<ManifestSecret> = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let prefix = format!("secrets[{index}]");
+        let map = object(entry, &prefix)?;
+        no_unknown(map, &SECRET_MEMBERS, &prefix)?;
+        let field = format!("{prefix}.name");
+        let name = string(required(map, "name", &field)?, &field)?;
+        if !is_valid_secret_name(name) || secrets.iter().any(|s| s.name == name) {
+            return Err(ManifestError::new(ManifestRule::Secrets, field));
+        }
+        let required_flag = match map.get("required") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                ManifestError::new(ManifestRule::WrongType, format!("{prefix}.required"))
+            })?,
+        };
+        let description = match map.get("description") {
+            None => None,
+            Some(value) => {
+                let field = format!("{prefix}.description");
+                let text = string(value, &field)?;
+                if text.chars().count() > MAX_SECRET_DESCRIPTION_CHARS
+                    || text.chars().any(char::is_control)
+                {
+                    return Err(ManifestError::new(ManifestRule::Secrets, field));
+                }
+                Some(text.to_owned())
+            }
+        };
+        secrets.push(ManifestSecret {
+            name: name.to_owned(),
+            required: required_flag,
+            description,
+        });
+    }
+    Ok(secrets)
 }
 
 /// Reads `schedule`: an object with an optional floor and an optional
