@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600" role="img" aria-labelledby="t d">
   <title id="t">How a grant works</title>
-  <desc id="d">One application run. First, the member's own client signs a grant: a change to an access-control document in their pod, letting this installation read the input folder and write the reports folder. The private key never leaves the member's device. Then every request the job makes travels from the job container, which has no network, over a per-run lease socket to the pod proxy. The proxy checks the lease secret and asks the signer to sign the request with the key held for this installation. The gate admits the application key only on the member's own pod and never on an access-control path. The pod server enforces the grant itself. On withdrawal the node revokes the lease and disables the key at once, the next request is refused at the proxy and the job's container is stopped; the member's client removes the access-control entry so the pod refuses the key too. Verified on a host in step 3b.</desc>
+  <desc id="d">One application run. First, the member's own client signs a grant: a change to an access-control document in their pod, letting this installation read the input folder and write the reports folder. The private key never leaves the member's device. Then every request the job makes travels from the job container, which has no network, over a per-run lease socket to the pod proxy. The proxy checks the lease secret and asks the signer to sign the request with the key held for this installation. The gate admits the application key only on the member's own pod and never on an access-control path. The job asks the same lease socket for its secrets, and, only where destinations are approved, has one more socket that tunnels to those named destinations; secrets and approved egress belong to step 4f and were run on a host in part, not verified in step 3b. The pod server enforces the grant itself. On withdrawal the node revokes the lease and disables the key at once, the next request is refused at the proxy and the job's container is stopped; the member's client removes the access-control entry so the pod refuses the key too. Verified on a host in step 3b.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -78,7 +78,7 @@
   <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#f4d9a0">How a grant works</text>
   <text x="24" y="62" class="sans" font-size="14" fill="#a9b6d3">One application run, from consent to withdrawal</text>
   <rect x="560" y="24" width="216" height="30" rx="15" fill="#17403f" stroke="#3fb8a5"/>
-  <text x="668" y="44" class="sans" font-size="13" font-weight="700" fill="#9fe6d6" text-anchor="middle">Verified on a host · step 3b</text>
+  <text x="668" y="44" class="sans" font-size="13" font-weight="700" fill="#9fe6d6" text-anchor="middle">Grant: verified, step 3b</text>
 
   <!-- 1 consent -->
   <text x="24" y="88" class="sans" font-size="14" font-weight="700" fill="#f4d9a0">1 · Consent, once</text>
@@ -129,6 +129,9 @@
   <rect x="180" y="392" width="208" height="62" rx="10" class="box"/>
   <text x="196" y="416" class="sans h">Signer</text>
   <text x="196" y="436" class="sans s">one key per installation</text>
+  <text x="424" y="356" class="sans s">Step 4f, run on a host in part: the job's secrets,</text>
+  <text x="424" y="372" class="sans s">also over the lease socket; and, only where</text>
+  <text x="424" y="388" class="sans s">approved, a second socket to named destinations.</text>
   <text x="404" y="420" class="sans s">no network; the node never</text>
   <text x="404" y="436" class="sans s">holds a member's key</text>
 
