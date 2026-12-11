@@ -96,7 +96,7 @@ A later run on the same host, against the same live node, still at `0.1.0-alpha.
 2. **Attempt 2** passed the isolation check and started the restored node and pod server. Its port check did not understand Docker's range form for two adjacent loopback ports (`17590-17591`), and reported the start as failed. The check was corrected. Result: 1 FAIL.
 3. **Attempt 3** ran the whole sequence. It had two wrong expectations, both in the test:
    - It expected every recorded secret to become `missing`. All 6 recorded secrets belong to withdrawn installations, and the controller checks the secrets of live installations only (see [What was not seen](#what-was-not-seen)). The case is now reported as not exercised (INFO).
-   - It read a member's pod file that turned out to be a pod-server sidecar file (`*.acl.meta.json`). The gate correctly refused it with 403. The file picker now skips sidecar files.
+   - It read a member's pod file that turned out to be a pod-server sidecar file (`*.acl.meta.json`). The read was refused (exit 12, `forbidden`). The file picker now skips sidecar files.
 4. **Attempt 4** is the one described below. It has no FAIL.
 
 In every attempt the live node project and the tenant runner kept the same container ids, start times and restart counts, the two armed calendar installations' rows were unchanged, and cleanup left no scratch containers, volumes or networks.
@@ -116,7 +116,7 @@ In every attempt the live node project and the tenant runner kept the same conta
 
 The final table has 40 rows: **31 PASS, 9 INFO, 0 FAIL, 0 NOT RUN.** Two of the INFO rows record what was not exercised (the secrets marking, and the three parts listed under "Deliberately not run"). A **control** is a deliberately altered input or wrong assertion that the same check had to catch. Where a row names none, it had none in the output.
 
-17 rows are the Part 1 cases again, in the same form (RS-preflight, RS2-images, RS-before, RS1, RS2, RS2-members, RS3, the nine RS4 rows, and RR-setup, which restates them). They all passed. The rest are new:
+17 rows are the Part 1 cases again, in the same form (RS-preflight, RS2-images, RS-before, RS1, RS2, RS2-members, RS3, the nine RS4 rows, and RR-setup, which restates them). They all passed. The rest are below:
 
 | Case | Result | Observed |
 |---|---|---|
@@ -144,7 +144,7 @@ The marking was seen once before, at alpha.18: on a scratch-project restore with
 ### Deliberately not run
 
 1. **The tenant side**: the runner, workspace slots and a job running on the restored node. No runner existed behind the scratch bridge directories. The live runner must not be pointed at a second node, so the restored node was degraded as designed and a job could only fail.
-2. **Federation as the restored identity.** The restored node has the live node's DID. A second node answering for that DID in contact with peers would be two nodes with one identity, which is why the project had no route out. The run shows that the node made no federation attempt; it does not show federation working.
+2. **Federation as the restored identity.** The restored node has the live node's DID. A second node answering for that DID in contact with peers would be two nodes with one identity, which is why the project had no route out. The run recorded no federation attempt (no audit record and no log line), and with federation egress disabled and no route out an attempt could not have reached a peer. It does not show federation working.
 3. **Replacing the live node in place.** That stops the live node, which holds the two armed installations, and is the disaster-recovery drill itself.
 
 ### Findings from Part 2
@@ -158,7 +158,7 @@ The marking was seen once before, at alpha.18: on a scratch-project restore with
 
 ## What remains for a full-stack restore test
 
-- Start a restored node on a host where the original is **stopped or gone**, so the identity is not doubled, and show it serving a member and federating. (Part 2 started one with no route out, and showed members, keys, a resume and a pod read through its gate.)
+- Start a restored node on a host where the original is **stopped or gone**, so the identity is not doubled, and show it serving a member and federating. (Part 2 started one with no route out, and read its members and application keys, and, through its gate, one resume and one member's pod file.)
 - Show the node marking a **live** installation's secret `missing` after a restore at alpha.19 (seen only at alpha.18, SJ72).
 - Restore the tenant side: workspace slots (and their quarantine after a restore), the runner and the job images; show a scheduled job running again after the restore.
 - Re-apply a suspension and a removal made after the backup, then start the gate.
