@@ -819,6 +819,17 @@ mod tests {
         assert!(shown(Some("workspace_memory_dir")).contains("shared memory"));
         assert!(shown(Some("mount")).contains("host directory"));
         assert!(!gateway.contains("could not start"), "{gateway}");
+        // The client (`CliError::hint` in stratum-node-cli) recognises these
+        // refusals by this ending and gives them operator advice, not the
+        // no-slot advice.
+        for field in [
+            Some("workspace_gateway_dir"),
+            Some("workspace_memory_dir"),
+            None,
+        ] {
+            let shown = shown(field);
+            assert!(shown.contains("ask the operator\""), "{shown}");
+        }
     }
 
     fn test_did(byte: u8) -> DidNostr {
