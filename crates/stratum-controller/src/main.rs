@@ -281,14 +281,34 @@ fn image_digests() -> Result<Option<BTreeMap<String, String>>> {
     }
 }
 
-async fn shutdown_signal() -> Result<()> {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing the SIGTERM handler")?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result.context("waiting for ctrl-c")?,
-        _ = term.recv() => {}
+/// The two signals that stop `stratumd`, with their handlers already
+/// installed.
+///
+/// The handlers are installed when this value is made, not when it is waited
+/// on. `serve` makes it before the server starts, so a SIGTERM or SIGINT that
+/// arrives at any time after that — during start-up, or in the instant after
+/// the `listening on` line is printed — is held and leads to the graceful
+/// shutdown, instead of killing the process by the signal's default action.
+struct ShutdownSignals {
+    term: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate()).context("installing the SIGTERM handler")?,
+            interrupt: signal(SignalKind::interrupt()).context("installing the SIGINT handler")?,
+        })
     }
-    Ok(())
+
+    async fn wait(mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
 }
 
 fn serve(args: ServeArgs) -> Result<()> {
@@ -336,6 +356,8 @@ fn serve(args: ServeArgs) -> Result<()> {
         .build()
         .context("starting the async runtime")?;
     runtime.block_on(async move {
+        // Before anything is started or printed: see `ShutdownSignals`.
+        let signals = ShutdownSignals::install()?;
         let handle = stratum_controller::start(options)
             .await
             .context("stratumd refused to start")?;
@@ -346,7 +368,7 @@ fn serve(args: ServeArgs) -> Result<()> {
             handle.local_addr(),
             handle.node_did()
         ));
-        shutdown_signal().await?;
+        signals.wait().await;
         handle
             .shutdown()
             .await
