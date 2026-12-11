@@ -20,7 +20,9 @@
 //! - E3b.17 (routing): two members, one application, each result in its
 //!   own pod and nowhere else.
 //! - E3b.20: a period runs once; a manual run of it returns the same job.
-//! - E3b.19: a job that exits non-zero ends its attempt and backs off.
+//! - E3b.19: a job that exits non-zero ends its attempt and backs off;
+//!   one that exits before the runner reads its limits is counted
+//!   `limits_not_applied`.
 //! - E3b.6: the administrator sees every installation and its jobs, never
 //!   a result body, and cannot act on a member's installation.
 //! - E3b.30: no lease secret or signing key anywhere after a scenario.
@@ -390,27 +392,194 @@ fn e3b_19_a_job_that_exits_non_zero_ends_its_attempt_and_backs_off() {
     let job = stack.wait_job(&a, &installation, 0, JOB, |job| {
         job["state"] == "pending" && job["attempts"] == 1
     });
-    assert_eq!(job["exit_code"], 3, "{job}");
+    let ends = attempt_ends(&stack, &job_id);
+    assert_eq!(ends.len(), 1, "one claim so far: {ends:?}");
+    match &ends[0] {
+        AttemptEnd::Exited { .. } | AttemptEnd::ExitedBeforeAnswer { exit_code: Some(_) } => {
+            assert_eq!(job["exit_code"], 3, "{job}");
+            assert!(job["outcome"].is_null(), "{job}");
+        }
+        AttemptEnd::ExitedBeforeAnswer { exit_code: None } => {
+            assert!(job["outcome"].is_null(), "{job}");
+        }
+        AttemptEnd::ExitedBeforeLimitsRead => {
+            assert_eq!(job["outcome"], "limits_not_applied", "{job}");
+        }
+    }
     let next = job["next_eligible_at"].as_u64().expect("a backoff");
     assert!(
         next >= crate::support::now_secs() + 20,
         "not eligible again for 30 s: {job}"
     );
-    assert!(
-        job["outcome"].is_null() && job["resource"].is_null(),
-        "{job}"
-    );
+    assert!(job["resource"].is_null(), "{job}");
+    assert_eq!(stack.audited("job.failed", &job_id), 0, "not final yet");
+}
+
+/// How one attempt of a job ended, as the audit trail records it.
+///
+/// A job that exits at once (the `exit-with` probe) can be seen exited by
+/// the runner before it answers the create, and then its lease never
+/// becomes `started`: the controller expires the claimed lease, counting
+/// the attempt, instead of ending it (`launch.rs`, the store's
+/// `expire_lease_with_exit_code`). Which record an attempt gets depends on
+/// where the exit fell, which a loaded machine decides, so a test of a
+/// fast-exiting job accepts each of these and checks what each implies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AttemptEnd {
+    /// `lease.ended`: the lease was `started` and the container was then
+    /// seen exited, with this code.
+    Exited { exit_code: i64 },
+    /// `lease.expired`, cause `claim_lost`, counted: the container had
+    /// exited after the runner read its limits and before it answered the
+    /// create; the code when the runner's list showed it.
+    ExitedBeforeAnswer { exit_code: Option<i64> },
+    /// `lease.expired`, cause `limits_not_applied`, counted: the container
+    /// had exited, and its cgroup scope gone with it, before the runner read
+    /// its limits, which then cannot be verified (the runner's contract
+    /// answers `limits_verified: false`); no code is kept.
+    ExitedBeforeLimitsRead,
+}
+
+/// The end of every attempt of `job_id`, in attempt order: each lease
+/// claimed for the job has **exactly one** `lease.ended` or `lease.expired`
+/// record, and it is one of the [`AttemptEnd`]s. Any other cause (a
+/// deadline, a lost claim not counted), a lease with no end or a second
+/// end, or a lease that ended with an exit code other than 3, fails here.
+fn attempt_ends(stack: &WorkStack, job_id: &str) -> Vec<AttemptEnd> {
+    let trail = stack.audit();
+    let shown = || {
+        trail
+            .iter()
+            .filter(|(_, detail)| detail.values().any(|v| v.contains(job_id)))
+            .collect::<Vec<_>>()
+    };
+    let field = |detail: &std::collections::BTreeMap<String, String>, key: &str| {
+        detail.get(key).cloned().unwrap_or_default()
+    };
+    let mut claims: Vec<(u64, String)> = trail
+        .iter()
+        .filter(|(action, detail)| {
+            action == "lease.claimed" && detail.get("job").map(String::as_str) == Some(job_id)
+        })
+        .map(|(_, detail)| {
+            let attempt = field(detail, "attempt")
+                .parse()
+                .expect("a numbered attempt");
+            (attempt, field(detail, "target"))
+        })
+        .collect();
+    claims.sort();
+    claims
+        .into_iter()
+        .map(|(attempt, lease)| {
+            let ends: Vec<_> = trail
+                .iter()
+                .filter(|(action, detail)| {
+                    (action == "lease.ended" || action == "lease.expired")
+                        && detail.get("target") == Some(&lease)
+                })
+                .collect();
+            assert_eq!(
+                ends.len(),
+                1,
+                "attempt {attempt} (lease {lease}) has exactly one end: {:?}",
+                shown()
+            );
+            let (action, detail) = ends[0];
+            let code = detail.get("exit_code").map(|code| {
+                let code: i64 = code.parse().expect("a numeric exit code");
+                assert_eq!(code, 3, "attempt {attempt} exited 3: {:?}", shown());
+                code
+            });
+            match (
+                action.as_str(),
+                field(detail, "cause").as_str(),
+                field(detail, "counted").as_str(),
+            ) {
+                ("lease.ended", _, _) => AttemptEnd::Exited {
+                    exit_code: code.unwrap_or_else(|| {
+                        panic!("attempt {attempt} ended with its code: {:?}", shown())
+                    }),
+                },
+                ("lease.expired", "claim_lost", "true") => {
+                    AttemptEnd::ExitedBeforeAnswer { exit_code: code }
+                }
+                ("lease.expired", "limits_not_applied", "true") if code.is_none() => {
+                    AttemptEnd::ExitedBeforeLimitsRead
+                }
+                _ => panic!(
+                    "attempt {attempt} ended by a path a fast exit does not take: {:?}",
+                    shown()
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Checks the job a fast-exiting attempt left behind against how that
+/// attempt ended (see [`AttemptEnd`]).
+fn assert_attempt_left(job: &stratum_store::Job, end: &AttemptEnd) {
+    match end {
+        AttemptEnd::Exited { exit_code } => {
+            assert_eq!(job.exit_code(), Some(*exit_code), "{job:?}");
+            assert_eq!(job.outcome(), None, "{job:?}");
+        }
+        AttemptEnd::ExitedBeforeAnswer { exit_code } => {
+            if exit_code.is_some() {
+                assert_eq!(job.exit_code(), *exit_code, "{job:?}");
+            }
+            assert_eq!(job.outcome(), None, "{job:?}");
+        }
+        AttemptEnd::ExitedBeforeLimitsRead => {
+            assert_eq!(
+                job.outcome(),
+                Some(stratum_store::ResultKind::LimitsNotApplied),
+                "{job:?}"
+            );
+        }
+    }
+}
+
+/// E3b.19, the runner's view of a fast exit: a job that has exited before
+/// the runner reads its limits (its start held at the engine until the
+/// probe is shown exited, so its cgroup scope is gone) has its attempt
+/// counted and its lease expired `limits_not_applied`, not ended: the
+/// runner cannot verify limits it can no longer read, and the contract
+/// fails that closed. This is the record a loaded machine can give any
+/// attempt of an `exit-with` probe, which [`attempt_ends`] accepts.
+#[test]
+fn e3b_19_a_job_that_exits_before_its_limits_are_read_is_counted_limits_not_applied() {
+    let stack = WorkStack::fresh_with(vec![JobImage::probe("exit3", &["exit-with", "3"])], &[]);
+    let app = stack.approve(&probe_manifest("exit3", &image_id("exit3")));
+    let a = stack.member("a", b"a's input");
+    let installation = installation_of(&stack.install(&a, &app, &[]));
+
+    stack.hold_starts();
+    let created = stack.run_period(&a, &installation, 0);
+    let job_id = created["job"].as_str().expect("job").to_owned();
+    stack.wait_for(Point::Held("start_after"), JOB);
+    eventually("the probe exits while its start is held", JOB, || {
+        stack
+            .fake
+            .containers()
+            .iter()
+            .any(|c| c["state"] == "exited" && c["exit_code"] == 3)
+            .then_some(())
+    });
+    stack.fake.behaviour(&serde_json::json!({}));
+    assert_eq!(stack.fake.release(Some("start_after")), 1, "released");
+
+    let job = stack.wait_store_job(&installation, 0, JOB, |job| {
+        job.state() == stratum_store::JobState::Pending && job.attempts() == 1
+    });
     assert_eq!(
-        stack.audited("lease.ended", &job_id),
-        1,
-        "{:?}",
-        stack.audit()
+        attempt_ends(&stack, &job_id),
+        vec![AttemptEnd::ExitedBeforeLimitsRead]
     );
-    assert_eq!(
-        stack.audited("lease.claimed", &job_id),
-        1,
-        "one claim so far"
-    );
+    assert_attempt_left(&job, &AttemptEnd::ExitedBeforeLimitsRead);
+    assert_eq!(job.exit_code(), None, "no code is kept: {job:?}");
+    assert!(job.next_eligible_at().is_some(), "it backs off: {job:?}");
+    assert_eq!(stack.audited("lease.ended", &job_id), 0);
     assert_eq!(stack.audited("job.failed", &job_id), 0, "not final yet");
 }
 
@@ -648,7 +817,9 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
     let first = stack.wait_store_job(&installation, 0, JOB, |job| {
         job.state() == stratum_store::JobState::Pending && job.attempts() == 1
     });
-    assert_eq!(first.exit_code(), Some(3));
+    let ends = attempt_ends(&stack, &job_id);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_attempt_left(&first, &ends[0]);
     let next1 = first.next_eligible_at().expect("backoff 1").as_secs();
     assert!(
         next1 >= base + 30,
@@ -661,7 +832,9 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
     let second = stack.wait_store_job(&installation, 0, JOB, |job| {
         job.state() == stratum_store::JobState::Pending && job.attempts() == 2
     });
-    assert_eq!(second.exit_code(), Some(3));
+    let ends = attempt_ends(&stack, &job_id);
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert_attempt_left(&second, &ends[1]);
     let next2 = second.next_eligible_at().expect("backoff 2").as_secs();
     assert!(
         next2 >= t1 + 120,
@@ -674,31 +847,16 @@ fn e3b_19_all_three_attempts_back_off_and_fail_on_the_test_clock() {
     let third = stack.wait_store_job(&installation, 0, JOB, |job| {
         job.state() == stratum_store::JobState::Failed && job.attempts() == 3
     });
-    assert_eq!(third.exit_code(), Some(3));
-    let trail = || {
-        stack
-            .audit()
-            .into_iter()
-            .filter(|(_, detail)| detail.values().any(|v| v.contains(&job_id)))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        stack.audited("lease.claimed", &job_id),
-        3,
-        "three attempts: {:?}",
-        trail()
-    );
-    assert_eq!(
-        stack.audited("lease.ended", &job_id),
-        3,
-        "three ended: {:?}",
-        trail()
-    );
+    // Each of the three claims has exactly one end, each a fast exit's;
+    // which of them a loaded machine gives is not fixed (see `AttemptEnd`).
+    let ends = attempt_ends(&stack, &job_id);
+    assert_eq!(ends.len(), 3, "three attempts: {ends:?}");
+    assert_attempt_left(&third, &ends[2]);
     assert_eq!(
         stack.audited("job.failed", &job_id),
         1,
         "one final failure: {:?}",
-        trail()
+        stack.audit()
     );
 }
 
