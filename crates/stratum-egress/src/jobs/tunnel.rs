@@ -343,7 +343,6 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         destination: &(String, u16),
         class: Class,
     ) -> Result<C::Stream, Refusal> {
-        let mut judged_out = false;
         for ip in addrs {
             // Each address is judged by the policy of the moment it is
             // dialled, not that of the resolve: a narrowing during an
@@ -355,8 +354,9 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             }
             let (ranges, own) = self.lan_policy();
             if !belongs(class, ip, &ranges, own.as_deref()) {
-                judged_out = true;
-                continue;
+                // One address out of policy refuses the whole answer, as at
+                // the resolve.
+                return Err(Refusal::ADDRESS_CLASS);
             }
             let addr = SocketAddr::new(ip, destination.1);
             if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
@@ -365,11 +365,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
                 return Ok(stream);
             }
         }
-        Err(if judged_out {
-            Refusal::ADDRESS_CLASS
-        } else {
-            Refusal::CONNECT
-        })
+        Err(Refusal::CONNECT)
     }
 
     async fn refuse_and_answer<S: AsyncWrite + Unpin>(

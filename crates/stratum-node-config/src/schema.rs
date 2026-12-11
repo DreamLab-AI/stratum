@@ -840,7 +840,7 @@ static FIELDS: &[FieldDescriptor] = &[
             and the member consented to, and only addresses inside egress.lan_cidrs. \
             Loopback, link-local addresses, the named cloud metadata addresses (169.254.169.254, fd00:ec2::254, 100.100.100.200, fd20:ce::254), multicast, the egress service's own \
             networks and any address in a translated form are refused whatever the ranges \
-            say. Needs the egress service and at least one range. Turning it off takes effect \
+            say. It does not know the host's own addresses: keep egress.lan_cidrs off every address the host holds (no firewall form is documented or measured for rootless Docker). Needs the egress service and at least one range. Turning it off takes effect \
             at the egress service's next poll, within seconds.",
         apply_class: ApplyClass::Live,
         rule: None,

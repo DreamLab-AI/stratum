@@ -1613,3 +1613,35 @@ async fn a_kill_before_the_200_is_recorded_under_its_real_cause() {
         assert_eq!(rig.egress.open_tunnels(), 0, "{cause}");
     }
 }
+
+/// F3: an answer of two addresses, the ranges narrowing so that the second
+/// is out while the first is being dialled: the first attempt fails, and the
+/// second is not dialled. The answer is refused as `address_class`.
+#[tokio::test(start_paused = true)]
+async fn an_address_judged_out_after_the_resolve_refuses_the_answer_before_the_dial() {
+    let rig = lan_rig(
+        &["192.168.10.0/24", "192.168.20.0/24"],
+        &[],
+        &[("nas.home.example", 445)],
+    );
+    rig.name("nas.home.example", &["192.168.10.7", "192.168.20.9"]);
+    *rig.connector.refuse.lock().unwrap() = true;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *rig.connector.hold.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut client = begin_connect(&rig, 1, "nas.home.example:445").await;
+    while rig.events.count("connect ") == 0 {
+        tokio::task::yield_now().await;
+    }
+    rig.egress.apply_view(&lan_view(
+        &["192.168.10.0/24"],
+        vec![lan_item(1, &[], &[("nas.home.example", 445)])],
+    ));
+    gate.notify_one();
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(text.contains("address_class"), "{text}");
+    assert_eq!(rig.events.count("connect "), 1, "the second is not dialled");
+    assert_eq!(reason_count(&rig, 1, "address_class"), 1);
+}
