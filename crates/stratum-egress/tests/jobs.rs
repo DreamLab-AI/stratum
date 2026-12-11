@@ -47,11 +47,18 @@ impl Events {
 struct FakeResolver {
     table: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
     events: Events,
+    /// When set, a resolve waits here (after recording that it started)
+    /// until the test notifies it.
+    hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl Resolver for FakeResolver {
     async fn resolve(&self, host: &str, _port: u16) -> io::Result<Vec<IpAddr>> {
         self.events.push(format!("resolve {host}"));
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         self.table
             .lock()
             .unwrap()
@@ -88,14 +95,17 @@ struct Rig {
     events: Events,
     connector: FakeConnector,
     names: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+    hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 fn rig(limits: Limits) -> Rig {
     let events = Events::default();
     let names: Arc<Mutex<HashMap<String, Vec<IpAddr>>>> = Arc::default();
+    let hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>> = Arc::default();
     let resolver = FakeResolver {
         table: Arc::clone(&names),
         events: events.clone(),
+        hold: Arc::clone(&hold),
     };
     let connector = FakeConnector {
         events: events.clone(),
@@ -107,6 +117,7 @@ fn rig(limits: Limits) -> Rig {
         events,
         connector,
         names,
+        hold,
     }
 }
 
@@ -1449,6 +1460,51 @@ async fn sj163_an_open_lan_tunnel_is_judged_again_when_the_ranges_or_own_network
             assert!(probe.is_err(), "{how}: and it is still quiet");
         }
     }
+}
+
+/// SJ163 (the race): ranges that narrow while a LAN name is still being
+/// resolved are the ranges the answer is judged by. Nothing is connected to,
+/// and no 200 is written, for an address the policy no longer holds.
+#[tokio::test(start_paused = true)]
+async fn sj163_ranges_that_narrow_during_the_resolve_judge_the_answer() {
+    let rig = lan_rig(
+        &["192.168.10.0/24", "192.168.20.0/24"],
+        &[],
+        &[("nas.home.example", 445)],
+    );
+    rig.name("nas.home.example", &["192.168.10.7"]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *rig.hold.lock().unwrap() = Some(Arc::clone(&gate));
+    let asking = {
+        let (mut client, server) = duplex(1 << 20);
+        let egress = Arc::clone(&rig.egress);
+        tokio::spawn(async move { egress.serve_connection(lease(1), server).await });
+        let target = "nas.home.example:445";
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        client
+    };
+    // The resolve has started and is held.
+    while rig.events.count("resolve nas.home.example") == 0 {
+        tokio::task::yield_now().await;
+    }
+    rig.egress.apply_view(&lan_view(
+        &["192.168.20.0/24"],
+        vec![lan_item(1, &[], &[("nas.home.example", 445)])],
+    ));
+    gate.notify_one();
+    let mut client = asking;
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 403"), "refused, not 200: {text}");
+    assert_eq!(
+        rig.events.count("connect "),
+        0,
+        "no connection to an address the ranges no longer hold"
+    );
 }
 
 /// SJ149 (the stated limit): once a hello that names the destination has

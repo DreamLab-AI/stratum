@@ -14,25 +14,45 @@ pub fn read_own_networks() -> Option<Vec<Cidr>> {
     let v4 = std::fs::read_to_string("/proc/net/route").ok()?;
     // A system without IPv6 has no table (`NotFound`); that is no IPv6
     // networks. Any other failure to read it is no reading at all.
-    let v6 = match std::fs::read_to_string("/proc/net/ipv6_route") {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return None,
-    };
-    own_networks_of(&v4, &v6)
+    let v6 = read_or_empty("/proc/net/ipv6_route")?;
+    let addresses = read_or_empty("/proc/net/if_inet6")?;
+    own_networks_of(&v4, &v6, &addresses)
 }
 
-/// The networks two route tables describe, or `None` when the IPv4 table
-/// holds no on-link row at all: every interface with an address has one, so
-/// a table without any is a table this parser did not understand, and "no
-/// reading" is the answer that keeps the LAN class closed.
-fn own_networks_of(v4: &str, v6: &str) -> Option<Vec<Cidr>> {
+/// A file's text, empty when it does not exist, `None` on any other failure.
+fn read_or_empty(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+/// The networks the route tables describe, or `None` when they cannot be
+/// trusted. Two checks keep the LAN class closed on a table this parser did
+/// not understand: the IPv4 table must hold an on-link row (every interface
+/// with an address has one), and an IPv6 table that yields no on-link row
+/// while `if_inet6` lists a global-scope address is IPv6 that is live but
+/// unread, so the answer is "no reading", not "no IPv6 networks".
+fn own_networks_of(v4: &str, v6: &str, addresses: &str) -> Option<Vec<Cidr>> {
     let mut networks = parse_route_table(v4);
     if networks.is_empty() {
         return None;
     }
-    networks.extend(parse_ipv6_route_table(v6));
+    let v6_networks = parse_ipv6_route_table(v6);
+    if v6_networks.is_empty() && has_global_ipv6_address(addresses) {
+        return None;
+    }
+    networks.extend(v6_networks);
     Some(networks)
+}
+
+/// Whether `/proc/net/if_inet6` lists an address of global scope (the scope
+/// field, the fourth, is `00`); loopback (`10`) and link-local (`20`) do not
+/// count, because they would not make an on-link route a reading requires.
+fn has_global_ipv6_address(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.split_whitespace().nth(3) == Some("00"))
 }
 
 /// The on-link IPv4 networks of a `/proc/net/route` table: every row with
@@ -177,12 +197,42 @@ fd340000000000000000000000000000 40 00000000000000000000000000000000 00 fe800000
     #[test]
     fn a_table_without_an_on_link_row_is_no_reading() {
         let only_default = format!("h\n{}", row("eth0", [0; 4], [172, 17, 0, 1], [0; 4]));
-        assert_eq!(own_networks_of(&only_default, ""), None);
-        assert_eq!(own_networks_of("", ""), None);
+        assert_eq!(own_networks_of(&only_default, "", ""), None);
+        assert_eq!(own_networks_of("", "", ""), None);
         let one = format!(
             "h\n{}",
             row("eth0", [10, 1, 2, 0], [0; 4], [255, 255, 255, 0])
         );
-        assert_eq!(own_networks_of(&one, "").map(|n| n.len()), Some(1));
+        assert_eq!(own_networks_of(&one, "", "").map(|n| n.len()), Some(1));
+    }
+
+    const GLOBAL: &str = "fd120000000000000000000000000002 02 40 00 80 eth0\n";
+    const LOCAL_ONLY: &str = "00000000000000000000000000000001 01 80 10 80 lo\nfe800000000000000000000000000002 02 40 20 80 eth0\n";
+
+    fn one_v4() -> String {
+        format!(
+            "h\n{}",
+            row("eth0", [10, 1, 2, 0], [0; 4], [255, 255, 255, 0])
+        )
+    }
+
+    /// Live IPv6 that reads as no routes (an absent, masked or unparsable
+    /// table) is no reading; so is a global address with only rows the
+    /// parser leaves out. IPv6 that is genuinely off, or only loopback and
+    /// link-local, is no IPv6 networks.
+    #[test]
+    fn live_ipv6_that_reads_as_no_routes_is_no_reading() {
+        assert_eq!(own_networks_of(&one_v4(), "", GLOBAL), None);
+        assert_eq!(own_networks_of(&one_v4(), "garbage\n", GLOBAL), None);
+        assert_eq!(own_networks_of(&one_v4(), "", "").map(|n| n.len()), Some(1));
+        assert_eq!(
+            own_networks_of(&one_v4(), "", LOCAL_ONLY).map(|n| n.len()),
+            Some(1)
+        );
+        let table = "fd120000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n";
+        assert_eq!(
+            own_networks_of(&one_v4(), table, GLOBAL).map(|n| n.len()),
+            Some(2)
+        );
     }
 }

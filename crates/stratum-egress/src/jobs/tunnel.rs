@@ -245,7 +245,6 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             }
         };
         let class = slot.class;
-        let (lan_ranges, own_networks) = self.lan_policy();
         let addrs = match (class, destination.0.parse::<IpAddr>()) {
             // A LAN destination that is an IP literal is connected to as
             // written: there is no name to resolve, and what it says is
@@ -267,6 +266,10 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
                 }
             },
         };
+        // The policy is read only now, after the resolve (which may take as
+        // long as `connect`): an address is judged by what the ranges and
+        // the service's own networks say when it is about to be used.
+        let (lan_ranges, own_networks) = self.lan_policy();
         // Every address is classified, by the class the destination was
         // listed in; one that does not belong refuses the whole answer.
         if addrs
@@ -277,21 +280,19 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
                 .refuse_and_answer(&lease, &destination, &mut client, Refusal::ADDRESS_CLASS)
                 .await;
         }
-        let mut upstream = None;
-        for ip in addrs {
-            let addr = SocketAddr::new(ip, destination.1);
-            if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
-            {
-                upstream = Some(stream);
-                self.record_address(&slot, ip);
-                break;
-            }
-        }
+        let upstream = self.connect_first(&slot, addrs, destination.1).await;
         let Some(upstream) = upstream else {
             return self
                 .refuse_and_answer(&lease, &destination, &mut client, Refusal::CONNECT)
                 .await;
         };
+        // `record_address` re-judged the connection against the policy of
+        // this moment; if that cut it, nothing is answered or sent.
+        if *slot.kill.borrow() {
+            return self
+                .refuse_and_answer(&lease, &destination, &mut client, Refusal::ADDRESS_CLASS)
+                .await;
+        }
         if client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -325,6 +326,25 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             }
         }
         self.copy(slot, &destination, client, upstream, first).await;
+    }
+
+    /// Connects to the first address that answers and records it, which
+    /// judges the connection again against the policy of this moment.
+    async fn connect_first(
+        &self,
+        slot: &TunnelSlot,
+        addrs: Vec<IpAddr>,
+        port: u16,
+    ) -> Option<C::Stream> {
+        for ip in addrs {
+            let addr = SocketAddr::new(ip, port);
+            if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
+            {
+                self.record_address(slot, ip);
+                return Some(stream);
+            }
+        }
+        None
     }
 
     async fn refuse_and_answer<S: AsyncWrite + Unpin>(
@@ -364,6 +384,9 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         let entry = Arc::clone(&slot.entry);
         // What the client sent before the tunnel was running (its first
         // bytes), counted against the cap like any other.
+        if *slot.kill.borrow() {
+            return;
+        }
         if !first.is_empty() {
             let wanted = u64::try_from(first.len()).unwrap_or(u64::MAX);
             let allowed = usize::try_from(entry.reserve(wanted)).unwrap_or(0);
@@ -399,8 +422,9 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         );
         let both = async { tokio::try_join!(up, down) };
         tokio::select! {
-            _ = both => {}
+            biased;
             _ = slot.kill.wait_for(|killed| *killed) => {}
+            _ = both => {}
             () = tokio::time::sleep_until(slot.expires) => {}
             () = self.view_gone() => {}
         }
