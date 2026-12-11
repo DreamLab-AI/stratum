@@ -250,6 +250,14 @@ pub enum BackendError {
     /// it cannot read.
     #[error("the container daemon's answer is malformed")]
     Malformed,
+    /// A create was refused because the host path of one of the spec's own
+    /// bind mounts does not exist. `source` is taken from the spec, never
+    /// from the daemon's text.
+    #[error("a bind mount's host path does not exist")]
+    MountSourceMissing {
+        /// The host path, as the spec names it.
+        host_path: String,
+    },
 }
 
 /// Specification of an interactive PTY `exec` inside a running workspace

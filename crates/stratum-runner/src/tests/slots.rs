@@ -323,6 +323,32 @@ impl Site {
         )
     }
 
+    /// [`Site::workspace_runner`] with the model gateway's and the shared
+    /// memory's per-member directories named.
+    async fn workspace_runner_with_member_dirs(&self) -> TestRunner {
+        let store = SlotStore::open(
+            self.config(),
+            Box::new(FakeSlotProbe::new(self.facts_dir())),
+            wipe_image(),
+        )
+        .expect("the workspace root passes the start checks")
+        .with_timings(Self::timings());
+        let config = RunnerConfig {
+            node: node(),
+            lease_bridge: BRIDGE.to_owned(),
+            ceilings: Ceilings::DEFAULT,
+        };
+        let cgroup = FakeCgroup::new(&self.backend);
+        Arc::new(
+            Runner::start_with_slots(config, self.backend.clone(), cgroup, store)
+                .await
+                .expect("the runner starts")
+                .with_workspace_image(Some(image(1)))
+                .with_workspace_gateway_dir(Some("/srv/gw".to_owned()))
+                .with_workspace_memory_dir(Some("/srv/mem".to_owned())),
+        )
+    }
+
     fn set_facts(&self, slot: &str, facts: &SlotFacts) {
         fs::write(
             self.facts_dir().join(format!("{slot}.json")),
@@ -5355,4 +5381,36 @@ async fn pm30_the_runner_asks_the_daemon_for_its_data_root() {
         runner.daemon_data_root().await,
         Err(StartError::DaemonUnavailable)
     ));
+}
+
+/// G41: a member the gateway does not list has no directory to mount. The
+/// daemon refuses the create; the runner refuses the ensure with its own
+/// code and a message that names the gateway, makes no worker (so none is
+/// left to differ from the spec on the next ensure), and logs the cause.
+/// The same shape for the memory directory.
+#[tokio::test]
+async fn g41_a_member_without_a_gateway_directory_is_refused_with_the_cause() {
+    for (setting, dir, phrase) in [
+        ("workspace_gateway_dir", "/srv/gw", "model gateway"),
+        ("workspace_memory_dir", "/srv/mem", "shared memory"),
+    ] {
+        let site = Site::new();
+        let runner = site.workspace_runner_with_member_dirs().await;
+        site.plant_marker(&marker_for("slot0", did(2), 1));
+        site.backend
+            .lack_host_path(&format!("{dir}/{}", did(2).to_hex()));
+        let refusal = runner
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect_err("the daemon has no such directory");
+        assert_eq!(refusal.status, 409);
+        assert_eq!(refusal.code, "mount_source_missing");
+        assert_eq!(refusal.field, Some(setting));
+        assert!(refusal.message.contains(phrase), "{}", refusal.message);
+        assert!(refusal.message.contains("operator"), "{}", refusal.message);
+        assert!(
+            site.backend.container_count() == 0,
+            "{setting}: no worker is left"
+        );
+    }
 }

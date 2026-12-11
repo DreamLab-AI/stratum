@@ -157,6 +157,14 @@ docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.egress.yml 
 
 **A launch waits for the service.** With the overlay but no running service, a job with approved egress is given no container and its lease expires; jobs without egress are not delayed.
 
+## Upgrading from `0.1.0-alpha.17` (single-instance locks, registry, G41)
+
+Not released and not run on a host. The gateway and the hub no longer decide whether another copy is serving by connecting to its sockets, which root without `CAP_DAC_OVERRIDE` cannot do against another user's socket. Each takes an exclusive lock: the gateway on `<socket_dir>/.gateway.lock` and `<state_dir>/gateway.lock`, the hub on `<socket_dir>/.hub.lock`. The files are created 0600 at the first start and never removed; one open to group or others stops the start, so remove it. A second start is refused with "already served" and touches nothing. After a crash the next start replaces the stale sockets.
+
+- **Library API:** `SocketError::AlreadyServing` is gone from `stratum-gateway`; the refusal is `StartError::Lock(LockError::AlreadyServed(_))`. `stratum-hub`'s `StartError::AlreadyServing` stays, now carrying the lock file's path.
+- **Registry:** the `context7` server is no longer in `deploy/workhorse/mcp.json` (it named a host outside the node), and the catalogue drops the skill.
+- **Runner:** a workspace whose member has no gateway (or memory) directory is refused `409 mount_source_missing` and the runner log names the setting; the member is told to ask the operator.
+
 ## Upgrading from `0.1.0-alpha.17` (Step 4f, slice 2: secrets)
 
 Not released and not run on a host: this is the build of the second slice of Step 4f, with the contract at [step-4f.md](../docs/expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) and the guide at [scheduled jobs](../docs/scheduled-jobs.md#secrets). It adds signer-held secrets that a member sets for an installation and a job is given once per lease.

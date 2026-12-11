@@ -108,14 +108,14 @@ Left out, with the reason:
 
 ## On the host
 
-**Run on a node at `0.1.0-alpha.13`: SJ35 to SJ37 pass, SJ39 passes without its clock step, SJ38 is not run** ([host run](../evidence/step-4/step-4f-slice-1-host-run.md)).
+**Run on a node at `0.1.0-alpha.13`: SJ35 to SJ37 pass, SJ39 passes without its clock step; SJ38 passed at `0.1.0-alpha.17`** ([host run](../evidence/step-4/step-4f-slice-1-host-run.md)).
 
 | # | Expectation | Checked by |
 |---|---|---|
 | SJ35 | A running `0.1.0-alpha.12` node holding a scheduled interval installation is upgraded: it migrates, and that installation keeps running its periods. | host: passed, [host run](../evidence/step-4/step-4f-slice-1-host-run.md) |
 | SJ36 | Two members each install the report application at `*/5 * * * *`. Over an hour each has 12 jobs at five-minute marks and none overlaps. The delay from `scheduled_for` to `lease.started` and the audit rows written are recorded; no figure is assumed. | host: passed, [host run](../evidence/step-4/step-4f-slice-1-host-run.md) |
 | SJ37 | The controller is stopped across three occurrences and started: each installation runs once, for the latest, with one `schedule.missed`. | host: passed, [host run](../evidence/step-4/step-4f-slice-1-host-run.md) |
-| SJ38 | Three members hold jobs that pause (the report application's test mode) with `runner.max_concurrent_jobs` 2: no member holds both slots while another waits. | host: not run |
+| SJ38 | Three members hold jobs that pause (the report application's test mode) with `runner.max_concurrent_jobs` 2: no member holds both slots while another waits. | host: passed at alpha.17 with a per-tenant limit of 2, [host run](../evidence/step-4/step-4f-slice-1-host-run.md#alpha17-sj38) |
 | SJ39 | A member is suspended across two occurrences and resumed; the host clock is set back ten minutes: one catch-up run, nothing reruns. | host: suspension passed, clock not set back, [host run](../evidence/step-4/step-4f-slice-1-host-run.md) |
 
 ## Where this differs from the design

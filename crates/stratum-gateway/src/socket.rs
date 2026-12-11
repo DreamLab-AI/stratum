@@ -31,9 +31,6 @@ pub enum SocketError {
     /// Something other than a socket is where a socket must go.
     #[error("{0} exists and is not a socket; refusing to replace it")]
     NotASocket(PathBuf),
-    /// A live process already listens on the socket.
-    #[error("{0} is already served by another process")]
-    AlreadyServing(PathBuf),
     /// The socket could not be given to `socket_owner`.
     #[error("cannot give {path} to uid {uid}: {source} (needs root or CAP_CHOWN)")]
     Chown {
@@ -59,7 +56,7 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> SocketError {
     move |source| SocketError::Io { path, source }
 }
 
-/// Binds sockets for one run.
+/// Binds sockets for one run. Its caller holds the instance lock.
 #[derive(Debug)]
 pub(crate) struct Binder {
     staging: PathBuf,
@@ -132,7 +129,7 @@ impl Binder {
 /// A directory the gateway keeps sockets in: real, owned by root or the
 /// gateway's user, writable by its owner alone. Created 0755 if absent, so
 /// the workspace's user can reach the socket inside.
-fn prepare_dir(dir: &Path) -> Result<(), SocketError> {
+pub(crate) fn prepare_dir(dir: &Path) -> Result<(), SocketError> {
     let refuse = |reason| SocketError::Directory {
         path: dir.to_owned(),
         reason,
@@ -154,16 +151,15 @@ fn prepare_dir(dir: &Path) -> Result<(), SocketError> {
     }
 }
 
-/// Removes a socket left by an earlier run. Refuses to touch anything else,
-/// or a socket something still answers on.
+/// Removes a socket left by an earlier run. Refuses to touch anything else.
+///
+/// Called only with the instance lock held, so no other gateway can be
+/// serving the socket and whatever socket is found is stale. It is not
+/// probed by connecting: a process without the right to connect would take a
+/// live socket for a dead one.
 fn remove_stale(path: &Path) -> Result<(), SocketError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                return Err(SocketError::AlreadyServing(path.to_owned()));
-            }
-            fs::remove_file(path).map_err(io_error(path))
-        }
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path).map_err(io_error(path)),
         Ok(_) => Err(SocketError::NotASocket(path.to_owned())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(io_error(path)(source)),

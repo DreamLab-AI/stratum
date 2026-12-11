@@ -22,7 +22,7 @@ use stratum_work_wire::runner::{
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::backend::{
-    ContainerId, ContainerSpec, ExecSpec, ListedWorker, PtySession, RuntimeBackend,
+    BackendError, ContainerId, ContainerSpec, ExecSpec, ListedWorker, PtySession, RuntimeBackend,
 };
 use crate::cgroup::CgroupReader;
 use crate::profile::{
@@ -408,11 +408,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             }
         }
 
-        let handle = self.backend.create(&spec).await?;
-        if let Err(err) = self.backend.start(&handle.id).await {
-            let _ = self.backend.remove(&handle.id).await;
-            return Err(err.into());
-        }
+        let handle = self.create_and_start(&request.owner, &spec).await?;
         let projects: Vec<String> = self
             .project_mounts
             .entries()
@@ -458,6 +454,70 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             &sockets,
             &self.workspace_extras.sizing,
         )
+    }
+
+    /// Creates and starts a worker; a worker whose start fails is removed.
+    async fn create_and_start(
+        &self,
+        owner: &DidNostr,
+        spec: &ContainerSpec,
+    ) -> Result<crate::backend::ContainerHandle, Refusal> {
+        let handle = match self.backend.create(spec).await {
+            Ok(handle) => handle,
+            Err(BackendError::MountSourceMissing { host_path }) => {
+                return Err(self.missing_mount_refusal(owner, &host_path));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if let Err(err) = self.backend.start(&handle.id).await {
+            let _ = self.backend.remove(&handle.id).await;
+            return Err(err.into());
+        }
+        Ok(handle)
+    }
+
+    /// The refusal for a create the daemon refused because `source`, one of
+    /// the worker's own bind sources, is not on the host. The worker is not
+    /// made without the mount: a worker that lacks a mount differs from the
+    /// spec every later ensure computes, so it would be removed and made again
+    /// on each attach, and one made later would never gain the mount. The
+    /// cause is logged here; the member is told which service lacks them.
+    fn missing_mount_refusal(&self, owner: &DidNostr, source: &str) -> Refusal {
+        let is_dir_of = |dir: &Option<String>, file: &str| {
+            dir.as_deref().is_some_and(|dir| {
+                owner_socket(dir, owner, file)
+                    .rsplit_once('/')
+                    .is_some_and(|(parent, _)| parent == source)
+            })
+        };
+        let (field, message) = if is_dir_of(&self.workspace_gateway_dir, "gateway.sock") {
+            (
+                "workspace_gateway_dir",
+                "the node's model gateway has no socket directory for this member; ask the operator",
+            )
+        } else if is_dir_of(&self.workspace_memory_dir, "memory.sock") {
+            (
+                "workspace_memory_dir",
+                "the node's shared memory has no directory for this member; ask the operator",
+            )
+        } else {
+            (
+                "mount",
+                "a host directory the node mounts for this workspace does not exist; ask the operator",
+            )
+        };
+        tracing::warn!(
+            owner = %owner.to_hex(),
+            setting = field,
+            host_path = source,
+            "workspace worker not created: the host directory to mount does not exist"
+        );
+        Refusal {
+            status: 409,
+            code: stratum_work_wire::runner::codes::MOUNT_SOURCE_MISSING,
+            message,
+            field: Some(field),
+        }
     }
 
     /// The host-prepared mounts and `/etc/hosts` entries for one owner's

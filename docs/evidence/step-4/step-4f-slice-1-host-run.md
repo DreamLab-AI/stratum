@@ -33,3 +33,9 @@ Two nodes were upgraded in place from `0.1.0-alpha.12` to `0.1.0-alpha.13`, and 
 - SJ38 (three members, two job slots) and the clock half of SJ39 are checked only by the automated tests.
 - Node B ran no scheduled job.
 - The hour had three installations and two-second jobs. It says nothing about a node at its limits.
+
+## SJ38 at `0.1.0-alpha.17` {#alpha17-sj38}
+
+Run on a third node (**node C**, 11 December 2026) at `0.1.0-alpha.17`, with the report application in its test mode (jobs pause until released). Three installations held jobs: one member with two installations and two other members with one each. The per-tenant limit was raised to 2 for the case, so that holding both slots was possible, and both limits were restored afterwards. `runner.max_concurrent_jobs` was 4 and was set to 2 for the case; the run restored both limits.
+
+Order: the first member's first job and the second member's job took both slots; the first member's second job and the third member's job queued behind them; releasing the second member's job freed one slot. The third member's job (no job running) was claimed before the first member's second job (one already running). A sampler of the store over the run took 100 samples, at most 2 running, **no sample with a member holding both slots while another waited**. **SJ38 passes.** The clock half of SJ39 was not run, so the item stays open.

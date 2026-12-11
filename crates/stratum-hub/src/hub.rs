@@ -79,8 +79,8 @@ impl Hub {
         let state_dir = proc::state_dir(std::env::var("STATE_DIRECTORY").ok().as_deref());
         match bind_all(config, state_dir.as_deref(), &mut binder, &mut sockets) {
             Ok(bound) => {
-                binder.finish();
-                Ok(run(config, state_dir.as_deref(), bound, sockets))
+                let lock = binder.finish();
+                Ok(run(config, state_dir.as_deref(), bound, sockets, lock))
             }
             Err(error) => {
                 for path in &sockets {
@@ -141,6 +141,7 @@ fn run(
     state_dir: Option<&Path>,
     bound: Bound,
     sockets: Vec<PathBuf>,
+    lock: crate::socket::InstanceLock,
 ) -> HubHandle {
     let (stop, shutdown) = watch::channel(false);
     let mut tasks = Vec::new();
@@ -194,6 +195,7 @@ fn run(
         per_connection,
         sockets,
         grace: config.limits.stop_grace(),
+        _lock: lock,
     }
 }
 
@@ -207,6 +209,8 @@ pub struct HubHandle {
     per_connection: Vec<Arc<PerConnection>>,
     sockets: Vec<PathBuf>,
     grace: Duration,
+    // Held for the hub's life; released when the handle is dropped.
+    _lock: crate::socket::InstanceLock,
 }
 
 impl HubHandle {
