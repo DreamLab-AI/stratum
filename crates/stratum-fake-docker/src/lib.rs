@@ -59,6 +59,7 @@
 //! |---|---|---|
 //! | `/run/stratum` | `--lease-dir <source>` | the job finds its lease socket at `<source>/pod.sock` |
 //! | `/workspace` | `--workspace-dir <source>` | a job, or `stratum-runner wipe-slot` and `check-slot`, acts on the slot's directory |
+//! | `/run/stratum-egress` | `--egress-dir <source>` | the job finds its egress socket at `<source>/egress.sock` (Step 4f, slice 3) |
 //! | `/run/stratum-wipe/report.json` | `--report <source>` | `wipe-slot` and `check-slot` write the report file the runner made |
 //! | `/run/stratum-wipe/member/auth`, `…/cache`, `…/member-skills` | `--auth-dir <source>`, `--cache-dir <source>`, `--member-skills-dir <source>` | `wipe-slot` and `check-slot` act on the slot's member directories the runner named in `Cmd` with `--member-dirs` |
 //!

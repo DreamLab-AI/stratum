@@ -67,6 +67,27 @@ pub fn secret(client: &LeaseClient, name: &str) -> Value {
     }
 }
 
+/// Opens one tunnel to `host:port` through the egress socket in
+/// `egress_dir` and reports the answer: `200` (the tunnel is closed at
+/// once), or the service's status and reason, or the error. Never a byte of
+/// a tunnel.
+pub fn egress(egress_dir: &std::path::Path, host: &str, port: u16) -> Value {
+    let socket =
+        egress_dir.join(stratum_node_sdk::stratum_work_wire::egress::LEASE_EGRESS_SOCKET_NAME);
+    match stratum_node_sdk::egress::connect(&socket, host, port, Duration::from_secs(20)) {
+        Ok(tunnel) => {
+            drop(tunnel);
+            json!({ "probe": "egress", "host": host, "port": port, "status": 200 })
+        }
+        Err(stratum_node_sdk::egress::EgressError::Refused { status, reason }) => {
+            json!({ "probe": "egress", "host": host, "port": port, "status": status, "reason": reason })
+        }
+        Err(err) => {
+            json!({ "probe": "egress", "host": host, "port": port, "error": err.to_string() })
+        }
+    }
+}
+
 /// The container the probe may only read (`Read`; `GET`, `HEAD`).
 pub const READ_CONTAINER: &str = "reports-input/";
 /// The container the probe may read and write (`Read`, `Write`; `GET`,

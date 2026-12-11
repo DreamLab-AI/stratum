@@ -403,6 +403,23 @@ impl ErrorCode {
         status: 409,
     };
 
+    /// `terms_changed`, 409: a consent's egress terms are not the ones the
+    /// node computes now, or are missing where the installation has egress.
+    /// Nothing was committed; the member reads the terms again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::ErrorCode;
+    ///
+    /// assert_eq!(ErrorCode::TERMS_CHANGED.as_str(), "terms_changed");
+    /// assert_eq!(ErrorCode::TERMS_CHANGED.status(), 409);
+    /// ```
+    pub const TERMS_CHANGED: Self = Self {
+        code: "terms_changed",
+        status: 409,
+    };
+
     /// Every code this type defines.
     ///
     /// # Examples
@@ -412,7 +429,7 @@ impl ErrorCode {
     ///
     /// assert!(ErrorCode::ALL.iter().all(|c| ErrorCode::from_code(c.as_str()) == Some(*c)));
     /// ```
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::SUSPENDED,
         Self::ARCHIVE_REQUIRED,
         Self::POD_DATA_PRESENT,
@@ -444,6 +461,7 @@ impl ErrorCode {
         Self::SCHEDULE_FIXED,
         Self::MEMBER_LIMIT,
         Self::SECRET_UNDECLARED,
+        Self::TERMS_CHANGED,
         Self::SECRET_INVALID,
         Self::SECRET_STALE,
     ];

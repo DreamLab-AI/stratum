@@ -174,12 +174,12 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
     let audit_before = audit_rows(&fx.path);
 
     let store = Store::open(&fx.path).expect("migrate the alpha.12 file");
-    // Slice 2 adds schema 8; an alpha.12 file is taken through both in the
-    // one transaction, and the one record names where it started and where
-    // it ended.
-    assert_eq!(DB_SCHEMA_VERSION, 8, "schema 8");
-    assert_eq!(store.schema_version(), 8, "current schema");
-    assert_eq!(schema_version(&fx.path), 8, "stored version");
+    // Slice 2 adds schema 8 and slice 3 schema 9; an alpha.12 file is taken
+    // through all of them in the one transaction, and the one record names
+    // where it started and where it ended.
+    assert_eq!(DB_SCHEMA_VERSION, 9, "schema 9");
+    assert_eq!(store.schema_version(), 9, "current schema");
+    assert_eq!(schema_version(&fx.path), 9, "stored version");
 
     // One `store.migrated` record, appended to an unchanged chain.
     let audit_after = audit_rows(&fx.path);
@@ -203,7 +203,7 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
     assert_eq!(migrated.len(), 1, "one store.migrated record");
     assert_eq!(migrated[0].actor(), Actor::System, "actor");
     assert_eq!(migrated[0].detail()["from"], "6", "from");
-    assert_eq!(migrated[0].detail()["to"], "8", "to");
+    assert_eq!(migrated[0].detail()["to"], "9", "to");
     let after_tail = store
         .verify_audit()
         .expect("chain valid after the migration");
@@ -296,8 +296,11 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
             "no application.{column}"
         );
     }
+    // Slice 3's tables (schema 9) are there too, and the design's columns
+    // on `application` are still absent: egress approval lives in its own
+    // table.
     for table in ["egress_usage", "egress_day"] {
-        assert!(!has_object(&fx.path, "table", table), "no table {table}");
+        assert!(has_object(&fx.path, "table", table), "table {table}");
     }
     // Slice 2's table is there, and empty.
     assert!(
@@ -490,6 +493,14 @@ fn sj29_a_populated_alpha_12_store_keeps_every_row_of_every_table() {
     let mut expected_tables: Vec<String> = before.iter().map(|(name, _, _)| name.clone()).collect();
     expected_tables.push("installation_secret".to_owned());
     expected_tables.push("secret_release".to_owned());
+    for table in [
+        "application_egress",
+        "installation_egress",
+        "egress_usage",
+        "egress_day",
+    ] {
+        expected_tables.push(table.to_owned());
+    }
     expected_tables.sort();
     let mut found_tables: Vec<String> = tables(&fx.path)
         .iter()

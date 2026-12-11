@@ -13,6 +13,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use stratum_node_sdk::client::{socket_in, LeaseClient, DEFAULT_LEASE_DIR};
+
+/// Where a job finds its egress socket's directory.
+const DEFAULT_EGRESS_DIR: &str = "/run/stratum-egress";
 use stratum_node_sdk::env::JobEnvironment;
 use stratum_node_sdk::http::{Method, Request};
 use stratum_report::probe::{
@@ -30,6 +33,10 @@ struct Cli {
     /// In a plan, a step that names one uses its own.
     #[arg(long, global = true, value_name = "DIR")]
     workspace_dir: Option<PathBuf>,
+    /// The directory holding the lease's egress socket `egress.sock`
+    /// (Step 4f, slice 3).
+    #[arg(long, global = true, default_value = DEFAULT_EGRESS_DIR)]
+    egress_dir: PathBuf,
     #[command(subcommand)]
     probe: Option<Probe>,
 }
@@ -123,6 +130,17 @@ enum Probe {
         #[arg(long)]
         name: String,
     },
+    /// Open one tunnel through the lease's egress socket and say what the
+    /// service answered: the status and, for a refusal, its reason. A 200
+    /// is closed at once.
+    Egress {
+        /// The destination host.
+        #[arg(long)]
+        host: String,
+        /// The destination port.
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+    },
     /// Wait, so that a test can act on the node while the job is running
     /// (it prints that it waited, nothing else).
     Pause {
@@ -193,6 +211,7 @@ fn run(
     probe: &Probe,
     lease_dir: &Path,
     workspace_dir: &Path,
+    egress_dir: &Path,
 ) -> Result<(Value, Option<u8>), Value> {
     let mut stdout = std::io::stdout();
     let outcome = match probe {
@@ -233,6 +252,7 @@ fn run(
             json!({ "probe": "refusals", "cases": cases })
         }
         Probe::Secret { name } => probe::secret(&client(lease_dir)?, name),
+        Probe::Egress { host, port } => probe::egress(egress_dir, host, *port),
         Probe::Pause { millis } => {
             std::thread::sleep(std::time::Duration::from_millis(*millis));
             json!({ "probe": "pause", "millis": millis })
@@ -275,7 +295,7 @@ fn run(
 /// argument lists (`[["net"], ["refusal", "acl"]]`), run each in turn,
 /// print its outcome and write it to `probe/<installation>-<period>-<n>.json`.
 /// A `workspace-*` step acts on `workspace_dir` unless it names its own.
-fn plan(lease_dir: &Path, workspace_dir: &Path) -> ExitCode {
+fn plan(lease_dir: &Path, workspace_dir: &Path, egress_dir: &Path) -> ExitCode {
     let client = match client(lease_dir) {
         Ok(client) => client,
         Err(line) => {
@@ -328,7 +348,7 @@ fn plan(lease_dir: &Path, workspace_dir: &Path) -> ExitCode {
             }
         };
         let step_dir = step_dir.as_deref().unwrap_or(workspace_dir);
-        let (outcome, exit) = match run(&parsed, lease_dir, step_dir) {
+        let (outcome, exit) = match run(&parsed, lease_dir, step_dir, egress_dir) {
             Ok(done) => done,
             Err(line) => (line, None),
         };
@@ -359,9 +379,9 @@ fn main() -> ExitCode {
         .workspace_dir
         .unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE_DIR));
     let Some(probe) = cli.probe else {
-        return plan(&cli.lease_dir, &workspace_dir);
+        return plan(&cli.lease_dir, &workspace_dir, &cli.egress_dir);
     };
-    match run(&probe, &cli.lease_dir, &workspace_dir) {
+    match run(&probe, &cli.lease_dir, &workspace_dir, &cli.egress_dir) {
         Ok((outcome, exit)) => {
             out(&outcome);
             exit.map_or(ExitCode::SUCCESS, ExitCode::from)

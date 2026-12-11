@@ -54,6 +54,7 @@
 //! | Place | Content |
 //! |---|---|
 //! | `<proxy-socket-dir>/proxy.sock` | Mode `0600`, alone in its directory, which must be apart from the run, control and state directories. Serves only the proxy's routes (`GET /internal/v1/leases`, `POST /internal/v1/results`); every other path is 404. |
+//! | `<egress-socket-dir>/egress.sock` | Step 4f, slice 3, only with `--egress-socket-dir` (or `STRATUM_EGRESS_SOCKET_DIR`), which needs the runner and proxy flags. Mode `0600`, alone in its own directory, which must be apart from the run, control and state directories **and from the proxy's**. Serves only the egress service's one route (`POST /internal/v1/egress`); every other path is 404. Without it the node offers no egress. |
 //! | `<runner-socket>` | The runner's socket, made by the runner. The controller is its only client; an unreachable runner never refuses the start and is never evidence that work stopped. |
 //!
 //! The administrator's application and installation routes are on the
@@ -345,6 +346,7 @@ mod configs;
 mod control;
 mod convert;
 mod directory;
+mod egress;
 mod federation;
 mod fsutil;
 mod keysync;

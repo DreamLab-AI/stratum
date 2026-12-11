@@ -239,3 +239,85 @@ No record carries a value, a ciphertext or any part of one.
 - The released value is cleared in the signer, the proxy and the client; the signer client's raw response buffer (the value in base64) is not cleared.
 - A key the signer's keystore lists as damaged keeps its secrets at start; a directory with no key behind it is removed.
 - Nothing here runs on a host. The `secrets` volume's ownership, an in-place restore, a real job in a real container reading a secret, and the largest value through the real tunnel are open cases (SJ70 to SJ72).
+
+## Approved egress
+
+**Status: built, not released, not run on a host.** This is the third slice of [Step 4f](design/roadmap.md); the contract is [step-4f.md](expectations/step-4f.md#step-4f-slice-3-approved-egress-for-jobs) (SJ80 to SJ118). A job has no network. With egress it has one more socket, and through it can open a tunnel to **named destinations** and to nothing else. This slice has the **external** class only (names on the internet): the LAN class, wildcards and time zones are slice 4, and a manifest that names `egress.lan` is refused.
+
+### The one thing to read first
+
+**A job that can reach a destination can send there whatever it can read, the secrets you set for it included.** Egress is a permission you give the application, not a filter on what it sends. Four things must all agree before a job can reach a destination: the application's manifest declares it, the administrator approved the application's external list, the node has egress switched on, and **you consented to it**. No one of them widens what another allows. What you consent to is what the node enforces for your installation; an approval the administrator gives later does not add to it (and one the administrator withdraws takes it away at once).
+
+**A destination is a name, not a place.** Whoever publishes the name decides where it points at each connection (any public address, including the node operator's own), and a shared host or content network may serve other content under the same name; the service never sees inside TLS. The list limits the names a job can ask for, not what answers to them. And a change to the list (the administrator withdrawing an approval, say) reaches connections already open within a few seconds normally, but **up to 300 seconds** if the node's controller has stopped answering the service. The words you are shown at consent say this, and the terms hash covers them.
+
+**What this does not defend.** The node's controller writes the list the egress service enforces for each job, so **a compromised controller can allow any destination for a lease**. The node's operator reads the traffic's metadata (hosts, bytes) and a running job's memory. Stratum states this at consent and does not prevent it.
+
+### For an application's author
+
+Declare the destinations in the manifest: at most eight exact names and ports, and optionally a ceiling on the bytes of one run:
+
+```json
+"egress": {
+  "external": [
+    {"host": "api.example.org", "port": 443},
+    {"host": "files.example.org", "port": 8443}
+  ],
+  "max_bytes": 10485760
+}
+```
+
+A host is a lower-case DNS name of at least two labels. **No wildcard, no IP literal, no port range.** Declaring a destination grants nothing. A manifest that declares `egress.lan` is refused.
+
+The job opens a tunnel on its egress socket, read-only in its container at `/run/stratum-egress/egress.sock`, which speaks HTTP `CONNECT` and nothing else. With the SDK:
+
+```rust
+let tunnel = client.egress_connect("api.example.org", 443)?; // a plain byte stream
+// speak TLS over it with your own trust roots: the service never terminates TLS
+```
+
+The socket takes no lease secret. A refusal comes back as a status and a reason: 403 `not_listed` (not exactly a listed name and port, or an IP literal), 403 `address_class` (the name answered with an address that is not public: **one** such address refuses the whole answer, whatever else it holds), 403 `byte_cap`, 403 `lease_expired`, 403 `stale_view`, 429 `rate` (more than 30 `CONNECT` in a minute) or `lease_tunnels` (more than four open at once), 503 `node_tunnels` (thirty-two on the node), 502 `resolve` or `connect`. A tunnel is closed after 60 seconds with no byte either way, at the lease's deadline, when the byte cap is reached, and when the lease or the destination leaves the node's list. Redirects are the job's: each is a new `CONNECT`, checked like any other.
+
+### For a member
+
+```sh
+stratum app install 0123456789abcdef0123456789abcdef --origin https://stratum.example --connect 127.0.0.1:7461
+stratum app egress  <installation> --origin https://stratum.example --connect 127.0.0.1:7461
+```
+
+If the application has egress the administrator approved and the node offers, `install` prints the destinations, the secret names it may be given, the sentence above and a hash of all of it. **The client recomputes that hash from the destinations it printed and sends its own**; it refuses (exit 67, nothing written) if the node's hash is not the hash of the terms it sent, if the node offers a destination the manifest does not declare, or if the secret names are not the manifest's. The node recomputes the terms again when your consent arrives and answers `terms_changed` (exit 67, the ACLs removed) if they differ, for instance because the administrator changed the approval in between: run `install` again. **Only the hash is sent, never a list of destinations**, and what the node stores as your consent is its own computation.
+
+`app egress` shows what you consented to, what a job of the installation may reach now, and the bytes carried today of your day's limit. It exits **68** when you consented to destinations and none is in force now (the node's switch is off, the approval was withdrawn). For an installation still waiting for consent it shows what the node would offer now.
+
+### For the administrator
+
+- **Switch it on in three places**, all off by default: `egress.external_enabled = true` in `stratum.toml`; the egress service running (the overlay below); and the application's approval, `stratum application add <manifest> --approve-egress external`, or later `stratum application egress <application> --external on|off`. The three limits: `limits.egress_bytes_per_lease` (default 256 MiB, both directions and every tunnel of one run together, and the smaller of it and the manifest's `max_bytes`), `limits.egress_bytes_per_tenant_day` (default 1 GiB, a UTC day, counted from the service's reports; a run already going can carry past it by what one poll interval allows), and nothing else. None of the three can be set by a guided-setup plan.
+- **Approving is approving the whole list** the manifest declares, for every member who then consents. `application list` shows `external egress on|off` for an application that declares one.
+- **Deploy** the overlays, [the deployment notes](../deploy/README.md) say how: `deploy/compose.egress.yml` adds the one service with a route out (`egress-jobs`, on `egress-out`), the controller's egress socket directory, and the egress bridge; `deploy/tenant-compose.egress.yml` tells the runner where the bridge is and mounts it into the runner, which makes each lease's directory there. Without the overlay the node offers no egress, whatever `egress.external_enabled` says.
+- **What the audit log holds**:
+
+| Record | When |
+|---|---|
+| `application.egress_changed` | The administrator changed an application's approval (`from`, `to`) |
+| `installation.egress_consented` | A consent was recorded with egress: the destinations and secret names the node computed, and the hash |
+| `egress.used` | Once per lease and destination, when the lease has ended: tunnels and bytes each way. Never a byte of content, and no record per tunnel |
+| `egress.refused` | Once per lease, destination and reason, when the lease has ended; refusals past the eighth distinct destination are counted together as `other` |
+
+### What is and is not defended
+
+| Adversary | Defended | Not defended |
+|---|---|---|
+| A malicious application | Reaches only the exact destinations all four agree on; no DNS query is made for a name that is not listed; no loopback, private, link-local (the metadata range included), multicast or other non-public address is ever connected to; at most four tunnels, 30 `CONNECT` a minute, 60 s idle, the byte cap and the lease's deadline, all enforced by the egress service and not by the job | Sending what it can read, secrets included, to a listed destination; abusing a listed destination that hosts other parties' content (the service never sees inside TLS, so approving a host on a shared front end approves whatever that front end routes for the client); timing and volume as a channel |
+| A malicious member | Cannot widen a destination list (it comes from the manifest and the administrator; they only consent); cannot set or read another member's egress; is held to their day's limit | Using their approved applications to the limits |
+| The egress service, compromised | Holds no key, no lease secret and no secret value; cannot reach the store or the signer; **cannot choose what a job mounts**: the runner makes each lease's directory of the egress bridge and checks it through a descriptor, and the bridge root is not writable by the service, so it can place `egress.sock` in a directory that is there and nothing else (a link it puts there is a link inside the job's own mount); the store takes only growth in what it reports, for a lease of an installation that consented, bounds the rows and drops a row whose counter is beyond 2^40 | It is the enforcement point: it can connect anywhere its network reaches, misreport usage (including that of other leases of a member who consented), and **take every job's egress away** (it can refuse everything). The directory permissions that keep it out of the bridge root are a host step, not run (SJ115) |
+| The controller, compromised | Cannot read a secret value, cannot reach a lease socket | **It writes the egress view, so it can allow any destination for a lease**, and it can record a consent it computed itself |
+| The operator | Nothing | Root reads traffic metadata and a job's memory |
+
+### Limits
+
+- **External only.** No LAN class, no wildcards, no time zones, no per-destination approval (the administrator approves the whole list), and no re-consent when an approval widens: an installation consented earlier keeps what it consented to, and a member who wants a wider list installs again.
+- **Nothing here has run on a host.** The service refuses every address that is not public, so a tunnel to a listener on the same machine cannot be made; the automated tests of a tunnel use an injected resolver and connector, and the end-to-end tests prove the consent, the view, the mount, the wait and the refusals, not a byte to a real destination (SJ115 to SJ118).
+- **A change reaches the service within a second, and a job's open tunnels close at its next poll**: the controller does not wait for the service to confirm. If the service cannot reach the controller, then once its last answer is 300 seconds old it **closes every open tunnel** and refuses every `CONNECT`.
+- **The byte cap is checked per chunk** as it is copied, so a run cannot carry more than its cap; **the day's limit is counted from reports once a second**, so a run already going can carry past it by what one poll interval allows, and several runs of one member at once can each take what remains. A service that restarts is told what the controller already counted for each lease, so a run's own cap holds across the restart; **the day's total undercounts across it**, because the store keeps the larger figure and the restarted service starts again from zero.
+- **A launch waits for the egress service**: with the overlay but no running service, a job with approved egress is given no container and its lease expires; a job without egress is not delayed.
+- **The destination, not the content, is the control**: the service never sees a path, a header or the server name inside the handshake.
+- **Existing runners refuse the new create.** A runner older than this slice answers a create that carries egress with 400 (it does not know the member): upgrade the runner before the controller.

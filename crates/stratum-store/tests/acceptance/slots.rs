@@ -195,6 +195,7 @@ impl Node {
             &consent_for(&grants),
             slots,
             combine,
+            |_| stratum_store::EgressOffer::none(),
             ok,
         )
     }
@@ -472,6 +473,7 @@ fn e3b_28_two_owners_consenting_at_once_never_share_a_slot() {
                         &consent_for(&grants),
                         &["slot0", "slot1"],
                         combine,
+                        |_| stratum_store::EgressOffer::none(),
                         ok,
                     );
                     (owner, installation, outcome)
@@ -640,6 +642,7 @@ fn e3b_28_consent_with_no_free_slot_is_workspace_unavailable_and_commits_nothing
                 &consent_for(&grants),
                 &["slot0", "slot1"],
                 combine,
+                |_| stratum_store::EgressOffer::none(),
                 ok,
             )
             .expect("consent"),
@@ -660,6 +663,7 @@ fn e3b_28_consent_with_no_free_slot_is_workspace_unavailable_and_commits_nothing
             &consent_for(&grants),
             &["slot0", "slot1"],
             combine,
+            |_| stratum_store::EgressOffer::none(),
             |_| unreachable!("a resend does not execute"),
         )
         .expect("resend");

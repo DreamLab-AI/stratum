@@ -32,6 +32,7 @@ pub struct Args {
     /// image runs `<binary>` with the `arg=` values (or the create's `Cmd`),
     /// then `--lease-dir <source>` when a bind mount targets `/run/stratum`,
     /// `--workspace-dir <source>` when one targets `/workspace`,
+    /// `--egress-dir <source>` when one targets `/run/stratum-egress`,
     /// `--report <source>` when one targets `/run/stratum-wipe/report.json`,
     /// and `--auth-dir`, `--cache-dir` or `--member-skills-dir <source>` when
     /// one targets that directory under `/run/stratum-wipe/member/`.

@@ -25,7 +25,7 @@ use crate::installation::{
     bound_installation, fetch_installation, installation_detail, require_owner, InstallationState,
 };
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP8_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
 
 /// What the store records of one secret.
@@ -201,7 +201,7 @@ impl Store {
         &self,
         installation: &str,
     ) -> Result<Vec<SecretRecord>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP8_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(&format!(
@@ -375,7 +375,7 @@ impl Store {
     where
         F: FnOnce(&str) -> bool,
     {
-        if !is_valid_secret_name(name) || self.schema < DB_SCHEMA_VERSION {
+        if !is_valid_secret_name(name) || self.schema < STEP8_SCHEMA_VERSION {
             return Err(SecretReleaseError::NotDeclared);
         }
         let tx = self.write()?;
@@ -443,7 +443,7 @@ impl Store {
         now: UnixTime,
     ) -> Result<SecretsReconciled, DatabaseError> {
         let mut out = SecretsReconciled::default();
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP8_SCHEMA_VERSION {
             return Ok(out);
         }
         let tx = self.write()?;

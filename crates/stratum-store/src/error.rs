@@ -679,6 +679,11 @@ pub enum InstallationError {
     /// The consent names another grant than the one the node offered.
     #[error("consent does not name the offered grant")]
     GrantMismatch,
+    /// The egress terms the member presented are missing or are not the
+    /// ones the node computes now (`terms_changed`, 409). Nothing was
+    /// committed.
+    #[error("the egress terms are not the ones the node computes")]
+    TermsChanged,
     /// A cleanup report names a container the installation does not grant.
     #[error("installation grants no container {path}")]
     UnknownContainer {

@@ -103,6 +103,11 @@ pub enum CliError {
     /// `secret_invalid` or `secret_stale`. Nothing was stored.
     #[error("refused: {0}")]
     SecretRefused(String),
+    /// The egress terms cannot be consented to: the client's own check of
+    /// what the node offered failed, or the node answered `terms_changed`.
+    /// Nothing was consented.
+    #[error("refused: {0}")]
+    TermsChanged(String),
     /// A preview reported validation errors, so nothing was sent to apply.
     #[error("the previewed configuration is invalid")]
     InvalidPreview {
@@ -195,6 +200,7 @@ impl CliError {
             Self::Server { code, .. } => exit::for_server_code(code),
             Self::Refused(_) => exit::REFUSED,
             Self::SecretRefused(_) => exit::SECRET_REFUSED,
+            Self::TermsChanged(_) => exit::TERMS_CHANGED,
             Self::InvalidPreview { .. } => exit::INVALID,
             Self::NotConfirmed => exit::NOT_CONFIRMED,
             Self::TimedOut(_) => exit::TIMED_OUT,
@@ -226,6 +232,7 @@ impl CliError {
             Self::Server { code, .. } => code,
             Self::Refused(_) => "refused",
             Self::SecretRefused(_) => "secret_refused",
+            Self::TermsChanged(_) => "terms_changed",
             Self::InvalidPreview { .. } => "invalid",
             Self::NotConfirmed => "not_confirmed",
             Self::TimedOut(_) => "timed_out",
@@ -408,7 +415,7 @@ fn server_hint(code: &str) -> Option<&'static str> {
                  same --operation-id (or `stratum app list`) to finish it; after a consent the \
                  node keeps trying, and `stratum app show` reports when it is active"
             }
-            _ => return schedule_hint(code).or_else(|| secret_hint(code)),
+            _ => return step_4f_hint(code),
         }
     };
     Some(hint)
@@ -430,6 +437,27 @@ fn secret_hint(code: &str) -> Option<&'static str> {
         "secret_stale" => Some(
             "a request signed later than this one is already stored for the secret, so this \
              one was not applied: set it again to replace what is stored",
+        ),
+        _ => None,
+    }
+}
+
+/// The advice for the server error codes of Step 4f: schedules, secrets and
+/// approved egress.
+fn step_4f_hint(code: &str) -> Option<&'static str> {
+    schedule_hint(code)
+        .or_else(|| secret_hint(code))
+        .or_else(|| egress_hint(code))
+}
+
+/// The advice for the server error code of Step 4f, slice 3 (approved
+/// egress), or `None`.
+fn egress_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "terms_changed" => Some(
+            "the egress terms are not the ones you were shown, or the consent carried none: \
+             nothing was consented. `stratum app egress <installation>` shows the terms the node \
+             offers now; run install again to read and agree to them",
         ),
         _ => None,
     }

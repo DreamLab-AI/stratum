@@ -129,6 +129,7 @@
 //! ```
 
 mod admission;
+mod app_egress;
 mod app_secrets;
 mod calendar;
 mod claim;
@@ -158,6 +159,12 @@ pub use admission::{
     admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, CheckAdmissionError,
     DirectoryMemberState, MemberState, ParseAdmissionError, ParseMemberStateError,
     ADMISSION_CLAIM_PURPOSE, ADMISSION_NOTICE_V1,
+};
+pub use app_egress::{
+    egress_in_force, egress_offered, is_valid_egress_host, ApplicationEgressRequest,
+    ApplicationEgressResponse, EgressApproval, EgressDestination, EgressDestinationError,
+    EgressTerms, InstallationEgressView, ManifestEgress, OfferedEgress, EGRESS_STATEMENT,
+    MAX_EGRESS_DESTINATIONS, MAX_EGRESS_HOST_LEN,
 };
 pub use app_secrets::{
     is_valid_secret_name, verify_secret_recipient, DeleteSecretRequest, ManifestSecret,

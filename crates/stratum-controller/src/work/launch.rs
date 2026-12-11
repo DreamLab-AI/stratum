@@ -102,6 +102,10 @@ pub(crate) struct Launch {
     pub(crate) workspace: Option<WorkspaceMount>,
     /// The lease deadline: claim time + timeout.
     pub(crate) deadline: UnixTime,
+    /// Whether the job has approved egress (Step 4f, slice 3): the launch
+    /// then waits for the egress service to hold the lease, and the create
+    /// asks the runner for the egress mount.
+    pub(crate) egress: bool,
 }
 
 impl fmt::Debug for Launch {
@@ -147,6 +151,18 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
     let lease = launch.lease;
     if !wait_held(app, &launch).await {
         return Ended::GaveUp;
+    }
+    if launch.egress {
+        // The runner makes the lease's directory of the egress bridge, so
+        // that the service, which cannot, has somewhere to bind its socket;
+        // then the launch waits for the service to say it did.
+        if let Err(err) = runner.prepare_egress(lease).await {
+            tracing::warn!(lease = %lease, error = %err, "the runner could not prepare the lease's egress directory; the lease will expire");
+            return Ended::GaveUp;
+        }
+        if !wait_egress_held(app, &launch).await {
+            return Ended::GaveUp;
+        }
     }
     let mut guard = app.owners().lock(launch.owner).await;
     if !launchable(app, lease).await {
@@ -341,6 +357,7 @@ fn create_request(launch: Launch, limit: MonoNanos) -> CreateRequest {
             period_end: launch.bounds.map(|(_, end)| end),
         },
         workspace: launch.workspace,
+        egress: launch.egress,
         not_after: limit,
     }
 }
@@ -493,6 +510,30 @@ async fn wait_held(app: &App, launch: &Launch) -> bool {
     let mut shutdown = app.shutdown.subscribe();
     loop {
         if view.holds(&launch.lease) {
+            return true;
+        }
+        if app.clock.now() >= launch.deadline || !current(app, launch.lease).await {
+            return false;
+        }
+        tokio::select! {
+            _ = acks.changed() => {}
+            () = tokio::time::sleep(RETRY) => {}
+            _ = shutdown.wait_for(|stopping| *stopping) => return false,
+        }
+    }
+}
+
+/// Waits, holding no lock, until the egress service holds the lease: it
+/// made the lease's socket and said so in a poll no older than 10 s. `false`
+/// when the lease stopped being current, its deadline passed, or the server
+/// is shutting down. A job whose lease the egress service never takes is
+/// never given a container: its lease expires.
+async fn wait_egress_held(app: &App, launch: &Launch) -> bool {
+    let tracker = app.egress();
+    let mut acks = tracker.acks();
+    let mut shutdown = app.shutdown.subscribe();
+    loop {
+        if tracker.holds(&launch.lease, app.clock.monotonic()) {
             return true;
         }
         if app.clock.now() >= launch.deadline || !current(app, launch.lease).await {

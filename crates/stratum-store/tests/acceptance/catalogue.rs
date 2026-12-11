@@ -113,7 +113,15 @@ impl World {
         let grants = self.store.grant_records(id).expect("grants");
         let mutation = self.mutation(owner, &format!("consent-{id}"), id, at(120));
         self.store
-            .consent_installation(&mutation, id, &consent_for(&grants), &[], combine, ok)
+            .consent_installation(
+                &mutation,
+                id,
+                &consent_for(&grants),
+                &[],
+                combine,
+                |_| stratum_store::EgressOffer::none(),
+                ok,
+            )
             .expect("consent");
     }
 
@@ -149,6 +157,7 @@ pub(crate) fn new_application(id: &str) -> NewApplication {
         version: "1.0.0".to_owned(),
         image_id: format!("sha256:{}", "ab".repeat(32)),
         manifest_json: r#"{"name":"report","max_body_bytes":65536}"#.to_owned(),
+        egress_external: false,
     }
 }
 
@@ -181,6 +190,7 @@ pub(crate) fn consent_for(grants: &[GrantRecord]) -> Consent {
         grant_sha256: combine(grants),
         request: b"{\"grant_sha256\":\"...\",\"read_back\":true}".to_vec(),
         event: b"{\"kind\":27235}".to_vec(),
+        egress_terms_sha256: None,
     }
 }
 
@@ -201,7 +211,22 @@ pub(crate) fn snapshot(path: &Path) -> Vec<String> {
         "audit",
         "installation_secret",
         "secret_release",
+        "application_egress",
+        "installation_egress",
+        "egress_usage",
+        "egress_day",
     ] {
+        // A file older than the table has none to dump.
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("table list");
+        if !present {
+            continue;
+        }
         let mut stmt = conn
             .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
             .expect("prepare dump");
@@ -663,9 +688,15 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     let before = snapshot(world.store.path());
     let early = world.mutation(owner, "consent-early", "e", at(111));
     assert_eq!(
-        world
-            .store
-            .consent_installation(&early, &inst, &consent_for(&[]), &[], combine, ok),
+        world.store.consent_installation(
+            &early,
+            &inst,
+            &consent_for(&[]),
+            &[],
+            combine,
+            |_| stratum_store::EgressOffer::none(),
+            ok
+        ),
         Err(InstallationError::KeyMissing)
     );
     let key = InstallationKey {
@@ -721,18 +752,30 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     let grants = world.store.grant_records(&inst).expect("grants");
     let by_admin = world.mutation(admin(), "consent-admin", "a", at(120));
     assert_eq!(
-        world
-            .store
-            .consent_installation(&by_admin, &inst, &consent_for(&grants), &[], combine, ok),
+        world.store.consent_installation(
+            &by_admin,
+            &inst,
+            &consent_for(&grants),
+            &[],
+            combine,
+            |_| stratum_store::EgressOffer::none(),
+            ok
+        ),
         Err(InstallationError::NotOwner)
     );
     let mut wrong = consent_for(&grants);
     wrong.grant_sha256[0] ^= 1;
     let mismatch = world.mutation(owner, "consent-wrong", "w", at(120));
     assert_eq!(
-        world
-            .store
-            .consent_installation(&mismatch, &inst, &wrong, &[], combine, ok),
+        world.store.consent_installation(
+            &mismatch,
+            &inst,
+            &wrong,
+            &[],
+            combine,
+            |_| stratum_store::EgressOffer::none(),
+            ok
+        ),
         Err(InstallationError::GrantMismatch)
     );
     assert_unchanged(&world, &before, "a refused consent");
@@ -740,7 +783,15 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     let consent = world.mutation(owner, "consent-1", "consent", at(120));
     let Outcome::Fresh { value, .. } = world
         .store
-        .consent_installation(&consent, &inst, &consent_for(&grants), &[], combine, ok)
+        .consent_installation(
+            &consent,
+            &inst,
+            &consent_for(&grants),
+            &[],
+            combine,
+            |_| stratum_store::EgressOffer::none(),
+            ok,
+        )
         .expect("consent")
     else {
         panic!("fresh");
@@ -770,9 +821,15 @@ fn e3b_30_installation_create_attach_consent_are_guarded_and_audited() {
     let before = snapshot(world.store.path());
     let twice = world.mutation(owner, "consent-2", "c2", at(121));
     assert_eq!(
-        world
-            .store
-            .consent_installation(&twice, &inst, &consent_for(&grants), &[], combine, ok),
+        world.store.consent_installation(
+            &twice,
+            &inst,
+            &consent_for(&grants),
+            &[],
+            combine,
+            |_| stratum_store::EgressOffer::none(),
+            ok
+        ),
         Err(InstallationError::InvalidTransition {
             from: InstallationState::Active
         })

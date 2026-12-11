@@ -26,6 +26,10 @@ use crate::options::ImageSpec;
 /// as `--lease-dir`.
 pub(crate) const LEASE_TARGET: &str = "/run/stratum";
 
+/// Where a bind mount must target for its source to be passed to the job
+/// as `--egress-dir` (Step 4f, slice 3): the lease's egress directory.
+pub(crate) const EGRESS_TARGET: &str = "/run/stratum-egress";
+
 /// Where a bind mount must target for its source to be passed to the
 /// process as `--workspace-dir`: the workspace slot. The runner's name for
 /// it is `stratum_work_wire::runner::WORKSPACE_TARGET`; this crate does not
@@ -155,6 +159,8 @@ pub(crate) struct BindSources {
     pub(crate) lease_dir: Option<PathBuf>,
     /// The source of the bind at [`WORKSPACE_TARGET`]: `--workspace-dir`.
     pub(crate) workspace_dir: Option<PathBuf>,
+    /// The source of the bind at [`EGRESS_TARGET`]: `--egress-dir`.
+    pub(crate) egress_dir: Option<PathBuf>,
     /// The source of the bind at [`REPORT_TARGET`]: `--report`.
     pub(crate) report: Option<PathBuf>,
     /// The sources of the binds at [`MEMBER_TARGETS`], in that order: each
@@ -171,6 +177,7 @@ impl BindSources {
         let slot = match (target, member) {
             (LEASE_TARGET, _) => &mut self.lease_dir,
             (WORKSPACE_TARGET, _) => &mut self.workspace_dir,
+            (EGRESS_TARGET, _) => &mut self.egress_dir,
             (REPORT_TARGET, _) => &mut self.report,
             (_, Some(index)) => &mut self.member_dirs[index],
             _ => return,
@@ -187,6 +194,7 @@ impl BindSources {
         [
             ("--lease-dir", &self.lease_dir),
             ("--workspace-dir", &self.workspace_dir),
+            ("--egress-dir", &self.egress_dir),
             ("--report", &self.report),
         ]
         .into_iter()
@@ -1008,6 +1016,7 @@ impl Engine {
                         "labels": c.labels,
                         "lease_dir": c.sources.lease_dir,
                         "workspace_dir": c.sources.workspace_dir,
+                        "egress_dir": c.sources.egress_dir,
                         "report": c.sources.report,
                         "injected_env": c.injected_env,
                         "dir": c.dir,

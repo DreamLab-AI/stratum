@@ -33,9 +33,9 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use stratum_node_core::{
-    ApplicationActionRequest, ApplicationList, ApplicationStateResponse, ApproveApplicationRequest,
-    ApproveApplicationResponse, DidNostr, ErrorCode, InstallationList, OperationId, UnixTime,
-    ValidManifest,
+    ApplicationActionRequest, ApplicationEgressRequest, ApplicationEgressResponse, ApplicationList,
+    ApplicationStateResponse, ApproveApplicationRequest, ApproveApplicationResponse, DidNostr,
+    EgressApproval, ErrorCode, InstallationList, OperationId, UnixTime, ValidManifest,
 };
 use stratum_store as store;
 use stratum_store::{action, ApplicationError, Mutation, Outcome, StoredResponse};
@@ -175,7 +175,16 @@ fn approve(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             ));
         }
     }
+    let approve_external = request
+        .egress_approval
+        .is_some_and(|approval| approval.external);
+    if approve_external && manifest.egress.is_none() {
+        return Err(Refusal::from(ApiError::bad_request(
+            "egress_approval.external is set, and the manifest declares no egress.external list",
+        )));
+    }
     let new = store::NewApplication {
+        egress_external: approve_external,
         id: random_id()?,
         name: manifest.name.clone(),
         version: manifest.version.clone(),
@@ -281,6 +290,43 @@ fn disable(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     Ok(from_stored(outcome.into_response()))
 }
 
+/// `POST /api/v1/applications/{id}/egress` (Step 4f, slice 3): the
+/// administrator's approval of the application's external class, on or
+/// off. Allowed in any application state. Narrowing takes effect at the
+/// egress service's next poll (within seconds); widening reaches no
+/// installation consented earlier, which keeps the set it consented to.
+fn set_egress(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let id = application_in_path(ctx, "/egress")?;
+    let mut core = app.core();
+    let (mutation, request) =
+        match admin_post::<ApplicationEgressRequest>(app, &core.store, ctx, now, |r| {
+            (r.node, r.operation_id.clone())
+        })? {
+            Ok(parts) => parts,
+            Err(stored) => return Ok(from_stored(stored)),
+        };
+    let outcome = core
+        .store
+        .set_application_egress(
+            &mutation,
+            &id,
+            EgressApproval {
+                external: request.external,
+            },
+            |egress_approval| {
+                stored_json(
+                    StatusCode::OK,
+                    &ApplicationEgressResponse { egress_approval },
+                )
+            },
+        )
+        .map_err(application_error)?;
+    if let Outcome::Fresh { value, .. } = &outcome {
+        tracing::info!(application = %id, external = value.external, "egress approval set");
+    }
+    Ok(from_stored(outcome.into_response()))
+}
+
 /// `GET /api/v1/applications`.
 fn list_applications(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let core = app.core();
@@ -289,7 +335,16 @@ fn list_applications(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         .store
         .applications()?
         .iter()
-        .map(convert::application_view)
+        .map(|listing| {
+            let mut view = convert::application_view(listing)?;
+            view.egress_approval = EgressApproval {
+                external: core
+                    .store
+                    .application_egress_external(listing.application.id())
+                    .map_err(|err| convert::Unmapped::new("egress approval", err.to_string()))?,
+            };
+            Ok::<_, convert::Unmapped>(view)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     drop(core);
     Ok(json(StatusCode::OK, &ApplicationList { applications }))
@@ -321,6 +376,10 @@ async fn list_applications_route(State(app): State<App>, Extension(ctx): Ctx) ->
     serve(app, ctx, list_applications).await
 }
 
+async fn set_egress_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, set_egress).await
+}
+
 async fn withdraw_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, withdraw).await
 }
@@ -346,6 +405,7 @@ pub(super) fn router() -> Router<App> {
             "/api/v1/applications",
             post(approve_route).get(list_applications_route),
         )
+        .route("/api/v1/applications/{id}/egress", post(set_egress_route))
         .route("/api/v1/applications/{id}/withdraw", post(withdraw_route))
         .route("/api/v1/applications/{id}/approve", post(reapprove_route))
         .route("/api/v1/applications/{id}/disable", post(disable_route))

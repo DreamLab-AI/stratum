@@ -213,6 +213,7 @@ fn seed(node: &Node, signer_admin: &PathBuf, owner: &NostrSecretKey, app: u8, ta
                     version: "1.0.0".to_owned(),
                     image_id: image().as_str().to_owned(),
                     manifest_json: r#"{"name":"report","max_body_bytes":65536}"#.to_owned(),
+                    egress_external: false,
                 },
                 ok,
             )
@@ -262,9 +263,11 @@ fn seed(node: &Node, signer_admin: &PathBuf, owner: &NostrSecretKey, app: u8, ta
                 grant_sha256: combine(&rows),
                 request: b"{}".to_vec(),
                 event: b"{}".to_vec(),
+                egress_terms_sha256: None,
             },
             &[],
             combine,
+            |_| stratum_store::EgressOffer::none(),
             ok,
         )
         .expect("consent");

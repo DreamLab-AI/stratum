@@ -51,6 +51,25 @@ pub struct ServeArgs {
     /// The lease bridge directory, as the tenant daemon resolves it.
     #[arg(long)]
     pub lease_bridge: String,
+    /// The egress bridge directory, as the tenant daemon resolves it
+    /// (Step 4f, slice 3): the egress service makes `<dir>/<lease>/egress.sock`
+    /// and a job with approved egress gets that directory read-only at
+    /// `/run/stratum-egress`. Empty: no job may have egress. It must be
+    /// absolute and apart from `--lease-bridge`.
+    #[arg(long, env = "STRATUM_EGRESS_BRIDGE", default_value = "")]
+    pub egress_bridge: String,
+    /// Where the egress bridge is mounted in the runner's own namespace
+    /// (read-write). The runner makes `<dir>/<lease>/` there and checks it
+    /// through a descriptor; the egress service cannot. Used only with
+    /// `--egress-bridge`; the runner refuses to start when the directory is
+    /// missing, is a symlink, belongs to neither the runner's user nor
+    /// root, or is writable by its group or by others.
+    #[arg(
+        long,
+        env = "STRATUM_EGRESS_BRIDGE_DIR",
+        default_value = crate::egress_dir::DEFAULT_LOCAL_DIR
+    )]
+    pub egress_bridge_dir: PathBuf,
     /// The read-only mount of the tenant user manager's container slice.
     #[arg(long, default_value = "/run/cgroup-tenant")]
     pub cgroup_root: PathBuf,
@@ -211,6 +230,15 @@ impl WorkspaceHostPaths {
     /// socket and directory, the floor file and each member directory
     /// root. Empty flags name nothing.
     pub fn protected(&self, lease_bridge: Option<&str>) -> Vec<ProtectedPath> {
+        self.protected_with(lease_bridge, None)
+    }
+
+    /// [`protected`](Self::protected) with the egress bridge too.
+    pub fn protected_with(
+        &self,
+        lease_bridge: Option<&str>,
+        egress_bridge: Option<&str>,
+    ) -> Vec<ProtectedPath> {
         let mut paths = Vec::new();
         if let Some(bridge) = lease_bridge.filter(|bridge| bridge.starts_with('/')) {
             paths.push(ProtectedPath::new("--lease-bridge", bridge));
@@ -223,6 +251,9 @@ impl WorkspaceHostPaths {
                     ));
                 }
             }
+        }
+        if let Some(bridge) = egress_bridge.filter(|bridge| bridge.starts_with('/')) {
+            paths.push(ProtectedPath::new("--egress-bridge", bridge));
         }
         let flags: [(&'static str, Option<&str>); 11] = [
             ("--workspace-source", self.workspace_source.as_deref()),
@@ -389,7 +420,9 @@ impl ServeArgs {
     /// project mounts file and its directory
     /// ([`projects::file_protected`]). Empty flags name nothing.
     pub fn protected_host_paths(&self) -> Vec<ProtectedPath> {
-        let mut paths = self.host_paths.protected(Some(&self.lease_bridge));
+        let mut paths = self
+            .host_paths
+            .protected_with(Some(&self.lease_bridge), Some(&self.egress_bridge));
         if self.project_mounts_host_file.starts_with('/') {
             paths.extend(projects::file_protected(&self.project_mounts_host_file));
         }
@@ -779,6 +812,45 @@ async fn settle_project_mounts<B: RuntimeBackend, C: CgroupReader>(
     Ok(runner)
 }
 
+/// Refuses an `--egress-bridge` that is not an absolute path or that is,
+/// holds or lies inside `--lease-bridge`: a job's egress mount must not be
+/// able to reach a lease directory, nor a lease's directory an egress
+/// socket.
+fn check_egress_bridge(lease_bridge: &str, egress_bridge: &str) -> anyhow::Result<()> {
+    if egress_bridge.is_empty() {
+        return Ok(());
+    }
+    if !egress_bridge.starts_with('/') {
+        bail!("--egress-bridge must be an absolute path");
+    }
+    let lease = Path::new(lease_bridge.trim_end_matches('/'));
+    let egress = Path::new(egress_bridge.trim_end_matches('/'));
+    if egress.starts_with(lease) || lease.starts_with(egress) {
+        bail!("--egress-bridge must be apart from --lease-bridge: neither may hold the other");
+    }
+    Ok(())
+}
+
+/// The egress bridge the runner was started with, checked as the runner
+/// sees it: `None` without `--egress-bridge`.
+fn egress_bridge_of(args: &ServeArgs) -> anyhow::Result<Option<crate::egress_dir::EgressBridge>> {
+    if args.egress_bridge.is_empty() {
+        return Ok(None);
+    }
+    let bridge = crate::egress_dir::EgressBridge::new(
+        args.egress_bridge.clone(),
+        args.egress_bridge_dir.clone(),
+    );
+    bridge.check().map_err(|fault| {
+        anyhow::anyhow!(
+            "the egress bridge {} is refused: {}",
+            args.egress_bridge_dir.display(),
+            fault.message()
+        )
+    })?;
+    Ok(Some(bridge))
+}
+
 async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     let ceilings = args.ceilings()?;
     let slots = args.slots_config()?;
@@ -793,6 +865,8 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
             args.cgroup_root.display()
         );
     }
+    check_egress_bridge(&args.lease_bridge, &args.egress_bridge)?;
+    let egress_bridge = egress_bridge_of(&args)?;
     let backend = DockerBackend::connect(&args.docker_socket)
         .context("the tenant daemon socket is missing")?;
     let config = RunnerConfig {
@@ -818,6 +892,7 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     }
     .context("the runner refuses to start")?
     .with_workspace_image(workspace_image)
+    .with_egress_bridge(egress_bridge)
     .with_workspace_egress_socket(if args.host_paths.workspace_egress_socket.is_empty() {
         None
     } else {
@@ -906,10 +981,31 @@ async fn shutdown() {
 mod tests {
     use clap::Parser;
 
-    use super::{check_probe, ProbeKind, ServeArgs};
+    use super::{check_egress_bridge, check_probe, ProbeKind, ServeArgs};
     use crate::slots::DEFAULT_WORKSPACE_ROOT;
 
     const NODE: &str = "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    /// SJ95: the egress bridge is empty (no egress) or an absolute path
+    /// apart from the lease bridge, neither holding the other.
+    #[test]
+    fn sj95_the_egress_bridge_is_absolute_and_apart_from_the_lease_bridge() {
+        assert!(check_egress_bridge("/srv/bridge/lease", "").is_ok(), "none");
+        assert!(check_egress_bridge("/srv/bridge/lease", "/srv/bridge/egress").is_ok());
+        for refused in [
+            "relative/egress",
+            "/srv/bridge/lease",
+            "/srv/bridge/lease/",
+            "/srv/bridge/lease/egress",
+            "/srv/bridge",
+            "/",
+        ] {
+            assert!(
+                check_egress_bridge("/srv/bridge/lease", refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
 
     #[derive(Debug, Parser)]
     struct Harness {

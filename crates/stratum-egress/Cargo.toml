@@ -21,10 +21,20 @@ tokio = { workspace = true, features = ["io-util", "io-std"] }
 # namespace switch for container-loopback targets.
 rustix = { workspace = true, features = ["thread"] }
 serde.workspace = true
+stratum-work-wire.workspace = true
+stratum-node-core.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "io-std", "test-util", "macros", "rt", "net", "time"] }
+
+[[bin]]
+name = "stratum-egress-jobs"
+path = "src/bin/stratum_egress_jobs.rs"
 
 [[bin]]
 name = "stratum-egress-proxy"

@@ -12,6 +12,8 @@
 //! - [`runner`]: the routes and bodies of `runner.sock`, the container
 //!   labels and name, and [`RunnerClient`](runner::RunnerClient), a
 //!   blocking client for the controller.
+//! - [`egress`]: the egress service's poll, its usage report and the
+//!   view it enforces (Step 4f, slice 3).
 //! - [`proxy`]: the lease view the proxy polls on `proxy.sock`, the result
 //!   report and its idempotency key
 //!   [`canonical_body_sha256`](proxy::canonical_body_sha256).
@@ -24,6 +26,7 @@
 //! the other way round. Nothing here links tokio, the gate, the signer, the
 //! store or `age`, so the job library above it stays small.
 
+pub mod egress;
 pub mod lease;
 pub mod proxy;
 pub mod runner;

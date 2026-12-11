@@ -27,6 +27,12 @@ pub const GATE_SOCKET_NAME: &str = "gate.sock";
 /// directory read-only; nothing else is in it.
 pub const PROXY_SOCKET_NAME: &str = "proxy.sock";
 
+/// File name of the egress socket in the egress socket directory
+/// (`stratumd serve --egress-socket-dir`), Step 4f, slice 3. The egress
+/// service mounts that directory read-only; nothing else is in it, and the
+/// pod proxy does not mount it.
+pub(crate) const EGRESS_SOCKET_NAME: &str = "egress.sock";
+
 /// Mode of every controller socket.
 const SOCKET_MODE: u32 = 0o600;
 

@@ -32,9 +32,9 @@ use crate::proxy::{
 };
 use crate::runner::{
     call, codes, BlockedEntry, ClientError, ContainerEntry, ContainerList, ContainerState,
-    CreateRequest, Created, DaemonInfo, ImageFacts, Info, OwnerStopped, RemainingContainer,
-    Removed, ReserveRequest, Reserved, RunLimits, RunnerClient, SlotInfo, SlotMarker, Stopped,
-    WipeRequest, Wiped, WireError, WorkspaceMount,
+    CreateRequest, Created, DaemonInfo, EgressPrepared, ImageFacts, Info, OwnerStopped,
+    RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits, RunnerClient, SlotInfo,
+    SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceMount,
 };
 
 /// How a [`ScriptedRunner`] answers `POST /v1/slots/{slot}/reserve`.
@@ -124,6 +124,8 @@ pub enum RunnerCall {
     List(Option<DidNostr>),
     /// `DELETE /v1/containers/{lease}`.
     Remove(LeaseId),
+    /// `POST /v1/egress/{lease}`.
+    PrepareEgress(LeaseId),
     /// `POST /v1/slots/{slot}/reserve`, parsed.
     Reserve {
         /// The slot in the path.
@@ -626,6 +628,7 @@ fn route(request: &Request, state: &Mutex<RunnerState>) -> Option<(u16, Vec<u8>,
         ("POST", ["v1", "owners", pk, "stop"]) => plain(stop_owner(pk, state)),
         ("GET", ["v1", "containers"]) => plain(list(query, state)),
         ("DELETE", ["v1", "containers", lease]) => plain(remove(lease, state)),
+        ("POST", ["v1", "egress", lease]) => plain(prepare_egress(lease, state)),
         _ => {
             record(
                 state,
@@ -1010,6 +1013,14 @@ fn list(query: &str, state: &Mutex<RunnerState>) -> Answer {
         .map(|m| m.entry.clone())
         .collect();
     ok(&ContainerList { containers })
+}
+
+fn prepare_egress(lease: &str, state: &Mutex<RunnerState>) -> Answer {
+    let Ok(lease) = lease.parse::<LeaseId>() else {
+        return refuse(400, codes::BAD_REQUEST, "malformed lease", Some("lease"));
+    };
+    record(state, RunnerCall::PrepareEgress(lease));
+    ok(&EgressPrepared {})
 }
 
 fn remove(lease: &str, state: &Mutex<RunnerState>) -> Answer {

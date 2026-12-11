@@ -44,9 +44,9 @@ use stratum_node_core::{DidNostr, ErrorCode, ImageId, InstallationId};
 use stratum_work_wire::lease::{LeaseId, MonoNanos};
 use stratum_work_wire::runner::{
     container_name, ContainerEntry, ContainerList, ContainerState, CreateRequest, Created,
-    DaemonInfo, ImageFacts, Info, OwnerStopped, RemainingContainer, Removed, RunLimits, Stopped,
-    LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER, LABEL_ROLE,
-    LABEL_SLOT,
+    DaemonInfo, EgressPrepared, ImageFacts, Info, OwnerStopped, RemainingContainer, Removed,
+    RunLimits, Stopped, LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER,
+    LABEL_ROLE, LABEL_SLOT,
 };
 use stratum_work_wire::BootId;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -54,7 +54,8 @@ use tokio::task::JoinSet;
 
 use crate::backend::{ContainerFacts, ContainerId, RuntimeBackend};
 use crate::cgroup::{CgroupLimits, CgroupReader};
-use crate::profile::{build_spec, expected, mount_workspace, STOP_GRACE};
+use crate::egress_dir::EgressBridge;
+use crate::profile::{build_spec, expected, mount_egress, mount_workspace, STOP_GRACE};
 use crate::projects::ProjectMounts;
 use crate::refusal::Refusal;
 use crate::slots::{SlotStore, SlotsConfig, SlotsStartError};
@@ -254,6 +255,10 @@ pub struct Runner<B, C> {
     pub(crate) workspace_image: Option<ImageId>,
     /// Optional host path to the allowlisting egress proxy Unix socket.
     pub(crate) workspace_egress_socket: Option<String>,
+    /// The egress bridge directory, as the tenant daemon resolves it
+    /// (Step 4f, slice 3): the source of a job's egress mount. `None`
+    /// refuses every create that asks for egress.
+    egress_bridge: Option<EgressBridge>,
     /// Optional host directory containing per-tenant memory MCP sockets
     /// (`<dir>/<owner_hex>/memory.sock`).
     pub(crate) workspace_memory_dir: Option<String>,
@@ -381,6 +386,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             slots: None,
             workspace_image: None,
             workspace_egress_socket: None,
+            egress_bridge: None,
             workspace_memory_dir: None,
             workspace_gateway_dir: None,
             workspace_telemetry_dir: None,
@@ -427,6 +433,16 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     #[must_use]
     pub fn with_workspace_image(mut self, image: Option<ImageId>) -> Self {
         self.workspace_image = image;
+        self
+    }
+
+    /// Configures the egress bridge (Step 4f, slice 3): a create that
+    /// carries `egress` mounts `<bridge>/<lease>` read-only at
+    /// `/run/stratum-egress`, a directory this runner made itself. Without
+    /// it such a create is refused.
+    #[must_use]
+    pub fn with_egress_bridge(mut self, dir: Option<EgressBridge>) -> Self {
+        self.egress_bridge = dir;
         self
     }
 
@@ -596,6 +612,21 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
 
     async fn create_begun(&self, request: &CreateRequest) -> Result<Created, Refusal> {
         let mut spec = build_spec(&self.node, &self.lease_bridge, request);
+        if request.egress {
+            let Some(bridge) = self.egress_bridge.as_ref() else {
+                return Err(Refusal::conflict(
+                    "the create asks for egress and this runner has no egress bridge",
+                ));
+            };
+            // Made (or kept) and checked through a descriptor here, by the
+            // runner: the service that faces the outside cannot substitute
+            // the directory the job is given.
+            bridge.prepare(&request.lease).map_err(|fault| {
+                tracing::warn!(lease = %request.lease, fault = ?fault, "the egress directory is refused");
+                Refusal::from(fault)
+            })?;
+            mount_egress(&mut spec, &bridge.source_of(&request.lease));
+        }
         // Under the owner's turn: a wipe of this owner's slot waits for
         // this create, and then finds its container.
         if let Some((workspace, source, facts)) = self.workspace_for(request)? {
@@ -916,8 +947,30 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             return Err(Refusal::conflict("the container is running"));
         }
         self.backend.remove(&facts.id).await?;
+        if let Some(bridge) = &self.egress_bridge {
+            bridge.remove(lease);
+        }
         tracing::info!(%lease, "container removed");
         Ok(Removed {})
+    }
+
+    /// `POST /v1/egress/{lease}`: makes `<egress bridge>/<lease>/`, owned by
+    /// this runner, for the egress service to bind its socket in (Step 4f,
+    /// slice 3). Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// 409 `conflict` when the runner has no egress bridge or the bridge or
+    /// the lease's entry is not as the runner requires.
+    pub fn prepare_egress(&self, lease: &LeaseId) -> Result<EgressPrepared, Refusal> {
+        let Some(bridge) = self.egress_bridge.as_ref() else {
+            return Err(Refusal::conflict("this runner has no egress bridge"));
+        };
+        bridge.prepare(lease).map_err(|fault| {
+            tracing::warn!(%lease, fault = ?fault, "the egress directory is refused");
+            Refusal::from(fault)
+        })?;
+        Ok(EgressPrepared {})
     }
 }
 

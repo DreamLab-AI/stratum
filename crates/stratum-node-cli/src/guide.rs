@@ -109,6 +109,18 @@ const RESERVED: &[(&str, &str)] = &[
         "federation.egress_enabled",
         "it decides whether the node connects to other nodes",
     ),
+    (
+        "egress.external_enabled",
+        "it decides whether members' jobs may reach anything outside the node",
+    ),
+    (
+        "limits.egress_bytes_per_lease",
+        "it decides how much a job may send outside the node in one run",
+    ),
+    (
+        "limits.egress_bytes_per_tenant_day",
+        "it decides how much a member's jobs may send outside the node in a day",
+    ),
 ];
 
 /// The reason a field with no entry in either table is reserved.

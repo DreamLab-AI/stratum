@@ -21,9 +21,10 @@ use std::thread;
 use base64::Engine as _;
 use serde_json::{json, Value as Json};
 use stratum_node_core::{
-    admission_notice_v1_sha256, render_offered, verify_request, AdmissionClaim, DidNostr,
-    ExpectedRequest, InvitationId, Manifest, MemberState, NostrSecretKey, OfferedGrant,
-    RequestPolicy, Sha256Digest, UnixTime, ADMISSION_NOTICE_V1,
+    admission_notice_v1_sha256, render_offered, verify_request, AdmissionClaim, ApplicationId,
+    DidNostr, EgressDestination, EgressTerms, ExpectedRequest, InstallationId, InvitationId,
+    Manifest, MemberState, NostrSecretKey, OfferedGrant, RequestPolicy, Sha256Digest, UnixTime,
+    ADMISSION_NOTICE_V1,
 };
 
 /// The canonical origin the stand-in gate serves.
@@ -247,6 +248,39 @@ pub struct Apps {
     pub cleanups: Vec<Json>,
     /// The scripted secrets of Step 4f, slice 2.
     pub secrets: SecretsScript,
+    /// The scripted egress of Step 4f, slice 3.
+    pub egress: EgressScript,
+}
+
+/// How the scripted controller spoils the terms it offers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tamper {
+    /// The terms as the node computes them.
+    #[default]
+    None,
+    /// The hash is not the hash of the terms sent.
+    Hash,
+    /// A destination the manifest does not declare, with a matching hash.
+    ExtraDestination,
+    /// A secret name the manifest does not declare, with a matching hash.
+    ExtraSecret,
+}
+
+/// What the scripted controller says of egress: whether the application
+/// is approved for it, how it spoils the offer, what is in force and
+/// whether it refuses the consent for its terms.
+#[derive(Default)]
+pub struct EgressScript {
+    /// The administrator approved the application's external list.
+    pub approved: bool,
+    /// How the offer is spoiled.
+    pub tamper: Tamper,
+    /// Answer the next consent `409 terms_changed`.
+    pub terms_changed_next: bool,
+    /// What `GET …/egress` says is in force; `None` means all consented.
+    pub in_force: Option<Vec<Json>>,
+    /// Bytes carried today.
+    pub bytes_today: u64,
 }
 
 /// What the scripted controller says and keeps of secrets: the recipient it
@@ -278,6 +312,11 @@ pub struct AppInstallation {
     pub grant: OfferedGrant,
     /// Its jobs, as `JobView` JSON.
     pub jobs: Vec<Json>,
+    /// The egress terms the node offered at creation, as
+    /// `OfferedEgress` JSON, if the application has any.
+    pub egress: Option<Json>,
+    /// The hash a consent must carry, as the node computes it.
+    pub egress_hash: Option<String>,
 }
 
 /// A stand-in gate on an ephemeral loopback port.
@@ -1283,8 +1322,80 @@ fn tenant(req: &GateRequest, st: &mut GateState, path: &str) -> Reply {
             ok_json(&json!({"installation": id, "jobs": inst.jobs}))
         }
         ("GET", ["installations", id, "secrets"]) => secrets_view(st, id, signer),
+        ("GET", ["installations", id, "egress"]) => egress_view(st, id, signer),
         _ => envelope(404, "not_found", "no such route"),
     }
+}
+
+/// The egress terms the scripted controller offers for a new installation
+/// of `manifest`: `None` for an application that declares none or is not
+/// approved for it. Returns the `OfferedEgress` JSON as it is sent (spoiled
+/// as the script says) and the hash a consent must carry (the true one).
+fn scripted_terms(
+    st: &GateState,
+    manifest: &Manifest,
+    installation: &str,
+    application: &str,
+) -> (Option<Json>, Option<String>) {
+    let Some(declared) = manifest.egress.as_ref().filter(|_| st.apps.egress.approved) else {
+        return (None, None);
+    };
+    let installation: InstallationId = installation.parse().expect("installation id");
+    let application: ApplicationId = application.parse().expect("application id");
+    let secrets: Vec<String> = manifest.secrets.iter().map(|s| s.name.clone()).collect();
+    let true_terms = EgressTerms::new(
+        installation,
+        application,
+        declared.external.clone(),
+        secrets.clone(),
+    );
+    let mut sent_destinations = declared.external.clone();
+    let mut sent_secrets = secrets;
+    match st.apps.egress.tamper {
+        Tamper::None | Tamper::Hash => {}
+        Tamper::ExtraDestination => {
+            sent_destinations.push(EgressDestination::new("evil.example.org", 443).expect("name"));
+        }
+        Tamper::ExtraSecret => sent_secrets.push("stolen".to_owned()),
+    }
+    let sent = EgressTerms::new(installation, application, sent_destinations, sent_secrets);
+    let mut offered = serde_json::to_value(sent.offered()).expect("json");
+    if st.apps.egress.tamper == Tamper::Hash {
+        offered["terms_sha256"] = json!(Sha256Digest::of(b"another"));
+    }
+    (Some(offered), Some(true_terms.sha256().to_string()))
+}
+
+/// `GET …/egress` of the scripted controller (Step 4f, slice 3).
+fn egress_view(st: &mut GateState, id: &str, signer: DidNostr) -> Reply {
+    let (in_force, bytes_today) = (st.apps.egress.in_force.clone(), st.apps.egress.bytes_today);
+    let Some(inst) = owned(st, id, signer) else {
+        return envelope(404, "not_found", "no such installation");
+    };
+    let offered = inst.egress.clone();
+    let consented = inst.view["state"] == json!("active");
+    let destinations = offered
+        .as_ref()
+        .map(|o| o["destinations"].clone())
+        .unwrap_or(json!([]));
+    let mut view = json!({
+        "in_force": in_force.map_or(if consented { destinations.clone() } else { json!([]) }, Json::Array),
+        "consented": if consented { destinations } else { json!([]) },
+        "secrets": offered.as_ref().map_or(json!([]), |o| o["secrets"].clone()),
+        "bytes_today": bytes_today,
+        "day_limit_bytes": 1_073_741_824_u64,
+    });
+    if !consented {
+        if let Some(offered) = offered {
+            view["offered"] = offered;
+        }
+    }
+    if consented {
+        if let Some(hash) = &inst.egress_hash {
+            view["terms_sha256"] = json!(hash);
+        }
+    }
+    ok_json(&view)
 }
 
 /// `GET …/secrets` of the scripted controller (Step 4f, slice 2): the
@@ -1421,12 +1532,16 @@ fn tenant_post(
                 "jobs": {"pending": 0, "running": 0, "succeeded": 0, "failed": 0,
                          "cancelled": 0, "conflict": 0, "skipped": 0},
             });
-            let answer = json!({
+            let (egress, egress_hash) = scripted_terms(st, &manifest, &id, &application);
+            let mut answer = json!({
                 "installation": id,
                 "app_did": app,
                 "grant": grant,
                 "state": "pending_consent",
             });
+            if let Some(offered) = &egress {
+                answer["egress"] = offered.clone();
+            }
             st.apps.installations.insert(
                 id,
                 AppInstallation {
@@ -1435,12 +1550,16 @@ fn tenant_post(
                     app,
                     grant,
                     jobs: Vec::new(),
+                    egress,
+                    egress_hash,
                 },
             );
             ok_json(&answer)
         }
         ["installations", id, action] => {
             let refuse_consent = st.apps.refuse_consent.take();
+            let mut st_egress_terms_changed =
+                *action == "consent" && std::mem::take(&mut st.apps.egress.terms_changed_next);
             let st_node = st.node;
             match *action {
                 "consent" => st.apps.consents.push(body.clone()),
@@ -1462,6 +1581,15 @@ fn tenant_post(
                         || body["read_back"] != json!(true)
                     {
                         return envelope(409, "conflict", "not the offered grant");
+                    }
+                    let spoiled = std::mem::take(&mut st_egress_terms_changed);
+                    if spoiled
+                        || inst
+                            .egress_hash
+                            .as_ref()
+                            .is_some_and(|hash| body["egress_terms_sha256"] != json!(hash))
+                    {
+                        return envelope(409, "terms_changed", "the egress terms moved");
                     }
                     inst.view["state"] = json!("active");
                     inst.view["grant"] = json!("consented");

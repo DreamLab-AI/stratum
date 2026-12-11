@@ -609,7 +609,20 @@ async fn claim(
         }
     };
     app.proxy_view().publish_listing(lease);
+    // Whether the lease has egress to wait for, from the same rows and the
+    // same function that build the egress service's view.
+    let egress = {
+        let config = app.core().runtime.running.config().clone();
+        let lease_hex = lease.to_hex();
+        let tracker = app.clone();
+        with_store(app, move |store, now| {
+            crate::egress::lease_has_egress(store, &config, tracker.egress(), &lease_hex, now)
+        })
+        .await
+        .unwrap_or(false)
+    };
     Claimed::Launch(Box::new(Launch {
+        egress,
         lease,
         secret,
         owner: candidate.owner,

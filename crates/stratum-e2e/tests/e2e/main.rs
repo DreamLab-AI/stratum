@@ -18,6 +18,7 @@ mod support;
 mod admission;
 mod backup;
 mod compose;
+mod egress;
 mod export;
 mod isolation;
 mod launcher;

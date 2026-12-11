@@ -1299,3 +1299,139 @@ fn e3b_7_a_consent_with_an_unknown_outcome_leaves_the_acls() {
         "nothing removed"
     );
 }
+
+/// A manifest that declares one external destination.
+fn egress_manifest() -> Json {
+    let mut manifest = report_manifest();
+    manifest["egress"] = json!({"external": [{"host": "api.example.org", "port": 443}]});
+    manifest
+}
+
+/// SJ84, SJ110: `application add --approve-egress external` sends the
+/// approval in the signed body and says what it approves; without the
+/// flag the body is the one it always was.
+#[test]
+fn sj110_application_add_sends_the_egress_approval_only_when_asked() {
+    const APPLICATIONS: &str = "/api/v1/applications";
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let image = report_manifest()["image_id"].clone();
+    let file = fx.path("manifest.json");
+    std::fs::write(&file, egress_manifest().to_string()).expect("write manifest");
+    let file = file.to_str().expect("utf8");
+    node.force(
+        APPLICATIONS,
+        200,
+        &json!({"application": APP_ID, "state": "approved", "image_id": image}).to_string(),
+    );
+    let plain = fx.run(
+        &node.url(),
+        &[
+            "application",
+            "add",
+            file,
+            "--yes",
+            "--operation-id",
+            "add-1",
+        ],
+    );
+    assert_eq!(plain.code, 0, "stderr: {}", plain.stderr);
+    assert!(
+        plain.stdout.contains("api.example.org:443") && plain.stdout.contains("not approved"),
+        "{}",
+        plain.stdout
+    );
+    let sent = posted(&node.take());
+    let body: Json = serde_json::from_str(&sent[0].1).expect("JSON");
+    assert!(body.get("egress_approval").is_none(), "{body}");
+
+    let approved = fx.run(
+        &node.url(),
+        &[
+            "application",
+            "add",
+            file,
+            "--approve-egress",
+            "external",
+            "--yes",
+            "--operation-id",
+            "add-2",
+        ],
+    );
+    assert_eq!(approved.code, 0, "stderr: {}", approved.stderr);
+    assert!(
+        approved.stdout.contains("you are approving this list"),
+        "{}",
+        approved.stdout
+    );
+    let sent = posted(&node.take());
+    let body: Json = serde_json::from_str(&sent[0].1).expect("JSON");
+    assert_eq!(body["egress_approval"], json!({"external": true}));
+
+    // A manifest that declares no list cannot be approved for one.
+    let bare = fx.path("bare.json");
+    std::fs::write(&bare, report_manifest().to_string()).expect("write manifest");
+    let refused = fx.run(
+        &node.url(),
+        &[
+            "application",
+            "add",
+            bare.to_str().expect("utf8"),
+            "--approve-egress",
+            "external",
+            "--yes",
+        ],
+    );
+    assert_eq!(refused.code, 64, "stderr: {}", refused.stderr);
+    assert!(posted(&node.take()).is_empty(), "nothing was sent");
+}
+
+/// SJ84, SJ110: `application egress` sends the approval addressed to the
+/// node, and refuses an answer that is not the approval asked for.
+#[test]
+fn sj110_application_egress_sends_the_approval_and_checks_the_answer() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let node_did = node.did();
+    let path = format!("/api/v1/applications/{APP_ID}/egress");
+    node.force(
+        &path,
+        200,
+        &json!({"egress_approval": {"external": true}}).to_string(),
+    );
+    let on = fx.run(
+        &node.url(),
+        &[
+            "--json",
+            "application",
+            "egress",
+            APP_ID,
+            "--external",
+            "on",
+            "--yes",
+            "--operation-id",
+            "egress-1",
+        ],
+    );
+    assert_eq!(on.code, 0, "stderr: {}", on.stderr);
+    let sent = posted(&node.take());
+    assert_eq!(sent[0].0, path);
+    assert_eq!(
+        serde_json::from_str::<Json>(&sent[0].1).expect("JSON"),
+        json!({"node": node_did, "operation_id": "egress-1", "external": true})
+    );
+
+    // The node answers "on" to a request for "off": refused.
+    let off = fx.run(
+        &node.url(),
+        &[
+            "application",
+            "egress",
+            APP_ID,
+            "--external",
+            "off",
+            "--yes",
+        ],
+    );
+    assert_eq!(off.code, i32::from(exit::REFUSED), "stderr: {}", off.stderr);
+}

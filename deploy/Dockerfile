@@ -7,6 +7,7 @@
 #   gate       stratum-gate
 #   pod        stratum-pod-launch and the unmodified solid-pod-rs-server
 #   pod-proxy  stratum-pod-proxy (node daemon, deploy/compose.yml)
+#   egress-jobs  stratum-egress-jobs (node daemon, deploy/compose.egress.yml)
 #   runner     stratum-runner (tenant daemon, deploy/tenant-compose.yml)
 #   report     stratum-report, the report application (a job image)
 #   probe      stratum-probe, the test probe (a job image)
@@ -125,7 +126,7 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
       -p stratum-pod-proxy --bin stratum-pod-proxy \
       -p stratum-runner --bin stratum-runner \
       -p stratum-report --bin stratum-report --bin stratum-probe \
-      -p stratum-egress --bin stratum-egress-proxy --bin stratum-ws-bridge \
+      -p stratum-egress --bin stratum-egress-proxy --bin stratum-egress-jobs --bin stratum-ws-bridge \
       -p stratum-memory --bin stratum-memory \
  && assert-auditable \
       target/release/stratumd \
@@ -138,6 +139,7 @@ RUN STRATUM_BUILD_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1) \
       target/release/stratum-report \
       target/release/stratum-probe \
       target/release/stratum-egress-proxy \
+      target/release/stratum-egress-jobs \
       target/release/stratum-ws-bridge \
       target/release/stratum-memory
 
@@ -300,6 +302,17 @@ COPY --from=workspace /build/target/release/stratum-egress-proxy /usr/local/bin/
 USER 65532:65532
 
 ENTRYPOINT ["/usr/local/bin/stratum-egress-proxy"]
+
+
+# --- Runtime: egress-jobs (Step 4f, slice 3: per-lease CONNECT sockets for
+# jobs with approved egress). No VOLUME. The only image with a route out.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS egress-jobs
+
+COPY --from=workspace /build/target/release/stratum-egress-jobs /usr/local/bin/stratum-egress-jobs
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/stratum-egress-jobs"]
 
 
 # --- Runtime: memory (Step 4c per-tenant RuVector Postgres MCP sidecar). No VOLUME.

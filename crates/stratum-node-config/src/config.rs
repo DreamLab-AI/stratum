@@ -86,6 +86,9 @@ pub struct Config {
     installations_per_tenant: u32,
     job_min_interval_secs: u64,
     max_concurrent_jobs_per_tenant: u32,
+    egress_external_enabled: bool,
+    egress_bytes_per_lease: u64,
+    egress_bytes_per_tenant_day: u64,
 }
 
 impl Config {
@@ -135,6 +138,9 @@ impl Config {
             installations_per_tenant: v.u32("limits.installations_per_tenant")?,
             job_min_interval_secs: v.u64("limits.job_min_interval_secs")?,
             max_concurrent_jobs_per_tenant: v.u32("runner.max_concurrent_jobs_per_tenant")?,
+            egress_external_enabled: v.bool("egress.external_enabled")?,
+            egress_bytes_per_lease: v.u64("limits.egress_bytes_per_lease")?,
+            egress_bytes_per_tenant_day: v.u64("limits.egress_bytes_per_tenant_day")?,
         })
     }
 
@@ -431,6 +437,39 @@ impl Config {
     /// transaction beside [`max_concurrent_jobs`](Self::max_concurrent_jobs).
     pub fn max_concurrent_jobs_per_tenant(&self) -> u32 {
         self.max_concurrent_jobs_per_tenant
+    }
+
+    /// Returns `egress.external_enabled` (default `false`): whether jobs
+    /// may reach external destinations at all. One of the four things that
+    /// must agree before a lease may reach anything (Step 4f, slice 3).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_config::{schema, ConfigDocument};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let seed = ConfigDocument::parse(&schema().seed_text())?;
+    /// assert!(!seed.config().egress_external_enabled());
+    /// assert_eq!(seed.config().egress_bytes_per_lease(), 256 * 1024 * 1024);
+    /// assert_eq!(seed.config().egress_bytes_per_tenant_day(), 1024 * 1024 * 1024);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn egress_external_enabled(&self) -> bool {
+        self.egress_external_enabled
+    }
+
+    /// Returns `limits.egress_bytes_per_lease`, `1..=1 TiB`: the most bytes
+    /// one lease may carry, both directions together.
+    pub fn egress_bytes_per_lease(&self) -> u64 {
+        self.egress_bytes_per_lease
+    }
+
+    /// Returns `limits.egress_bytes_per_tenant_day`, `1..=1 TiB`: the most
+    /// bytes one member's jobs may carry in one UTC day.
+    pub fn egress_bytes_per_tenant_day(&self) -> u64 {
+        self.egress_bytes_per_tenant_day
     }
 
     /// Returns `true` when a pod of `pod_bytes` bytes is over quota: the

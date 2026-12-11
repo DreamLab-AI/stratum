@@ -26,8 +26,8 @@ use stratum_node_core::{DidNostr, ImageId, WorkspaceMode};
 use stratum_work_wire::runner::{
     container_name, slot_container_name, CreateRequest, SlotRole, LABEL_GENERATION,
     LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE,
-    LABEL_SLOT, PROFILE_VERSION, ROLE_WORKSPACE, WIPE_PROFILE_VERSION, WIPE_REPORT_TARGET,
-    WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
+    LABEL_SLOT, PROFILE_VERSION, PROFILE_VERSION_EGRESS, ROLE_WORKSPACE, WIPE_PROFILE_VERSION,
+    WIPE_REPORT_TARGET, WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
 };
 
 use crate::backend::{BindMount, BindOptions, ContainerSpec, SpecEnv};
@@ -119,6 +119,25 @@ pub fn build_spec(node: &DidNostr, lease_bridge: &str, request: &CreateRequest) 
         extra_hosts: Vec::new(),
         nofile: None,
     }
+}
+
+/// Adds the egress mount to a job's spec (Step 4f, slice 3): one more
+/// bind mount, `source` at `/run/stratum-egress`, read-only, and the profile
+/// label `job/2`.
+///
+/// `source` is [`crate::egress_dir::EgressBridge::source_of`]: the runner's
+/// own bridge and the lease identifier the request was validated to carry,
+/// never a path from the request, and a directory the runner has just made
+/// or checked. The container's network mode stays `none`.
+pub fn mount_egress(spec: &mut ContainerSpec, source: &str) {
+    spec.mounts.push(BindMount {
+        source: source.to_owned(),
+        target: stratum_work_wire::egress::JOB_EGRESS_DIR.to_owned(),
+        read_only: true,
+        options: BindOptions::Default,
+    });
+    spec.labels
+        .insert(LABEL_PROFILE.to_owned(), PROFILE_VERSION_EGRESS.to_owned());
 }
 
 /// Adds a workspace slot to a job's spec: one more bind mount,

@@ -1357,3 +1357,67 @@ fn ft8_stewards_are_in_the_public_configuration_and_its_hash() {
     );
     assert_ne!(set.public_hash(), seed.public_hash(), "changes the hash");
 }
+
+/// SJ83: the egress switch and the two byte limits have schema entries,
+/// defaults (off, 256 MiB, 1 GiB), ranges and the `live` apply class, and
+/// appear in the serialised schema; the switch is public, so it changes the
+/// public hash.
+#[test]
+fn sj83_the_egress_fields_have_schema_entries_defaults_ranges_and_a_live_class() {
+    let schema = stratum_node_config::schema();
+    let json = serde_json::to_value(schema).expect("schema serialises");
+    let fields = json["fields"].as_array().expect("fields");
+    let shown = |path: &str| {
+        fields
+            .iter()
+            .find(|f| f["path"] == path)
+            .unwrap_or_else(|| panic!("{path} is in the serialised schema"))
+            .clone()
+    };
+    for (path, default, min, max) in [
+        (
+            "limits.egress_bytes_per_lease",
+            268_435_456_u64,
+            1_u64,
+            1_099_511_627_776_u64,
+        ),
+        (
+            "limits.egress_bytes_per_tenant_day",
+            1_073_741_824,
+            1,
+            1_099_511_627_776,
+        ),
+    ] {
+        let field = schema.fields().find(|f| f.path() == path).expect(path);
+        assert_eq!(field.apply_class(), stratum_node_config::ApplyClass::Live);
+        let entry = shown(path);
+        assert_eq!(
+            entry["type"],
+            serde_json::json!({"kind": "integer", "min": min, "max": max}),
+            "{path} range"
+        );
+        assert_eq!(entry["default"], default, "{path} default");
+        assert_eq!(entry["apply_class"], "live");
+    }
+    let switch = shown("egress.external_enabled");
+    assert_eq!(switch["default"], false, "off by default");
+    assert_eq!(switch["apply_class"], "live");
+
+    let seed = ConfigDocument::parse(&schema.seed_text()).expect("seed validates");
+    assert!(!seed.config().egress_external_enabled());
+    let on = ConfigDocument::parse(
+        "schema_version = 1\n[egress]\nexternal_enabled = true\n[limits]\negress_bytes_per_lease = 1000\negress_bytes_per_tenant_day = 5000\n",
+    )
+    .expect("valid");
+    assert!(on.config().egress_external_enabled());
+    assert_eq!(on.config().egress_bytes_per_lease(), 1000);
+    assert_eq!(on.config().egress_bytes_per_tenant_day(), 5000);
+    assert_ne!(on.public_hash(), seed.public_hash());
+    for text in [
+        "schema_version = 1\n[limits]\negress_bytes_per_lease = 0\n",
+        "schema_version = 1\n[limits]\negress_bytes_per_tenant_day = 1099511627777\n",
+        "schema_version = 1\n[egress]\nexternal_enabled = \"yes\"\n",
+    ] {
+        assert!(ConfigDocument::parse(text).is_err(), "{text}");
+    }
+}

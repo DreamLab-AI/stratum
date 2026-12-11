@@ -116,6 +116,7 @@ pub(super) fn request(owner: DidNostr, lease: LeaseId) -> CreateRequest {
             period_end: None,
         },
         workspace: None,
+        egress: false,
         not_after: not_after(),
     }
 }

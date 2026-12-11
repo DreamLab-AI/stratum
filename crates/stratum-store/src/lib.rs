@@ -44,11 +44,13 @@
 //! version 4 adds the Step 3b catalogue, installations, grants, application
 //! keys, jobs, leases and workspace slots; version 5 adds federation peers,
 //! the outbox and the inbox; version 6 adds memory grants; version 7 adds
-//! calendar schedules and the scheduler's indexes; version 8
-//! ([`DB_SCHEMA_VERSION`]) adds `installation_secret`, the names and states
-//! of the secrets the signer holds (never a value), `secret_release`, the
-//! leases and names already released, and nothing for the
-//! later slices of Step 4f. [`Store::open`]
+//! calendar schedules and the scheduler's indexes; version 8 adds
+//! `installation_secret`, the names and states of the secrets the signer
+//! holds (never a value), and `secret_release`, the leases and names
+//! already released; version 9 ([`DB_SCHEMA_VERSION`]) adds approved
+//! egress (Step 4f, slice 3): `application_egress`, `installation_egress`
+//! (what a member consented to, as the node computed it), `egress_usage`
+//! and `egress_day`, and changes no existing table. [`Store::open`]
 //! (or [`Store::open_with_grace`]) migrates an older file in one immediate
 //! transaction that also appends one `store.migrated` audit record, leaving
 //! every earlier audit
@@ -275,6 +277,7 @@ mod app_key;
 mod application;
 mod audit;
 mod db;
+mod egress;
 mod error;
 mod federation;
 mod installation;
@@ -322,6 +325,11 @@ pub use audit::{
     AUDIT_HASH_DOMAIN,
 };
 pub use db::DatabaseError;
+pub use egress::{
+    EgressConsentRecord, EgressInputs, EgressLeaseInput, EgressOffer, EgressRecorded,
+    EgressUsageRow, MAX_REFUSALS_PER_LEASE, MAX_REPORTED_COUNTER, MAX_USAGE_DESTINATIONS_PER_LEASE,
+    SECS_PER_DAY,
+};
 pub use error::{
     ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, FederationError,
     InstallationError, InvitationError, JobError, MemberError, MemoryGrantError, OpenError,

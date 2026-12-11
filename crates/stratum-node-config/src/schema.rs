@@ -817,6 +817,46 @@ static FIELDS: &[FieldDescriptor] = &[
         apply_class: ApplyClass::Live,
         rule: None,
     },
+    FieldDescriptor {
+        path: "egress.external_enabled",
+        value_type: ValueType::Boolean,
+        default: StaticDefault::Bool(false),
+        description: "Whether jobs may reach external destinations at all. Off by default. \
+            Even when on, a job reaches only the destinations its application's manifest \
+            declares, the administrator approved for that application and the member \
+            consented to; this switch is one of the four that must all agree. The node also \
+            needs the egress service running (the egress profile of the Compose file). \
+            Turning it off takes effect at the egress service's next poll, within seconds.",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.egress_bytes_per_lease",
+        value_type: ValueType::Integer {
+            min: 1,
+            max: 1_099_511_627_776,
+        },
+        default: StaticDefault::Int(268_435_456),
+        description: "Most bytes, both directions of every tunnel together, one job attempt may \
+            carry to approved destinations: 268435456 is 256 MiB. The manifest may ask for \
+            less; the smaller of the two applies. At least 1 and at most 1099511627776 (1 TiB).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
+    FieldDescriptor {
+        path: "limits.egress_bytes_per_tenant_day",
+        value_type: ValueType::Integer {
+            min: 1,
+            max: 1_099_511_627_776,
+        },
+        default: StaticDefault::Int(1_073_741_824),
+        description: "Most bytes one member's jobs may carry to approved destinations in one \
+            UTC day: 1073741824 is 1 GiB. Counted from what the egress service reports, so a \
+            lease already running may carry past it by what one poll interval allows. At \
+            least 1 and at most 1099511627776 (1 TiB).",
+        apply_class: ApplyClass::Live,
+        rule: None,
+    },
 ];
 
 #[cfg(test)]
@@ -866,7 +906,8 @@ mod tests {
                 "federation",
                 "membership",
                 "limits",
-                "runner"
+                "runner",
+                "egress"
             ],
             "section order"
         );

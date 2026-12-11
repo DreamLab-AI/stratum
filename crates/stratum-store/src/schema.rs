@@ -40,7 +40,10 @@ use crate::error::OpenError;
 /// ([`OpenError::UnsupportedAuditEncoding`]). There is no downgrade: a
 /// Step 3a binary refuses a version 4 file without changing it, and a
 /// binary that knows version 6 refuses a version 7 file.
-pub const DB_SCHEMA_VERSION: u32 = 8;
+pub const DB_SCHEMA_VERSION: u32 = 9;
+
+/// The schema version Step 4f, slice 2, wrote: secrets.
+pub(crate) const STEP8_SCHEMA_VERSION: u32 = 8;
 
 /// The schema version Step 4f, slice 1, wrote: calendar schedules and the
 /// scheduler's indexes.
@@ -537,6 +540,53 @@ CREATE INDEX memory_remote_request_updated ON memory_remote_request (updated_at)
 /// value, a ciphertext or a signature. `secret_release` holds one row per
 /// lease and name already released, so that once per lease and name is kept
 /// in the store.
+/// Step 4f, slice 3: approved egress. Four tables, none of which touches
+/// an existing one, so the installation and application selects of the
+/// earlier steps stand:
+///
+/// | Table | Holds |
+/// |---|---|
+/// | `application_egress` | the administrator's approval of the external class, per application; no row is the same as off |
+/// | `installation_egress` | what the member consented to: the node's own computation at consent (destinations and secret names) and its hash; never read from a request |
+/// | `egress_usage` | the egress service's cumulative counts per lease, destination and reason (`''` for bytes carried, a reason for a refusal), and whether the audit record for it was written |
+/// | `egress_day` | the bytes an owner's leases carried each UTC day |
+const MIGRATION_V9: &str = "
+CREATE TABLE application_egress (
+    application_id TEXT NOT NULL PRIMARY KEY REFERENCES application (id),
+    external       INTEGER NOT NULL CHECK (external IN (0, 1)),
+    updated_at     INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE installation_egress (
+    installation_id   TEXT NOT NULL PRIMARY KEY REFERENCES installation (id),
+    terms_sha256      BLOB NOT NULL CHECK (length(terms_sha256) = 32),
+    destinations_json TEXT NOT NULL,
+    secrets_json      TEXT NOT NULL,
+    consented_at      INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE egress_usage (
+    lease_id   TEXT NOT NULL REFERENCES lease (id),
+    host       TEXT NOT NULL,
+    port       INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    reason     TEXT NOT NULL,
+    tunnels    INTEGER NOT NULL CHECK (tunnels >= 0),
+    bytes_up   INTEGER NOT NULL CHECK (bytes_up >= 0),
+    bytes_down INTEGER NOT NULL CHECK (bytes_down >= 0),
+    audited    INTEGER NOT NULL DEFAULT 0 CHECK (audited IN (0, 1)),
+    PRIMARY KEY (lease_id, host, port, reason)
+) STRICT;
+
+CREATE INDEX egress_usage_unaudited ON egress_usage (lease_id) WHERE audited = 0;
+
+CREATE TABLE egress_day (
+    owner TEXT NOT NULL REFERENCES member (did),
+    day   INTEGER NOT NULL,
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    PRIMARY KEY (owner, day)
+) STRICT;
+";
+
 const MIGRATION_V8: &str = "
 CREATE TABLE installation_secret (
     installation_id TEXT NOT NULL REFERENCES installation (id),
@@ -603,6 +653,8 @@ pub(crate) enum Probe {
     Step6,
     /// A Stratum store at version 7 (Step 4f, slice 1), likewise.
     Step7,
+    /// A Stratum store at version 8 (Step 4f, slice 2), likewise.
+    Step8,
     /// A Stratum store at the supported version.
     Current,
 }
@@ -619,6 +671,7 @@ impl Probe {
             Self::Step5 => Some(STEP5_SCHEMA_VERSION),
             Self::Step6 => Some(STEP6_SCHEMA_VERSION),
             Self::Step7 => Some(STEP7_SCHEMA_VERSION),
+            Self::Step8 => Some(STEP8_SCHEMA_VERSION),
             Self::Current => Some(DB_SCHEMA_VERSION),
         }
     }
@@ -812,6 +865,10 @@ fn probe_consistently(conn: &Connection) -> Result<Probe, OpenError> {
 ///
 /// A fresh file is created at version 1 and taken through every migration,
 /// so a new file and a migrated one hold the same schema text.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per schema version, each a run of the later migrations"
+)]
 fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, OpenError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -848,6 +905,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v5_to_v6(&tx)?;
             migrate_v6_to_v7(&tx)?;
             migrate_v7_to_v8(&tx)?;
+            migrate_v8_to_v9(&tx)?;
         }
         Probe::Step1 => {
             migrate_v1_to_v2(&tx)?;
@@ -857,6 +915,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v5_to_v6(&tx)?;
             migrate_v6_to_v7(&tx)?;
             migrate_v7_to_v8(&tx)?;
+            migrate_v8_to_v9(&tx)?;
             record_migration(&tx, BASE_SCHEMA_VERSION, migration)?;
         }
         Probe::Step2 => {
@@ -866,6 +925,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v5_to_v6(&tx)?;
             migrate_v6_to_v7(&tx)?;
             migrate_v7_to_v8(&tx)?;
+            migrate_v8_to_v9(&tx)?;
             record_migration(&tx, STEP2_SCHEMA_VERSION, migration)?;
         }
         Probe::Step3 => {
@@ -874,6 +934,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v5_to_v6(&tx)?;
             migrate_v6_to_v7(&tx)?;
             migrate_v7_to_v8(&tx)?;
+            migrate_v8_to_v9(&tx)?;
             record_migration(&tx, STEP3_SCHEMA_VERSION, migration)?;
         }
         Probe::Step4 => {
@@ -881,22 +942,30 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v5_to_v6(&tx)?;
             migrate_v6_to_v7(&tx)?;
             migrate_v7_to_v8(&tx)?;
+            migrate_v8_to_v9(&tx)?;
             record_migration(&tx, STEP4_SCHEMA_VERSION, migration)?;
         }
         Probe::Step5 => {
             migrate_v5_to_v6(&tx)?;
             migrate_v6_to_v7(&tx)?;
             migrate_v7_to_v8(&tx)?;
+            migrate_v8_to_v9(&tx)?;
             record_migration(&tx, STEP5_SCHEMA_VERSION, migration)?;
         }
         Probe::Step6 => {
             migrate_v6_to_v7(&tx)?;
             migrate_v7_to_v8(&tx)?;
+            migrate_v8_to_v9(&tx)?;
             record_migration(&tx, STEP6_SCHEMA_VERSION, migration)?;
         }
         Probe::Step7 => {
             migrate_v7_to_v8(&tx)?;
+            migrate_v8_to_v9(&tx)?;
             record_migration(&tx, STEP7_SCHEMA_VERSION, migration)?;
+        }
+        Probe::Step8 => {
+            migrate_v8_to_v9(&tx)?;
+            record_migration(&tx, STEP8_SCHEMA_VERSION, migration)?;
         }
         Probe::Current => {}
     }
@@ -1024,6 +1093,14 @@ fn migrate_v7_to_v8(conn: &Connection) -> Result<(), OpenError> {
     set_schema_version(conn, 7, 8)
 }
 
+/// Runs the version 9 migration inside the caller's transaction and writes
+/// version 9.
+fn migrate_v8_to_v9(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V9)
+        .map_err(DatabaseError::from)?;
+    set_schema_version(conn, 8, 9)
+}
+
 /// The time stamped on the migration record: the store has no clock, so it
 /// is the latest time already in the audit chain, which keeps the chain's
 /// times non-decreasing.
@@ -1071,6 +1148,8 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     };
     let probe = if version == i64::from(DB_SCHEMA_VERSION) {
         Probe::Current
+    } else if version == i64::from(STEP8_SCHEMA_VERSION) {
+        Probe::Step8
     } else if version == i64::from(STEP7_SCHEMA_VERSION) {
         Probe::Step7
     } else if version == i64::from(STEP6_SCHEMA_VERSION) {

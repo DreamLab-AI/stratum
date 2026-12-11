@@ -63,6 +63,10 @@ pub const LABEL_LEASE: &str = "org.stratum.lease";
 pub const LABEL_PROFILE: &str = "org.stratum.profile";
 /// The versioned job profile the runner applies.
 pub const PROFILE_VERSION: &str = "job/1";
+/// The profile of a job with approved egress (Step 4f, slice 3): `job/1`
+/// and one more read-only mount, the lease's directory of the egress
+/// bridge at `/run/stratum-egress`. Still no network of its own.
+pub const PROFILE_VERSION_EGRESS: &str = "job/2";
 /// The label naming the workspace slot a container mounts: on a job
 /// container with a workspace, and on every wipe and check container.
 pub const LABEL_SLOT: &str = "org.stratum.slot";
@@ -730,6 +734,14 @@ pub struct CreateRequest {
     pub env: JobEnv,
     /// The workspace mount; `null` for a job without a workspace.
     pub workspace: Option<WorkspaceMount>,
+    /// Whether the job has approved egress (Step 4f, slice 3): the runner
+    /// then mounts the lease's directory of the egress bridge, read-only,
+    /// at `/run/stratum-egress`. The container keeps no network. Absent
+    /// (false) it is not serialised, so a create without egress is the
+    /// body it always was; a runner older than slice 3 refuses a create
+    /// that carries it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub egress: bool,
     /// The controller's `CLOCK_MONOTONIC` reading plus 30 s: the runner
     /// does not begin the create after it (409 `create_expired`).
     pub not_after: MonoNanos,
@@ -846,6 +858,10 @@ pub struct ContainerList {
 /// The answer to `DELETE /v1/containers/{lease}`: `{}`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Removed {}
+
+/// The answer to `POST /v1/egress/{lease}`: `{}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EgressPrepared {}
 
 /// An error answer on an internal socket:
 /// `{"error":{"code","message","field"?,"blocked"?}}`.
@@ -1163,6 +1179,20 @@ impl RunnerClient {
             None,
         )
         .map(|_| ())
+    }
+
+    /// `POST /v1/egress/{lease}`: the runner makes `<egress bridge>/<lease>`,
+    /// a directory it owns and the egress service cannot replace, so that
+    /// the service can place the lease's `egress.sock` inside it. Idempotent.
+    /// Call it before the create of a job with approved egress.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `conflict` when the runner has no
+    /// egress bridge or the bridge is not as the runner requires;
+    /// [`ClientError::Io`] and [`ClientError::Protocol`].
+    pub fn prepare_egress(&self, lease: &LeaseId) -> Result<EgressPrepared, ClientError> {
+        self.post(&format!("/v1/egress/{lease}"), None)
     }
 
     /// `POST /v1/slots/{slot}/reserve`: checks that the slot is mounted,

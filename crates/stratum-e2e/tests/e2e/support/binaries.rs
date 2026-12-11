@@ -106,6 +106,7 @@ pub(crate) struct WorkBinaries {
     fake_docker: PathBuf,
     runner: Option<PathBuf>,
     proxy: Option<PathBuf>,
+    egress_jobs: Option<PathBuf>,
     report: Option<PathBuf>,
     probe: Option<PathBuf>,
     /// cargo's standard error when the work crates did not all build.
@@ -126,6 +127,11 @@ impl WorkBinaries {
     /// `stratum-pod-proxy`.
     pub(crate) fn proxy(&self) -> &PathBuf {
         self.need(self.proxy.as_ref(), "stratum-pod-proxy")
+    }
+
+    /// `stratum-egress-jobs` (Step 4f, slice 3).
+    pub(crate) fn egress_jobs(&self) -> &PathBuf {
+        self.need(self.egress_jobs.as_ref(), "stratum-egress-jobs")
     }
 
     /// `stratum-report`.
@@ -224,11 +230,15 @@ pub(crate) fn work_binaries() -> &'static WorkBinaries {
             .into_iter()
             .find_map(|(name, path)| (name == "stratum-fake-docker").then_some(path))
             .expect("cargo reports the stratum-fake-docker executable");
-        let (built, build_error) =
-            match cargo_bins(&["stratum-runner", "stratum-pod-proxy", "stratum-report"]) {
-                Ok(built) => (built, None),
-                Err(err) => (Vec::new(), Some(err)),
-            };
+        let (built, build_error) = match cargo_bins(&[
+            "stratum-runner",
+            "stratum-pod-proxy",
+            "stratum-report",
+            "stratum-egress",
+        ]) {
+            Ok(built) => (built, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
         let find = |wanted: &str| {
             built
                 .iter()
@@ -238,6 +248,7 @@ pub(crate) fn work_binaries() -> &'static WorkBinaries {
             fake_docker,
             runner: find("stratum-runner"),
             proxy: find("stratum-pod-proxy"),
+            egress_jobs: find("stratum-egress-jobs"),
             report: find("stratum-report"),
             probe: find("stratum-probe"),
             build_error,
