@@ -3,6 +3,11 @@
 //! second consent) and SJ156 (the administrator's two commands), against the
 //! stand-in gate.
 
+#![allow(
+    clippy::fn_params_excessive_bools,
+    reason = "test helpers that name the classes of one application"
+)]
+
 mod gate_support;
 mod support;
 
@@ -117,7 +122,11 @@ fn terms(installation: &str, external: bool, lan_on: bool, actuates: bool) -> Eg
     } else {
         base
     };
-    base.with_actuation(actuates)
+    if actuates {
+        base.with_actuation()
+    } else {
+        base
+    }
 }
 
 fn flat(text: &str) -> String {

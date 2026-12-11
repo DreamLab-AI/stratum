@@ -57,7 +57,7 @@ impl Connector for Echo {
     }
 }
 
-/// A real ClientHello naming `host`, made by rustls's own client.
+/// A real `ClientHello` naming `host`, made by rustls's own client.
 fn hello(host: &str) -> Vec<u8> {
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)

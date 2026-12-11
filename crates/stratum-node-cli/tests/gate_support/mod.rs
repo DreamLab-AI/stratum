@@ -276,6 +276,10 @@ pub enum Tamper {
 /// is approved for it, how it spoils the offer, what is in force and
 /// whether it refuses the consent for its terms.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a script of independent switches the tests flip one at a time"
+)]
 pub struct EgressScript {
     /// The administrator approved the application's external list.
     pub approved: bool,
@@ -1379,8 +1383,12 @@ fn scripted_terms(
     let application: ApplicationId = application.parse().expect("application id");
     let secrets: Vec<String> = manifest.secrets.iter().map(|s| s.name.clone()).collect();
     let true_terms = EgressTerms::new(installation, application, external.clone(), secrets.clone())
-        .with_lan(lan.clone())
-        .with_actuation(actuates);
+        .with_lan(lan.clone());
+    let true_terms = if actuates {
+        true_terms.with_actuation()
+    } else {
+        true_terms
+    };
     let mut sent_destinations = external;
     let mut sent_lan = lan;
     let mut sent_actuates = actuates;
@@ -1397,8 +1405,12 @@ fn scripted_terms(
         Tamper::ExtraActuation => sent_actuates = true,
     }
     let sent = EgressTerms::new(installation, application, sent_destinations, sent_secrets)
-        .with_lan(sent_lan)
-        .with_actuation(sent_actuates);
+        .with_lan(sent_lan);
+    let sent = if sent_actuates {
+        sent.with_actuation()
+    } else {
+        sent
+    };
     let mut offered = serde_json::to_value(sent.offered()).expect("json");
     if script.tamper == Tamper::Hash {
         offered["terms_sha256"] = json!(Sha256Digest::of(b"another"));

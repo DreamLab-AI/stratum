@@ -106,6 +106,10 @@ impl Session {
     /// [`CliError::NotConfirmed`], and key, transport, protocol and server
     /// errors (`invalid` naming the failed rule, `image_absent`,
     /// `image_has_volumes`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one command: read the manifest, print what it declares, ask, send and check the answer"
+    )]
     pub fn application_add(
         &self,
         manifest_file: &Path,

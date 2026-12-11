@@ -22,8 +22,8 @@
 //! - SJ91, SJ92, SJ94, SJ95, SJ98, SJ105, SJ107: one installation, one job
 //!   with a socket, the destinations it may reach, and the audit.
 //! - SJ94: a job whose lease no egress service holds gets no container.
-//! - SJ158 to SJ160 (slice 4): the LAN class, a widened approval and the
-//!   member's second consent, and an application that says it acts.
+//! - SJ158, SJ160 (slice 4b): a widened approval and the member's second
+//!   consent (the LAN class), and an application that says it acts.
 
 use std::time::Duration;
 
@@ -869,7 +869,7 @@ fn sj106_the_day_is_counted_from_the_reports_and_the_cap_follows_it() {
 }
 
 /// The probe's manifest with a LAN list beside the external one.
-fn lan_manifest(name: &str, actuates: bool) -> Value {
+fn lan_manifest(name: &str) -> Value {
     let mut manifest = manifest(name);
     manifest["egress"] = json!({
         "external": [{"host": LISTED, "port": 443}],
@@ -877,11 +877,17 @@ fn lan_manifest(name: &str, actuates: bool) -> Value {
             {"host": LAN_NAME, "port": 443},
             {"host": "192.168.10.7", "port": 8080}
         ],
-        "actuates": actuates
+        "actuates": false
     });
-    if actuates {
-        manifest["schedule"] = json!({"missed": "skip"});
-    }
+    manifest
+}
+
+/// The same manifest, saying that the application acts on something
+/// outside the node, with the missed-run policy that goes with it.
+fn acting_manifest(name: &str) -> Value {
+    let mut manifest = lan_manifest(name);
+    manifest["egress"]["actuates"] = json!(true);
+    manifest["schedule"] = json!({"missed": "skip"});
     manifest
 }
 
@@ -913,7 +919,7 @@ fn approve_classes(
         .ok();
 }
 
-/// SJ158, SJ159: an approval that widens after a consent adds nothing to
+/// SJ158: an approval that widens after a consent adds nothing to
 /// that installation: the view says the node offers more and nothing of it is
 /// in force, the job's attempt at the new LAN name is refused as unlisted,
 /// and only the member's second consent, to the hash of what was shown,
@@ -936,7 +942,7 @@ fn sj158_a_widened_approval_waits_for_the_members_second_consent() {
     );
     stack.start(Part::Egress);
     // Approved for the external class only.
-    let app = approve(&stack, &lan_manifest("net", false), Approval::Egress);
+    let app = approve(&stack, &lan_manifest("net"), Approval::Egress);
     let a = stack.member("a", b"a's input");
     stack
         .node
@@ -1081,7 +1087,7 @@ fn sj160_an_application_that_acts_is_offered_nothing_without_its_own_approval() 
         &t0.to_string(),
     );
     stack.start(Part::Egress);
-    let manifest = lan_manifest("net", true);
+    let manifest = acting_manifest("net");
     let file = stack
         .node
         .dirs
@@ -1143,8 +1149,5 @@ fn sj160_an_application_that_acts_is_offered_nothing_without_its_own_approval() 
         .ok()
         .json();
     assert_eq!(view["egress"]["actuates_in_force"], true, "{view}");
-    assert!(!view["egress"]["in_force"]
-        .as_array()
-        .expect("list")
-        .is_empty());
+    assert_ne!(view["egress"]["in_force"], json!([]), "{view}");
 }

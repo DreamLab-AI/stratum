@@ -369,7 +369,8 @@ fn sj122_the_statement_is_pinned_and_the_terms_hash_covers_it() {
         "not what answers to them",
         "the first message of an external connection names the same server",
         "a request addressed to a different site on a shared front end is not caught",
-        "the node refuses its own networks, loopback, link-local and metadata addresses",
+        "never connects to loopback, link-local or metadata addresses, or to a network it is itself attached to",
+        "it does not exclude the node's own address on the local network",
         "a device on the LAN receives whatever the job sends it",
         "Stratum cannot tell whether an application that does not say so acts",
         "this installation does not gain it until you consent again",
@@ -410,10 +411,10 @@ fn sj122_the_statement_is_pinned_and_the_terms_hash_covers_it() {
     // deliberate, visible change of this value.
     assert_eq!(
         Sha256Digest::of(EGRESS_STATEMENT.as_bytes()).to_string(),
-        "82ec8e12c3f8b9c04b95ec620ab7d3bc62f83a9adc37cdd57e620dddd1e995e3"
+        "34f9c19f48cffd0e4343913e382ed876e813e6b1b206c47e6d18478c0a592de9"
     );
     assert_eq!(
         terms.sha256().to_string(),
-        "15a83ee700ab1c7358baf2d184437c049338a985cd8963cecb3fc94e325f57c9"
+        "4cb32bacdfd367225e57cd3ba35ca8e2675dd231ba2a30cf890d00959dd68336"
     );
 }

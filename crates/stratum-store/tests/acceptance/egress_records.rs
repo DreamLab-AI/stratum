@@ -953,7 +953,7 @@ fn wide_terms() -> EgressTerms {
             lan("192.168.10.7", 8080),
             lan("nas.home.example", 445),
         ])
-        .with_actuation(true)
+        .with_actuation()
 }
 
 /// SJ136: the administrator's approval has three parts, each changed and
@@ -1121,6 +1121,10 @@ fn reconsent(
 /// installation, only when the hash is the node's, and it is audited with the
 /// hash it replaced; a resend answers the stored answer and writes nothing.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one second consent walked through every refusal, then the success, the replay and the narrowing"
+)]
 fn sj138_a_second_consent_replaces_the_stored_one_by_the_nodes_computation() {
     let first = terms(vec![dest("api.example.org", 443)]);
     let mut world = pending(ON);
@@ -1319,7 +1323,7 @@ fn sj139_a_schema_9_file_opens_at_schema_10_and_keeps_exactly_what_was_consented
         .expect("the consent");
     assert_eq!(stored.destinations, t.destinations());
     assert_eq!(stored.secrets, t.secrets());
-    assert!(stored.lan.is_empty());
+    assert_eq!(stored.lan, Vec::<LanDestination>::new());
     assert!(!stored.actuates);
     assert_eq!(stored.terms_sha256, *t.sha256().as_bytes());
     let inputs = store

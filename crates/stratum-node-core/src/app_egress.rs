@@ -89,18 +89,19 @@ pub const EGRESS_STATEMENT: &str = "While it runs, this application's job can se
      as the destination; that stops a job asking for one name and being served another by \
      name alone, but it cannot see inside the encrypted connection, so a request addressed to \
      a different site on a shared front end is not caught. A LAN destination is an address \
-     inside the ranges the node's operator wrote down, and the node refuses its own networks, \
-     loopback, link-local and metadata addresses whatever those ranges say; a device on the \
-     LAN receives whatever the job sends it. A job that says it acts on something outside the \
-     node (switches a device, sends a message) is shown to you as such and you consent to \
-     that too; Stratum cannot tell whether an application that does not say so acts. If the \
-     administrator later lets this application reach more, this installation does not gain it \
-     until you consent again. The node's controller decides what the egress service allows; \
-     if it stops answering, a change made to the list can take up to 300 seconds to reach \
-     connections already open. The node's operator can read the traffic's metadata and the \
-     job's memory, and the egress service and the host's firewall are trusted to hold to the \
-     list; Stratum states this and does not prevent it. Nothing is stored on this machine \
-     about it.";
+     inside the ranges the node's operator wrote down; the egress service never connects to \
+     loopback, link-local or metadata addresses, or to a network it is itself attached to, \
+     whatever those ranges say, but it does not exclude the node's own address on the local \
+     network, and a device on the LAN receives whatever the job sends it. A job that says it \
+     acts on something outside the node (switches a device, sends a message) is shown to you \
+     as such and you consent to that too; Stratum cannot tell whether an application that \
+     does not say so acts. If the administrator later lets this application reach more, this \
+     installation does not gain it until you consent again. The node's controller decides \
+     what the egress service allows; if it stops answering, a change made to the list can take \
+     up to 300 seconds to reach connections already open. The node's operator can read the \
+     traffic's metadata and the job's memory, and the egress service and the host's firewall \
+     are trusted to hold to the list; Stratum states this and does not prevent it. Nothing is \
+     stored on this machine about it.";
 
 /// Whether `host` is a destination name a manifest may declare: DNS labels
 /// of lower-case letters, digits and hyphens (not at either end), each of
@@ -477,7 +478,7 @@ impl EgressApproval {
 /// let lan = LanDestination::new("192.168.10.7", 8080).unwrap();
 /// let with_lan = other.clone().with_lan(vec![lan]);
 /// assert_ne!(with_lan.sha256(), other.sha256());
-/// assert_ne!(with_lan.clone().with_actuation(true).sha256(), with_lan.sha256());
+/// assert_ne!(with_lan.clone().with_actuation().sha256(), with_lan.sha256());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressTerms {
@@ -523,10 +524,10 @@ impl EgressTerms {
         self
     }
 
-    /// Sets whether the application acts on something outside the node.
+    /// Says that the application acts on something outside the node.
     #[must_use]
-    pub fn with_actuation(mut self, actuates: bool) -> Self {
-        self.actuates = actuates;
+    pub fn with_actuation(mut self) -> Self {
+        self.actuates = true;
         self
     }
 
@@ -640,14 +641,18 @@ impl OfferedEgress {
     /// Rebuilds the terms from what was offered, for the installation and
     /// application the client is consenting to.
     pub fn terms(&self, installation: InstallationId, application: ApplicationId) -> EgressTerms {
-        EgressTerms::new(
+        let terms = EgressTerms::new(
             installation,
             application,
             self.destinations.clone(),
             self.secrets.clone(),
         )
-        .with_lan(self.lan.clone())
-        .with_actuation(self.actuates)
+        .with_lan(self.lan.clone());
+        if self.actuates {
+            terms.with_actuation()
+        } else {
+            terms
+        }
     }
 }
 
@@ -968,6 +973,27 @@ fn intersect<T: Clone + Ord>(offered: &[T], consented: &[T]) -> Vec<T> {
     in_force
 }
 
+/// What a member consented to, by class, as [`egress_widens`] compares it
+/// with an offer.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::EgressConsented;
+///
+/// assert!(!EgressConsented::default().actuates);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EgressConsented<'a> {
+    /// The external destinations consented to.
+    pub external: &'a [EgressDestination],
+    /// The LAN destinations consented to.
+    pub lan: &'a [LanDestination],
+    /// Whether the consent covered the application acting on something
+    /// outside the node.
+    pub actuates: bool,
+}
+
 /// Whether the node offers more than a consent covers: a destination of
 /// either class, or the actuation declaration, that the consent does not
 /// hold. Only the member can close the difference, by consenting again.
@@ -975,28 +1001,24 @@ fn intersect<T: Clone + Ord>(offered: &[T], consented: &[T]) -> Vec<T> {
 /// # Examples
 ///
 /// ```
-/// use stratum_node_core::{egress_widens, EgressDestination, EgressOffered};
+/// use stratum_node_core::{egress_widens, EgressConsented, EgressDestination, EgressOffered};
 ///
 /// let a = EgressDestination::new("a.example.org", 443).unwrap();
 /// let b = EgressDestination::new("b.example.org", 443).unwrap();
 /// let offered = EgressOffered { external: vec![a.clone(), b], ..EgressOffered::default() };
-/// assert!(egress_widens(&offered, std::slice::from_ref(&a), &[], false));
+/// let held = EgressConsented { external: std::slice::from_ref(&a), ..EgressConsented::default() };
+/// assert!(egress_widens(&offered, &held));
 /// let narrower = EgressOffered { external: vec![a.clone()], ..EgressOffered::default() };
-/// assert!(!egress_widens(&narrower, &[a], &[], false));
+/// assert!(!egress_widens(&narrower, &held));
 /// ```
-pub fn egress_widens(
-    offered: &EgressOffered,
-    consented: &[EgressDestination],
-    consented_lan: &[LanDestination],
-    consented_actuation: bool,
-) -> bool {
+pub fn egress_widens(offered: &EgressOffered, consented: &EgressConsented<'_>) -> bool {
     offered
         .external
         .iter()
-        .any(|destination| !consented.contains(destination))
+        .any(|destination| !consented.external.contains(destination))
         || offered
             .lan
             .iter()
-            .any(|destination| !consented_lan.contains(destination))
-        || (offered.actuates && !consented_actuation)
+            .any(|destination| !consented.lan.contains(destination))
+        || (offered.actuates && !consented.actuates)
 }

@@ -1444,6 +1444,10 @@ fn sj110_application_egress_sends_the_approval_and_checks_the_answer() {
 /// declare before sending anything, and the answer must be the approval
 /// asked for.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one administrator walked through add, the refusals, egress and a mismatched answer"
+)]
 fn sj156_the_administrators_commands_carry_the_lan_class_and_the_actuation() {
     const APPLICATIONS: &str = "/api/v1/applications";
     let fx = Fixture::new();

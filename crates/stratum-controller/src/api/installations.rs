@@ -879,6 +879,10 @@ fn signature_event(ctx: &RequestCtx) -> Vec<u8> {
 /// free, and in both cases nothing is committed. The stored answer says
 /// `workspace: null`; [`confirmed`] then finishes the reservation at the
 /// runner and answers from the slot row.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the consent is one ordered procedure: authenticate, replay, slots, hash, commit, confirm"
+)]
 fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let id = installation_in_path(ctx, "/consent")?;
     let signer = signer_of(ctx, now)?;

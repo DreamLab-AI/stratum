@@ -125,16 +125,29 @@ fn sj114_an_answer_that_is_not_http_is_malformed() {
 #[test]
 fn sj157_an_ip_literal_is_sent_in_the_form_the_service_reads() {
     for (host, line) in [
-        ("192.168.10.7", "CONNECT 192.168.10.7:8080 HTTP/1.1\r\nHost: 192.168.10.7:8080\r\n\r\n"),
-        ("fd12:3456::7", "CONNECT [fd12:3456::7]:8080 HTTP/1.1\r\nHost: [fd12:3456::7]:8080\r\n\r\n"),
+        (
+            "192.168.10.7",
+            "CONNECT 192.168.10.7:8080 HTTP/1.1\r\nHost: 192.168.10.7:8080\r\n\r\n",
+        ),
+        (
+            "fd12:3456::7",
+            "CONNECT [fd12:3456::7]:8080 HTTP/1.1\r\nHost: [fd12:3456::7]:8080\r\n\r\n",
+        ),
     ] {
-        let (_dir, path, handle) = serve(b"HTTP/1.1 200 Connection Established\r\n\r\n", Tunnel::None);
+        let (_dir, path, handle) =
+            serve(b"HTTP/1.1 200 Connection Established\r\n\r\n", Tunnel::None);
         connect(&path, host, 8080, Duration::from_secs(5)).expect("tunnel");
         assert_eq!(handle.join().expect("server"), line);
     }
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("none.sock");
-    for host in ["[fd12:3456::7]", "fd12:3456::7%eth0", "fd12:3456::7\r\nX: y", "::g", "1:2"] {
+    for host in [
+        "[fd12:3456::7]",
+        "fd12:3456::7%eth0",
+        "fd12:3456::7\r\nX: y",
+        "::g",
+        "1:2",
+    ] {
         assert!(
             matches!(
                 connect(&path, host, 8080, Duration::from_secs(1)),

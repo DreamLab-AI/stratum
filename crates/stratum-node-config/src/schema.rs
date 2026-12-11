@@ -854,10 +854,13 @@ static FIELDS: &[FieldDescriptor] = &[
             or fd12:3456::/48), at most 16, each inside private space (10.0.0.0/8, \
             172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 or fc00::/7) and overlapping nothing \
             no class may reach (loopback, link-local, multicast, the metadata addresses, the \
-            reserved and translated blocks). Write the narrowest ranges that hold the devices: \
-            a range that covers the Docker bridge's gateway or the host's own address is \
-            refused at connect by the egress service, but is still a mistake. The network and \
-            broadcast address of each IPv4 range are never reached.",
+            reserved and translated blocks). Write the narrowest ranges that hold the devices, \
+            and keep them off this node's own address on the network: the egress service \
+            refuses an address on a network it is itself attached to (its Docker bridge, \
+            whose gateway is the host), but it does not know the node's address on your LAN, \
+            and a job allowed to reach a range that holds it can reach every port the node \
+            publishes there. The network and broadcast address of each IPv4 range are never \
+            reached.",
         apply_class: ApplyClass::Live,
         rule: Some(rules::lan_cidrs),
     },

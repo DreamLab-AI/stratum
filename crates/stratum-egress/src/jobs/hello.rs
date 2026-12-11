@@ -1,8 +1,8 @@
 //! The server-name check of an external tunnel (Step 4f, slice 4): the
-//! first bytes the job sends through a tunnel must be a TLS ClientHello whose
+//! first bytes the job sends through a tunnel must be a TLS `ClientHello` whose
 //! server name is the destination's host.
 //!
-//! The parsing is `rustls::server::Acceptor`, which reads a ClientHello far
+//! The parsing is `rustls::server::Acceptor`, which reads a `ClientHello` far
 //! enough to read its extensions and does nothing else; this service has no
 //! TLS provider and no certificate. The bytes read are kept and forwarded
 //! unchanged once the name has been checked, so the job's own handshake with
@@ -13,7 +13,7 @@
 //! host, certificate and routing are chosen by the server name. It does not
 //! see inside the encrypted connection, so a request whose `Host` header (or
 //! `:authority`) differs from the server name, on a front end that routes by
-//! it, is not caught; and a ClientHello that carries Encrypted Client Hello
+//! it, is not caught; and a `ClientHello` that carries Encrypted Client Hello
 //! shows only its outer name and is refused unless that is the destination.
 //! The statement the member consents to says so.
 
@@ -23,24 +23,24 @@ use rustls::server::Acceptor;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::time::timeout;
 
-/// The most bytes read looking for a ClientHello: far more than any
-/// ClientHello, post-quantum key shares included, and bounded so that a job
+/// The most bytes read looking for a `ClientHello`: far more than any
+/// `ClientHello`, post-quantum key shares included, and bounded so that a job
 /// cannot hold the service's memory.
 pub(crate) const MAX_HELLO_BYTES: usize = 64 * 1024;
 
 /// What the first bytes of a tunnel were.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Hello {
-    /// A ClientHello naming this server (as sent, any case).
+    /// A `ClientHello` naming this server (as sent, any case).
     Name(String),
-    /// A ClientHello with no `server_name`.
+    /// A `ClientHello` with no `server_name`.
     NoName,
-    /// Not a TLS ClientHello: other bytes, a malformed hello, or a
+    /// Not a TLS `ClientHello`: other bytes, a malformed hello, or a
     /// connection that ended or went quiet before a whole one arrived.
-    NotHello,
+    Other,
 }
 
-/// Reads a ClientHello from `client`, starting with the `initial` bytes it
+/// Reads a `ClientHello` from `client`, starting with the `initial` bytes it
 /// has already sent, within `within`. Returns every byte read, in order,
 /// and what they were.
 pub(crate) async fn read_hello<S: AsyncRead + Unpin>(
@@ -68,20 +68,20 @@ pub(crate) async fn read_hello<S: AsyncRead + Unpin>(
                         .map_or(Hello::NoName, |name| Hello::Name(name.to_owned()));
                 }
                 Ok(None) => {}
-                Err(_) => return Hello::NotHello,
+                Err(_) => return Hello::Other,
             }
             if seen.len() >= MAX_HELLO_BYTES {
-                return Hello::NotHello;
+                return Hello::Other;
             }
             let mut chunk = [0_u8; 4096];
             match client.read(&mut chunk).await {
-                Ok(0) | Err(_) => return Hello::NotHello,
+                Ok(0) | Err(_) => return Hello::Other,
                 Ok(n) => seen.extend_from_slice(&chunk[..n]),
             }
         }
     })
     .await;
-    (seen, outcome.unwrap_or(Hello::NotHello))
+    (seen, outcome.unwrap_or(Hello::Other))
 }
 
 /// Whether the name a hello carried is the destination's host: equal

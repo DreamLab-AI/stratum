@@ -34,6 +34,14 @@ impl fmt::Debug for SecretRef {
     }
 }
 
+/// The node's three egress switches, held together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EgressSwitches {
+    external: bool,
+    lan: bool,
+    actuation: bool,
+}
+
 /// The effective configuration of a valid document, with one strongly typed
 /// getter per schema field.
 ///
@@ -86,10 +94,8 @@ pub struct Config {
     installations_per_tenant: u32,
     job_min_interval_secs: u64,
     max_concurrent_jobs_per_tenant: u32,
-    egress_external_enabled: bool,
-    egress_lan_enabled: bool,
+    egress_switches: EgressSwitches,
     egress_lan_cidrs: Vec<stratum_node_core::Cidr>,
-    egress_actuation_enabled: bool,
     egress_bytes_per_lease: u64,
     egress_bytes_per_tenant_day: u64,
 }
@@ -141,8 +147,11 @@ impl Config {
             installations_per_tenant: v.u32("limits.installations_per_tenant")?,
             job_min_interval_secs: v.u64("limits.job_min_interval_secs")?,
             max_concurrent_jobs_per_tenant: v.u32("runner.max_concurrent_jobs_per_tenant")?,
-            egress_external_enabled: v.bool("egress.external_enabled")?,
-            egress_lan_enabled: v.bool("egress.lan_enabled")?,
+            egress_switches: EgressSwitches {
+                external: v.bool("egress.external_enabled")?,
+                lan: v.bool("egress.lan_enabled")?,
+                actuation: v.bool("egress.actuation_enabled")?,
+            },
             egress_lan_cidrs: stratum_node_core::parse_lan_cidrs(v.list("egress.lan_cidrs")?)
                 .map_err(|(_, why)| {
                     ValidationError::at(
@@ -151,7 +160,6 @@ impl Config {
                         why.to_string(),
                     )
                 })?,
-            egress_actuation_enabled: v.bool("egress.actuation_enabled")?,
             egress_bytes_per_lease: v.u64("limits.egress_bytes_per_lease")?,
             egress_bytes_per_tenant_day: v.u64("limits.egress_bytes_per_tenant_day")?,
         })
@@ -470,13 +478,13 @@ impl Config {
     /// # }
     /// ```
     pub fn egress_external_enabled(&self) -> bool {
-        self.egress_external_enabled
+        self.egress_switches.external
     }
 
     /// Returns `egress.lan_enabled` (default `false`): whether jobs may
     /// reach the LAN class at all (Step 4f, slice 4).
     pub fn egress_lan_enabled(&self) -> bool {
-        self.egress_lan_enabled
+        self.egress_switches.lan
     }
 
     /// Returns `egress.lan_cidrs` (default none): the only networks the LAN
@@ -504,7 +512,7 @@ impl Config {
     /// application that declares it acts on something outside the node may
     /// be given egress at all.
     pub fn egress_actuation_enabled(&self) -> bool {
-        self.egress_actuation_enabled
+        self.egress_switches.actuation
     }
 
     /// Returns `limits.egress_bytes_per_lease`, `1..=1 TiB`: the most bytes

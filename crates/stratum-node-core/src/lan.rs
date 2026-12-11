@@ -232,7 +232,11 @@ impl Cidr {
 
     /// Returns the network address.
     pub fn network_address(self) -> IpAddr {
-        narrow(self.v6, self.network)
+        if self.v6 {
+            IpAddr::V6(Ipv6Addr::from(self.network))
+        } else {
+            IpAddr::V4(Ipv4Addr::from(u32::try_from(self.network).unwrap_or(0)))
+        }
     }
 
     /// For an IPv4 network of 31 bits or fewer: its network address and its
@@ -288,14 +292,6 @@ fn widen(ip: IpAddr) -> (bool, u128, u8) {
     match ip {
         IpAddr::V4(v4) => (false, u128::from(u32::from(v4)), 32),
         IpAddr::V6(v6) => (true, u128::from(v6), 128),
-    }
-}
-
-fn narrow(v6: bool, bits: u128) -> IpAddr {
-    if v6 {
-        IpAddr::V6(Ipv6Addr::from(bits))
-    } else {
-        IpAddr::V4(Ipv4Addr::from(u32::try_from(bits).unwrap_or(0)))
     }
 }
 

@@ -1448,7 +1448,7 @@ fn sj134_the_lan_switches_default_off_and_the_ranges_are_checked() {
     let seed = ConfigDocument::parse(&schema.seed_text()).expect("seed validates");
     assert!(!seed.config().egress_lan_enabled());
     assert!(!seed.config().egress_actuation_enabled());
-    assert!(seed.config().egress_lan_cidrs().is_empty());
+    assert_eq!(seed.config().egress_lan_cidrs().len(), 0);
 
     let on = ConfigDocument::parse(
         "schema_version = 1\n[egress]\nlan_enabled = true\nactuation_enabled = true\nlan_cidrs = [\"192.168.10.0/24\", \"fd12:3456::/48\"]\n",

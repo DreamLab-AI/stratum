@@ -94,10 +94,10 @@ eth3\t0100A8C0\t010011AC\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0
 
     #[test]
     fn a_ragged_mask_or_a_short_row_is_left_out() {
-        assert!(parse_route_table("h\nx\n").is_empty());
+        assert_eq!(parse_route_table("h\nx\n"), Vec::<Cidr>::new());
         let ragged = "h\neth0\t000011AC\t00000000\t0001\t0\t0\t0\t0100FFFF\t0\t0\t0\n";
-        assert!(parse_route_table(ragged).is_empty());
-        assert!(parse_route_table("").is_empty());
+        assert_eq!(parse_route_table(ragged), Vec::<Cidr>::new());
+        assert_eq!(parse_route_table(""), Vec::<Cidr>::new());
     }
 
     #[test]

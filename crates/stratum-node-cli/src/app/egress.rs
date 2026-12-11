@@ -241,16 +241,24 @@ fn describe(view: &InstallationEgressView) -> Vec<String> {
     lines
 }
 
-/// The operation ID of a second consent: derived from the terms it is to,
-/// so that the same terms sent again are the same request (the node answers
-/// the stored response) and other terms are another one.
+/// The operation ID of a second consent: derived from the installation, the
+/// hash the node **holds now** and the hash of the terms it is to, so that
+/// the same step is the same request (the node answers the stored response)
+/// and any other step is another one. The held hash is part of it because
+/// the same terms can be offered twice with a different consent in between
+/// (consent to A, then to T2, then to T3, then T2 offered again): without it
+/// the last would be taken for a resend of the first and nothing would be
+/// written.
 fn reconsent_operation_id(
     installation: &InstallationId,
+    held: Option<&Sha256Digest>,
     terms: &Sha256Digest,
 ) -> Result<OperationId, CliError> {
-    let digest =
-        Sha256Digest::of(format!("stratum app egress-consent\n{installation}\n{terms}").as_bytes())
-            .to_hex();
+    let held = held.map_or_else(|| "none".to_owned(), ToString::to_string);
+    let digest = Sha256Digest::of(
+        format!("stratum app egress-consent\n{installation}\n{held}\n{terms}").as_bytes(),
+    )
+    .to_hex();
     format!("reconsent-{}", &digest[..32])
         .parse()
         .map_err(|err| CliError::Local(format!("derived consent operation id: {err}")))
@@ -322,21 +330,18 @@ impl Session {
         self.with_tenant(target, |tenant: &Tenant<'_>| {
             let (view, _raw): (InstallationEgressView, Json) =
                 tenant.get(&format!("{INSTALLATIONS}/{installation}/egress"))?;
-            let offered = match (&view.offered, view.reconsent) {
-                (Some(offered), true) => offered,
-                _ => {
-                    self.output().json(&json!({
-                        "installation": installation,
-                        "reconsent": false,
-                    }))?;
-                    return self
-                        .output()
-                        .line(&format!(
-                            "installation {installation}: the node offers nothing beyond what you \
+            let (Some(offered), true) = (&view.offered, view.reconsent) else {
+                self.output().json(&json!({
+                    "installation": installation,
+                    "reconsent": false,
+                }))?;
+                return self
+                    .output()
+                    .line(&format!(
+                        "installation {installation}: the node offers nothing beyond what you \
                          consented to"
-                        ))
-                        .map(|()| exit::OK);
-                }
+                    ))
+                    .map(|()| exit::OK);
             };
             let (installation_view, _raw) = tenant.installation(installation)?;
             let (catalogue, _raw): (Catalogue, Json) = tenant.get(CATALOGUE)?;
@@ -367,7 +372,8 @@ impl Session {
             if !self.confirmed(&question, confirmation)? {
                 return Err(CliError::NotConfirmed);
             }
-            let operation = reconsent_operation_id(installation, &terms.sha256())?;
+            let operation =
+                reconsent_operation_id(installation, view.terms_sha256.as_ref(), &terms.sha256())?;
             tenant.note_operation(&operation, "")?;
             let body = to_body(&ReconsentRequest {
                 operation_id: operation.clone(),
@@ -409,5 +415,43 @@ impl Session {
             ))?;
             Ok(exit::OK)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SJ155: the operation of a second consent depends on the consent the
+    /// node holds, so the sequence A, T2, T3, T2 has three different ones.
+    #[test]
+    fn sj155_the_second_consent_operation_depends_on_what_is_held() {
+        let installation = InstallationId::from_bytes([1; 16]);
+        let (a, t2, t3) = (
+            Sha256Digest::of(b"a"),
+            Sha256Digest::of(b"t2"),
+            Sha256Digest::of(b"t3"),
+        );
+        let first = reconsent_operation_id(&installation, Some(&a), &t2).expect("an id");
+        let second = reconsent_operation_id(&installation, Some(&t2), &t3).expect("an id");
+        let third = reconsent_operation_id(&installation, Some(&t3), &t2).expect("an id");
+        assert_ne!(first, third, "the same terms again are not a resend");
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        // The same step sent again is the same operation.
+        assert_eq!(
+            first,
+            reconsent_operation_id(&installation, Some(&a), &t2).expect("an id")
+        );
+        // No consent held is its own case.
+        assert_ne!(
+            reconsent_operation_id(&installation, None, &t2).expect("an id"),
+            first
+        );
+        assert_ne!(
+            reconsent_operation_id(&InstallationId::from_bytes([2; 16]), Some(&a), &t2)
+                .expect("an id"),
+            first
+        );
     }
 }

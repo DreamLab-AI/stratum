@@ -181,7 +181,7 @@ async fn connect(rig: &Rig, n: u8, target: &str) -> (u16, DuplexStream) {
 
 const PUBLIC: &str = "93.184.216.34";
 
-/// The first message a real TLS client sends to `host`: a ClientHello made
+/// The first message a real TLS client sends to `host`: a `ClientHello` made
 /// by rustls's own client, with its post-quantum key share, so that it is
 /// about two kilobytes and may arrive in pieces.
 fn hello(host: &str) -> Vec<u8> {
@@ -1143,7 +1143,7 @@ async fn sj148_the_table_does_not_come_from_the_view() {
 async fn sj149_an_external_tunnel_must_open_with_a_hello_that_names_the_destination() {
     // The right name, whole, in one piece and in pieces of one byte.
     let rig = standard();
-    let (mut client, far, first) = tunnel(&rig, 1, "api.example.org:443").await;
+    let (client, far, first) = tunnel(&rig, 1, "api.example.org:443").await;
     assert!(first > 512, "a real hello is not a few bytes: {first}");
     drop((client, far));
     let rig = standard();
@@ -1349,4 +1349,41 @@ async fn sj152_the_classes_do_not_lend_each_other_addresses() {
     assert_eq!(status, 403, "a LAN name answering with a public address");
     assert_eq!(reason_count(&rig, 1, "address_class"), 2);
     assert_eq!(rig.events.count("connect"), 0);
+}
+
+/// SJ151: a tunnel that has been answered 200 and is still waiting for its
+/// hello is closed at once, not after the handshake time, when its lease
+/// leaves the view, when its destination is narrowed away and when the view
+/// goes stale; and it is closed without a byte sent on.
+#[tokio::test(start_paused = true)]
+async fn sj151_a_tunnel_waiting_for_its_hello_is_closed_when_its_lease_goes() {
+    for how in ["leaves", "narrowed", "close_all"] {
+        let rig = standard();
+        let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+        assert_eq!(status, 200, "{how}");
+        let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+        assert_eq!(rig.egress.open_tunnels(), 1, "{how}");
+        match how {
+            "leaves" => rig.egress.apply_view(&view(vec![])),
+            "narrowed" => rig.egress.apply_view(&view(vec![item(
+                1,
+                &[("other.example.org", 443)],
+                600,
+                1 << 20,
+            )])),
+            _ => rig.egress.close_all(),
+        }
+        let before = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest)).await;
+        assert!(end.is_ok(), "{how}: closed at once");
+        assert!(
+            tokio::time::Instant::now() - before < Duration::from_secs(2),
+            "{how}: well before the handshake time"
+        );
+        assert_eq!(rig.egress.open_tunnels(), 0, "{how}");
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), far.read_to_end(&mut seen)).await;
+        assert!(seen.is_empty(), "{how}: nothing was sent on");
+    }
 }

@@ -16,8 +16,8 @@
 
 use axum::http::StatusCode;
 use stratum_node_core::{
-    egress_in_force, egress_widens, lan_in_force, InstallationEgressView, ReconsentRequest,
-    Sha256Digest, UnixTime,
+    egress_in_force, egress_widens, lan_in_force, EgressConsented, InstallationEgressView,
+    ReconsentRequest, Sha256Digest, UnixTime,
 };
 use stratum_store::{action, InstallationState, SECS_PER_DAY};
 
@@ -90,7 +90,14 @@ pub(super) fn show(app: &App, ctx: &super::RequestCtx, now: UnixTime) -> Answer 
         actuates: terms.actuates(),
     };
     let widened = installation.state() == InstallationState::Active
-        && egress_widens(&offer, &consented, &consented_lan, actuates_consented);
+        && egress_widens(
+            &offer,
+            &EgressConsented {
+                external: &consented,
+                lan: &consented_lan,
+                actuates: actuates_consented,
+            },
+        );
     let offered = ((installation.state() == InstallationState::PendingConsent
         && !terms.is_empty())
         || widened)

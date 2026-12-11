@@ -1,6 +1,13 @@
 //! Step 4f slice 4, the node-core cases: SJ127 to SJ133 (the LAN class in
 //! the manifest, the actuation declaration, the offer, and the terms).
 
+#![allow(
+    clippy::assert_is_empty,
+    clippy::fn_params_excessive_bools,
+    clippy::redundant_clone,
+    reason = "a test file: an empty offer is the assertion, one helper names the three classes, and clones keep the cases independent"
+)]
+
 use serde_json::{json, Value};
 use stratum_node_core::{
     egress_offer, egress_widens, is_valid_lan_host, ApplicationId, Cidr, EgressApproval,
@@ -335,7 +342,7 @@ fn sj130_the_offer_is_the_intersection_class_by_class() {
 /// hold; a narrower offer does not need it.
 #[test]
 fn sj131_a_widening_is_seen_and_a_narrowing_is_not() {
-    use stratum_node_core::EgressOffered;
+    use stratum_node_core::{EgressConsented, EgressOffered};
     let a = ext("a.example.org", 443);
     let b = ext("b.example.org", 443);
     let l = lan("192.168.10.7", 80);
@@ -344,27 +351,22 @@ fn sj131_a_widening_is_seen_and_a_narrowing_is_not() {
         lan: vec![l.clone()],
         actuates: true,
     };
-    assert!(egress_widens(&offered, &[a.clone()], &[l.clone()], true));
-    assert!(egress_widens(&offered, &[a.clone(), b.clone()], &[], true));
-    assert!(egress_widens(
-        &offered,
-        &[a.clone(), b.clone()],
-        &[l.clone()],
-        false
-    ));
+    let (ab, only_a, only_l) = ([a.clone(), b.clone()], [a.clone()], [l.clone()]);
+    let more = [a, b, ext("c.example.org", 443)];
+    let consented = |external, lan, actuates| EgressConsented {
+        external,
+        lan,
+        actuates,
+    };
+    assert!(egress_widens(&offered, &consented(&only_a, &only_l, true)));
+    assert!(egress_widens(&offered, &consented(&ab, &[], true)));
+    assert!(egress_widens(&offered, &consented(&ab, &only_l, false)));
+    assert!(!egress_widens(&offered, &consented(&ab, &only_l, true)));
+    assert!(!egress_widens(&offered, &consented(&more, &only_l, true)));
     assert!(!egress_widens(
-        &offered,
-        &[a.clone(), b.clone()],
-        &[l.clone()],
-        true
+        &EgressOffered::default(),
+        &consented(&only_a, &[], true)
     ));
-    assert!(!egress_widens(
-        &offered,
-        &[a.clone(), b, ext("c.example.org", 443)],
-        &[l],
-        true
-    ));
-    assert!(!egress_widens(&EgressOffered::default(), &[a], &[], true));
 }
 
 /// SJ132: the terms are version 2: the LAN class and the actuation
@@ -391,7 +393,7 @@ fn sj132_the_terms_cover_the_lan_class_and_the_actuation_declaration() {
             Sha256Digest::of(EGRESS_STATEMENT.as_bytes())
         )
     );
-    let acts = two.clone().with_actuation(true);
+    let acts = two.clone().with_actuation();
     assert!(acts.canonical_text().contains("\nactuates:true\n"));
     assert!(!two.canonical_text().contains("actuates"));
     let hashes = [one.sha256(), two.sha256(), acts.sha256()];

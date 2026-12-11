@@ -44,7 +44,7 @@
 //!    LAN class reaches nothing.
 //! 7. The connection is made to an address that was classified, never to
 //!    the name. For an **external** destination the first bytes the job
-//!    sends must then be a TLS ClientHello whose server name is the
+//!    sends must then be a TLS `ClientHello` whose server name is the
 //!    destination's host; until they are, nothing is sent on (see
 //!    the `hello` module).
 //! 8. Bytes are counted in both directions against the lease's cap, with an

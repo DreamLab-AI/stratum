@@ -124,6 +124,10 @@ fn application_in_path(ctx: &RequestCtx, suffix: &str) -> Result<String, Refusal
 /// report it, 409 `image_has_volumes` when its configuration declares a
 /// volume; 503 `runner_unavailable` when there is no runner or it does not
 /// answer), then records the approval. Nothing is stored on a refusal.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the approval is one ordered procedure: validate, ask the runner, check the egress approval, record"
+)]
 fn approve(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     // Read before `Core` is held: it takes `Core` itself.
     let ceilings = app.job_ceilings();

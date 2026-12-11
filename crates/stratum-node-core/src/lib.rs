@@ -164,9 +164,10 @@ pub use admission::{
 pub use app_egress::{
     egress_in_force, egress_offer, egress_widens, is_valid_egress_host, is_valid_lan_host,
     lan_in_force, ApplicationEgressRequest, ApplicationEgressResponse, EgressApproval,
-    EgressDestination, EgressDestinationError, EgressOffered, EgressTerms, InstallationEgressView,
-    LanDestination, ManifestEgress, OfferedEgress, ReconsentRequest, ReconsentResponse,
-    EGRESS_STATEMENT, MAX_EGRESS_DESTINATIONS, MAX_EGRESS_HOST_LEN, MAX_LAN_DESTINATIONS,
+    EgressConsented, EgressDestination, EgressDestinationError, EgressOffered, EgressTerms,
+    InstallationEgressView, LanDestination, ManifestEgress, OfferedEgress, ReconsentRequest,
+    ReconsentResponse, EGRESS_STATEMENT, MAX_EGRESS_DESTINATIONS, MAX_EGRESS_HOST_LEN,
+    MAX_LAN_DESTINATIONS,
 };
 pub use app_secrets::{
     is_valid_secret_name, verify_secret_recipient, DeleteSecretRequest, ManifestSecret,
