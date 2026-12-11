@@ -3180,4 +3180,39 @@ fn sj218_the_gap_search_runs_after_the_cheap_refusals() {
         "the member's limit"
     );
     assert_unchanged(&world, &before, "refused requests");
+
+    // The hourly limit is a read too: an owner who has used it up is refused
+    // for that, not for the gap, so the search is not paid for.
+    for n in 0..SCHEDULE_CHANGES_PER_HOUR {
+        let change = if n % 2 == 0 {
+            ScheduleChange::Pause
+        } else {
+            ScheduleChange::Resume
+        };
+        let mutation = world.mutation(
+            owner,
+            &format!("use-{n}"),
+            "u",
+            stratum_node_core::UnixTime::from_secs(NOW_2026 + 10 + n),
+        );
+        world
+            .store
+            .change_installation_schedule(&mutation, &hex_id(INST), &change, &bounds, ok)
+            .expect("within the limit");
+    }
+    let over = world.mutation(
+        owner,
+        "over",
+        "o",
+        stratum_node_core::UnixTime::from_secs(NOW_2026 + 100),
+    );
+    assert!(
+        matches!(
+            world
+                .store
+                .change_installation_schedule(&over, &hex_id(INST), &set(), &bounds, ok),
+            Err(InstallationError::ScheduleChangedTooOften { .. })
+        ),
+        "the limit, not the gap"
+    );
 }

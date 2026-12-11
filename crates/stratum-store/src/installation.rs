@@ -1723,6 +1723,8 @@ impl Store {
         let Some(old_text) = found.calendar.as_deref() else {
             return Err(InstallationError::ScheduleFixed);
         };
+        // The hourly limit is a read, so it comes before the gap search too.
+        let (window_from, window_changes) = change_window(&tx, id, bound.now())?;
         let (text, tz, missed, paused) = match change {
             ScheduleChange::Set { schedule, missed } => {
                 let missed = missed.unwrap_or(found.missed);
@@ -1736,7 +1738,6 @@ impl Store {
             ScheduleChange::Pause => (old_text, found.tz.as_str(), found.missed, true),
             ScheduleChange::Resume => (old_text, found.tz.as_str(), found.missed, false),
         };
-        let (window_from, window_changes) = change_window(&tx, id, bound.now())?;
         let changed = tx.execute(
             "UPDATE installation SET schedule_cron = ?2, schedule_missed = ?3, \
              schedule_paused = ?4, schedule_rev = schedule_rev + 1, \
