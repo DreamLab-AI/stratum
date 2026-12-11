@@ -154,6 +154,7 @@ mod schnorr;
 mod secret;
 mod sessions;
 mod workspace;
+mod zone;
 
 pub use admission::{
     admission_notice_v1_sha256, AdmissionClaim, AdmissionFields, CheckAdmissionError,

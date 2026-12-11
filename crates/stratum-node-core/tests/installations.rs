@@ -274,9 +274,17 @@ fn sj6_calendar_members_extend_the_tenant_bodies_without_moving_the_old_ones() {
         "view parses back"
     );
     let newer: ScheduleView = serde_json::from_str(
-        r#"{"cron":"30 6 * * 1-5","tz":"Europe/London","missed":"skip","paused":true,"rev":4,"later":1}"#,
+        r#"{"cron":"30 6 * * 1-5","tz":"Mars/Olympus","missed":"skip","paused":true,"rev":4,"later":1}"#,
     )
     .expect("a newer node's view still reads");
-    assert!(newer.calendar().is_err(), "but is not evaluated");
+    assert!(
+        newer.calendar().is_err(),
+        "but a zone this build does not list is not evaluated"
+    );
+    let london: ScheduleView = serde_json::from_str(
+        r#"{"cron":"30 6 * * 1-5","tz":"Europe/London","missed":"skip","paused":true,"rev":4}"#,
+    )
+    .expect("a view in a zone");
+    assert_eq!(london.calendar().expect("evaluated").tz(), "Europe/London");
     assert!(newer.paused, "paused");
 }

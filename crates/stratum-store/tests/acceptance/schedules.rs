@@ -2830,3 +2830,100 @@ fn sj27_the_schedule_records_cannot_be_written_through_append_audit() {
         );
     }
 }
+
+// ------------------------------------------------------------ time zones
+
+/// A calendar schedule read in `zone`.
+fn zoned_calendar(cron: &str, zone: &str, missed: MissedPolicy) -> NewCalendar {
+    NewCalendar {
+        schedule: CalendarSchedule::parse(cron, zone).expect("schedule"),
+        missed,
+    }
+}
+
+/// SJ209 (store): the zone is stored with the schedule, comes back with it,
+/// is what the calendar pass reads the fields in, and a change of zone is a
+/// change of schedule that the audit records with the old and the new.
+#[test]
+fn sj209_the_zone_is_stored_read_by_the_pass_and_changed_with_the_schedule() {
+    let mut world = World::new();
+    let owner = did(OWNER);
+    prepare(&mut world, owner, OWNER);
+    install(
+        &mut world,
+        owner,
+        INST,
+        did(40),
+        0,
+        Some(zoned_calendar(
+            "30 6 * * *",
+            "Asia/Kolkata",
+            MissedPolicy::RunLatest,
+        )),
+    );
+    let stored = installation(&world, INST);
+    assert_eq!(stored.tz(), "Asia/Kolkata", "the zone is stored");
+    let parsed = stored.calendar_schedule().expect("parses").expect("some");
+    assert_eq!(parsed.tz(), "Asia/Kolkata", "and read back with the text");
+    let created = records(&world.store, action::INSTALLATION_CREATED).remove(0);
+    assert_eq!(
+        created.detail()["schedule_tz"],
+        "Asia/Kolkata",
+        "audit zone"
+    );
+
+    // 06:30 in Kolkata (UTC+05:30, all year) is 01:00Z.
+    let first = parsed.next_after(at(120)).expect("an occurrence");
+    assert_eq!(first.as_secs() % 86_400, 3_600, "01:00Z, not 06:30Z");
+    let job = made(consider(&mut world, INST, 10, first));
+    assert_eq!(job.scheduled_for(), Some(first), "the zone's wall clock");
+    assert_eq!(job.period(), period(first), "the period is the UTC minute");
+
+    // A change of zone alone is a change of schedule.
+    let bounds = ScheduleBounds::NONE;
+    let change = world.mutation(owner, "zone-1", "z1", after(first, 400));
+    let Outcome::Fresh { value, .. } = world
+        .store
+        .change_installation_schedule(
+            &change,
+            &hex_id(INST),
+            &ScheduleChange::Set {
+                schedule: CalendarSchedule::parse("30 6 * * *", "Europe/London").expect("zone"),
+                missed: None,
+            },
+            &bounds,
+            ok,
+        )
+        .expect("set")
+    else {
+        panic!("fresh");
+    };
+    assert_eq!(value.tz(), "Europe/London", "the new zone");
+    assert_eq!(
+        value.calendar(),
+        Some("30 6 * * *"),
+        "the text is unchanged"
+    );
+    assert_eq!(value.schedule_rev(), 2, "revision raised");
+    let changed = records(&world.store, action::INSTALLATION_SCHEDULE_CHANGED).remove(0);
+    assert_eq!(changed.detail()["old_tz"], "Asia/Kolkata");
+    assert_eq!(changed.detail()["new_tz"], "Europe/London");
+
+    // Pause and resume keep the zone.
+    for (name, tag, change) in [
+        ("pause", "p1", ScheduleChange::Pause),
+        ("resume", "r1", ScheduleChange::Resume),
+    ] {
+        let mutation = world.mutation(owner, name, tag, after(first, 500));
+        world
+            .store
+            .change_installation_schedule(&mutation, &hex_id(INST), &change, &bounds, ok)
+            .expect(name);
+        assert_eq!(installation(&world, INST).tz(), "Europe/London", "{name}");
+    }
+
+    // An installation without a calendar has the default zone.
+    install(&mut world, owner, 3, did(41), 300, None);
+    assert_eq!(installation(&world, 3).tz(), "UTC", "an interval");
+    world.store.verify_audit().expect("audit chain valid");
+}

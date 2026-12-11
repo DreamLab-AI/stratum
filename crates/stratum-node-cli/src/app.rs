@@ -81,10 +81,11 @@ pub const WORKSPACE_STATEMENT: &str = "the exact size is given after consent. Wo
 /// ```
 /// let statement = stratum_node_cli::SCHEDULE_STATEMENT;
 /// assert!(statement.contains("UTC"));
+/// assert!(statement.contains("--tz"));
 /// assert!(statement.contains("at most the latest missed run"));
 /// assert!(statement.contains("never two runs at once"));
 /// ```
-pub const SCHEDULE_STATEMENT: &str = "Times are UTC and do not follow local or summer time.      After the node was down, or while the member was suspended, at most the latest missed run      is made up, once. There are never two runs at once: a run still going when the next is due      delays it.";
+pub const SCHEDULE_STATEMENT: &str = "Times are read in UTC unless a zone is given with --tz; in a zone they follow its clock changes: a time that does not exist runs once, at the change, and a time that happens twice runs once, at the earlier instant. After the node was down, or while the member was suspended, at most the latest missed run is made up, once. There are never two runs at once: a run still going when the next is due delays it.";
 
 /// What `app install` prints when the node recorded the consent but could
 /// prepare no workspace slot.
@@ -836,7 +837,8 @@ impl Tenant<'_> {
                     ScheduleAction::Set,
                     format!("set this schedule on installation {installation}?"),
                     format!(
-                        " --calendar \"{calendar}\"{}",
+                        " --calendar \"{calendar}\"{}{}",
+                        zone_flag(calendar),
                         missed.map(missed_flag).unwrap_or_default()
                     ),
                 )
@@ -1233,7 +1235,8 @@ impl Tenant<'_> {
         });
         let schedule_flag = match (&options.calendar, options.schedule_secs) {
             (Some(calendar), _) => format!(
-                " --calendar \"{calendar}\"{}",
+                " --calendar \"{calendar}\"{}{}",
+                zone_flag(calendar),
                 options.missed.map(missed_flag).unwrap_or_default()
             ),
             (None, 0) => String::new(),
@@ -2162,6 +2165,15 @@ fn missed_text(policy: MissedPolicy) -> String {
             format!("skip: a run more than {MISSED_GRACE_SECS} s late is not made at all")
         }
         _ => "run-latest: at most the latest missed run is made up, once, however late".to_owned(),
+    }
+}
+
+/// The `--tz` flag that goes with a schedule when it is not read in UTC.
+fn zone_flag(calendar: &CalendarSchedule) -> String {
+    if calendar.tz() == "UTC" {
+        String::new()
+    } else {
+        format!(" --tz \"{}\"", calendar.tz())
     }
 }
 

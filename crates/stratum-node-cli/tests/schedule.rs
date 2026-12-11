@@ -709,7 +709,7 @@ fn sj25_app_run_without_a_period_sends_none() {
     );
 }
 
-/// SJ33: the help texts say UTC, at most the latest missed run, and never
+/// SJ33 (and SJ208): the help texts say UTC, the zone, at most the latest missed run, and never
 /// two runs at once.
 #[test]
 fn sj33_the_help_texts_say_utc_at_most_the_latest_missed_run_and_never_two_runs_at_once() {
@@ -719,7 +719,7 @@ fn sj33_the_help_texts_say_utc_at_most_the_latest_missed_run_and_never_two_runs_
     let install = help(&["app", "install", "--help"]);
     for phrase in [
         "read in UTC",
-        "do not follow local or summer time",
+        "follows that zone's summer time",
         "at most the latest missed run",
         "never two runs at once",
         "Sunday 0",
@@ -765,4 +765,97 @@ fn sj33_the_help_texts_say_utc_at_most_the_latest_missed_run_and_never_two_runs_
     ] {
         assert!(top.contains(code), "--help: {code}: {top}");
     }
+}
+
+/// SJ208: `--tz` reads the fields in an IANA zone: the preview names it,
+/// the request carries it, a zone the database does not list is a usage
+/// error (exit 64) that sends nothing, and the repeat command names it.
+#[test]
+fn sj208_tz_names_the_zone_in_the_preview_and_the_request_and_a_bad_zone_sends_nothing() {
+    let fx = Fixture::new();
+    let gate = setup(&manifest(None));
+    let out = run(
+        &fx,
+        &gate,
+        &[
+            "app",
+            "install",
+            APP_ID,
+            "--calendar",
+            "30 6 * * 1-5",
+            "--tz",
+            "Europe/London",
+        ],
+    );
+    assert_eq!(out.code, i32::from(exit::NOT_CONFIRMED), "{}", out.stderr);
+    let shown = flat(&out.stdout);
+    assert!(
+        shown.contains("schedule: 30 6 * * 1-5 (Europe/London)"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        shown.contains("--calendar \"30 6 * * 1-5\" --tz \"Europe/London\"")
+            || flat(&out.stderr).contains("--calendar \"30 6 * * 1-5\" --tz \"Europe/London\""),
+        "the repeat command names the zone: {} {}",
+        out.stdout,
+        out.stderr
+    );
+    let creates = posted(&gate.take(), "/api/v1/installations");
+    assert_eq!(
+        creates[0]["schedule"]["tz"], "Europe/London",
+        "sent before the question"
+    );
+
+    let out = run(
+        &fx,
+        &gate,
+        &[
+            "--json",
+            "app",
+            "install",
+            APP_ID,
+            "--calendar",
+            "30 6 * * 1-5",
+            "--tz",
+            "Europe/London",
+            "--yes",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let creates = posted(&gate.take(), "/api/v1/installations");
+    assert_eq!(
+        creates[0]["schedule"],
+        json!({"cron": "30 6 * * 1-5", "tz": "Europe/London"}),
+        "the zone is in the request"
+    );
+
+    for bad in ["europe/london", "Mars/Olympus", "UTC+1"] {
+        let out = run(
+            &fx,
+            &gate,
+            &[
+                "app",
+                "install",
+                APP_ID,
+                "--calendar",
+                "30 6 * * 1-5",
+                "--tz",
+                bad,
+                "--yes",
+            ],
+        );
+        assert_eq!(out.code, i32::from(exit::USAGE), "{bad}: {}", out.stderr);
+        assert!(
+            posted(&gate.take(), "/api/v1/installations").is_empty(),
+            "{bad}"
+        );
+    }
+    // --tz without --calendar is refused by the parser.
+    let out = run(
+        &fx,
+        &gate,
+        &["app", "install", APP_ID, "--tz", "Europe/London", "--yes"],
+    );
+    assert_eq!(out.code, i32::from(exit::USAGE), "{}", out.stderr);
 }

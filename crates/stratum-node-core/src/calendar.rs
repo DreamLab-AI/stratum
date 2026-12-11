@@ -1,9 +1,17 @@
-//! Calendar schedules: a restricted five-field cron, evaluated in UTC.
+//! Calendar schedules: a restricted five-field cron, evaluated in UTC or in
+//! an IANA time zone.
 //!
 //! A [`CalendarSchedule`] is the text `minute hour day-of-month month
 //! day-of-week`. Each field is `*`, a number, a list `a,b`, a range `a-b`,
 //! or a step `*/n` or `a-b/n`. Day of week is 0 to 6 with Sunday 0. An
-//! **occurrence** is a whole minute, in UTC, that every field matches.
+//! **occurrence** is a whole minute of the schedule's zone that every field
+//! matches, and is stored and compared as the UTC minute it falls in.
+//!
+//! The zone is `UTC` unless a name from the bundled IANA database is given
+//! (`Europe/London`). Where clocks change, an occurrence in the hour that
+//! does not exist runs once at the change, and one in the hour that happens
+//! twice runs once, at the earlier instant (see the `zone` rules in
+//! [`CalendarSchedule`]).
 //!
 //! The form is narrower than cron on purpose. Names, `@` macros, a sixth
 //! field, `L`, `W`, `#`, `?` and 7 for Sunday are refused, and so is a
@@ -25,8 +33,9 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::id::UnixTime;
+use crate::zone::Zone;
 
-/// The only time zone a calendar schedule may name in this release.
+/// The name of UTC, the zone a schedule reads in when none is given.
 pub const CALENDAR_TZ_UTC: &str = "UTC";
 
 /// The longest schedule text, in bytes.
@@ -58,6 +67,10 @@ const CYCLE_DAYS: u64 = 146_097;
 const SEARCH_DAYS: u64 = 3_000;
 
 const MINUTES_PER_DAY: u64 = 1_440;
+
+/// The most local times a search in a zone walks past before it gives up:
+/// far more than a repeated hour of the busiest schedule holds.
+const WALK_STEPS: usize = 10_000;
 
 /// One of the five fields of a schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,7 +210,7 @@ impl CalendarRule {
                 "day-of-month and day-of-week cannot both be restricted; one of them must be *"
             }
             Self::NoPossibleDate => "no date ever matches this schedule",
-            Self::TimeZone => "the only time zone accepted is UTC",
+            Self::TimeZone => "the time zone is not UTC or an IANA zone name this node knows",
             Self::Syntax => {
                 "each field is *, a number, a list a,b, a range a-b, or a step */n or a-b/n"
             }
@@ -375,12 +388,28 @@ pub struct Occurrences {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "CalendarWire", into = "CalendarWire")]
 pub struct CalendarSchedule {
     text: String,
     /// One bit per matching value, bit `v` for value `v`, in field order.
     masks: [u64; 5],
+    zone: Zone,
+}
+
+impl PartialEq for CalendarSchedule {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text && self.zone.name() == other.zone.name()
+    }
+}
+
+impl Eq for CalendarSchedule {}
+
+impl std::hash::Hash for CalendarSchedule {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+        self.zone.name().hash(state);
+    }
 }
 
 /// The wire form of a [`CalendarSchedule`].
@@ -408,7 +437,7 @@ impl From<CalendarSchedule> for CalendarWire {
     fn from(schedule: CalendarSchedule) -> Self {
         Self {
             cron: schedule.text,
-            tz: utc(),
+            tz: schedule.zone.name().to_owned(),
         }
     }
 }
@@ -444,9 +473,9 @@ impl CalendarSchedule {
     /// across fields ([`CalendarRule::BothDays`],
     /// [`CalendarRule::NoPossibleDate`]).
     pub fn parse(cron: &str, tz: &str) -> Result<Self, CalendarError> {
-        if tz != CALENDAR_TZ_UTC {
+        let Some(zone) = Zone::parse(tz) else {
             return Err(CalendarError::of(CalendarRule::TimeZone));
-        }
+        };
         if cron.len() > MAX_CALENDAR_TEXT_BYTES {
             return Err(CalendarError::of(CalendarRule::TooLong));
         }
@@ -475,6 +504,7 @@ impl CalendarSchedule {
         Ok(Self {
             text: fields.join(" "),
             masks,
+            zone,
         })
     }
 
@@ -483,9 +513,10 @@ impl CalendarSchedule {
         &self.text
     }
 
-    /// Returns the time zone the fields are read in: always `UTC`.
-    pub const fn tz(&self) -> &'static str {
-        CALENDAR_TZ_UTC
+    /// Returns the name of the time zone the fields are read in: `UTC` or
+    /// an IANA name from the bundled database.
+    pub fn tz(&self) -> &str {
+        self.zone.name()
     }
 
     /// Returns the period number of the occurrence at `occurrence`: whole
@@ -510,6 +541,31 @@ impl CalendarSchedule {
         if time > MAX_CALENDAR_TIME {
             return None;
         }
+        if self.zone.is_utc() {
+            return self.local_latest(time);
+        }
+        let now = i64::try_from(time.as_secs()).ok()?;
+        let ceiling = self.zone.local_ceiling(now)?;
+        let mut local = self.local_latest(UnixTime::from_secs(u64::try_from(ceiling).ok()?))?;
+        // The instant of a local time never falls as the local time rises, so
+        // the first one at or before `time` going down is the latest.
+        for _ in 0..WALK_STEPS {
+            let at = self.zone.utc_of(i64::try_from(local.as_secs()).ok()?)?;
+            if at <= now {
+                return u64::try_from(at).ok().map(UnixTime::from_secs);
+            }
+            local = self.local_latest(UnixTime::from_secs(local.as_secs().checked_sub(60)?))?;
+        }
+        None
+    }
+
+    /// [`latest_at_or_before`](Self::latest_at_or_before) on the zone's own
+    /// clock: `time` and the answer are wall-clock readings counted from
+    /// 1970-01-01T00:00 as if that clock were UTC.
+    fn local_latest(&self, time: UnixTime) -> Option<UnixTime> {
+        if time > MAX_CALENDAR_TIME {
+            return None;
+        }
         let minute = time.as_secs() / 60;
         let mut day = minute / MINUTES_PER_DAY;
         let mut limit = minute % MINUTES_PER_DAY;
@@ -528,6 +584,38 @@ impl CalendarSchedule {
     /// Returns the earliest occurrence strictly after `time`, or `None`
     /// when it would fall after [`MAX_CALENDAR_TIME`].
     pub fn next_after(&self, time: UnixTime) -> Option<UnixTime> {
+        if time >= MAX_CALENDAR_TIME {
+            return None;
+        }
+        if self.zone.is_utc() {
+            return self.local_next(time);
+        }
+        let now = i64::try_from(time.as_secs()).ok()?;
+        let clock = self.zone.local_of(now)?.max(0);
+        // The first local time after the minute the clock reads now. The
+        // occurrence in that minute itself maps to `time` or earlier, so it
+        // is never the answer, except where the clock reads before its own
+        // epoch (west of UTC, in the first hours of 1970): then the epoch's
+        // own minute is the first candidate.
+        let from = u64::try_from(clock).ok()? / 60 * 60;
+        let mut local = if from == 0 && self.local_latest(UnixTime::from_secs(0)).is_some() {
+            UnixTime::from_secs(0)
+        } else {
+            self.local_next(UnixTime::from_secs(from))?
+        };
+        for _ in 0..WALK_STEPS {
+            let at = self.zone.utc_of(i64::try_from(local.as_secs()).ok()?)?;
+            if at > now {
+                let found = UnixTime::from_secs(u64::try_from(at).ok()?);
+                return (found <= MAX_CALENDAR_TIME).then_some(found);
+            }
+            local = self.local_next(local)?;
+        }
+        None
+    }
+
+    /// [`next_after`](Self::next_after) on the zone's own clock.
+    fn local_next(&self, time: UnixTime) -> Option<UnixTime> {
         if time >= MAX_CALENDAR_TIME {
             return None;
         }
@@ -580,7 +668,45 @@ impl CalendarSchedule {
     /// Returns the smallest distance between two occurrences, in seconds,
     /// midnight and month ends included: what a node compares with its
     /// floor. `*/5 * * * *` gives 300 and `59,0 * * * *` gives 60.
+    ///
+    /// In a zone with clock changes the answer also covers every change
+    /// from 2000 to 2099: when clocks go forward, an occurrence just before
+    /// the change and the next just after it can be closer than the
+    /// fields alone say (`0,58 1,3 * * *` in New York is 120 s apart that
+    /// night, and 3 480 s apart otherwise).
     pub fn min_gap_secs(&self) -> u64 {
+        let fields = self.local_min_gap_secs();
+        if self.zone.is_utc() {
+            return fields;
+        }
+        self.zone
+            .changes()
+            .into_iter()
+            .filter_map(|change| self.gap_near(change))
+            .fold(fields, u64::min)
+    }
+
+    /// The smallest distance between two consecutive occurrences within two
+    /// days either side of the instant `change`, in seconds.
+    fn gap_near(&self, change: i64) -> Option<u64> {
+        let end = change.checked_add(2 * 86_400)?;
+        let mut at = self.next_after(UnixTime::from_secs(
+            u64::try_from(change.checked_sub(2 * 86_400)?).ok()?,
+        ))?;
+        let mut smallest = None;
+        while i64::try_from(at.as_secs()).ok()? <= end {
+            let Some(next) = self.next_after(at) else {
+                break;
+            };
+            let gap = next.as_secs() - at.as_secs();
+            smallest = Some(smallest.map_or(gap, |held: u64| held.min(gap)));
+            at = next;
+        }
+        smallest
+    }
+
+    /// The smallest gap the five fields give on a clock without changes.
+    fn local_min_gap_secs(&self) -> u64 {
         let slots: Vec<u64> = (0..MINUTES_PER_DAY)
             .filter(|slot| self.slot_matches(*slot))
             .collect();

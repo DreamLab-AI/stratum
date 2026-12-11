@@ -22,7 +22,7 @@ use stratum_node_core::{
     EnforcementParts, GrantState, ImageId, InstallationId, InstallationState, InstallationView,
     JobCounts, JobId, JobOutcome, JobState, JobView, KeyReason, KeyStatus, LeaseState, Manifest,
     OfferedContainer, OfferedGrant, ScheduleView, Sha256Digest, WorkspaceMode, WorkspaceSlotState,
-    WorkspaceView, CALENDAR_TZ_UTC,
+    WorkspaceView,
 };
 use stratum_store as store;
 use stratum_work_wire::lease::LeaseId;
@@ -337,7 +337,7 @@ pub(crate) fn job_view(job: &store::Job) -> Result<JobView, Unmapped> {
 pub(crate) fn schedule_view(installation: &store::Installation) -> Option<ScheduleView> {
     installation.calendar().map(|cron| ScheduleView {
         cron: cron.to_owned(),
-        tz: CALENDAR_TZ_UTC.to_owned(),
+        tz: installation.tz().to_owned(),
         missed: installation.missed(),
         paused: installation.schedule_paused(),
         rev: installation.schedule_rev(),
