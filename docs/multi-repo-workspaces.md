@@ -4,15 +4,17 @@
 
 Stratum offers it as an opt-in feature of the workhorse workspace profile.
 
-**Status: built, not image-built and not run on a host.** No workspace image has been built with meta in it, and nothing here has been run against a meta binary since the [first trial](design/roadmap.md). The [contract](expectations/multi-repo-workspaces.md) says which cases are tested (MR1 to MR10) and which need a host (MR11 to MR19).
+**Status: run on one host, on an overlay image; the harness, network and plugin-in-workspace halves were not run.** On 11 December 2026 the `meta` stage of the workhorse image definition was built (meta 0.4.1, `--locked`) and laid over a workspace image already in use, a **labelled overlay, not the release image**, and run with one test member and no network. Of the host cases MR11 to MR19, the binaries, the tool filter, the five projected harness entries, the data and set directories, the writes outside them, the skill store and the offline remote cases ran and passed; no harness is in that image, egress was off, and a workspace's `/workspace` is `noexec`. [The record](evidence/multi-repo-workspaces/alpha19-host-run.md) lists each case and what was not run. The [contract](expectations/multi-repo-workspaces.md) says which cases are tested (MR1 to MR10) and which need a host (MR11 to MR19).
 
 ## What is known, and how
 
 | Claim | Source |
 |---|---|
 | meta 0.4.1 at commit `40b48fc` builds with `--locked`; listing, status, the JSON envelope, `project dependents` and the MCP server (26 tools) work; plugin commands need a writable `META_DATA_DIR`; a set is `<root>/<set>/<repository>` | The first trial, run on one node on 7 December 2026 |
-| The full commit id; the binaries `meta`, `meta-mcp`, `meta-git`, `meta-cargo`; the 26 tool names; `META_WORKTREES`; that the server acts on the meta workspace of the directory it is started in; how hooks and plugins are run; where the six skills are | meta's source and documentation at that commit, read and not run |
-| How each harness starts an MCP server: its working directory and which environment variables it passes on | Not known. Host cases MR13, MR14 and MR18 |
+| The stage builds in the pinned Rust image; the four binaries and `meta --version` 0.4.1; the server's 26 tool names equal the groups file's (`--audit` exits 0); the filter grants the 14 tools of `read` and refuses the other 12; sets land at `/workspace/meta-sets/<set>/<repository>`; the two directories are made, mode 700; the skill store serves the six skills | [The host run](evidence/multi-repo-workspaces/alpha19-host-run.md), on an overlay image, with one test member and no network |
+| The server sets no `readOnlyHint` on any tool; the same set name cannot be used twice by one member's meta workspaces; `meta plugin list` also worked with an unwritable `META_DATA_DIR`; `meta --help` has no setting that refuses hooks or plugins | The same run, as observations |
+| How a hook and a plugin run from a cloned configuration, on a `noexec` and on an `exec` `/workspace` | The same run: the hook and the `noexec` failure of `meta git` were seen in the member's workspace; what a plugin does on an `exec` mount only in throwaway containers of the overlay image |
+| How each harness starts an MCP server: its working directory and which environment variables it passes on; clone and pull over HTTPS through the bridge; a plugin that runs in a member's workspace | Not known. No harness is in the image the run used, egress was off, and `/workspace` is `noexec` there. Host cases MR13, MR14, MR16, MR17 and MR18, in part |
 
 ## Turning it on
 
@@ -34,7 +36,7 @@ A member then makes a meta workspace like any other directory under `/workspace`
 
 Both variables are set by `ENV` in `deploy/Dockerfile.workspace.workhorse`, which is the one place to change either. The attach script makes the two directories, owner-only, on an image that carries meta.
 
-`META_WORKTREES` is a directory of its own because meta reads every directory under its set root as a set. With the variable unset meta would use `.worktrees` inside each meta workspace; with it pointed at a directory a member already fills with one directory per task, each of those would be listed as a set. Pointing it at a separate directory keeps the two apart, and neither meta nor Stratum had to change. A consequence: every meta workspace in a slot shares the one set root, so set names are shared between them. How meta answers two workspaces that ask for the same set name has not been tried.
+`META_WORKTREES` is a directory of its own because meta reads every directory under its set root as a set. With the variable unset meta would use `.worktrees` inside each meta workspace; with it pointed at a directory a member already fills with one directory per task, each of those would be listed as a set. Pointing it at a separate directory keeps the two apart, and neither meta nor Stratum had to change. A consequence: every meta workspace in a slot shares the one set root, so set names are shared between them. meta refuses a second workspace that asks for a set name already in the root, and tells the member to remove the first (MR15, observed).
 
 `META_DATA_DIR` is in the credential directory because what is in it is run: `meta plugin install` puts executables there, and meta starts them. On a node that sets `--workspace-auth-root` that directory is outside the slot a job can mount, so a job cannot plant a plugin for the member's next session. It is in the slot's own storage, so it outlives the container, and `stratum member wipe-workspace` empties it.
 
@@ -55,7 +57,7 @@ To grant a group, add `"--grant", "<group>"` to the `args` of `[feature.mcp.meta
 
 **This is enforced the same way in all four harnesses** (Claude Code, Codex, Antigravity, OpenCode), because it is done in the process the harness starts and not in a harness's own settings. A listing shows only the granted tools, and a call to another is answered by the filter with a message naming the tool's group; the server never sees it. No harness setting is written for this, so there is nothing that is advisory in one harness and binding in another.
 
-The tool names are **to be confirmed against the pinned build** (MR12): they were read from the source, not listed from a running server. `stratum-skills tool-filter --tools /etc/stratum/meta-tools.toml --audit -- meta-mcp` does that in one command.
+The tool names were checked against the pinned build (MR12): `stratum-skills tool-filter --tools /etc/stratum/meta-tools.toml --audit -- meta-mcp` exited 0, the server offers the 26 names the file lists, and none is in two groups. **The server marks none of its tools read-only** (no `readOnlyHint`), so the `read` group is Stratum's own judgement, not the server's. Run the same command after any move of the pin.
 
 ### What the grant is not
 
@@ -65,17 +67,17 @@ The tool names are **to be confirmed against the pinned build** (MR12): they wer
 
 ## A cloned workspace is code
 
-Two things in a meta workspace are run by meta, and meta at the pinned commit has **no setting that turns either off**. This was looked for in its source and documentation and not found; MR16 confirms it against the binary.
+Two things in a meta workspace are run by meta, and meta at the pinned commit has **no setting that turns either off**. This was looked for in its source and documentation and `meta --help` lists none (MR16, observed). What each does in a Stratum workspace differs, because a member's `/workspace` is mounted `noexec`:
 
-- **`worktree.hooks` in `.meta.yaml`.** `post-create`, `post-destroy` and `post-prune` each name a shell command. meta runs it with `sh -c`, from the directory of the configuration file, after `meta git worktree create`, `remove` and `prune`.
-- **`.meta/plugins/` beside a `.meta.yaml`.** An executable there named `meta-<word>` is what `meta <word>` runs, and meta looks there *before* `META_DATA_DIR` and `PATH`. A workspace that carries its own `meta-git` replaces the one in the image for every `meta git` command run inside it. `meta`, `meta help` and `meta plugin list` start every plugin they find.
+- **`worktree.hooks` in `.meta.yaml`.** `post-create`, `post-destroy` and `post-prune` each name a shell command. meta runs it with `sh -c`, from the directory of the configuration file, after `meta git worktree create`, `remove` and `prune`. **A hook runs in a Stratum workspace.** It is a shell string run by the image's shell, so the `noexec` mount does not stop it; the run saw it run on both a `noexec` and an `exec` mount, in throwaway containers of the image. `noexec` is not a defence against a hook and is not a security boundary.
+- **`.meta/plugins/` beside a `.meta.yaml`.** An executable there named `meta-<word>` is what `meta <word>` runs, and meta looks there *before* `META_DATA_DIR` and `PATH`; meta starts a plugin to ask it for its info before running it, and for `meta git …` that is the workspace's own `meta-git` if there is one. **In a Stratum workspace such an executable cannot start**, because the mount is `noexec` (`Permission denied`). Worse, **a cloned `.meta/plugins/meta-git` makes every `meta git …` command in that workspace fail** with `Plugin …/meta-git did not answer --meta-plugin-info … Permission denied` and exit 1, so a cloned repository can make `meta git` unusable there until its `.meta/plugins/` is removed (and a `worktree create` stops before its hook runs). Where the mount is `exec` the plugin runs, and a workspace's own `meta-git` replaces the one in the image. The hook and the `noexec` failure of `meta git` were observed in the member's workspace; what a plugin does on an `exec` mount was seen only in throwaway containers of the overlay image, and a plugin that runs in a member's workspace was not run (it cannot, there).
 
 git runs nothing from a repository it has just cloned. meta does, once you run it there. So the gate Stratum can offer is not a switch; it is this:
 
-- A `.meta.yaml` and a `.meta/plugins/` directory that somebody else wrote are **untrusted until read**. Before running `meta` in a workspace you cloned, read `worktree.hooks` in its `.meta.yaml` and in every nested one (a project marked `meta: true`), and look for `.meta/plugins/` in the workspace and in each repository it lists.
-- The tools of `read` do not make this safe. `meta_git_status` runs `meta git status`, which starts whichever `meta-git` meta finds first, and `meta_list_plugins` starts every plugin. Looking through MCP at a workspace you have not read can run what it carries.
+- A `.meta.yaml` and a `.meta/plugins/` directory that somebody else wrote are **untrusted until read**. Before running `meta` in a workspace you cloned, read `worktree.hooks` in its `.meta.yaml` and in every nested one (a project marked `meta: true`), and look for `.meta/plugins/` in the workspace and in each repository it lists; on a `noexec` workspace a plugin there stops `meta git` rather than running.
+- The tools of `read` do not make this safe on a mount that allows execution. `meta_git_status` runs `meta git status`, which starts whichever `meta-git` meta finds first, and `meta_list_plugins` starts every plugin. Looking through MCP at a workspace you have not read can run what it carries, or, on `noexec`, fail. That path was not run through MCP.
 - None of the tools in `read` creates, removes or prunes a worktree set, so no MCP tool granted by the shipped profile fires a hook. `exec` could, by running `meta git worktree create`.
-- What such a program can reach is what the workspace can: the member's own slot and credentials, and the hosts the egress proxy allows. It cannot reach another member, the host or the node's keys. That is the same as running a build script from a cloned repository, and it is the member's own decision to run it.
+- What a hook can reach is what the workspace can: the member's own slot and credentials, and the hosts the egress proxy allows. It cannot reach another member, the host or the node's keys. That is the same as running a build script from a cloned repository, and it is the member's own decision to run it.
 
 The feature's instruction text, projected into Claude Code and Codex, says the same in two sentences. An upstream setting that refuses hooks and workspace plugins unless a workspace is marked trusted would turn this from advice into a gate; none exists at the pinned commit.
 
@@ -83,7 +85,7 @@ The feature's instruction text, projected into Claude Code and Codex, says the s
 
 The feature adds no route out of a workspace: no socket, mount, host name or allowlist entry. meta runs `git`, and `git` in a workspace already goes through the in-container bridge to `stratum-egress-proxy` ([workspace defaults](workspace-defaults.md), section 4), which tunnels HTTPS on port 443 to allowlisted hosts and refuses the rest.
 
-What follows from that, to be confirmed on a host (MR17, MR18):
+What follows from that. Observed on the host run: an `ssh` repository URL fails (no route for port 22, and no `ssh` client in the image), and the overlay adds no socket, mount, host name or allowlist entry (MR17). **Not run: egress was off**, so a clone or pull over HTTPS through the bridge and the proxy's refusal of a host off the allowlist are still to be shown (MR17), and so is which variable a harness's server lacks (MR18):
 
 - A `repo:` in `.meta.yaml` must be an `https` URL on an allowlisted host. An `ssh` URL (`git@host:org/repo.git`) cannot connect: there is no route for port 22.
 - Credentials are git's, for instance `gh auth setup-git`; `gh`'s configuration is already kept in the credential directory. A token written into a `repo:` URL is stored in plain text in `.meta.yaml`; do not do that.
@@ -100,9 +102,11 @@ Carried as upstream wrote them, the skills still describe `meta init skills` and
 
 ## What remains
 
-- Every host case, MR11 to MR19. The image stage has been written and never built; whether the pinned Rust image has all that meta's dependencies need to compile is not known.
-- A build of the skill store with the fragment (MR19), and a decision on whether the six skills should be adapted.
+- The host cases that were not run (listed in [the record](evidence/multi-repo-workspaces/alpha19-host-run.md#what-was-not-run)): each harness itself (MR13, MR14, MR18), clone and pull over HTTPS and the refusal of a host off the allowlist (MR17), another member's workspace reading `META_DATA_DIR` (MR14), and a plugin that runs in a member's own workspace, or any plugin or hook reached through MCP (MR16).
+- The release image: the run used a labelled overlay because the host has no Nix store. A build of the workhorse image with `WITH_META=1` has not been made.
+- Whether `META_DATA_DIR` is needed: `meta plugin list` also worked with an unwritable directory in the run, so the trial's failure was not reproduced.
+- A decision on whether the six skills should be adapted (the store built and served all six).
 - A store build that takes more than one source, which would let the fragment become ordinary catalogue entries.
 - Whether `meta-mcp` should be audited with `cargo-auditable`, as the node's own binaries are. The stage builds it with plain `cargo build --locked`, as the trial did.
 - `loop`, meta's fifth binary, is not installed. meta's architecture notes say `meta exec` runs commands through the `loop_lib` library, not the `loop` program, so nothing should need it at run time; unconfirmed.
-- The README's status table and roadmap figure still list this item as planned.
+- The roadmap figure and the deployment guide's feature table carry the status above.
