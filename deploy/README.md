@@ -129,6 +129,34 @@ curl -s http://127.0.0.1:7460/readyz
 
 The apply writes `canonical-origin` into the control directory, and the pod server starts. After the restart, `/readyz` shows `pod` with `"reachable": true`, the pinned version and `"open_registrations": false`. Tenant commands then take `--origin https://<canonical origin> --connect 127.0.0.1:7461`.
 
+## Approved egress for jobs (Step 4f, slice 3)
+
+Not released and not run on a host: this is the build of the third slice of Step 4f, with the contract at [step-4f.md](../docs/expectations/step-4f.md#step-4f-slice-3-approved-egress-for-jobs) and the guide at [scheduled jobs](../docs/scheduled-jobs.md#approved-egress). It adds the one service of a node with a route to the outside, the external destinations a job may reach, and nothing for the LAN.
+
+**Two overlays, no change to the base files.** A node that does not use them has no process with a route out, as before.
+
+```sh
+export STRATUM_EGRESS_BRIDGE=<bridge-parent>/<project>/egress     # as the tenant daemon resolves it
+docker compose -f deploy/compose.yml -f deploy/compose.egress.yml up -d
+docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.egress.yml up -d   # on the tenant daemon
+```
+
+| Service or change | What it holds |
+|---|---|
+| `egress-jobs` (`deploy/compose.egress.yml`, image target `egress-jobs`) | UID 65532, read-only root, every capability dropped, no ports. On the network `egress-out`, the only one with a route out, and on no other. Mounts `egress-run` read-only (the controller's `egress.sock`) and the egress bridge (`STRATUM_EGRESS_BRIDGE`, long form, `create_host_path: false`) read-write. **It mounts neither the proxy's directory nor the lease bridge, the run volume, the keys, the secrets or a signer socket**, so it holds no key, no lease secret and no secret value |
+| `node` (same overlay) | One more volume, `egress-run` at `/run/egress`, and `STRATUM_EGRESS_SOCKET_DIR=/run/egress`, which makes the controller bind `egress.sock` there (mode 0600, its own directory, **apart from the proxy's**). Without the variable the node offers no egress |
+| `runner` (`deploy/tenant-compose.egress.yml`) | `STRATUM_EGRESS_BRIDGE`: the runner builds the source of a job's egress mount from it and mounts nothing itself. The runner refuses to start if it is, holds or lies inside `--lease-bridge`. Without it the runner refuses every create that asks for egress |
+
+**The egress bridge is a host step.** Make `<bridge-parent>/<project>/egress` as root with the lease bridge's ownership and default ACLs, and **apart from the lease bridge**: the service makes `<lease>/egress.sock` (directory 0750, socket 0660) there, and the runner mounts one lease's directory read-only into that lease's container. A process that faces the outside must not be able to write where the pod proxy's lease sockets are, which is why this is another directory. Whether a job's user can connect to the socket through the mount with the ACLs you made has not been run on a host (SJ115).
+
+**Switching it on takes three things**, all off by default: `egress.external_enabled = true` in `stratum.toml` (take effect without a restart), the service running, and the administrator's approval of the application (`stratum application add --approve-egress external`, or `stratum application egress <application> --external on`). The host's firewall is where a node narrows what the service itself may reach (SJ116).
+
+**The store moves to schema 9, one way.** Four tables (`application_egress`, `installation_egress`, `egress_usage`, `egress_day`); no existing table changes. An older controller refuses a schema 9 store: take a backup (`stratum backup`) first. An alpha.17 file migrates in one transaction (8 to 9 as well as 7 to 9), with one `store.migrated` record. **Rollback:** restore the pre-upgrade backup with the alpha.17 images.
+
+**Upgrade order: the runner first** (a runner older than this slice refuses a create that carries `egress`, because its request type does not know the member; the controller sends it only for a job with approved egress), then the signer and the proxy (unchanged), the gate (no change), the egress service, the controller. The published crates move together: `stratum-node-core` adds the manifest member `egress` (a struct literal of `Manifest`, `ApproveApplicationRequest`, `ApplicationView`, `CreateInstallationResponse` and `ConsentRequest` needs the new field), the error code `terms_changed`, and the wire types and the terms hash; `stratum-node-config` adds `egress.external_enabled`, `limits.egress_bytes_per_lease` and `limits.egress_bytes_per_tenant_day`; `stratum-node-cli` adds `stratum app egress`, `stratum application egress`, `application add --approve-egress` and the exit codes 67 and 68. A manifest that declares `egress` is refused by an alpha.17 node. The deployment lock (`deploy/Cargo.lock`) is refreshed at release by `deploy/refresh-lock.sh`, which this branch does not run.
+
+**A launch waits for the service.** With the overlay but no running service, a job with approved egress is given no container and its lease expires; jobs without egress are not delayed.
+
 ## Upgrading from `0.1.0-alpha.17` (Step 4f, slice 2: secrets)
 
 Not released and not run on a host: this is the build of the second slice of Step 4f, with the contract at [step-4f.md](../docs/expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease) and the guide at [scheduled jobs](../docs/scheduled-jobs.md#secrets). It adds signer-held secrets that a member sets for an installation and a job is given once per lease.
