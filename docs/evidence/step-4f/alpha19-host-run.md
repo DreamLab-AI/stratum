@@ -6,7 +6,7 @@ The values below are counts, status codes, modes and refusal reasons. The record
 
 ## Setup
 
-- The images were built on the host from a source export of the commit before the release commit. The release tag differs from that commit by two files, the deployment lock (`deploy/Cargo.lock`) and the client checksum, so the images were not built from the tag itself.
+- The images were built on the host from a source export of the release tag. The node's own readiness report gave a build lock hash equal to the hash of the tag's deployment lock (`deploy/Cargo.lock`), which differs from the lock of the commit before the tag, and the latter hash appears nowhere in the output.
 - The node and the tenant runner were upgraded from `0.1.0-alpha.18` to `0.1.0-alpha.19` (runner first, then node, as the deployment guide orders it). The node already ran with the egress overlays.
 - The probes used a purpose-built test application whose job image was built for the run, a tools image on both daemons, and test members. The model upstream was a **stand-in**, not a model.
 - The egress bridge was the one left from the alpha.18 run (owned by the runner's user, mode 0755, default ACL with an entry for the node-mapped 65532 and one for the tenant-mapped 65532, group and other none). The clean-install stage below made it again from the guide's text.
@@ -71,6 +71,7 @@ SJ211 needs a real clock change, so it was **not run**. Two installations were a
 - **Run 1: the members list was not copied.** The stage stopped before any case (above).
 - **Run 2, the audit helper cut records at 160 characters.** The reason field was not printed, so the server-name row failed for the probe's reason (above).
 - **Run 2, the service-write probe went through `/proc/<pid>/root`.** The service's process directory could not be traversed from another process of the same user, so the positive control failed and the row was not counted. The cause given for that refusal, that a process which is not dumpable cannot be traversed that way by another process of the same user, is the usual explanation and was **not** itself tested. In run 3 the probe applied the same credentials at the bridge's path on the host.
+- **The source label was stale.** The first stage printed a label saying the source was an export of the commit before the tag. The label came from a marker file that was not refreshed; the source actually used was the tag's export (see Setup). A label fault, not a content fault.
 
 ## Findings
 
@@ -86,6 +87,5 @@ SJ211 needs a real clock change, so it was **not run**. Two installations were a
 - The service's refusal to write the bridge root was shown from the host with the service's credentials, not by a command inside its container.
 - SJ211 has not run; two installations are armed. SJ170, SJ171 and SJ174 (the LAN class) have not run, and SJ173's hostile-view half has not run.
 - SJ118 covers DNS rebinding with a local resolver only, and no firewall rule was tested.
-- The images were built from the commit before the release commit, not from the tag.
 - The model upstream was a stand-in, so nothing here shows a real model request through the gateway.
 - One host, test members, one run of each case (three for the egress stage, as above).
