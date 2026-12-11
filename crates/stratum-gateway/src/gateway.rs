@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 use crate::config::{Config, Locality};
 use crate::consent::{Consents, Verdict};
 use crate::ledger::{Clock, Ledger, LedgerError};
-use crate::lock::{InstanceLock, LockError};
+use crate::lock::{InstanceLock, LockError, SOCKET_LOCK, STATE_LOCK};
 use crate::server::{self, Shared};
 use crate::socket::{Binder, SocketError};
 use crate::upstream::{Dialer, TlsError};
@@ -22,8 +22,8 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StartError {
-    /// Another gateway holds the state directory, or its lock file is not
-    /// one to use. Nothing of the other gateway's was touched.
+    /// Another gateway holds the socket or state directory, or a lock file is
+    /// not one to use. Nothing of the other gateway's was touched.
     #[error(transparent)]
     Lock(#[from] LockError),
     /// The certificate authorities for `https` routes could not be loaded.
@@ -47,8 +47,9 @@ pub struct Gateway {
     ledger: Arc<Ledger>,
     stop: watch::Sender<bool>,
     alive: mpsc::Receiver<()>,
-    // Held for the gateway's life; dropped last, after the sockets are gone.
-    lock: InstanceLock,
+    // Held for the gateway's life, both dropped last: the socket
+    // directory's, then the state directory's.
+    locks: (InstanceLock, InstanceLock),
 }
 
 impl Gateway {
@@ -78,7 +79,12 @@ impl Gateway {
     fn start_at(config: Config, clock: Clock) -> Result<Self, StartError> {
         // First, before the database or any socket: a second start must
         // leave the first's files as they are.
-        let lock = InstanceLock::acquire(&config.state_dir)?;
+        // Both locks, socket directory first, before any side effect: the
+        // sockets are unlinked in one directory and the database lives in
+        // another, and two configurations may share either.
+        crate::socket::prepare_dir(&config.socket_dir).map_err(StartError::Socket)?;
+        let socket_lock = InstanceLock::acquire(&config.socket_dir, SOCKET_LOCK)?;
+        let state_lock = InstanceLock::acquire(&config.state_dir, STATE_LOCK)?;
         let dialer = Dialer::new(&config)?;
         let consents = Consents::open(config.consent_file());
         if let Some(why) = consents.refresh() {
@@ -130,7 +136,7 @@ impl Gateway {
             ledger,
             stop,
             alive: ended,
-            lock,
+            locks: (socket_lock, state_lock),
         })
     }
 
@@ -159,7 +165,7 @@ impl Gateway {
         for socket in &self.sockets {
             let _ = fs::remove_file(socket);
         }
-        drop(self.lock);
+        drop(self.locks);
     }
 }
 

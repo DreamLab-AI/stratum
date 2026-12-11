@@ -349,7 +349,7 @@ fn map_ensure_error(err: &ClientError) -> ApiError {
     match err.code() {
         Some("mount_source_missing") => workspace_unavailable(match err.field() {
             Some("workspace_gateway_dir") => {
-                "the node's model gateway does not list you; ask the operator to add you"
+                "the node's model gateway has no socket directory for you; ask the operator"
             }
             Some("workspace_memory_dir") => {
                 "the node's shared memory has no directory for you; ask the operator"
@@ -812,7 +812,7 @@ mod tests {
         let shown = |field| format!("{:?}", map_ensure_error(&refused(field)));
         let gateway = shown(Some("workspace_gateway_dir"));
         assert!(
-            gateway.contains("model gateway does not list you"),
+            gateway.contains("model gateway has no socket directory for you"),
             "{gateway}"
         );
         assert!(gateway.contains("workspace_unavailable"), "{gateway}");

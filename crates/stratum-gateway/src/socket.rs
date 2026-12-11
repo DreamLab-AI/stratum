@@ -129,7 +129,7 @@ impl Binder {
 /// A directory the gateway keeps sockets in: real, owned by root or the
 /// gateway's user, writable by its owner alone. Created 0755 if absent, so
 /// the workspace's user can reach the socket inside.
-fn prepare_dir(dir: &Path) -> Result<(), SocketError> {
+pub(crate) fn prepare_dir(dir: &Path) -> Result<(), SocketError> {
     let refuse = |reason| SocketError::Directory {
         path: dir.to_owned(),
         reason,

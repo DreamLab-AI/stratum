@@ -111,12 +111,12 @@ impl InstanceLock {
         );
         let meta = file.metadata().map_err(io)?;
         let ours = meta.uid() == 0 || meta.uid() == rustix::process::getuid().as_raw();
-        if !meta.is_file() || !ours || meta.mode() & 0o022 != 0 {
+        if !meta.is_file() || !ours || meta.mode() & 0o077 != 0 {
             return Err(StartError::Io {
                 path,
                 source: io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "not a regular file owned by root or the hub's user and closed to others",
+                    "not a regular file owned by root or the hub's user, mode 0600",
                 ),
             });
         }

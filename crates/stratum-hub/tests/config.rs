@@ -177,3 +177,16 @@ async fn a_socket_that_cannot_be_connected_to_is_not_taken_while_the_lock_is_hel
     assert_eq!(std::os::unix::fs::MetadataExt::ino(&after), inode);
     hub.shutdown().await;
 }
+
+/// A lock file open to group or others is refused, so an account that can
+/// traverse the directory cannot hold it shared and block every restart.
+#[tokio::test]
+async fn a_lock_file_open_to_others_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lock = dir.path().join(".hub.lock");
+    std::fs::write(&lock, b"").expect("lock file");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let refused = Hub::start(&Config::parse(&text(dir.path(), GOOD)).expect("config"));
+    assert!(matches!(refused, Err(StartError::Io { .. })), "{refused:?}");
+    assert!(!dir.path().join("stratum-hub-9720.sock").exists());
+}

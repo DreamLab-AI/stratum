@@ -200,12 +200,14 @@ fn missing_mount_source(err: &BollardError, spec: &ContainerSpec) -> Option<Stri
     else {
         return None;
     };
-    if !message.contains("bind source path does not exist") {
-        return None;
-    }
+    // The path is what follows the last "does not exist: "; it must equal
+    // one of the spec's own sources, so a source that merely prefixes the
+    // missing one is never named.
+    let (_, named) = message.rsplit_once("bind source path does not exist: ")?;
+    let named = named.trim();
     spec.mounts
         .iter()
-        .find(|mount| message.contains(mount.source.as_str()))
+        .find(|mount| mount.source == named)
         .map(|mount| mount.source.clone())
 }
 
@@ -699,6 +701,14 @@ mod tests {
         // Another status, other wording, or a path the spec does not hold.
         assert_eq!(missing_mount_source(&refusal(500, said), &spec), None);
         assert_eq!(missing_mount_source(&refusal(400, "bad"), &spec), None);
+        // A source that only prefixes the missing path is not the one named.
+        assert_eq!(
+            missing_mount_source(
+                &refusal(400, "bind source path does not exist: /bridge/lease/sub"),
+                &spec
+            ),
+            None
+        );
         assert_eq!(
             missing_mount_source(
                 &refusal(400, "bind source path does not exist: /elsewhere"),

@@ -493,7 +493,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         let (field, message) = if is_dir_of(&self.workspace_gateway_dir, "gateway.sock") {
             (
                 "workspace_gateway_dir",
-                "the node's model gateway does not list this member; ask the operator to add them",
+                "the node's model gateway has no socket directory for this member; ask the operator",
             )
         } else if is_dir_of(&self.workspace_memory_dir, "memory.sock") {
             (
