@@ -19,11 +19,15 @@
 # by others, is not a directory, or belongs to neither the runner's user
 # nor root.
 #
-# Host step (SJ115, not run): the bridge root is owned by the runner's user
+# Host step (SJ115, passed in part on one host at alpha.18; see
+# docs/evidence/step-4f/alpha18-host-run.md): the bridge root is owned by the runner's user
 # (container UID 0 here) with mode 0755 or 0750 and NO write permission for
 # the egress service's user; a default ACL on the root
-# (setfacl -d -m u:<egress user>:rwx) gives each directory the runner makes
-# the write access the service needs for its socket.
+# gives each directory the runner makes, and the socket in it, access for the
+# egress service's host user (it binds the socket) and for the jobs' host user
+# (a job connects to it; its mount of the directory is read-only). On rootless
+# daemons those are the node-mapped and the tenant-mapped 65532; see
+# deploy/README.md, "The egress bridge is a host step".
 #
 # Without this file the runner has no egress bridge and refuses every
 # create that asks for egress (409), so a job with approved egress is never

@@ -18,8 +18,9 @@
 # /var/lib/stratum-gateway-state in the configuration.
 #
 # The gateway starts no process and is given no capability but CAP_CHOWN.
-# Not yet run on a host: whether that is enough to tell a live socket of
-# `socket_owner` from a stale one is contract case G40.
+# Run once on a host at alpha.18 (contract case G40, record in
+# docs/evidence/step-4f/alpha18-host-run.md): under CAP_CHOWN alone a second
+# start was refused as already served and the live sockets were left alone.
 # It opens outbound connections to the hosts its routes name and to no other.
 [Unit]
 Description=Stratum model gateway for workspace model routes

@@ -182,7 +182,7 @@ pub use calendar::{
 pub use claim::{CheckClaimError, ClaimBody, ClaimFields, ParseClaimError, CLAIM_BODY_VERSION};
 pub use did::{DidNostr, ParseDidError};
 pub use directory::DirectoryAppKey;
-pub use error_code::ErrorCode;
+pub use error_code::{ErrorCode, ASK_THE_OPERATOR};
 pub use event::{ParseEventError, SignedEvent, UnsignedEvent};
 pub use federation::{
     federation_content_encoded_len, federation_content_fits, is_valid_relay_url, AddPeerRequest,
