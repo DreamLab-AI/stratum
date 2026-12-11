@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use stratum_node_core::Cidr;
+use std::net::IpAddr;
+
+use stratum_node_core::{lan_address_allowed, Cidr};
 use stratum_work_wire::egress::{
     EgressView, UsageReport, IDLE_SECS, MAX_CONNECTS_PER_MINUTE, MAX_TUNNELS_PER_LEASE,
     MAX_TUNNELS_PER_NODE,
@@ -111,6 +113,9 @@ struct Counts {
 #[derive(Debug)]
 struct TunnelHandle {
     destination: (String, u16),
+    class: Class,
+    /// The address the tunnel was connected to, once it is.
+    addr: Option<IpAddr>,
     kill: watch::Sender<bool>,
 }
 
@@ -267,10 +272,52 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
     /// at start and again at each poll: an address in one of them is never
     /// reached as a LAN address.
     pub fn set_own_networks(&self, networks: Vec<Cidr>) {
+        self.set_own_networks_reading(Some(networks));
+    }
+
+    /// Like [`set_own_networks`](Self::set_own_networks), with the result of
+    /// a reading that may have failed: `None` is "no reading", which
+    /// **replaces** an earlier one, so that the LAN class reaches nothing
+    /// until the next good reading. Open LAN tunnels are judged again.
+    pub fn set_own_networks_reading(&self, networks: Option<Vec<Cidr>>) {
         *self
             .own_networks
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(networks);
+            .unwrap_or_else(PoisonError::into_inner) = networks;
+        self.recheck_lan();
+    }
+
+    /// Closes every open LAN tunnel whose connected address no longer
+    /// passes the LAN rules against the ranges and own networks now held
+    /// (or all of them when the own networks are unread).
+    fn recheck_lan(&self) {
+        let (ranges, own) = self.lan_policy();
+        let leases = self.leases();
+        for entry in leases.live.values() {
+            let inner = entry.inner();
+            for tunnel in inner.tunnels.values() {
+                if tunnel.class != Class::Lan {
+                    continue;
+                }
+                let holds = tunnel.addr.is_none_or(|addr| {
+                    own.as_deref()
+                        .is_some_and(|own| lan_address_allowed(addr, &ranges, own))
+                });
+                if !holds {
+                    let _ = tunnel.kill.send(true);
+                }
+            }
+        }
+    }
+
+    /// Records the address a tunnel was connected to, so that it can be
+    /// judged again when the ranges or the own networks change. A tunnel
+    /// whose address no longer passes is closed at once.
+    pub(crate) fn record_address(&self, slot: &TunnelSlot, addr: IpAddr) {
+        if let Some(handle) = slot.entry.inner().tunnels.get_mut(&slot.id) {
+            handle.addr = Some(addr);
+        }
+        self.recheck_lan();
     }
 
     /// The ranges and the own networks the LAN class is judged against;
@@ -362,6 +409,9 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
                 }
             }
         }
+        drop(leases);
+        self.recheck_lan();
+        let mut leases = self.leases();
         while leases.finished.len() > FINISHED_MAX {
             leases.finished.pop_front();
         }
@@ -516,6 +566,8 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             id,
             TunnelHandle {
                 destination: destination.clone(),
+                class,
+                addr: None,
                 kill,
             },
         );

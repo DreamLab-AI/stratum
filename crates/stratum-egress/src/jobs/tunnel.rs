@@ -283,6 +283,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
             {
                 upstream = Some(stream);
+                self.record_address(&slot, ip);
                 break;
             }
         }

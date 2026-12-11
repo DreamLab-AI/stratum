@@ -88,11 +88,16 @@ pub const EGRESS_STATEMENT: &str = "While it runs, this application's job can se
      The node checks that the first message of an external connection names the same server \
      as the destination; that stops a job asking for one name and being served another by \
      name alone, but it cannot see inside the encrypted connection, so a request addressed to \
-     a different site on a shared front end is not caught. A LAN destination is an address \
-     inside the ranges the node's operator wrote down; the egress service never connects to \
-     loopback, link-local or metadata addresses, or to a network it is itself attached to, \
-     whatever those ranges say, but it does not exclude the node's own address on the local \
-     network, and a device on the LAN receives whatever the job sends it. A job that says it \
+     a different site on a shared front end is not caught; only the first message is \
+     checked, and what follows it is not inspected. A LAN destination is an address \
+     inside the ranges the node's operator wrote down; given as a name, it can be pointed \
+     by whoever publishes the name at any device inside those ranges on the listed port. \
+     The egress service never connects to loopback, to any link-local address, to the \
+     cloud metadata addresses on its list (169.254.169.254, fd00:ec2::254, 100.100.100.200 \
+     and fd20:ce::254), or to a network it is itself attached to, whatever those ranges \
+     say. It does not exclude the node's own addresses on the local network or on its \
+     other networks, and a device on the LAN receives whatever the job sends it. A job \
+     that says it \
      acts on something outside the node (switches a device, sends a message) is shown to you \
      as such and you consent to that too; Stratum cannot tell whether an application that \
      does not say so acts. If the administrator later lets this application reach more, this \

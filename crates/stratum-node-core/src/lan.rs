@@ -8,7 +8,8 @@
 //!
 //! * loopback, the unspecified address, link-local space (the metadata
 //!   address `169.254.169.254` among it, and AWS's IPv6 metadata network
-//!   `fd00:ec2::/32`), multicast, the reserved block `240.0.0.0/4` with the
+//!   `fd00:ec2::/32`; and, by address, Alibaba's `100.100.100.200` and
+//!   Google's `fd20:ce::254`, which lie inside private space), multicast, the reserved block `240.0.0.0/4` with the
 //!   broadcast address, and the site-local block;
 //! * an IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible, NAT64 (`64:ff9b::/96`
 //!   and `64:ff9b:1::/48`), 6to4 or Teredo address, **whatever IPv4 address it
@@ -80,6 +81,16 @@ const DENIED: [&str; 16] = [
     "fd00:ec2::/32",
     "2001:db8::/32",
 ];
+
+/// Cloud metadata services that sit **inside private space**, so that a range
+/// the operator may legitimately write (`100.64.0.0/10`, `fc00::/7`) can hold
+/// them. They are refused address by address and are not part of the table a
+/// range may not overlap, so the ranges stay writable. This is a **named
+/// list**, not "every metadata address": Alibaba Cloud's
+/// `100.100.100.200` and Google Cloud's IPv6 `fd20:ce::254` (both from those
+/// vendors' own documentation), beside the link-local ones in the table
+/// (`169.254.169.254`, and AWS's `fd00:ec2::254`).
+const METADATA_HOSTS: [&str; 2] = ["100.100.100.200", "fd20:ce::254"];
 
 /// The private space a LAN range must lie inside.
 const PRIVATE: [&str; 5] = [
@@ -239,12 +250,17 @@ impl Cidr {
         }
     }
 
-    /// For an IPv4 network of 31 bits or fewer: its network address and its
-    /// directed broadcast address, neither of which names a host. `None`
-    /// for an IPv6 network (whose all-zero host is refused the same way,
-    /// but there is no broadcast) and for a point-to-point `/31` or `/32`.
-    fn non_host_addresses(self) -> Option<[u128; 2]> {
-        (!self.v6 && self.prefix <= 30).then(|| [self.first(), self.last()])
+    /// Whether `bits` is an address of this network that names no host: the
+    /// network address (for IPv6 the Subnet-Router anycast address, which
+    /// reaches a router) and, for an IPv4 network of 30 bits or fewer, the
+    /// directed broadcast address. A point-to-point `/31` or `/32` (IPv6
+    /// `/127` or `/128`) has none.
+    fn is_edge(self, bits: u128) -> bool {
+        if self.v6 {
+            self.prefix <= 126 && bits == self.first()
+        } else {
+            self.prefix <= 30 && (bits == self.first() || bits == self.last())
+        }
     }
 
     /// Why this range cannot be a LAN range, if it cannot: it must lie
@@ -353,6 +369,10 @@ pub fn is_never_reachable(ip: IpAddr) -> bool {
         .iter()
         .filter_map(|text| Cidr::parse(text).ok())
         .any(|denied| denied.contains(ip))
+        || METADATA_HOSTS
+            .iter()
+            .filter_map(|text| text.parse::<IpAddr>().ok())
+            .any(|host| host == ip)
 }
 
 /// Whether `ip` is inside private space: the RFC 1918 blocks,
@@ -389,12 +409,9 @@ pub fn lan_address_allowed(ip: IpAddr, ranges: &[Cidr], own: &[Cidr]) -> bool {
         return false;
     }
     let (_, bits, _) = widen(ip);
-    ranges.iter().any(|range| {
-        range.contains(ip)
-            && range
-                .non_host_addresses()
-                .is_none_or(|edges| !edges.contains(&bits))
-    })
+    ranges
+        .iter()
+        .any(|range| range.contains(ip) && !range.is_edge(bits))
 }
 
 #[cfg(test)]
@@ -588,5 +605,39 @@ mod tests {
         let twice = vec!["10.0.0.0/8".to_owned(), "10.0.0.0/8".to_owned()];
         assert_eq!(parse_lan_cidrs(&twice), Err((1, LanCidrError::Syntax)));
         assert_eq!(parse_lan_cidrs(&[]), Ok(Vec::new()));
+    }
+
+    /// Cloud metadata services inside private space are refused by address,
+    /// and a range that holds them stays writable.
+    #[test]
+    fn metadata_hosts_inside_private_space_are_refused_by_address() {
+        let ranges = [
+            Cidr::parse("100.64.0.0/10").unwrap(),
+            Cidr::parse("fd20::/16").unwrap(),
+        ];
+        for range in &ranges {
+            assert_eq!(range.lan_refusal(), None, "{range} stays writable");
+        }
+        for text in ["100.100.100.200", "fd20:ce::254"] {
+            assert!(is_never_reachable(ip(text)), "{text}");
+            assert!(!lan_address_allowed(ip(text), &ranges, &[]), "{text}");
+        }
+        // Its neighbours are ordinary addresses of the range.
+        for text in ["100.100.100.201", "100.100.100.199", "fd20:ce::253"] {
+            assert!(lan_address_allowed(ip(text), &ranges, &[]), "{text}");
+        }
+    }
+
+    /// The all-zero host of an IPv6 range (Subnet-Router anycast) is not a
+    /// host, as the network address of an IPv4 range is not; a `/128` is.
+    #[test]
+    fn the_ipv6_network_address_is_not_a_host() {
+        let ranges = [
+            Cidr::parse("fd12:3456::/48").unwrap(),
+            Cidr::parse("fd12:9999::7/128").unwrap(),
+        ];
+        assert!(!lan_address_allowed(ip("fd12:3456::"), &ranges, &[]));
+        assert!(lan_address_allowed(ip("fd12:3456::1"), &ranges, &[]));
+        assert!(lan_address_allowed(ip("fd12:9999::7"), &ranges, &[]));
     }
 }

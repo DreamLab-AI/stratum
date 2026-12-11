@@ -838,7 +838,7 @@ static FIELDS: &[FieldDescriptor] = &[
             default. Even when on, a job reaches only the LAN destinations its application's \
             manifest declares, the administrator approved for that application's LAN class, \
             and the member consented to, and only addresses inside egress.lan_cidrs. \
-            Loopback, link-local and metadata addresses, multicast, the egress service's own \
+            Loopback, link-local addresses, the named cloud metadata addresses (169.254.169.254, fd00:ec2::254, 100.100.100.200, fd20:ce::254), multicast, the egress service's own \
             networks and any address in a translated form are refused whatever the ranges \
             say. Needs the egress service and at least one range. Turning it off takes effect \
             at the egress service's next poll, within seconds.",
@@ -853,13 +853,14 @@ static FIELDS: &[FieldDescriptor] = &[
             in canonical form with no bits set below the prefix (for example 192.168.10.0/24 \
             or fd12:3456::/48), at most 16, each inside private space (10.0.0.0/8, \
             172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 or fc00::/7) and overlapping nothing \
-            no class may reach (loopback, link-local, multicast, the metadata addresses, the \
-            reserved and translated blocks). Write the narrowest ranges that hold the devices, \
-            and keep them off this node's own address on the network: the egress service \
-            refuses an address on a network it is itself attached to (its Docker bridge, \
-            whose gateway is the host), but it does not know the node's address on your LAN, \
-            and a job allowed to reach a range that holds it can reach every port the node \
-            publishes there. The network and broadcast address of each IPv4 range are never \
+            no class may reach (loopback, link-local, multicast, the reserved and translated blocks; the \
+            named cloud metadata addresses are refused one by one, so a range that holds them \
+            stays writable). Write the narrowest ranges that hold the devices, and keep them \
+            off every address this node holds itself: the egress service refuses an address on \
+            a network it is itself attached to (its Docker bridge, whose gateway is the host), \
+            but it does not know the node's address on your LAN or on its other Docker \
+            bridges, and a job allowed to reach a range that holds one can reach every port \
+            the node publishes there. The network and broadcast address of each IPv4 range are never \
             reached.",
         apply_class: ApplyClass::Live,
         rule: Some(rules::lan_cidrs),

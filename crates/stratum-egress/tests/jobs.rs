@@ -1391,3 +1391,81 @@ async fn sj151_a_tunnel_waiting_for_its_hello_is_closed_when_its_lease_goes() {
         assert!(seen.is_empty(), "{how}: nothing was sent on");
     }
 }
+
+/// SJ163: an open LAN tunnel is judged again when the ranges narrow past the
+/// address it was connected to, when that address falls in a network the
+/// service is attached to, and when the service's reading of its own networks
+/// fails; a name that stays inside the ranges keeps its tunnel; and a failed
+/// reading after a good one means no LAN, not the last reading.
+#[tokio::test(start_paused = true)]
+async fn sj163_an_open_lan_tunnel_is_judged_again_when_the_ranges_or_own_networks_move() {
+    for how in ["ranges", "own", "unread"] {
+        let rig = lan_rig(
+            &["192.168.10.0/24", "192.168.20.0/24"],
+            &[],
+            &[("nas.home.example", 445), ("tv.home.example", 445)],
+        );
+        rig.name("nas.home.example", &["192.168.10.7"]);
+        rig.name("tv.home.example", &["192.168.20.9"]);
+        let (status, mut nas) = connect(&rig, 1, "nas.home.example:445").await;
+        assert_eq!(status, 200, "{how}");
+        let (status, mut tv) = connect(&rig, 1, "tv.home.example:445").await;
+        assert_eq!(status, 200, "{how}");
+        assert_eq!(rig.egress.open_tunnels(), 2, "{how}");
+        let still = lan_item(
+            1,
+            &[],
+            &[("nas.home.example", 445), ("tv.home.example", 445)],
+        );
+        match how {
+            // The view still lists both names; only the ranges narrow.
+            "ranges" => rig
+                .egress
+                .apply_view(&lan_view(&["192.168.20.0/24"], vec![still])),
+            "own" => rig.egress.set_own_networks(cidrs(&["192.168.10.0/24"])),
+            _ => rig.egress.set_own_networks_reading(None),
+        }
+        let mut rest = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), nas.read_to_end(&mut rest)).await;
+        assert!(end.is_ok(), "{how}: the tunnel to .10.7 is closed");
+        if how == "unread" {
+            let end = tokio::time::timeout(Duration::from_secs(2), tv.read_to_end(&mut rest)).await;
+            assert!(end.is_ok(), "{how}: every LAN tunnel is closed");
+            assert_eq!(rig.egress.open_tunnels(), 0);
+            // A new tunnel is refused until a reading succeeds again.
+            let (status, _) = connect(&rig, 1, "tv.home.example:445").await;
+            assert_eq!(status, 403, "{how}");
+            rig.egress.set_own_networks_reading(Some(Vec::new()));
+            let (status, _) = connect(&rig, 1, "tv.home.example:445").await;
+            assert_eq!(status, 200, "a good reading opens it again");
+        } else {
+            assert_eq!(
+                rig.egress.open_tunnels(),
+                1,
+                "{how}: the tunnel to .20.9 stays"
+            );
+            let probe =
+                tokio::time::timeout(Duration::from_millis(50), tv.read(&mut [0u8; 1])).await;
+            assert!(probe.is_err(), "{how}: and it is still quiet");
+        }
+    }
+}
+
+/// SJ149 (the stated limit): once a hello that names the destination has
+/// been read, what is in the same write and what follows is forwarded and
+/// counted, not inspected.
+#[tokio::test(start_paused = true)]
+async fn sj149_what_follows_a_correct_hello_is_not_inspected() {
+    let rig = standard();
+    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    let mut bytes = hello("api.example.org");
+    let hello_len = bytes.len();
+    bytes.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+    client.write_all(&bytes).await.unwrap();
+    let mut far = rig.connector.far.lock().unwrap().pop().unwrap().1;
+    let mut got = vec![0u8; bytes.len()];
+    far.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, bytes);
+    assert_eq!(hello_len + 18, bytes.len());
+}

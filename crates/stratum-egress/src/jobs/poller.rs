@@ -118,9 +118,9 @@ pub async fn poll_once<R: Resolver, C: Connector>(
         200 => match serde_json::from_slice::<EgressView>(&body) {
             Ok(view) => {
                 egress.apply_view(&view);
-                if let Some(own) = (config.own_networks)() {
-                    egress.set_own_networks(own);
-                }
+                // A failed reading replaces the last good one: the LAN class
+                // reaches nothing until the next that succeeds.
+                egress.set_own_networks_reading((config.own_networks)());
                 sockets.sync(egress);
                 PollOutcome::Applied
             }

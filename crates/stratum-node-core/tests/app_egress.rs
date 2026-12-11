@@ -369,8 +369,11 @@ fn sj122_the_statement_is_pinned_and_the_terms_hash_covers_it() {
         "not what answers to them",
         "the first message of an external connection names the same server",
         "a request addressed to a different site on a shared front end is not caught",
-        "never connects to loopback, link-local or metadata addresses, or to a network it is itself attached to",
-        "it does not exclude the node's own address on the local network",
+        "to the cloud metadata addresses on its list (169.254.169.254, fd00:ec2::254, 100.100.100.200 and fd20:ce::254)",
+        "or to a network it is itself attached to",
+        "It does not exclude the node's own addresses on the local network or on its other networks",
+        "it can be pointed by whoever publishes the name at any device inside those ranges",
+        "only the first message is checked, and what follows it is not inspected",
         "a device on the LAN receives whatever the job sends it",
         "Stratum cannot tell whether an application that does not say so acts",
         "this installation does not gain it until you consent again",
@@ -411,10 +414,10 @@ fn sj122_the_statement_is_pinned_and_the_terms_hash_covers_it() {
     // deliberate, visible change of this value.
     assert_eq!(
         Sha256Digest::of(EGRESS_STATEMENT.as_bytes()).to_string(),
-        "34f9c19f48cffd0e4343913e382ed876e813e6b1b206c47e6d18478c0a592de9"
+        "516bb55bdfda02e55de70fa77c1b02ad8f1bb1ee34377fbb617d08cd1bd248a3"
     );
     assert_eq!(
         terms.sha256().to_string(),
-        "4cb32bacdfd367225e57cd3ba35ca8e2675dd231ba2a30cf890d00959dd68336"
+        "cc68f7b0458936dda8c056faf494b763e5e69e580805e6a52c2a4c3599335497"
     );
 }

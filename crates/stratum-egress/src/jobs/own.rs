@@ -12,17 +12,33 @@ use stratum_node_core::Cidr;
 /// read is `None`: the caller then has no reading and must fail closed.
 pub fn read_own_networks() -> Option<Vec<Cidr>> {
     let v4 = std::fs::read_to_string("/proc/net/route").ok()?;
-    // A system without IPv6 has no table; that is no networks, not a failure.
-    let v6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
-    let mut networks = parse_route_table(&v4);
-    networks.extend(parse_ipv6_route_table(&v6));
+    // A system without IPv6 has no table (`NotFound`); that is no IPv6
+    // networks. Any other failure to read it is no reading at all.
+    let v6 = match std::fs::read_to_string("/proc/net/ipv6_route") {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    own_networks_of(&v4, &v6)
+}
+
+/// The networks two route tables describe, or `None` when the IPv4 table
+/// holds no on-link row at all: every interface with an address has one, so
+/// a table without any is a table this parser did not understand, and "no
+/// reading" is the answer that keeps the LAN class closed.
+fn own_networks_of(v4: &str, v6: &str) -> Option<Vec<Cidr>> {
+    let mut networks = parse_route_table(v4);
+    if networks.is_empty() {
+        return None;
+    }
+    networks.extend(parse_ipv6_route_table(v6));
     Some(networks)
 }
 
 /// The on-link IPv4 networks of a `/proc/net/route` table: every row with
-/// no gateway and a non-empty mask. Addresses are the kernel's host-order
-/// hexadecimal, which on a little-endian machine is the address's bytes
-/// reversed.
+/// no gateway and a non-empty mask. The kernel prints each `__be32` as a
+/// native `%08X`, so the bytes of the address are the native bytes of the
+/// number, on any endianness.
 pub fn parse_route_table(text: &str) -> Vec<Cidr> {
     text.lines()
         .skip(1)
@@ -34,11 +50,13 @@ pub fn parse_route_table(text: &str) -> Vec<Cidr> {
             }
             let mask = u32::from_str_radix(mask, 16).ok()?;
             let prefix = u8::try_from(mask.count_ones()).ok()?;
-            if prefix == 0 || mask.swap_bytes().leading_ones() != u32::from(prefix) {
+            if prefix == 0
+                || u32::from_be_bytes(mask.to_ne_bytes()).leading_ones() != u32::from(prefix)
+            {
                 return None;
             }
-            let [a, b, c, d] = u32::from_str_radix(destination, 16).ok()?.to_le_bytes();
-            let network = Cidr::parse(&format!("{}/{prefix}", Ipv4Addr::new(a, b, c, d))).ok()?;
+            let octets = u32::from_str_radix(destination, 16).ok()?.to_ne_bytes();
+            let network = Cidr::parse(&format!("{}/{prefix}", Ipv4Addr::from(octets))).ok()?;
             Some(network)
         })
         .collect()
@@ -70,18 +88,39 @@ pub fn parse_ipv6_route_table(text: &str) -> Vec<Cidr> {
 mod tests {
     use super::*;
 
-    const V4: &str =
-        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
-eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\t0\t0\t0
-eth0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
-eth1\t0064A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
-eth2\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
-eth3\t0100A8C0\t010011AC\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0
-";
+    /// A row of `/proc/net/route` as the kernel prints it on this machine.
+    fn row(iface: &str, destination: [u8; 4], gateway: [u8; 4], mask: [u8; 4]) -> String {
+        let hex = |octets: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(octets));
+        format!(
+            "{iface}\t{}\t{}\t0001\t0\t0\t0\t{}\t0\t0\t0\n",
+            hex(destination),
+            hex(gateway),
+            hex(mask)
+        )
+    }
+
+    fn v4_table() -> String {
+        let header =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let none = [0; 4];
+        format!(
+            "{header}{}{}{}{}{}",
+            row("eth0", none, [172, 17, 0, 1], none),
+            row("eth0", [172, 17, 0, 0], none, [255, 255, 0, 0]),
+            row("eth1", [192, 168, 100, 0], none, [255, 255, 255, 0]),
+            row("eth2", [169, 254, 0, 0], none, [255, 255, 0, 0]),
+            row(
+                "eth3",
+                [192, 168, 1, 0],
+                [172, 17, 0, 1],
+                [255, 255, 255, 0]
+            ),
+        )
+    }
 
     #[test]
     fn the_on_link_routes_are_the_networks() {
-        let found: Vec<String> = parse_route_table(V4)
+        let found: Vec<String> = parse_route_table(&v4_table())
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -95,8 +134,11 @@ eth3\t0100A8C0\t010011AC\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0
     #[test]
     fn a_ragged_mask_or_a_short_row_is_left_out() {
         assert_eq!(parse_route_table("h\nx\n"), Vec::<Cidr>::new());
-        let ragged = "h\neth0\t000011AC\t00000000\t0001\t0\t0\t0\t0100FFFF\t0\t0\t0\n";
-        assert_eq!(parse_route_table(ragged), Vec::<Cidr>::new());
+        let ragged = format!(
+            "h\n{}",
+            row("eth0", [172, 17, 0, 0], [0; 4], [255, 0, 255, 255])
+        );
+        assert_eq!(parse_route_table(&ragged), Vec::<Cidr>::new());
         assert_eq!(parse_route_table(""), Vec::<Cidr>::new());
     }
 
@@ -113,5 +155,34 @@ fd340000000000000000000000000000 40 00000000000000000000000000000000 00 fe800000
             .map(ToString::to_string)
             .collect();
         assert_eq!(found, ["fd12::/64", "fe80::/64"]);
+    }
+
+    /// The tables are read the same way whatever the machine's byte order,
+    /// because the numbers are built from the native bytes: a `/24` is a `/24`.
+    #[test]
+    fn a_native_encoding_of_the_mask_is_a_contiguous_prefix() {
+        let table = format!(
+            "h\n{}",
+            row("eth0", [10, 1, 2, 0], [0; 4], [255, 255, 255, 0])
+        );
+        let found: Vec<String> = parse_route_table(&table)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(found, ["10.1.2.0/24"]);
+    }
+
+    /// No on-link row at all is a table this parser did not understand, and
+    /// that is no reading; an IPv6 table that is absent is no IPv6 networks.
+    #[test]
+    fn a_table_without_an_on_link_row_is_no_reading() {
+        let only_default = format!("h\n{}", row("eth0", [0; 4], [172, 17, 0, 1], [0; 4]));
+        assert_eq!(own_networks_of(&only_default, ""), None);
+        assert_eq!(own_networks_of("", ""), None);
+        let one = format!(
+            "h\n{}",
+            row("eth0", [10, 1, 2, 0], [0; 4], [255, 255, 255, 0])
+        );
+        assert_eq!(own_networks_of(&one, "").map(|n| n.len()), Some(1));
     }
 }
