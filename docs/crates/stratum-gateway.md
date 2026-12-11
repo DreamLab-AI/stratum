@@ -2,7 +2,7 @@
 
 The host daemon that holds a node's model API keys and gives each member a Unix socket with authorised routes and budgets, and its binary, `stratum-gateway`. Not published (`publish = false`). The design documents call it `stratum-model-gateway`; the crate has the shorter name.
 
-**Built and tested against stand-in upstreams in the test process. Not run on a host: no request has gone to a model provider, no harness has been pointed at it, and it has not run under systemd.** The [contract](../expectations/step-4c-gateway.md) lists what is tested (G1 to G32) and what needs a node (G33 to G36).
+**Built and tested against stand-in upstreams in the test process. Not run on a host: no request has gone to a model provider, no harness has been pointed at it, and its host runs have used a stand-in upstream (G33 to G36 at alpha.17; G40 and G41 at alpha.18, [record](../evidence/step-4f/alpha18-host-run.md)).** The [contract](../expectations/step-4c-gateway.md) lists what is tested (G1 to G32) and what needs a node (G33 to G36).
 
 ## What it is for
 
@@ -203,7 +203,7 @@ Not measured. What bounds it, by reading the code:
 - **The key filter is narrow.** It finds the route's key, byte for byte, in a buffered answer or in a stream line of at most `max_line_bytes`. A longer line is forwarded unread and unmetered. The answer headers that are passed on (`content-type`, `retry-after`, `request-id`, `x-request-id`) are not searched. It guards against an upstream that repeats its request; an upstream that is hostile already has the key.
 - **A stream's count is final only after its end marker.** An OpenAI-style upstream that never sends `data: [DONE]` has every stream charged the larger of its bytes and its count, which overstates. A stream whose generation is not sent as it happens (hidden reasoning) and is cut is charged for the bytes that arrived, which can understate.
 - **Single instance is two `flock`s,** `<socket_dir>/.gateway.lock` and `<state_dir>/gateway.lock`, local to a host (on a network filesystem a lock may be lost or per-client; the shipped layout uses none). A process that does not take them is not excluded.
-- **Not run under the shipped unit.** Whether the capabilities in `deploy/host/stratum-gateway.service` are enough is unverified: giving a socket to `socket_owner`, and telling a live socket of another user from a stale one, both depend on kernel permission rules that need a host to check (contract G40). The unit's `StateDirectoryMode=0755` also applies to the usage directory; the database in it is 0600.
+- **Run once under the shipped unit, at alpha.18, on one host.** The capabilities in `deploy/host/stratum-gateway.service` were enough for G40: sockets were given to `socket_owner`, and a second start was refused as already served ([record](../evidence/step-4f/alpha18-host-run.md)). Kernel permission rules differ between hosts, so one run is one run. The unit's `StateDirectoryMode=0755` also applies to the usage directory; the database in it is 0600.
 - The key is held zeroised-on-drop, but a copy is made for the request header and is not zeroised.
 - A reasoning level is passed through uninterpreted (design note T14 asks the gateway to report or refuse one; it does neither).
 - Nothing has been measured: no throughput, latency or memory figures exist.
