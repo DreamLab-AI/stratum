@@ -140,7 +140,7 @@ None of the faults below is a product failure. The product was not changed betwe
 
 ## What the cases above do not show
 
-- The release image. The overlay was built from the pinned stage on a host with no Nix store, over an older workspace image, and `WITH_META=1` of the workhorse image has not been built.
+- The release image. The overlay was built from the pinned stage on a host with no Nix store, over the workspace image already in use on that host, and `WITH_META=1` of the workhorse image has not been built.
 - Any real harness. Five projected entries were run as written; none of the four harnesses was started.
 - Any network case: no HTTPS clone or pull, no refusal of a host off the allowlist, and `sync` was only run against local bare origins.
 - Whether another member can read `META_DATA_DIR`.
