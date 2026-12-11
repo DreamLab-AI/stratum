@@ -113,7 +113,7 @@ Contract: [forum tier](../expectations/forum-tier.md), FT31 to FT39, FT72 and FT
 
 ## Step 4f additions: secrets (slice 2)
 
-Contract: [Step 4f, slice 2](../expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease). Built; not run on a host. Tests: `cargo test -p stratum-store --test acceptance secret_records migration_v8`.
+Contract: [Step 4f, slice 2](../expectations/step-4f.md#step-4f-slice-2-secrets-held-by-the-signer-released-per-lease). Built; run once on one rootless host at alpha.18, SJ72 as a scratch-project restore only ([record](../evidence/step-4f/alpha18-host-run.md)). Tests: `cargo test -p stratum-store --test acceptance secret_records migration_v8`.
 
 Schema 8 adds `installation_secret (installation_id, name, state, event_id, set_at, updated_at)`: the state is `set`, `missing` or `deleted`; **no value, no ciphertext, no signature**; and `secret_release (lease_id, name, released_at)`, the leases and names already released, which keeps once per lease and name (`SecretReleaseError::AlreadyReleased`). A file at schema 1 to 7 is migrated on open in the one transaction (no downgrade). Code that told an older read-only file apart now compares with schema 7, not the current version, so a schema 7 file is read as it is.
 
