@@ -74,7 +74,7 @@ Missing was a way for the client to get there. Until now `stratum` spoke plain H
 
 ## On the host
 
-These are for the operator, with the tunnel up. All but PO24 passed on a host on 8 December 2026: [record](../evidence/public-origin/host-run.md).
+These are for the operator, with the tunnel up. All passed on a host: all but PO24 on 8 December 2026, and PO24 at `0.1.0-alpha.17` ([record](../evidence/public-origin/host-run.md)).
 
 | # | Expectation | Checked by |
 |---|---|---|
