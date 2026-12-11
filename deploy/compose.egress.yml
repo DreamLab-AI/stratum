@@ -29,8 +29,9 @@
 # daemon resolves it for the runner: <bridge-parent>/<project>/egress, made
 # by root, owned by the runner's user, with no write permission for the
 # service's user on the root itself and a default ACL that gives the
-# directories the runner makes the service's write access (see
-# deploy/tenant-compose.egress.yml), and not the lease bridge or inside it. It is a separate directory because a process that
+# directories the runner makes, and the sockets in them, access for the
+# service's host user and for the jobs' (see deploy/tenant-compose.egress.yml
+# and deploy/README.md), and not the lease bridge or inside it. It is a separate directory because a process that
 # faces the outside must not be able to write where the pod proxy's lease
 # sockets are.
 
