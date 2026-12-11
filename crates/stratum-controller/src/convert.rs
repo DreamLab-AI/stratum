@@ -42,7 +42,7 @@ pub(crate) struct Unmapped {
 }
 
 impl Unmapped {
-    fn new(what: &'static str, value: impl Into<String>) -> Self {
+    pub(crate) fn new(what: &'static str, value: impl Into<String>) -> Self {
         Self {
             what,
             value: value.into(),
@@ -422,6 +422,7 @@ pub(crate) fn application_view(
         image_id: image_id(application.image_id())?,
         approved_at: application.approved_at(),
         installations: listing.installations,
+        egress_approval: stratum_node_core::EgressApproval::default(),
     })
 }
 

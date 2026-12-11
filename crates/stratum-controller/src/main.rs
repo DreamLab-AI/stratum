@@ -112,6 +112,12 @@ struct ServeArgs {
     /// apart from the run, control and state directories.
     #[arg(long, requires_all = ["runner_socket", "run_dir"])]
     proxy_socket_dir: Option<PathBuf>,
+    /// The directory, shared read-only with the egress service, in which
+    /// egress.sock is bound alone (in Compose, /run/egress). It must be
+    /// apart from the run, control, state and proxy socket directories.
+    /// Without it the node offers no egress to jobs.
+    #[arg(long, requires_all = ["runner_socket", "proxy_socket_dir"])]
+    egress_socket_dir: Option<PathBuf>,
     /// PEM CA bundle trusted for TLS 1.3 LAN federation relays (Step 4a).
     #[arg(long)]
     federation_ca_file: Option<PathBuf>,
@@ -296,6 +302,7 @@ fn serve(args: ServeArgs) -> Result<()> {
         ),
         args.runner_socket,
         args.proxy_socket_dir,
+        args.egress_socket_dir,
     )?;
     let mut options = ServeOptions::new(args.state_dir, args.signer_admin_socket)
         .with_image_digests(image_digests()?);
@@ -460,6 +467,7 @@ fn pod_options(
     ),
     runner_socket: Option<PathBuf>,
     proxy_socket_dir: Option<PathBuf>,
+    egress_socket_dir: Option<PathBuf>,
 ) -> Result<Option<PodOptions>> {
     let pods = match (run_dir, control_dir, pod_upstream, pod_data_dir) {
         (Some(run), Some(control), Some(upstream), Some(data)) => {
@@ -473,7 +481,11 @@ fn pod_options(
     Ok(match (pods, runner_socket, proxy_socket_dir) {
         (pods, None, None) => pods,
         (Some(pods), Some(runner), Some(proxy)) => {
-            Some(pods.with_work(WorkOptions::new(runner, proxy)))
+            let mut work = WorkOptions::new(runner, proxy);
+            if let Some(dir) = egress_socket_dir {
+                work = work.with_egress(dir);
+            }
+            Some(pods.with_work(work))
         }
         _ => anyhow::bail!(
             "--runner-socket and --proxy-socket-dir go together, and need the four pod flags"

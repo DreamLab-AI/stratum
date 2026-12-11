@@ -83,6 +83,7 @@ pub enum ProvisionFault {
 pub struct WorkOptions {
     runner_socket: PathBuf,
     proxy_socket_dir: PathBuf,
+    egress_socket_dir: Option<PathBuf>,
 }
 
 impl WorkOptions {
@@ -98,7 +99,28 @@ impl WorkOptions {
         Self {
             runner_socket: runner_socket.into(),
             proxy_socket_dir: proxy_socket_dir.into(),
+            egress_socket_dir: None,
         }
+    }
+
+    /// Serves an egress service (Step 4f, slice 3): `egress.sock` is
+    /// bound alone in `dir` (in Compose, the `egress-run` volume at
+    /// `/run/egress`), mode `0600`. The start is refused if `dir` is,
+    /// holds or lies inside the run, control or state directory **or the
+    /// proxy socket directory**: the pod proxy must reach no egress
+    /// route and the egress service no secret-release route. Without
+    /// this the node offers no egress, whatever `egress.external_enabled`
+    /// says.
+    #[must_use]
+    pub fn with_egress(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.egress_socket_dir = Some(dir.into());
+        self
+    }
+
+    /// Returns the directory holding `egress.sock`, if the node has an
+    /// egress service.
+    pub fn egress_socket_dir(&self) -> Option<&Path> {
+        self.egress_socket_dir.as_deref()
     }
 
     /// Returns the runner socket path.
@@ -531,6 +553,8 @@ pub(crate) struct AppInner {
     pub(crate) owners: OwnerLocks,
     /// The proxy's lease view tracker (engineer E's `proxyview.rs`).
     pub(crate) proxy_view: ProxyView,
+    /// The egress service's tracker (Step 4f, slice 3).
+    pub(crate) egress: crate::egress::EgressTracker,
     /// The three work workers' wake-ups.
     pub(crate) work: WorkHandles,
     /// The work engine's in-memory facts for this start: leases launching
@@ -574,6 +598,11 @@ impl App {
     /// Locks the core. A panic while holding the lock cannot leave the store
     /// inconsistent (every write is one SQLite transaction), so a poisoned
     /// lock is taken over.
+    /// The egress service's tracker (Step 4f, slice 3).
+    pub(crate) fn egress(&self) -> &crate::egress::EgressTracker {
+        &self.0.egress
+    }
+
     pub(crate) fn core(&self) -> MutexGuard<'_, Core> {
         self.0.core.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -991,6 +1020,13 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         runner,
         owners: OwnerLocks::new(stratum_work_wire::lease::MonoNanos::now()),
         proxy_view,
+        egress: crate::egress::EgressTracker::new(
+            options
+                .pods
+                .as_ref()
+                .and_then(PodOptions::work)
+                .is_some_and(|work| work.egress_socket_dir.is_some()),
+        ),
         work: WorkHandles::default(),
         work_state: Arc::default(),
         enforce_state: Arc::default(),
@@ -1198,8 +1234,17 @@ fn spawn_pod_tasks(
         tenant,
         gate,
         proxy,
+        egress,
     } = sockets;
     let mut background = Vec::new();
+    if let Some(egress) = egress {
+        background.push(serve_socket(
+            app,
+            egress,
+            crate::api::egress_router(app.clone()),
+            head_timeout,
+        ));
+    }
     if let Some(proxy) = proxy {
         background.push(serve_socket(
             app,
@@ -1244,6 +1289,8 @@ struct PodSockets {
     gate: tokio::net::UnixListener,
     /// `proxy.sock`, on a node with work.
     proxy: Option<tokio::net::UnixListener>,
+    /// `egress.sock`, on a node with work and an egress service.
+    egress: Option<tokio::net::UnixListener>,
 }
 
 /// Builds the state of a node with pods from what [`prepare_pods`] set up;
@@ -1269,6 +1316,7 @@ fn assemble_pods(setup: PodSetup, options: &ServeOptions) -> Result<(Pods, PodSo
         tenant: setup.tenant,
         gate: setup.gate,
         proxy: setup.proxy,
+        egress: setup.egress,
     };
     Ok((pods, sockets))
 }
@@ -1279,6 +1327,7 @@ struct PodSetup {
     tenant: tokio::net::UnixListener,
     gate: tokio::net::UnixListener,
     proxy: Option<tokio::net::UnixListener>,
+    egress: Option<tokio::net::UnixListener>,
     control_dir: PathBuf,
     pod_data_dir: PathBuf,
 }
@@ -1314,14 +1363,47 @@ fn prepare_pods(
         )?),
         None => None,
     };
+    let egress = match &options.work {
+        Some(WorkOptions {
+            egress_socket_dir: Some(dir),
+            proxy_socket_dir,
+            ..
+        }) => Some(bind_egress_socket(
+            dir,
+            &[&options.run_dir, &control_dir, state_dir, proxy_socket_dir],
+        )?),
+        _ => None,
+    };
     Ok(PodSetup {
         client: PodClient::new(&options.pod_upstream, key),
         tenant,
         gate,
         proxy,
+        egress,
         control_dir,
         pod_data_dir,
     })
+}
+
+/// Binds `egress.sock` in `dir` (Step 4f, slice 3), as `proxy.sock` is
+/// bound: its own directory, refused when it is, holds or lies inside any
+/// of `private`, which here also includes the proxy socket directory, so
+/// that neither service's mount reaches the other's socket.
+fn bind_egress_socket(dir: &Path, private: &[&Path]) -> Result<tokio::net::UnixListener, BootError> {
+    crate::fsutil::create_dir_all(dir).map_err(BootError::Socket)?;
+    let shared = std::fs::canonicalize(dir).map_err(BootError::Socket)?;
+    for other in private {
+        let Ok(other) = std::fs::canonicalize(other) else {
+            continue;
+        };
+        if shared.starts_with(&other) || other.starts_with(&shared) {
+            return Err(BootError::Socket(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the egress socket directory must be its own directory, apart from the run, control, state and proxy socket directories",
+            )));
+        }
+    }
+    sockets::bind(&shared, crate::sockets::EGRESS_SOCKET_NAME).map_err(BootError::Socket)
 }
 
 /// Binds `proxy.sock` in `dir` (Step 3b-2, plan §3.8): created if missing,

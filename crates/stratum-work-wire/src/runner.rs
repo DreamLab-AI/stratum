@@ -63,6 +63,10 @@ pub const LABEL_LEASE: &str = "org.stratum.lease";
 pub const LABEL_PROFILE: &str = "org.stratum.profile";
 /// The versioned job profile the runner applies.
 pub const PROFILE_VERSION: &str = "job/1";
+/// The profile of a job with approved egress (Step 4f, slice 3): `job/1`
+/// and one more read-only mount, the lease's directory of the egress
+/// bridge at `/run/stratum-egress`. Still no network of its own.
+pub const PROFILE_VERSION_EGRESS: &str = "job/2";
 /// The label naming the workspace slot a container mounts: on a job
 /// container with a workspace, and on every wipe and check container.
 pub const LABEL_SLOT: &str = "org.stratum.slot";

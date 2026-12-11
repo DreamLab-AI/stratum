@@ -54,7 +54,7 @@ use tokio::task::JoinSet;
 
 use crate::backend::{ContainerFacts, ContainerId, RuntimeBackend};
 use crate::cgroup::{CgroupLimits, CgroupReader};
-use crate::profile::{build_spec, expected, mount_workspace, STOP_GRACE};
+use crate::profile::{build_spec, expected, mount_egress, mount_workspace, STOP_GRACE};
 use crate::projects::ProjectMounts;
 use crate::refusal::Refusal;
 use crate::slots::{SlotStore, SlotsConfig, SlotsStartError};
@@ -254,6 +254,10 @@ pub struct Runner<B, C> {
     pub(crate) workspace_image: Option<ImageId>,
     /// Optional host path to the allowlisting egress proxy Unix socket.
     pub(crate) workspace_egress_socket: Option<String>,
+    /// The egress bridge directory, as the tenant daemon resolves it
+    /// (Step 4f, slice 3): the source of a job's egress mount. `None`
+    /// refuses every create that asks for egress.
+    egress_bridge: Option<String>,
     /// Optional host directory containing per-tenant memory MCP sockets
     /// (`<dir>/<owner_hex>/memory.sock`).
     pub(crate) workspace_memory_dir: Option<String>,
@@ -381,6 +385,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             slots: None,
             workspace_image: None,
             workspace_egress_socket: None,
+            egress_bridge: None,
             workspace_memory_dir: None,
             workspace_gateway_dir: None,
             workspace_telemetry_dir: None,
@@ -427,6 +432,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     #[must_use]
     pub fn with_workspace_image(mut self, image: Option<ImageId>) -> Self {
         self.workspace_image = image;
+        self
+    }
+
+    /// Configures the egress bridge directory (Step 4f, slice 3): a create
+    /// that carries `egress` mounts `<dir>/<lease>` read-only at
+    /// `/run/stratum-egress`. Without it such a create is refused.
+    #[must_use]
+    pub fn with_egress_bridge(mut self, dir: Option<String>) -> Self {
+        self.egress_bridge = dir;
         self
     }
 
@@ -596,6 +610,14 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
 
     async fn create_begun(&self, request: &CreateRequest) -> Result<Created, Refusal> {
         let mut spec = build_spec(&self.node, &self.lease_bridge, request);
+        if request.egress {
+            let Some(bridge) = self.egress_bridge.as_deref() else {
+                return Err(Refusal::conflict(
+                    "the create asks for egress and this runner has no egress bridge",
+                ));
+            };
+            mount_egress(&mut spec, bridge, &request.lease);
+        }
         // Under the owner's turn: a wipe of this owner's slot waits for
         // this create, and then finds its container.
         if let Some((workspace, source, facts)) = self.workspace_for(request)? {

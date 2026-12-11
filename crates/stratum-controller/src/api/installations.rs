@@ -14,6 +14,7 @@
 //! | `POST /api/v1/installations/{id}/withdraw` | → `withdrawn`, answered `enforcing` |
 //! | `POST /api/v1/installations/{id}/cleanup` | reports cleaned containers |
 //! | `POST /api/v1/installations/{id}/resume` | removes the key's `restore` reason |
+//! | `GET /api/v1/installations/{id}/egress` | what the member consented to, what is in force now and the day's bytes (Step 4f, slice 3) |
 //! | `GET /api/v1/installations/{id}/secrets` | the declared secrets, their states, and the signer's recipient with the node's signature (Step 4f, slice 2) |
 //! | `POST /api/v1/installations/{id}/secret` | sets or replaces one secret: the value is an `age` file for the signer's recipient |
 //! | `POST /api/v1/installations/{id}/secret-delete` | removes one secret |
@@ -800,6 +801,16 @@ fn created_answer(app: &App, id: &str) -> Answer {
     // slot reserved for this installation will have.
     let workspace_min_usable_bytes = (installation.workspace_mode() != store::WorkspaceMode::None)
         .then(|| core.runtime.running.config().workspace_bytes_per_tenant());
+    // The egress the application would have, computed now from the rows:
+    // what the client shows, and recomputes the hash of, before consent.
+    let terms = egress::terms_of(
+        &core.store,
+        core.runtime.running.config(),
+        app.egress(),
+        id,
+        installation.application_id(),
+    )?;
+    let egress = (!terms.is_empty()).then(|| terms.offered());
     drop(core);
     Ok(json(
         StatusCode::OK,
@@ -809,6 +820,7 @@ fn created_answer(app: &App, id: &str) -> Answer {
             grant: OfferedGrant::from_containers(containers),
             state: installation.state().to_wire()?,
             workspace_min_usable_bytes,
+            egress,
         },
     ))
 }
@@ -919,11 +931,15 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     };
     let slot_names: Vec<&str> = candidates.iter().map(String::as_str).collect();
     let consent = store::Consent {
+        egress_terms_sha256: request.egress_terms_sha256.map(|hash| *hash.as_bytes()),
         grant_sha256: *request.grant_sha256.as_bytes(),
         request: ctx.body.as_deref().unwrap_or_default().to_vec(),
         event: signature_event(ctx),
     };
     let presented = consent.grant_sha256;
+    let node_offers = crate::egress::offers_egress(core.runtime.running.config(), app.egress());
+    let installation_wire = convert::installation_id(&id)?;
+    let application_wire = convert::application_id(installation.application_id())?;
     let outcome = core
         .store
         .consent_installation(
@@ -932,6 +948,31 @@ fn consent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             &consent,
             &slot_names,
             |rows| convert::consent_combine(rows, &presented),
+            |inputs| {
+                // The node's own computation, from the rows the store read
+                // in this transaction, the running configuration and the
+                // tracker: never from the request.
+                let manifest = convert::manifest(&inputs.manifest_json).ok();
+                let terms = manifest.map(|manifest| {
+                    crate::egress::terms_from(
+                        &manifest,
+                        inputs.approved_external,
+                        node_offers,
+                        installation_wire,
+                        application_wire,
+                    )
+                });
+                match terms {
+                    Some(terms) => store::EgressOffer {
+                        destinations: terms.destinations().to_vec(),
+                        secrets: terms.secrets().to_vec(),
+                        terms_sha256: *terms.sha256().as_bytes(),
+                    },
+                    // A manifest that does not read offers nothing; the
+                    // consent then carries no egress.
+                    None => store::EgressOffer::none(),
+                }
+            },
             |consented| match consented.installation.state().to_wire() {
                 Ok(state) => stored_json(
                     StatusCode::OK,
@@ -1411,6 +1452,7 @@ fn resume(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     Ok(from_stored(outcome.into_response()))
 }
 
+mod egress;
 mod secrets;
 
 // ------------------------------------------------------------------ router
@@ -1470,6 +1512,10 @@ async fn resume_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, resume).await
 }
 
+async fn egress_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, egress::show).await
+}
+
 async fn secrets_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, secrets::list).await
 }
@@ -1496,6 +1542,7 @@ pub(super) fn router() -> Router<App> {
         .route("/api/v1/installations/{id}/withdraw", post(withdraw_route))
         .route("/api/v1/installations/{id}/cleanup", post(cleanup_route))
         .route("/api/v1/installations/{id}/resume", post(resume_route))
+        .route("/api/v1/installations/{id}/egress", get(egress_route))
         .route("/api/v1/installations/{id}/secrets", get(secrets_route))
         .route("/api/v1/installations/{id}/secret", post(secret_route))
         .route(

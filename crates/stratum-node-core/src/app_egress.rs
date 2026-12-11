@@ -449,6 +449,11 @@ pub struct InstallationEgressView {
     pub in_force: Vec<EgressDestination>,
     /// The secret names the consent covered.
     pub secrets: Vec<String>,
+    /// What the node would offer for a consent now, for an installation
+    /// that is still `pending_consent` and whose egress is not empty: the
+    /// way for a client to read the terms again after `terms_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered: Option<OfferedEgress>,
     /// The hash of the consented terms; absent without a consent to egress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terms_sha256: Option<Sha256Digest>,

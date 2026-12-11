@@ -17,6 +17,7 @@ mod admin;
 mod bootstrap;
 mod catalogue;
 mod context;
+mod egress;
 mod error;
 mod federation;
 mod gate;
@@ -128,6 +129,17 @@ pub(crate) fn gate_router(app: App) -> Router {
 /// poll of up to 30 s) and restarted once the response is ready.
 pub(crate) fn proxy_router(app: App) -> Router {
     proxy::router()
+        .fallback(not_found)
+        .method_not_allowed_fallback(not_found)
+        .layer(axum::middleware::from_fn(internal_socket))
+        .with_state(app)
+}
+
+/// The egress socket's router (`egress.sock`, Step 4f, slice 3): the one
+/// route of `api/egress.rs` and nothing else, under the same internal
+/// socket middleware as `proxy.sock`.
+pub(crate) fn egress_router(app: App) -> Router {
+    egress::router()
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn(internal_socket))

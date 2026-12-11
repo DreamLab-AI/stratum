@@ -252,6 +252,7 @@ fn request(owner: DidNostr, lease: LeaseId, image_id: ImageId) -> CreateRequest 
             period_end: None,
         },
         workspace: None,
+        egress: false,
         not_after: not_after(),
     }
 }
