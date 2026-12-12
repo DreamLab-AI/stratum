@@ -288,8 +288,9 @@ pub struct ReleaseWorkspaceRequest {
 }
 
 /// Whether `text` may be the reason of a [`ReleaseWorkspaceRequest`]: not
-/// empty, at most [`MAX_RELEASE_REASON_CHARS`] characters and no control
-/// character.
+/// empty, at most [`MAX_RELEASE_REASON_CHARS`] characters, and no control
+/// character or invisible formatting character (zero-width characters, byte
+/// order mark, bidirectional embeddings, overrides and isolates).
 ///
 /// # Examples
 ///
@@ -299,12 +300,32 @@ pub struct ReleaseWorkspaceRequest {
 /// assert!(release_reason_is_valid("throwaway member"));
 /// assert!(!release_reason_is_valid(""));
 /// assert!(!release_reason_is_valid("two\nlines"));
+/// assert!(!release_reason_is_valid("looks\u{202E}reversed"));
+/// assert!(!release_reason_is_valid("zero\u{200B}width"));
 /// assert!(!release_reason_is_valid(&"x".repeat(201)));
 /// ```
 pub fn release_reason_is_valid(text: &str) -> bool {
     !text.is_empty()
         && text.chars().count() <= MAX_RELEASE_REASON_CHARS
-        && !text.chars().any(char::is_control)
+        && !text
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+}
+
+/// Whether `c` is one of the invisible formatting characters that can make
+/// a recorded line read other than it is: the zero-width and direction
+/// marks U+200B to U+200F, the embeddings and overrides U+202A to U+202E,
+/// the word joiner and invisible operators U+2060 to U+2064, the isolates
+/// U+2066 to U+2069 and the byte order mark U+FEFF.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// The answer to a finished wipe: the slot, now free, and how many entries
@@ -598,6 +619,22 @@ mod tests {
         assert!(!release_reason_is_valid(&"é".repeat(201)));
         assert!(!release_reason_is_valid(""));
         assert!(!release_reason_is_valid("tab\there"));
+        for hidden in [
+            "a\u{200B}b",
+            "a\u{200F}b",
+            "a\u{202A}b",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
+            "a\u{2060}b",
+            "a\u{FEFF}b",
+        ] {
+            assert!(!release_reason_is_valid(hidden), "{hidden:?}");
+        }
+        assert!(
+            release_reason_is_valid("naïve café – ok"),
+            "ordinary accents pass"
+        );
     }
 
     #[test]

@@ -116,7 +116,8 @@ pub struct ReleaseWorkspaceOptions {
     /// The removed or cancelled member whose slot is released (`<did>`).
     pub member: DidNostr,
     /// Why, for the node's audit record (`--reason`); at most
-    /// [`MAX_RELEASE_REASON_CHARS`] characters, no control character.
+    /// [`MAX_RELEASE_REASON_CHARS`] characters, no control or invisible formatting
+    /// character ([`release_reason_is_valid`]).
     pub reason: Option<String>,
     /// The operation ID; random when `None`.
     pub operation_id: Option<String>,
@@ -312,7 +313,7 @@ impl Session {
             if !release_reason_is_valid(reason) {
                 return Err(CliError::Usage(format!(
                     "--reason must be 1 to {MAX_RELEASE_REASON_CHARS} characters with no control \
-                     character"
+                     or invisible formatting character"
                 )));
             }
         }

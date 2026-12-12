@@ -395,8 +395,11 @@ fn server_hint(code: &str) -> Option<&'static str> {
             }
             "workspace_in_use" => {
                 "a container of the slot's owner, or one that mounts the slot, still exists, so \
-                 nothing was deleted; the node removes finished containers within about 30 s. \
-                 Send the same request again with the same --operation-id"
+                 nothing was deleted and the release or wipe has not completed: the slot stays \
+                 waiting for its wipe. The node removes finished containers within about 30 s; \
+                 once the workspace is no longer in use, send the same request again with the \
+                 same --operation-id, or run `stratum member release-workspace <did>` (or \
+                 `stratum member wipe-workspace <did>`) again"
             }
             "workspace_wipe_incomplete" => {
                 "the wipe stopped at the entry named above and the slot keeps its state; what \

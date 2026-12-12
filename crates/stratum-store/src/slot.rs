@@ -1200,7 +1200,9 @@ impl Store {
     /// which the caller runs next.
     ///
     /// In one immediate transaction: the signer must be the bound
-    /// administrator, the member must exist and be `removed` or
+    /// administrator, the operation ID must not have finished a different
+    /// request ([`SlotError::OperationConflict`], checked before anything
+    /// moves, as the wipe will bind it), the member must exist and be `removed` or
     /// `cancelled`, and `reason`, if given, must be valid (see
     /// [`release_reason_is_valid`]). The member's current-generation
     /// `reserved` and `assigned` rows become `wipe_pending` and
@@ -1244,6 +1246,24 @@ impl Store {
             }
         }
         let generation = found.generation();
+        // The wipe that follows stores its answer under this operation ID,
+        // bound to the slot. An ID that finished a different request is
+        // refused here, before anything moves.
+        let candidates = query_slots(
+            &tx,
+            &format!(
+                "{SLOT_SELECT} WHERE owner = ?1 AND generation = ?2 \
+                 AND state IN ('reserved', 'assigned', 'wipe_pending') ORDER BY slot"
+            ),
+            params![owner.to_string(), to_sql_int(generation)?],
+        )?;
+        for row in &candidates {
+            mutation::peek(
+                &tx,
+                &bound_slot(mutation, &row.slot),
+                action::WORKSPACE_WIPE_DONE,
+            )?;
+        }
         let mut base = mutation_detail(&bound);
         base.insert("member_state".to_owned(), found.state().as_str().to_owned());
         if let Some(not_before) = found.purge_not_before() {

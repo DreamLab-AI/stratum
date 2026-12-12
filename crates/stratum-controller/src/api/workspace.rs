@@ -113,7 +113,7 @@ fn slot_error(err: SlotError) -> Refusal {
              suspend and remove the member first",
         ),
         SlotError::InvalidReason => {
-            ApiError::bad_request("reason must be one to 200 characters with no control character")
+            ApiError::bad_request("reason must be one to 200 characters with no control or invisible formatting character")
         }
         SlotError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")

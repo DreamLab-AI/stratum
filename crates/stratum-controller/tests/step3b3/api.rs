@@ -559,6 +559,97 @@ fn e3b_38_crash_after_release_is_finished_by_wipe_workspace() {
     assert_eq!(audit_count(node, "workspace.wipe.done"), 1);
 }
 
+/// E3b.38: an operation ID that finished a different request (here the
+/// configuration change) is refused 409 before anything moves: the slot is
+/// still the member's, nothing is recorded and the runner is not asked.
+#[test]
+fn e3b_38_release_route_refuses_a_foreign_operation_id_and_writes_nothing() {
+    let (work, held, _) = node_with_a_removed_members_slot();
+    let node = &work.node;
+    let a = tenant_a().public();
+    // An earlier, different request finishes under a fixed operation ID.
+    let applied = node.admin_post(
+        &admin(),
+        "/api/v1/config/apply",
+        json!({
+            "node": node.did.to_string(),
+            "operation_id": "foreign-operation",
+            "base_revision": node.store().head_revision().expect("head").get(),
+            "changes": [{"path": "membership.stewards", "value": [tenant_b().public().to_hex()]}],
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(applied.status, 200, "apply: {}", applied.text());
+    let audit = node.audit_len();
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": "foreign-operation"}),
+    );
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert!(
+        r.text().contains("operation id"),
+        "the refusal names the operation ID: {}",
+        r.text()
+    );
+    assert_eq!(
+        facts(node, "slot0"),
+        (SlotState::Assigned, Some((a, held)), None),
+        "the slot did not move"
+    );
+    assert_eq!(audit_count(node, "workspace.released"), 0, "no record");
+    assert_eq!(node.audit_len(), audit, "nothing was written");
+    assert!(wipes(&work.runner).is_empty(), "the runner was never asked");
+}
+
+/// E3b.38: a `reserved` slot whose marker was never written (a crash
+/// between the reservation and the marker) is released and wiped to
+/// `free`: the runner accepts an absent marker, so nothing is
+/// quarantined.
+#[test]
+fn e3b_38_release_route_frees_a_reserved_slot_that_has_no_marker() {
+    let (work, held, _) = node_with_a_removed_members_slot();
+    let node = &work.node;
+    let a = tenant_a().public();
+    assert!(
+        work.runner.update_slot("slot0", |slot| slot.marker = None),
+        "the runner lists the slot"
+    );
+    rusqlite::Connection::open(node.state.join("stratum.db"))
+        .expect("sqlite")
+        .execute(
+            "UPDATE workspace_slot SET state = 'reserved' WHERE slot = 'slot0'",
+            [],
+        )
+        .expect("force reserved");
+    assert_eq!(
+        facts(node, "slot0"),
+        (SlotState::Reserved, Some((a, held)), None),
+        "reserved, and the runner shows no marker"
+    );
+
+    work.runner.set_wipe(WipeBehaviour::Ok(0));
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release")}),
+    );
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"slot": "slot0", "entries_removed": 0})),
+        "{}",
+        r.text()
+    );
+    assert_eq!(facts(node, "slot0"), (SlotState::Free, None, None));
+    assert_eq!(audit_count(node, "workspace.released"), 1);
+    assert_eq!(
+        audit_count(node, "workspace.quarantined"),
+        0,
+        "not quarantined"
+    );
+}
+
 /// E3b.38: a steward (a key listed in `membership.stewards`) is not the
 /// administrator: its request to the release route is 403, nothing is
 /// recorded and the runner is not asked.

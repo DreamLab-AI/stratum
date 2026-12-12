@@ -3557,3 +3557,34 @@ fn e3b_38_readmission_is_still_refused_while_pod_data_is_present_after_release()
     };
     assert_eq!(back.generation(), 2, "the next generation");
 }
+
+/// E3b.38: an operation ID that finished a different request is refused
+/// before anything moves: the slot, the audit trail and the member are
+/// as they were. The same release sent again is not a conflict.
+#[test]
+fn e3b_38_release_with_a_foreign_operation_id_is_refused_before_anything_moves() {
+    let mut node = Node::new(&["slot0", "slot1"]);
+    let a = node.assigned(20, 2, "slot0");
+    let b = node.assigned(21, 3, "slot1");
+    node.remove(a, "a");
+    node.remove(b, "b");
+    // B's slot is released and wiped under "shared"; the wipe stores it.
+    node.release(b, "shared", None).expect("release B");
+    node.wipe("slot1", WipeFrom::WipePending { owner: b }, "shared");
+
+    let before = node.snapshot();
+    assert_eq!(
+        node.release(a, "shared", None),
+        Err(SlotError::OperationConflict(
+            stratum_store::OperationConflictError
+        )),
+        "an ID that finished another request"
+    );
+    node.unchanged(&before, "a release under a foreign operation ID");
+    assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "A's slot");
+    assert_eq!(
+        records(&node.world.store, action::WORKSPACE_RELEASED).len(),
+        1,
+        "only B's release is recorded"
+    );
+}
