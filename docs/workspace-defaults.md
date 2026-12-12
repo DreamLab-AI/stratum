@@ -112,6 +112,9 @@ work from any tab.
   tickets or remembered requests, an attach is answered 429 `rate_limited`
   (it was 503 `runner_unavailable`); try again shortly. Clients must sign
   each attach with a fresh nonce, as `stratum attach` does.
+- A client that stops reading for 10 seconds while the workspace sends output
+  is disconnected (the tmux session keeps running); a suspension or a node
+  shutdown closes a stream at once, even one blocked on such a client.
 - Suspending the tenant (`stratum member suspend`) stops the workspace
   container immediately, terminating the tmux server and all child processes.
 

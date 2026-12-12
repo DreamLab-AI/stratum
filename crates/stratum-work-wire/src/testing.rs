@@ -31,10 +31,10 @@ use crate::proxy::{
     AppliedRevision, LeaseView, LeaseViewQuery, ResultAck, ResultReport, LEASES_PATH, RESULTS_PATH,
 };
 use crate::runner::{
-    call, codes, BlockedEntry, ClientError, ContainerEntry, ContainerList, ContainerState,
-    CreateRequest, Created, DaemonInfo, EgressPrepared, ImageFacts, Info, OwnerStopped,
-    RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits, RunnerClient, SlotInfo,
-    SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceEntry, WorkspaceMount,
+    call, codes, pty_frame, BlockedEntry, ClientError, ContainerEntry, ContainerList,
+    ContainerState, CreateRequest, Created, DaemonInfo, EgressPrepared, ImageFacts, Info,
+    OwnerStopped, RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits, RunnerClient,
+    SlotInfo, SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceEntry, WorkspaceMount,
 };
 
 /// How a [`ScriptedRunner`] answers `POST /v1/slots/{slot}/reserve`.
@@ -211,6 +211,8 @@ struct RunnerState {
     stops_fail: bool,
     owner_stops_fail: bool,
     workspaces: Vec<WorkspaceEntry>,
+    pty_flood: usize,
+    pty_eofs: usize,
     refuse_next: Option<(u16, String)>,
     calls: Vec<RunnerCall>,
     next_id: u64,
@@ -292,6 +294,8 @@ impl ScriptedRunner {
             stops_fail: false,
             owner_stops_fail: false,
             workspaces: Vec::new(),
+            pty_flood: 0,
+            pty_eofs: 0,
             refuse_next: None,
             calls: Vec::new(),
             next_id: 0,
@@ -480,6 +484,19 @@ impl ScriptedRunner {
         lock(&self.state).owner_stops_fail = false;
     }
 
+    /// Makes each later `GET /v1/workspaces/attach` stream send about
+    /// `bytes` of PTY output as soon as it is upgraded, as fast as the
+    /// controller takes it.
+    pub fn flood_pty(&self, bytes: usize) {
+        lock(&self.state).pty_flood = bytes;
+    }
+
+    /// How many end-of-stream frames the controller has sent on attach
+    /// streams.
+    pub fn pty_eofs(&self) -> usize {
+        lock(&self.state).pty_eofs
+    }
+
     /// Adds a running workspace worker of `owner` in `generation`, listed
     /// in `workspaces` by `GET /v1/containers` and removed by a working
     /// owner stop, as the real runner does.
@@ -627,7 +644,7 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
                 target: request.target.clone(),
             },
         );
-        hold_pty_stream(&mut stream);
+        hold_pty_stream(&mut stream, state);
         return;
     }
     let refused = lock(state).refuse_next.take();
@@ -647,13 +664,31 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
 }
 
 /// Answers a `GET /v1/workspaces/attach` with `101 Switching Protocols`
-/// and then keeps the stream open, discarding what it is sent, until the
-/// controller closes it: a runner whose PTY session never ends.
-fn hold_pty_stream(stream: &mut UnixStream) {
+/// and then keeps the stream open until the controller closes it: a runner
+/// whose PTY session never ends. It first sends the flood of PTY output the
+/// test asked for ([`ScriptedRunner::flood_pty`]), from a thread of its own
+/// so that a client that does not read cannot keep it from reading, and it
+/// counts each end-of-stream frame the controller sends
+/// ([`ScriptedRunner::pty_eofs`]).
+fn hold_pty_stream(stream: &mut UnixStream, state: &Mutex<RunnerState>) {
     let head =
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: stratum-pty\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         return;
+    }
+    let flood = lock(state).pty_flood;
+    if flood > 0 {
+        if let Ok(mut writer) = stream.try_clone() {
+            std::thread::spawn(move || {
+                let mut frame = vec![0u8; 5 + 8 * 1024];
+                frame[0] = pty_frame::DATA;
+                frame[1..5].copy_from_slice(&(8u32 * 1024).to_be_bytes());
+                let mut sent = 0;
+                while sent < flood && writer.write_all(&frame).is_ok() {
+                    sent += frame.len();
+                }
+            });
+        }
     }
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut sink = [0u8; 1024];
@@ -661,7 +696,14 @@ fn hold_pty_stream(stream: &mut UnixStream) {
     while std::time::Instant::now() < deadline {
         match stream.read(&mut sink) {
             Ok(0) => return,
-            Ok(_) => {}
+            Ok(n) => {
+                if sink[..n]
+                    .windows(5)
+                    .any(|w| w == [pty_frame::EOF, 0, 0, 0, 0])
+                {
+                    lock(state).pty_eofs += 1;
+                }
+            }
             Err(err)
                 if matches!(
                     err.kind(),

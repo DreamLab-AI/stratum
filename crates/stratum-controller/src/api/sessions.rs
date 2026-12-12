@@ -68,6 +68,9 @@ const MAX_WS_BUF: usize = MAX_WS_PAYLOAD_BYTES * 2;
 const MAX_RUNNER_BUF: usize = pty_frame::MAX_LEN * 2;
 /// Size of one socket read chunk during PTY bridging.
 const READ_BUF_LEN: usize = 8 * 1024;
+/// Longest a write to the client may take. A client that does not read for
+/// this long is disconnected; tmux keeps the session.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Ctx = Extension<Arc<RequestCtx>>;
 
@@ -578,9 +581,11 @@ async fn stream_handshake(
             on_upgrade,
             runner_stream,
             runner_buf,
-            owner,
-            revocations,
-            shutdown,
+            Ends {
+                owner,
+                revocations,
+                shutdown,
+            },
         )
         .await;
         tracing::info!(member = %owner, slot = %slot, session = %session, "workspace session stream closed");
@@ -689,16 +694,80 @@ async fn write_pty_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> st
     stream.flush().await
 }
 
+/// What ends a bridge from outside: the owner's revocation or the server's
+/// shutdown.
+struct Ends {
+    owner: DidNostr,
+    revocations: broadcast::Receiver<DidNostr>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl Ends {
+    /// Resolves once the owner is revoked (or the revocation channel lagged
+    /// or closed) or the server is shutting down.
+    async fn ended(&mut self) {
+        loop {
+            tokio::select! {
+                biased;
+                revoked = self.revocations.recv() => match revoked {
+                    Ok(did) if did != self.owner => {}
+                    Ok(_)
+                    | Err(
+                        broadcast::error::RecvError::Lagged(_)
+                        | broadcast::error::RecvError::Closed,
+                    ) => return,
+                },
+                changed = self.shutdown.changed() => {
+                    if changed.is_err() || *self.shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+type Client = TokioIo<hyper::upgrade::Upgraded>;
+
+/// Writes `bytes` to the client and flushes, within [`CLIENT_WRITE_TIMEOUT`].
+async fn write_timed(client: &mut Client, bytes: &[u8]) -> bool {
+    let write = async {
+        client.write_all(bytes).await?;
+        client.flush().await
+    };
+    matches!(
+        tokio::time::timeout(CLIENT_WRITE_TIMEOUT, write).await,
+        Ok(Ok(()))
+    )
+}
+
+/// As [`write_timed`], and given up at once when the bridge is ended from
+/// outside, so that a client that does not read cannot hold a revocation or
+/// a shutdown behind its write.
+async fn write_client(client: &mut Client, bytes: &[u8], ends: &mut Ends) -> bool {
+    tokio::select! {
+        biased;
+        () = ends.ended() => false,
+        written = write_timed(client, bytes) => written,
+    }
+}
+
+/// Best-effort WebSocket close to the client, within [`CLIENT_WRITE_TIMEOUT`].
+async fn close_client(client: &mut Client) {
+    let close = ws::encode_frame(ws::Opcode::Close, &[], None);
+    let _ = write_timed(client, &close).await;
+}
+
 /// Bridges an upgraded client WebSocket connection with the runner's
 /// `stratum-pty` stream, closing immediately when `owner` is revoked or the
-/// server shuts down.
+/// server shuts down. Every write to the client is bounded by
+/// [`CLIENT_WRITE_TIMEOUT`] and given up when the bridge is ended from
+/// outside; on any end the runner is sent EOF.
 async fn bridge_session(
     on_upgrade: OnUpgrade,
     mut runner: UnixStream,
     mut runner_buf: Vec<u8>,
-    owner: DidNostr,
-    mut revocations: broadcast::Receiver<DidNostr>,
-    mut shutdown: watch::Receiver<bool>,
+    mut ends: Ends,
 ) {
     let Ok(Ok(upgraded)) = tokio::time::timeout(UPGRADE_TIMEOUT, on_upgrade).await else {
         let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
@@ -710,7 +779,7 @@ async fn bridge_session(
     let mut runner_tmp = vec![0u8; READ_BUF_LEN];
 
     // Drain any initial PTY frames that arrived right behind the runner's 101.
-    if drain_runner_frames(&mut runner_buf, &mut client).await != Flow::Continue {
+    if drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await != Flow::Continue {
         let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
         return;
     }
@@ -718,30 +787,10 @@ async fn bridge_session(
     loop {
         tokio::select! {
             biased;
-            revoked = revocations.recv() => {
-                let should_close = match revoked {
-                    Ok(did) => did == owner,
-                    Err(
-                        broadcast::error::RecvError::Lagged(_)
-                        | broadcast::error::RecvError::Closed,
-                    ) => true,
-                };
-                if should_close {
-                    let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
-                    let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                    let _ = client.write_all(&close).await;
-                    let _ = client.flush().await;
-                    break;
-                }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
-                    let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                    let _ = client.write_all(&close).await;
-                    let _ = client.flush().await;
-                    break;
-                }
+            () = ends.ended() => {
+                let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                close_client(&mut client).await;
+                break;
             }
             read = client.read(&mut client_tmp) => {
                 match read {
@@ -755,7 +804,8 @@ async fn bridge_session(
                             break;
                         }
                         ws_buf.extend_from_slice(&client_tmp[..n]);
-                        if drain_client_frames(&mut ws_buf, &mut client, &mut runner).await != Flow::Continue {
+                        if drain_client_frames(&mut ws_buf, &mut client, &mut runner, &mut ends).await != Flow::Continue {
+                            let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
                             break;
                         }
                     }
@@ -764,20 +814,17 @@ async fn bridge_session(
             read = runner.read(&mut runner_tmp) => {
                 match read {
                     Ok(0) | Err(_) => {
-                        let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                        let _ = client.write_all(&close).await;
-                        let _ = client.flush().await;
+                        close_client(&mut client).await;
                         break;
                     }
                     Ok(n) => {
                         if runner_buf.len().saturating_add(n) > MAX_RUNNER_BUF {
-                            let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                            let _ = client.write_all(&close).await;
-                            let _ = client.flush().await;
+                            close_client(&mut client).await;
                             break;
                         }
                         runner_buf.extend_from_slice(&runner_tmp[..n]);
-                        if drain_runner_frames(&mut runner_buf, &mut client).await != Flow::Continue {
+                        if drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await != Flow::Continue {
+                            let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
                             break;
                         }
                     }
@@ -795,8 +842,9 @@ enum Flow {
 
 async fn drain_client_frames(
     ws_buf: &mut Vec<u8>,
-    client: &mut TokioIo<hyper::upgrade::Upgraded>,
+    client: &mut Client,
     runner: &mut UnixStream,
+    ends: &mut Ends,
 ) -> Flow {
     loop {
         match ws::decode_frame(ws_buf, ws::Role::Server) {
@@ -831,16 +879,14 @@ async fn drain_client_frames(
                     }
                     ws::Opcode::Ping => {
                         let pong = ws::encode_frame(ws::Opcode::Pong, &frame.payload, None);
-                        if client.write_all(&pong).await.is_err() || client.flush().await.is_err() {
+                        if !write_client(client, &pong, ends).await {
                             return Flow::Close;
                         }
                     }
                     ws::Opcode::Pong => {}
                     ws::Opcode::Close => {
                         let _ = write_pty_frame(runner, pty_frame::EOF, &[]).await;
-                        let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                        let _ = client.write_all(&close).await;
-                        let _ = client.flush().await;
+                        close_client(client).await;
                         return Flow::Close;
                     }
                     _ => return Flow::Close,
@@ -857,7 +903,8 @@ async fn drain_client_frames(
 
 async fn drain_runner_frames(
     runner_buf: &mut Vec<u8>,
-    client: &mut TokioIo<hyper::upgrade::Upgraded>,
+    client: &mut Client,
+    ends: &mut Ends,
 ) -> Flow {
     loop {
         if runner_buf.len() < 5 {
@@ -883,14 +930,12 @@ async fn drain_runner_frames(
         match tag {
             pty_frame::DATA => {
                 let frame = ws::encode_frame(ws::Opcode::Binary, &payload, None);
-                if client.write_all(&frame).await.is_err() || client.flush().await.is_err() {
+                if !write_client(client, &frame, ends).await {
                     return Flow::Close;
                 }
             }
             pty_frame::EOF => {
-                let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                let _ = client.write_all(&close).await;
-                let _ = client.flush().await;
+                close_client(client).await;
                 return Flow::Close;
             }
             _ => return Flow::Close,

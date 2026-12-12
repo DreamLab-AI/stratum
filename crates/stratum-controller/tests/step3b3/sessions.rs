@@ -302,3 +302,60 @@ fn sessions_suspending_the_member_closes_an_open_stream_and_refuses_a_new_attach
         (403, "suspended")
     );
 }
+
+/// Polls until the runner has seen `count` end-of-stream frames, or `within`
+/// passes. Returns whether it did.
+fn runner_sees_eof(work: &WorkNode, count: usize, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if work.runner.pty_eofs() >= count {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    work.runner.pty_eofs() >= count
+}
+
+/// Finding 9: a client that never reads, with the runner sending output,
+/// does not hold the bridge, the runner's socket and the exec for ever: its
+/// write times out after 10 s and the runner is sent EOF.
+#[test]
+fn sessions_a_client_that_never_reads_is_disconnected_and_the_runner_sees_eof() {
+    let work = attachable();
+    let node = &work.node;
+    work.runner.flood_pty(8 * 1024 * 1024);
+    let token = ticket(node, &tenant_a(), "main");
+    let open = send(node, &stream_request(node, &tenant_a(), &token));
+    assert_eq!(open.status, 101, "{}", open.head);
+    // The test never reads from `open`.
+    assert!(
+        !runner_sees_eof(&work, 1, Duration::from_secs(5)),
+        "the bridge waits for the slow client before its write times out"
+    );
+    assert!(
+        runner_sees_eof(&work, 1, Duration::from_secs(25)),
+        "the blocked write timed out and the runner was sent EOF"
+    );
+    drop(open);
+}
+
+/// Finding 9: a suspension is not held behind a client that does not read:
+/// the blocked write is given up at once, well inside the write timeout.
+#[test]
+fn sessions_a_revocation_is_not_held_behind_a_client_that_does_not_read() {
+    let work = attachable();
+    let node = &work.node;
+    work.runner.flood_pty(8 * 1024 * 1024);
+    let token = ticket(node, &tenant_a(), "main");
+    let open = send(node, &stream_request(node, &tenant_a(), &token));
+    assert_eq!(open.status, 101, "{}", open.head);
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let r = member_action(node, &tenant_a(), "suspend");
+    assert_eq!(r.status, 200, "suspend: {}", r.text());
+    assert!(
+        runner_sees_eof(&work, 1, Duration::from_secs(6)),
+        "the revocation reached the bridge while its write was blocked"
+    );
+    drop(open);
+}
