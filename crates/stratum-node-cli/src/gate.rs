@@ -302,8 +302,45 @@ pub(crate) const RATE_LIMIT_RETRIES: u32 = 5;
 /// The longest wait honoured from a `Retry-After`.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+/// The longest a write waits in all for a gate that has only just started
+/// (503 with `Retry-After` on a pod mutation), across its retries.
+const START_HOLD_BUDGET: Duration = Duration::from_secs(10);
+
+/// The most times such a write is sent again.
+const START_HOLD_RETRIES: u32 = 5;
+
 /// The wait used when `Retry-After` is an HTTP date rather than seconds.
 const DATE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// How long a pod mutation that the gate refused with 503 and `Retry-After`
+/// waits before it is signed afresh and sent again, or `None` when it must
+/// give up: the answer is not such a refusal, `retries` have been used, or
+/// the next wait would take the total past [`START_HOLD_BUDGET`].
+///
+/// The gate answers so for the first seconds after it starts (it cannot yet
+/// tell a fresh event from one it spent before it restarted), and when
+/// writes are paused. Records the wait in `waited` and `retries`.
+fn hold_delay(
+    request: &Request<'_>,
+    head: &Head,
+    waited: &mut Duration,
+    retries: &mut u32,
+) -> Option<Duration> {
+    let mutation = matches!(request.method, "PUT" | "DELETE");
+    if !mutation || head.status != 503 || !request.path.starts_with("/pods/") {
+        return None;
+    }
+    if *retries >= START_HOLD_RETRIES {
+        return None;
+    }
+    let delay = Duration::from_secs(head.retry_after.as_deref()?.trim().parse::<u64>().ok()?);
+    if waited.saturating_add(delay) > START_HOLD_BUDGET {
+        return None;
+    }
+    *waited += delay;
+    *retries += 1;
+    Some(delay)
+}
 
 impl GateClient {
     /// Builds a client for `target`.
@@ -371,6 +408,7 @@ impl GateClient {
         head: &Head,
         busy_attempt: &mut u32,
         rate_attempt: &mut u32,
+        hold: &mut (u32, Duration),
     ) -> Result<Option<Duration>, CliError> {
         if key.is_some() && head.status == 429 && request.path.starts_with("/pods/") {
             if *rate_attempt >= RATE_LIMIT_RETRIES {
@@ -396,7 +434,13 @@ impl GateClient {
             return Ok(Some(delay));
         }
         let Some(busy) = self.busy else {
-            return Ok(None);
+            // No busy retries asked for: a signed pod write still waits out a
+            // gate that has only just started, within a small budget, and is
+            // signed afresh each time.
+            if key.is_none() {
+                return Ok(None);
+            }
+            return Ok(hold_delay(request, head, &mut hold.1, &mut hold.0));
         };
         if head.status != 503 || *busy_attempt >= busy.attempts {
             return Ok(None);
@@ -459,6 +503,7 @@ impl GateClient {
     ) -> Result<Buffered, CliError> {
         let mut busy_attempt = 0;
         let mut rate_attempt = 0;
+        let mut hold = (0, Duration::ZERO);
         loop {
             let authorization = match key {
                 Some(key) => Some(self.sign(key, request)?),
@@ -471,6 +516,7 @@ impl GateClient {
                 &response.head,
                 &mut busy_attempt,
                 &mut rate_attempt,
+                &mut hold,
             )? {
                 Some(delay) => {
                     thread::sleep(delay);
@@ -511,6 +557,7 @@ impl GateClient {
         let url = self.url(request.path);
         let mut busy_attempt = 0;
         let mut rate_attempt = 0;
+        let mut hold = (0, Duration::ZERO);
         loop {
             let authorization = self.sign(key, request)?;
             let mut response = self.send(request, Some(&authorization))?;
@@ -527,6 +574,7 @@ impl GateClient {
                 &head,
                 &mut busy_attempt,
                 &mut rate_attempt,
+                &mut hold,
             )? {
                 Some(delay) => {
                     thread::sleep(delay);
@@ -698,6 +746,59 @@ mod tests {
         assert!(!closed_mid_body(io::ErrorKind::TimedOut));
         assert!(!closed_mid_body(io::ErrorKind::ConnectionRefused));
         assert!(CLOSED_MID_BODY_HINT.contains("limits.max_pod_body_bytes"));
+    }
+
+    #[test]
+    fn a_write_waits_out_a_started_gate_within_the_budget_and_then_gives_up() {
+        let put = Request::new("PUT", "/pods/abc/x", ANY);
+        let busy = |after: &str| Head {
+            status: 503,
+            retry_after: Some(after.to_owned()),
+            ..Head::default()
+        };
+        let mut waited = Duration::ZERO;
+        let mut retries = 0;
+        // 6 s, then 4 s: the budget of 10 s is used exactly.
+        assert_eq!(
+            hold_delay(&put, &busy("6"), &mut waited, &mut retries),
+            Some(Duration::from_secs(6))
+        );
+        assert_eq!(
+            hold_delay(&put, &busy("4"), &mut waited, &mut retries),
+            Some(Duration::from_secs(4))
+        );
+        // One more second would pass it.
+        assert_eq!(
+            hold_delay(&put, &busy("1"), &mut waited, &mut retries),
+            None
+        );
+        // Reads, other statuses and an answer with no Retry-After are final.
+        let (mut w, mut r) = (Duration::ZERO, 0);
+        let get = Request::new("GET", "/pods/abc/x", ANY);
+        assert_eq!(hold_delay(&get, &busy("1"), &mut w, &mut r), None);
+        let bad = Head {
+            status: 403,
+            retry_after: Some("1".to_owned()),
+            ..Head::default()
+        };
+        assert_eq!(hold_delay(&put, &bad, &mut w, &mut r), None);
+        assert_eq!(
+            hold_delay(
+                &put,
+                &Head {
+                    status: 503,
+                    ..Head::default()
+                },
+                &mut w,
+                &mut r
+            ),
+            None
+        );
+        // Immediate retries are bounded by count as well.
+        for _ in 0..START_HOLD_RETRIES {
+            assert!(hold_delay(&put, &busy("0"), &mut w, &mut r).is_some());
+        }
+        assert_eq!(hold_delay(&put, &busy("0"), &mut w, &mut r), None);
     }
 
     #[test]

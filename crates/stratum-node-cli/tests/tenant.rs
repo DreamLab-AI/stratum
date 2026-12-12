@@ -1179,6 +1179,46 @@ fn the_tenant_key_file_is_the_global_key_file() {
     );
 }
 
+/// A write sent in the first seconds after the gate started is refused 503
+/// with `Retry-After`; the client signs a fresh event and sends it again,
+/// bounded, and surfaces the error when the gate does not clear.
+#[test]
+fn a_write_to_a_gate_that_has_just_started_is_retried_with_fresh_signatures() {
+    let fx = Fixture::new();
+    let gate = StandInGate::start(node());
+    gate.add_member(tenant(), MemberState::Active);
+    let file = fx.path("y.txt");
+    fs::write(&file, b"hold me").expect("write");
+    let file = file.to_str().expect("utf8");
+    let put = run(&fx, &gate, &["pod", "put", "y.txt", file]);
+    assert_eq!(put.code, 0, "stderr: {}", put.stderr);
+    gate.take();
+
+    // `pod rm` has no busy retries of its own: the start-hold retry is what
+    // carries it through two refusals.
+    gate.with(|st| st.busy_next = 2);
+    let rm = run(&fx, &gate, &["pod", "rm", "y.txt", "--yes"]);
+    assert_eq!(rm.code, 0, "stderr: {}", rm.stderr);
+    let requests = gate.take();
+    let deletes: Vec<_> = requests.iter().filter(|r| r.method == "DELETE").collect();
+    assert_eq!(deletes.len(), 3, "the first try and two retries");
+    let ids: std::collections::BTreeSet<_> =
+        deletes.iter().filter_map(|r| r.event_id.clone()).collect();
+    assert_eq!(ids.len(), 3, "never the same signed event twice");
+
+    // A gate that does not clear: the error surfaces after the bound.
+    gate.with(|st| st.busy_next = 50);
+    let rm = run(&fx, &gate, &["pod", "rm", "y.txt", "--yes"]);
+    assert_eq!(
+        rm.code,
+        i32::from(exit::GATE_UNAVAILABLE),
+        "stderr: {}",
+        rm.stderr
+    );
+    let sent = gate.take().iter().filter(|r| r.method == "DELETE").count();
+    assert_eq!(sent, 6, "the first try and five retries");
+}
+
 #[test]
 fn a_busy_gate_is_retried_three_times_with_fresh_signatures() {
     let fx = Fixture::new();
