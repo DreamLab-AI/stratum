@@ -957,10 +957,12 @@ enum ApplicationCommand {
     /// unless the image is present on the tenant daemon and declares no
     /// volumes.
     Add(ApplicationAddArgs),
-    /// Approve or withdraw an application's external egress list, which its
-    /// manifest declares: the destinations its jobs may reach once a member
-    /// consents. Off when an application is approved unless
-    /// `application add --approve-egress external` says otherwise.
+    /// Set the approvals for an application's egress classes: external (the
+    /// destinations its manifest declares, which its jobs may reach once a
+    /// member consents; required), and LAN and actuation (each off when
+    /// omitted, so leaving one out withdraws it). Egress is off when an
+    /// application is approved unless `application add --approve-egress`
+    /// says otherwise.
     Egress(ApplicationEgressArgs),
     /// List every application with its state and installation count.
     List,
@@ -1464,7 +1466,7 @@ struct PutArgs {
     /// written; "" for the pod root).
     path: String,
 
-    /// The file whose bytes are written (at most 1 GiB; the node refuses a body over its `limits.max_pod_body_bytes`, 16 MiB by default).
+    /// The file whose bytes are written (at most 50 MiB, the most a node can be set to accept; the node refuses a body over its `limits.max_pod_body_bytes`, 16 MiB by default).
     file: PathBuf,
 
     /// The content type; guessed from the file name when omitted.

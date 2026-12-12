@@ -35,10 +35,17 @@ pub(crate) const LD_JSON: &str = "application/ld+json";
 /// were written.
 pub(crate) const ANY: &str = "*/*";
 
-/// The largest resource body read or written: the ceiling of
-/// `limits.max_pod_body_bytes`, so no resource the gate accepted can be
-/// larger.
+/// The largest resource body read. A generous bound on what a pod server
+/// may hold: the gate's own limit applies to requests, not to what the pod
+/// server returns, so a resource written some other way can be larger than
+/// a write may be.
 pub(crate) const MAX_RESOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The largest body written: 50 MiB, the ceiling the node's configuration
+/// allows for `limits.max_pod_body_bytes` (default 16 MiB). A file over it
+/// is refused before it is read into memory, since the gate would refuse it
+/// with 413 whatever the node's setting.
+pub(crate) const MAX_PUT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// The largest container listing read. A listing names each child in well
 /// under 200 bytes, so 64 MiB holds far more children than an export walks.

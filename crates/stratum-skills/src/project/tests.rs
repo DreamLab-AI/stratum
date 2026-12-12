@@ -2163,6 +2163,9 @@ fn gateway_the_shipped_profile_points_opencode_and_only_opencode_at_the_gateway(
         ".claude/settings.json",
         ".codex/config.toml",
         ".gemini/settings.json",
+        // agy's own file (since P8): the fixture seeds it, so it is checked
+        // like the rest.
+        ".gemini/config/mcp_config.json",
         ".claude/CLAUDE.md",
         ".codex/AGENTS.md",
     ];
