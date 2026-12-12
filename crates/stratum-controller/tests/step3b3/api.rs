@@ -559,6 +559,51 @@ fn e3b_38_crash_after_release_is_finished_by_wipe_workspace() {
     assert_eq!(audit_count(node, "workspace.wipe.done"), 1);
 }
 
+/// E3b.38: a steward (a key listed in `membership.stewards`) is not the
+/// administrator: its request to the release route is 403, nothing is
+/// recorded and the runner is not asked.
+#[test]
+fn e3b_38_release_route_refuses_a_steward() {
+    let (work, held, _) = node_with_a_removed_members_slot();
+    let node = &work.node;
+    let a = tenant_a().public();
+    let steward = tenant_b();
+    let applied = node.admin_post(
+        &admin(),
+        "/api/v1/config/apply",
+        json!({
+            "node": node.did.to_string(),
+            "operation_id": op("stewards"),
+            "base_revision": node.store().head_revision().expect("head").get(),
+            "changes": [{"path": "membership.stewards", "value": [steward.public().to_hex()]}],
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(applied.status, 200, "apply: {}", applied.text());
+
+    let audit = node.audit_len();
+    let body = addressed(node, &json!({"operation_id": op("release")}));
+    let r = node.admin_post(
+        &steward,
+        &member_release_path(a),
+        body.to_string().as_bytes(),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (403, "forbidden"),
+        "a steward is not the administrator: {}",
+        r.text()
+    );
+    assert_eq!(node.audit_len(), audit, "nothing was recorded");
+    assert!(wipes(&work.runner).is_empty(), "the runner was never asked");
+    assert_eq!(
+        facts(node, "slot0"),
+        (SlotState::Assigned, Some((a, held)), None),
+        "the slot is untouched"
+    );
+}
+
 /// E3b.38: an active or suspended member's slot is not released: 409, the
 /// runner is not asked and nothing is recorded.
 #[test]

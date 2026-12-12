@@ -335,7 +335,7 @@ impl Session {
         let reason_flag = options
             .reason
             .as_deref()
-            .map(|reason| format!(" --reason {reason:?}"))
+            .map(|reason| format!(" --reason {}", shell_quote(reason)))
             .unwrap_or_default();
         self.output().note(&format!(
             "operation id: {operation_id} (to retry after a lost response, pass --operation-id \
@@ -527,6 +527,12 @@ impl Session {
     }
 }
 
+/// `text` as one shell word, in single quotes, so a retry line printed for
+/// a reason holding `$`, backticks or quotes can be pasted as it is.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// The question `member release-workspace` asks before it deletes: whose
 /// files go, when the pod data may be purged, and that nothing brings them
 /// back.
@@ -693,6 +699,27 @@ fn describe_slot(entry: &SlotEntry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_in_the_retry_line_is_one_shell_word() {
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("two words"), "'two words'");
+        assert_eq!(shell_quote("$HOME `id` \"q\""), "'$HOME `id` \"q\"'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn the_release_question_names_the_member_the_purge_time_and_what_is_kept() {
+        assert_eq!(
+            release_question(&member(), Some(UnixTime::from_secs(1_767_225_600))),
+            format!(
+                "This deletes {}'s workspace files now (purge not before unix time \
+                 1767225600). Pod data is kept until `stratumd purge`. This cannot be undone.",
+                member()
+            )
+        );
+        assert!(release_question(&member(), None).contains("no purge time recorded"));
+    }
 
     fn member() -> DidNostr {
         DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")

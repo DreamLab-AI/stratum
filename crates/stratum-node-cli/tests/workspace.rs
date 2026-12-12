@@ -448,7 +448,8 @@ fn e3b_38_release_workspace_prints_the_result_and_sends_the_request() {
         run.stdout
     );
     assert!(
-        run.stderr.contains("--operation-id release-1 --reason"),
+        run.stderr
+            .contains("--operation-id release-1 --reason 'throwaway member'"),
         "a retry repeats the reason: {}",
         run.stderr
     );

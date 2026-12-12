@@ -3166,6 +3166,35 @@ fn e3b_28_every_slot_transition_is_audited_and_a_failed_guard_writes_nothing() {
     assert_eq!(written[5].detail()["owner_kept"], "true", "kept");
     assert_eq!(written[11].detail()["entries_removed"], "7", "count");
 
+    // A release adds the member's state, the purge time and, when the
+    // administrator gives one, a reason: the one free-text field of a
+    // workspace record. Every other value stays an identifier or a count.
+    let b = node.assigned(21, 3, "slot0");
+    node.remove(b, "b");
+    node.release(b, "release-b", Some("a throwaway member, tidied up"))
+        .expect("release");
+    let released = records(&node.world.store, action::WORKSPACE_RELEASED);
+    assert_eq!(released.len(), 1, "one release record");
+    assert_eq!(released[0].actor().to_string(), administrator, "actor");
+    for (key, value) in released[0].detail() {
+        match key.as_str() {
+            "reason" => assert_eq!(value, "a throwaway member, tidied up", "the reason"),
+            "member_state" | "purge_not_before" => {
+                assert!(
+                    !value.contains('/') && !value.contains(char::is_whitespace),
+                    "{key} holds free text: {value:?}"
+                );
+            }
+            other => {
+                assert!(allowed.contains(&other), "unexpected detail key {other}");
+                assert!(
+                    !value.contains('/') && !value.contains(char::is_whitespace),
+                    "{other} holds free text: {value:?}"
+                );
+            }
+        }
+    }
+
     node.world.store.verify_audit().expect("the chain verifies");
 }
 
@@ -3345,16 +3374,17 @@ fn e3b_38_release_is_refused_for_active_and_suspended_members_and_writes_nothing
     assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "active's");
 }
 
-/// E3b.38: only the bound administrator releases. Any other key, a
-/// steward's included (the store knows no other role), is refused and
-/// nothing is written.
+/// E3b.38: only the bound administrator releases. The store knows no
+/// other role, so every other key, the member's own included, is refused
+/// and nothing is written. (A steward's key at the route is the
+/// controller's `e3b_38_release_route_refuses_a_steward`.)
 #[test]
-fn e3b_38_release_by_a_non_administrator_or_steward_is_refused_and_writes_nothing() {
+fn e3b_38_release_by_a_non_administrator_is_refused_and_writes_nothing() {
     let mut node = Node::new(&["slot0"]);
     let a = node.assigned(20, 2, "slot0");
     node.remove(a, "a");
     let before = node.snapshot();
-    for (signer, why) in [(did(60), "a steward's key"), (a, "the member itself")] {
+    for (signer, why) in [(did(60), "another key"), (a, "the member itself")] {
         let now = node.tick();
         let mutation = node.world.mutation(signer, "release-x", "release-x", now);
         assert_eq!(

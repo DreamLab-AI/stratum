@@ -56,7 +56,9 @@
 //!
 //! No audit record holds a file name from a slot: a record names the slot,
 //! the owner and generation when known, the cause and the marker's
-//! identity.
+//! identity. The one text an operator writes is the optional `reason` of
+//! `workspace.released` ([`Store::release_workspace`]), bounded and free of
+//! control characters.
 
 use std::fmt;
 
