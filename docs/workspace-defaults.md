@@ -180,7 +180,14 @@ flows exclusively through `stratum-egress-proxy`:
   - Tunnels opaque TLS bytes to approved destinations only
   - Serves at most 1,024 connections at once (the next is answered
     `503 Service Unavailable`) and closes a tunnel that carries no byte in
-    either direction for 60 seconds; a failed `accept` is logged and retried
+    either direction for 900 seconds; a failed `accept` is logged and retried.
+  These limits are per proxy instance, not per workspace: one workspace can
+  hold every connection of its instance (the next is answered 503 for all of
+  them). Names are resolved as absolute names (`host.`), so an `/etc/hosts` or
+  `extra_hosts` pin must match that form, and an operator allowlist entry that
+  is a single label meant for a search domain no longer resolves; an
+  IPv4-mapped IPv6 answer is dropped from a tunnel's addresses, and a scheduled
+  job's tunnel refuses a whole answer that includes one.
 ```
 
 ### Default Allowlist Domains
@@ -215,7 +222,7 @@ and per-tenant MCP bridges:
   `/run/memory/memory.sock` (mounted only into that owner's container).
 - **Zero-config harness wiring:** At attach time,
   `/usr/local/bin/stratum-workspace-attach` writes the local stdio MCP shim
-  (`stratum-ws-bridge stdio --socket /run/memory/memory.sock`, which bridges stdio ↔ the socket) into
+  (`stratum-ws-bridge stdio --socket /run/memory/memory.sock`, which bridges stdio ↔ the socket and exits with status 1 and one line on standard error when the server closes the socket or a write to it fails, so a harness sees the server end at once) into
   the tenant's harness MCP configurations (`claude`, `codex`, `agy`,
   `opencode`), exposing:
   - `memory_store(key, value, namespace?, tags?)`

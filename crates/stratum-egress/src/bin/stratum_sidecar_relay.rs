@@ -22,7 +22,7 @@
 //! docker_socket = "/var/run/docker.sock"   # for container targets
 //! socket_owner = 327675                    # the workspace user as the host sees it
 //! socket_mode = "600"
-//! idle_timeout_secs = 300                  # a relayed stream quiet this long is closed
+//! idle_timeout_secs = 3600                 # a relayed stream quiet this long is closed
 //!
 //! [[sidecar]]
 //! name = "systemone"
@@ -62,7 +62,7 @@ const MAX_CONNECTIONS: usize = 512;
 /// a blocking-pool task that starts a thread of its own.
 const MAX_NETNS_CONNECTS: usize = 64;
 /// The default for `idle_timeout_secs`.
-const DEFAULT_IDLE_SECS: u64 = 300;
+const DEFAULT_IDLE_SECS: u64 = 3600;
 /// Pause after a failed `accept`, so a descriptor shortage is waited out
 /// rather than spun on at full CPU.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -100,7 +100,7 @@ struct Config {
     #[serde(default = "default_mode")]
     socket_mode: String,
     /// Seconds a relayed stream may carry no byte in either direction before
-    /// it is closed. At least 1; default 300.
+    /// it is closed. At least 1; default 3600.
     #[serde(default = "default_idle")]
     idle_timeout_secs: u64,
     #[serde(default)]
@@ -543,7 +543,7 @@ mod tests {
             docker,
             connections: Arc::new(Semaphore::new(cap)),
             netns: Semaphore::new(MAX_NETNS_CONNECTS),
-            idle: Duration::from_secs(300),
+            idle: Duration::from_secs(3600),
         })
     }
 
@@ -677,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_timeout_is_300_seconds_unless_set() {
+    fn idle_timeout_is_3600_seconds_unless_set() {
         let text = "socket_dir = \"/x\"\nidle_timeout_secs = 0\n";
         let config: Config = toml::from_str(text).expect("parses");
         assert_eq!(config.idle_timeout_secs, 0, "main refuses a zero");

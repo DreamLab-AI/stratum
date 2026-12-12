@@ -340,12 +340,7 @@ async fn gate_at(
     tmp: &std::path::Path,
     a: &NostrSecretKey,
     at: u64,
-) -> (
-    GateHandle,
-    ManualClock,
-    std::net::SocketAddr,
-    Controller,
-) {
+) -> (GateHandle, ManualClock, std::net::SocketAddr, Controller) {
     let upstream = Upstream::start().await;
     let controller = Controller::start(tmp, Dir::new(vec![(pk(a), "active")]));
     let clock = ManualClock::new(at);
@@ -395,7 +390,11 @@ async fn a_same_second_restart_does_not_let_the_boundary_event_replay() {
         held.header("retry-after")
     );
     clock.set(T0 + 65);
-    assert_eq!(send(addr, &raw).await.status, 503, "T0 + 65, the last second");
+    assert_eq!(
+        send(addr, &raw).await.status,
+        503,
+        "T0 + 65, the last second"
+    );
     // At T0 + 66 the hold has ended. The old event is stale by its own date
     // (more than 60 s); a freshly dated one is accepted.
     clock.set(T0 + 66);

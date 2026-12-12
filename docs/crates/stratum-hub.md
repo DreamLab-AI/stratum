@@ -42,7 +42,7 @@ One TOML file, host-only. Every table refuses unknown keys. The example is `depl
 | `user` | Optional. A numeric uid, or a name from `/etc/passwd`, that the child runs as. The hub resolves it when it starts and refuses to start at all if it cannot, or if it is not root and the user is not its own. With no `group` the child gets the user's primary group from `/etc/passwd`, never the hub's. See "Running a server as another user". |
 | `group` | Optional, needs `user`. A numeric gid, or a name from `/etc/group`, used as the child's one group. There is no `groups` list: see below. |
 | `stderr` | `"count"` (default) or `"journal"`. See "A child's standard error". |
-| `idle_timeout_secs` | `per_connection` only, at least 1, default 900. A session with no traffic in either direction for this long is closed and its child stopped. |
+| `idle_timeout_secs` | `per_connection` only, at least 1, default 3600. A session with no traffic in either direction for this long is closed and its child stopped. |
 | `max_connections` | `per_connection` only; default 8. |
 
 ## A child's environment
@@ -91,7 +91,7 @@ With `user` set, the hub applies the uid and gid with the standard library's `Co
 
 - It does not authenticate callers beyond the socket's owner and mode. Anyone who can connect to a socket can use that server.
 - It does not offer server-initiated streams, resumption, or sessions on a resident server. Use `per_connection` for a server with state.
-- It closes an idle `per_connection` session after `idle_timeout_secs` (900 s unless set); there is no way to turn the limit off. When a client half-closes its end (`socat`, `nc -N`) the hub keeps delivering what the child writes, for at most 10 s or until the child exits.
+- It closes an idle `per_connection` session after `idle_timeout_secs` (3600 s unless set); there is no way to turn the limit off. When a client half-closes its end (`socat`, `nc -N`) the hub keeps delivering what the child writes, for at most 10 s or until the child exits.
 - It does not reach processes outside a child's group. For `docker exec -i`, the process inside the container is not in the hub's process group; it ends when its stdin does, and a server that ignores end of input there outlives the session.
 - It does not read other projects' manifests; its configuration is its own file.
 

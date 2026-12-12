@@ -888,6 +888,11 @@ fn shape(
     if endpoint == Endpoint::ChatCompletions {
         named.push(fields.whole("max_completion_tokens")?);
     }
+    // A route with no `max_tokens_field` keeps the member's own choice of
+    // field when the request used `max_completion_tokens` alone (a reasoning
+    // model refuses `max_tokens`); otherwise the limit is written to
+    // `max_tokens`. A field the operator named always wins.
+    let only_completion = named.len() == 2 && named[0].is_none() && named[1].is_some();
     // A zero in either field is refused, not ignored in favour of the other:
     // what an upstream does with a zero limit is its own.
     if named.contains(&Some(0)) {
@@ -904,11 +909,15 @@ fn shape(
         Some(asked) => asked,
         None => route.max_output_tokens,
     };
-    // The limit is written into the one field this route's upstream honours,
-    // and the other is dropped: an upstream that reads only one of the two
+    // The limit is written into the one field this route's upstream honours
+    // (above), and the other is dropped: an upstream that reads only one of the two
     // would otherwise apply its own default and ignore the small figure the
     // reservation was made on.
-    let configured = route.max_tokens_field.as_str();
+    let configured = match route.max_tokens_field {
+        Some(field) => field.as_str(),
+        None if only_completion => "max_completion_tokens",
+        None => "max_tokens",
+    };
     for name in ["max_tokens", "max_completion_tokens"] {
         if name != configured {
             fields.remove(name);
@@ -1432,7 +1441,7 @@ mod tests {
             models: vec![model.clone()],
             max_output_tokens: 1000,
             stream_usage: true,
-            max_tokens_field: MaxTokensField::MaxTokens,
+            max_tokens_field: None,
             anthropic_beta: std::collections::BTreeSet::new(),
             server_tools: crate::config::ServerTools::Refused,
         };
@@ -1477,9 +1486,9 @@ mod tests {
             json!({"model": "fast", "max_completion_tokens": 200, "n": 3}),
         )
         .expect("shaped");
-        assert_eq!(sent["max_tokens"], 200, "in the route's field");
+        assert_eq!(sent["max_completion_tokens"], 200, "the member's own field");
         assert!(
-            sent.get("max_completion_tokens").is_none(),
+            sent.get("max_tokens").is_none(),
             "the other field is dropped"
         );
         assert_eq!(shaped.output_tokens, 600, "200 for each of 3 choices");
@@ -1512,9 +1521,19 @@ mod tests {
             json!({"model": "fast", "max_completion_tokens": 1}),
         )
         .expect("shaped");
-        assert_eq!(sent["max_tokens"], 1);
-        assert!(sent.get("max_completion_tokens").is_none(), "{sent}");
+        assert_eq!(sent["max_completion_tokens"], 1, "kept where it was sent");
+        assert!(sent.get("max_tokens").is_none(), "{sent}");
         assert_eq!(shaped.output_tokens, 1);
+
+        // A route whose field the operator named forces the rename.
+        let (mut named_route, model) = route(Api::Openai);
+        named_route.max_tokens_field = Some(MaxTokensField::MaxTokens);
+        let mut fields = fields_of(&json!({"model": "fast", "max_completion_tokens": 7}));
+        let shaped =
+            shape(Endpoint::ChatCompletions, &named_route, &model, &mut fields).expect("shaped");
+        let sent: Value = serde_json::from_slice(&shaped.body).expect("json");
+        assert_eq!(sent["max_tokens"], 7, "explicit max_tokens_field wins");
+        assert!(sent.get("max_completion_tokens").is_none(), "{sent}");
 
         // Both given: the larger is the limit, in the configured field alone.
         let (sent, shaped) = shape_for(
@@ -1528,7 +1547,7 @@ mod tests {
 
         // The mirror: a route whose field is max_completion_tokens.
         let (mut route, model) = route(Api::Openai);
-        route.max_tokens_field = MaxTokensField::MaxCompletionTokens;
+        route.max_tokens_field = Some(MaxTokensField::MaxCompletionTokens);
         let mut fields = fields_of(&json!({"model": "fast", "max_tokens": 3}));
         let shaped = shape(Endpoint::ChatCompletions, &route, &model, &mut fields).expect("shaped");
         let sent: Value = serde_json::from_slice(&shaped.body).expect("json");

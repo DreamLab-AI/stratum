@@ -384,7 +384,9 @@ pub struct Route {
     pub(crate) models: Vec<Model>,
     pub(crate) max_output_tokens: u64,
     pub(crate) stream_usage: bool,
-    pub(crate) max_tokens_field: MaxTokensField,
+    /// The field the route's own `max_tokens_field` names; `None` when the
+    /// operator left it unset, and a request's own field then stands.
+    pub(crate) max_tokens_field: Option<MaxTokensField>,
     /// The values of a member's `anthropic-beta` header that reach the
     /// upstream. Empty: the header, and `?beta=true`, are dropped.
     pub(crate) anthropic_beta: BTreeSet<String>,
@@ -928,7 +930,7 @@ fn validate_route(raw: RawRoute, rules: Rules) -> Result<Route, ConfigError> {
                 "route {name}: the anthropic API has only max_tokens"
             )));
         }
-        (_, field) => field.unwrap_or(MaxTokensField::MaxTokens),
+        (_, field) => field,
     };
     Ok(Route {
         name,

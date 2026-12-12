@@ -211,7 +211,7 @@ fn client_config(ca_file: &Path) -> Result<Arc<ClientConfig>, TlsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Api, AuthStyle, MaxTokensField};
+    use crate::config::{Api, AuthStyle};
 
     /// A local route over `https`.
     fn local() -> Route {
@@ -232,7 +232,7 @@ mod tests {
             models: Vec::new(),
             max_output_tokens: 1,
             stream_usage: true,
-            max_tokens_field: MaxTokensField::MaxTokens,
+            max_tokens_field: None,
         }
     }
 

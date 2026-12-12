@@ -1515,13 +1515,13 @@ async fn pod(
     // restarts in the same whole second as the one that accepted an event
     // dated (second + allowance) has the same floor, and that event is still
     // fresh. A read keeps the strict test, because its allowance is nil.
-    let end = floor.saturating_add(REPLAY_RETENTION_SECS);
-    let held = if mutation {
-        created <= floor && now.as_secs() <= end
+    let hold_ends = floor.saturating_add(REPLAY_RETENTION_SECS);
+    let in_hold = if mutation {
+        created <= floor && now.as_secs() <= hold_ends
     } else {
-        created < floor && now.as_secs() < end
+        created < floor && now.as_secs() < hold_ends
     };
-    if held {
+    if in_hold {
         if mutation && created >= start {
             // Correctly clocked, signed after this gate started: only the
             // hold is in the way, so say when to try again.

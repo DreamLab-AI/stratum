@@ -29,7 +29,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_CONNECTIONS: usize = 1024;
 /// How long a tunnel may carry no byte in either direction before it is
 /// closed.
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// Pause after a failed `accept`, so that a descriptor shortage is waited out
 /// rather than spun on.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);

@@ -583,7 +583,7 @@ fn validate_server(raw: RawServer) -> Result<Server, ConfigError> {
 /// sets no `idle_timeout_secs`. One socket is shared by every member's
 /// workspace and the number of sessions is capped, so a session that is held
 /// open and silent would lock the others out.
-const DEFAULT_IDLE_SECS: u64 = 900;
+const DEFAULT_IDLE_SECS: u64 = 3600;
 
 /// The `idle_timeout_secs` setting: positive, and for `per_connection` only,
 /// which has [`DEFAULT_IDLE_SECS`] when it is not set.
@@ -962,7 +962,7 @@ mod tests {
         .expect("valid");
         assert_eq!(
             config.servers()[0].idle_timeout,
-            Some(Duration::from_secs(900))
+            Some(Duration::from_secs(3600))
         );
     }
 
