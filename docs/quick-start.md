@@ -76,9 +76,9 @@ Until the name is served publicly, members reach the node on its host with `--co
 **7. Start the runner.** It runs on the tenant daemon, as the tenant daemon user, and needs the node's identity. Build its image and the report application's, and save both where the tenant daemon user can read them:
 
 ```sh
-docker build -f deploy/Dockerfile --target runner -t stratum-runner:0.1.0-alpha.19 .
-docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.19 .
-docker save -o <archives>/images.tar stratum-runner:0.1.0-alpha.19 stratum-report:0.1.0-alpha.19
+docker build -f deploy/Dockerfile --target runner -t stratum-runner:0.1.0-alpha.20 .
+docker build -f deploy/Dockerfile --target report -t stratum-report:0.1.0-alpha.20 .
+docker save -o <archives>/images.tar stratum-runner:0.1.0-alpha.20 stratum-report:0.1.0-alpha.20
 cp deploy/tenant-compose.yml deploy/examples/tenant.env.example <archives>/
 ```
 
@@ -88,7 +88,7 @@ Then, as the tenant daemon user (with `DOCKER_HOST` pointing at that user's own 
 docker load -i <archives>/images.tar
 cp <archives>/tenant-compose.yml <archives>/tenant.env.example . && mv tenant.env.example tenant.env   # then edit it
 docker compose -f tenant-compose.yml --env-file tenant.env up -d
-docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.19    # keep this for step 10
+docker image inspect --format '{{.Id}}' stratum-report:0.1.0-alpha.20    # keep this for step 10
 ```
 
 Until the runner answers, the node reports `degraded`: that is expected. Now, back as the node's administrator, check:

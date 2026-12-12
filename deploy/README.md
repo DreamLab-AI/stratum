@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach it. There is no TLS and no remote access in this step.
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.19 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.20 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -55,7 +55,7 @@ No other service mounts either, and the node never mounts the lease bridge.
 
 `serve`, `restore` and `purge` take one exclusive lock, a file beside the state directory in the root of the `state` volume (`/var/lib/stratum/.state.lock`). None of the three starts while another holds it, which is why each mounts the volume at `/var/lib/stratum` and not the state directory itself. The lock is created by UID 65532, so a `state` volume made some other way (a bind mount, say) must have its root owned by 65532.
 
-Each image contains its mount points, empty and owned by 65532. They are meant to be mode `0700`; **the `0.1.0-alpha.19` images carry them at mode `0755`** (the only release measured), because the `COPY` that puts them in each image did not set the mode (the `Dockerfile` now does, with `--chmod=0700`; [finding](../docs/evidence/step-4f/alpha19-host-run.md#findings)). A new named volume takes that owner and mode the first time it is mounted, so first start needs no ownership fix. **A volume that already holds files keeps its mode**, whatever the image says (for an empty existing volume, Docker changed the owner at first use in the alpha.19 upgrade run, and neither it nor the mode of an existing volume was measured with the fixed images), so a node installed before the fix keeps 0755 on its volumes until the operator runs `chmod 0700` on each volume's root from a container as that volume's user, or recreates the volume (which, for `keys`, `secrets`, `state` and `pods`, loses what it holds: do not do that without a backup and a restore). **Measured on 11 December 2026 on the same rootless host:** the `node` and `egress-jobs` targets built from the fixed `Dockerfile` listed every mount point of the `node` image and `/run/egress` of `egress-jobs` as mode 0700 owned by 65532, and a new named volume first mounted by the fixed `egress-jobs` image came up `65532:65532`, mode 700; the images and the volume were then removed. Only those two targets were built and no node was run from the fixed images, so that a service starts and binds its sockets on 0700 volumes created by the fixed image has not been run on a host.
+Each image contains its mount points, empty and owned by 65532. They are meant to be mode `0700`; **the `0.1.0-alpha.19` images carry them at mode `0755`**, and the `0.1.0-alpha.20` images are built with `--chmod=0700`, because the `COPY` that puts them in each image did not set the mode (the `Dockerfile` now does, with `--chmod=0700`; [finding](../docs/evidence/step-4f/alpha19-host-run.md#findings)). A new named volume takes that owner and mode the first time it is mounted, so first start needs no ownership fix. **A volume that already holds files keeps its mode**, whatever the image says (for an empty existing volume, Docker changed the owner at first use in the alpha.19 upgrade run, and neither it nor the mode of an existing volume was measured with the fixed images), so a node installed before the fix keeps 0755 on its volumes until the operator runs `chmod 0700` on each volume's root from a container as that volume's user, or recreates the volume (which, for `keys`, `secrets`, `state` and `pods`, loses what it holds: do not do that without a backup and a restore). **Measured on 11 December 2026 on the same rootless host:** the `node` and `egress-jobs` targets built from the fixed `Dockerfile` listed every mount point of the `node` image and `/run/egress` of `egress-jobs` as mode 0700 owned by 65532, and a new named volume first mounted by the fixed `egress-jobs` image came up `65532:65532`, mode 700; the images and the volume were then removed. Only those two targets were built and no node was run from the fixed images, so that a service starts and binds its sockets on 0700 volumes created by the fixed image has not been run on a host.
 
 The node image declares `VOLUME /var/lib/stratum`, as in Step 1, and every service built from it (`node`, `restore`, `purge`, `keymove`) mounts `state` there. The signer and `signer-recipients` use their own image, `stratum-signer`, which declares no volume: on the node image Docker would add an anonymous, writable volume at `/var/lib/stratum` to the signer, beyond its three mounts, and Compose cannot take away a volume an image declares. `cargo test -p stratum-e2e compose` checks every service's mounts against this table, in either Compose form, and fails on any volume an image declares that its service does not mount.
 
@@ -199,6 +199,25 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 **Cause.** The host step for the egress bridge gave the default ACL only to the egress service's host user. The runner makes each lease directory mode 0770 and the service binds the socket 0660, so the job, which runs as 65532 on the tenant daemon (a different host UID from the service's on rootless daemons), had no entry. The text above and the comments in `compose.egress.yml` and `tenant-compose.egress.yml` are corrected here.
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
+
+## Upgrading from `0.1.0-alpha.19`
+
+`0.1.0-alpha.20` changes no feature. It holds the image mount-point mode fix, stop-signal handling in every daemon, two corrected egress audit answers, and documentation (host records, the restore steps).
+
+**The store schema does not change.** It stays at schema 10 (`DB_SCHEMA_VERSION` is the same in both releases and no migration is added), so no backup is needed for the upgrade itself (take `stratum backup` as you would before any upgrade), and rolling back to alpha.19 needs no restore. No wire contract changes in this release, but upgrade the client with the node as always.
+
+**What you must do.** Rebuild the images at the new tag: the `Dockerfile` changed (the mount points are made with `--chmod=0700`) and every image is tagged with the version. Upgrade the runner first, then the node project from the new `compose.yml`, in the order of [the alpha.18 upgrade](#upgrading-from-010-alpha18). `cargo install stratum-node-cli --version 0.1.0-alpha.20 --locked` for the client. Nothing in your settings, manifests or consents needs changing.
+
+**Mount points.** Images built at alpha.20 carry their mount points at mode `0700`, as this guide has always said; the alpha.19 images carried `0755`. A volume that already holds files keeps its mode, so an existing node keeps `0755` on its volumes until you run `chmod 0700` on each volume's root as 65532, or recreate the volume (see [Volumes](#volumes)). The risk is low and nothing stops working if you leave it. That a node starts and binds its sockets on `0700` volumes made by the fixed images has not been run on a host.
+
+**Stopping.** Every daemon now installs its stop-signal handlers before it reports ready, and the signer, memory server, egress proxy, egress jobs service, relay and sidecar relay stop cleanly on `SIGTERM` (the signer removes its sockets). The tests check the signals; a stop on a real host was not run. Nothing needs doing.
+
+**Two egress answers changed (a behaviour change for anything that reads them).** Which connections are refused is unchanged and no reason name is new, but two refusals are now recorded under their real cause:
+
+- A tunnel that was narrowed out of the view and then listed again now answers `not_listed`, not `address_class`. Only a LAN tunnel can end as `address_class`.
+- A tunnel killed during the last failed dial now answers 403 `not_listed`, not 502 `connect`.
+
+Usage rows and audit records follow the same causes. A script that matched the old reason for either case needs the new one.
 
 ## Upgrading from `0.1.0-alpha.18`
 
