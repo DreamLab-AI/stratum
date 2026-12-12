@@ -13,7 +13,7 @@
 //! test uses and this crate stays free of tokio.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -586,6 +586,17 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
         return;
     }
     std::thread::sleep(delay);
+    if request.method == "GET" && request.target.starts_with("/v1/workspaces/attach") {
+        record(
+            state,
+            RunnerCall::Other {
+                method: request.method.clone(),
+                target: request.target.clone(),
+            },
+        );
+        hold_pty_stream(&mut stream);
+        return;
+    }
     let refused = lock(state).refuse_next.take();
     let (status, body, hang) = match refused {
         Some((status, code)) => {
@@ -600,6 +611,31 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
     };
     std::thread::sleep(hang);
     let _ = write_response(&mut stream, status, &body);
+}
+
+/// Answers a `GET /v1/workspaces/attach` with `101 Switching Protocols`
+/// and then keeps the stream open, discarding what it is sent, until the
+/// controller closes it: a runner whose PTY session never ends.
+fn hold_pty_stream(stream: &mut UnixStream) {
+    let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: stratum-pty\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        match stream.read(&mut sink) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return,
+        }
+    }
 }
 
 fn record(state: &Mutex<RunnerState>, call: RunnerCall) {
@@ -631,6 +667,7 @@ fn route(request: &Request, state: &Mutex<RunnerState>) -> Option<(u16, Vec<u8>,
         ("POST", ["v1", "containers"]) => create(&request.body, state),
         ("POST", ["v1", "containers", lease, "stop"]) => plain(stop(lease, state)),
         ("POST", ["v1", "owners", pk, "stop"]) => plain(stop_owner(pk, state)),
+        ("POST", ["v1", "workspaces", "ensure"]) => plain(ensure_workspace(request, state)),
         ("GET", ["v1", "containers"]) => plain(list(query, state)),
         ("DELETE", ["v1", "containers", lease]) => plain(remove(lease, state)),
         ("POST", ["v1", "egress", lease]) => plain(prepare_egress(lease, state)),
@@ -645,6 +682,26 @@ fn route(request: &Request, state: &Mutex<RunnerState>) -> Option<(u16, Vec<u8>,
             plain(refuse(404, codes::NOT_FOUND, "no such route", None))
         }
     })
+}
+
+/// `POST /v1/workspaces/ensure`: starts a workspace worker for the owner
+/// and slot named, which the double does not model beyond the answer.
+fn ensure_workspace(request: &Request, state: &Mutex<RunnerState>) -> Answer {
+    record(
+        state,
+        RunnerCall::Other {
+            method: request.method.clone(),
+            target: request.target.clone(),
+        },
+    );
+    match serde_json::from_slice::<crate::runner::WorkspaceEnsureRequest>(&request.body) {
+        Ok(ensure) => ok(&crate::runner::WorkspaceEnsured {
+            container_id: "0".repeat(64),
+            slot: ensure.slot,
+            reused: false,
+        }),
+        Err(_) => refuse(400, codes::BAD_REQUEST, "malformed ensure request", None),
+    }
 }
 
 fn mismatch(field: &str) -> Answer {

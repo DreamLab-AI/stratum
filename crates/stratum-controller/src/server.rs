@@ -588,6 +588,8 @@ pub(crate) struct AppInner {
     pub(crate) slot_state: SlotShared,
     /// Single-use interactive workspace attach tickets (Step 4b).
     pub(crate) attach_tickets: crate::api::sessions::TicketStore,
+    /// NIP-98 event IDs already used on the session attach and stream routes.
+    pub(crate) attach_replays: crate::api::sessions::ReplaySet,
     /// Broadcast of member DIDs whose live interactive sessions must close
     /// immediately (suspension, removal, cancellation).
     pub(crate) session_revocations: broadcast::Sender<DidNostr>,
@@ -1045,6 +1047,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         enforce_state: Arc::default(),
         slot_state: SlotShared::default(),
         attach_tickets: crate::api::sessions::TicketStore::default(),
+        attach_replays: crate::api::sessions::ReplaySet::default(),
         session_revocations: broadcast::channel(64).0,
         federation_tls,
         federation_wake: Arc::new(Notify::new()),

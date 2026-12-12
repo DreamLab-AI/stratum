@@ -27,7 +27,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use stratum_node_core::{
     clamp_term_size, is_valid_session_name, ws, AttachControl, AttachRequest, AttachTicketResponse,
-    DidNostr, ErrorCode, MemberState, UnixTime, ASK_THE_OPERATOR, ATTACH_TICKET_HEADER,
+    DidNostr, ErrorCode, EventId, MemberState, UnixTime, ASK_THE_OPERATOR, ATTACH_TICKET_HEADER,
     MAX_WS_PAYLOAD_BYTES,
 };
 use stratum_store::{SlotError, SlotState};
@@ -49,6 +49,13 @@ use crate::work::slots::{self, Finished, MissingSlotDir};
 const TICKET_TTL_SECS: u64 = 30;
 /// Maximum outstanding attach tickets held in memory at once.
 const MAX_TICKETS: usize = 256;
+/// Maximum live attach tickets per member. A further attach evicts that
+/// member's oldest ticket, so one member cannot fill the table.
+const MAX_TICKETS_PER_OWNER: usize = 4;
+/// How long a used NIP-98 event ID is remembered: twice the signing window.
+const REPLAY_RETENTION_SECS: u64 = 120;
+/// Maximum event IDs remembered at once; above it, new requests get 429.
+const MAX_REPLAY_IDS: usize = 4096;
 /// Timeout for connecting to `runner.sock` and reading its `101` upgrade head.
 const RUNNER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum size of the runner's HTTP/1.1 `101` response head.
@@ -75,6 +82,9 @@ pub(crate) struct AttachTicket {
     cols: u16,
     rows: u16,
     expires_at: UnixTime,
+    /// Position in issue order, set by [`TicketStore::insert`]; the clock
+    /// does not order tickets issued in the same second.
+    serial: u64,
 }
 
 /// Outcome of attempting to consume an attach ticket.
@@ -88,29 +98,109 @@ enum TakeTicket {
     MissingOrExpired,
 }
 
+/// Bounded in-memory set of NIP-98 event IDs already used on the session
+/// routes. The attach ticket travels in a header the signature does not
+/// cover, so without this a captured attach and stream pair could be
+/// replayed within the signing window.
+#[derive(Debug, Default)]
+pub(crate) struct ReplaySet {
+    inner: Mutex<HashMap<EventId, UnixTime>>,
+}
+
+/// Outcome of presenting an event ID to the [`ReplaySet`].
+#[derive(Debug, PartialEq, Eq)]
+enum Admit {
+    /// First sight; the ID is now remembered.
+    Fresh,
+    /// The ID was used before.
+    Replayed,
+    /// The set is full of unexpired IDs; the request is not admitted.
+    Full,
+}
+
+impl ReplaySet {
+    /// Checks and records `id` in one step, after pruning IDs older than
+    /// [`REPLAY_RETENTION_SECS`].
+    fn admit(&self, id: EventId, now: UnixTime) -> Admit {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let horizon = now.as_secs().saturating_sub(REPLAY_RETENTION_SECS);
+        map.retain(|_, seen| seen.as_secs() >= horizon);
+        if map.contains_key(&id) {
+            return Admit::Replayed;
+        }
+        if map.len() >= MAX_REPLAY_IDS {
+            return Admit::Full;
+        }
+        map.insert(id, now);
+        Admit::Fresh
+    }
+
+    /// Admits `id` or returns the refusal for the route: 401 for a replay,
+    /// 429 `rate_limited` when the set is full.
+    fn require_fresh(&self, id: EventId, now: UnixTime) -> Result<(), ApiError> {
+        match self.admit(id, now) {
+            Admit::Fresh => Ok(()),
+            Admit::Replayed => Err(ApiError::unauthorized(
+                "this signed request has already been used",
+            )),
+            Admit::Full => Err(ApiError::coded(
+                ErrorCode::RATE_LIMITED,
+                "too many session requests; try again shortly",
+            )),
+        }
+    }
+}
+
 /// In-memory store of single-use attach tickets.
 #[derive(Debug, Default)]
 pub(crate) struct TicketStore {
-    inner: Mutex<HashMap<String, AttachTicket>>,
+    inner: Mutex<Tickets>,
+}
+
+/// The tickets and the next issue serial, under one lock.
+#[derive(Debug, Default)]
+struct Tickets {
+    map: HashMap<String, AttachTicket>,
+    next_serial: u64,
 }
 
 impl TicketStore {
-    /// Inserts a newly minted ticket after sweeping expired entries.
-    /// Returns `false` if the store is full.
-    fn insert(&self, token: String, ticket: AttachTicket, now: UnixTime) -> bool {
-        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, entry| entry.expires_at > now);
-        if map.len() >= MAX_TICKETS {
+    /// Inserts a newly minted ticket after sweeping expired entries. At
+    /// [`MAX_TICKETS_PER_OWNER`] the owner's oldest ticket is evicted.
+    /// Returns `false` if the store is full of other members' tickets.
+    fn insert(&self, token: String, mut ticket: AttachTicket, now: UnixTime) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let tickets = &mut *guard;
+        tickets.map.retain(|_, entry| entry.expires_at > now);
+        let owned: Vec<(&String, u64)> = tickets
+            .map
+            .iter()
+            .filter(|(_, entry)| entry.owner == ticket.owner)
+            .map(|(key, entry)| (key, entry.serial))
+            .collect();
+        if owned.len() >= MAX_TICKETS_PER_OWNER {
+            if let Some(oldest) = owned
+                .iter()
+                .min_by_key(|(_, serial)| *serial)
+                .map(|(key, _)| (*key).clone())
+            {
+                tickets.map.remove(&oldest);
+            }
+        }
+        if tickets.map.len() >= MAX_TICKETS {
             return false;
         }
-        map.insert(token, ticket);
+        ticket.serial = tickets.next_serial;
+        tickets.next_serial = tickets.next_serial.wrapping_add(1);
+        tickets.map.insert(token, ticket);
         true
     }
 
     /// Atomically validates and consumes `token` for `signer`.
     /// A ticket belonging to another owner is NOT removed.
     fn take(&self, token: &str, signer: DidNostr, now: UnixTime) -> TakeTicket {
-        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let map = &mut guard.map;
         map.retain(|_, entry| entry.expires_at > now);
         match map.get(token) {
             None => TakeTicket::MissingOrExpired,
@@ -123,8 +213,8 @@ impl TicketStore {
 
     /// Invalidates all pending attach tickets belonging to `owner`.
     pub(crate) fn revoke_owner(&self, owner: DidNostr) {
-        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, entry| entry.owner != owner);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.map.retain(|_, entry| entry.owner != owner);
     }
 }
 
@@ -271,6 +361,7 @@ fn ensure_assigned_slot(
 /// returns a single-use attach ticket.
 fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let verified = ctx.authenticate(now)?;
+    app.attach_replays.require_fresh(verified.event_id(), now)?;
     let signer = verified.signer();
     let (generation, _) = {
         let core = app.core();
@@ -329,9 +420,11 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         cols,
         rows,
         expires_at,
+        serial: 0,
     };
     if !app.attach_tickets.insert(token.clone(), ticket, now) {
-        return Err(runner_unavailable(
+        return Err(ApiError::coded(
+            ErrorCode::RATE_LIMITED,
             "too many pending attach tickets; try again",
         ));
     }
@@ -414,6 +507,7 @@ async fn stream_handshake(
 ) -> Result<Response, ApiError> {
     let now = app.clock.now();
     let verified = ctx.authenticate(now)?;
+    app.attach_replays.require_fresh(verified.event_id(), now)?;
     let signer = verified.signer();
 
     let upgrade = single_header_str(request.headers(), &header::UPGRADE)?.unwrap_or_default();
@@ -806,9 +900,13 @@ async fn drain_runner_frames(
 
 #[cfg(test)]
 mod tests {
-    use stratum_node_core::{DidNostr, NostrSecretKey, UnixTime};
+    use axum::http::StatusCode;
+    use stratum_node_core::{DidNostr, EventId, NostrSecretKey, UnixTime};
 
-    use super::{map_ensure_error, AttachTicket, TakeTicket, TicketStore};
+    use super::{
+        map_ensure_error, Admit, AttachTicket, ReplaySet, TakeTicket, TicketStore, MAX_REPLAY_IDS,
+        MAX_TICKETS_PER_OWNER, REPLAY_RETENTION_SECS,
+    };
 
     /// G41: a member the node's gateway does not list is told so, not that
     /// "the runner could not start the workspace worker".
@@ -877,6 +975,7 @@ mod tests {
             cols: 80,
             rows: 24,
             expires_at: UnixTime::from_secs(expires_at),
+            serial: 0,
         }
     }
 
@@ -930,5 +1029,81 @@ mod tests {
             ),
             "bob ticket expired at boundary"
         );
+    }
+
+    fn event(n: u32) -> EventId {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        EventId::from_bytes(bytes)
+    }
+
+    #[test]
+    fn a_used_event_id_is_refused_until_it_ages_out() {
+        let set = ReplaySet::default();
+        let t0 = UnixTime::from_secs(1000);
+        assert_eq!(set.admit(event(1), t0), Admit::Fresh);
+        assert_eq!(set.admit(event(1), t0), Admit::Replayed);
+        let within = UnixTime::from_secs(1000 + REPLAY_RETENTION_SECS);
+        assert_eq!(set.admit(event(1), within), Admit::Replayed);
+        // Past twice the signing window the NIP-98 freshness check refuses
+        // the event on its own, so the entry is pruned.
+        let after = UnixTime::from_secs(1000 + REPLAY_RETENTION_SECS + 1);
+        assert_eq!(set.admit(event(1), after), Admit::Fresh);
+    }
+
+    #[test]
+    fn a_full_replay_set_refuses_new_ids_with_429() {
+        let set = ReplaySet::default();
+        let now = UnixTime::from_secs(1000);
+        for n in 0..u32::try_from(MAX_REPLAY_IDS).expect("fits") {
+            assert_eq!(set.admit(event(n), now), Admit::Fresh);
+        }
+        let err = set
+            .require_fresh(event(u32::MAX), now)
+            .expect_err("full set refuses");
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(set.admit(event(0), now), Admit::Replayed);
+    }
+
+    #[test]
+    fn a_member_over_the_cap_loses_their_oldest_ticket_only() {
+        let store = TicketStore::default();
+        let alice = test_did(0x11);
+        let bob = test_did(0x22);
+        let now = UnixTime::from_secs(1000);
+        assert!(store.insert("bob".to_owned(), make_ticket(bob, 1040), now));
+        for n in 0..=MAX_TICKETS_PER_OWNER {
+            let expires = 1010 + u64::try_from(n).expect("fits");
+            assert!(store.insert(format!("a{n}"), make_ticket(alice, expires), now));
+        }
+        assert!(
+            matches!(store.take("a0", alice, now), TakeTicket::MissingOrExpired),
+            "the oldest ticket was evicted"
+        );
+        for n in 1..=MAX_TICKETS_PER_OWNER {
+            assert!(
+                matches!(
+                    store.take(&format!("a{n}"), alice, now),
+                    TakeTicket::Valid(_)
+                ),
+                "ticket a{n} survives"
+            );
+        }
+        assert!(
+            matches!(store.take("bob", bob, now), TakeTicket::Valid(_)),
+            "another member is unaffected"
+        );
+    }
+
+    #[test]
+    fn a_member_at_the_cap_does_not_block_another_when_the_table_has_room() {
+        let store = TicketStore::default();
+        let alice = test_did(0x11);
+        let bob = test_did(0x22);
+        let now = UnixTime::from_secs(1000);
+        for n in 0..MAX_TICKETS_PER_OWNER * 3 {
+            assert!(store.insert(format!("a{n}"), make_ticket(alice, 1030), now));
+        }
+        assert!(store.insert("b".to_owned(), make_ticket(bob, 1030), now));
     }
 }
