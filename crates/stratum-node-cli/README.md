@@ -24,7 +24,7 @@ It depends only on the published `stratum-node-core` and
 ## Install
 
 ```sh
-cargo install stratum-node-cli --version 0.1.0-alpha.20 --locked
+cargo install stratum-node-cli --version 0.1.0-alpha.21 --locked
 ```
 
 Every release so far is a pre-release, which Cargo installs only when the
