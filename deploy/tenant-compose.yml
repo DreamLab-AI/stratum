@@ -47,7 +47,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: runner
-    image: stratum-runner:0.1.0-alpha.19
+    image: stratum-runner:0.1.0-alpha.20
     restart: unless-stopped
     # How the runner finds its own container, and so its own image: the wipe
     # and emptiness checks of a workspace slot run from that image. Unused

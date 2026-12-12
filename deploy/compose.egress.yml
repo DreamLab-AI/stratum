@@ -51,7 +51,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: egress-jobs
-    image: stratum-egress-jobs:0.1.0-alpha.19
+    image: stratum-egress-jobs:0.1.0-alpha.20
     restart: unless-stopped
     user: "65532:65532"
     read_only: true

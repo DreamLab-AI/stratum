@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-rvf"
-version = "0.1.0-alpha.19"
+version = "0.1.0-alpha.20"
 dependencies = [
  "clap",
  "getrandom 0.3.4",
