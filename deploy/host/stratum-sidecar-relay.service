@@ -43,7 +43,8 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # A relayed connection holds two descriptors. 8192 is about 4000 connections.
 LimitNOFILE=8192
 # The runtime's workers (one a core), the blocking pool (512) and a short-lived
-# thread per container connect (up to another 512), with headroom: a thread that
+# thread per container connect (at most MAX_NETNS_CONNECTS = 64 at once; the
+# relay serves at most 512 connections in all), with headroom: a thread that
 # cannot be started aborts the relay, so this must sit above the worst case.
 TasksMax=2048
 MemoryMax=512M
