@@ -34,6 +34,15 @@ Each node needs four things.
 
 4. **On the granting node: grant sockets for the controller.** For each member who may grant:
 
+   - First make the member's directory in the shared memory directory the runner mounts (the one set as `STRATUM_WORKSPACE_MEMORY_DIR`). As root on the host, naming the user that will run the member's memory server (the runner has no mount of that directory and cannot make it; without it the member's workspace attach is refused with "the node's shared memory has no directory for you"):
+
+     ```sh
+     stratum-host.sh member-dirs --tenant-user <tenant user> \
+         --memory-dir <memory dir> --memory-user <memory server user> --member <member hex>
+     ```
+
+     (`stratum-instance <instance> host member-dirs --memory-user <user> --member <member hex>` takes the rest from the instance file.) It makes `<memory dir>/<member hex>`, owned by that user, with the tenant-mapped group and mode 0750, so the server can bind its socket there and the workspace can traverse it; `stratum-host.sh check --memory-dir <memory dir> --member <member hex>` confirms it. Until the server below is running, the member's workspace attaches with memory shown as unavailable; once it is, it shows connected.
+
    - Run their memory server with a second, read-only socket, in a directory tree of its own:
 
      ```sh

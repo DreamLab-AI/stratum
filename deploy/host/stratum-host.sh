@@ -1,6 +1,7 @@
 #!/bin/bash
 # stratum-host.sh: Step 3b host preparation (docs/expectations/step-3b.md,
-# "Host preparation"). Commands: check (read-only), prepare, add-slots, undo.
+# "Host preparation"). Commands: check (read-only), prepare, add-slots,
+# remove-slots, member-dirs, host-addresses (read-only), undo.
 #
 # Bash, not POSIX sh: it relies on arrays, [[ ]] and pipefail.
 # It names no user, UID, address or path of any host: everything host-specific
@@ -45,9 +46,26 @@ IMAGES=()
 if [[ -n ${STRATUM_IMAGES:-} ]]; then
     IFS=: read -r -a IMAGES <<<"$STRATUM_IMAGES"
 fi
+# Per-slot directory roots (item 7): one <root>/<slot> directory each, for the
+# runner's --workspace-auth-root, --workspace-cache-root and
+# --workspace-member-skills-root (tenant-compose.defaults.yml).
+AUTH_ROOT=${STRATUM_WORKSPACE_AUTH_ROOT:-}
+CACHE_ROOT=${STRATUM_WORKSPACE_CACHE_ROOT:-}
+SKILLS_ROOT=${STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT:-}
+# Member directories (member-dirs, check): the shared memory directory, the
+# user that runs each member's stratum-memory, and the gateway's directory.
+MEMORY_DIR=${STRATUM_WORKSPACE_MEMORY_DIR:-}
+MEMORY_USER=${STRATUM_MEMORY_USER:-}
+GATEWAY_DIR=${STRATUM_WORKSPACE_GATEWAY_DIR:-}
+# The node daemon's socket (undo --with-bridges); default /run/user/<uid>/docker.sock.
+NODE_SOCKET=${STRATUM_NODE_DOCKER_SOCKET:-}
+MEMBERS=()
+SLOT_NAMES=()
 DRY_RUN=0
 UNDO_HOST=0
 DELETE_SLOT_DATA=0
+WITH_BRIDGES=0
+ROOT_KINDS=(auth cache member-skills)
 
 usage() {
     cat <<EOF
@@ -57,7 +75,10 @@ Commands:
   check       Report every item read-only, one PASS/FAIL line each; exit 1 if any fails.
   prepare     Items 1-6 and 8: check each, create only what is missing.
   add-slots   Item 7: make the project's workspace slots up to --slots in total.
-  undo        Reverse what prepare/add-slots recorded, in reverse order.
+  remove-slots  Remove only the named slots (--slot, repeatable) of --project, and their per-slot directories.
+  member-dirs   Make <memory dir>/<member hex> for each --member, for that member's stratum-memory.
+  host-addresses  Print every global-scope host address as a comma-separated CIDR list (read-only).
+  undo        Reverse what prepare/add-slots recorded, in reverse order. Bridges are kept unless --with-bridges.
 
 Options (environment variable in brackets):
   --tenant-user NAME        tenant daemon user [STRATUM_TENANT_USER]
@@ -77,10 +98,20 @@ Options (environment variable in brackets):
   --workspace-root PATH     directory for slot mount points and markers/ [STRATUM_WORKSPACE_ROOT]
   --slots N                 total slots the project should have (1-$MAX_SLOTS) [STRATUM_SLOTS]
   --usable-size SIZE        usable bytes per slot, e.g. 10GiB, 1024MiB [STRATUM_USABLE_SIZE]
-  --dry-run                 prepare, add-slots, undo: print what would be done
+  --auth-root PATH          per-slot credential directories <PATH>/<slot> [STRATUM_WORKSPACE_AUTH_ROOT]
+  --cache-root PATH         per-slot cache directories <PATH>/<slot> [STRATUM_WORKSPACE_CACHE_ROOT]
+  --member-skills-root PATH per-slot member skill stores <PATH>/<slot> [STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT]
+  --memory-dir PATH         shared memory directory holding <member hex>/ [STRATUM_WORKSPACE_MEMORY_DIR]
+  --memory-user NAME        user that runs each member's stratum-memory [STRATUM_MEMORY_USER]
+  --gateway-dir PATH        the model gateway's per-member directory; reported only [STRATUM_WORKSPACE_GATEWAY_DIR]
+  --member HEX              member key (64 hex digits): member-dirs, check (repeatable)
+  --slot NAME               remove-slots: a slot to remove, such as slot3 (repeatable)
+  --node-socket PATH        the node daemon's socket, undo --with-bridges [STRATUM_NODE_DOCKER_SOCKET]
+  --dry-run                 prepare, add-slots, remove-slots, member-dirs, undo: print what would be done
   --host                    undo: also reverse host-wide items (8, 5, 4, 3, 2, the bridge parent)
+  --with-bridges            undo: also remove the lease and runner bridge directories, unless a container mounts them
   --delete-slots-with-tenant-data
-                            undo: also delete slots that hold data or a marker (NOT reversible)
+                            undo, remove-slots: also delete slots that hold data or a marker (NOT reversible)
   -h, --help
 EOF
 }
@@ -92,7 +123,7 @@ need_val() { [[ $# -ge 2 && -n $2 ]] || die "option $1 needs a value"; }
 parse_args() {
     [[ $# -ge 1 ]] || { usage >&2; exit 2; }
     case $1 in
-        check|prepare|add-slots|undo) CMD=$1 ;;
+        check|prepare|add-slots|remove-slots|member-dirs|host-addresses|undo) CMD=$1 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown command '$1' (see --help)" ;;
     esac
@@ -116,8 +147,18 @@ parse_args() {
             --workspace-root) need_val "$@"; WS_ROOT=$2; shift 2 ;;
             --slots) need_val "$@"; SLOTS=$2; shift 2 ;;
             --usable-size) need_val "$@"; USABLE_SIZE_ARG=$2; shift 2 ;;
+            --auth-root) need_val "$@"; AUTH_ROOT=$2; shift 2 ;;
+            --cache-root) need_val "$@"; CACHE_ROOT=$2; shift 2 ;;
+            --member-skills-root) need_val "$@"; SKILLS_ROOT=$2; shift 2 ;;
+            --memory-dir) need_val "$@"; MEMORY_DIR=$2; shift 2 ;;
+            --memory-user) need_val "$@"; MEMORY_USER=$2; shift 2 ;;
+            --gateway-dir) need_val "$@"; GATEWAY_DIR=$2; shift 2 ;;
+            --member) need_val "$@"; MEMBERS+=("$2"); shift 2 ;;
+            --slot) need_val "$@"; SLOT_NAMES+=("$2"); shift 2 ;;
+            --node-socket) need_val "$@"; NODE_SOCKET=$2; shift 2 ;;
             --dry-run) DRY_RUN=1; shift ;;
             --host) UNDO_HOST=1; shift ;;
+            --with-bridges) WITH_BRIDGES=1; shift ;;
             --delete-slots-with-tenant-data) DELETE_SLOT_DATA=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "unknown option '$1' (see --help)" ;;
@@ -131,6 +172,10 @@ parse_args() {
 valid_user() { [[ $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
 valid_project() { [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; }
 valid_sha() { [[ $1 =~ ^[0-9a-f]{64}$ ]]; }
+valid_member() { [[ $1 =~ ^[0-9a-f]{64}$ ]]; }
+valid_slot() { [[ $1 =~ ^slot[0-9]{1,3}$ ]]; }
+# Equal, or one inside the other.
+overlaps() { [[ $1 == "$2" || $1 == "$2"/* || $2 == "$1"/* ]]; }
 
 # An absolute, canonical path (no symlinks, no '..', no trailing slash) with
 # only characters safe in the state file and in systemd unit paths.
@@ -177,12 +222,14 @@ validate_common() {
     local v
     local -A flag=([TENANT_HOME]=--tenant-home [BRIDGE_PARENT]=--bridge-parent [STATE_DIR]=--state-dir
         [SLOT_DIR]=--slot-dir [WS_ROOT]=--workspace-root [TENANT_SHELL]=--tenant-shell
-        [ROOTFUL_SOCKET]=--rootful-socket [EXTRAS]=--rootless-extras [SLIRP]=--slirp4netns)
+        [ROOTFUL_SOCKET]=--rootful-socket [EXTRAS]=--rootless-extras [SLIRP]=--slirp4netns
+        [AUTH_ROOT]=--auth-root [CACHE_ROOT]=--cache-root [SKILLS_ROOT]=--member-skills-root
+        [MEMORY_DIR]=--memory-dir [GATEWAY_DIR]=--gateway-dir [NODE_SOCKET]=--node-socket)
     # Directories the script creates or compares: canonical (no symlink in the path).
-    for v in TENANT_HOME BRIDGE_PARENT STATE_DIR SLOT_DIR WS_ROOT; do
+    for v in TENANT_HOME BRIDGE_PARENT STATE_DIR SLOT_DIR WS_ROOT AUTH_ROOT CACHE_ROOT SKILLS_ROOT MEMORY_DIR GATEWAY_DIR; do
         if [[ -n ${!v} ]]; then valid_path "${!v}" || die "invalid ${flag[$v]}: must be absolute and canonical (no symlinks, '..' or trailing '/')"; fi
     done
-    for v in TENANT_SHELL ROOTFUL_SOCKET EXTRAS SLIRP; do
+    for v in TENANT_SHELL ROOTFUL_SOCKET EXTRAS SLIRP NODE_SOCKET; do
         if [[ -n ${!v} ]]; then valid_abs "${!v}" || die "invalid ${flag[$v]}: must be an absolute path"; fi
     done
     for v in "${IMAGES[@]}"; do valid_abs "$v" || die "invalid image path '$v'"; done
@@ -207,9 +254,44 @@ validate_common() {
         [[ $SLOT_DIR != "$WS_ROOT" && $SLOT_DIR != "$WS_ROOT"/* && $WS_ROOT != "$SLOT_DIR"/* ]] ||
             die "--slot-dir and --workspace-root must be separate, neither inside the other"
     fi
-    if [[ $DRY_RUN == 1 && $CMD == check ]]; then die "--dry-run does not apply to check (it changes nothing)"; fi
+    # The per-slot roots hold <root>/<slot> directories the script makes and
+    # removes: none may equal, contain or lie inside another root, the slot
+    # directory, the workspace root (whose slot mount points are named alike),
+    # the bridge parent or the state directory.
+    local -a taken=() names=()
+    local r s
+    for v in AUTH_ROOT CACHE_ROOT SKILLS_ROOT; do
+        r=${!v}
+        [[ -n $r ]] || continue
+        for s in "${!taken[@]}"; do
+            if overlaps "$r" "${taken[$s]}"; then die "${flag[$v]} $r overlaps ${names[$s]} ${taken[$s]}; the per-slot roots must be separate"; fi
+        done
+        for s in SLOT_DIR WS_ROOT BRIDGE_PARENT STATE_DIR; do
+            if [[ -n ${!s} ]] && overlaps "$r" "${!s}"; then die "${flag[$v]} $r overlaps ${flag[$s]:-$s} ${!s}; the per-slot roots must be separate"; fi
+        done
+        taken+=("$r"); names+=("${flag[$v]}")
+    done
+    if [[ -n $MEMORY_USER ]]; then valid_user "$MEMORY_USER" || die "invalid --memory-user"; fi
+    for v in "${MEMBERS[@]}"; do valid_member "$v" || die "invalid --member '$v': 64 lower-case hex digits"; done
+    for v in "${SLOT_NAMES[@]}"; do valid_slot "$v" || die "invalid --slot '$v': a slot name such as slot0"; done
+    if [[ $DRY_RUN == 1 ]]; then
+        case $CMD in check|host-addresses) die "--dry-run does not apply to $CMD (it changes nothing)" ;; esac
+    fi
     if [[ $UNDO_HOST == 1 && $CMD != undo ]]; then die "--host applies only to undo"; fi
-    if [[ $DELETE_SLOT_DATA == 1 && $CMD != undo ]]; then die "--delete-slots-with-tenant-data applies only to undo"; fi
+    if [[ $WITH_BRIDGES == 1 && $CMD != undo ]]; then die "--with-bridges applies only to undo"; fi
+    if [[ $DELETE_SLOT_DATA == 1 && $CMD != undo && $CMD != remove-slots ]]; then die "--delete-slots-with-tenant-data applies only to undo and remove-slots"; fi
+    if [[ ${#SLOT_NAMES[@]} -gt 0 && $CMD != remove-slots ]]; then die "--slot applies only to remove-slots"; fi
+    if [[ ${#MEMBERS[@]} -gt 0 && $CMD != member-dirs && $CMD != check ]]; then die "--member applies only to member-dirs and check"; fi
+    if [[ -n $AUTH_ROOT$CACHE_ROOT$SKILLS_ROOT ]]; then
+        case $CMD in check|add-slots|remove-slots|undo) ;; *) die "--auth-root, --cache-root and --member-skills-root apply only to check, add-slots, remove-slots and undo" ;; esac
+    fi
+    if [[ -n $MEMORY_DIR$GATEWAY_DIR$MEMORY_USER ]]; then
+        case $CMD in check|member-dirs) ;; *) die "--memory-dir, --memory-user and --gateway-dir apply only to check and member-dirs" ;; esac
+    fi
+    if [[ $WITH_BRIDGES == 1 ]]; then
+        [[ -n $TENANT_USER && -n $NODE_USER ]] ||
+            die "--with-bridges needs --tenant-user and --node-user: it lists the containers of both daemons first, and removes nothing if either cannot be listed"
+    fi
 }
 
 need_cmds() {
@@ -240,6 +322,12 @@ run() {
 
 STATE_FILE=''
 
+# Small seams the tests replace (deploy/host/tests/stratum-host-test.sh).
+need_root() { [[ $EUID -eq 0 ]] || die "$CMD must run as root"; }
+root_owned() { [[ $(stat -c %u -- "$1") == 0 ]]; }
+# "<uid>:<gid> <octal mode>" of a path.
+dir_facts() { stat -c '%u:%g %a' -- "$1"; }
+
 state_init_rw() {
     [[ -n $STATE_DIR ]] || die "$CMD needs --state-dir"
     local parent
@@ -260,14 +348,13 @@ state_init_rw() {
 state_dir_safe() {
     [[ -e $STATE_DIR ]] || return 0
     [[ ! -L $STATE_DIR && -d $STATE_DIR ]] || die "--state-dir is not a plain directory"
-    local owner mode
-    owner=$(stat -c %u -- "$STATE_DIR")
+    local mode
     mode=$(stat -c %a -- "$STATE_DIR")
-    [[ $owner == 0 ]] || die "--state-dir is not owned by root"
+    root_owned "$STATE_DIR" || die "--state-dir is not owned by root"
     (((8#$mode & 8#022) == 0)) || die "--state-dir is writable by group or others"
     if [[ -e $STATE_DIR/$STATE_NAME ]]; then
         [[ ! -L $STATE_DIR/$STATE_NAME && -f $STATE_DIR/$STATE_NAME ]] || die "state file is not a regular file"
-        [[ $(stat -c %u -- "$STATE_DIR/$STATE_NAME") == 0 ]] || die "state file is not owned by root"
+        root_owned "$STATE_DIR/$STATE_NAME" || die "state file is not owned by root"
     fi
 }
 
@@ -789,6 +876,230 @@ check_ws_dirs() {
 }
 
 # ---------------------------------------------------------------------------
+# Item 7, per-slot directories: <root>/<slot> under --auth-root, --cache-root
+# and --member-skills-root. The runner mounts each into its slot's worker and
+# refuses the slot while one is missing (a wipe also empties it).
+
+root_of() { # KIND -> that root's path, or nothing
+    case $1 in
+        auth) printf '%s' "$AUTH_ROOT" ;;
+        cache) printf '%s' "$CACHE_ROOT" ;;
+        member-skills) printf '%s' "$SKILLS_ROOT" ;;
+    esac
+}
+
+# Slot names that should have per-slot directories: the slots present, and in
+# a dry run the ones it would create.
+DRY_NEW_SLOTS=()
+slot_names_for_dirs() {
+    local n
+    { existing_slots; for n in "${DRY_NEW_SLOTS[@]}"; do printf '%s\n' "$n"; done; } | sort -uV
+}
+
+SD_MSG=''
+check_slot_root() { # KIND ROOT -> 0 if usable; SD_MSG says why not
+    local r=$2
+    if [[ -L $r ]]; then SD_MSG="$r is a symlink"; return 1; fi
+    if [[ ! -d $r ]]; then SD_MSG="$r does not exist (add-slots makes it)"; return 1; fi
+    if [[ $(dir_facts "$r") != "0:0 755" ]]; then
+        SD_MSG="$r is $(dir_facts "$r"), must be 0:0 755 (root's, so a member can never replace it)"
+        return 1
+    fi
+    return 0
+}
+
+check_slot_dir() { # KIND ROOT SLOT -> 0 if as add-slots makes it; SD_MSG says why not
+    local p=$2/$3
+    if [[ -L $p ]]; then SD_MSG="$p is a symlink"; return 1; fi
+    if [[ ! -d $p ]]; then SD_MSG="$p does not exist (add-slots makes it; the runner refuses the slot until it exists)"; return 1; fi
+    if [[ $(dir_facts "$p") != "$TMU:$TMG 700" ]]; then
+        SD_MSG="$p is $(dir_facts "$p"), expected $TMU:$TMG 700 (the tenant-mapped workspace user)"
+        return 1
+    fi
+    SD_MSG="$p, $TMU:$TMG 0700"
+    return 0
+}
+
+# check: one PASS/FAIL line per slot per root; SLOTDIR_FAILS counts the FAILs.
+SLOTDIR_FAILS=0
+check_slot_dirs() {
+    local k r n names
+    SLOTDIR_FAILS=0
+    names=$(existing_slots)
+    for k in "${ROOT_KINDS[@]}"; do
+        r=$(root_of "$k")
+        [[ -n $r ]] || continue
+        if ! check_slot_root "$k" "$r"; then
+            if [[ -z $names ]]; then
+                printf 'FAIL  item 7 slot %s root: %s\n' "$k" "$SD_MSG"; SLOTDIR_FAILS=$((SLOTDIR_FAILS + 1))
+            fi
+            for n in $names; do
+                printf 'FAIL  item 7 slot %s directory %s: %s\n' "$k" "$n" "$SD_MSG"; SLOTDIR_FAILS=$((SLOTDIR_FAILS + 1))
+            done
+            continue
+        fi
+        [[ -n $names ]] || printf 'PASS  item 7 slot %s root: %s, 0:0 755 (no slot yet)\n' "$k" "$r"
+        for n in $names; do
+            if check_slot_dir "$k" "$r" "$n"; then printf 'PASS  item 7 slot %s directory %s: %s\n' "$k" "$n" "$SD_MSG"
+            else printf 'FAIL  item 7 slot %s directory %s: %s\n' "$k" "$n" "$SD_MSG"; SLOTDIR_FAILS=$((SLOTDIR_FAILS + 1)); fi
+        done
+    done
+}
+
+# add-slots: the roots first (a root that is wrong stops the run before any
+# slot is made), then each slot's directories.
+ensure_slot_roots() {
+    local k r
+    for k in "${ROOT_KINDS[@]}"; do
+        r=$(root_of "$k")
+        [[ -n $r ]] || continue
+        if [[ ! -e $r && ! -L $r ]]; then
+            make_root_dir 7 "workspace slots" "$r" 0755 "$PROJECT" "$k-root"
+            note_created 7 "workspace slots" "$(verb create created) the $k root $r (root-owned, 0755)"
+        fi
+        if [[ $DRY_RUN == 0 || -e $r || -L $r ]]; then
+            check_slot_root "$k" "$r" || stop 7 "workspace slots" "$SD_MSG (existing directories are not changed)"
+        fi
+    done
+}
+
+ensure_slot_dirs() {
+    local k r n p
+    for k in "${ROOT_KINDS[@]}"; do
+        r=$(root_of "$k")
+        [[ -n $r ]] || continue
+        for n in $(slot_names_for_dirs); do
+            p=$r/$n
+            if [[ -e $p || -L $p ]]; then
+                check_slot_dir "$k" "$r" "$n" || stop 7 "workspace slots" "$SD_MSG (existing directories are not changed)"
+                item_line 7 "workspace slots" "already present: $k directory $SD_MSG"
+                continue
+            fi
+            # A directory that already existed is never recorded: undo removes only what this script made.
+            run install -d -o "$TMU" -g "$TMG" -m 0700 -- "$p" || stop 7 "workspace slots" "cannot create $p"
+            state_add "dir $PROJECT slot-$k $p"
+            note_created 7 "workspace slots" "$(verb create created) $k directory $p ($TMU:$TMG, 0700)"
+        done
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Item 9: member directories. <memory dir>/<member hex> is made by the member's
+# own stratum-memory (create_dir_all) when it starts; the runner mounts it into
+# the member's workspace and refuses the workspace while it is missing, and it
+# cannot make it (it has no mount of the memory directory). Made here, it is
+# owned by the memory server's user and traversable by the workspace user.
+
+U9_MSG=''
+member_dir_ok() { # MEMBER -> 0 if as member-dirs makes it; U9_MSG says what is wrong
+    local p=$MEMORY_DIR/$1 want uid
+    if [[ -L $p ]]; then U9_MSG="$p is a symlink"; return 1; fi
+    if [[ ! -d $p ]]; then U9_MSG="$p does not exist (member-dirs makes it)"; return 1; fi
+    want="$TMG 750"
+    uid=''
+    if [[ -n $MEMORY_USER ]]; then uid=$(id -u -- "$MEMORY_USER" 2>/dev/null) || { U9_MSG="memory user $MEMORY_USER does not exist"; return 1; }; fi
+    local facts owner
+    facts=$(dir_facts "$p")
+    owner=${facts%%:*}
+    if [[ -n $uid && $owner != "$uid" ]] || [[ -z $uid && $owner == 0 ]]; then
+        U9_MSG="$p is owned by uid $owner, not the memory server's user${MEMORY_USER:+ $MEMORY_USER}"
+        return 1
+    fi
+    if [[ ${facts#*:} != "$want" ]]; then
+        U9_MSG="$p is group:mode ${facts#*:}, expected $want (the tenant-mapped group, so the workspace user can traverse)"
+        return 1
+    fi
+    U9_MSG="$p, owner uid $owner, group $TMG, 0750"
+    return 0
+}
+
+# member-dirs: make each, never change one that exists.
+do_member_dirs() {
+    need_root
+    need_cmds getent id stat install realpath
+    req --tenant-user "$TENANT_USER"; req --memory-dir "$MEMORY_DIR"; req --memory-user "$MEMORY_USER"
+    [[ ${#MEMBERS[@]} -gt 0 ]] || die "member-dirs needs at least one --member"
+    load_tenant || die "tenant daemon user $TENANT_USER does not exist; run prepare first"
+    subid_files_only || die "nsswitch.conf names a subid source other than files"
+    load_subids
+    [[ -n $TMG ]] || die "the tenant daemon user has no single subordinate range; run prepare first"
+    getent passwd "$MEMORY_USER" >/dev/null || die "memory user $MEMORY_USER does not exist"
+    [[ -d $MEMORY_DIR && ! -L $MEMORY_DIR ]] || die "--memory-dir $MEMORY_DIR does not exist or is a symlink; make it first (it must be traversable by the tenant-mapped workspace user)"
+    # install -d follows a final symlink and, as root, chowns its target: the
+    # parent must not be somewhere the memory user (or anyone but root) can write.
+    local facts
+    facts=$(dir_facts "$MEMORY_DIR") || die "cannot stat --memory-dir $MEMORY_DIR"
+    [[ ${facts%% *} == 0:* && $(( 8#${facts##* } & 8#022 )) -eq 0 ]] ||
+        die "--memory-dir $MEMORY_DIR must be owned by root and not writable by group or others (now ${facts}); the memory user makes nothing in it until member-dirs has"
+    [[ $DRY_RUN == 1 ]] && out "DRY RUN: nothing will be changed."
+    local m p uid
+    uid=$(id -u -- "$MEMORY_USER")
+    for m in "${MEMBERS[@]}"; do
+        p=$MEMORY_DIR/$m
+        if [[ -e $p || -L $p ]]; then
+            member_dir_ok "$m" || stop 9 "member directories" "$U9_MSG (an existing directory is not changed)"
+            item_line 9 "member directories" "already present: $U9_MSG"
+        else
+            # Nothing is recorded for undo: the directory holds a member's data and goes with their purge.
+            run install -d -o "$uid" -g "$TMG" -m 0750 -- "$p" || stop 9 "member directories" "cannot create $p"
+            note_created 9 "member directories" "$(verb create created) $p (owner $MEMORY_USER, group $TMG, 0750)"
+        fi
+        if [[ -n $GATEWAY_DIR ]]; then
+            # stratum-gateway makes its own member directory; this only reports.
+            if [[ -d $GATEWAY_DIR/$m ]]; then item_line 9 "member directories" "gateway directory present: $GATEWAY_DIR/$m"
+            else item_line 9 "member directories" "gateway directory not present yet: $GATEWAY_DIR/$m (stratum-gateway makes it)"; fi
+        fi
+    done
+    if [[ $DRY_RUN == 1 ]]; then out "member-dirs (dry run): the directories marked 'would' would be created."
+    else
+        out "member-dirs: done. Start each member's stratum-memory next (docs/memory-grants.md); until then their workspace attaches with memory unavailable."
+        out "These directories are not recorded for undo: remove one with that member's purge."
+    fi
+}
+
+# check --memory-dir D --member HEX ...: one line per member; MEMBERDIR_FAILS counts the FAILs.
+MEMBERDIR_FAILS=0
+check_member_dirs() {
+    local m
+    MEMBERDIR_FAILS=0
+    for m in "${MEMBERS[@]}"; do
+        if member_dir_ok "$m"; then printf 'PASS  item 9 member directory %s: %s\n' "$m" "$U9_MSG"
+        else printf 'FAIL  item 9 member directory %s: %s\n' "$m" "$U9_MSG"; MEMBERDIR_FAILS=$((MEMBERDIR_FAILS + 1)); fi
+        if [[ -n $GATEWAY_DIR ]]; then
+            if [[ -d $GATEWAY_DIR/$m ]]; then detail "gateway directory present: $GATEWAY_DIR/$m"
+            else detail "gateway directory not present: $GATEWAY_DIR/$m (stratum-gateway makes it)"; fi
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# host-addresses: every global-scope address of this host as a comma-separated
+# CIDR list (IPv4 /32, IPv6 /128), the value of STRATUM_EGRESS_HOST_ADDRESSES.
+# Read-only. The same computation is in stratum-instance.
+
+host_addresses() {
+    local lines list
+    lines=$(ip -o addr show) || return 1
+    list=$(awk '
+        {
+            fam = ""; addr = ""; glob = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "inet" || $i == "inet6") { fam = $i; addr = $(i + 1) }
+                if ($i == "scope" && $(i + 1) == "global") glob = 1
+            }
+            sub(/\/.*$/, "", addr)
+            if (glob && addr ~ /^[0-9A-Fa-f:.]+$/) print addr (fam == "inet" ? "/32" : "/128")
+        }' <<<"$lines" | sort -u | paste -sd ',' -) || return 1
+    [[ -n $list ]] || return 1
+    printf '%s\n' "$list"
+}
+
+do_host_addresses() {
+    need_cmds ip awk sort paste
+    host_addresses || die "no global-scope host address found ('ip -o addr show' listed none); set STRATUM_EGRESS_HOST_ADDRESSES by hand"
+}
+
+# ---------------------------------------------------------------------------
 # check
 
 do_check() {
@@ -864,6 +1175,23 @@ do_check() {
         if ((bad)); then fail 7 "workspace slots" "$U7_MSG; $count slot(s), at least one unhealthy"
         elif [[ -n $SLOTS ]] && ((count < SLOTS)); then fail 7 "workspace slots" "$U7_MSG; $count slot(s), $SLOTS requested"
         else pass 7 "workspace slots" "$U7_MSG; $count healthy slot(s)"; fi
+        # The per-slot directories: one line per slot per root.
+        if [[ -n $AUTH_ROOT$CACHE_ROOT$SKILLS_ROOT ]]; then
+            check_slot_dirs
+            fails=$((fails + SLOTDIR_FAILS))
+        fi
+    fi
+
+    # 9
+    if [[ ${#MEMBERS[@]} -gt 0 ]]; then
+        if [[ -z $MEMORY_DIR ]]; then fail 9 "member directories" "--member needs --memory-dir"
+        elif [[ -z $TMG ]]; then fail 9 "member directories" "not checked: the tenant-mapped group is unknown (item 3 failed)"
+        else
+            check_member_dirs
+            fails=$((fails + MEMBERDIR_FAILS))
+        fi
+    elif [[ -n $MEMORY_DIR ]]; then
+        out "SKIP  item 9 member directories: no --member given (the script cannot list members; name them)"
     fi
 
     # 8
@@ -1216,7 +1544,7 @@ prep_item8() {
 }
 
 do_prepare() {
-    [[ $EUID -eq 0 ]] || die "prepare must run as root"
+    need_root
     need_cmds getent awk sed stat findmnt runuser systemctl loginctl useradd usermod getfacl setfacl \
         install sha256sum tar comm tac realpath mktemp seq
     req --tenant-user "$TENANT_USER"; req --node-user "$NODE_USER"
@@ -1282,6 +1610,7 @@ create_slot() { # NAME
         detail "would create $n: fallocate $img, mkfs.ext4 -m 0, measure f_bavail x f_frsize, enlarge up to $SLOT_ATTEMPTS times to reach $USABLE usable bytes"
         detail "would mount it at $mnt via $UNIT_DIR/$unit (Before= and WantedBy= user@$TU.service), root $TMU:$TMG 0700"
         CHANGED=1
+        DRY_NEW_SLOTS+=("$n")
         return 0
     fi
     mkdir -m 0755 -- "$mnt" || stop 7 "workspace slots" "cannot create $mnt"
@@ -1332,7 +1661,7 @@ create_slot() { # NAME
 }
 
 do_add_slots() {
-    [[ $EUID -eq 0 ]] || die "add-slots must run as root"
+    need_root
     need_cmds getent awk sed stat findmnt losetup runuser systemctl systemd-escape fallocate mkfs.ext4 mount umount \
         lsattr chattr install tac realpath mktemp sort
     req --tenant-user "$TENANT_USER"; req --project "$PROJECT"; req --state-dir "$STATE_DIR"
@@ -1365,6 +1694,7 @@ do_add_slots() {
     if [[ $DRY_RUN == 0 ]] || [[ -e $SLOT_DIR && -e $WS_ROOT && -e $WS_ROOT/markers ]]; then
         check_ws_dirs || stop 7 "workspace slots" "$U7_MSG (existing directories are not changed)"
     fi
+    ensure_slot_roots
 
     names=$(existing_slots)
     count=0
@@ -1375,6 +1705,7 @@ do_add_slots() {
     done
     if ((count >= SLOTS)); then
         ((count > SLOTS)) && out "note: $count slots exist, more than the $SLOTS requested; none is removed."
+        ensure_slot_dirs
         if ((CHANGED == 0)); then out "add-slots: nothing to do; $count slot(s) present. Nothing was changed."; fi
         slots_next_steps
         return 0
@@ -1389,6 +1720,7 @@ do_add_slots() {
         fi
         i=$((i + 1))
     done
+    ensure_slot_dirs
     if [[ $DRY_RUN == 1 ]]; then out "add-slots (dry run): the slots above marked 'would' would be created."
     else
         out "add-slots: done; $count slot(s) present. Members are told the usable size, never the file size."
@@ -1405,6 +1737,9 @@ slots_next_steps() {
     out "next, in the tenant project's env file (deploy/tenant-compose.workspace.yml reads it):"
     detail "STRATUM_WORKSPACE_ROOT=$WS_ROOT"
     detail "STRATUM_SLOTS=$list"
+    [[ -z $AUTH_ROOT ]] || detail "STRATUM_WORKSPACE_AUTH_ROOT=$AUTH_ROOT"
+    [[ -z $CACHE_ROOT ]] || detail "STRATUM_WORKSPACE_CACHE_ROOT=$CACHE_ROOT"
+    [[ -z $SKILLS_ROOT ]] || detail "STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT=$SKILLS_ROOT"
     out "then restart the tenant project with the workspace override (as the tenant daemon user):"
     detail "docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.workspace.yml --env-file <tenant env file> up -d"
     out "the node's limits.workspace_bytes_per_tenant must be $USABLE, the --usable-size given here: a slot below it is never reserved."
@@ -1417,7 +1752,7 @@ UNDO_FAILED=0
 undo_line() { item_line "$1" "$2" "$3"; }
 undo_fail() { item_line "$1" "$2" "FAILED: $3"; UNDO_FAILED=1; }
 
-expected_dir() { # SCOPE KIND -> the path this record must have, from the arguments
+expected_dir() { # SCOPE KIND [PATH] -> the path this record must have, from the arguments
     case $2 in
         bridge-parent) printf '%s\n' "$BRIDGE_PARENT" ;;
         project-dir) [[ -n $BRIDGE_PARENT ]] && project_dir ;;
@@ -1428,6 +1763,14 @@ expected_dir() { # SCOPE KIND -> the path this record must have, from the argume
         markers) [[ -n $WS_ROOT ]] && printf '%s/markers\n' "$WS_ROOT" ;;
         tenant-bin) [[ -n $TH ]] && printf '%s/bin\n' "$TH" ;;
         wants) [[ -n $TU ]] && printf '%s/user@%s.service.wants\n' "$UNIT_DIR" "$TU" ;;
+        auth-root) [[ -n $AUTH_ROOT ]] && printf '%s\n' "$AUTH_ROOT" ;;
+        cache-root) [[ -n $CACHE_ROOT ]] && printf '%s\n' "$CACHE_ROOT" ;;
+        member-skills-root) [[ -n $SKILLS_ROOT ]] && printf '%s\n' "$SKILLS_ROOT" ;;
+        # <root>/<slot>: the root comes from the arguments, the slot name from the record.
+        slot-auth|slot-cache|slot-member-skills)
+            local r
+            r=$(root_of "${2#slot-}")
+            [[ -n $r && -n ${3:-} && $(dirname -- "$3") == "$r" ]] && valid_slot "$(basename -- "$3")" && printf '%s\n' "$3" ;;
         *) return 1 ;;
     esac
 }
@@ -1438,7 +1781,7 @@ expected_dir() { # SCOPE KIND -> the path this record must have, from the argume
 # else is there: a marker names an owner whose data may still exist, and is
 # removed only with its slot (undo_slot).
 clear_runner_scratch() { # ITEM NAME MARKERS_DIR
-    local item=$1 name=$2 m=$3 reports=$3/reports
+    local item=$1 name=$2 m=$3 reports=$3/reports f
     [[ -z $(find "$m" -mindepth 1 -maxdepth 1 ! -name reports ! -name '.tmp-*' -print -quit) ]] || return 0
     if [[ -e $reports || -L $reports ]]; then
         [[ -d $reports && ! -L $reports ]] || return 0
@@ -1446,18 +1789,37 @@ clear_runner_scratch() { # ITEM NAME MARKERS_DIR
     fi
     [[ -n $(find "$m" -mindepth 1 -maxdepth 1 -print -quit) ]] || return 0
     if [[ -d $reports ]]; then
+        if [[ $DRY_RUN == 1 ]]; then
+            while IFS= read -r -d '' f; do PLANNED_FILES+=("$f"); done < <(find "$reports" -mindepth 1 -maxdepth 1 -name '*.json' ! -type d -print0)
+            PLANNED_FILES+=("$reports")
+        fi
         run find "$reports" -mindepth 1 -maxdepth 1 -name '*.json' ! -type d -delete ||
             { undo_fail "$item" "$name" "cannot clear $reports"; return 0; }
         run rmdir -- "$reports" || { undo_fail "$item" "$name" "rmdir $reports failed"; return 0; }
+    fi
+    if [[ $DRY_RUN == 1 ]]; then
+        while IFS= read -r -d '' f; do PLANNED_FILES+=("$f"); done < <(find "$m" -mindepth 1 -maxdepth 1 -name '.tmp-*' ! -type d -print0)
     fi
     run find "$m" -mindepth 1 -maxdepth 1 -name '.tmp-*' ! -type d -delete ||
         { undo_fail "$item" "$name" "cannot clear $m"; return 0; }
     undo_line "$item" "$name" "$(verb clear cleared) the runner's scratch in $m (report files and unfinished marker writes; no marker)"
 }
 
+# 0 if PATH holds anything a dry run has not already planned to remove, so
+# that a dry run counts a directory as empty once its planned removals are done.
+has_other_children() { # PATH
+    local c d planned
+    while IFS= read -r -d '' c; do
+        planned=0
+        for d in "${WOULD_REMOVE[@]}" "${PLANNED_FILES[@]}"; do [[ $d == "$c" ]] && planned=1; done
+        ((planned)) || return 0
+    done < <(find "$1" -mindepth 1 -maxdepth 1 -print0)
+    return 1
+}
+
 undo_dir_record() { # ITEM NAME SCOPE KIND PATH
     local item=$1 name=$2 scope=$3 kind=$4 p=$5 want
-    want=$(expected_dir "$scope" "$kind" || true)
+    want=$(expected_dir "$scope" "$kind" "$p" || true)
     if [[ -z $want || $want != "$p" ]]; then
         undo_fail "$item" "$name" "recorded $kind $p does not match the arguments given (${want:-none}); left in place"
         return 0
@@ -1465,20 +1827,35 @@ undo_dir_record() { # ITEM NAME SCOPE KIND PATH
     if [[ ! -e $p ]]; then state_del "dir $scope $kind $p"; undo_line "$item" "$name" "already gone: $p"; return 0; fi
     [[ -d $p && ! -L $p ]] || { undo_fail "$item" "$name" "$p is not a directory; left in place"; return 0; }
     if [[ $kind == markers ]]; then clear_runner_scratch "$item" "$name" "$p"; fi
-    if [[ -n $(find "$p" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+    if has_other_children "$p"; then
+        if [[ $kind == slot-auth || $kind == slot-cache || $kind == slot-member-skills ]]; then
+            # Member data (credentials, cache, skills): never deleted here, with or without --delete-slots-with-tenant-data.
+            # Fails in a dry run too, so the dry run exits as the real run will.
+            undo_fail "$item" "$name" "$p holds a member's files; left in place. Wipe the slot first (stratum member wipe-workspace): this script never deletes their contents"
+            return 0
+        fi
         if [[ $DRY_RUN == 1 ]]; then
             undo_line "$item" "$name" "would remove $p if the steps above leave it empty (it is not empty now)"
+            WOULD_REMOVE_IF+=("$p")
             return 0
         fi
         undo_fail "$item" "$name" "$p is not empty; left in place (its contents were not made by this script)"
         return 0
     fi
     run rmdir -- "$p" || { undo_fail "$item" "$name" "rmdir $p failed"; return 0; }
+    if [[ $DRY_RUN == 1 ]]; then WOULD_REMOVE+=("$p"); fi
     state_del "dir $scope $kind $p"
     undo_line "$item" "$name" "$(verb remove removed) $p"
 }
 
 verb() { if [[ $DRY_RUN == 1 ]]; then printf 'would %s' "$1"; else printf '%s' "$2"; fi; }
+
+# Names of the slots this run removed (or, in a dry run, would remove): their
+# per-slot directories go with them.
+REMOVED_SLOTS=()
+# Dry run: files (images, markers) it would delete, so that a directory they
+# leave empty is counted as emptied.
+PLANNED_FILES=()
 
 undo_slot() { # SCOPE NAME IMG MNT UNIT
     local scope=$1 n=$2 img=$3 mnt=$4 unit=$5 rec="slot $1 $2 $3 $4 $5"
@@ -1505,43 +1882,174 @@ undo_slot() { # SCOPE NAME IMG MNT UNIT
     if findmnt -n --mountpoint "$mnt" >/dev/null 2>&1; then
         run umount -- "$mnt" || { undo_fail 7 "workspace slots" "$n: cannot unmount $mnt"; return 0; }
     fi
-    if [[ -e $WS_ROOT/markers/$n ]]; then run rm -f -- "$WS_ROOT/markers/$n"; fi
-    if [[ -f $img ]]; then run rm -f -- "$img"; fi
-    if [[ -d $mnt ]]; then run rmdir -- "$mnt" || { undo_fail 7 "workspace slots" "$n: $mnt not empty after unmount"; return 0; }; fi
+    if [[ -e $WS_ROOT/markers/$n ]]; then
+        run rm -f -- "$WS_ROOT/markers/$n"
+        if [[ $DRY_RUN == 1 ]]; then PLANNED_FILES+=("$WS_ROOT/markers/$n"); fi
+    fi
+    if [[ -f $img ]]; then
+        run rm -f -- "$img"
+        if [[ $DRY_RUN == 1 ]]; then PLANNED_FILES+=("$img"); fi
+    fi
+    if [[ -d $mnt ]]; then
+        run rmdir -- "$mnt" || { undo_fail 7 "workspace slots" "$n: $mnt not empty after unmount"; return 0; }
+        if [[ $DRY_RUN == 1 ]]; then WOULD_REMOVE+=("$mnt"); fi
+    fi
     state_del "$rec"
     state_del "dir $scope mountpoint $mnt"
+    REMOVED_SLOTS+=("$n")
     undo_line 7 "workspace slots" "$(verb remove removed) $n (unit, image, mount point); its space is released"
 }
 
+WOULD_REMOVE=()
+WOULD_REMOVE_IF=()
+# A dry run ends with one line listing the directories it would remove, so
+# the list is not lost in a long output (alpha.20 finding).
+dry_summary() {
+    [[ $DRY_RUN == 1 ]] || return 0
+    out "would remove directories: ${WOULD_REMOVE[*]:-none}"
+    if ((${#WOULD_REMOVE_IF[@]})); then out "would also remove, if the steps above leave them empty: ${WOULD_REMOVE_IF[*]}"; fi
+}
+
+slot_recorded() { # SCOPE NAME -> 0 if the state file still records that slot
+    [[ -f $STATE_FILE ]] || return 1
+    awk -v s="$1" -v n="$2" '$1 == "slot" && $2 == s && $3 == n {f = 1} END {exit !f}' "$STATE_FILE"
+}
+
+# The per-slot directories of slots that are gone, or in this run were (or in
+# a dry run would be) removed. NAME... limits it to those slots. Only ever an
+# rmdir of an empty directory (undo_dir_record).
+undo_slot_dirs() { # [NAME...]
+    local scope kind p n only=" $* "
+    while read -r _ scope kind p; do
+        [[ $scope == "$PROJECT" ]] || continue
+        case $kind in slot-auth|slot-cache|slot-member-skills) ;; *) continue ;; esac
+        n=$(basename -- "$p")
+        [[ $# -eq 0 || $only == *" $n "* ]] || continue
+        # Only a slot this run removed, or one that is already gone (no image,
+        # no mount point), gives up its directories. A live slot that the
+        # state file does not record (hand-made, adopted) keeps them.
+        if [[ " ${REMOVED_SLOTS[*]:-} " != *" $n "* ]]; then
+            if slot_recorded "$scope" "$n" || [[ -e $(slot_image "$n") || -L $(slot_image "$n") || -e $(slot_mount "$n") || -L $(slot_mount "$n") ]]; then continue; fi
+        fi
+        undo_dir_record 7 "workspace slots" "$scope" "$kind" "$p"
+    done < <(state_records dir)
+}
+
+# ---------------------------------------------------------------------------
+# Bridge directories in service. The lease bridge is mounted by the node's
+# proxy (node daemon) and by the runner (tenant daemon); the runner bridge by
+# the node and the runner. Removing one under a running container leaves the
+# container on a deleted inode, so `undo` removes bridges only with
+# --with-bridges, and then only when no container on any daemon mounts them.
+
+MOUNTS_LOADED=0
+MOUNTS_FAIL=''
+MOUNT_SOURCES=()   # "<daemon> <host path>", one per mount of every container
+
+# One function per daemon, so that a test can replace them.
+daemon_tenant() { tdocker "$@"; }
+daemon_node() {
+    local sock=${NODE_SOCKET:-/run/user/${NU:-unknown}/docker.sock}
+    [[ -n $DOCKER_CLI ]] || { echo "no docker CLI found" >&2; return 1; }
+    [[ -n $NU ]] || { echo "node daemon user $NODE_USER does not exist" >&2; return 1; }
+    [[ -S $sock && ! -L $sock ]] || { echo "node daemon socket $sock is missing" >&2; return 1; }
+    as_node env DOCKER_HOST="unix://$sock" "$DOCKER_CLI" "$@"
+}
+# Read-only listing only (ps, inspect): the script changes nothing on this daemon.
+daemon_rootful() { "$DOCKER_CLI" -H "unix://$ROOTFUL_SOCKET" "$@"; }
+
+list_daemon_mounts() { # LABEL FUNCTION
+    local label=$1 fn=$2 ids srcs line
+    local -a idl=()
+    if ! ids=$("$fn" ps -aq 2>/dev/null); then
+        MOUNTS_FAIL+="${MOUNTS_FAIL:+; }the $label daemon's containers cannot be listed"
+        return 0
+    fi
+    [[ -n $ids ]] || return 0
+    mapfile -t idl <<<"$ids"
+    if ! srcs=$("$fn" inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "${idl[@]}" 2>/dev/null); then
+        MOUNTS_FAIL+="${MOUNTS_FAIL:+; }the $label daemon's containers cannot be inspected"
+        return 0
+    fi
+    while IFS= read -r line; do
+        [[ -z $line ]] || MOUNT_SOURCES+=("$label $line")
+    done <<<"$srcs"
+}
+
+# Fail closed: a daemon that cannot be listed leaves MOUNTS_FAIL set, and then
+# no bridge is removed.
+load_mounts() {
+    [[ $MOUNTS_LOADED == 1 ]] && return 0
+    MOUNTS_LOADED=1
+    list_daemon_mounts tenant daemon_tenant
+    list_daemon_mounts node daemon_node
+    if [[ -S $ROOTFUL_SOCKET ]]; then list_daemon_mounts rootful daemon_rootful; fi
+    return 0
+}
+
+# Prints "<daemon> <source>" and returns 0 when a container mounts PATH, below
+# it, or a directory above it; 1 when none does.
+bridge_blocker() { # PATH
+    local p=$1 e src
+    for e in "${MOUNT_SOURCES[@]}"; do
+        src=${e#* }
+        if [[ $src == "$p" || $src == "$p"/* || $p == "$src"/* ]]; then printf '%s\n' "$e"; return 0; fi
+    done
+    return 1
+}
+
+undo_bridge_record() { # SCOPE KIND PATH
+    local scope=$1 kind=$2 p=$3 hit
+    if [[ $WITH_BRIDGES != 1 ]]; then
+        # Kept by design, not a failure: the node may be in service.
+        if [[ -e $p || -L $p ]]; then undo_line 6 "bridge directories" "kept (in service): $p; pass --with-bridges to remove"
+        else undo_line 6 "bridge directories" "kept: $p is not present; its record stays, pass --with-bridges to clear it"; fi
+        return 0
+    fi
+    load_mounts
+    if [[ -n $MOUNTS_FAIL ]]; then
+        undo_fail 6 "bridge directories" "$p left in place: $MOUNTS_FAIL, so a container may still mount it"
+        return 0
+    fi
+    if hit=$(bridge_blocker "$p"); then
+        undo_fail 6 "bridge directories" "$p left in place: a container on the ${hit%% *} daemon mounts ${hit#* }"
+        return 0
+    fi
+    undo_dir_record 6 "bridge directories" "$scope" "$kind" "$p"
+}
+
 do_undo() {
-    [[ $EUID -eq 0 ]] || die "undo must run as root"
+    need_root
     need_cmds awk sed stat findmnt losetup runuser systemctl systemd-escape loginctl userdel usermod tac realpath mktemp find
     req --state-dir "$STATE_DIR"
     [[ -n $PROJECT || $UNDO_HOST == 1 ]] || die "undo needs --project, --host or both"
     state_dir_safe
     STATE_FILE=$STATE_DIR/$STATE_NAME
-    [[ -f $STATE_FILE ]] || { out "undo: no state file at $STATE_FILE; nothing was recorded, nothing to undo."; return 0; }
+    [[ -f $STATE_FILE ]] || { out "undo: no state file at $STATE_FILE; nothing was recorded, nothing to undo."; dry_summary; return 0; }
     DOCKER_CLI=$(command -v docker || true)
     if [[ -n $TENANT_USER ]]; then load_tenant || true; load_subids; fi
+    if [[ $WITH_BRIDGES == 1 ]]; then load_node || true; fi
     [[ $DRY_RUN == 1 ]] && out "DRY RUN: nothing will be changed."
 
     local scope kind p rec n img mnt unit u start id f any
-    # Project scope: item 7 then item 6.
+    # Project scope: item 7 then item 6. The bridges are kept unless --with-bridges.
     if [[ -n $PROJECT ]]; then
         while read -r _ scope n img mnt unit; do
             [[ $scope == "$PROJECT" ]] || continue
             undo_slot "$scope" "$n" "$img" "$mnt" "$unit"
         done < <(state_records slot)
+        undo_slot_dirs
         while read -r _ scope kind p; do
             [[ $scope == "$PROJECT" ]] || continue
             case $kind in
-                markers|workspace-root|slot-dir) undo_dir_record 7 "workspace slots" "$scope" "$kind" "$p" ;;
+                markers|workspace-root|slot-dir|auth-root|cache-root|member-skills-root)
+                    undo_dir_record 7 "workspace slots" "$scope" "$kind" "$p" ;;
             esac
         done < <(state_records dir)
         while read -r _ scope kind p; do
             [[ $scope == "$PROJECT" ]] || continue
             case $kind in
-                lease|runner|project-dir) undo_dir_record 6 "bridge directories" "$scope" "$kind" "$p" ;;
+                lease|runner|project-dir) undo_bridge_record "$scope" "$kind" "$p" ;;
             esac
         done < <(state_records dir)
     fi
@@ -1549,9 +2057,19 @@ do_undo() {
     if [[ $UNDO_HOST == 1 ]]; then
         # Host-wide items only when no project's records remain.
         any=$(awk '($1 == "slot" || $1 == "dir") && $2 != "host"' "$STATE_FILE" | head -n1 || true)
-        if [[ -n $any && $DRY_RUN == 0 ]]; then
-            undo_fail - "host-wide items" "project records remain (e.g. '$any'); undo each project first"
+        # A dry run changes nothing, so it stops where the real run would: when
+        # a step above failed, or a bridge record is kept (no --with-bridges).
+        if [[ $DRY_RUN == 1 ]]; then
+            any=''
+            if ((UNDO_FAILED)); then any='a step above failed'
+            elif [[ $WITH_BRIDGES != 1 ]]; then
+                any=$(awk -v p="$PROJECT" '$1 == "dir" && $2 == p && ($3 == "lease" || $3 == "runner" || $3 == "project-dir") {print; exit}' "$STATE_FILE" || true)
+            fi
+        fi
+        if [[ -n $any ]]; then
+            undo_fail - "host-wide items" "project records remain (e.g. '$any'); undo each project first (its bridge directories need --with-bridges)"
             out "undo: stopped before host-wide items."
+            dry_summary
             return 1
         fi
         [[ -n $TENANT_USER ]] || die "undo --host needs --tenant-user"
@@ -1592,13 +2110,15 @@ do_undo() {
             local ctrs
             if ! ctrs=$(tdocker ps -aq); then
                 undo_fail 5 "tenant daemon" "cannot list the tenant daemon's containers (is it running?); nothing removed"
+                dry_summary
                 return 1
             fi
             if [[ -n $ctrs ]]; then
                 undo_fail 5 "tenant daemon" "the tenant daemon still has containers; remove them first"
+                dry_summary
                 return 1
             fi
-            run as_tenant "$TH/bin/dockerd-rootless-setuptool.sh" uninstall || { undo_fail 5 "tenant daemon" "the setup tool's uninstall failed"; return 1; }
+            run as_tenant "$TH/bin/dockerd-rootless-setuptool.sh" uninstall || { undo_fail 5 "tenant daemon" "the setup tool's uninstall failed"; dry_summary; return 1; }
             state_del "rootless host $u"
             undo_line 5 "tenant daemon" "$(verb uninstall uninstalled) the rootless daemon (setup tool's uninstall)"
         done < <(state_records rootless)
@@ -1608,7 +2128,10 @@ do_undo() {
             if [[ -L $TH || -L $TH/.local || -L $TH/.local/share || -L $p ]]; then
                 undo_fail 5 "tenant daemon" "refusing symlink in tenant data root path $p"; continue
             fi
-            if [[ -e $p ]]; then run as_tenant rm -rf --one-file-system -- "$p"; fi
+            if [[ -e $p ]]; then
+                run as_tenant rm -rf --one-file-system -- "$p"
+                if [[ $DRY_RUN == 1 ]]; then WOULD_REMOVE+=("$p"); fi
+            fi
             state_del "dataroot host $p"
             undo_line 5 "tenant daemon" "$(verb remove removed) data root $p (and the images in it)"
         done < <(state_records dataroot)
@@ -1648,13 +2171,54 @@ do_undo() {
                 run loginctl terminate-user "$u" || true
             fi
             run userdel -r "$u" || { undo_fail 2 "tenant daemon user" "userdel failed"; continue; }
+            if [[ $DRY_RUN == 1 ]]; then WOULD_REMOVE+=("$p"); fi
             state_del "user host $u $p"
             undo_line 2 "tenant daemon user" "$(verb remove removed) $u and its home $p"
         done < <(state_records user)
     fi
 
+    dry_summary
     if ((UNDO_FAILED)); then out "undo: some items were left in place (see FAILED lines)"; return 1; fi
     out "undo: done."
+    return 0
+}
+
+# remove-slots: undo_slot for the named slots of --project, and their per-slot
+# directories. It reads no other record and touches no bridge directory.
+do_remove_slots() {
+    need_root
+    need_cmds awk sed stat findmnt umount systemctl systemd-escape tac realpath mktemp find
+    req --project "$PROJECT"; req --state-dir "$STATE_DIR"; req --slot-dir "$SLOT_DIR"; req --workspace-root "$WS_ROOT"
+    [[ ${#SLOT_NAMES[@]} -gt 0 ]] || die "remove-slots needs at least one --slot"
+    state_dir_safe
+    STATE_FILE=$STATE_DIR/$STATE_NAME
+    [[ $DRY_RUN == 1 ]] && out "DRY RUN: nothing will be changed."
+    local n scope sn img mnt unit found seen=' '
+    for n in "${SLOT_NAMES[@]}"; do
+        [[ $seen != *" $n "* ]] || continue
+        seen+="$n "
+        found=0
+        while read -r _ scope sn img mnt unit; do
+            [[ $scope == "$PROJECT" && $sn == "$n" ]] || continue
+            found=1
+            undo_slot "$scope" "$sn" "$img" "$mnt" "$unit"
+        done < <(state_records slot)
+        if ((found == 0)); then
+            if [[ -e $(slot_image "$n") || -L $(slot_image "$n") || -e $(slot_mount "$n") ]]; then
+                undo_fail 7 "workspace slots" "$n is not recorded for project $PROJECT (this script did not make it); left in place"
+            elif ! state_records dir | awk -v p="$PROJECT" -v n="$n" '$2 == p && $3 ~ /^slot-/ {k = $4; sub(/.*\//, "", k); if (k == n) f = 1} END {exit !f}'; then
+                undo_line 7 "workspace slots" "$n: already gone (no record, image or mount point)"
+            fi
+        fi
+    done
+    undo_slot_dirs "${SLOT_NAMES[@]}"
+    dry_summary
+    if ((UNDO_FAILED)); then out "remove-slots: some items were left in place (see FAILED lines)"; return 1; fi
+    if [[ $DRY_RUN == 0 ]]; then
+        out "remove-slots: done. Take ${SLOT_NAMES[*]} out of STRATUM_SLOTS (and lower the slot count) in the tenant env file, then recreate the runner."
+    else
+        out "remove-slots (dry run): nothing was changed."
+    fi
     return 0
 }
 
@@ -1667,8 +2231,12 @@ main() {
         check) do_check ;;
         prepare) do_prepare ;;
         add-slots) do_add_slots ;;
+        remove-slots) do_remove_slots ;;
+        member-dirs) do_member_dirs ;;
+        host-addresses) do_host_addresses ;;
         undo) do_undo ;;
     esac
 }
 
-main "$@"
+# Run unless sourced (deploy/host/tests/stratum-host-test.sh sources this file).
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

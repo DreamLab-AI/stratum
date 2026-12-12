@@ -1,7 +1,7 @@
 #!/bin/bash
 # Tests for deploy/host/stratum-instance (docs/expectations/forum-tier-instance.md,
 # FT47-FT54). Self-contained: no root, no Docker daemon, no real user. Stub
-# `getent` and `runuser` go first on PATH, and a stub stratum-host.sh sits in
+# `getent`, `runuser`, `ip` and `systemctl` go first on PATH, and a stub stratum-host.sh sits in
 # a throwaway release directory, so every command line the wrapper would run
 # is recorded instead of run.
 #
@@ -38,9 +38,10 @@ REL2=$T/release-tenant
 INST=$T/instances
 STUBS=$T/stubs
 LOG=$T/calls.log
-mkdir -p "$REL/deploy/host" "$REL2/deploy" "$INST" "$STUBS" "$T/home"
+mkdir -p "$REL/deploy/host" "$REL2/deploy" "$INST" "$STUBS" "$T/home" "$T/units"
 chmod 0755 "$INST"
 cp "$DEPLOY"/*.yml "$REL/deploy/"
+cp "$DEPLOY/host/stratum-egress-proxy@.service" "$REL/deploy/host/"
 cp "$DEPLOY"/tenant-compose*.yml "$REL2/deploy/"
 
 # stratum-host.sh stand-in: records its arguments and the STRATUM_* environment,
@@ -80,12 +81,43 @@ if [[ $last == config ]]; then
 fi
 exit "${STRATUM_TEST_EXIT:-0}"
 EOF
-chmod 0755 "$STUBS/getent" "$STUBS/runuser"
+# `ip -o addr show` stand-in: documentation addresses only; counts its calls;
+# STRATUM_TEST_IP_FAIL=1 makes it fail.
+cat >"$STUBS/ip" <<'EOF'
+#!/bin/bash
+echo ip >>"$STRATUM_TEST_IPLOG"
+[[ ${STRATUM_TEST_IP_FAIL:-0} != 1 ]] || exit 1
+cat -- "$STRATUM_TEST_IPOUT"
+EOF
+# `systemctl` stand-in: records the call; is-enabled and is-active succeed
+# unless STRATUM_TEST_NOT_ENABLED / STRATUM_TEST_NOT_ACTIVE is 1.
+cat >"$STUBS/systemctl" <<'EOF'
+#!/bin/bash
+printf 'systemctl %s\n' "$*" >>"$STRATUM_TEST_SYSTEMCTL"
+case $1 in
+    is-enabled) [[ ${STRATUM_TEST_NOT_ENABLED:-0} != 1 ]] ;;
+    is-active) [[ ${STRATUM_TEST_NOT_ACTIVE:-0} != 1 ]] ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod 0755 "$STUBS/getent" "$STUBS/runuser" "$STUBS/ip" "$STUBS/systemctl"
 
 export PATH="$STUBS:$PATH"
 export STRATUM_INSTANCE_DIR=$INST
 export STRATUM_TEST_LOG=$LOG
 export STRATUM_TEST_CONFIG=$T/config.yaml
+export STRATUM_TEST_IPOUT=$T/ip.out STRATUM_TEST_IPLOG=$T/ip.log STRATUM_TEST_SYSTEMCTL=$T/systemctl.log
+export STRATUM_UNIT_DIR=$T/units
+ADDRS=192.0.2.10/32,198.51.100.1/32,2001:db8::10/128
+write_ip() {
+    cat >"$STRATUM_TEST_IPOUT" <<'EOF'
+1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
+2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0\       valid_lft forever preferred_lft forever
+2: eth0    inet6 2001:db8::10/64 scope global \       valid_lft forever preferred_lft forever
+2: eth0    inet6 fe80::1/64 scope link \       valid_lft forever preferred_lft forever
+3: docker0    inet 198.51.100.1/24 brd 198.51.100.255 scope global docker0\       valid_lft forever preferred_lft forever
+EOF
+}
 
 # Compose's resolved configuration as `docker compose config` prints it.
 config_with_host_ip() { # HOST_IP (empty: no host_ip line)
@@ -136,8 +168,10 @@ write_forum() {
 }
 
 reset() {
-    rm -f -- "$INST"/* "$LOG"
-    : >"$LOG"
+    rm -f -- "$INST"/* "$LOG" "$STRATUM_TEST_IPLOG" "$STRATUM_TEST_SYSTEMCTL" "$STRATUM_UNIT_DIR"/*
+    : >"$LOG"; : >"$STRATUM_TEST_IPLOG"; : >"$STRATUM_TEST_SYSTEMCTL"
+    unset STRATUM_TEST_IP_FAIL STRATUM_TEST_NOT_ENABLED STRATUM_TEST_NOT_ACTIVE
+    write_ip
     write_unified
     write_forum
     config_with_host_ip 127.0.0.1
@@ -315,7 +349,7 @@ refused_with "a non-canonical directory is refused" "absolute and canonical"
 
 reset
 run_wrapper forum node up -d
-want="RUNUSER -u stratum-node -- env -i HOME=$T/home/node USER=stratum-node LOGNAME=stratum-node PATH=$T/home/node/bin:/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/991 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/991/bus DOCKER_HOST=unix:///run/user/991/docker.sock docker compose -p stratum-forum -f $REL/deploy/compose.yml --env-file $INST/forum.env"
+want="RUNUSER -u stratum-node -- env -i HOME=$T/home/node USER=stratum-node LOGNAME=stratum-node PATH=$T/home/node/bin:/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/991 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/991/bus DOCKER_HOST=unix:///run/user/991/docker.sock STRATUM_EGRESS_HOST_ADDRESSES=$ADDRS docker compose -p stratum-forum -f $REL/deploy/compose.yml --env-file $INST/forum.env"
 if expect_rc "FT52 node up" 0; then
     if [[ $(sed -n 1p "$LOG") == "$want config" && $(sed -n 2p "$LOG") == "$want up -d" && $(wc -l <"$LOG") == 2 ]]; then
         pass "FT52 node up: config check, then up -d, as the node user with -p and --env-file"
@@ -511,6 +545,197 @@ refused_with "an empty STRATUM_HOST_PROJECT is refused" "STRATUM_HOST_PROJECT is
 
 reset; set_key "$INST/unified.env" STRATUM_HOST_PROJECT Stratum
 refused_with "an invalid STRATUM_HOST_PROJECT is refused" "STRATUM_HOST_PROJECT=Stratum is not a valid"
+
+# ---------------------------------------------------------------------------
+# STRATUM_EGRESS_HOST_ADDRESSES: the node project is started with the host's
+# own global-scope addresses unless the instance file decides.
+
+ip_calls() { wc -l <"$STRATUM_TEST_IPLOG"; }
+
+reset
+run_wrapper forum node up -d
+if expect_rc "host_addresses_computed_and_exported" 0 && [[ $(grep -c "STRATUM_EGRESS_HOST_ADDRESSES=$ADDRS docker compose" "$LOG") == 2 ]]; then
+    pass "host_addresses_computed_and_exported: IPv4 as /32, IPv6 as /128, loopback and link-local left out, on the config check and on up"
+else fail "host_addresses_computed_and_exported" "log: $(cat "$LOG")"; fi
+
+reset
+run_wrapper forum node ps
+if expect_rc "node ps" 0 && ! log_has STRATUM_EGRESS_HOST_ADDRESSES && [[ $(ip_calls) == 0 ]]; then
+    pass "a node command that starts nothing does not read the host's addresses"
+else fail "a node command that starts nothing does not read the host's addresses" "log: $(cat "$LOG")"; fi
+
+reset
+run_wrapper forum tenant up -d
+if expect_rc "tenant up" 0 && ! log_has STRATUM_EGRESS_HOST_ADDRESSES && [[ $(ip_calls) == 0 ]]; then
+    pass "the tenant project is not given the host addresses"
+else fail "the tenant project is not given the host addresses" "log: $(cat "$LOG")"; fi
+
+reset; set_key "$INST/forum.env" STRATUM_EGRESS_HOST_ADDRESSES 203.0.113.9/32,2001:db8::9/128
+run_wrapper forum node up -d
+if expect_rc "instance file sets the addresses" 0 && ! log_has STRATUM_EGRESS_HOST_ADDRESSES= && [[ $(ip_calls) == 0 ]]; then
+    pass "an instance file that sets STRATUM_EGRESS_HOST_ADDRESSES is not overridden and the host is not read"
+else fail "an instance file that sets STRATUM_EGRESS_HOST_ADDRESSES is not overridden and the host is not read" "log: $(cat "$LOG")"; fi
+
+reset; set_key "$INST/forum.env" STRATUM_EGRESS_HOST_ADDRESSES ''
+run_wrapper forum node up -d
+if expect_rc "instance file sets the addresses empty" 0 && ! log_has STRATUM_EGRESS_HOST_ADDRESSES= && [[ $(ip_calls) == 0 ]]; then
+    pass "an empty STRATUM_EGRESS_HOST_ADDRESSES line is the operator's decision, not computed over"
+else fail "an empty STRATUM_EGRESS_HOST_ADDRESSES line is the operator's decision, not computed over" "log: $(cat "$LOG")"; fi
+
+reset
+STRATUM_TEST_IP_FAIL=1 run_wrapper forum node up -d
+if expect_rc "ip fails" 2 && expect_err_has "ip fails" "cannot read the host's global-scope addresses" "set STRATUM_EGRESS_HOST_ADDRESSES" && [[ ! -s $LOG ]]; then
+    pass "when the host's addresses cannot be read the node is not started"
+else fail "when the host's addresses cannot be read the node is not started" "log: $(cat "$LOG")"; fi
+
+reset; printf '1: lo    inet 127.0.0.1/8 scope host lo\\\n' >"$STRATUM_TEST_IPOUT"
+run_wrapper forum node up -d
+if expect_rc "no global address" 2 && [[ ! -s $LOG ]]; then pass "a host with no global-scope address does not start the node on an empty list"
+else fail "a host with no global-scope address does not start the node on an empty list" "log: $(cat "$LOG")"; fi
+
+reset; set_key "$INST/forum.env" STRATUM_EGRESS_HOST_ADDRESSES 192.0.2.1
+refused_with "an address without its prefix length is refused" "must be comma-separated CIDRs"
+
+# ---------------------------------------------------------------------------
+# The per-slot roots, the memory directory and the new host commands.
+
+set_roots() {
+    set_key "$INST/forum.env" STRATUM_WORKSPACE_AUTH_ROOT /var/lib/stratum-auth/forum
+    set_key "$INST/forum.env" STRATUM_WORKSPACE_CACHE_ROOT /var/lib/stratum-cache/forum
+    set_key "$INST/forum.env" STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT /var/lib/stratum-skills/forum
+    set_key "$INST/forum.env" STRATUM_WORKSPACE_MEMORY_DIR /var/lib/stratum-memory/forum
+    set_key "$INST/forum.env" STRATUM_WORKSPACE_GATEWAY_DIR /var/lib/stratum-gateway/forum
+    set_key "$INST/forum.env" STRATUM_NODE_DOCKER_SOCKET /run/user/991/docker.sock
+}
+BASE="--tenant-user stratum-jobs-forum --node-user stratum-node --bridge-parent /var/lib/stratum-bridges --project stratum-forum --state-dir /var/lib/stratum-host-state/forum"
+SLOTS_OPTS="--slot-dir /var/lib/stratum-slots/forum --workspace-root /var/lib/stratum-workspaces/forum"
+ROOTS_OPTS="--auth-root /var/lib/stratum-auth/forum --cache-root /var/lib/stratum-cache/forum --member-skills-root /var/lib/stratum-skills/forum"
+
+host_line_is() { # NAME WANT WRAPPER_ARGS...
+    local name=$1 want=$2
+    shift 2
+    run_wrapper "$@"
+    if expect_rc "$name" 0 && [[ $(sed -n 1p "$LOG") == "$want" ]]; then pass "$name"
+    else fail "$name" "want: $want" "log: $(cat "$LOG")"; fi
+}
+
+reset; set_roots
+host_line_is "add_slots passes the three per-slot roots" "HOST add-slots $BASE $SLOTS_OPTS --slots 2 --usable-size 10GiB $ROOTS_OPTS --dry-run" forum host add-slots --dry-run
+reset; set_roots
+host_line_is "check passes the per-slot roots and the memory and gateway directories" "HOST check $BASE $SLOTS_OPTS --slots 2 --usable-size 10GiB $ROOTS_OPTS --memory-dir /var/lib/stratum-memory/forum --gateway-dir /var/lib/stratum-gateway/forum" forum host check
+reset; set_roots
+host_line_is "remove-slots passes the roots and the slot, not a slot count" "HOST remove-slots $BASE $SLOTS_OPTS $ROOTS_OPTS --slot slot1" forum host remove-slots --slot slot1
+reset; set_roots
+host_line_is "undo passes the roots and the node daemon's socket" "HOST undo $BASE $SLOTS_OPTS $ROOTS_OPTS --node-socket /run/user/991/docker.sock --with-bridges" forum host undo --with-bridges
+reset; set_roots
+HEX=$(printf 'c%.0s' {1..64})
+host_line_is "member-dirs passes the memory and gateway directories, not the roots" "HOST member-dirs $BASE $SLOTS_OPTS --memory-dir /var/lib/stratum-memory/forum --gateway-dir /var/lib/stratum-gateway/forum --member $HEX --memory-user stratum-memory" forum host member-dirs --member "$HEX" --memory-user stratum-memory
+reset; set_roots
+host_line_is "prepare passes none of them" "HOST prepare $BASE --tenant-home /var/lib/stratum-jobs-forum $SLOTS_OPTS" forum host prepare
+reset; set_roots
+host_line_is "host-addresses is a host command" "HOST host-addresses $BASE $SLOTS_OPTS" forum host host-addresses
+
+reset; set_roots
+for opt in --auth-root --cache-root --member-skills-root --memory-dir --gateway-dir --node-socket; do
+    : >"$LOG"
+    run_wrapper forum host check "$opt" /x
+    if expect_rc "host refuses $opt" 2 && [[ ! -s $LOG ]]; then pass "host refuses $opt (the instance file sets it)"
+    else fail "host refuses $opt (the instance file sets it)" "log: $(cat "$LOG")"; fi
+done
+
+reset; set_roots
+STRATUM_WORKSPACE_AUTH_ROOT=/evil STRATUM_WORKSPACE_MEMORY_DIR=/evil STRATUM_NODE_DOCKER_SOCKET=/evil run_wrapper unified host check
+if expect_rc "caller's roots" 0 && ! grep -q '^ENV STRATUM_WORKSPACE_\(AUTH_ROOT\|MEMORY_DIR\)=\|^ENV STRATUM_NODE_DOCKER_SOCKET=' "$LOG" && ! log_has /evil; then
+    pass "the caller's STRATUM_WORKSPACE_* and node-socket variables do not reach stratum-host.sh"
+else fail "the caller's STRATUM_WORKSPACE_* and node-socket variables do not reach stratum-host.sh" "log: $(cat "$LOG")"; fi
+
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_AUTH_ROOT /var/lib/stratum-auth; set_key "$INST/unified.env" STRATUM_WORKSPACE_AUTH_ROOT /var/lib/stratum-auth
+expect_clash "a shared auth root is refused" "/var/lib/stratum-auth"
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_CACHE_ROOT /var/lib/stratum-cache; set_key "$INST/unified.env" STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT /var/lib/stratum-cache/inner
+expect_clash "a per-slot root inside another node's is refused" "lie one inside the other"
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_MEMORY_DIR /var/lib/stratum-memory/../x
+refused_with "a non-canonical memory directory is refused" "absolute and canonical"
+
+# ---------------------------------------------------------------------------
+# The egress proxy's unit.
+
+UNIT=$REL/deploy/host/stratum-egress-proxy@.service
+EGRESS_SOCK=/var/lib/stratum-egress-forum/egress.sock
+
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"
+run_wrapper forum egress install --dry-run
+if expect_rc "egress_unit_install_dry_run" 0 && [[ $OUT == *"would install $UNIT as $T/units/stratum-egress-proxy@.service"* ]] &&
+    [[ $OUT == *"would run: systemctl daemon-reload"* && $OUT == *"would run: systemctl enable --now stratum-egress-proxy@forum"* ]] &&
+    [[ ! -e $T/units/stratum-egress-proxy@.service && ! -s $STRATUM_TEST_SYSTEMCTL ]]; then
+    pass "egress_unit_install_dry_run: says what it would do and does none of it"
+else fail "egress_unit_install_dry_run" "out: $OUT" "err: $ERR" "systemctl: $(cat "$STRATUM_TEST_SYSTEMCTL")"; fi
+
+run_wrapper forum egress install
+if expect_rc "egress install" 0 && [[ $(sha256sum <"$UNIT") == "$(sha256sum <"$T/units/stratum-egress-proxy@.service")" ]] &&
+    [[ $(cat "$STRATUM_TEST_SYSTEMCTL") == $'systemctl daemon-reload\nsystemctl enable --now stratum-egress-proxy@forum' ]]; then
+    pass "egress install copies the unit, reloads systemd and enables stratum-egress-proxy@forum"
+else fail "egress install copies the unit, reloads systemd and enables stratum-egress-proxy@forum" "out: $OUT" "err: $ERR" "systemctl: $(cat "$STRATUM_TEST_SYSTEMCTL")"; fi
+
+: >"$STRATUM_TEST_SYSTEMCTL"
+run_wrapper forum egress install
+if expect_rc "egress install again" 0 && [[ $OUT == *"already installed"* ]]; then pass "a second egress install finds the unit installed and still enables it"
+else fail "a second egress install finds the unit installed and still enables it" "out: $OUT" "err: $ERR"; fi
+
+run_wrapper forum egress check
+if expect_rc "egress check" 0 && [[ $OUT == *"PASS  egress socket"* && $OUT == *"PASS  egress unit"* && $OUT == *"is enabled"* && $OUT == *"is running"* ]]; then
+    pass "egress check passes for the installed unit and the matching socket"
+else fail "egress check passes for the installed unit and the matching socket" "out: $OUT" "err: $ERR"; fi
+
+STRATUM_TEST_NOT_ACTIVE=1 run_wrapper forum egress check
+if expect_rc "egress check, not running" 1 && [[ $OUT == *"FAIL  egress service: stratum-egress-proxy@forum is not running"* ]]; then pass "egress check fails while the service is not running"
+else fail "egress check fails while the service is not running" "out: $OUT"; fi
+
+set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET /run/elsewhere/egress.sock
+run_wrapper forum egress check
+if expect_rc "egress check, wrong socket" 1 && [[ $OUT == *"FAIL  egress socket: STRATUM_WORKSPACE_EGRESS_SOCKET is /run/elsewhere/egress.sock, the unit serves $EGRESS_SOCK"* ]]; then
+    pass "egress check fails when the instance's socket is not the one the unit serves"
+else fail "egress check fails when the instance's socket is not the one the unit serves" "out: $OUT"; fi
+
+rm -f -- "$T/units/stratum-egress-proxy@.service"; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"
+run_wrapper forum egress check
+if expect_rc "egress check, unit missing" 1 && [[ $OUT == *"FAIL  egress unit"* ]]; then pass "egress check fails when the unit is not installed"
+else fail "egress check fails when the unit is not installed" "out: $OUT"; fi
+
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET /run/elsewhere/egress.sock
+run_wrapper forum egress install
+if expect_rc "egress install, wrong socket" 2 && expect_err_has "egress install, wrong socket" "$EGRESS_SOCK" && [[ ! -e $T/units/stratum-egress-proxy@.service && ! -s $STRATUM_TEST_SYSTEMCTL ]]; then
+    pass "egress install refuses an instance whose socket is not the one the unit serves"
+else fail "egress install refuses an instance whose socket is not the one the unit serves" "err: $ERR"; fi
+
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"
+printf '# written by hand\n' >"$T/units/stratum-egress-proxy@.service"
+run_wrapper forum egress install
+if expect_rc "egress install over a foreign unit" 2 && expect_err_has "egress install over a foreign unit" "was not made by this script" &&
+    [[ $(cat "$T/units/stratum-egress-proxy@.service") == '# written by hand' && ! -s $STRATUM_TEST_SYSTEMCTL ]]; then
+    pass "egress install does not replace a unit it did not make"
+else fail "egress install does not replace a unit it did not make" "err: $ERR"; fi
+
+printf '%s\n[Service]\nExecStart=/old\n' "$(head -n1 "$UNIT")" >"$T/units/stratum-egress-proxy@.service"
+run_wrapper forum egress install
+if expect_rc "egress install over an older copy" 0 && [[ $OUT == *"replacing"* ]] && [[ $(sha256sum <"$UNIT") == "$(sha256sum <"$T/units/stratum-egress-proxy@.service")" ]]; then
+    pass "egress install replaces an older copy of its own unit"
+else fail "egress install replaces an older copy of its own unit" "out: $OUT" "err: $ERR"; fi
+
+reset
+run_wrapper forum egress install
+expect_rc "egress install without the socket setting" 2 && expect_err_has "egress install without the socket setting" "STRATUM_WORKSPACE_EGRESS_SOCKET" && pass "egress install needs the instance's socket setting"
+
+# The unit itself: a fixed user (a dynamic user's state directory is under the
+# root-only /var/lib/private), the socket where the template says, and the
+# allowlist only when its environment file names one.
+unit_ok=1
+for want in 'User=nobody' 'StateDirectory=stratum-egress-%i' 'StateDirectoryMode=0755' 'EnvironmentFile=-/etc/stratum/egress-%i.env' \
+    'ExecStart=/usr/local/bin/stratum-egress-proxy --socket /var/lib/stratum-egress-%i/egress.sock --mode 666 $STRATUM_EGRESS_PROXY_ARGS' \
+    'NoNewPrivileges=yes' 'ProtectSystem=strict' 'CapabilityBoundingSet=' 'WantedBy=multi-user.target'; do
+    grep -qxF -- "$want" "$UNIT" || { unit_ok=0; printf '      unit lacks: %s\n' "$want"; }
+done
+if grep -q '^DynamicUser' "$UNIT"; then unit_ok=0; printf '      unit uses DynamicUser\n'; fi
+if [[ $unit_ok == 1 ]]; then pass "the egress unit serves the template socket as a fixed user with hardening"; else fail "the egress unit serves the template socket as a fixed user with hardening"; fi
 
 # ---------------------------------------------------------------------------
 # FT54, the repository's side: the only published ports are the two

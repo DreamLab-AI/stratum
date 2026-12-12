@@ -8,8 +8,10 @@ file is an argument, or the environment variable named beside it.
 
 It checks each item first and creates only what is missing. A second run
 changes nothing and says so. It writes no cgroup delegation drop-in, never
-deletes anything that existed before it ran, and never talks to the host's
-rootful Docker daemon.
+deletes anything that existed before it ran, and never changes anything on the
+host's rootful Docker daemon. The one thing it does there is a read-only list
+of containers' mounts (`ps`, `inspect`) for `undo --with-bridges`, and only if
+that daemon's socket exists.
 
 ## Commands
 
@@ -17,15 +19,25 @@ rootful Docker daemon.
 |---|---|---|---|
 | `check` | yes (it warns and mostly fails without root) | 1–8 | Read-only. Prints one `PASS`/`FAIL` line per item and the facts E3b.36 records: systemd version, cgroup version, delegated controllers, the tenant daemon's `docker info`, unit and lingering state, both users' subordinate ranges and whether they overlap, and the bridge ACLs. Exits 1 if any item fails. Item 7 is skipped when neither `--slot-dir` nor `--workspace-root` is given; item 8 is listed, not checked |
 | `prepare` | required | 1–6, 8 | Checks each item in order and creates what is missing. It stops at the first item that fails, with the reason, and goes no further |
-| `add-slots` | required | 7 | Makes the project's workspace slots up to `--slots` in total, at `--usable-size` usable bytes each. Existing slots are checked, never changed or removed |
-| `undo` | required | reverse | Reverses what `prepare` and `add-slots` recorded in the state file, newest first. It deletes nothing the script did not create |
+| `add-slots` | required | 7 | Makes the project's workspace slots up to `--slots` in total, at `--usable-size` usable bytes each, and, where `--auth-root`, `--cache-root` and `--member-skills-root` are given, each slot's directory under each. Existing slots are checked, never changed or removed |
+| `remove-slots` | required | 7 | Removes only the slots named with `--slot` (repeatable), and their per-slot directories when empty. It reads no other record and touches no bridge directory. Safe on a node in service, for slots that are free |
+| `member-dirs` | required | 9 | Makes `<memory dir>/<member hex>` for each `--member`, owned by the memory server's user. See "Member directories" below |
+| `host-addresses` | no | — | Prints every global-scope address of the host as comma-separated CIDRs (IPv4 `/32`, IPv6 `/128`), the value of `STRATUM_EGRESS_HOST_ADDRESSES`. Read-only |
+| `undo` | required | reverse | Reverses what `prepare` and `add-slots` recorded in the state file, newest first. It deletes nothing the script did not create. **It keeps the lease and runner bridge directories (and the project directory) unless `--with-bridges` is given**, and then removes one only if no container mounts it |
 
 Each `prepare` line reads `checked`, `created`, `already present`, `would …`
 (in a dry run) or `FAILED: <reason>`.
 
-`--dry-run` works with `prepare`, `add-slots` and `undo`. It prints each
-command it would run and changes nothing. In a dry run, an item that depends on
-one still to be created is reported as not evaluated.
+`--dry-run` works with `prepare`, `add-slots`, `remove-slots`, `member-dirs`
+and `undo`. It prints each command it would run and changes nothing. In a dry
+run, an item that depends on one still to be created is reported as not
+evaluated. A dry run of `undo` or `remove-slots` ends with one line,
+`would remove directories: <list>` (or `none`), so the list is not lost in a long
+output; a directory that is not empty now but would be once the steps above are
+done counts as emptied, and one that would stay is named on a second line,
+`would also remove, if the steps above leave them empty: …`. It asks both
+daemons for their containers, as a real `undo --with-bridges` does, so a bridge
+that a container mounts is reported as refused in a dry run too.
 
 ## Arguments
 
@@ -48,14 +60,29 @@ one still to be created is reported as not evaluated.
 | `--workspace-root PATH` | `STRATUM_WORKSPACE_ROOT` | check, add-slots, undo | Directory for the slot mount points and `markers/` (root-owned, 0755) |
 | `--slots N` | `STRATUM_SLOTS` | check, add-slots | Total number of slots the project should have, 1 to 256 |
 | `--usable-size SIZE` | `STRATUM_USABLE_SIZE` | check, add-slots | Usable bytes per empty slot (`limits.workspace_bytes_per_tenant`), for example `10GiB` or `1024MiB`. Suffixes are binary |
-| `--dry-run` | — | prepare, add-slots, undo | Print, change nothing |
+| `--auth-root PATH` | `STRATUM_WORKSPACE_AUTH_ROOT` | check, add-slots, remove-slots, undo | Root of the per-slot credential directories, `<PATH>/<slot>` (the runner's `--workspace-auth-root`). Created root-owned 0755 if missing; an existing one must be root-owned 0755 |
+| `--cache-root PATH` | `STRATUM_WORKSPACE_CACHE_ROOT` | the same | Root of the per-slot cache directories (`--workspace-cache-root`) |
+| `--member-skills-root PATH` | `STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT` | the same | Root of the per-slot member skill stores (`--workspace-member-skills-root`) |
+| `--memory-dir PATH` | `STRATUM_WORKSPACE_MEMORY_DIR` | check, member-dirs | The shared memory directory that holds `<member hex>/` (the runner's `--workspace-memory-dir`). It must already exist, owned by root and not writable by group or others: `member-dirs` refuses otherwise, because `install -d` follows a symlink and, as root, would change its target |
+| `--memory-user NAME` | `STRATUM_MEMORY_USER` | check, member-dirs | The user that runs each member's `stratum-memory`; owns the member directories |
+| `--gateway-dir PATH` | `STRATUM_WORKSPACE_GATEWAY_DIR` | check, member-dirs | The model gateway's per-member directory. Reported only: `stratum-gateway` makes its own |
+| `--member HEX` (repeatable) | — | check, member-dirs | A member's key, 64 lower-case hex digits. The script cannot list members: you name them |
+| `--slot NAME` (repeatable) | — | remove-slots | A slot to remove, such as `slot3` |
+| `--node-socket PATH` | `STRATUM_NODE_DOCKER_SOCKET` | undo (with `--with-bridges`) | The node daemon's socket (default `/run/user/<node uid>/docker.sock`) |
+| `--dry-run` | — | prepare, add-slots, remove-slots, member-dirs, undo | Print, change nothing |
 | `--host` | — | undo | Also reverse the host-wide items: 8, the bridge parent, 5, 4, 3 and 2 |
-| `--delete-slots-with-tenant-data` | — | undo | Also delete slots that hold data or a marker. **Not reversible** |
+| `--with-bridges` | — | undo | Also remove the lease and runner bridge directories and the project directory, unless a container on the tenant, node or rootful daemon mounts one (or a directory above or below it). Needs `--tenant-user` and `--node-user`. If a daemon cannot be listed, nothing is removed |
+| `--delete-slots-with-tenant-data` | — | undo, remove-slots | Also delete slots that hold data or a marker. **Not reversible.** It never deletes the contents of a per-slot directory |
 
 The directories the script creates or compares (`--tenant-home`,
-`--bridge-parent`, `--state-dir`, `--slot-dir`, `--workspace-root`) must be
-absolute and canonical: no symlinks, no `..` and no trailing `/`. Their parent
-must already exist. The script creates only the last component.
+`--bridge-parent`, `--state-dir`, `--slot-dir`, `--workspace-root`,
+`--auth-root`, `--cache-root`, `--member-skills-root`, `--memory-dir`,
+`--gateway-dir`) must be absolute and canonical: no symlinks, no `..` and no
+trailing `/`. Their parent must already exist. The script creates only the last
+component. The three per-slot roots must be separate: none equals or lies
+inside another, `--slot-dir`, `--workspace-root`, `--bridge-parent` or
+`--state-dir`, since `<root>/<slot>` would then name a slot's mount point or a
+directory the script removes.
 
 ## Paths the script derives
 
@@ -71,6 +98,8 @@ The Compose files and the runner's configuration must use these paths:
 | Markers | `<workspace-root>/markers` | tenant daemon user, 0700 |
 | Runner scratch | `<workspace-root>/markers/reports/` and `<workspace-root>/markers/.tmp-*` | made by the runner, not by the script: a report file per wipe or check, and unfinished marker writes |
 | Mount unit | `/etc/systemd/system/<systemd-escape of the mount point>.mount` | first line `# Managed by stratum-host.sh: project=<project> slot=slot<N>` |
+| Per-slot credential, cache and member-skill directories | `<auth-root>/slot<N>`, `<cache-root>/slot<N>`, `<member-skills-root>/slot<N>` (each root: root, 0755) | tenant-mapped 65532, 0700 |
+| Member directory | `<memory-dir>/<member hex>` | the memory server's user, group tenant-mapped 65532's gid, 0750 |
 
 Slots are numbered from 0. Mapped 65532 is the subordinate range start plus
 65531, worked out from `/etc/subuid` and `/etc/subgid`. The GID comes from the
@@ -100,7 +129,8 @@ directory differs, `prepare` stops and leaves it alone.
 | 5 | Tenant daemon | Verifies both checksums and that the extras match the engine version. `dockerd-rootless-setuptool.sh`, `dockerd-rootless.sh`, `rootlesskit` and `slirp4netns` must be in `<home>/bin` and match. Any other archive member must match if present; if absent it is listed, not failed. Installs the extras and slirp4netns into `<home>/bin`, links `<home>/bin/docker` to the host CLI, and runs `dockerd-rootless-setuptool.sh install` as the user. Then checks the unit is enabled, the data root is owned by the user, cgroup v2 with the systemd driver, `live-restore` off, and `seccomp` and `rootless` in the security options. It never overwrites an existing file that differs, and it never edits `daemon.json`: a complete install that fails a check is reported, not changed | Reversible (with `--host`): refuses while the tenant daemon has containers; otherwise the setup tool's `uninstall`, removal of the data root (which deletes the loaded images) and of the files it installed |
 | 5 | Tenant cgroup slice | The runner bind-mounts the tenant manager's `user.slice` cgroup, which systemd only creates when a unit first lands in it, so on a fresh host and after every reboot the bind source is missing and the runner cannot start. Writes `<home>/.config/systemd/user/docker.service.d/stratum-slice.conf` (`Wants=user.slice`, `After=user.slice`) as the tenant user, reloads the manager and starts `user.slice` now. Then checks the slice directory exists and offers `cpu`, `memory` and `pids`. An existing drop-in that differs is refused, never rewritten. It runs on a host whose daemon was installed earlier too, so re-running `prepare` repairs an older preparation | Reversible (with `--host`, ahead of the daemon's own undo): removes the drop-in and its directory if empty. A running `user.slice` is left; it goes with the manager |
 | 6 | Bridge directories | The bridge parent (if missing), `<project>/`, `lease/`, `runner/` with owners and ACLs | Reversible: `rmdir` of the project's directories, which must be empty. The parent is removed only with `--host` |
-| 7 | Workspace slots | See below | Reversible while the slot is empty: stop and disable the unit, remove it, delete the image and the mount point. With `--host`, the `user@<uid>.service.wants` directory is removed if enabling created it and it is empty |
+| 7 | Workspace slots | See below | Reversible while the slot is empty: stop and disable the unit, remove it, delete the image and the mount point, and rmdir the slot's per-slot directories if empty. With `--host`, the `user@<uid>.service.wants` directory is removed if enabling created it and it is empty |
+| 9 | Member directories | `member-dirs` only: `<memory dir>/<member hex>`, one per `--member` | Not recorded: they hold a member's data and go with that member's purge |
 | 8 | Application images | `docker load` as the tenant user, fed on stdin. Image IDs that were not present before are recorded | Reversible (with `--host`): `docker image rm` of the recorded IDs |
 
 ### Slot creation (item 7)
@@ -125,6 +155,74 @@ For each missing slot, `add-slots`:
    overhead, in bytes and as a percentage of the file size.
 
 Tell members the usable size, never the file size.
+
+### Per-slot directories (item 7)
+
+The runner mounts a credential, a cache and a member-skill directory into each
+slot's worker when it is given `--workspace-auth-root`, `--workspace-cache-root`
+and `--workspace-member-skills-root`, and refuses the slot (and the wipe)
+while `<root>/<slot>` is missing: the member is told the node has not prepared
+the slot's directory. Give the same three paths to `add-slots`
+(`--auth-root`, `--cache-root`, `--member-skills-root`, or
+`STRATUM_WORKSPACE_AUTH_ROOT`, `STRATUM_WORKSPACE_CACHE_ROOT`,
+`STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT`; `stratum-instance` reads them from the
+instance file) and for every slot present or created it:
+
+- makes each root if it is missing: root-owned, 0755, its parent must exist.
+  An existing root must be a real directory (never a symlink) that is
+  root-owned 0755, or the run stops: a root a member could write to would let
+  one replace `<root>/<slot>` with a link;
+- makes `<root>/<slot>` with `install -d -o <tenant-mapped 65532> -g <its group> -m 0700`
+  and records it for `undo`. A directory that already exists is checked (a
+  real directory, owner and group tenant-mapped 65532, mode 0700), never
+  changed, and never recorded, so `undo` removes only what the script made. A
+  symlink, or a directory with another owner or mode, stops the run.
+
+`check` prints one `PASS` or `FAIL` line per slot per root. `remove-slots` and
+`undo` remove a slot's directories only with an `rmdir` that fails on a
+non-empty directory: they never delete a member's files. Wipe the slot first
+(`stratum member wipe-workspace`, which empties the directories and leaves them
+in place); a directory that still holds files is left, reported as failed, and
+its record stays so that the same command finishes the job later.
+
+### Member directories (item 9)
+
+A member's `stratum-memory --socket <memory dir>/<member hex>/memory.sock`
+creates that directory when it starts. The runner mounts it into the member's
+workspace and refuses the workspace while it is missing, and it cannot make it,
+because it has no mount of the memory directory. Without the directory a new
+member's attach is refused with "the node's shared memory has no directory for
+you". Make it before the member's first attach:
+
+```sh
+sudo -E stratum-host.sh member-dirs --tenant-user <tenant-user> \
+    --memory-dir <memory dir> --memory-user <user that runs stratum-memory> \
+    --member <member hex> [--member <another>] [--gateway-dir <gateway dir>]
+```
+
+Each directory is owned by `--memory-user`, with the group of tenant-mapped
+65532 and mode 0750, so the memory server can bind its socket and the
+workspace user can traverse. The memory directory itself must already exist and
+be traversable by that workspace user, owned by root and not writable by group or others (the script refuses otherwise: `install -d` would follow a symlink swapped in there and, as root, change its target). One that exists is checked and never
+changed; a different owner or mode stops the run. With `--gateway-dir` the
+script reports whether `<gateway dir>/<member hex>` exists, and makes nothing
+there: `stratum-gateway` makes its own. Nothing is recorded for `undo`.
+
+With the directory in place, the member attaches with memory shown as
+unavailable until their `stratum-memory` runs (`docs/memory-grants.md`, step 4),
+and connected afterwards. `check --memory-dir <dir> --member <hex>` prints a
+`PASS` or `FAIL` line per member.
+
+### `host-addresses`
+
+`stratum-host.sh host-addresses` prints every global-scope address of the host
+as comma-separated CIDRs, IPv4 as `/32` and IPv6 as `/128`, docker bridges
+included (loopback and link-local are not global). It is the value of
+`STRATUM_EGRESS_HOST_ADDRESSES`, which the egress service uses to refuse a
+LAN range that covers the node host itself. `stratum-instance` computes the
+same value when it starts the node project (below); use this command for a
+deployment that does not use the wrapper. An address the host gains later is
+not covered until the next start.
 
 ### After `add-slots`: tell the runner and the node
 
@@ -166,9 +264,11 @@ Such a slot is left in place, and the run reports it and exits 1. Only
 `--delete-slots-with-tenant-data` deletes it, together with its marker.
 Deleting it is not reversible.
 
-Wipe a slot with `stratum member wipe-workspace` before `undo`, with the
-runner still up: the wipe empties it and removes its marker, and `undo` then
-treats it as empty (on a stopped or trial project only: see the warning below).
+Wipe a slot with `stratum member wipe-workspace` before `undo` or
+`remove-slots`, with the runner still up: the wipe empties it and removes its
+marker, and the script then treats it as empty. Use `undo` only on a stopped or
+trial project; to take one free slot out of a node in service, use
+`remove-slots` (below).
 
 ### The runner's scratch in `markers/`
 
@@ -200,14 +300,40 @@ and its rootless daemon already exist from the host spike, and they stay.
 `undo --project P` reverses only that project's slots and bridge directories.
 This is how a trial project is removed beside the operator's (E3b.37).
 
-**Warning: do not run `undo` on a node in service.** It is not a way to remove
-one slot from a running project. After `add-slots`, `undo --project P` reverses
-**every** item the state file records for that project and removes each one that
-is empty, including the live lease bridge directory, which is empty between
-jobs. The proxy keeps the old inode until restarted, job leases fail until the
-directory is made again, and `undo` ends with exit 1 ("some items were left in
-place"), which reads as a partial failure. Read the whole `--dry-run` output
-first, not a `tail` of it ([finding](../../docs/evidence/step-4f/alpha20-host-run.md#alpha20-findings)).
+**`undo --project` and a node in service.** Without `--with-bridges`, `undo
+--project P` never touches the lease bridge, the runner bridge or the project
+directory. For each recorded one it prints `kept (in service): <path>; pass
+--with-bridges to remove` and carries on. That is by design, not a failure: it
+does not change the exit status (alpha.20 removed the live lease directory
+this way, which broke job leases until it was made again; it also ended with
+exit 1, which read as a partial failure). The exit status is 1 only when
+something that was asked for failed or was refused: a slot that holds data, a
+directory that is not empty, a daemon that cannot be listed, a bridge a
+container mounts.
+
+`undo --project P --with-bridges` removes the bridges too, but first lists
+the containers of the tenant daemon, the node daemon (`--node-user`, through
+its socket, `/run/user/<uid>/docker.sock` or `--node-socket`) and, if its
+socket exists, the rootful daemon, and refuses each bridge directory while any
+container has a mount whose source is that path, below it or above it. If a
+daemon cannot be listed or inspected, it refuses them all and removes nothing
+(fail closed). It needs both `--tenant-user` and `--node-user`. Stop the node
+and tenant projects first, then `undo --project P --with-bridges`.
+
+To remove **one slot from a node in service**, use `remove-slots`:
+
+```sh
+sudo -E stratum-host.sh remove-slots --dry-run --slot slot3     # then without --dry-run
+```
+
+It runs the same removal as `undo` for the named slots of `--project` only
+(the unit, image, mount point, marker and per-slot directories), reads no
+other record, and refuses a slot that holds data or a marker unless
+`--delete-slots-with-tenant-data` is given. A name the state file does not
+record, whose image or mount point exists, is refused as not made by this
+script. Afterwards take the slot out of `STRATUM_SLOTS` in the tenant env file
+and recreate the runner. In `stratum-instance`, `<instance> host remove-slots
+--slot slot3` passes the instance's directories and roots.
 
 `undo --host` reverses the host-wide items, and only once no project's records
 remain.
@@ -225,10 +351,12 @@ remain.
    restart the tenant project with the workspace override (see "After
    `add-slots`").
 6. To remove a trial project: wipe its slots, stop its Compose projects, then
-   `undo --project <trial>`. A runner that stops cleanly removes its own
-   `runner.sock` (from `0.1.0-alpha.6`); one that was killed leaves it, and
-   `undo` then refuses the `runner/` directory as not empty. With the tenant
-   project down, remove that one socket by hand and run `undo` again.
+   `undo --project <trial> --with-bridges` (without the flag the bridges are
+   kept). A runner that stops cleanly removes its own `runner.sock` (from
+   `0.1.0-alpha.6`); one that was killed leaves it, and `undo` then refuses the
+   `runner/` directory as not empty. With the tenant project down, remove that
+   one socket by hand and run `undo` again. To remove a single free slot from a
+   project in service, use `remove-slots --slot <name>`.
 
 `prepare` checks item 5's checksums on every run, so it needs
 `--rootless-extras`, `--slirp4netns` and their SHA-256 even when the daemon is
@@ -276,10 +404,20 @@ sudo -E deploy/host/stratum-host.sh add-slots \
 sudo -E deploy/host/stratum-host.sh check \
     --slot-dir <slot-dir> --workspace-root <workspace-root> --slots 3 --usable-size 1GiB
 
-# remove the trial project's slots (empty ones only) and bridges
+# with per-slot directories: add --auth-root <auth-root> --cache-root <cache-root>
+#   --member-skills-root <member-skills-root> to add-slots, check, remove-slots and undo
+
+# take one free slot out of a running project
+sudo -E deploy/host/stratum-host.sh remove-slots --dry-run --slot slot2 \
+    --slot-dir <slot-dir> --workspace-root <workspace-root>
+
+# remove the trial project's slots (empty ones only); its bridges are kept
 sudo -E deploy/host/stratum-host.sh undo --dry-run \
     --slot-dir <slot-dir> --workspace-root <workspace-root>
 sudo -E deploy/host/stratum-host.sh undo \
+    --slot-dir <slot-dir> --workspace-root <workspace-root>
+# ... and its bridges too, with both projects down
+sudo -E deploy/host/stratum-host.sh undo --with-bridges \
     --slot-dir <slot-dir> --workspace-root <workspace-root>
 ```
 
@@ -308,7 +446,8 @@ line is `KEY=VALUE`, and a value may not contain quotes, spaces, `$` or `#`.
 | `stratum-instance check` | Reads every `*.env` in the directory (no other file) and refuses, with exit 1, anything listed below. Read-only; needs no root |
 | `stratum-instance <instance> node <compose args>` | `check`, then, as `STRATUM_NODE_USER`: `docker compose -p $STRATUM_PROJECT -f $STRATUM_RELEASE_DIR/deploy/compose.yml [-f each of STRATUM_NODE_OVERRIDES] --env-file <instance file> <compose args>` |
 | `stratum-instance <instance> tenant <compose args>` | The same for the tenant project, as `STRATUM_TENANT_USER`, with `-p $STRATUM_TENANT_PROJECT`, `$STRATUM_TENANT_RELEASE_DIR/deploy/tenant-compose.yml` (default `STRATUM_RELEASE_DIR`) and `STRATUM_TENANT_OVERRIDES` |
-| `stratum-instance <instance> host <check\|prepare\|add-slots\|undo> [options]` | `check`, then, as root, `$STRATUM_RELEASE_DIR/deploy/host/stratum-host.sh` with the options in the table below |
+| `stratum-instance <instance> host <check\|prepare\|add-slots\|remove-slots\|member-dirs\|host-addresses\|undo> [options]` | `check`, then, as root, `$STRATUM_RELEASE_DIR/deploy/host/stratum-host.sh` with the options in the table below |
+| `stratum-instance <instance> egress <install\|check> [--dry-run]` | The egress proxy's unit, as root: see "The egress proxy's unit" below |
 
 `check` refuses:
 
@@ -331,10 +470,12 @@ line is `KEY=VALUE`, and a value may not contain quotes, spaces, `$` or `#`.
   - one Compose project name used twice, node or tenant;
   - one host project (this script's `--project`) used twice;
   - the same public origin;
-  - a runner or lease bridge, state directory, slot directory or workspace
-    root that is equal to, or lies inside, one of the other file's. The
-    workspace root is bind-mounted recursively, so one inside another would
-    carry the other node's slot mounts into its runner;
+  - a runner or lease bridge, state directory, slot directory, workspace
+    root or per-slot root (`STRATUM_WORKSPACE_AUTH_ROOT`,
+    `STRATUM_WORKSPACE_CACHE_ROOT`, `STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT`)
+    that is equal to, or lies inside, one of the other file's. The workspace
+    root is bind-mounted recursively, so one inside another would carry the
+    other node's slot mounts into its runner;
   - the same tenant user, unless both files set
     `STRATUM_SHARE_TENANT_DAEMON=yes`;
   - one file's tenant user as the other file's node user.
@@ -394,6 +535,9 @@ Options passed to `stratum-host.sh` by `host`:
 | `--tenant-home` | `STRATUM_TENANT_HOME`, if set | prepare |
 | `--slot-dir`, `--workspace-root` | `STRATUM_SLOT_DIR`, `STRATUM_WORKSPACE_ROOT`, if set | all |
 | `--slots`, `--usable-size` | `STRATUM_SLOT_COUNT` (the count, never the list of names in `STRATUM_SLOTS`), `STRATUM_USABLE_SIZE` | check, add-slots |
+| `--auth-root`, `--cache-root`, `--member-skills-root` | `STRATUM_WORKSPACE_AUTH_ROOT`, `STRATUM_WORKSPACE_CACHE_ROOT`, `STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT`, if set: the same keys the tenant project reads, so the script makes and removes what the runner mounts | check, add-slots, remove-slots, undo |
+| `--memory-dir`, `--gateway-dir` | `STRATUM_WORKSPACE_MEMORY_DIR`, `STRATUM_WORKSPACE_GATEWAY_DIR`, if set | check, member-dirs |
+| `--node-socket` | `STRATUM_NODE_DOCKER_SOCKET`, if set | undo |
 
 The caller may not pass these options. The wrapper refuses them, because the
 instance file sets them. It also removes the matching `STRATUM_*` variables
@@ -404,22 +548,58 @@ otherwise stop the script.
 The host-wide inputs are passed through, as options or environment variables,
 exactly as for this script alone: `--rootless-extras`, `--slirp4netns` and
 their SHA-256, `--image`, `--rootful-socket`, `--tenant-shell`, `--dry-run`,
-`--host` and `--delete-slots-with-tenant-data`.
+`--host`, `--with-bridges`, `--delete-slots-with-tenant-data`, and for the
+commands that take them `--slot`, `--member` and `--memory-user`.
 
-> **Warning: undo an instance only through the wrapper.** In this release,
-> the image records in the state file (`image host <id>`) name no tenant user.
-> `stratum-host.sh undo --host` removes those image IDs from the daemon of
-> whatever `--tenant-user` it is given. Image IDs are content hashes, so both
-> tenant daemons hold the same ones. Run by hand with one node's
-> `--state-dir` and the other node's `--tenant-user`, it deletes the other
-> node's unused job and workspace images. `stratum-instance <instance> host
-> undo` always takes both from the same instance file and refuses them on its
-> command line. Never call `stratum-host.sh undo` directly on a host with
-> more than one instance file.
+### The host's own addresses: `STRATUM_EGRESS_HOST_ADDRESSES`
 
-`host undo --host` is refused while another instance file names the same
-tenant user. With a shared tenant daemon, the images and daemon items that one
-instance's state file records are also in use by the other node.
+The egress service refuses a LAN range that covers an address of the node's own
+host, which only the host can list. When it starts the node project (`up`,
+`create`, `start`, `restart`, `run`), the wrapper reads the host's global-scope
+addresses with `ip -o addr show`, IPv4 as `/32` and IPv6 as `/128`, docker
+bridges included, and sets `STRATUM_EGRESS_HOST_ADDRESSES` for that project
+(and for the configuration check that precedes it), as comma-separated CIDRs.
+An instance file that has a `STRATUM_EGRESS_HOST_ADDRESSES=` line, even an empty
+one, decides for itself and the host is not read. If the addresses cannot be
+read, or the host has no global-scope address, the node is not started: set the
+line by hand. The value is read at start; an address the host gains later is not
+covered until the node project is restarted. A line in the file must be CIDRs
+with a prefix length. `stratum-host.sh host-addresses` prints the same value for
+a deployment without the wrapper.
+
+### The egress proxy's unit
+
+`stratum-egress-proxy@.service` is a systemd template for the host-side egress
+proxy (`/usr/local/bin/stratum-egress-proxy`) that `network_mode: none`
+workspaces reach over a Unix socket. The instance name is the `%i`: it serves
+`/var/lib/stratum-egress-<instance>/egress.sock` (mode 666), and the instance
+file's `STRATUM_WORKSPACE_EGRESS_SOCKET` must be that path.
+
+- `stratum-instance <instance> egress install [--dry-run]` copies the release's
+  unit to `/etc/systemd/system` (`$STRATUM_UNIT_DIR` moves it, for tests), runs
+  `systemctl daemon-reload` and `systemctl enable --now
+  stratum-egress-proxy@<instance>`. It refuses an instance whose socket
+  setting is another path, and a unit file at the destination that did not come
+  from this script (first line differs); it replaces an older copy of its own.
+  `--dry-run` prints what it would do.
+- `stratum-instance <instance> egress check` prints `PASS` or `FAIL` for the
+  socket path, the installed unit (same content as the release's), and that the
+  service is enabled and running, and exits 1 on any `FAIL`.
+
+The unit runs as the fixed user `nobody`, not `DynamicUser`: a dynamic user's
+state directory sits under the root-only `/var/lib/private`, so the tenant
+daemon could not reach the socket to mount it. The socket is kept out of `/run`
+and `/etc`, where a rootless daemon has private copies. The proxy's built-in
+allowlist applies unless `/etc/stratum/egress-<instance>.env` names more:
+
+```sh
+# /etc/stratum/egress-<instance>.env  (optional; the unit ignores it if absent)
+STRATUM_EGRESS_PROXY_ARGS=--allowlist-file /etc/stratum/egress-<instance>.allow
+```
+
+then `systemctl restart stratum-egress-proxy@<instance>`. The allowlist file is
+named only through that variable because a missing file stops the proxy. After
+`install`, recreate the tenant runner so it mounts the socket.
 
 ### Adopting a node that predates the wrapper
 
@@ -538,6 +718,32 @@ the first node's host records alone:
   the state directory always come from the same instance file. So run every
   `undo` for an instance through the wrapper.
 
+## Tests
+
+`deploy/host/tests/stratum-instance-test.sh` and
+`deploy/host/tests/stratum-host-test.sh` need no root, no Docker daemon and no
+real user, and change nothing outside a temporary directory (`TMPDIR` moves it).
+The first stubs `runuser`, `getent`, `ip` and `systemctl` on `PATH`. The second
+sources `stratum-host.sh` (which runs `main` only when executed) in a subshell
+per case and replaces the functions that reach the host, then lets everything
+else, including each `rmdir`, `rm` and state-file write, run on files in the
+temporary directory. CI runs both, after `shellcheck -S warning`.
+
+> **Warning: undo an instance only through the wrapper.** In this release,
+> the image records in the state file (`image host <id>`) name no tenant user.
+> `stratum-host.sh undo --host` removes those image IDs from the daemon of
+> whatever `--tenant-user` it is given. Image IDs are content hashes, so both
+> tenant daemons hold the same ones. Run by hand with one node's
+> `--state-dir` and the other node's `--tenant-user`, it deletes the other
+> node's unused job and workspace images. `stratum-instance <instance> host
+> undo` always takes both from the same instance file and refuses them on its
+> command line. Never call `stratum-host.sh undo` directly on a host with
+> more than one instance file.
+
+`host undo --host` is refused while another instance file names the same
+tenant user. With a shared tenant daemon, the images and daemon items that one
+instance's state file records are also in use by the other node.
+
 ## Not verified from the repository
 
 The script was written and linted in a container, not on the target host.
@@ -559,3 +765,16 @@ These points need checking on the host the first time it runs:
 - `undo`'s clearing of the runner's scratch in `markers/`, which was exercised
   on a temporary directory only;
 - that the extras match the engine: this is checked by archive name only.
+- the per-slot directories under a real rootless tenant daemon: that the runner
+  accepts `<root>/<slot>` made as tenant-mapped 65532 with mode 0700, and that a
+  wipe empties and keeps them;
+- `undo --with-bridges` against the real daemons: that `docker inspect` on the
+  rootless node and tenant daemons names a bridge's host path as the mount
+  source, so a running node's bridges are refused (the tests replace the three
+  container listers);
+- `member-dirs` with a real memory server: that the server binds its socket in
+  the directory the script made, and the workspace user can traverse it;
+- the egress unit under systemd (`systemd-analyze verify`, the socket's reach
+  from the tenant daemon, the optional environment file for the allowlist);
+- `host-addresses` and the wrapper's node start on a host with docker bridges,
+  IPv6 and point-to-point links.

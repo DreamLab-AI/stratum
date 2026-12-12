@@ -1,0 +1,65 @@
+# Managed by stratum-instance (egress install): replaced on the next install; keep local changes in a drop-in.
+#
+# Stratum egress proxy for one node instance (template: the instance name is
+# the %i in stratum-egress-proxy@<instance>). It is the host-side allowlisting
+# HTTP CONNECT proxy that workspaces on `network_mode: none` reach over a Unix
+# socket, so a workspace holds no route out except to the hosts listed. The
+# socket is /var/lib/stratum-egress-<instance>/egress.sock; the instance file
+# names it as STRATUM_WORKSPACE_EGRESS_SOCKET, which `stratum-instance
+# <instance> egress check` compares with it.
+#
+# A fixed unprivileged user, not DynamicUser: a dynamic user's state directory
+# lives under the root-only /var/lib/private, so the tenant daemon could not
+# reach the socket to mount it. The state directory is mode 0755 for the same
+# reason; the socket itself is 0666 and is the only thing in it. Put the
+# socket outside /run and /etc: a rootless tenant daemon has private copies of
+# both and cannot mount what was written there after it started.
+#
+# The built-in allowlist covers the harnesses and package registries. To add
+# hosts, write /etc/stratum/egress-<instance>.allow (one pattern per line, `#`
+# comments) and /etc/stratum/egress-<instance>.env containing
+#   STRATUM_EGRESS_PROXY_ARGS=--allowlist-file /etc/stratum/egress-<instance>.allow
+# then restart the unit. The env file is optional (the `-` below); an allowlist
+# file named but missing stops the proxy at start, which is why it is not
+# passed unconditionally.
+[Unit]
+Description=Stratum egress proxy for instance %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nobody
+EnvironmentFile=-/etc/stratum/egress-%i.env
+ExecStart=/usr/local/bin/stratum-egress-proxy --socket /var/lib/stratum-egress-%i/egress.sock --mode 666 $STRATUM_EGRESS_PROXY_ARGS
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+StateDirectory=stratum-egress-%i
+StateDirectoryMode=0755
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# A core file would hold request metadata of every member.
+LimitCORE=0
+# One descriptor a member connection and one an upstream connection.
+LimitNOFILE=4096
+TasksMax=512
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target
