@@ -474,7 +474,7 @@ as_node() { as_user "$NODE_USER" "$NU" "$NH" "$@"; }
 
 tenant_writes_rootful() {
     [[ -e $ROOTFUL_SOCKET ]] || return 1
-    as_tenant test -w "$ROOTFUL_SOCKET"
+    as_tenant /usr/bin/test -w "$ROOTFUL_SOCKET"
 }
 
 DOCKER_CLI=''
@@ -561,7 +561,7 @@ check_tenant_user() {
             U2_MSG="the user is in the node daemon user's primary group"; return 1
         fi
         if [[ -e $NH ]] && [[ $(stat -c %u -- "$NH") == "$TU" ]]; then U2_MSG="owns the node daemon user's home"; return 1; fi
-        if [[ -e $NH ]] && as_tenant test -w "$NH"; then U2_MSG="can write the node daemon user's home"; return 1; fi
+        if [[ -e $NH ]] && as_tenant /usr/bin/test -w "$NH"; then U2_MSG="can write the node daemon user's home"; return 1; fi
     fi
     U2_MSG="uid $TU, home $TH, password locked, no SSH key, cannot write the rootful socket"
     return 0
@@ -754,8 +754,8 @@ check_parent_dir() { # PATH: root-owned 0755, outside both homes, traversable by
         [[ -n $rh ]] || continue
         if under "$p" "$(realpath -m -- "$rh")"; then U6_MSG="$p is inside a daemon user's home"; return 1; fi
     done
-    as_tenant test -x "$p" || { U6_MSG="the tenant daemon user cannot traverse $p"; return 1; }
-    as_node test -x "$p" || { U6_MSG="the node daemon user cannot traverse $p"; return 1; }
+    as_tenant /usr/bin/test -x "$p" || { U6_MSG="the tenant daemon user cannot traverse $p"; return 1; }
+    as_node /usr/bin/test -x "$p" || { U6_MSG="the node daemon user cannot traverse $p"; return 1; }
     return 0
 }
 
@@ -874,7 +874,7 @@ check_ws_dirs() {
     if [[ $pol == need-C ]] && ! has_nocow "$SLOT_DIR"; then U7_MSG="$SLOT_DIR is on btrfs with copy-on-write on (no attribute C)"; return 1; fi
     [[ -d $WS_ROOT && ! -L $WS_ROOT ]] || { U7_MSG="workspace root $WS_ROOT does not exist"; return 1; }
     [[ $(stat -c '%u:%g %a' -- "$WS_ROOT") == "0:0 755" ]] || { U7_MSG="$WS_ROOT is $(stat -c '%u:%g %a' -- "$WS_ROOT"), must be 0:0 755"; return 1; }
-    as_tenant test -x "$WS_ROOT" || { U7_MSG="the tenant daemon user cannot traverse $WS_ROOT"; return 1; }
+    as_tenant /usr/bin/test -x "$WS_ROOT" || { U7_MSG="the tenant daemon user cannot traverse $WS_ROOT"; return 1; }
     [[ -d $WS_ROOT/markers && ! -L $WS_ROOT/markers ]] || { U7_MSG="$WS_ROOT/markers does not exist"; return 1; }
     [[ $(stat -c '%u:%g %a' -- "$WS_ROOT/markers") == "$TU:$TG 700" ]] ||
         { U7_MSG="$WS_ROOT/markers is $(stat -c '%u:%g %a' -- "$WS_ROOT/markers"), expected $TU:$TG 700"; return 1; }

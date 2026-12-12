@@ -129,7 +129,8 @@ if [ "$WORKHORSE" = 1 ]; then
   # codebase-memory's daemon socket wants a directory it owns under a parent
   # that is not world-writable (so not /tmp); the tmpfs home is that, and
   # its socket does not outlive the worker.
-  # shellcheck disable=SC2174  # $HOME exists; .cbm-run is the only component made
+  # $HOME exists, so .cbm-run is the only component made and -m covers it.
+  # shellcheck disable=SC2174
   mkdir -p -m 0700 "$HOME/.cbm-run"
   mkdir -p /workspace/.stratum
 fi

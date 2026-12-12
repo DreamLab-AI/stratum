@@ -42,9 +42,10 @@ SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # A relayed connection holds two descriptors. 8192 is about 4000 connections.
 LimitNOFILE=8192
-# The blocking pool (512) plus a short-lived thread per container connect, and
-# the runtime's workers.
-TasksMax=1200
+# The runtime's workers (one a core), the blocking pool (512) and a short-lived
+# thread per container connect (up to another 512), with headroom: a thread that
+# cannot be started aborts the relay, so this must sit above the worst case.
+TasksMax=2048
 MemoryMax=512M
 LimitCORE=0
 StateDirectory=stratum-sidecars
