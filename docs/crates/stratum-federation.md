@@ -1,0 +1,31 @@
+# stratum-federation
+
+The TLS 1.3 transport of Step 4a federation: a Nostr relay client for the controller, and a minimal in-memory relay server for a LAN. Internal to the node: it is not published to crates.io (`publish = false`). What the messages mean, and who may send them, is in the [controller](stratum-controller.md) and `stratum-node-core`'s federation types; the host trial is [recorded](../evidence/step-4/step-4a-lan-federation-trial.md); this crate only moves signed events.
+
+## What it is for
+
+Two Stratum nodes that trust each other (`stratum federation peer add`) exchange NIP-59 gift-wrapped events through a relay they share. The controller publishes wraps to a peer's relay URL and subscribes for wraps addressed to it. This crate is that client, and `stratum-relay`, a relay small enough to run on the LAN for nodes that have no other.
+
+## Public surface
+
+- **`client`**: `RelayEndpoint::parse` (a `wss://` URL only), `publish_event` (sends `["EVENT", event]` and waits for the relay's NIP-20 `["OK", id, accepted, message]`) and `subscribe_wraps` (a `REQ` for wraps addressed to this node), with `RelayError` and `PublishOutcome`.
+- **`tls`**: `client_config` (trusts the CA certificates in a PEM file) and `server_config` (a certificate chain and a private key, both PEM). Both are TLS 1.3 only, on `rustls` with the `aws-lc-rs` provider, and prefer the hybrid `X25519MLKEM768` key exchange. `HandshakeInfo` reports what was negotiated.
+- **`relay`**: `RelayServer::start` and `RelayHandle` (`local_addr`, `shutdown`).
+
+## The relay
+
+| Item | Behaviour |
+|---|---|
+| Messages | `EVENT` (stored if it parses as a `SignedEvent`, which verifies the event ID and the signature on deserialising; answered `["OK", id, true, ""]`, or `false` with a reason), `REQ` with `kinds` and `#p` filters (stored events replayed, then `EOSE`, then new matches live) and `CLOSE`. |
+| Storage | In memory, at most 4,096 events, replayed on `REQ`. Nothing is written to disk. |
+| Handshake | An HTTP upgrade head over 8,192 bytes is refused. |
+
+## Command
+
+`stratum-relay --listen <addr:port> --cert <chain.pem> --key <key.pem>` binds one TLS listener and serves until SIGTERM or SIGINT, then shuts down gracefully. Do not bind a wildcard address on a public host: this relay has no accounts and no rate limits, and is for a trusted LAN.
+
+## What it deliberately does not do
+
+- No TLS below 1.3, and no plain `ws://`.
+- No persistence and no authentication of publishers beyond each event's own signature.
+- No judgement of content: whether a wrap may be opened, and what a message means, belongs to the signer and the controller.

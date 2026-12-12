@@ -2,8 +2,8 @@
 
 > [!WARNING]
 > **Pre-release (`0.1.0-alpha`).** The API, the `stratum.toml` schema and the
-> public-hash encoding may change before 0.1.0. Nothing built on it has been
-> deployed yet.
+> public-hash encoding may change before 0.1.0. It runs in working nodes (the
+> repository README says what has been run on a host).
 
 The configuration library of a [Stratum](https://github.com/DreamLab-AI/stratum)
 node. It works on text and values only: no filesystem, network, clock,

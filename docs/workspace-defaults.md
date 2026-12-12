@@ -47,7 +47,7 @@ script applies it with `stratum-sessions apply`
 [contract](expectations/step-4b-sessions.md)). **Run on a host in part:**
 `stratum-sessions` applied the declared tabs in a real workspace at `0.1.0-alpha.10`
 ([record](evidence/step-4b/alpha10-host-run.md)), and T29 (list) passed at
-`0.1.0-alpha.17`; T30 and T31 are open. An image
+`0.1.0-alpha.17`; T30 and T31 passed at `0.1.0-alpha.20` ([contract](expectations/step-4b-sessions.md)). An image
 without it (an older one, or the slim `deploy/Dockerfile.workspace`) seeds the
 same eight tabs from the script, as before.
 
@@ -159,7 +159,7 @@ flows exclusively through `stratum-egress-proxy`:
   claude / codex / agy / opencode / git / curl
     │  HTTPS_PROXY=http://127.0.0.1:8118
     ▼
-  stratum-egress-bridge (in-container loopback -> /run/egress/egress.sock)
+  stratum-ws-bridge egress (in-container loopback -> /run/egress/egress.sock)
     │  Unix domain socket bind-mounted into container
     ▼
 [host/node boundary: stratum-egress-proxy]
@@ -202,7 +202,7 @@ and per-tenant MCP bridges:
   `/run/memory/memory.sock` (mounted only into that owner's container).
 - **Zero-config harness wiring:** At attach time,
   `/usr/local/bin/stratum-workspace-attach` writes the local stdio MCP shim
-  (`stratum-memory-mcp`, which bridges stdio ↔ `/run/memory/memory.sock`) into
+  (`stratum-ws-bridge stdio --socket /run/memory/memory.sock`, which bridges stdio ↔ the socket) into
   the tenant's harness MCP configurations (`claude`, `codex`, `agy`,
   `opencode`), exposing:
   - `memory_store(key, value, namespace?, tags?)`
@@ -227,12 +227,12 @@ and per-tenant MCP bridges:
 
 ## 6. Containerised Targets, Socket Resilience & Host Launcher
 
-- **Distroless container targets (`deploy/Dockerfile`):** All 11 Stratum
+- **Distroless container targets (`deploy/Dockerfile`):** All 12 Stratum
   runtime images build from the single multi-stage `deploy/Dockerfile` (every
   binary `cargo-auditable`, digest-pinned `distroless/cc-debian12:nonroot`,
   UID `65532`, no `VOLUME` except `node`):
   - Core node & tenant stack: `node`, `signer`, `gate`, `pod`, `pod-proxy`,
-    `runner`, `report`, `probe`
+    `egress-jobs`, `runner`, `report`, `probe`
   - Step 4 federation & workspace sidecars: `relay` (`stratum-relay`),
     `egress` (`stratum-egress-proxy`), `memory` (`stratum-memory`)
   - Operators can run `egress` and `memory` either as distroless containers
@@ -306,3 +306,21 @@ guide before granting one. Inside the workspace `findmnt` lists them with
 their mode. Details,
 refusals and the operator's steps: [project mounts](project-mounts.md) ·
 [contract](expectations/project-mounts.md).
+
+## 9. Workspace limits and variables
+
+The workspace worker's ceilings are set on the runner, by flag or, under the shipped Compose file (`deploy/tenant-compose.defaults.yml`), by the variable beside it. A value a flag cannot raise past the runner's own `--max-*` ceiling is capped there.
+
+| Variable | Runner flag | Default | Meaning |
+|---|---|---|---|
+| `STRATUM_WORKSPACE_CPUS` | `--workspace-cpus` | 4 | Whole CPUs for a workspace worker (capped by `--max-cpus`). |
+| `STRATUM_WORKSPACE_MEMORY_BYTES` | `--workspace-memory-bytes` | 4294967296 (4 GiB) | Worker memory (capped by `--max-memory-bytes`). |
+| `STRATUM_WORKSPACE_PIDS` | `--workspace-pids` | 512 | Worker process limit (capped by `--max-pids`). |
+| `STRATUM_WORKSPACE_TMP_BYTES` | `--workspace-tmp-bytes` | 536870912 (512 MiB) | Size of the worker's `/tmp` (capped by `--max-tmp-bytes`). |
+| `STRATUM_WORKSPACE_HOME_BYTES` | `--workspace-home-bytes` | 134217728 (128 MiB) | Size of the `/home/stratum` tmpfs. |
+| `STRATUM_WORKSPACE_NOFILE` | `--workspace-nofile` | 0 | Open-file limit; 0 keeps the tenant daemon's. |
+| `STRATUM_WORKSPACE_EXTRA_HOSTS` | `--workspace-extra-host` | none | `name:ip` entries for the worker's `/etc/hosts`, comma-separated; the address must be in `127.0.0.0/8` and each name a single DNS label. The sidecar relay's names go here. |
+
+`STRATUM_WORKSPACE_PROFILE` is set to `workhorse` in the workhorse image's environment (`deploy/Dockerfile.workspace.workhorse`). Nothing in this repository reads it; it labels the image's profile for tools inside the workspace.
+
+The allowlisting proxy takes `--allow <pattern>` (repeatable), `--allowlist-file <path>`, `--allow-port <port>` (repeatable; the default is 443 alone) and `--no-defaults`, which starts from an empty list instead of the built-in one (section 4). `--allow-port` replaces the default port list rather than adding to it, so name 443 again if it should stay.

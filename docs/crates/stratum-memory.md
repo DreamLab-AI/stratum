@@ -88,3 +88,27 @@ Deliberately not closed (writes are refused by default, so most only matter with
 ## Verification status
 
 The policy, result shaping, namespace binding, expiry rule and embedding rule are unit-tested without a database (`cargo test -p stratum-memory`). The expiry rule is tested through a Rust model of the shapes the governed writer produces. The three semantic search forms and the expiry predicate were run once, in a read-only transaction, against a shared corpus of about two million rows (7 December 2026): `"*"` returned a full page with no protected namespace in 1.8 s, a named namespace in under 0.1 s, and the unfiltered form in about 0.1 s. The retrieve, list and keyword queries, and every write path, have **not** been run against Postgres. The grant socket's admission, its limits, the shaping of its results, the refusal on a shared schema and the socket's mode are unit-tested without a database; the grant socket has **not** been run against Postgres or with a controller connected.
+
+## Flags and environment
+
+Every connection setting has a flag and a variable; a flag given on the command line wins. The password is read from a file and no variable holds it. Names only are listed here: no value of any secret is printed anywhere.
+
+| Flag | Variable | Default | Meaning |
+|---|---|---|---|
+| `--socket` | none | required | The Unix socket to bind. |
+| `--mode` | none | `666` | Octal mode of that socket (the directory is owner-scoped). |
+| `--grant-socket`, `--grant-socket-mode` | none | none, `600` | The second socket the controller uses for federated reads (`memory_search` and `memory_retrieve` only). Never mount it into a workspace. |
+| `--pg-host` | `STRATUM_MEMORY_PG_HOST` | `ruvector-postgres` | Postgres host on the internal memory network. |
+| `--pg-port` | `STRATUM_MEMORY_PG_PORT` | `5432` | Postgres port. |
+| `--pg-db` | `STRATUM_MEMORY_PG_DB` | required | Database name. |
+| `--pg-user` | `STRATUM_MEMORY_PG_USER` | required | Database user. |
+| `--pg-password-file` | `STRATUM_MEMORY_PG_PASSWORD_FILE` | required | A `0600` file holding the password. |
+| `--schema` | `STRATUM_MEMORY_SCHEMA` | `auto` | `auto`, `stratum` or `agentbox` (above). |
+| `--embed-url` | `STRATUM_MEMORY_EMBED_URL` | none | An OpenAI-compatible embeddings endpoint. With none, the server stores text only and `memory_health` says `degraded`. |
+| `--embed-model` | `STRATUM_MEMORY_EMBED_MODEL` | `bge-small-en-v1.5` | The model name sent to `--embed-url`. |
+| `--source-type` | `STRATUM_MEMORY_SOURCE_TYPE` | `stratum` | The `source_type` written on inserts in `agentbox` mode. |
+| `--unsafe-shared-writes` | `STRATUM_MEMORY_UNSAFE_SHARED_WRITES` | off | The opt-in described above. Unsupported. |
+| `--own-database` | `STRATUM_MEMORY_OWN_DATABASE` | off | The database is this member's own, so `agentbox` mode is writable. Conflicts with `--unsafe-shared-writes`. |
+| `--protected-namespaces` | `STRATUM_MEMORY_PROTECTED_NAMESPACES` | `ruvnet-kb,governance-precedents` | Comma-separated namespaces `"*"` excludes in `agentbox` mode; an empty value means the default. |
+
+`STRATUM_MEMORY_ADMIN_PASSWORD` is not read by this server. It is the Compose variable that `deploy/compose.memory.yml` requires for the Postgres container's own administrator account (the file refuses to start without it), and `deploy/stratum-memory-provision.sh` then creates each member's own role and database and writes that member's `0600` password file.

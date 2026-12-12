@@ -1,11 +1,11 @@
-# Running Stratum in containers (through Step 3b-3)
+# Running Stratum in containers
 
 Two Compose projects on two Docker daemons:
 
 - **The node project** (`deploy/compose.yml`, on the node's daemon): five long-running services (`node`, `signer`, `gate`, `pod`, `proxy`) and four profile-gated one-off services (`restore`, `purge`, `signer-recipients`, `keymove`).
 - **The tenant project** (`deploy/tenant-compose.yml`, on the tenant daemon, a rootless Docker of its own user): one service, `runner`, which starts every job container. See [The tenant project](#the-tenant-project-3b-2). On a host with workspace slots it is started with one more file, `deploy/tenant-compose.workspace.yml`: see [Workspace slots](#workspace-slots-3b-3).
 
-Only the host it runs on can reach it. There is no TLS and no remote access in this step.
+Only the host it runs on can reach the node's own listeners: the gate and the administrative API bind loopback. The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
 
 All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.21 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
@@ -678,6 +678,9 @@ A node whose one operator works in their workspace all day (the machine an Agent
 | Check | Inside the worker, every skill is judged against what is really there: commands on `PATH`, each sidecar end to end, each MCP server's `initialize` and `tools/list`, credentials. The report is `/workspace/.stratum/skills-check.md` | `stratum-skills check` |
 | Multi-repo workspaces | [meta](https://github.com/gitkb/meta) built into the image from a pinned commit, only when the image is built with `--build-arg WITH_META=1`. Its MCP server reaches every harness through a filter that grants the tools that only look; committing, pushing and running commands are granted group by group in the profile. Worktree sets go under `/workspace/meta-sets` and meta's own folder is `/workspace/.stratum-auth/meta`. Run on one host on a labelled overlay image, not the release image; the harness, network and plugin-in-workspace halves were not run ([record](../docs/evidence/multi-repo-workspaces/alpha19-host-run.md)) | `WITH_META` in `deploy/Dockerfile.workspace.workhorse`, the feature `meta` in `deploy/workhorse/profile.toml`, `deploy/workhorse/meta-tools.toml`, [multi-repo workspaces](../docs/multi-repo-workspaces.md) |
 | Tabs | The tmux tabs a workspace opens, declared in one file and applied on attach without ending a running tab. A member reorders, disables and adds tabs in a file of their own in `/workspace/.stratum-auth`. Run on a host, a member's own tabs included ([alpha.10](../docs/evidence/step-4b/alpha10-host-run.md), [alpha.17](../docs/evidence/step-4b/alpha17-host-run.md)); the fallback on an image without the binary (T30) and the job's isolation from the member's file (T31) passed at alpha.20 ([alpha.20](../docs/evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)) | `deploy/workspace/sessions.toml`, `stratum-sessions apply`, [`stratum-sessions`](../docs/crates/stratum-sessions.md) |
+
+A sidecar's target is fixed in `/etc/stratum/sidecars.toml` (`deploy/examples/sidecars.example.toml`), one of two kinds: `connect = "host:port"`, a TCP address the host reaches, or `container = "<name>"` with `container_port = <port>`, a port on that container's own loopback, reached from inside its network namespace. The relay looks the container's process up through the Docker API and checks it again on every connection, so a restarted container is followed without restarting the relay; this kind needs root. Give either `connect` or both `container` and `container_port`, never a mixture: the relay refuses the file otherwise. The sidecar's `name` must match a `STRATUM_WORKSPACE_EXTRA_HOSTS` entry.
+
 
 ### Building it
 

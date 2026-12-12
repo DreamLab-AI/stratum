@@ -2,9 +2,12 @@
 
 > [!WARNING]
 > **Pre-release (`0.1.0-alpha`).** Commands, output, exit codes and the
-> library API may change before 0.1.0. Nothing built on it has been deployed
-> yet. The TLS transport to a node's public origin is new and has not been
-> run against a real origin.
+> library API may change before 0.1.0. It is run against working nodes (the
+> repository README says what has been run on a host and what has not). The TLS
+> transport to a node's public origin has been run against a real origin
+> through a tunnel; one case, the signature refusal for a request signed for
+> another origin (PO24), was shown through a forwarder and not through the
+> tunnel.
 
 `stratum` is the client for a [Stratum](https://github.com/DreamLab-AI/stratum)
 node. The administrator uses it on the node's loopback administrative API,
@@ -94,10 +97,12 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum member archive <did> [--operation-id id] [--yes]` | The node's encrypted archive of a suspended member's pod data (signed; allows 15 minutes). The suspension must be `enforced`; refused while a backup or another archive runs. Writes pause for every tenant while the node reads the pod, as for a backup. Prints the directory, entry and byte counts and the archive reference. Asks first. |
 | `stratum member remove <did> [--no-archive] [--operation-id id] [--yes]` | Removes a `suspended` member (signed): the slot is freed and the pod unreachable at once; the data stays on disk until the operator runs `stratumd purge`, no earlier than the printed `purge_not_before`. Needs an archive from the current suspension (`archive_required`, exit 35) unless `--no-archive`, which waives it: the prompt and the output say so, and the node records who waived it. Prints that other members' ACLs naming the key are not changed and that the key regains that access if admitted again. Asks first. |
 | `stratum member wipe-workspace <did> [--slot <slot>] [--operation-id id] [--yes]` | Empties the workspace slot a removed and purged member left behind and frees it (signed; allows 40 minutes). Refused while any container of that member, or any container mounting the slot, still exists (`workspace_in_use`, exit 48). Stops at the first entry it cannot remove and prints it (exit 49); the same command resumes. With `--slot <slot> --quarantined` and no DID it wipes a quarantined slot, whoever its marker names. Asks first. |
+| `stratum member release-workspace <did> [--reason TEXT] [--operation-id id] [--yes]` | Frees a removed or cancelled member's workspace slot now, before the grace ends, and wipes it (signed). Cannot be undone: workspaces are in no backup. The member's pod data, record and purge time are not touched. Refused with exit 48 while a container of the member, or one mounting the slot, exists; `--reason` (1 to 200 characters) is recorded in the audit trail. Asks first. |
 | `stratum workspace list` | Lists every workspace slot (signed): state, owner, generation, usable size, why a slot is quarantined, what the runner last reported, and an unfinished wipe. |
 | `stratum workspace reinstate <slot> [--operation-id id] [--yes]` | Returns a quarantined slot to the member its marker names, contents unchanged (signed). Refused (`workspace_mismatch`, exit 50) unless the marker and the filesystem match again. Asks first. |
 
 | `stratum application add <manifest.json> [--operation-id id] [--yes]` | Approves the application a manifest describes (signed). The manifest (JSON, at most 256 KiB) is checked for shape against the widest ceilings any node allows, shown, and sent as written; the node checks it against its own ceilings and refuses it unless its runner reports the image ID on the tenant daemon with no volume declared (`image_absent`, `image_has_volumes`: exit 41). Asks first. |
+| `stratum application egress <application> --external on\|off [--lan on\|off] [--actuation on\|off] [--operation-id id] [--yes]` | Sets an application's egress approvals as a whole (signed): `--external` is required, `--lan` and `--actuation` are off when omitted, so leaving one out withdraws it. Nothing is in force for a member until they consent. |
 | `stratum application list` | Lists every application: state, name and version, image ID, approval time and installation count (signed). |
 | `stratum application withdraw\|approve\|disable <id> [--operation-id id] [--yes]` | `withdraw` stops new installations (existing ones keep running); `approve` makes a withdrawn application installable again; `disable` is the final emergency stop: every installation's key is disabled and its jobs stopped (signed). Asks first. |
 | `stratum installations` | Lists every installation on the node: owner, application, state, key-disable reasons, job counts and grant state; never a job's result body (signed). |
@@ -147,6 +152,9 @@ Nothing waits for the clock.
 | `stratum app withdraw <installation> [--yes]` | Withdraws the installation, then removes its authorisation from each granted container's ACL and reports the cleanup. Asks first. Exit 43 while any container's cleanup is still pending. |
 | `stratum app cleanup <installation> [--yes]` | Finishes an interrupted cleanup: for each container the node lists as pending, edits the installation's authorisation out of its ACL with `If-Match`, reads it back and reports it at once. Asks first. |
 | `stratum app resume <installation> [--yes]` | After a restore, enables the installation's key again (removes the `restore` reason only). Asks first. |
+| `stratum app secret list <installation>`, `set <installation> <name> --node <DID> [--file PATH]`, `delete <installation> <name>` | The secrets an application declares. `set` reads the value from a file or standard input, never from an argument, and encrypts it here to the node's signer after the node's signature over its recipient verifies against `--node`; no command prints a value. `list` exits 66 when a required secret has none; a refused secret exits 65. |
+| `stratum app egress <installation>` | Shows the egress an installation consented to: the destinations its jobs may reach, the secret names the consent covered, what is in force now and the bytes carried today. Exit 68 when you consented to destinations and none is in force now. |
+| `stratum app egress-consent <installation> [--yes]` | Consents again to the egress the node now offers an installation: shows the terms on offer, checks them against the application's manifest, asks, and sends the hash of what it showed. Exit 67 when the terms are not the ones shown. |
 | `stratum memory grant create --peer <did> --grantee <did> --namespace <name>… (--expires-in <d> \| --expires-at <unix>) [--operation-id id] [--yes]` | Grants a principal on a trusted peer node read access to named namespaces of your memory, at most 90 days. Notes what a grant cannot promise (with `--yes` too), asks, and prints the grant and the command the grantee runs. To retry, pass the printed `--operation-id` and `--expires-at`. See [memory grants](https://github.com/DreamLab-AI/stratum/blob/main/docs/memory-grants.md). |
 | `stratum memory grant list`, `stratum memory grant revoke <grant> [--yes]` | Your grants, live and revoked, newest first; revokes one (asks first). |
 | `stratum memory remote search <query> [--limit n]`, `stratum memory remote retrieve <key>`, with `--peer <did> --grantor <did> --grantor-origin <origin> --namespace <name> [--wait-secs n]` | Asks a granting node, through your node, under a grant to your key. The request is signed for `<grantor origin>/api/v1/memory/federated` and carried over federation (kinds 24510 and 24511, provisional). Waits up to `--wait-secs` (default 30, at most 120) and prints the answer, escaped. Exit 53 to 57 for the outcomes other than an answer. |
@@ -182,11 +190,11 @@ $ stratum guide check proposal.json --plan plan.json  # dry run; writes the plan
 $ stratum guide apply plan.json                       # shows the changes with the question, applies
 ```
 
-A proposal is `{"stratum_proposal": 1, "changes": [{"path": "membership.max_tenants", "value": 12}]}` and is treated as untrusted: it may set only `node.name`, `membership.*`, `limits.*` and `runner.max_concurrent_jobs`, never a secret, never a string with a control, text-direction or zero-width character, and nothing the node's own validation refuses. The public origin, listen address, directories, backup recipients, secret references and federation egress stay with `stratum config apply --set`.
+A proposal is `{"stratum_proposal": 1, "changes": [{"path": "membership.max_tenants", "value": 12}]}` and is treated as untrusted: it may set only `node.name`, `membership.max_tenants`, `membership.invitations_enabled`, `membership.invitation_ttl_secs`, `membership.steward_invitation_ttl_secs`, `membership.removal_grace_days`, the `limits.*` fields other than the two `limits.egress_bytes_*` limits, `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant`, never a secret, never a string with a control, text-direction or zero-width character, and nothing the node's own validation refuses. The public origin, browser origins, stewards, listen address, directories, backup recipients, secret references, federation egress and the `egress.*` switches and byte limits stay with `stratum config apply --set`.
 
 A plan applies only to the configuration it was checked against. `guide apply` writes the changes to standard error with the question; to apply without being asked, pass `--plan-sha256` with the value `guide check` printed, then `--yes`.
 
-The description holds the node's name, membership settings and limits, and no secret. The current values of the reserved fields describe your host (addresses, directories, backup recipient keys) and are included only with `--include-reserved`. Not yet run against a real node.
+The description holds the node's name, membership settings and limits, and no secret. The current values of the reserved fields describe your host (addresses, directories, backup recipient keys) and are included only with `--include-reserved`. Run against a live node in part: no model was involved, and the cases the host run did not show are listed in the repository's roadmap.
 
 ## Bootstrap walk-through
 
@@ -689,11 +697,15 @@ administrator revokes them.
 | 62 | `subject_removed` (`steward invite` named a key whose membership the administrator ended, removed or cancelled; only the administrator can invite it again. Nothing was stored) |
 | 63 | `subject_is_member` (`steward invite` named a key that is a member already. Nothing was stored) |
 | 64 | Invalid command line, a calendar schedule the parser refuses included; nothing was sent |
+| 65 | `app secret`: a secret was refused, locally (the node's signature over its secret recipient did not verify, or the name is not one the application declares) or by the node (`secret_undeclared`, `secret_invalid`, `secret_stale`); nothing was stored |
+| 66 | `app secret list`: a secret the application requires has no value (never set, deleted, or lost in a restore); the list was printed |
+| 67 | `terms_changed`, or the client's own check of the egress terms found them not to be the ones shown; nothing was consented |
+| 68 | `app egress`: you consented to destinations and none is in force now; the list was printed |
 
 Codes 0 to 22 and 64 are as published in Step 1; 8, 9 and 23 to 33 were added
 in Step 2, 34 to 36 and 38 in Step 3a (`pod_unavailable` exited 21 before
 38 was given to it), 39 to 50 in Step 3b, 51 and 52 with guided setup, 53 to 57 in Step 4e, 58 and 59 with
-calendar schedules (Step 4f, slice 1), and 60 with steward invitations (forum tier). Code 37 is unassigned: an
+calendar schedules (Step 4f, slice 1), 60 to 63 with steward invitations (forum tier) and 65 to 68 with secrets and egress consent (Step 4f). Code 37 is unassigned: an
 earlier pre-release gave it to `lease_expired` when that was only the gate's
 log name for a decision. `lease_expired` is now the pod proxy's answer to a
 job; it and the other codes only a job or the controller meets

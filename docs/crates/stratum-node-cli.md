@@ -48,16 +48,19 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `member resume <did> [--operation-id ID] [-y]` | Returns a suspended member to the state it had. An archive taken in that suspension no longer counts for removal. | yes | yes |
 | `member archive <did> [--operation-id ID] [-y]` | Asks the node for an encrypted archive of a suspended member's pod and prints its directory, entry and byte counts and the archive reference. Writes to every pod pause while the node reads it, so it waits up to 15 minutes. | yes | yes |
 | `member remove <did> [--no-archive] [--operation-id ID] [-y]` | Removes a suspended member. The node requires an archive from the current suspension unless `--no-archive` is given; the waiver is written into the signed request, announced before the question, and recorded by the node. Prints the purge date, the archive reference or the waiver, and that other members' ACLs naming the key are untouched. | yes | yes |
+| `member wipe-workspace [<did>] [--slot SLOT [--quarantined]] [--operation-id ID] [-y]` | Empties the workspace slot a removed and purged member left behind, or a quarantined slot, and frees it. Exit 48 while a container of the owner or one mounting the slot exists; 49 when an entry could not be removed (each is printed; a rerun with the same operation ID resumes). | yes | yes |
+| `member release-workspace <did> [--reason TEXT] [--operation-id ID] [-y]` | Frees a removed or cancelled member's workspace slot now, before the grace ends, and wipes it. Cannot be undone: workspaces are in no backup. Pod data, the member's record and `purge_not_before` are not touched. Exit 48 while a container of the member or one mounting the slot exists; `--reason` is 1 to 200 characters, kept in the audit trail. | yes | yes |
 | `join --invitation ID --node DID --origin … [--connect …] [--wait-secs N] [-y]` | Tenant. Checks the admission notice, redeems the invitation, waits for the pod, writes, reads and deletes a probe, writes the profile card and its ACL, then confirms. A suspended key stops before the notice is shown. | tenant key | gate |
-| `pod ls`, `pod get`, `pod put`, `pod rm`, `pod acl get`, `pod acl put` | Tenant. Reads and writes resources and ACLs through the gate; `rm` never deletes the root ACL. | tenant key | gate |
-| `profile init [--replace]` | Tenant. Writes the public profile card `/pods/<key>/profile/card` and its ACL, reading first and creating only what is missing. A card that names the owner is left alone. A card that does not is reported and left alone, exit 7, unless `--replace`. An existing ACL is kept as it is. | tenant key | gate |
+| `pod ls`, `pod get`, `pod put`, `pod rm`, `pod acl get`, `pod acl put` | Tenant. Reads and writes resources and ACLs through the gate; `rm` never deletes the root ACL. `pod get` and `pod acl get` take `-o`/`--output FILE`, which writes the bytes to a new file (mode `0600`) instead of standard output. | tenant key | gate |
+| `profile init [--replace]` | Tenant. Writes the public profile card `/pods/<key>/profile/card.jsonld` and its ACL, reading first and creating only what is missing. A card that names the owner is left alone. A card that does not is reported and left alone, exit 7, unless `--replace`. An existing ACL is kept as it is. | tenant key | gate |
 | `profile show <did>` | Reads any member's profile with an unsigned request and prints it. Needs no key. Exit 13 when there is none. | no | gate |
+| `attach [SESSION] [--cols N] [--rows N]` | Tenant. Attaches the terminal to the member's persistent interactive workspace (`tmux` in `/workspace`) through the gate. `SESSION` is 1 to 32 ASCII letters, digits, `-` or `_`; `--cols` and `--rows` give the terminal size explicitly and are read from the terminal when omitted. | tenant key | gate |
 | `export -o ARCHIVE [--force]` | Tenant. Walks the caller's own pod into a `.tar.zst` archive with a manifest file beside it. Without `--force` neither name is ever replaced, even by a file that appears during the walk. | tenant key | gate |
 | `memory grant create --peer DID --grantee DID --namespace NAME… (--expires-in D \| --expires-at UNIX) [--operation-id ID] [-y]` | Tenant (Step 4e). Grants a principal on a trusted peer read access to named namespaces of the member's memory, at most 90 days; the node DID comes from the unsigned admission notice, which must name `--origin`. Checks the grant's own rules before sending (64), notes what a grant cannot promise on standard error with `--yes` too, and prints the command the grantee runs. | tenant key | gate |
 | `memory grant list`, `memory grant revoke GRANT [--operation-id ID] [-y]` | Tenant. The member's grants, newest first; revokes one (asks first). | tenant key | gate |
 | `memory remote search QUERY [--limit N]`, `memory remote retrieve KEY`, with `--peer DID --grantor DID --grantor-origin ORIGIN --namespace NAME [--wait-secs N]` | Tenant. Signs the inner request for `<grantor origin>/api/v1/memory/federated` over the exact body (which names the granting node as `node` and this node as `peer`), has the member's node carry it, and polls every 2 s for up to `--wait-secs` (0 to 120, default 30). The inner header is never printed; answer text is escaped. | tenant key | gate |
-| `memory remote show ID` | Tenant. A request the member sent: pending, answered (shown once) or expired. | tenant key |
-| `steward invite DID --origin … [--connect …] [--expires-in D] [--operation-id ID] [--expect-node DID]` | Steward (forum tier). Reads the node's DID from the unsigned admission notice, then signs one `POST /api/v1/steward/invitations` and prints the invitation and the join link `<origin>/#/join/<invitation>`. Exit 12 for a key not in `membership.stewards`, 60 for `no_capacity`, 61 for `self_invitation`, 62 for `subject_removed`, 63 for `subject_is_member`. | steward key | gate | gate |
+| `memory remote show ID` | Tenant. A request the member sent: pending, answered (shown once) or expired. | tenant key | gate |
+| `steward invite DID --origin … [--connect …] [--expires-in D] [--operation-id ID] [--expect-node DID]` | Steward (forum tier). Reads the node's DID from the unsigned admission notice, then signs one `POST /api/v1/steward/invitations` and prints the invitation and the join link `<origin>/#/join/<invitation>`. Exit 12 for a key not in `membership.stewards`, 60 for `no_capacity`, 61 for `self_invitation`, 62 for `subject_removed`, 63 for `subject_is_member`. | steward key | gate |
 
 `--set` values are typed by the schema: `true`/`false`, decimal integers, strings as written, and lists either comma-separated or by repeating the path (`path=` is the empty list).
 
@@ -78,21 +81,33 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 10–20 | One per server error code: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `payload_too_large`, `unsupported_media_type`, `invalid` (also an invalid preview), `too_many_challenges`, `backup_refused`, `internal` |
 | 21 | A server error code the client does not know |
 | 22–33 | `request_timeout`, `capacity_exhausted`, `invitation_refused`, `invitations_disabled`, `gate_unavailable`, `too_many_requests` (also `rate_limited`), `misdirected_request`, `method_not_allowed`, `insufficient_storage`, `precondition_failed`, `bad_gateway`, `gateway_timeout` |
-| 34–36, 38 | `suspended`, `archive_required`, `pod_data_present`, `pod_unavailable`. Code 37 is unassigned: an earlier pre-release gave it to `lease_expired`, which is the gate's log name for a decision, never a wire code, and now exits 21 like any unknown server code. 38 was not renumbered. |
+| 34–36, 38 | `suspended`, `archive_required`, `pod_data_present`, `pod_unavailable`. Code 37 is unassigned: an earlier pre-release gave it to `lease_expired`, when that was only the gate's log name for a decision. `lease_expired` is now the pod proxy's 503 to a job, one of the codes no person meets, and like them exits 21 if it ever reaches the client. 38 was not renumbered. |
 | 39 | `workspace_unavailable` |
 | 40 | `application_unavailable` |
 | 41 | `image_absent` or `image_has_volumes` |
 | 42 | The grant was not confirmed: consent refused (the ACLs written are removed), or an ACL read back differs from what was written |
 | 43 | A withdrawn grant's ACL clean-up is still pending |
 | 44 | A governing ACL holds a statement the client does not evaluate |
+| 45 | `runner_unavailable`: the node's runner could not be reached or refused; an approval stored nothing, a consent may have been recorded (the client says which) |
+| 46 | `signer_unavailable`: a create or consent was recorded but the signer has not yet made or enabled the key; the same `app install` with the same `--operation-id` finishes it |
+| 47 | `workspace_present`: the key's earlier workspace has not been wiped |
+| 48 | `workspace_in_use`: a container of the slot's owner, or one mounting the slot, still exists; the wipe or release did not start |
+| 49 | `workspace_wipe_incomplete`: the wipe stopped at an entry it could not remove; the same command resumes it |
+| 50 | `workspace_mismatch`: a slot's marker or filesystem is not what the request expects; the slot is quarantined |
 | 51 | `guide`: the proposal or plan file was refused by a local check; nothing about it was sent |
 | 52 | `guide apply`: the plan is stale; nothing was applied |
 | 53–57 | `memory remote`: the granting node answered `refused`, `stale`, `busy` or `unavailable`, or no answer arrived within 120 seconds of sending (`expired`) |
+| 58 | `schedule_too_frequent` or `schedule_fixed`: the schedule runs more often than the node or the application allows, the installation has no calendar schedule to change, or the application allows only `skip`; nothing was stored |
+| 59 | `member_limit`: the member already holds the most installations the node allows; nothing was stored |
 | 60 | `no_capacity`: `steward invite` found every slot held or promised; nothing was stored |
 | 61 | `self_invitation`: `steward invite` named the steward's own key; nothing was stored |
 | 62 | `subject_removed`: `steward invite` named a key whose membership the administrator ended (removed or cancelled); only the administrator can invite it again; nothing was stored |
 | 63 | `subject_is_member`: `steward invite` named a key that is a member already; nothing was stored |
 | 64 | Invalid command line, or a command that needs `--key-file` without one |
+| 65 | `app secret`: a secret was refused, locally or by the node (`secret_undeclared`, `secret_invalid`, `secret_stale`); nothing was stored |
+| 66 | `app secret list`: a secret the application requires has no value; the list was printed |
+| 67 | `terms_changed`, or the client's own check of the egress terms found them not to be the ones shown; nothing was consented |
+| 68 | `app egress`: the member consented to destinations and none is in force now; the list was printed |
 
 `app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`, `pod_unavailable`, `insufficient_storage`, `app_forbidden` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).
 
@@ -142,7 +157,7 @@ The checks to run once the tunnel is up are the host cases PO21 to PO27 in the [
 
 ## Guided setup
 
-`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*` but `membership.stewards`, `limits.*`, `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant`, and no string value may hold a control, format or separator character; the origin, listen address, directories, backup recipients, secret references and federation egress are reserved for `config apply --set`. Run against a live node, the refusals and the digest rule included ([host run](../evidence/guided-setup/host-run.md)).
+`guide` lets a model in the operator's own harness propose configuration while the client keeps the checking and the applying: [guide for operators](../guided-setup.md), [contract](../expectations/guided-setup.md). The client starts no model and reaches nothing but the node. A plan may change only `node.name`, `membership.*` but `membership.stewards`, `limits.*` but the two `limits.egress_bytes_*` limits, `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant` (22 fields; `stratum guide describe` marks them `guided: true`), and no string value may hold a control, format or separator character; the origin, browser origins, stewards, listen address, directories, backup recipients, secret references, federation egress and the `egress.*` fields are reserved for `config apply --set`. Run against a live node, the refusals and the digest rule included ([host run](../evidence/guided-setup/host-run.md)).
 
 ## What it deliberately does not do
 

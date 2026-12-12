@@ -3,7 +3,7 @@
 //! through the gate.
 //!
 //! **Pre-release:** this is `0.1.0-alpha`. The commands, output and API may
-//! change before 0.1.0, and nothing built on it has been deployed yet.
+//! change before 0.1.0. It runs against working nodes; the repository README says what has been run on a host.
 //!
 //! A Stratum node serves an administrative API on loopback only. `stratum`
 //! talks to that API over plain HTTP and holds the operator's own Nostr key;
@@ -31,7 +31,10 @@
 //!   `release-workspace`; see [`SuspendOptions`], [`RemoveOptions`],
 //!   [`WipeWorkspaceOptions`] and [`ReleaseWorkspaceOptions`]), `workspace` (`list`, `reinstate`),
 //!   `application` (`add`, `list`, `withdraw`, `approve`, `disable`; see
-//!   [`ApplicationAction`]) and `installations`.
+//!   [`ApplicationAction`]; `application egress` sets an application's
+//!   egress approvals) and `installations`. The forum-tier and
+//!   federation commands are `steward` (`invite`), `attach`, `federation`
+//!   (`peer`, `send`, `messages`) and `memory` (`grant`, `remote`).
 //!   Every authenticated request is signed with
 //!   [`NostrSecretKey::sign_request_with_nonce`](stratum_node_core::NostrSecretKey::sign_request_with_nonce)
 //!   over the exact URL, method and body bytes sent, with a fresh random
@@ -55,11 +58,13 @@
 //!   `acl put`), `export`, `profile init` and `profile show` take a
 //!   [`GateTarget`]: the node's
 //!   [`CanonicalOrigin`], which every request is signed for and named in
-//!   `Host`, and a loopback [`ConnectAddress`] the request is sent to over
-//!   plain HTTP. Every pod path is checked as a
+//!   `Host`, and either a loopback [`ConnectAddress`] the request is sent
+//!   to over plain HTTP, or, from another machine, TLS 1.3 to the public
+//!   origin ([`GateTarget::over_tls`], [`TlsOptions`]). Every pod path is checked as a
 //!   [`PodPath`](stratum_node_core::PodPath) before anything is sent.
 //! - **Applications.** `app` (`catalogue`, `install`, `list`, `show`,
-//!   `jobs`, `run`, `withdraw`, `cleanup`, `resume`) installs and withdraws
+//!   `jobs`, `run`, `schedule`, `secret`, `egress`, `egress-consent`,
+//!   `withdraw`, `cleanup`, `resume`) installs and withdraws
 //!   applications in the tenant's own pod. `install` ([`InstallOptions`])
 //!   checks the offered grant by rendering it again with
 //!   [`render_offered`](stratum_node_core::render_offered), reads the ACL

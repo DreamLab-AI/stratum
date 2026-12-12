@@ -61,7 +61,7 @@
 //!   group, and [`DirectoryAppKey`] is the gate directory's `app_keys`
 //!   entry.
 //! - **Calendar schedules (Step 4f).** [`CalendarSchedule`] is a restricted
-//!   five-field cron read in UTC: [`CalendarSchedule::latest_at_or_before`],
+//!   five-field cron read in UTC or an IANA time zone: [`CalendarSchedule::latest_at_or_before`],
 //!   [`CalendarSchedule::next_after`] and
 //!   [`CalendarSchedule::min_gap_from`] are what a scheduler and a client's
 //!   preview need, and each refusal names its [`CalendarRule`].

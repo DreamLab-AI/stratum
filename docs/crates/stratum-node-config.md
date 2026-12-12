@@ -43,6 +43,12 @@ Diagrams and the register of known limits: [PUB-02](https://github.com/DreamLab-
 | `limits.min_pod_free_bytes` | 1073741824 (0 turns the check off) | live |
 | `membership.removal_grace_days` | 30 (0 to 3650) | live |
 | `limits.pod_bytes_per_tenant` | 10737418240, 10 GiB (0 means no limit) | live |
+| `egress.external_enabled` | `false` | live |
+| `egress.lan_enabled` | `false` | live |
+| `egress.lan_cidrs` | empty (at most 16 private-space ranges; no range may hold an address the host holds) | live |
+| `egress.actuation_enabled` | `false` | live |
+| `limits.egress_bytes_per_lease` | 268435456, 256 MiB (1 to 1 TiB) | live |
+| `limits.egress_bytes_per_tenant_day` | 1073741824, 1 GiB (1 to 1 TiB) | live |
 
 The six membership and pod settings above were added in Step 2, and `membership.removal_grace_days` and `limits.pod_bytes_per_tenant` in Step 3a, all without a new schema version; because the public-configuration hash covers every field with its default filled in, every node's hash changes when it is upgraded. Step 3b-1 adds no field. `Config::removal_grace` turns the grace into a duration and `Config::is_over_quota` is the one definition of over quota: the limit is above zero and the pod's size is strictly above it. The node fixes the grace when a member is removed or cancelled and never gives less than 120 seconds, so `0` here still means 120 seconds there. `storage.state_dir` has no effect: the node's `--state-dir` argument is authoritative, because the state directory has to be known before the store holding the configuration can be opened, and the field's description now says so; the node neither drops the field nor checks it against the running directory. `node.canonical_origin` is what a node with pods signs tenant URLs over and hands to the gate and the pod server. `secrets.pod_admin_key_ref` is validated and not read, and its description says so: the node generates the pod admin key itself. `federation.egress_enabled` is validated but nothing acts on it yet.
 

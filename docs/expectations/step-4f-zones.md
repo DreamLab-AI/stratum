@@ -2,7 +2,7 @@
 
 **Status: released in `0.1.0-alpha.19`; SJ211 is armed on one host and not run ([record](../evidence/step-4f/alpha19-host-run.md#sj211-time-zones-armed-and-not-run)).** This is the time-zone half of the last slice of [Step 4f](../design/roadmap.md). The rest of slice 4 (the LAN class, re-consent, the server-name check and the actuation class) is a separate change with its own contract; it was split off because it changes the consent terms, and this does not. The contract was written before the code; every case below names the test that checks it, and each test exists. SJ211 is a host case and is **not claimed**: two installations are armed for the real changes of 2027-03-14 and 2027-04-03, and the node's own preview of their next runs matched the instants SJ202 and SJ203 state, which is a preview and not the case.
 
-Numbering: slices 1 to 3 hold SJ1 to SJ126 (`step-4f.md`); the other half of slice 4 starts at SJ127; this half is SJ200 to SJ216 (SJ212 to SJ216 were added when an independent review found the first gap search too slow and too narrow).
+Numbering: slices 1 to 3 hold SJ1 to SJ126 (`step-4f.md`); the other half of slice 4 starts at SJ127; this half is SJ200 to SJ218 (SJ212 to SJ216 were added when an independent review found the first gap search too slow and too narrow).
 
 "Checked by" names the layer first. **unit** names the crate; **store** is an acceptance test of `stratum-store`; **controller** is an integration test of one controller; **client** is a test of `stratum-node-cli` against its stand-in gate; **host** needs the target host and is **not claimed**.
 

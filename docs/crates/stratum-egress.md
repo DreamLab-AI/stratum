@@ -1,0 +1,49 @@
+# stratum-egress
+
+The host-side network daemons of a Stratum node: the job egress service, the workspace egress proxy, the sidecar relay and the in-container bridge. Internal to the node: it is not published to crates.io (`publish = false`). Operator guides: [scheduled jobs](../scheduled-jobs.md) (job egress), [workspace defaults](../workspace-defaults.md#4-allowlist-egress-proxy-over-unix-socket-stratum-egress-proxy) (the proxy) and [deploy/README.md](../../deploy/README.md). The contract for job egress is [Step 4f](../expectations/step-4f.md).
+
+## Four binaries
+
+| Binary | Where it runs | What it does |
+|---|---|---|
+| `stratum-egress-jobs` | Host or the node's egress container | The one process with a route out for jobs. It polls the controller's `egress.sock` once a second, makes a socket for each lease the controller lists, and tunnels `CONNECT` through it to the destinations listed for that lease and nowhere else. It holds no key, no lease secret and no policy of its own. |
+| `stratum-egress-proxy` | Host | An allowlisting HTTP `CONNECT` proxy on a Unix socket for members' workspaces, which have no network of their own. |
+| `stratum-sidecar-relay` | Host, as root | Binds one Unix socket per configured sidecar port and forwards each connection to one fixed target. |
+| `stratum-ws-bridge` | Inside a workspace | Turns those sockets into the loopback TCP ports, standard input and output, or `<name>:<port>` listeners that tools expect. |
+
+## Commands
+
+**`stratum-egress-jobs`**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--controller-socket` | the shared egress socket path (`/run/egress/egress.sock` in Compose) | The controller's egress socket. |
+| `--bridge DIR` | required | Where `<lease>/egress.sock` is made. It must not be the lease bridge. |
+| `--host-address CIDR` | none | An address the node host holds; repeat for each. Also read, comma-separated, from the variable `STRATUM_EGRESS_HOST_ADDRESSES`; the two are joined. An address in the list is never dialled as a LAN address, and with none the LAN class reaches nothing (`host_addresses_unset`). |
+
+**`stratum-egress-proxy`**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--socket PATH` | required | The Unix socket to bind. |
+| `--mode` | `666` | Octal mode of that socket; reach is gated by directory permissions and bind mounts. |
+| `--allow PATTERN` | none | An extra allowed domain, exact or `*.suffix`; repeatable. |
+| `--allowlist-file PATH` | none | A newline-delimited list added on top; lines starting `#` are ignored. |
+| `--no-defaults` | off | Start from an empty list instead of the built-in harness and registry domains. |
+| `--allow-port PORT` | `443` | Allowed destination ports; repeatable. Naming any port replaces the default, so name 443 again if it should stay. |
+
+The proxy refuses a destination that resolves to a non-public address (loopback, private, link-local, the cloud metadata addresses) even when the name is listed, and connects to the address it resolved, so there is no second lookup to race.
+
+**`stratum-sidecar-relay`** reads `/etc/stratum/sidecars.toml`. Each `[[sidecar]]` has a `name` (a single DNS label), a `port`, and exactly one target: `connect = "host:port"`, or `container = "<name>"` with `container_port = <port>`, a port on that container's own loopback reached from inside its network namespace (needs root; the container's process is looked up through the Docker API and checked again on every connection). Top-level keys: `socket_dir`, `docker_socket`, `socket_owner` and `socket_mode`. The example is `deploy/examples/sidecars.example.toml`.
+
+**`stratum-ws-bridge`** has four subcommands: `egress` (`--listen`, default `127.0.0.1:8118`, to `--socket`, default `/run/egress/egress.sock`), `gateway` (`--listen` `127.0.0.1:8119`, `--socket` `/run/gateway/gateway.sock`), `stdio` (`--socket`, default `/run/memory/memory.sock`) and `sidecars` (`--dir` `/run/sidecars`, `--rescan` seconds, default 10).
+
+## What the job service enforces
+
+The order of a tunnel, from `jobs/mod.rs`: the method must be `CONNECT` and the target `host:port`; the lease must be in a fresh view (answered within 300 seconds) and before its deadline; the lease's rate limit (30 `CONNECT` in any 60 seconds, refused ones counted) is charged; the destination must equal an entry of the lease's list exactly, before anything is resolved; then the resolved addresses are checked against the class, and for an external destination the opening `ClientHello` must name that destination. The byte limits per lease and per member per day are counted here and reported to the controller. The full order and its test names are in [Step 4f](../expectations/step-4f.md) (SJ100 onwards).
+
+## What it deliberately does not do
+
+- It never terminates TLS and holds no certificate; for an external tunnel it reads the opening `ClientHello` far enough to read the server name, and counts every byte after it.
+- It holds no secret value, no key and no policy: what a lease may reach comes from the controller's view.
+- The workspace proxy is a different trust decision from the job service: it serves a member's own workspace from an allowlist the operator writes, and it does not know about leases.
