@@ -1,8 +1,8 @@
 # Guided setup
 
-A node's configuration has 25 fields. If you would rather talk it through with a model than read the schema, `stratum guide` lets a model in a harness you already use propose values, while the checking and the applying stay with `stratum` and with you.
+A node's configuration has 37 fields, 22 of which a proposal may set (`stratum guide describe` marks each one `guided: true` or `guided: false`, so that is the list to trust if this page ever falls behind). If you would rather talk it through with a model than read the schema, `stratum guide` lets a model in a harness you already use propose values, while the checking and the applying stay with `stratum` and with you.
 
-**Status: built and run on a host.** The commands are in the client, tested against its fake node, and were run against a live node on 8 December 2026: [record](evidence/guided-setup/host-run.md). They were released in `0.1.0-alpha.12`.
+**Status: built and run on a host in part.** The commands are in the client, tested against its fake node, and were run against a live node on 8 December 2026, with proposals written by hand: [record](evidence/guided-setup/host-run.md). Not run: a proposal written by a model, the four harnesses of GS16, the racing-409 clause of GS15, exit 52 against an older configuration and a `restart`-class change. They were released in `0.1.0-alpha.12`.
 
 Stratum starts no model, holds no model credential and makes no network call for this beyond the loopback requests to your node. A node configured this way is identical to one configured with `stratum config apply --set`.
 
@@ -42,11 +42,11 @@ All three need the operator key (`--key-file`) and a claimed node; claim it firs
 A proposal is untrusted. It may set only these fields:
 
 - `node.name`
-- `membership.max_tenants`, `membership.invitations_enabled`, `membership.invitation_ttl_secs`, `membership.removal_grace_days`
-- every `limits.*` field
+- `membership.max_tenants`, `membership.invitations_enabled`, `membership.invitation_ttl_secs`, `membership.steward_invitation_ttl_secs`, `membership.removal_grace_days`
+- the `limits.*` fields except the two egress byte limits: `limits.max_body_bytes`, `limits.max_outstanding_challenges`, `limits.max_pod_body_bytes`, `limits.admission_requests_per_minute`, `limits.min_pod_free_bytes`, `limits.pod_bytes_per_tenant`, `limits.job_max_cpus`, `limits.job_max_memory_bytes`, `limits.job_max_pids`, `limits.job_max_tmp_bytes`, `limits.job_max_timeout_secs`, `limits.workspace_bytes_per_tenant`, `limits.installations_per_tenant` and `limits.job_min_interval_secs`
 - `runner.max_concurrent_jobs` and `runner.max_concurrent_jobs_per_tenant`
 
-It may not set `node.canonical_origin`, `node.browser_origins`, `membership.stewards`, `listen.address`, `storage.state_dir`, `storage.backup_dir`, `backup.age_recipients`, `secrets.pod_admin_key_ref` or `federation.egress_enabled`. Those decide who the node is, which other sites' pages may act with members' keys, who besides you may admit members, where it listens and stores, who can read its backups and whether it talks to other nodes. The model can still advise you on them; you set them with `stratum config apply --set`.
+It may not set `node.canonical_origin`, `node.browser_origins`, `membership.stewards`, `listen.address`, `storage.state_dir`, `storage.backup_dir`, `backup.age_recipients`, `secrets.pod_admin_key_ref`, `federation.egress_enabled`, `egress.external_enabled`, `egress.lan_enabled`, `egress.lan_cidrs`, `egress.actuation_enabled`, `limits.egress_bytes_per_lease` or `limits.egress_bytes_per_tenant_day`. Those decide who the node is, which other sites' pages may act with members' keys, who besides you may admit members, where it listens and stores, who can read its backups, whether it talks to other nodes and what members' jobs may send outside it. A field the schema gains later is reserved until it is classified on purpose. The model can still advise you on them; you set them with `stratum config apply --set`.
 
 A proposal with any other member, an unknown or reserved field, a field twice, a value of the wrong type, a string that looks like a key, token or PEM block, or a string with a character that does not print as itself (a control character, a text-direction or zero-width character, a line or paragraph separator) is refused whole, with every problem listed (exit 51), before anything is sent to the node. The node then validates the result exactly as it would on apply, and every error is listed with its field (exit 17).
 

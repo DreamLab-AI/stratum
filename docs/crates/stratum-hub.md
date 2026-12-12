@@ -1,6 +1,6 @@
 # stratum-hub
 
-The host daemon that serves stdio MCP servers to workspace containers over Unix sockets, and its binary, `stratum-hub`. Built for publication to crates.io (`cargo install stratum-hub`); the library exposes the configuration and the start-up path so the daemon can be driven from tests.
+The host daemon that serves stdio MCP servers to workspace containers over Unix sockets, and its binary, `stratum-hub`. Built for publication to crates.io (`cargo install stratum-hub --version <version> --locked`; every release is a pre-release, so cargo needs the version); the library exposes the configuration and the start-up path so the daemon can be driven from tests.
 
 ## What it is for
 

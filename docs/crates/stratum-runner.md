@@ -81,6 +81,8 @@ This has not had a host run: it is covered by the runner's tests on temporary di
 | `POST /v1/containers/{lease}/stop` | state and exit code | 404 for an unknown lease; 503, 502 |
 | `DELETE /v1/containers/{lease}` | `{}` (also when already gone) | 409 for a running container |
 | `POST /v1/owners/{pk}/stop` | the owner's containers left afterwards | any failed stop fails the call |
+| `POST /v1/workspaces/ensure` | ensures a member's workspace worker container for an assigned slot is running | 400 on a malformed slot name or body; the runner's own refusals by code |
+| `GET /v1/workspaces/attach` with `Upgrade: stratum-pty` | upgrades the connection to the pseudo-terminal stream of a member's workspace session (the controller's `GET /api/v1/sessions/stream` bridges to it) | 400 `upgrade` without the header, 400 naming a missing or malformed attach header |
 
 Any other path is 404; a wrong method on a known path is 405 with the code `bad_request`. Every refusal is the Step 1 error shape built from static strings.
 

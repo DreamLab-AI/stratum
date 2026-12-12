@@ -45,9 +45,9 @@ nodes, shared by the node controller and the `stratum` command-line client:
   `render_offered` renders the WAC authorisations (`OfferedGrant`) a member
   consents to, byte for byte as the node stores them, and `Schedule` does an
   interval installation's period arithmetic.
-- `CalendarSchedule`: a restricted five-field cron read in UTC, with
-  `latest_at_or_before`, `next_after` and `min_gap_secs`, no clock and no
-  time-zone data. Each refusal names its `CalendarRule`. `MissedPolicy`
+- `CalendarSchedule`: a restricted five-field cron read in UTC or an IANA zone, with
+  `latest_at_or_before`, `next_after` and `min_gap_secs`, no clock and the
+  bundled IANA time-zone database. Each refusal names its `CalendarRule`. `MissedPolicy`
   says what becomes of occurrences that passed while nothing could run, and
   `ManifestSchedule` is the bound an application's author sets.
 - The bodies of the administrator's application routes and the member's

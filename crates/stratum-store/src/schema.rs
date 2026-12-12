@@ -26,9 +26,13 @@ use crate::error::OpenError;
 /// `federation_outbox` and `federation_inbox`; version 6 (Step 4e) adds
 /// `memory_grant`, `memory_request_seen` and `memory_remote_request`;
 /// version 7 (Step 4f, slice 1) adds the calendar schedule columns of
-/// `installation`, `job.scheduled_for`, and indexes on `lease` and `job`.
+/// `installation`, `job.scheduled_for`, and indexes on `lease` and `job`;
+/// version 8 (Step 4f, slice 2) adds `installation_secret` and
+/// `secret_release`; version 9 (Step 4f, slice 3) adds the tables of the
+/// external egress class; version 10 (Step 4f, slice 4b) adds four columns to
+/// the two egress tables of version 9 for the LAN class and actuation.
 ///
-/// [`Store::open`](crate::Store::open) migrates a version 1 to 6 file to
+/// [`Store::open`](crate::Store::open) migrates a version 1 to 9 file to
 /// this version in one immediate transaction, which also appends one
 /// `store.migrated` audit record; a failure anywhere in it leaves the file
 /// as it was. Each migration step writes its own target version, so the
@@ -39,7 +43,7 @@ use crate::error::OpenError;
 /// `audit_encoding_version` is not [`AUDIT_ENCODING_VERSION`]
 /// ([`OpenError::UnsupportedAuditEncoding`]). There is no downgrade: a
 /// Step 3a binary refuses a version 4 file without changing it, and a
-/// binary that knows version 6 refuses a version 7 file.
+/// binary that knows version 9 refuses a version 10 file.
 pub const DB_SCHEMA_VERSION: u32 = 10;
 
 /// The schema version Step 4f, slices 1 to 3, wrote at their last: the

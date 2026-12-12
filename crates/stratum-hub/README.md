@@ -31,7 +31,7 @@ mode.
 ## Install and run
 
 ```sh
-cargo install stratum-hub
+cargo install stratum-hub --version <version> --locked   # a pre-release needs --version
 stratum-hub --check --config /etc/stratum/hub.toml   # validate, print the sockets
 stratum-hub --config /etc/stratum/hub.toml
 ```

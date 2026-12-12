@@ -87,6 +87,26 @@ On `tenant.sock`, reached only through the gate: `GET /api/v1/admission/notice` 
 
 Any other path, or a known path with the wrong method, is 404.
 
+### Routes not listed above
+
+These routes are in the code and were missing from this page. Each is signed as the table above says for its socket; the CLI command that calls it is named where there is one.
+
+| Route | Socket and signer | What it does |
+|---|---|---|
+| `GET /favicon.ico` | loopback, anyone | An empty 204, so a browser's unprompted request is not a console error. There is no icon. |
+| `POST /api/v1/federation/peers`, `GET /api/v1/federation/peers` | loopback, the administrator | Introduce a trusted peer node (the body names this node, the peer, a `wss://` relay URL, the direction, the allowed kinds and an operation ID) and list the peers. `stratum federation peer add` and `peer list`. |
+| `POST /api/v1/federation/peers/{peer}/withdraw` | loopback, the administrator | Withdraws a peer; `{peer}` is its DID or 64-hex key. `stratum federation peer withdraw`. |
+| `GET /api/v1/workspace/slots` | loopback, the administrator | Every workspace slot with its state, owner, generation and what the runner last reported. `stratum workspace list`. |
+| `POST /api/v1/workspace/slots/{slot}/wipe`, `.../reinstate` | loopback, the administrator | Wipes a quarantined slot, or returns a quarantined slot to the member its marker names. `stratum member wipe-workspace --slot … --quarantined`, `stratum workspace reinstate`. |
+| `POST /api/v1/members/{pk}/wipe-workspace`, `.../release-workspace` | loopback, the administrator | Empties and frees the slot a removed and purged member left, or (release) frees a removed or cancelled member's slot before the grace ends and wipes it; both replayable by operation ID. `stratum member wipe-workspace`, `member release-workspace`. |
+| `POST /api/v1/applications/{id}/egress` | loopback, the administrator | Sets an application's egress approvals as a whole: `external`, `lan` and `actuation`, the last two off when omitted. Answers the approval after the change. `stratum application egress`. |
+| `GET /api/v1/installations/{id}/egress` | `tenant.sock`, the owning member | What the installation consented to, what is in force now and the bytes carried today. `stratum app egress`. |
+| `POST /api/v1/installations/{id}/egress-consent` | `tenant.sock`, the owning member | Consents again, by hash, to the terms the node now offers an active installation; `terms_changed` (409) when they are not the ones shown. `stratum app egress-consent`. |
+| `POST /api/v1/sessions/attach` | `tenant.sock`, an `active` member | Ensures the member's workspace slot and worker, then mints a single-use attach ticket (30 seconds, at most 256 held). The body is `{"cols", "rows", "session"}`, each optional: a terminal size of 1 to 1,000 and a session name of 1 to 32 ASCII letters, digits, `-` or `_`. `stratum attach`. |
+| `GET /api/v1/sessions/stream` | `tenant.sock`, the member who holds the ticket | Consumes the ticket, upgrades the connection to a WebSocket and bridges it to the runner's pseudo-terminal stream. Suspending, removing or cancelling the owner closes it at once. |
+
+The runner's own `/v1/workspaces/ensure` and `/v1/workspaces/attach` are on `runner.sock`, not on this daemon; see [stratum-runner](stratum-runner.md).
+
 ## What a request passes
 
 1. At most 64 connections are served at once; a request head must arrive within 10 seconds of the connection opening or of the previous response, or the connection is closed.
@@ -123,7 +143,7 @@ Mutating routes are checked in this order: signature, administrator, stored resp
 - No administrator rotation and no rebind route. A lost administrator key means restore or reinstall.
 - No secret resolution: secret references in the configuration are stored and redacted, never resolved.
 - `storage.state_dir` in the configuration has no effect in Step 1; `--state-dir` is authoritative.
-- No federation. `federation.egress_enabled` is stored but nothing acts on it yet.
+- No sending without the switch. `federation.egress_enabled` (off by default) gates what the node sends to other nodes: the outbox worker, `POST /api/v1/federation/messages` (refused with a message naming the setting), the memory request route and the answering of memory requests (Step 4e).
 - No custody of keys, and no route that creates an application key.
 - No deletion of pod data from the running server: removal leaves the data until `stratumd purge`.
 - No HTTP access to pod data. It calls only the pod server's provision route and its NodeInfo; it reads the pod data directory only to back it up, to archive one member, to measure free space and each pod's size, and to test for a key's pod data; it writes it only in an offline restore and deletes from it only in an offline purge.

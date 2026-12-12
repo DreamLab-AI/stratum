@@ -452,6 +452,7 @@ pub struct MemberView {
     /// The current suspension's work part (the runner); `null` unless
     /// `suspended`.
     pub work: Option<WorkPart>,
-    /// The member's workspace slot; always `null` in Step 3b-2.
+    /// The member's workspace slot (its current generation's, else any slot
+    /// still naming the member that is not free); `null` when it has none.
     pub workspace: Option<WorkspaceView>,
 }

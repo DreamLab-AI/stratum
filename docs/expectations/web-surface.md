@@ -122,7 +122,7 @@ The gate's rows: how `/` and `/_stratum/assets/<build-id>/<name>` are served, th
 | # | Expectation | Checked by |
 |---|---|---|
 | WS50 | The committed dist is five non-empty files. `index.html` names its assets only through `{{assets}}`, names nothing but the four assets, and holds no inline script, `style` element, `style` attribute, event-handler attribute or `javascript:` URL. `stratum_web_bg.wasm` starts with the WebAssembly magic. The check itself is shown to find each kind of inline code. | gate (`ws50_*`) |
-| WS51 | The build ID is the first 16 lower-case hex digits of the SHA-256 over the five files in order, each preceded by its name, a NUL, its decimal length and a line feed; computed once at start. | unit (`build_id_is_the_documented_digest`, against `sha256sum`), gate (`ws52`, recomputed in the test) |
+| WS51 | The build ID is the first 16 lower-case hex digits of the SHA-256 over the five files in order, each preceded by its name, a NUL, its decimal length and a line feed; computed once at start. | unit (`build_id_is_the_documented_digest`, against `sha256sum`), gate (`ws52_the_page_is_served_with_exactly_its_fields`, recomputed in the test) |
 | WS52 | `GET /` is `index.html` with every token replaced by `/_stratum/assets/<build-id>` and no token left, with exactly the ten page fields in order. | gate, unit |
 | WS53 | `HEAD /` is the head of `GET /`, byte for byte, and no body. | gate |
 | WS54 | The page's policy is built from the directory's canonical origin and nothing in the request (`Host` case, `X-Forwarded-*`, `Forwarded`, `Referer`). `script-src` is the asset path and `'wasm-unsafe-eval'`; `style-src` is the asset path; neither allows `'self'`, inline, `data:`, `blob:` or a wildcard. | gate |
