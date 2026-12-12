@@ -8,7 +8,7 @@
 
 Stratum turns a single Linux host into a shared home for applications and AI coding workspaces, where each member holds the keys to their own data. The operator invites people and approves the software. Each member brings a Nostr key, gets a personal [Solid pod](https://solidproject.org/), and decides which applications may read or write which parts of it. The node never holds a member's key.
 
-Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see [Where it stands](#where-it-stands) and [Maturity](#maturity). The current pre-release is `0.1.0-alpha.21`.
+Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see [Where it stands](#where-it-stands) and [Maturity](#maturity). The current pre-release is `0.1.0-alpha.22`.
 
 ## What you get
 
@@ -87,7 +87,7 @@ Five limits of the current release are worth knowing:
 
 ## Where it stands
 
-Pre-release `0.1.0-alpha.21` is published on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.21), and its three client and library crates (`stratum-node-core`, `stratum-node-config` and `stratum-node-cli`) are on crates.io at the same version. The deployment lock and the client checksum are refreshed for it.
+Pre-release `0.1.0-alpha.22` is published on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.22), and its three client and library crates (`stratum-node-core`, `stratum-node-config` and `stratum-node-cli`) are on crates.io at the same version, as is `stratum-hub`. The deployment lock and the client checksum are refreshed for it. It is a hardening release that follows an outside review of `0.1.0-alpha.21`; the earlier `0.1.0-alpha.21` is also published.
 
 **What works today.** Install a node, claim it, invite members and give each a pod behind the gate. Run approved applications as isolated jobs on a schedule, with secrets and approved egress. Open a private AI coding workspace with `stratum attach`. Connect two nodes and share memory between them under a grant. Back up, restore and read a hash-chained audit trail. Since `0.1.0-alpha.14`, the node also serves browser origins the operator lists, takes steward invitations, mounts named project directories into a workspace, and runs several nodes on one host.
 
@@ -95,9 +95,9 @@ Pre-release `0.1.0-alpha.21` is published on [GitHub](https://github.com/DreamLa
 
 **Roadmap.** The [roadmap](docs/design/roadmap.md) marks these items complete: preflight, fresh install, membership and pods, the public origin, suspension and departure, isolated work and revocation (keys behind the signer, isolated jobs, workspace slots), federation transport, memory access from a federated node, and the JSON-LD profile card. These are built and have been run on a host in part, so their boxes stay open: sessions and the workspace profile (4b), memory and model routing (4c), scheduled jobs with egress and secrets (4f), the forum tier, project mounts, the RVF export sidecar, guided setup, multi-repo workspaces, skills added at run time (first slice released) and the restore half of step 5. Not built, or deferred: service nodes and governed corpus packages, optional sidecars (4d), the rest of step 5 (Obsidian sync, per-member VisionClaw isolation, forum-governed ontology changes) and the Agentbox exchange (4a-live). The [Maturity](#maturity) table gives the host evidence for each.
 
-**Not yet.** Parts of `0.1.0-alpha.21` have not been run on a host: the harness image build with its load check, the refusals of the host's own addresses, `release-workspace` against a member who has not left or a workspace in use, the per-slot directory and egress proxy host commands, and `agy` and OpenCode through the new profile ([what the run did not verify](docs/evidence/step-4f/alpha21-host-run.md#what-this-run-did-not-verify)). No run on rootful Docker is recorded. The time-zone host case waits for the clock changes of 2027. `agy` has not been shown listing the profile's MCP servers. No request has reached a model provider through the gateway. No harness has been seen finishing a decline end to end.
+**Not yet.** Nothing in `0.1.0-alpha.22` has been run on a host. Of `0.1.0-alpha.21`, these parts have not been run on a host: the harness image build with its load check, the refusals of the host's own addresses, `release-workspace` against a member who has not left or a workspace in use, the per-slot directory and egress proxy host commands, and `agy` and OpenCode through the new profile ([what the run did not verify](docs/evidence/step-4f/alpha21-host-run.md#what-this-run-did-not-verify)). No run on rootful Docker is recorded. The time-zone host case waits for the clock changes of 2027. `agy` has not been shown listing the profile's MCP servers. No request has reached a model provider through the gateway. No harness has been seen finishing a decline end to end.
 
-> **Independent review.** The source was reviewed by two outside model families (adversarial security passes and a gap analysis), and every finding was checked against the code before it was accepted. The fixes for the verified findings are merged on `main` and are planned for `0.1.0-alpha.22`, which is not yet released. Nothing in them has been run on a host. [The record](docs/review/2026-12-external-review.md) lists each finding, what fixed it, what was refuted and the limits that remain.
+> **Independent review.** The source was reviewed by two outside model families (adversarial security passes and a gap analysis), and every finding was checked against the code before it was accepted. The fixes for the verified findings are released in `0.1.0-alpha.22`. Nothing in them has been run on a host. [The record](docs/review/2026-12-external-review.md) lists each finding, what fixed it, what was refuted and the limits that remain.
 
 ## Maturity
 
