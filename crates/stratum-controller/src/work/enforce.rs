@@ -927,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn the_retry_wait_doubles_to_a_ceiling_and_starts_again_after_a_success() {
+    fn the_retry_wait_doubles_to_a_ceiling() {
         let mut wait = None;
         let mut seen = Vec::new();
         for _ in 0..6 {
