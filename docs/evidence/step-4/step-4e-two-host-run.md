@@ -38,11 +38,12 @@ Two nodes on `0.1.0-alpha.12`, built on each host from the release source, were 
 - The entries were inserted with SQL by the database administrator, not written through the member's memory socket.
 - `memory remote retrieve` was not exercised on the hosts; every request was a search.
 
+<a id="mg35-at-alpha19"></a>
 ## MG35 at `0.1.0-alpha.19`
 
 Run on 11 December 2026 on two nodes at `0.1.0-alpha.19`, the granting node on a public host and the asking node on a second host. The same maintenance window also ran the clock half of another contract's case; its result is recorded in [the Step 4f host run](step-4f-slice-1-host-run.md#alpha19-sj39).
 
-**Baseline.** Before the window, a grant from a test member on the granting node to a test member on the asking node was in place. The grantee's search exited 0 and printed the granted snippet. A search for a key the grant does not name was refused, exit 53. Both clocks were synchronised (the granting node's clock was within a second of the asking node's).
+**Baseline.** Before the window, a grant from a test member on the granting node to a test member on the asking node was in place. The grantee's search exited 0 and printed the granted snippet. A search signed by a member whose key the grant does not name was refused, exit 53 (that refusal, 0/53, is from the setup run about two minutes before the window; the window's own pre-flight re-checked only the exit 0). The two clocks agreed to the second, and the granting host reported NTP synchronised.
 
 **What was done.**
 
@@ -50,7 +51,7 @@ Run on 11 December 2026 on two nodes at `0.1.0-alpha.19`, the granting node on a
 2. Time synchronisation was switched off and the clock stepped 90 seconds ahead (20:47:59 became 20:49:29).
 3. The grantee's search from the asking node ran with the granting node 90 seconds ahead.
 4. The clock was restored **without using the network**: true time was computed as the recorded epoch plus the uptime elapsed since, and set directly. Time synchronisation was then switched back on and the host reported it synchronised. By the output's own timestamps the clock showed the wrong time for about seven seconds of true time. The watchdog was then cancelled.
-5. The same search ran again.
+5. The same search ran again, up to three times 20 seconds apart until it exited 0. Only the final exit code was printed, so whether the first attempt succeeded is not recorded.
 
 | Step | Observed |
 |---|---|
@@ -64,4 +65,5 @@ Run on 11 December 2026 on two nodes at `0.1.0-alpha.19`, the granting node on a
 - Only the granting node's clock was moved. The asking node's clock being 90 seconds off was not run.
 - One skew (+90 s, ahead), one request each side of it. No other offsets, and no search for the edge of the freshness window.
 - An extra, informational request to the skewed node's own gate was refused (`signed request is not valid`). It is not a contract case and is not counted.
+- How soon after the correction the search worked (the script retried up to three times and printed only the last exit code).
 - The baseline used test members and a test entry, not a member's real memory.

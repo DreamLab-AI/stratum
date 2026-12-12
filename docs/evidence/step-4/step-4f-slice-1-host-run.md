@@ -34,15 +34,17 @@ Two nodes were upgraded in place from `0.1.0-alpha.12` to `0.1.0-alpha.13`, and 
 - Node B ran no scheduled job.
 - The hour had three installations and two-second jobs. It says nothing about a node at its limits.
 
-## SJ38 at `0.1.0-alpha.17` {#alpha17-sj38}
+<a id="alpha17-sj38"></a>
+## SJ38 at `0.1.0-alpha.17`
 
 Run on a third node (**node C**, 11 December 2026) at `0.1.0-alpha.17`, with the report application in its test mode (jobs pause until released). Three installations held jobs: one member with two installations and two other members with one each. The per-tenant limit was raised to 2 for the case, so that holding both slots was possible, and both limits were restored afterwards. `runner.max_concurrent_jobs` was 4 and was set to 2 for the case; the run restored both limits.
 
 Order: the first member's first job and the second member's job took both slots; the first member's second job and the third member's job queued behind them; releasing the second member's job freed one slot. The third member's job (no job running) was claimed before the first member's second job (one already running). A sampler of the store over the run took 100 samples, at most 2 running, **no sample with a member holding both slots while another waited**. **SJ38 passes.** The clock half of SJ39 was not run at that point; see the next section.
 
-## SJ39, the clock half, at `0.1.0-alpha.19` {#alpha19-sj39}
+<a id="alpha19-sj39"></a>
+## SJ39, the clock half, at `0.1.0-alpha.19`
 
-Run once on 11 December 2026 on a node at `0.1.0-alpha.19`, in the same maintenance window as [MG35](step-4e-two-host-run.md#mg35-at-010-alpha19). Times are UTC. **It meets the reworded SJ39. It was run once.**
+Run once on 11 December 2026 on a node at `0.1.0-alpha.19`, in the same maintenance window as [MG35](step-4e-two-host-run.md#mg35-at-alpha19). Times are UTC. **It meets the reworded SJ39. It was run once.**
 
 **What was done.**
 
@@ -58,13 +60,13 @@ Run once on 11 December 2026 on a node at `0.1.0-alpha.19`, in the same maintena
 |---|---|---|
 | After the resume, before the step | A: 20:50, 20:55, 21:00. B: 20:50, 21:00 | 5 jobs, 0 duplicate pairs, 0 `cursor_reset`, 1 `missed` |
 | End of the hold, before the restore | The job list was not printed. Only the per-mark counts were: A 1 at 20:55 and 1 at 21:00; B 1 at 20:55 and 1 at 21:00 | not printed |
-| After the restore | A: 20:50, 20:55, 21:00, 21:10. B: 20:50, 21:00, 20:55, 21:10 | 8 jobs, **0 duplicate pairs**, **2 `cursor_reset`**, **3 `missed`** |
+| After the restore | A: 20:50, 20:55, 21:00, 21:10. B: 20:50, 20:55, 21:00, 21:10 (the 20:55 job made during the hold) | 8 jobs, **0 duplicate pairs**, **2 `cursor_reset`**, **3 `missed`** |
 
 Reading it:
 
 - B's resume at 21:00:44 made one catch-up job, for 21:00. B had no job for 20:55.
-- Setting the clock back put both cursors (at 21:00) 504 seconds ahead of the node's time, more than the 300 second slack, so each was reset: two `cursor_reset` records.
-- When the node's time reached 20:55 again, A already had a job for it and made no second. B had none, so B got its first job for 20:55. This is the behaviour the reworded SJ39 describes.
+- By the code, setting the clock back put both cursors (at 21:00) 504 seconds ahead of the node's time, more than the 300 second slack, so each was reset: two `cursor_reset` records.
+- Inferred: when the node's time reached 20:55 again, A already had a job for it and made no second. B had none, so B got its first job for 20:55. This is the behaviour the reworded SJ39 describes.
 - No occurrence of either member has two jobs.
 - After the restore the node's time jumped from about 21:00:45 to 21:10:45. Both members got one job, for 21:10; 21:05 was passed over.
 

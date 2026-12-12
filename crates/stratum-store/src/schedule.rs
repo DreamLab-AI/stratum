@@ -17,8 +17,11 @@
 //! the installation is `pending` or `running`. Considering moves the cursor
 //! to the latest such occurrence, in the transaction that makes the job, so
 //! an occurrence never yields two jobs: not across a restart, and not when
-//! the clock is set back, because the cursor and the job's unique
-//! (installation, period) key both refuse it.
+//! the clock is set back, because the job's unique (installation, period)
+//! key refuses a second. The cursor refuses it too, but only while the clock
+//! is set back by no more than `CLOCK_STEP_SLACK_SECS`: beyond that the
+//! cursor is reset, and an occurrence with no job can get its one job when
+//! its time comes again (SJ39).
 //!
 //! | What happens | Cursor | Job | Audit |
 //! |---|---|---|---|
@@ -359,8 +362,9 @@ fn cursor_of(installation: &Installation) -> Option<UnixTime> {
 /// Starts a calendar installation's schedule again from `now`, inside the
 /// caller's transaction: every occurrence since the cursor is passed over
 /// (one `schedule.missed` with `reason`, unless the schedule is paused or
-/// none fell) and the cursor becomes `now`, so nothing earlier ever runs,
-/// whatever the policy. Does nothing for an installation without a
+/// none fell) and the cursor becomes `now`, so nothing earlier runs, whatever
+/// the policy, unless a later clock step back of more than
+/// `CLOCK_STEP_SLACK_SECS` resets the cursor below it (SJ39). Does nothing for an installation without a
 /// calendar schedule or one that is not `active`.
 pub(crate) fn restart_cursor(
     tx: &Connection,
