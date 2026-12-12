@@ -23,8 +23,10 @@
 //! the set of slots being reserved: the reconcile skips it and a second
 //! [`finish_reservation`] for it answers [`Finished::Pending`]. This is
 //! sound because nothing else can move a `reserved` row meanwhile (purge
-//! is offline, a wipe needs `wipe_pending` or `quarantined`, and a launch
-//! touches only `assigned` rows), the runner refuses a second reserve of
+//! is offline, a wipe needs `wipe_pending` or `quarantined`, a launch
+//! touches only `assigned` rows, and a member's release, which can move a
+//! `reserved` row to `wipe_pending`, and a wipe are refused 409 while the
+//! slot is in the set of slots being reserved), the runner refuses a second reserve of
 //! a slot it is busy with, and the row is read again under the locks
 //! before the answer is applied. The wait for the answer ends when
 //! shutdown begins: the call is left to finish on its own thread, nothing

@@ -22,12 +22,13 @@ use stratum_store::{Actor, JobState, LeaseState, QuarantineCause, ResultKind, Sl
 use stratum_work_wire::runner::{ContainerList, Info, SlotProblem};
 use stratum_work_wire::testing::{ReserveBehaviour, RunnerCall, WipeBehaviour};
 
-use crate::api::{member_wipe_path, post, purged, slot_wipe_path, wipes};
+use crate::api::{member_release_path, member_wipe_path, post, purged, slot_wipe_path, wipes};
 use crate::common::{admin, invite, op, send_tcp, tenant_a, tenant_b, Node};
 use crate::slots::{
     approved, audit_count, change_slot, consent, consent_as, creates, facts, generation, install,
-    installed_on, job, kick, leases, marker, reserves, restarted_with_the_runner_down, row, run,
-    runner_marker, slot, slot_node, wait_for, wait_kicking, USABLE,
+    installed_on, job, kick, leases, marker, member_action, reserves,
+    restarted_with_the_runner_down, row, run, runner_marker, slot, slot_node, wait_for,
+    wait_kicking, USABLE,
 };
 use crate::support::WorkNode;
 
@@ -658,6 +659,46 @@ fn e3b_28_f4_no_lock_is_held_while_a_reserve_is_outstanding() {
         took < Duration::from_secs(3),
         "slot routes waited {took:?} behind the outstanding reserve"
     );
+    assert!(stalled.reserves() > 0, "the reserve was out the whole time");
+    node.stop();
+}
+
+/// Finding 12 (E3b.38). The release moves a `reserved` row to
+/// `wipe_pending`, which the reservation in flight assumed nothing could do.
+/// While the slot's reserve is out at the runner the release is refused 409
+/// `conflict`, nothing moves and nothing is written; the member's slot is
+/// still reserved for it.
+#[test]
+fn e3b_38_f12_a_release_is_refused_while_a_reservation_of_the_slot_is_out() {
+    let (node, stalled, _kept, generation_a) = node_with_a_reserve_outstanding();
+    let a = tenant_a().public();
+    let r = member_action(&node, &tenant_a(), "suspend");
+    assert_eq!(r.status, 200, "suspend: {}", r.text());
+    let r = post(
+        &node,
+        &format!("/api/v1/members/{}/remove", a.to_hex()),
+        &json!({"operation_id": op("remove"), "require_archive": false}),
+    );
+    assert_eq!(r.status, 200, "remove: {}", r.text());
+
+    let audit = node.audit_len();
+    let r = post(
+        &node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release")}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(
+        facts(&node, "slot0"),
+        (SlotState::Reserved, Some((a, generation_a)), None),
+        "the row stayed reserved"
+    );
+    assert_eq!(node.audit_len(), audit, "nothing was written");
     assert!(stalled.reserves() > 0, "the reserve was out the whole time");
     node.stop();
 }

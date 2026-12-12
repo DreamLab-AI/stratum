@@ -302,6 +302,10 @@ enum Begun {
     Replayed(StoredResponse),
 }
 
+/// The 409 for a release or a wipe that meets a reservation of its slot.
+const RESERVING: &str =
+    "a reservation of this member's slot is running; send the request again once it has finished";
+
 /// Step 1: under the owner's lock and the slot lock, refuses a slot whose
 /// wipe is running here or that does not name the member asked for, then
 /// records the wipe begun. The store answers a finished operation before
@@ -336,6 +340,9 @@ fn begin(app: &App, mutation: &Mutation, slot: &str, aim: Aim) -> Result<Begun, 
         }
         if app.is_wiping(slot) {
             return Err(ApiError::conflict("a wipe of this slot is already running").into());
+        }
+        if app.is_reserving(slot) {
+            return Err(ApiError::conflict(RESERVING).into());
         }
         if app.runner().is_none() {
             return Err(Refusal::runner_unavailable(
@@ -656,6 +663,16 @@ fn release_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         let _owner = app.owners().blocking_lock(pk);
         let _slot = app.slot_lock().blocking_lock();
         let mut core = app.core();
+        // A reservation of the member's slot is out at the runner: moving
+        // the row now would let the runner's marker land on a slot the store
+        // no longer calls the member's. Nothing is changed; send it again.
+        if core.store.workspace_slots_naming(pk)?.iter().any(|row| {
+            row.state() == SlotState::Reserved
+                && row.owner() == Some(pk)
+                && app.is_reserving(row.slot())
+        }) {
+            return Err(ApiError::conflict(RESERVING).into());
+        }
         core.store
             .release_workspace(&mutation, pk, request.reason.as_deref())
     };
