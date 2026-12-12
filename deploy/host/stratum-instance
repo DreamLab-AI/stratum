@@ -180,7 +180,7 @@ get() { printf '%s' "${V[$1|$2]:-}"; }
 # ::ffff:a.b.c.d), a plain decimal prefix of 0 to 32 (IPv4) or 0 to 128
 # (IPv6), and no address bit below the prefix set.
 canonical_cidr() {
-    local text=$1 addr prefix i g n o v4 hex
+    local text=$1 addr prefix i g n o hex
     [[ $text == */* ]] || return 1
     addr=${text%%/*}
     prefix=${text#*/}
@@ -201,7 +201,6 @@ canonical_cidr() {
     [[ $addr =~ ^[0-9a-f:.]+$ && $addr == *:* ]] || return 1
     local -a head=() tail=() groups=()
     local hs ts
-    v4=""
     if [[ $addr == *.* ]]; then
         [[ $addr =~ ^::ffff:$oct\.$oct\.$oct\.$oct$ ]] || return 1
         for o in "${BASH_REMATCH[@]:1}"; do ((o <= 255)) || return 1; done

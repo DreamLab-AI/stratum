@@ -602,7 +602,7 @@ for bad in 192.0.2.7/24 192.0.2.7/33 192.0.2.07/32 2001:DB8::7/128 2001:db8:0:0:
     reset; set_key "$INST/forum.env" STRATUM_EGRESS_HOST_ADDRESSES "$bad"
     refused_with "a host address the node would refuse is refused here: $bad" "must be comma-separated canonical CIDRs"
 done
-for good in 192.0.2.0/24 2001:db8::7/128,192.0.2.7/32, 2001:db8::/32 ::ffff:192.0.2.1/128 1:0:0:2::3/128; do
+for good in 192.0.2.0/24 '2001:db8::7/128,192.0.2.7/32,' 2001:db8::/32 ::ffff:192.0.2.1/128 1:0:0:2::3/128; do
     reset; set_key "$INST/forum.env" STRATUM_EGRESS_HOST_ADDRESSES "$good"
     run_wrapper forum node ps
     if expect_rc "accepted host address $good" 0; then pass "a host address the node accepts is accepted here: $good"
