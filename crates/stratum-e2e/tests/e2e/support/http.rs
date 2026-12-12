@@ -43,6 +43,32 @@ impl Response {
     }
 }
 
+/// The one path every signed pod write in the suite takes that can follow a
+/// gate start. Sends a request as a correct client does to a gate that has
+/// only just started: a pod write answered 503 "has just started" (the start hold) is
+/// signed afresh by `send` after the answer's `Retry-After`, bounded to ten
+/// seconds a wait, until the hold has ended. Any other answer, including a
+/// 503 for a pause, is returned as it is.
+pub(crate) fn through_start_hold(mut send: impl FnMut() -> Response) -> Response {
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let response = send();
+        if response.status != 503 || !response.text().contains("has just started") {
+            return response;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the gate's start hold did not end within 90 s"
+        );
+        let wait = response
+            .header("retry-after")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 10);
+        std::thread::sleep(Duration::from_secs(wait));
+    }
+}
+
 /// Writes `request` to `addr` and reads one response. A response the
 /// server closes without sending gives `None`.
 pub(crate) fn try_exchange(addr: SocketAddr, request: &[u8]) -> Option<Response> {

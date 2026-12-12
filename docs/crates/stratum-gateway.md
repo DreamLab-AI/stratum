@@ -165,7 +165,7 @@ One TOML file, host-only, owned by root or the gateway's user and not writable b
 | `server_tools` | `true` lets a request define tools and connectors the upstream runs itself. Default `false`. |
 | `input_price`, `output_price` | The route's default prices; 0 if unset. |
 | `max_output_tokens` | The most output a request may ask for, and what is written in when it asks for none. Default 32768. |
-| `max_tokens_field` | `max_tokens` or `max_completion_tokens`, for `openai` routes. Left unset, the request's own field stands (see above); set, it forces the figure into that field. Set it for an upstream that honours only one of the two names. |
+| `max_tokens_field` | `max_tokens` or `max_completion_tokens`, for `openai` routes. Left unset, the request's own field stands (see above); set, it forces the figure into that field. On a route with no field set, a request that carries only `max_completion_tokens` keeps its limit in that name and relies on the upstream honouring it; set the field for an upstream that honours only one of the two names. |
 | `stream_usage` | Default `true`; see above. |
 | `[[member]]` `id` | 64 lower-case hex: the member's public key, as the runner names a workspace's owner. Unique. |
 | `routes` | The routes granted to the member. |

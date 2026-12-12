@@ -1038,7 +1038,7 @@ impl Stack {
         target: &str,
         body: Option<(&[u8], &str)>,
     ) -> Response {
-        through_start_hold(|| {
+        http::through_start_hold(|| {
             http::exchange(self.gate(), &tenant.signed_request(method, target, body))
         })
     }
@@ -1066,7 +1066,7 @@ impl Stack {
         body: Option<&[u8]>,
     ) -> Response {
         let url = format!("{ORIGIN}{target}");
-        through_start_hold(|| {
+        http::through_start_hold(|| {
             let authorization = http::sign(&tenant.secret, method, &url, body, now_secs());
             let mut headers = vec![("Authorization", authorization.as_str())];
             if body.is_some() {
@@ -1077,31 +1077,6 @@ impl Stack {
                 &http::request(method, target, AUTHORITY, &headers, body),
             )
         })
-    }
-}
-
-/// Sends a request as a correct client does to a gate that has only just
-/// started: a pod write answered 503 "has just started" (the start hold) is
-/// signed afresh by `send` after the answer's `Retry-After`, bounded to ten
-/// seconds a wait, until the hold has ended. Any other answer, including a
-/// 503 for a pause, is returned as it is.
-fn through_start_hold(mut send: impl FnMut() -> Response) -> Response {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        let response = send();
-        if response.status != 503 || !response.text().contains("has just started") {
-            return response;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the gate's start hold did not end within 90 s"
-        );
-        let wait = response
-            .header("retry-after")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1)
-            .clamp(1, 10);
-        std::thread::sleep(Duration::from_secs(wait));
     }
 }
 

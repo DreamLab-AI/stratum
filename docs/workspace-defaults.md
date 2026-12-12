@@ -222,7 +222,7 @@ and per-tenant MCP bridges:
   `/run/memory/memory.sock` (mounted only into that owner's container).
 - **Zero-config harness wiring:** At attach time,
   `/usr/local/bin/stratum-workspace-attach` writes the local stdio MCP shim
-  (`stratum-ws-bridge stdio --socket /run/memory/memory.sock`, which bridges stdio ↔ the socket and exits with status 1 and one line on standard error when the server closes the socket or a write to it fails, so a harness sees the server end at once) into
+  (`stratum-ws-bridge stdio --socket /run/memory/memory.sock`, which bridges stdio ↔ the socket and exits with status 1 and one line on standard error when the server closes the socket or a write to it fails (what the server had already sent is delivered first, and a failure of the harness's own output is named as such), so a harness sees the server end at once) into
   the tenant's harness MCP configurations (`claude`, `codex`, `agy`,
   `opencode`), exposing:
   - `memory_store(key, value, namespace?, tags?)`

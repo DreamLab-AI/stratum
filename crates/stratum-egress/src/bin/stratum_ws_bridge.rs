@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, UnixStream};
 
 #[derive(Debug, Parser)]
@@ -155,11 +155,41 @@ async fn forward_loopback(what: &str, listen: SocketAddr, socket: PathBuf) -> an
     }
 }
 
+/// How long the bridge waits for what the server has already sent, once a
+/// write to it has failed, before it reports the failure.
+const DRAIN_AFTER_WRITE_FAILURE: Duration = Duration::from_millis(500);
+
+/// Which end of a copy failed.
+enum CopyEnd {
+    Read(std::io::Error),
+    Write(std::io::Error),
+}
+
+/// Copies `from` to `to` until `from` ends, telling a failed read from a
+/// failed write (`tokio::io::copy` does not).
+async fn pump<R, W>(from: &mut R, to: &mut W) -> Result<(), CopyEnd>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = from.read(&mut buf).await.map_err(CopyEnd::Read)?;
+        if n == 0 {
+            return Ok(());
+        }
+        to.write_all(&buf[..n]).await.map_err(CopyEnd::Write)?;
+        to.flush().await.map_err(CopyEnd::Write)?;
+    }
+}
+
 /// Copies `input` to the socket and the socket to `output`. Ends `Ok` when
 /// the input closes (the end is passed on, and what the server still writes
 /// is delivered until it closes its side). Ends `Err` with the reason when
-/// the server closes its side first (an idle limit, a crash) or a write to it
-/// fails: the harness is then told at once, not on its next call.
+/// the server closes its side first (an idle limit, a crash), a write to it
+/// fails (what it had already sent is delivered first, for a moment), or the
+/// harness's own end fails: the harness is then told at once, not on its next
+/// call.
 async fn bridge_stdio<R, W>(mut unix: UnixStream, mut input: R, mut output: W) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -167,19 +197,32 @@ where
 {
     let (mut ur, mut uw) = unix.split();
     let to_unix = async {
-        let sent = tokio::io::copy(&mut input, &mut uw).await;
+        let sent = pump(&mut input, &mut uw).await;
         (sent, uw)
     };
     let from_unix = async {
-        let received = tokio::io::copy(&mut ur, &mut output).await;
+        let received = pump(&mut ur, &mut output).await;
         (received, output)
     };
     let mut to_unix = std::pin::pin!(to_unix);
     let mut from_unix = std::pin::pin!(from_unix);
     tokio::select! {
         (sent, mut uw) = &mut to_unix => {
-            if let Err(e) = sent {
-                return Err(format!("writing to the server failed: {e}"));
+            match sent {
+                Ok(()) => {}
+                Err(CopyEnd::Write(e)) => {
+                    // The server's side is gone or refusing: deliver what it
+                    // sent before that, for a moment, then say so.
+                    if let Ok((_, mut output)) =
+                        tokio::time::timeout(DRAIN_AFTER_WRITE_FAILURE, &mut from_unix).await
+                    {
+                        let _ = output.flush().await;
+                    }
+                    return Err(format!("writing to the server failed: {e}"));
+                }
+                Err(CopyEnd::Read(e)) => {
+                    return Err(format!("reading from the harness failed: {e}"));
+                }
             }
             // The harness closed its end: pass it on and let the server finish.
             let _ = uw.shutdown().await;
@@ -190,8 +233,9 @@ where
         (received, mut output) = &mut from_unix => {
             let _ = output.flush().await;
             Err(match received {
-                Ok(_) => "the server closed the connection".to_owned(),
-                Err(e) => format!("reading from the server failed: {e}"),
+                Ok(()) => "the server closed the connection".to_owned(),
+                Err(CopyEnd::Read(e)) => format!("reading from the server failed: {e}"),
+                Err(CopyEnd::Write(e)) => format!("writing to the harness failed: {e}"),
             })
         }
     }
@@ -257,22 +301,65 @@ mod tests {
         assert_eq!(got, "hello\n");
     }
 
-    /// A write that fails because the server has gone ends the bridge with
-    /// an error as well.
+    /// A write that fails because the server no longer reads ends the bridge
+    /// with a write error, after delivering what the server had already
+    /// sent. The server keeps its end open, so the read side cannot end
+    /// first and the write branch is the one taken.
     #[tokio::test]
     async fn a_failed_write_ends_the_bridge_with_a_reason() {
         let (listener, path) = pair("write");
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let (s, _) = listener.accept().await.expect("accept");
-            drop(s);
+            let (mut s, _) = listener.accept().await.expect("accept");
+            s.write_all(b"bye\n").await.expect("write");
+            let std_stream = s.into_std().expect("std");
+            std_stream
+                .shutdown(std::net::Shutdown::Read)
+                .expect("shutdown read");
+            let _ = finished.await;
+            drop(std_stream);
         });
         let unix = UnixStream::connect(&path).await.expect("connect");
-        server.await.expect("server");
+        // Let the server's shutdown land before anything is written.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let (mut feed, input) = tokio::io::duplex(64);
         feed.write_all(b"{}\n").await.expect("feed");
-        let (output, _seen) = tokio::io::duplex(64);
+        let (output, mut seen) = tokio::io::duplex(64);
         let result = bridge_stdio(unix, input, output).await;
-        assert!(result.is_err(), "{result:?}");
+        let _ = done.send(());
+        server.await.expect("server");
+        let reason = result.expect_err("a failed write");
+        assert!(
+            reason.starts_with("writing to the server failed"),
+            "{reason}"
+        );
+        let mut got = [0u8; 4];
+        seen.read_exact(&mut got).await.expect("delivered");
+        assert_eq!(&got, b"bye\n");
+    }
+
+    /// A failure of the harness's own output is named as that, not as a read
+    /// from the server.
+    #[tokio::test]
+    async fn a_failed_stdout_write_is_reported_as_the_harness_side() {
+        let (listener, path) = pair("stdout");
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            s.write_all(b"hello\n").await.expect("write");
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest).await;
+        });
+        let unix = UnixStream::connect(&path).await.expect("connect");
+        let (_keep_open, input) = tokio::io::duplex(64);
+        let (output, seen) = tokio::io::duplex(64);
+        drop(seen);
+        let result = bridge_stdio(unix, input, output).await;
+        let reason = result.expect_err("a failed stdout write");
+        assert!(
+            reason.starts_with("writing to the harness failed"),
+            "{reason}"
+        );
+        server.abort();
     }
 
     /// The harness closing stdin is a normal end: the bridge passes it on,

@@ -312,6 +312,15 @@ const START_HOLD_RETRIES: u32 = 5;
 /// The wait used when `Retry-After` is an HTTP date rather than seconds.
 const DATE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
+/// Whether `body` is the gate's own error envelope with the code
+/// `gate_unavailable` (the gate sends it only for refusals made before a
+/// request is forwarded: the start hold, a pause, no directory, a full body
+/// budget).
+fn is_gate_unavailable(body: &[u8]) -> bool {
+    serde_json::from_slice::<ErrorEnvelope>(body)
+        .is_ok_and(|envelope| envelope.error.code == "gate_unavailable")
+}
+
 /// How long a pod mutation that the gate refused with 503 and `Retry-After`
 /// waits before it is signed afresh and sent again, or `None` when it must
 /// give up: the answer is not such a refusal, `retries` have been used, or
@@ -323,11 +332,18 @@ const DATE_RETRY_DELAY: Duration = Duration::from_secs(5);
 fn hold_delay(
     request: &Request<'_>,
     head: &Head,
+    body: &[u8],
     waited: &mut Duration,
     retries: &mut u32,
 ) -> Option<Duration> {
     let mutation = matches!(request.method, "PUT" | "DELETE");
     if !mutation || head.status != 503 || !request.path.starts_with("/pods/") {
+        return None;
+    }
+    // Only the gate's own refusal, which it makes before forwarding anything.
+    // A 503 from the pod server, relayed, may follow a write that was applied:
+    // sending that again would turn a success into a 404 or a 412.
+    if !is_gate_unavailable(body) {
         return None;
     }
     if *retries >= START_HOLD_RETRIES {
@@ -405,11 +421,12 @@ impl GateClient {
         &self,
         request: &Request<'_>,
         key: Option<&NostrSecretKey>,
-        head: &Head,
+        answer: (&Head, &[u8]),
         busy_attempt: &mut u32,
         rate_attempt: &mut u32,
         hold: &mut (u32, Duration),
     ) -> Result<Option<Duration>, CliError> {
+        let (head, body) = answer;
         if key.is_some() && head.status == 429 && request.path.starts_with("/pods/") {
             if *rate_attempt >= RATE_LIMIT_RETRIES {
                 return Ok(None);
@@ -440,7 +457,7 @@ impl GateClient {
             if key.is_none() {
                 return Ok(None);
             }
-            return Ok(hold_delay(request, head, &mut hold.1, &mut hold.0));
+            return Ok(hold_delay(request, head, body, &mut hold.1, &mut hold.0));
         };
         if head.status != 503 || *busy_attempt >= busy.attempts {
             return Ok(None);
@@ -513,7 +530,7 @@ impl GateClient {
             match self.retry_delay(
                 request,
                 key,
-                &response.head,
+                (&response.head, &response.body),
                 &mut busy_attempt,
                 &mut rate_attempt,
                 &mut hold,
@@ -571,7 +588,7 @@ impl GateClient {
             match self.retry_delay(
                 request,
                 Some(key),
-                &head,
+                (&head, &body),
                 &mut busy_attempt,
                 &mut rate_attempt,
                 &mut hold,
@@ -750,6 +767,8 @@ mod tests {
 
     #[test]
     fn a_write_waits_out_a_started_gate_within_the_budget_and_then_gives_up() {
+        const HOLD: &[u8] =
+            br#"{"error":{"code":"gate_unavailable","message":"this gate has just started"}}"#;
         let put = Request::new("PUT", "/pods/abc/x", ANY);
         let busy = |after: &str| Head {
             status: 503,
@@ -760,28 +779,28 @@ mod tests {
         let mut retries = 0;
         // 6 s, then 4 s: the budget of 10 s is used exactly.
         assert_eq!(
-            hold_delay(&put, &busy("6"), &mut waited, &mut retries),
+            hold_delay(&put, &busy("6"), HOLD, &mut waited, &mut retries),
             Some(Duration::from_secs(6))
         );
         assert_eq!(
-            hold_delay(&put, &busy("4"), &mut waited, &mut retries),
+            hold_delay(&put, &busy("4"), HOLD, &mut waited, &mut retries),
             Some(Duration::from_secs(4))
         );
         // One more second would pass it.
         assert_eq!(
-            hold_delay(&put, &busy("1"), &mut waited, &mut retries),
+            hold_delay(&put, &busy("1"), HOLD, &mut waited, &mut retries),
             None
         );
         // Reads, other statuses and an answer with no Retry-After are final.
         let (mut w, mut r) = (Duration::ZERO, 0);
         let get = Request::new("GET", "/pods/abc/x", ANY);
-        assert_eq!(hold_delay(&get, &busy("1"), &mut w, &mut r), None);
+        assert_eq!(hold_delay(&get, &busy("1"), HOLD, &mut w, &mut r), None);
         let bad = Head {
             status: 403,
             retry_after: Some("1".to_owned()),
             ..Head::default()
         };
-        assert_eq!(hold_delay(&put, &bad, &mut w, &mut r), None);
+        assert_eq!(hold_delay(&put, &bad, HOLD, &mut w, &mut r), None);
         assert_eq!(
             hold_delay(
                 &put,
@@ -789,6 +808,7 @@ mod tests {
                     status: 503,
                     ..Head::default()
                 },
+                HOLD,
                 &mut w,
                 &mut r
             ),
@@ -796,9 +816,21 @@ mod tests {
         );
         // Immediate retries are bounded by count as well.
         for _ in 0..START_HOLD_RETRIES {
-            assert!(hold_delay(&put, &busy("0"), &mut w, &mut r).is_some());
+            assert!(hold_delay(&put, &busy("0"), HOLD, &mut w, &mut r).is_some());
         }
-        assert_eq!(hold_delay(&put, &busy("0"), &mut w, &mut r), None);
+        assert_eq!(hold_delay(&put, &busy("0"), HOLD, &mut w, &mut r), None);
+        // A 503 that is not the gate's own refusal (a pod server's, relayed,
+        // perhaps after the write was applied) is final, as is one with
+        // another code, or none.
+        let (mut w, mut r) = (Duration::ZERO, 0);
+        for body in [
+            &br#"{"error":{"code":"internal","message":"x"}}"#[..],
+            b"service unavailable",
+            b"",
+        ] {
+            assert_eq!(hold_delay(&put, &busy("1"), body, &mut w, &mut r), None);
+        }
+        assert_eq!((w, r), (Duration::ZERO, 0));
     }
 
     #[test]
