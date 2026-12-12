@@ -4,7 +4,7 @@ The shared vocabulary of a Stratum node: who a principal is, what a signed reque
 
 The crate does no I/O at all. It never reads a clock, a random source, the environment, the filesystem or the network. The current time, the request the server received, the body bytes, the policy and the signing randomness are all passed in. That keeps every check deterministic and makes the crate usable anywhere, including in a browser.
 
-Diagrams and the register of known limits: [PUB-01](../diagrams/published/01-node-core.md). The Step 3b-2 types are used end to end in [FLOW-07](../diagrams/flows/07-step3b2-system.md). The member lifecycle these types serve is drawn in [FLOW-04](../diagrams/flows/04-member-lifecycle.md).
+Diagrams and the register of known limits: [PUB-01](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/published-01-node-core.md). The Step 3b-2 types are used end to end in [FLOW-07](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md). The member lifecycle these types serve is drawn in [FLOW-04](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-04-member-lifecycle.md).
 
 ## What it provides
 

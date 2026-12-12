@@ -43,7 +43,7 @@ Left out, with where it goes:
 | P5 | The projector does not overwrite an owner-set settings key or an owner-defined server of the same name. It reports the refusal. | tests |
 | P6 | A profile with an unknown key or a malformed name is rejected before anything is written. | tests |
 | P7 | A registry-only deployment (no profile) behaves as before, and its earlier state file is migrated without losing ownership. | tests |
-| P8 | Each of the four harnesses starts and lists the projected servers after an attach. | host |
+| P8 | Each of the four harnesses starts and lists the projected servers after an attach. | host: `claude`, `codex` and `opencode` passed at alpha.20; **`agy` failed** (it reads `~/.gemini/config/mcp_config.json`, not the `settings.json` the projector writes), [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance) |
 | P9 | A workspace on a minimal profile shows none of another profile's features. | host: passed at alpha.17, [record](../evidence/step-4b/alpha17-host-run.md) |
 
 ## Hub (`stratum-hub`)
@@ -65,7 +65,7 @@ Left out, with where it goes:
 |---|---|---|
 | F1 | With a floor file set, every workspace container has it read-only at the managed-policy path and the neutral path; a job container has neither; nothing else about the container changes. | tests |
 | F2 | The runner refuses to start on a floor file that is missing, empty, over 64 KiB, not a regular file, or writable by group or others, and never prints its content. | tests |
-| F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host: mount and immutability shown (alpha.10 and alpha.17), harness loading not checked, [record](../evidence/step-4b/alpha17-host-run.md) |
+| F3 | In a real workspace the harness loads the floor in a session and a subagent, and the member cannot change or unmount it. | host: mount and immutability shown (alpha.10, alpha.17 and alpha.20), harness loading not checked, [record](../evidence/step-4b/alpha17-host-run.md), [alpha.20](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance) |
 
 ## Decline recorder (`stratum-floor`)
 
@@ -91,7 +91,7 @@ A record is kept in two places, both the member's own. The **spool** is a direct
 | D14 | The shipped workhorse profile projects the three hooks into Claude Code's settings, the ledger records them under the feature `floor-recorder`, and removing the feature from the profile removes exactly those three. The feature requires no service, so it is projected when the store is down. | tests |
 | D15 | In a real workspace, a session and a subagent that end on `DECLINED:` each leave a record that the member retrieves from their own `stratum-memory`, and the member sees the line at their next prompt. | host |
 | D16 | With the member's store forced to fail (case M8), the hook still exits 0, the record is in the spool, the next prompt says it is not stored, and `flush` stores it once the store answers again. | host: passed at alpha.17, [record](../evidence/step-4b/alpha17-host-run.md) |
-| D17 | Another member's workspace, and a job granted the same slot on a node that sets `--workspace-auth-root`, can read neither the spool nor the store. A slot handed to another member holds no spool. | host: spool, store and socket directory passed at alpha.17; the job half and the handed-on slot not run, [record](../evidence/step-4b/alpha17-host-run.md) |
+| D17 | Another member's workspace, and a job granted the same slot on a node that sets `--workspace-auth-root`, can read neither the spool nor the store. A slot handed to another member holds no spool. | host: spool, store and socket directory passed at alpha.17 ([record](../evidence/step-4b/alpha17-host-run.md)); the job half passed at alpha.20, and the handed-on slot passed on the wipe check and the slot's reassignment alone, because the receiver-side search was faulty ([record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)) |
 
 What the recorder does not do, stated so that nobody relies on it:
 
@@ -116,7 +116,7 @@ What the recorder does not do, stated so that nobody relies on it:
 | S9 | `add` refuses when it would leave the member store larger than before and over a limit: 268,435,456 bytes of skill trees or 256 skills by default, set by `--member-max-bytes` and `--member-max-skills`, or by `STRATUM_SKILLS_MEMBER_MAX_BYTES` and `STRATUM_SKILLS_MEMBER_MAX_SKILLS` when the flag is absent. The refusal exits 3, names the limit, what the store holds and what it would hold, and writes no tree, link or index: a store that existed is byte for byte as it was. A limit that is not a number is an error (exit 1), never the default. | tests |
 | S10 | The store is measured under the lock `add` already holds: of two `add`s started together that each fit and do not fit together, exactly one succeeds. | tests |
 | S11 | Where there is a member store, `skills_list` and the `check` reports say what it holds (skills and bytes). Without one they carry no such field. | tests |
-| S12 | In a real workspace on a node with a member skill root: the attach-time `check` report lists an added skill as member-made; under a profile with `[skills] member = "link"` the skill is in each harness's skill folder after the next attach and the harness lists it; under the shipped profile it is in none; and an `add` past a lowered limit exits 3 and changes nothing. | host: link, shipped and limit passed at alpha.17; "the harness lists it" not run (no harness), [record](../evidence/step-4b/alpha17-host-run.md) |
+| S12 | In a real workspace on a node with a member skill root: the attach-time `check` report lists an added skill as member-made; under a profile with `[skills] member = "link"` the skill is in each harness's skill folder after the next attach and the harness lists it; under the shipped profile it is in none; and an `add` past a lowered limit exits 3 and changes nothing. | host: link, shipped and limit passed at alpha.17; "the harness lists it" not run (no harness; the link profile also needs `meta`, which the alpha.20 image lacks), [record](../evidence/step-4b/alpha17-host-run.md) |
 
 ## Shared memory
 

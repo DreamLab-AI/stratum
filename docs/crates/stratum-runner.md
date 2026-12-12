@@ -4,7 +4,7 @@ The process that creates, verifies, stops and removes job containers on the tena
 
 Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks. The test suite also exercises the runner against `stratum-fake-docker` and its in-process fake backend.
 
-Diagrams: [NODE-06, the runner and the fake engine](../diagrams/node/06-runner.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [the Step 3b-2 deployment](../diagrams/deploy/02-step3b2-deployment.md)
+Diagrams: [NODE-06, the runner and the fake engine](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-06-runner.md) · [Step 3b-2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md) · [the Step 3b-2 deployment](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/deploy-02-step3b2-deployment.md)
 
 ## What it is for
 

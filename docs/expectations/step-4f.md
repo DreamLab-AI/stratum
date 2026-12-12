@@ -670,7 +670,7 @@ Made by `4f-egress-mutate-r2.py` in the same way (the source restored; `git stat
 
 # Step 4f, slice 4b: the LAN class, re-consent, the server-name check and the actuation class
 
-**Status: released in `0.1.0-alpha.19`; SJ172 and the network half of SJ173 ran on one rootless host, and SJ170, SJ171, SJ174 and SJ173's hostile-view half did not ([record](../evidence/step-4f/alpha19-host-run.md)).** This is the egress half of the last slice of [Step 4f](../design/roadmap.md); the other half, IANA time zones, is [its own contract](step-4f-zones.md) (SJ200 to SJ211) and its own pull request, because it changes no consent text. The contract was written before the code; every case below names the tests that check it, and each exists. SJ172 and SJ173 (network half) are claimed from the record above; SJ170, SJ171 and SJ174 are host cases and are **not claimed**. **Left out, with the reason:** the job's gateway socket (see [Where this differs](#where-slice-4b-differs-from-the-design)).
+**Status: released in `0.1.0-alpha.19`; SJ172 and the network half of SJ173 ran on one rootless host at alpha.19 ([record](../evidence/step-4f/alpha19-host-run.md)). At alpha.20 on a second run: SJ170 passed (with the owner's reading of "the operator's LAN"), SJ173's network half passed again from the service's own namespace, SJ171's host-address half was inconclusive, and SJ174 and SJ173's hostile-view half were not run ([record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)).** This is the egress half of the last slice of [Step 4f](../design/roadmap.md); the other half, IANA time zones, is [its own contract](step-4f-zones.md) (SJ200 to SJ211) and its own pull request, because it changes no consent text. The contract was written before the code; every case below names the tests that check it, and each exists. SJ172 and SJ173 (network half) are claimed from the alpha.19 record and SJ170 from the alpha.20 record; SJ171 and SJ174 are host cases and are **not claimed**. **Left out, with the reason:** the job's gateway socket (see [Where this differs](#where-slice-4b-differs-from-the-design)).
 
 The ids are SJ127 to SJ162, SJ170 to SJ174; **SJ144, SJ159 and SJ163 to SJ169 are not used** (the numbers were reserved while the cases were written and nothing was put under them).
 
@@ -764,7 +764,9 @@ Slice 4b adds four things to approved egress, and changes what the member consen
 | SJ156 | `application add --approve-egress lan` and `actuation`, and `application egress --lan on --actuation on`, send each class in the signed body, say what they approve, refuse a class the manifest does not declare before sending anything, and refuse an answer that is not the approval asked for | client: `sj156_the_administrators_commands_carry_the_lan_class_and_the_actuation`, `sj110_application_add_sends_the_egress_approval_only_when_asked`, `sj110_application_egress_sends_the_approval_and_checks_the_answer` |
 | SJ157 | The SDK sends an IPv4 literal as it is and an IPv6 literal in brackets, and refuses anything else with a colon, a bracket or a zone | sdk: `sj157_an_ip_literal_is_sent_in_the_form_the_service_reads` |
 
-### On the host (not run, not claimed)
+### On the host (SJ172, SJ173 network half and SJ170 run; the rest not claimed)
+
+Host state: SJ172 and SJ173's network half passed at alpha.19 ([record](../evidence/step-4f/alpha19-host-run.md)); SJ170 passed at alpha.20 against a self-hosted model on a cabled point-to-point link, and whether that counts as "the operator's LAN" stays the owner's reading; SJ171's host-address half is **inconclusive** (a range holding the node host's own address was accepted and dialled, `502 connect`, and nothing listened there, so reach and closure are both unshown); SJ171 for a container and for the gateway, SJ174 and SJ173's hostile-view half were not run ([record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)).
 
 | # | What it would show |
 |---|---|

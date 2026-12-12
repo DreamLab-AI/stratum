@@ -2,7 +2,7 @@
 
 The host daemon that holds a node's model API keys and gives each member a Unix socket with authorised routes and budgets, and its binary, `stratum-gateway`. Not published (`publish = false`). The design documents call it `stratum-model-gateway`; the crate has the shorter name.
 
-**Built and tested against stand-in upstreams in the test process. Not run on a host: no request has gone to a model provider, no harness has been pointed at it, and its host runs have used a stand-in upstream (G33 to G36 at alpha.17; G40 and G41 at alpha.18, [record](../evidence/step-4f/alpha18-host-run.md)).** The [contract](../expectations/step-4c-gateway.md) lists what is tested (G1 to G32) and what needs a node (G33 to G36).
+**Built and tested against stand-in upstreams in the test process, and run on a host in part.** On a host it ran against a stand-in upstream (G33 to G36 at alpha.17; G40 and G41 at alpha.18, [record](../evidence/step-4f/alpha18-host-run.md)), and at alpha.20 against a self-hosted model on the operator's LAN (plaintext HTTP) with `opencode` as the harness (G33 and G35, [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)). In the harness turn the meter grew and nothing was estimated, but its token counts were not compared with the upstream's per-request figures; only the direct stream matched exactly. No request has gone to a model provider, and no other harness has been pointed at it. The [contract](../expectations/step-4c-gateway.md) lists what is tested (G1 to G32) and what needs a node (G33 to G36).
 
 ## What it is for
 

@@ -4,7 +4,7 @@ A stand-in for the tenant daemon's Docker API, and its binary, `stratum-fake-doc
 
 Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks. This crate is part of how it is proven here, without Docker.
 
-Diagrams: [NODE-06.9, the fake container engine](../diagrams/node/06-runner.md#node-069-the-fake-container-engine)
+Diagrams: [NODE-06.9, the fake container engine](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-06-runner.md#node-069-the-fake-container-engine)
 
 ## What it is for
 

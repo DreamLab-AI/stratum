@@ -1,6 +1,6 @@
 # stratum-node-cli
 
-Published on crates.io. Installs the `stratum` binary. Diagrams: [PUB-03 The stratum operator client](../diagrams/published/03-node-cli.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md) · [Member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [Step 3 system](../diagrams/flows/06-step3-system.md).
+Published on crates.io. Installs the `stratum` binary. Diagrams: [PUB-03 The stratum operator client](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/published-03-node-cli.md) · [Step 2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-03-step2-system.md) · [Member lifecycle](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-04-member-lifecycle.md) · [Step 3 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-06-step3-system.md).
 
 ## What it is for
 

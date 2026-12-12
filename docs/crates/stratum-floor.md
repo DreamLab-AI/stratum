@@ -2,7 +2,7 @@
 
 The floor's decline recorder for a workspace, and its binary, `stratum-floor`. Internal to the node: it is not published to crates.io (`publish = false`). It has no library; the binary is a Claude Code hook and a command the member runs.
 
-**Status: built, not host-run.** The cases marked `tests` in the [contract](../expectations/step-4b-profile.md#decline-recorder-stratum-floor) (D1 to D14) pass under `cargo test`. The host cases (D15 to D17, and M8) have not been run: no workspace image carries the binary yet, and nothing here has been tried against a real Claude Code session or a real `stratum-memory`.
+**Status: built, and run on a host in part.** The cases marked `tests` in the [contract](../expectations/step-4b-profile.md#decline-recorder-stratum-floor) (D1 to D14) pass under `cargo test`. Of the host cases, D16 and M8 and D17's spool, store and socket directory passed at alpha.17 ([record](../evidence/step-4b/alpha17-host-run.md)), and D17's job half passed at alpha.20; D17's handed-on slot passed on the wipe check and the slot's reassignment alone, because the receiver-side search was faulty ([record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)). **D15, a real decline end to end, has not been run**: no login-free harness has the hook, and nothing here has been tried against a real Claude Code session.
 
 ## What it is for
 

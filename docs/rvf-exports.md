@@ -4,6 +4,8 @@
 
 Both commands run on your machine alone: no node, no key file, no network. They are for taking a copy of records out of a system, keeping it, and being able to show later that it has not been changed, cut short or swapped for an older copy. The signing and checking are the `rvf-runtime` and `rvf-crypto` crates'.
 
+**Run on a node host at `0.1.0-alpha.20`, in part** ([record](evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)): pack and verify, three tamper cases (a flipped byte in the middle, a flipped last byte and a truncation, each refused with an exit code from 65 to 72) and the socket server (mode 0600, the two tools, a path with `..` refused) passed from a build made on the host. Not run: the hub entry and a read from a workspace. The sidecar is in no image.
+
 ## Where it lives, and why
 
 `stratum-rvf` is a **sidecar**: its code is in [`sidecars/stratum-rvf/`](../sidecars/stratum-rvf/), a Cargo workspace of its own with its own `Cargo.lock` and `deny.toml`, excluded from the root workspace. It is **not** part of the `stratum` command, the node image, the hub's configuration or any compose file, and it is not published to crates.io. Build it where you want it:
