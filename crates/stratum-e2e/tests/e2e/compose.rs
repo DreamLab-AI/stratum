@@ -2976,6 +2976,36 @@ fn resolve_merges_follows_merge_key_rules() {
 
 // ------------------------------------------- Step 4f, slice 3: egress overlays
 
+/// The only form the host-addresses variable may take in the egress
+/// overlay: passed through from the project, empty when unset (which
+/// refuses every LAN tunnel), never a default address.
+const HOST_ADDRESSES_LINE: &str =
+    "STRATUM_EGRESS_HOST_ADDRESSES: ${STRATUM_EGRESS_HOST_ADDRESSES:-}";
+
+/// The `environment:` entries of `service` in `overlay`, comments dropped,
+/// read from the text (the parsed project keeps only the key names).
+fn environment_lines<'a>(overlay: &'a str, service: &str) -> Vec<&'a str> {
+    let mut in_service = false;
+    let mut in_env = false;
+    let mut found = Vec::new();
+    for line in overlay.lines() {
+        let indent = line.len() - line.trim_start().len();
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        if indent == 2 {
+            in_service = text == format!("{service}:");
+            in_env = false;
+        } else if in_service && indent == 4 {
+            in_env = text == "environment:";
+        } else if in_service && in_env && indent >= 6 {
+            found.push(text);
+        }
+    }
+    found
+}
+
 /// SJ112: `deploy/compose.egress.yml`, the overlay of the node project,
 /// checked against the base file it extends. The egress service holds
 /// nothing but its own network and two directories: the controller's egress
@@ -3074,10 +3104,13 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
         "no depends_on",
         !egress.keys.contains("depends_on"),
     );
+    // The one variable it may hold, passed through from the project with an
+    // empty default (empty means every LAN tunnel is refused, so unset fails
+    // closed); no address is ever a default.
     expect(
         &mut problems,
-        "no environment",
-        !egress.keys.contains("environment"),
+        "environment is STRATUM_EGRESS_HOST_ADDRESSES alone, passed through",
+        environment_lines(overlay, "egress-jobs") == [HOST_ADDRESSES_LINE],
     );
     expect(
         &mut problems,
@@ -3141,6 +3174,17 @@ fn check_egress_overlay(overlay: &str, compose: &str, dockerfile: &str) -> Vec<S
             if !overlay.contains("STRATUM_EGRESS_SOCKET_DIR: /run/egress") {
                 problems.push("overlay node does not set STRATUM_EGRESS_SOCKET_DIR".to_owned());
             }
+            if environment_lines(overlay, "node")
+                != [
+                    "STRATUM_EGRESS_SOCKET_DIR: /run/egress",
+                    HOST_ADDRESSES_LINE,
+                ]
+            {
+                problems.push(
+                    "overlay node environment is not the socket directory and the host addresses"
+                        .to_owned(),
+                );
+            }
         }
         None => problems.push("overlay has no node service".to_owned()),
     }
@@ -3197,7 +3241,7 @@ fn check_tenant_egress_overlay(overlay: &str) -> Vec<String> {
 }
 
 #[test]
-fn sj112_the_egress_overlay_holds_nothing_but_its_network_and_two_directories() {
+fn sj112_the_egress_overlay_holds_nothing_but_its_network_two_directories_and_one_variable() {
     let problems = check_egress_overlay(
         &deploy_file("compose.egress.yml"),
         &deploy_file("compose.yml"),
@@ -3250,6 +3294,18 @@ fn sj112_check_refuses_an_egress_service_that_holds_more() {
         "      - egress-run:/run/egress:ro",
         "      - egress-run:/run/egress:ro\n      - proxy-run:/run/proxy:ro",
         "egress-jobs mounts",
+    );
+    // The host-addresses variable is passed through, never defaulted to an
+    // address, and no other variable joins it.
+    refused(
+        "      STRATUM_EGRESS_HOST_ADDRESSES: ${STRATUM_EGRESS_HOST_ADDRESSES:-}\n    command:",
+        "      STRATUM_EGRESS_HOST_ADDRESSES: ${STRATUM_EGRESS_HOST_ADDRESSES:-192.0.2.1/32}\n    command:",
+        "environment is STRATUM_EGRESS_HOST_ADDRESSES alone",
+    );
+    refused(
+        "      STRATUM_EGRESS_HOST_ADDRESSES: ${STRATUM_EGRESS_HOST_ADDRESSES:-}\n    command:",
+        "      STRATUM_EGRESS_HOST_ADDRESSES: ${STRATUM_EGRESS_HOST_ADDRESSES:-}\n      EXTRA: x\n    command:",
+        "environment is STRATUM_EGRESS_HOST_ADDRESSES alone",
     );
     refused(
         "      - egress-run:/run/egress:ro",
