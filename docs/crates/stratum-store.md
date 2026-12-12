@@ -90,7 +90,7 @@ Known limits: an expired grant's row stays `active` until something revokes it, 
 
 ## Step 4f additions: calendar schedules and fair claims (slice 1)
 
-Contract: [Step 4f, slice 1](../expectations/step-4f.md). Built; not run on a host.
+Contract: [Step 4f, slice 1](../expectations/step-4f.md). Released in `0.1.0-alpha.13`; its host cases run ([record](../evidence/step-4/step-4f-slice-1-host-run.md)).
 
 Schema 7 is slice 1's migration and carries nothing for the later slices, which will each bring their own. A file at schema 1 to 6 is migrated on open, in the one transaction that appends `store.migrated`; **there is no downgrade**. It adds `installation.schedule_cron`, `schedule_missed`, `schedule_paused`, `schedule_cursor`, `schedule_rev`, `schedule_changes_from` and `schedule_changes`, and `job.scheduled_for`. `installation.schedule_tz` is written by its default (`UTC`) alone. It also adds six indexes, because `lease` and `job` rows are never deleted and the scheduler reads them every second: `lease_current_installation` and `lease_current_owner` (partial: current leases), `lease_job`, `lease_installation`, `job_pending` (partial) and `job_in_progress` (partial). The statements that depend on a partial index name it with `INDEXED BY`, and `src/plans.rs` asks SQLite for the plan of each (`cargo test -p stratum-store --lib plans::`; `plans::print_the_plans`, ignored, prints them). A read-only handle on a schema 4 to 6 file reads installations and jobs as they are, with no calendar schedule. Two fixtures written by the `0.1.0-alpha.12` store are migrated in the tests: `tests/fixtures/step6.db` and the fuller `tests/fixtures/step6-populated.db`, whose generator is beside it.
 

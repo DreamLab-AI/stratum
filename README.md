@@ -66,7 +66,7 @@ Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see 
 
 **A workspace.** The container has no network interface. Bridges inside it turn loopback ports into connections on Unix sockets mounted from the host, and those sockets are the only way out: to the egress proxy, the node's own services, the MCP hub, the member's memory server and the member's model gateway socket. The operator can also bind listed project directories into the workspace and set a read-only floor instruction file. A job gets none of these: only its lease directory, which carries its secrets, and, where the administrator has approved destinations, an egress socket of its own.
 
-<p align="center"><img src="assets/federation.svg" alt="Diagram: node A's outbox holds a message until the relay acknowledges it. Node A's signer seals and gift-wraps it, the TLS relay carries it, node B's signer opens the wrap, and node B accepts it only from a trusted peer, keeping one inbox row per sender, recipient and rumor ID, so a replay adds nothing." width="800"></p>
+<p align="center"><img src="assets/federation.svg" alt="Diagram: node A's outbox holds a message until the relay acknowledges it. Node A's signer seals and gift-wraps it, the TLS relay carries it, node B's signer opens the wrap, and node B accepts it only from a trusted peer, keeping one inbox row per sender, recipient and rumor ID, so a replay adds nothing. The same path carries memory-grant requests and answers, and the granting node checks each request." width="800"></p>
 
 **Federation.** Each administrator signs an introduction naming the other node, the directions and the message kinds. Messages are NIP-59 gift wraps that only the recipient can open. The signer does all wrapping and unwrapping, so the controller never holds a private key.
 
@@ -80,13 +80,36 @@ Five limits of the current release are worth knowing:
 
 - The MCP hub is shared by the whole node and suits a node with one operator. It authenticates callers by socket owner and file mode.
 - A job granted a member's workspace slot can read harness logins stored in it, unless the operator keeps them outside the slot (`--workspace-auth-root`).
-- Federation payloads are encrypted on a classical curve inside the hybrid TLS link, so federation is designed to carry no secrets or private member content.
+- Federation payloads are encrypted on a classical curve inside the hybrid TLS link, so federation is designed to carry no secrets. The answers to a memory grant travel this way, and rest in plaintext on the asking node until read, so grant only memory you would share on those terms. [Details](docs/memory-grants.md)
 - The operator can read every application secret, since they hold root. A compromised controller cannot read a stored secret, but it can plant or replace one and can have one released to a job it chooses. An application given a secret can send it anywhere it can reach, so rotate the credential if you doubt the application. [Details](docs/scheduled-jobs.md#secrets)
 - Egress limits the names a job can ask for, not what answers to them, and a job that can reach a destination can send it anything it can read, secrets included. A compromised controller can allow any destination for a run. The operator sees the metadata of the traffic. [Details](docs/scheduled-jobs.md#approved-egress)
 
 ## Maturity
 
-Stratum is alpha software. The core has passed acceptance runs on real hosts, with the records in this repository: install, membership and pods, isolated jobs and grants, workspace slots, interactive workspaces, backup and restore, and federation between two nodes. Memory grants between nodes and calendar schedules have been run on real hosts with a few cases outstanding. A second node run at `0.1.0-alpha.17` exercised the memory server, the egress proxy, the model gateway (against a stand-in model, with no harness) and parts of the profile, skills and recorder. Its two failures, a second gateway taking over the first one's sockets and a refusal that gave no reason, were fixed and passed when run again at `0.1.0-alpha.18`. That run also put secrets and approved egress for jobs (released in `0.1.0-alpha.18`) to work on a real host: a job read its secret once over its lease socket, and a job fetched a listed external page through the egress service, which refused unlisted names and names that resolve to private addresses. It was one host with rootless Docker, a test member and a stand-in model. The secrets restore was tried in a scratch project and the egress bridge's permissions in part; the DNS rebinding case was run against a local resolver only. At `0.1.0-alpha.19` the same kind of host ran the upgrade in place from alpha.18 (the egress volume fix repaired an existing empty root-owned volume without removing it), the egress cases again and the server-name check. Time zones' host case is armed and not yet run, and the LAN class has not been run. A rootful host has not been run, and no node has been run from the images fixed after the alpha.19 tag (the image mount points were mode 0755, not 0700; the fixed `node` and `egress-jobs` images were built and their mount points listed at 0700 on one host). Records: [alpha.18](docs/evidence/step-4f/alpha18-host-run.md), [alpha.19](docs/evidence/step-4f/alpha19-host-run.md). The MCP hub, the web front page, browser origins, stewards and project mounts pass their automated tests and are at different stages of host verification.
+Stratum is alpha software. Every part passes its automated tests; the table says how far each has been run on a real host, with the record of that run.
+
+| Area | On a host | Record |
+|---|---|---|
+| Install, membership and pods, public origin over TLS | Verified | [Step 2](docs/evidence/step-2/host-trial.md), [public origin](docs/evidence/public-origin/host-run.md) |
+| Suspension and departure, isolated jobs and grants, workspace slots | Verified | [3a and 3b-1](docs/evidence/step-3/host-trial.md), [3b-2](docs/evidence/step-3/step-3b2-host-trial.md), [3b-3](docs/evidence/step-3/step-3b3-host-trial.md) |
+| Federation between two nodes | Verified | [LAN trial](docs/evidence/step-4/step-4a-lan-federation-trial.md) |
+| Memory grants between nodes | Verified on two hosts: six cases at `0.1.0-alpha.12`, the clock case at `0.1.0-alpha.19` | [two hosts](docs/evidence/step-4/step-4e-two-host-run.md) |
+| Interactive workspaces, guided setup | Verified | [workspaces](docs/evidence/step-4/step-4b-slice1-host-trial.md), [guided setup](docs/evidence/guided-setup/host-run.md) |
+| Calendar schedules | Run: an upgrade in place, an hour of schedules, downtime, a suspension, members sharing job slots, and a clock set back (once) | [schedules](docs/evidence/step-4/step-4f-slice-1-host-run.md) |
+| Secrets for jobs | Run on one rootless host; their restore only into a scratch project | [alpha.18](docs/evidence/step-4f/alpha18-host-run.md) |
+| External egress for jobs, the server-name check | Run on one rootless host, with an upgrade in place; DNS rebinding only against a local resolver | [alpha.18](docs/evidence/step-4f/alpha18-host-run.md), [alpha.19](docs/evidence/step-4f/alpha19-host-run.md) |
+| LAN egress class | Not run | |
+| Time zones for schedules | Not run: the host case is armed for the clock changes of March and April 2027 | [alpha.19](docs/evidence/step-4f/alpha19-host-run.md) |
+| Workspace profile, MCP hub, floor file, decline recorder, tabs, skills added at run time | Run in part, with no harness in the image; a real decline end to end has not been run | [hub](docs/evidence/step-4b/hub-host-run.md), [alpha.10](docs/evidence/step-4b/alpha10-host-run.md), [alpha.17](docs/evidence/step-4b/alpha17-host-run.md) |
+| Member memory server, workspace egress proxy | Run | [alpha.17](docs/evidence/step-4c/alpha17-host-run.md) |
+| Model gateway | Run only against a stand-in model, with no harness; no request has reached a model provider | [alpha.17](docs/evidence/step-4c/alpha17-host-run.md), [alpha.18](docs/evidence/step-4f/alpha18-host-run.md) |
+| Multi-repo workspaces | Run on an overlay image, not the release image; the harness and network halves not run | [alpha.19](docs/evidence/multi-repo-workspaces/alpha19-host-run.md) |
+| Backup and restore | A restore into fresh volumes verified; a live node's backup restored into a scratch project and started there with no route out. Not run: a restore into the live node's volumes, the tenant side, federation as the restored identity | [Step 2](docs/evidence/step-2/host-trial.md), [alpha.19](docs/evidence/step-5/alpha19-restore-host-run.md) |
+| Web front page | Run once in Chrome with a test signing provider, not the PodKey extension | [front page](docs/evidence/web-surface/host-run.md) |
+| Browser origins, stewards, project mounts, the JSON-LD profile card | Not run | |
+| Signed RVF exports | Not run on a node | |
+
+No run on a host with rootful Docker is recorded, and the runs used test members. No node has yet been run from the `0.1.0-alpha.20` images: their mount points at mode `0700` were checked by building two of the images, and the clean stop on `SIGTERM` by tests only.
 
 The [roadmap](docs/design/roadmap.md) gives the state of every feature, the [contracts](docs/expectations/) say what each must do, and the [evidence](docs/evidence/) holds the host-run records.
 

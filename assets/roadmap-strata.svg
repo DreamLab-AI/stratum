@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 814" width="800" height="814" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 832" width="800" height="832" role="img" aria-labelledby="t d">
   <title id="t">Stratum roadmap as strata</title>
-  <desc id="d">The roadmap at 0.1.0-alpha.19 drawn as rock layers, oldest at the bottom, each in one of four states. Verified on a host: steps 0 to 2 and the public origin (one case, the signature refusal for another origin, is open), steps 3a, 3b and 4a, and step 4b slice 1 with guided setup. Released and run on a host in part: step 4b slice 2 (the workspace profile, MCP hub, floor file, decline recorder and declared tabs), step 4c (the model gateway against a stand-in upstream, the member memory server and the egress proxy), skills added at run time, step 4e (memory grants between nodes, one case outstanding), step 4f slices 1 to 3 (calendar schedules, secrets held by the signer, approved external egress) step 4f slice 4b in part (the server-name check, the consent terms version 2 and the network half of SJ173 at 0.1.0-alpha.19) and multi-repo workspaces (0.1.0-alpha.10) in part: run on one host on an overlay image, not the release image, with the harness, network and plugin-in-workspace halves not run. Released and not run on a host: step 4f slice 4a (time zones) and the LAN class of slice 4b (both 0.1.0-alpha.19), the forum tier and project mounts (0.1.0-alpha.14) and the JSON-LD profile card (0.1.0-alpha.16); the RVF export sidecar is built and tested, in no image and not published, and not run on a node. Not built: step 4d (optional sidecars), service nodes and governed corpus packages, and step 5. Step 4a-live, the Agentbox exchange, is deferred.</desc>
+  <desc id="d">The roadmap at 0.1.0-alpha.20 drawn as rock layers, oldest at the bottom, each in one of four states. Verified on a host: steps 0 to 2 and the public origin, steps 3a, 3b and 4a, step 4b slice 1 with guided setup, and step 4e (memory grants between nodes, six cases at 0.1.0-alpha.12 and the clock case at 0.1.0-alpha.19). Released and run on a host in part: step 4b slice 2 (the workspace profile, MCP hub, floor file, decline recorder and declared tabs), step 4c (the model gateway against a stand-in upstream, the member memory server and the egress proxy), skills added at run time, multi-repo workspaces (run on one host on an overlay image, not the release image, with the harness, network and plugin-in-workspace halves not run), step 4f slices 1 to 3 (calendar schedules, secrets held by the signer, approved external egress) and step 4f slice 4b in part (the server-name check, the consent terms version 2 and the network half of SJ173 at 0.1.0-alpha.19). Released and not run on a host: step 4f slice 4a (time zones) and the LAN class of slice 4b (both 0.1.0-alpha.19), the forum tier and project mounts (0.1.0-alpha.14) and the JSON-LD profile card (0.1.0-alpha.16); the RVF export sidecar is built and tested, in no image and not published, and not run on a node. Not built: step 4d (optional sidecars), service nodes and governed corpus packages, and step 5, of which parts of the restore test were run on one host at 0.1.0-alpha.19. Step 4a-live, the Agentbox exchange, is deferred.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -29,11 +29,11 @@
     }
     .dep { opacity: 0; }
   </style>
-  <rect width="800" height="814" rx="18" fill="url(#bg)"/>
-  <rect width="800" height="814" rx="18" fill="url(#dots)"/>
+  <rect width="800" height="832" rx="18" fill="url(#bg)"/>
+  <rect width="800" height="832" rx="18" fill="url(#dots)"/>
   <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#f4d9a0">Roadmap</text>
   <text x="24" y="62" class="sans" font-size="14" fill="#a9b6d3">Each step is ticked only after its acceptance run on a host. Oldest at the bottom.</text>
-  <text x="24" y="84" class="sans" font-size="14" fill="#a9b6d3">State at 0.1.0-alpha.19. Layers above the verified ones are not in order of delivery.</text>
+  <text x="24" y="84" class="sans" font-size="14" fill="#a9b6d3">State at 0.1.0-alpha.20. Layers above the verified ones are not in order of delivery.</text>
   <g>
     <polygon points="30,120 600,120 618,112 48,112" fill="#1b2644"/>
     <polygon points="600,120 618,112 618,142 600,150" fill="#0b1222"/>
@@ -72,51 +72,51 @@
   <g>
     <polygon points="30,320 600,320 618,312 48,312" fill="#5a4628"/>
     <polygon points="600,320 618,312 618,342 600,350" fill="#1d180f"/>
-    <rect x="30" y="320" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
-    <text x="46" y="340" class="sans lbl" fill="#f4d9a0">Step 4e · memory grants between nodes (alpha.12)</text>
-    <text x="636" y="340" class="sans tag" fill="#f4d9a0">run in part</text>
+    <rect x="30" y="320" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" stroke-dasharray="6 3"/>
+    <text x="46" y="340" class="sans lbl" fill="#f4d9a0">Forum tier and project mounts (alpha.14)</text>
+    <text x="636" y="340" class="sans tag" fill="#f4d9a0">not run</text>
   </g>
   <g>
     <polygon points="30,360 600,360 618,352 48,352" fill="#5a4628"/>
     <polygon points="600,360 618,352 618,382 600,390" fill="#1d180f"/>
     <rect x="30" y="360" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" stroke-dasharray="6 3"/>
-    <text x="46" y="380" class="sans lbl" fill="#f4d9a0">Forum tier and project mounts (alpha.14)</text>
+    <text x="46" y="380" class="sans lbl" fill="#f4d9a0">JSON-LD card (alpha.16) · RVF sidecar (built, in no image)</text>
     <text x="636" y="380" class="sans tag" fill="#f4d9a0">not run</text>
   </g>
   <g>
     <polygon points="30,400 600,400 618,392 48,392" fill="#5a4628"/>
     <polygon points="600,400 618,392 618,422 600,430" fill="#1d180f"/>
-    <rect x="30" y="400" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" stroke-dasharray="6 3"/>
-    <text x="46" y="420" class="sans lbl" fill="#f4d9a0">JSON-LD card (alpha.16) · RVF sidecar (built, in no image)</text>
-    <text x="636" y="420" class="sans tag" fill="#f4d9a0">not run</text>
+    <rect x="30" y="400" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
+    <text x="46" y="420" class="sans lbl" fill="#f4d9a0">Multi-repo workspaces, using meta (alpha.10, overlay run)</text>
+    <text x="636" y="420" class="sans tag" fill="#f4d9a0">run in part</text>
   </g>
   <g>
     <polygon points="30,440 600,440 618,432 48,432" fill="#5a4628"/>
     <polygon points="600,440 618,432 618,462 600,470" fill="#1d180f"/>
     <rect x="30" y="440" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
-    <text x="46" y="460" class="sans lbl" fill="#f4d9a0">Multi-repo workspaces, using meta (alpha.10, overlay run)</text>
+    <text x="46" y="460" class="sans lbl" fill="#f4d9a0">Skills added at run time (alpha.10)</text>
     <text x="636" y="460" class="sans tag" fill="#f4d9a0">run in part</text>
   </g>
   <g>
     <polygon points="30,480 600,480 618,472 48,472" fill="#5a4628"/>
     <polygon points="600,480 618,472 618,502 600,510" fill="#1d180f"/>
     <rect x="30" y="480" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
-    <text x="46" y="500" class="sans lbl" fill="#f4d9a0">Skills added at run time (alpha.10)</text>
+    <text x="46" y="500" class="sans lbl" fill="#f4d9a0">Step 4c · model gateway, memory server, egress proxy</text>
     <text x="636" y="500" class="sans tag" fill="#f4d9a0">run in part</text>
   </g>
   <g>
     <polygon points="30,520 600,520 618,512 48,512" fill="#5a4628"/>
     <polygon points="600,520 618,512 618,542 600,550" fill="#1d180f"/>
     <rect x="30" y="520" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
-    <text x="46" y="540" class="sans lbl" fill="#f4d9a0">Step 4c · model gateway, memory server, egress proxy</text>
+    <text x="46" y="540" class="sans lbl" fill="#f4d9a0">Step 4b slice 2 · profile, hub, floor, recorder, tabs</text>
     <text x="636" y="540" class="sans tag" fill="#f4d9a0">run in part</text>
   </g>
   <g>
-    <polygon points="30,560 600,560 618,552 48,552" fill="#5a4628"/>
-    <polygon points="600,560 618,552 618,582 600,590" fill="#1d180f"/>
-    <rect x="30" y="560" width="570" height="30" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" class="bu"/>
-    <text x="46" y="580" class="sans lbl" fill="#f4d9a0">Step 4b slice 2 · profile, hub, floor, recorder, tabs</text>
-    <text x="636" y="580" class="sans tag" fill="#f4d9a0">run in part</text>
+    <polygon points="30,560 600,560 618,552 48,552" fill="#25665e"/>
+    <polygon points="600,560 618,552 618,582 600,590" fill="#0f2c2b"/>
+    <rect x="30" y="560" width="570" height="30" fill="#17403f" stroke="#3fb8a5" stroke-width="1.5"/>
+    <text x="46" y="580" class="sans lbl" fill="#d6f3ec">Step 4e · memory grants between nodes (alpha.12, alpha.19)</text>
+    <text x="636" y="580" class="sans tag" fill="#9fe6d6">verified</text>
   </g>
   <g>
     <polygon points="30,600 600,600 618,592 48,592" fill="#25665e"/>
@@ -139,15 +139,16 @@
     <text x="46" y="700" class="sans lbl" fill="#d6f3ec">Steps 0 to 2 · install, membership and pods, public origin</text>
     <text x="636" y="700" class="sans tag" fill="#9fe6d6">verified</text>
   </g>
-  <circle cx="420" cy="110" r="4" fill="#f4d9a0" class="dep" style="--fall:490px"/>
+  <circle cx="420" cy="110" r="4" fill="#f4d9a0" class="dep" style="--fall:450px"/>
   <text x="24" y="738" class="sans" font-size="13" fill="#a9b6d3">Step 4f's LAN class has not been run on a host; its time zones case (SJ211) is armed, not run.</text>
-  <text x="24" y="756" class="sans" font-size="13" fill="#a9b6d3">Step 4a-live (Agentbox exchange) is deferred and drawn on no layer.</text>
-  <rect x="24" y="770" width="16" height="16" rx="4" fill="#17403f" stroke="#3fb8a5" stroke-width="1.5"/>
-  <text x="48" y="783" class="sans" font-size="13" fill="#9fe6d6">verified on a host</text>
-  <rect x="300" y="770" width="16" height="16" rx="4" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5"/>
-  <text x="324" y="783" class="sans" font-size="13" fill="#f4d9a0">released, run on a host in part</text>
-  <rect x="24" y="792" width="16" height="16" rx="4" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" stroke-dasharray="6 3"/>
-  <text x="48" y="805" class="sans" font-size="13" fill="#f4d9a0">built, not run on a host</text>
-  <rect x="300" y="792" width="16" height="16" rx="4" fill="#111a30" stroke="#7d8bab" stroke-width="1.5" stroke-dasharray="5 4"/>
-  <text x="324" y="805" class="sans" font-size="13" fill="#a9b6d3">not built</text>
+  <text x="24" y="756" class="sans" font-size="13" fill="#a9b6d3">Step 5 is not built beyond parts of its restore test, run on one host at alpha.19.</text>
+  <text x="24" y="774" class="sans" font-size="13" fill="#a9b6d3">Step 4a-live (Agentbox exchange) is deferred and drawn on no layer.</text>
+  <rect x="24" y="788" width="16" height="16" rx="4" fill="#17403f" stroke="#3fb8a5" stroke-width="1.5"/>
+  <text x="48" y="801" class="sans" font-size="13" fill="#9fe6d6">verified on a host</text>
+  <rect x="300" y="788" width="16" height="16" rx="4" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5"/>
+  <text x="324" y="801" class="sans" font-size="13" fill="#f4d9a0">released, run on a host in part</text>
+  <rect x="24" y="810" width="16" height="16" rx="4" fill="#2e2619" stroke="#e8a86b" stroke-width="1.5" stroke-dasharray="6 3"/>
+  <text x="48" y="823" class="sans" font-size="13" fill="#f4d9a0">built, not run on a host</text>
+  <rect x="300" y="810" width="16" height="16" rx="4" fill="#111a30" stroke="#7d8bab" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="324" y="823" class="sans" font-size="13" fill="#a9b6d3">not built</text>
 </svg>

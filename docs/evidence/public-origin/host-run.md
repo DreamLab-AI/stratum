@@ -30,6 +30,8 @@ A slim node at `0.1.0-alpha.11` (five node services under rootless Docker, a run
 - Anything about a node that already has members: the origin was set before the first member joined.
 - More than one member, or a session held for longer than a few minutes.
 
+<a id="po24-at-alpha17"></a>
+
 ## PO24 at `0.1.0-alpha.17`
 
 Run on a third node (**node C**, 11 December 2026) with a small forwarder between the client and the gate, so that a request signed for one origin could carry the canonical `Host`. Control: a request signed for the right origin through the forwarder reached the gate and answered 200. Case: a request signed for another origin with the canonical `Host` was refused by the gate with 401 `unauthorized` ("signed request is not valid"; client exit 11). **PO24 passes as written.** One node, one request pair; the edge's TLS minimum is not part of it.
