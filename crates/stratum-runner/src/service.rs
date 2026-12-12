@@ -45,8 +45,8 @@ use stratum_work_wire::lease::{LeaseId, MonoNanos};
 use stratum_work_wire::runner::{
     container_name, ContainerEntry, ContainerList, ContainerState, CreateRequest, Created,
     DaemonInfo, EgressPrepared, ImageFacts, Info, OwnerStopped, RemainingContainer, Removed,
-    RunLimits, Stopped, LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER,
-    LABEL_ROLE, LABEL_SLOT,
+    RunLimits, Stopped, WorkspaceEntry, LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE,
+    LABEL_NODE, LABEL_OWNER, LABEL_ROLE, LABEL_SLOT,
 };
 use stratum_work_wire::BootId;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -930,10 +930,26 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 .filter(|facts| self.ours(facts))
                 .collect()
         };
+        let is_workspace = |facts: &ContainerFacts| {
+            facts.labels.get(LABEL_ROLE).map(String::as_str)
+                == Some(stratum_work_wire::runner::ROLE_WORKSPACE)
+        };
+        let workspaces = facts
+            .iter()
+            .filter(|facts| is_workspace(facts))
+            .filter_map(|facts| {
+                let entry = workspace_entry(facts);
+                if entry.is_none() {
+                    tracing::warn!(name = %facts.name, "a workspace worker of this node has malformed labels");
+                }
+                entry
+            })
+            .collect();
         let containers = facts
             .iter()
             // A wipe or check container is the runner's own work on a
-            // slot, not a job: never listed, and not malformed.
+            // slot, not a job: never listed, and not malformed. A
+            // workspace worker is listed apart, in `workspaces`.
             .filter(|facts| !facts.labels.contains_key(LABEL_ROLE))
             .filter_map(|facts| {
                 let entry = entry(facts);
@@ -943,7 +959,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 entry
             })
             .collect();
-        Ok(ContainerList { containers })
+        Ok(ContainerList {
+            containers,
+            workspaces,
+        })
     }
 
     /// `DELETE /v1/containers/{lease}`. Removing a container that is gone
@@ -989,6 +1008,17 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         })?;
         Ok(EgressPrepared {})
     }
+}
+
+/// A workspace worker as `GET /v1/containers` lists it, from its labels.
+fn workspace_entry(facts: &ContainerFacts) -> Option<WorkspaceEntry> {
+    let label = |key: &str| facts.labels.get(key).map(String::as_str);
+    Some(WorkspaceEntry {
+        owner: DidNostr::from_hex(label(LABEL_OWNER)?).ok()?,
+        generation: label(LABEL_GENERATION)?.parse().ok()?,
+        state: facts.state,
+        slot: label(LABEL_SLOT).map(str::to_owned),
+    })
 }
 
 /// A container as `GET /v1/containers` lists it, from its labels.

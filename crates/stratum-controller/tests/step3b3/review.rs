@@ -451,6 +451,7 @@ impl StallingRunner {
         let info = serde_json::to_vec(info).expect("info");
         let list = serde_json::to_vec(&ContainerList {
             containers: Vec::new(),
+            workspaces: Vec::new(),
         })
         .expect("list");
         let thread = {

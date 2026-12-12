@@ -3675,6 +3675,42 @@ async fn a_workspace_without_the_member_store_option_has_no_mount_and_no_variabl
     assert!(specs[0].env.expose().is_empty(), "{:?}", specs[0].env);
 }
 
+/// Finding 2: a controller proving an owner's work stopped must see the
+/// owner's workspace worker. It has no lease or installation, so it is not
+/// a job entry; the list shows it in `workspaces`, for its owner only.
+#[tokio::test]
+async fn a_running_workspace_worker_is_listed_apart_from_the_jobs() {
+    let site = Site::new();
+    let runner = site.workspace_runner(WorkspaceExtras::default()).await;
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    runner
+        .ensure_workspace(&WorkspaceEnsureRequest {
+            owner: did(2),
+            generation: 1,
+            slot: "slot0".to_owned(),
+        })
+        .await
+        .expect("the workspace starts");
+
+    let own = runner.list(Some(&did(2))).await.expect("listed");
+    assert!(own.containers.is_empty(), "it is no job entry");
+    assert_eq!(own.workspaces.len(), 1, "{own:?}");
+    let worker = &own.workspaces[0];
+    assert_eq!(
+        (
+            worker.owner,
+            worker.generation,
+            worker.state,
+            worker.slot.as_deref()
+        ),
+        (did(2), 1, ContainerState::Running, Some("slot0"))
+    );
+    let other = runner.list(Some(&did(3))).await.expect("listed");
+    assert!(other.workspaces.is_empty(), "another owner's list");
+    let all = runner.list(None).await.expect("listed");
+    assert_eq!(all.workspaces.len(), 1, "the unscoped list");
+}
+
 // ---------------------------------------------------------------------
 // Member directories: a wipe empties them, and a slot is not handed on
 // with anything in them

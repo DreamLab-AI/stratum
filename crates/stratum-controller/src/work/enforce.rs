@@ -304,7 +304,12 @@ impl Worker {
             .read(|store, now| {
                 let mut work = Vec::new();
                 for member in store.members()? {
-                    if member.state() == MemberState::Suspended {
+                    // A removed member's worker may still run after a restart
+                    // lost the in-memory proof: stopping again is idempotent.
+                    if matches!(
+                        member.state(),
+                        MemberState::Suspended | MemberState::Removed
+                    ) {
                         work.push(Work::Suspension {
                             owner: member.did(),
                             suspension: member.suspension(),
@@ -429,18 +434,30 @@ impl Worker {
         if !self.check_runner_node().await {
             return Step::Retry;
         }
+        // A failed stop must never be followed by a proving list: a worker
+        // the stop could not reach would then be recorded as stopped.
         if let Err(err) = self.slow(move |client| client.stop_owner(&owner)).await {
-            tracing::warn!(member = %owner, error = %err, "owner stop failed; work stays stopping");
+            tracing::warn!(member = %owner, error = %err, "owner stop failed; retrying");
+            drop(guard);
+            return Step::Retry;
         }
         let (began, list) = self.list(owner).await;
         let proven = match list {
-            Ok(list) => parts::judge_list(
-                &mut guard,
-                &list.containers,
-                |entry| entry.owner == owner,
-                began,
-                self.app.owners().started(),
-            ),
+            Ok(list) => {
+                // The owner's workspace worker is not a job entry; the
+                // list shows it apart, and a running one is not stopped.
+                let workspace_running = list
+                    .workspaces
+                    .iter()
+                    .any(|w| w.owner == owner && w.state.may_run());
+                parts::judge_list(
+                    &mut guard,
+                    &list.containers,
+                    |entry| entry.owner == owner,
+                    began,
+                    self.app.owners().started(),
+                ) && !workspace_running
+            }
             Err(err) => {
                 tracing::warn!(member = %owner, error = %err, "runner list failed; work stays stopping");
                 false

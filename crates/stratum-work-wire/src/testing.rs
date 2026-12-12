@@ -34,7 +34,7 @@ use crate::runner::{
     call, codes, BlockedEntry, ClientError, ContainerEntry, ContainerList, ContainerState,
     CreateRequest, Created, DaemonInfo, EgressPrepared, ImageFacts, Info, OwnerStopped,
     RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits, RunnerClient, SlotInfo,
-    SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceMount,
+    SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceEntry, WorkspaceMount,
 };
 
 /// How a [`ScriptedRunner`] answers `POST /v1/slots/{slot}/reserve`.
@@ -209,6 +209,8 @@ struct RunnerState {
     delay: Duration,
     unreachable: bool,
     stops_fail: bool,
+    owner_stops_fail: bool,
+    workspaces: Vec<WorkspaceEntry>,
     refuse_next: Option<(u16, String)>,
     calls: Vec<RunnerCall>,
     next_id: u64,
@@ -288,6 +290,8 @@ impl ScriptedRunner {
             delay: Duration::ZERO,
             unreachable: false,
             stops_fail: false,
+            owner_stops_fail: false,
+            workspaces: Vec::new(),
             refuse_next: None,
             calls: Vec::new(),
             next_id: 0,
@@ -464,6 +468,35 @@ impl ScriptedRunner {
         lock(&self.state).stops_fail = false;
     }
 
+    /// Makes every `POST /v1/owners/{pk}/stop` fail with 503
+    /// `daemon_unavailable`, stopping nothing: the daemon cannot be reached
+    /// for the owner stop. The call is still recorded.
+    pub fn fail_owner_stops(&self) {
+        lock(&self.state).owner_stops_fail = true;
+    }
+
+    /// Makes owner stops work again after [`ScriptedRunner::fail_owner_stops`].
+    pub fn allow_owner_stops(&self) {
+        lock(&self.state).owner_stops_fail = false;
+    }
+
+    /// Adds a running workspace worker of `owner` in `generation`, listed
+    /// in `workspaces` by `GET /v1/containers` and removed by a working
+    /// owner stop, as the real runner does.
+    pub fn insert_workspace(&self, owner: DidNostr, generation: u64, slot: &str) {
+        lock(&self.state).workspaces.push(WorkspaceEntry {
+            owner,
+            generation,
+            state: ContainerState::Running,
+            slot: Some(slot.to_owned()),
+        });
+    }
+
+    /// The workspace workers the double holds.
+    pub fn workspaces(&self) -> Vec<WorkspaceEntry> {
+        lock(&self.state).workspaces.clone()
+    }
+
     /// Refuses the next call, whatever its route, with `status` and `code`.
     pub fn refuse_next(&self, status: u16, code: &str) {
         lock(&self.state).refuse_next = Some((status, code.to_owned()));
@@ -617,7 +650,8 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
 /// and then keeps the stream open, discarding what it is sent, until the
 /// controller closes it: a runner whose PTY session never ends.
 fn hold_pty_stream(stream: &mut UnixStream) {
-    let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: stratum-pty\r\n\r\n";
+    let head =
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: stratum-pty\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
@@ -1048,6 +1082,15 @@ fn stop_owner(pk: &str, state: &Mutex<RunnerState>) -> Answer {
     };
     record(state, RunnerCall::StopOwner(owner));
     let mut s = lock(state);
+    if s.owner_stops_fail {
+        return refuse(
+            503,
+            codes::DAEMON_UNAVAILABLE,
+            "scripted: the owner stop did not take effect",
+            None,
+        );
+    }
+    s.workspaces.retain(|w| w.owner != owner);
     let mut remaining = Vec::new();
     for model in s.containers.values_mut() {
         if model.entry.owner == owner {
@@ -1074,13 +1117,23 @@ fn list(query: &str, state: &Mutex<RunnerState>) -> Answer {
         None => return refuse(400, codes::BAD_REQUEST, "unknown query", Some("query")),
     };
     record(state, RunnerCall::List(owner));
-    let containers = lock(state)
+    let s = lock(state);
+    let containers = s
         .containers
         .values()
         .filter(|m| owner.is_none_or(|o| m.entry.owner == o))
         .map(|m| m.entry.clone())
         .collect();
-    ok(&ContainerList { containers })
+    let workspaces = s
+        .workspaces
+        .iter()
+        .filter(|w| owner.is_none_or(|o| w.owner == o))
+        .cloned()
+        .collect();
+    ok(&ContainerList {
+        containers,
+        workspaces,
+    })
 }
 
 fn prepare_egress(lease: &str, state: &Mutex<RunnerState>) -> Answer {

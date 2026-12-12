@@ -167,6 +167,35 @@ fn node_with_a_quarantined_slot(named: DidNostr) -> WorkNode {
     work
 }
 
+/// Finding 2: after a restart the controller sweeps a removed member's
+/// leftovers. The member is removed while its workspace worker runs, the
+/// controller restarts, and the first pass stops the worker as an owner
+/// stop, though no suspension proof survived the restart.
+#[test]
+fn e3b_22_a_restart_stops_a_removed_members_workspace_worker() {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    let application = approved(&work, 0xab, "write");
+    installed_on(&work.node, &tenant_a(), &application, "write", "slot0");
+    let a = tenant_a().public();
+    let (generation, _) = removed(&work.node, &tenant_a());
+    // The worker appears after the removal's own enforcement ran, as one
+    // whose stop never took effect.
+    work.runner.fail_owner_stops();
+    work.runner.insert_workspace(a, generation, "slot0");
+    work.runner.allow_owner_stops();
+
+    let (node, runner, _pod, _volume) = crate::slots::restarted_with_the_runner_down(work);
+    runner.come_up();
+    wait_for("the removed member's worker to be stopped", || {
+        runner.workspaces().is_empty()
+    });
+    assert!(
+        runner.calls().contains(&RunnerCall::StopOwner(a)),
+        "the sweep stopped the owner"
+    );
+    drop(node);
+}
+
 // --------------------------------------------------------------- tests
 
 /// E3b.29: a wipe is refused unless the slot waits for a wipe. A member
