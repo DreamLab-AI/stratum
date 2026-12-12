@@ -107,7 +107,7 @@ Stratum is alpha software. Every part passes its automated tests; the table says
 | Backup and restore | A restore into fresh volumes verified; a live node's backup restored into a scratch project and started there with no route out. Not run: a restore into the live node's volumes, the tenant side, federation as the restored identity | [Step 2](docs/evidence/step-2/host-trial.md), [alpha.19](docs/evidence/step-5/alpha19-restore-host-run.md) |
 | Web front page | Run once in Chrome with a test signing provider, not the PodKey extension | [front page](docs/evidence/web-surface/host-run.md) |
 | Project mounts | Run at alpha.20 on one rootless host: PM22 to PM24 and PM31 passed, except that PM31's `reused: true` was inferred. The host check and a second member's control were not run | [alpha.20](docs/evidence/step-4f/alpha20-host-run.md) |
-| The JSON-LD profile card | Run at alpha.20: `init` is idempotent, the card is served unsigned and 37 refusal variants were refused | [alpha.20](docs/evidence/step-4f/alpha20-host-run.md) |
+| The JSON-LD profile card | Verified at alpha.20: `init` is idempotent, the card is served unsigned and 37 refusal variants were refused; a card that names another key was not served on the host (tests only) | [alpha.20](docs/evidence/step-4f/alpha20-host-run.md) |
 | Browser origins, stewards | Not run | |
 | Signed RVF exports | Pack, verify, tamper and the socket server run on a node host at alpha.20; the hub entry and a read from a workspace not run; in no image | [alpha.20](docs/evidence/step-4f/alpha20-host-run.md) |
 

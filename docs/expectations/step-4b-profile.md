@@ -4,7 +4,7 @@ Source decisions: D15 and D16 in [ADR](../design/ADR.md), extending D05, D09 and
 
 ## Status of this contract
 
-Revision 3 (8 December 2026): the member skill store section gains S4 to S12, for `check` and `project` reading the member store and for the limit on its size. Revision 2 (8 December 2026): the decline recorder section (D1 to D17) is added and its row leaves the "left out" table. Revision 1 (7 December 2026) was written with the build of `0.1.0-alpha.9`. Cases marked **tests** are checked by `cargo test` in the named crate. Cases marked **host** need a run on a node with a real workspace and are not yet run. The step is ticked on the roadmap only after the host cases pass.
+Revision 3 (8 December 2026): the member skill store section gains S4 to S12, for `check` and `project` reading the member store and for the limit on its size. Revision 2 (8 December 2026): the decline recorder section (D1 to D17) is added and its row leaves the "left out" table. Revision 1 (7 December 2026) was written with the build of `0.1.0-alpha.9`. Cases marked **tests** are checked by `cargo test` in the named crate. Cases marked **host** need a run on a node with a real workspace; each says in its own cell how far it has been run. The step is ticked on the roadmap only after the host cases pass.
 
 ## What this slice delivers, and what it leaves out
 
