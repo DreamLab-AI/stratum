@@ -1,6 +1,6 @@
 # Tenant agent runtime
 
-> Paths in code spans that name files of Agentbox or other sibling projects are in those projects' own trees, not in this repository, so they are not links.
+> References to files of Agentbox or other sibling projects are by name only: those files are in the projects' own repositories, not in this one, so they are not links.
 
 A tenant is an admitted owner identified by a canonical did:nostr principal. An agent is a delegate of that owner. A harness is the software running the agent, and a model provider processes its requests. A tenant may run several agents, use several models or change harnesses without acquiring a new identity. If a tenant admits an autonomous agent as a principal, give it its own key and explicit grants. A model name, provider login or billing account cannot establish ownership.
 

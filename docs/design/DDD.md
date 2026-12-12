@@ -1,6 +1,6 @@
 # Stratum domain model
 
-> Paths in code spans that name files of Agentbox or other sibling projects are in those projects' own trees, not in this repository, so they are not links.
+> References to files of Agentbox or other sibling projects are by name only: those files are in the projects' own repositories, not in this one, so they are not links.
 
 The central rule is that admitting a person, granting an application access to data and trusting a federation peer are three distinct decisions. Each has a different issuer, recipient and revocation effect. Keep the same distinction in the UI, persistent state, public APIs and audit stream. [Release scenarios](PRD.md) · [Architecture decisions](ADR.md)
 

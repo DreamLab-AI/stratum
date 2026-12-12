@@ -1,6 +1,6 @@
 # DID ownership, pod history and the governed graph
 
-> Paths in code spans that name files of Agentbox or other sibling projects are in those projects' own trees, not in this repository, so they are not links.
+> References to files of Agentbox or other sibling projects are by name only: those files are in the projects' own repositories, not in this one, so they are not links.
 
 **Every authority decision starts with a Nostr key.** Stratum's canonical principal is `did:nostr:<64 lowercase hex characters>`, using the x-only public key, as in Agentbox. Derive the actor from a verified NIP-98 signature, a signed single-use nonce challenge, or a short-lived `HttpOnly; SameSite=Strict` session bound to `(did, authority_rev)`. Record owner DID, acting DID and delegation separately. npub is an input/display encoding only — canonical pod URLs always use lowercase 64-char hex (`/pods/<64-hex>/`), never `npub`. A WebID, public pod URL and Obsidian vault path locate resources bound to that owner. A username, provider account, database role or model label cannot establish ownership. The node, administrator, tenants and delegated agents each use their own principal. Agentbox identity grammar · Pod and WebID binding · ACL renderer
 
