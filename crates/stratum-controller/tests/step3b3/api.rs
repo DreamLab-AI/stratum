@@ -844,6 +844,37 @@ fn e3b_38_release_route_refuses_a_suspended_member() {
     assert_eq!(facts(node, "slot0").0, SlotState::Assigned, "kept");
 }
 
+/// E3b.38: a `provisioned` member (admitted, its pod made, not yet
+/// confirmed) holds no slot to release: the route answers 409 `conflict`,
+/// the runner is not asked and nothing is recorded.
+#[test]
+fn e3b_38_release_route_refuses_a_provisioned_member() {
+    let work = slot_node(vec![slot("slot0")]);
+    let node = &work.node;
+    let newcomer = spare_newcomer();
+    crate::common::provisioned(node, &newcomer);
+    let did = newcomer.public();
+    let audit = node.audit_len();
+    let r = post(
+        node,
+        &member_release_path(did),
+        &json!({"operation_id": op("release")}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "a provisioned member: {}",
+        r.text()
+    );
+    assert_eq!(node.audit_len(), audit, "nothing recorded");
+    assert!(wipes(&work.runner).is_empty(), "the runner was never asked");
+}
+
+/// A key that is not yet a member of the node.
+fn spare_newcomer() -> NostrSecretKey {
+    crate::common::key(0x77)
+}
+
 /// E3b.29: a quarantined slot is wiped only when the request says
 /// `quarantined: true`. Without it, by member or by slot, the request is
 /// refused and the runner is not asked. Addressed to a member, the slot

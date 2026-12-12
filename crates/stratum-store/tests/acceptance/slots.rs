@@ -3344,20 +3344,44 @@ fn e3b_38_release_applies_to_a_cancelled_member() {
     );
 }
 
-/// E3b.38: an `active` or `suspended` member's slot is never released, a
-/// key with no membership is refused, a bad reason is refused, and each
-/// refusal writes nothing.
+/// E3b.38: an `active`, `provisioned` or `suspended` member's slot is never
+/// released, a key with no membership is refused, a bad reason is refused,
+/// and each refusal writes nothing.
 #[test]
 fn e3b_38_release_is_refused_for_active_and_suspended_members_and_writes_nothing() {
+    use WorkspaceEvidence::Absent;
     let mut node = Node::new(&["slot0", "slot1", "slot2"]);
     let active = node.assigned(20, 2, "slot0");
     let suspended = node.assigned(21, 3, "slot1");
     let now = node.tick();
     suspend(&mut node.world, suspended, "suspend-21", now);
     assert_eq!(node.state(suspended), MemberState::Suspended, "suspended");
+    // Admitted and provisioned, not yet confirmed.
+    let provisioned = did(23);
+    let invited = node.issue(provisioned, Absent).expect("issue");
+    node.redeem_with(provisioned, invited, PodData::Absent, Absent)
+        .expect("redeem");
+    let now = node.tick();
+    node.world
+        .store
+        .mark_provisioned(
+            provisioned,
+            &crate::common::op(&format!("admission-{invited}")),
+            now,
+        )
+        .expect("provisioned");
+    assert_eq!(
+        node.state(provisioned),
+        MemberState::Provisioned,
+        "provisioned"
+    );
 
     let before = node.snapshot();
-    for (owner, why) in [(active, "active"), (suspended, "suspended")] {
+    for (owner, why) in [
+        (active, "active"),
+        (suspended, "suspended"),
+        (provisioned, "provisioned"),
+    ] {
         assert_eq!(
             node.release(owner, &format!("release-{why}"), None),
             Err(SlotError::MemberNotDeparted),
