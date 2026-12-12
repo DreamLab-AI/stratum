@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use clap::Parser;
 use stratum_egress::jobs::{
-    read_own_networks, run_poller, Egress, Limits, PollerConfig, Sockets, SystemResolver,
-    TcpConnector,
+    parse_host_addresses, read_own_networks, run_poller, Egress, Limits, PollerConfig, Sockets,
+    SystemResolver, TcpConnector, HOST_ADDRESSES_ENV,
 };
 use stratum_work_wire::BootId;
 
@@ -30,6 +30,12 @@ struct Args {
     /// It must not be the lease bridge.
     #[arg(long)]
     bridge: PathBuf,
+    /// An address the node host holds, as a CIDR (`192.0.2.7/32`); repeat
+    /// for each. Also read, comma-separated, from
+    /// `STRATUM_EGRESS_HOST_ADDRESSES`. An address in one is never dialled
+    /// as a LAN address, and with none the LAN class reaches nothing.
+    #[arg(long = "host-address", value_name = "CIDR")]
+    host_addresses: Vec<String>,
 }
 
 #[tokio::main]
@@ -43,7 +49,16 @@ async fn main() -> anyhow::Result<()> {
     // select below instead of killing the process by default action.
     let mut stop = stratum_egress::StopSignals::install()?;
     let boot = BootId::generate().map_err(|err| anyhow::anyhow!("no boot identifier: {err}"))?;
+    let environment = std::env::var(HOST_ADDRESSES_ENV).ok();
+    let host_addresses = parse_host_addresses(&args.host_addresses, environment.as_deref())
+        .map_err(|err| anyhow::anyhow!(err))?;
+    if host_addresses.is_empty() {
+        tracing::warn!(
+            "no host address was given (--host-address, {HOST_ADDRESSES_ENV}): every LAN tunnel is refused (host_addresses_unset) while LAN ranges are configured"
+        );
+    }
     let egress = Egress::new(SystemResolver, TcpConnector, Limits::default());
+    egress.set_host_addresses(host_addresses);
     let sockets = Arc::new(Sockets::new(&args.bridge));
     tracing::info!(bridge = %args.bridge.display(), %boot, "stratum-egress-jobs starting");
     let config = PollerConfig {

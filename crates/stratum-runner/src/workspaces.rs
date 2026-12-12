@@ -126,6 +126,26 @@ pub struct SweepOutcome {
     pub held: Vec<String>,
 }
 
+/// The setting and message for a per-slot member directory (`<root>/<slot>`)
+/// the daemon found missing. The message names the setting's kind and no
+/// path; the runner's own log line holds the path.
+pub(crate) const fn member_dir_refusal(dir: MemberDir) -> (&'static str, &'static str) {
+    match dir {
+        MemberDir::Auth => (
+            "workspace_auth_root",
+            "the node has not prepared this slot's credential directory; ask the operator",
+        ),
+        MemberDir::Cache => (
+            "workspace_cache_root",
+            "the node has not prepared this slot's cache directory; ask the operator",
+        ),
+        MemberDir::MemberSkills => (
+            "workspace_member_skills_root",
+            "the node has not prepared this slot's skill directory; ask the operator",
+        ),
+    }
+}
+
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// The tenant daemon's data root, as it reports it: the start keeps
     /// every project mount source clear of it (PM30).
@@ -490,7 +510,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     .is_some_and(|(parent, _)| parent == source)
             })
         };
-        let (field, message) = if is_dir_of(&self.workspace_gateway_dir, "gateway.sock") {
+        let (field, message) = if let Some(dir) = self.workspace_extras.member_dir_of_source(source)
+        {
+            member_dir_refusal(dir)
+        } else if is_dir_of(&self.workspace_gateway_dir, "gateway.sock") {
             (
                 "workspace_gateway_dir",
                 "the node's model gateway has no socket directory for this member; ask the operator",
@@ -498,7 +521,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         } else if is_dir_of(&self.workspace_memory_dir, "memory.sock") {
             (
                 "workspace_memory_dir",
-                "the node's shared memory has no directory for this member; ask the operator",
+                "the node's shared memory has no directory for this member; ask the operator (stratum-host.sh member-dirs)",
             )
         } else {
             (

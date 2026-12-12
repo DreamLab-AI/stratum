@@ -87,6 +87,14 @@ impl Refusal {
     pub(crate) const LEASE_EXPIRED: Self = Self::new(403, "lease_expired");
     pub(crate) const BYTE_CAP: Self = Self::new(403, "byte_cap");
     pub(crate) const ADDRESS_CLASS: Self = Self::new(403, "address_class");
+    /// An address of an external destination that is one of the node
+    /// host's own addresses (a name whose DNS points at the host).
+    pub(crate) const HOST_ADDRESS: Self = Self::new(403, "host_address");
+    /// A LAN address that is one of the node host's own addresses.
+    pub(crate) const LAN_HOST_ADDRESS: Self = Self::new(403, "lan_host_address");
+    /// LAN ranges are configured but no host address was supplied, so the
+    /// service cannot tell the host from a device: no LAN tunnel is made.
+    pub(crate) const HOST_ADDRESSES_UNSET: Self = Self::new(403, "host_addresses_unset");
     /// The first bytes of an external tunnel did not name the destination
     /// (or were not a TLS hello at all). Recorded as a refusal; the tunnel
     /// is closed with no byte sent on, so there is no status to give.
@@ -282,6 +290,49 @@ pub struct Egress<R, C> {
     /// gateway, which is the host). `None` until they have been read, and
     /// then the LAN class reaches nothing: it fails closed.
     own_networks: Mutex<Option<Vec<Cidr>>>,
+    /// The node host's own addresses, as the operator supplied them
+    /// (`--host-address`). Empty means none were supplied, and then the LAN
+    /// class reaches nothing while ranges are configured: it fails closed.
+    host_addresses: Mutex<Vec<Cidr>>,
+}
+
+/// What the LAN class is judged against at one moment.
+#[derive(Debug, Clone)]
+pub(crate) struct LanPolicy {
+    ranges: Vec<Cidr>,
+    own: Option<Vec<Cidr>>,
+    host: Vec<Cidr>,
+}
+
+impl LanPolicy {
+    /// Whether `ip` is one of the node host's own addresses, whatever the
+    /// class.
+    pub(crate) fn is_host(&self, ip: IpAddr) -> bool {
+        self.host.iter().any(|host| host.contains(ip))
+    }
+
+    /// Why `ip` may not be reached as a LAN address, or `None` when it may.
+    ///
+    /// Without a reading of the service's own networks it reaches nothing.
+    /// An address the node host holds is refused even inside an allowed
+    /// range, and with ranges set but no host address supplied every LAN
+    /// address is refused. (An IPv4-mapped form of any address never gets
+    /// this far: the table of addresses no class may reach refuses it.)
+    pub(crate) fn refusal(&self, ip: IpAddr) -> Option<Refusal> {
+        let Some(own) = self.own.as_deref() else {
+            return Some(Refusal::ADDRESS_CLASS);
+        };
+        if !lan_address_allowed(ip, &self.ranges, own) {
+            return Some(Refusal::ADDRESS_CLASS);
+        }
+        if self.host.is_empty() {
+            return Some(Refusal::HOST_ADDRESSES_UNSET);
+        }
+        if self.is_host(ip) {
+            return Some(Refusal::LAN_HOST_ADDRESS);
+        }
+        None
+    }
 }
 
 impl<R: Resolver, C: Connector> Egress<R, C> {
@@ -297,6 +348,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             node_tunnels: Arc::new(AtomicU32::new(0)),
             lan_ranges: Mutex::new(Vec::new()),
             own_networks: Mutex::new(None),
+            host_addresses: Mutex::new(Vec::new()),
         })
     }
 
@@ -327,18 +379,16 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
     /// passes the LAN rules against the ranges and own networks now held
     /// (or all of them when the own networks are unread).
     fn recheck_lan(&self) {
-        let (ranges, own) = self.lan_policy();
+        let policy = self.lan_policy();
         let leases = self.leases();
         for entry in leases.live.values() {
             let inner = entry.inner();
             for tunnel in inner.tunnels.values() {
-                if tunnel.class != Class::Lan {
-                    continue;
-                }
-                let holds = tunnel.addr.is_none_or(|addr| {
-                    own.as_deref()
-                        .is_some_and(|own| lan_address_allowed(addr, &ranges, own))
-                });
+                let holds = match (tunnel.class, tunnel.addr) {
+                    (Class::Lan, Some(addr)) => policy.refusal(addr).is_none(),
+                    (Class::External, Some(addr)) => !policy.is_host(addr),
+                    (_, None) => true,
+                };
                 if !holds {
                     let _ = tunnel.kill.send(true);
                 }
@@ -356,19 +406,61 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         self.recheck_lan();
     }
 
-    /// The ranges and the own networks the LAN class is judged against;
-    /// the own networks are `None` until they were read.
-    pub(crate) fn lan_policy(&self) -> (Vec<Cidr>, Option<Vec<Cidr>>) {
-        (
-            self.lan_ranges
+    /// Tells the service the node host's own addresses (`/32` and `/128`
+    /// entries, or wider). An address in one is never dialled as a LAN
+    /// address, and an empty list while LAN ranges are configured refuses
+    /// every LAN tunnel. Open LAN tunnels are judged again.
+    pub fn set_host_addresses(&self, addresses: Vec<Cidr>) {
+        *self
+            .host_addresses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = addresses;
+        self.recheck_lan();
+    }
+
+    /// The ranges, the own networks and the host addresses the LAN class is
+    /// judged against; the own networks are `None` until they were read.
+    pub(crate) fn lan_policy(&self) -> LanPolicy {
+        LanPolicy {
+            ranges: self
+                .lan_ranges
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
-            self.own_networks
+            own: self
+                .own_networks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
-        )
+            host: self
+                .host_addresses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
+    /// The real cause of a kill: [`TunnelSlot::kill_refusal`], refined for
+    /// a LAN tunnel killed on its address to the reason the policy gives
+    /// for that address now.
+    pub(crate) fn kill_cause(&self, slot: &TunnelSlot, destination: &(String, u16)) -> Refusal {
+        let base = slot.kill_refusal(destination);
+        if base != Refusal::ADDRESS_CLASS {
+            return base;
+        }
+        let addr = slot
+            .entry
+            .inner()
+            .tunnels
+            .get(&slot.id)
+            .and_then(|t| t.addr);
+        let policy = self.lan_policy();
+        let class = slot.entry.inner().tunnels.get(&slot.id).map(|t| t.class);
+        addr.and_then(|addr| match class {
+            Some(Class::External) => policy.is_host(addr).then_some(Refusal::HOST_ADDRESS),
+            _ => policy.refusal(addr),
+        })
+        .unwrap_or(base)
     }
 
     /// Applies a view: serves each lease it lists with its destinations,

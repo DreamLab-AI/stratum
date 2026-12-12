@@ -212,8 +212,8 @@ pub use installations::{
     WorkPart, WorkspaceGrant, WorkspaceSlotState, WorkspaceView,
 };
 pub use lan::{
-    is_never_reachable, is_private_space, lan_address_allowed, lan_literal_allowed,
-    parse_lan_cidrs, Cidr, LanCidrError, MAX_LAN_CIDRS,
+    first_overlap, is_never_reachable, is_private_space, lan_address_allowed, lan_literal_allowed,
+    parse_host_addresses, parse_lan_cidrs, Cidr, LanCidrError, HOST_ADDRESSES_ENV, MAX_LAN_CIDRS,
 };
 pub use manifest::{
     AclMode, ContainerGrant, ContainerPath, ContainerPathError, ImageId, JobCeilings, JobLimits,

@@ -74,4 +74,5 @@ pub use own::{parse_ipv6_route_table, parse_route_table, read_own_networks};
 pub use poller::{poll_once, run_poller, PollOutcome, PollerConfig};
 pub use registry::{Egress, Limits, Refusal, REASON_OTHER};
 pub use sockets::{bind_lease, lease_dirs, remove_lease, Sockets};
+pub use stratum_node_core::{parse_host_addresses, HOST_ADDRESSES_ENV};
 pub use tunnel::{absolute_name, Connector, Resolver, SystemResolver, TcpConnector};

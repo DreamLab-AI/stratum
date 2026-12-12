@@ -13,10 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Instant};
 
-use stratum_node_core::{lan_address_allowed, Cidr};
-
 use super::hello::{names_match, read_hello, Hello};
-use super::registry::{Class, Egress, LeaseEntry, Refusal, TunnelSlot};
+use super::registry::{Class, Egress, LanPolicy, LeaseEntry, Refusal, TunnelSlot};
 use crate::policy::is_public_ip;
 
 const MAX_HEAD_BYTES: usize = 8192;
@@ -123,15 +121,27 @@ impl Connector for TcpConnector {
     }
 }
 
-/// Whether `ip` belongs to `class`: public for an external destination;
-/// inside the node's LAN ranges, clear of the table of addresses no class
-/// may reach and of this service's own networks, for a LAN one.
-fn belongs(class: Class, ip: IpAddr, lan_ranges: &[Cidr], own_networks: Option<&[Cidr]>) -> bool {
+/// Why `ip` does not belong to `class`, or `None` when it does: public for
+/// an external destination; inside the node's LAN ranges, clear of the
+/// table of addresses no class may reach, of this service's own networks
+/// and of the node host's own addresses, for a LAN one. The host's
+/// addresses are refused for an external destination too.
+fn class_refusal(class: Class, ip: IpAddr, policy: &LanPolicy) -> Option<Refusal> {
     match class {
-        Class::External => is_public_ip(ip),
+        Class::External => {
+            if !is_public_ip(ip) {
+                Some(Refusal::ADDRESS_CLASS)
+            } else if policy.is_host(ip) {
+                // A name the member controls can point at the host's own
+                // public address; an empty list refuses nothing here.
+                Some(Refusal::HOST_ADDRESS)
+            } else {
+                None
+            }
+        }
         // Without a reading of its own networks the service cannot tell
         // the host's gateway from a device: it reaches no LAN address.
-        Class::Lan => own_networks.is_some_and(|own| lan_address_allowed(ip, lan_ranges, own)),
+        Class::Lan => policy.refusal(ip),
     }
 }
 
@@ -280,15 +290,14 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         // The policy is read only now, after the resolve (which may take as
         // long as `connect`): an address is judged by what the ranges and
         // the service's own networks say when it is about to be used.
-        let (lan_ranges, own_networks) = self.lan_policy();
+        let policy = self.lan_policy();
         // Every address is classified, by the class the destination was
         // listed in; one that does not belong refuses the whole answer.
-        if addrs
+        if let Some(refusal) = addrs
             .iter()
-            .any(|ip| !belongs(class, *ip, &lan_ranges, own_networks.as_deref()))
+            .find_map(|ip| class_refusal(class, *ip, &policy))
         {
-            return refuse_and_answer(&slot, &destination, &mut client, Refusal::ADDRESS_CLASS)
-                .await;
+            return refuse_and_answer(&slot, &destination, &mut client, refusal).await;
         }
         let upstream = self.connect_first(&slot, addrs, &destination, class).await;
         let upstream = match upstream {
@@ -302,7 +311,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         // view) cut it, no 200 and no payload byte is sent. The refusal
         // recorded is the real cause.
         if *slot.kill.borrow() {
-            let refusal = slot.kill_refusal(&destination);
+            let refusal = self.kill_cause(&slot, &destination);
             return refuse_and_answer(&slot, &destination, &mut client, refusal).await;
         }
         if client
@@ -355,13 +364,12 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             // attempts. (The dial itself is a TCP handshake that cannot be
             // recalled once started; no payload follows it.)
             if *slot.kill.borrow() {
-                return Err(slot.kill_refusal(destination));
+                return Err(self.kill_cause(slot, destination));
             }
-            let (ranges, own) = self.lan_policy();
-            if !belongs(class, ip, &ranges, own.as_deref()) {
+            if let Some(refusal) = class_refusal(class, ip, &self.lan_policy()) {
                 // One address out of policy refuses the whole answer, as at
                 // the resolve.
-                return Err(Refusal::ADDRESS_CLASS);
+                return Err(refusal);
             }
             let addr = SocketAddr::new(ip, destination.1);
             if let Ok(Ok(stream)) = timeout(self.limits.connect, self.connector.connect(addr)).await
@@ -373,7 +381,7 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         // A kill that landed while the last dial was failing is the cause
         // of the refusal, not the dial.
         if *slot.kill.borrow() {
-            return Err(slot.kill_refusal(destination));
+            return Err(self.kill_cause(slot, destination));
         }
         Err(Refusal::CONNECT)
     }

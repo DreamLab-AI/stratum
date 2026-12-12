@@ -133,6 +133,18 @@ struct ServeArgs {
     /// workspace.
     #[arg(long)]
     memory_grant_dir: Option<PathBuf>,
+    /// An address the node host holds, as a CIDR (`192.0.2.7/32`); repeat
+    /// for each, or give them comma-separated in
+    /// `STRATUM_EGRESS_HOST_ADDRESSES`. A configuration change whose
+    /// `egress.lan_cidrs` covers one is refused. The egress service is given
+    /// the same list.
+    #[arg(
+        long = "host-address",
+        value_name = "CIDR",
+        env = "STRATUM_EGRESS_HOST_ADDRESSES",
+        value_delimiter = ','
+    )]
+    host_addresses: Vec<String>,
     /// Debug-only file-backed test clock for end-to-end suites.
     #[cfg(debug_assertions)]
     #[arg(long, hide = true)]
@@ -348,6 +360,9 @@ fn serve(args: ServeArgs) -> Result<()> {
     if let Some(ca_file) = args.federation_ca_file {
         options = options.with_federation_ca_file(ca_file);
     }
+    let host_addresses = stratum_node_core::parse_host_addresses(&args.host_addresses, None)
+        .map_err(|err| anyhow::anyhow!(err))?;
+    options = options.with_host_addresses(host_addresses);
     if let Some(dir) = args.memory_grant_dir {
         options = options.with_memory_grant_dir(dir);
     }

@@ -341,3 +341,116 @@ fn e1_6_commented_seed_survives_apply() {
     let on_disk = std::fs::read_to_string(server.state.join("stratum.toml")).expect("projection");
     assert_eq!(on_disk, rev2, "projection is the head text");
 }
+
+/// SJ175 (controller): a configuration change whose `egress.lan_cidrs`
+/// covers an address the node host holds is refused at apply, naming the
+/// entry, and writes no revision; a range clear of the host's addresses is
+/// applied; and with no host address given the check is not made here (the
+/// egress service itself fails closed).
+#[test]
+fn lan_cidrs_overlapping_host_address_refused_at_apply() {
+    let volume = crate::common::Volume::new();
+    let options = stratum_controller::ServeOptions::new(&volume.state, volume.signer_admin())
+        .with_listen(crate::common::loopback0())
+        .with_host_addresses(vec![
+            stratum_node_core::Cidr::parse("192.168.10.7/32").unwrap(),
+            stratum_node_core::Cidr::parse("fd12:3456::7/128").unwrap(),
+        ]);
+    let server = Server::try_start_with(options, &ManualClock::new(T0)).expect("starts");
+    bind(&server, &volume);
+    let before = (head_revision(&server.state), audit_len(&server.state));
+    for (round, (n, ranges)) in [
+        // The second entry covers the host's IPv4 address.
+        (2, json!(["10.0.0.0/8", "192.168.10.0/24"])),
+        // A wide range that holds it.
+        (1, json!(["192.168.0.0/16"])),
+        // The IPv6 address, by a wider range.
+        (1, json!(["fd12:3456::/48"])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = apply(
+            &server,
+            &admin(),
+            1,
+            &format!("host-{round}"),
+            &json!([{"path": "egress.lan_cidrs", "value": ranges}]),
+        );
+        assert_eq!(refused.status, 422, "{ranges}: {}", refused.text());
+        let text = refused.text();
+        assert!(
+            text.contains(&format!("entry {n} holds an address of the node's host")),
+            "{text}"
+        );
+        assert!(text.contains("egress.lan_cidrs"), "{text}");
+        assert!(
+            !text.contains("192.168.10.7"),
+            "the host address is not echoed"
+        );
+    }
+    assert_eq!(
+        before,
+        (head_revision(&server.state), audit_len(&server.state)),
+        "nothing was written"
+    );
+    let clear = apply(
+        &server,
+        &admin(),
+        1,
+        "host-clear",
+        &json!([{"path": "egress.lan_cidrs", "value": ["192.168.20.0/24"]}]),
+    );
+    assert_eq!(clear.status, 200, "{}", clear.text());
+    drop(server);
+
+    // No host address given: the same range is applied.
+    let (volume, server) = Server::fresh();
+    bind(&server, &volume);
+    let any = apply(
+        &server,
+        &admin(),
+        1,
+        "host-none",
+        &json!([{"path": "egress.lan_cidrs", "value": ["192.168.10.0/24"]}]),
+    );
+    assert_eq!(any.status, 200, "{}", any.text());
+}
+
+/// SJ175 (controller): the first configuration, applied by the claim, is
+/// held to the same rule as an applied one: a range that covers a host
+/// address is refused, and the node stays unclaimed.
+#[test]
+fn a_claim_whose_lan_cidrs_cover_a_host_address_is_refused() {
+    let volume = crate::common::Volume::new();
+    let options = stratum_controller::ServeOptions::new(&volume.state, volume.signer_admin())
+        .with_listen(crate::common::loopback0())
+        .with_host_addresses(vec![
+            stratum_node_core::Cidr::parse("192.168.10.7/32").unwrap()
+        ]);
+    let server = Server::try_start_with(options, &ManualClock::new(T0)).expect("starts");
+    let token = crate::common::read_token(&server.state);
+    let key = admin();
+    let mut changes = crate::common::initial_changes(&volume);
+    changes
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path": "egress.lan_cidrs", "value": ["192.168.10.0/24"]}));
+    let issued = crate::common::challenge(&server, &key.public(), 0, &changes);
+    assert_eq!(issued.status, 200, "challenge: {}", issued.text());
+    let claimed = server.send(&crate::common::claim_request(
+        &server,
+        &key,
+        &issued.json(),
+        Some(&token),
+    ));
+    assert_eq!(claimed.status, 422, "claim: {}", claimed.text());
+    assert!(
+        claimed
+            .text()
+            .contains("entry 1 holds an address of the node's host"),
+        "{}",
+        claimed.text()
+    );
+    assert_eq!(head_revision(&server.state), 0, "nothing was claimed");
+}

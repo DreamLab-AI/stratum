@@ -141,6 +141,17 @@ pub(super) fn claim(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         .challenge(body.nonce())
         .map_err(|e| ApiError::internal(&e))?
         .and_then(|c| configs::parse_stored(c.config_text()));
+    // The first configuration is held to the same rule as an applied one:
+    // no LAN range may cover an address the node host holds.
+    if let Some(index) = initial.as_ref().and_then(|doc| {
+        stratum_node_core::first_overlap(doc.config().egress_lan_cidrs(), &app.host_addresses)
+    }) {
+        return Err(ApiError::invalid(serde_json::json!([{
+            "kind": "conflict",
+            "path": "egress.lan_cidrs",
+            "message": format!("entry {} holds an address of the node's host", index + 1),
+        }])));
+    }
     let hash = initial
         .as_ref()
         .map(|doc| doc.public_hash().to_hex())

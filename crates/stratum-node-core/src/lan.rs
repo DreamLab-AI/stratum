@@ -311,6 +311,63 @@ fn widen(ip: IpAddr) -> (bool, u128, u8) {
     }
 }
 
+/// The environment variable that holds the node host's own addresses,
+/// comma-separated: read by the egress service (also as `--host-address`)
+/// and by the controller, which refuses a LAN range that covers one.
+pub const HOST_ADDRESSES_ENV: &str = "STRATUM_EGRESS_HOST_ADDRESSES";
+
+/// Reads the node host's own addresses from flag values and the
+/// comma-separated text of [`HOST_ADDRESSES_ENV`]. Blank entries (a
+/// trailing comma, an empty variable) are skipped; anything else must be a
+/// canonical CIDR (`192.0.2.7/32`, `2001:db8::7/128`).
+///
+/// # Errors
+///
+/// A description of the first entry that is not a CIDR, so that a caller
+/// can refuse to start on it. The entry is quoted; it is operator input.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::parse_host_addresses;
+///
+/// let found = parse_host_addresses(&["192.0.2.7/32".to_owned()], Some("2001:db8::7/128,")).unwrap();
+/// assert_eq!(found.len(), 2);
+/// assert!(parse_host_addresses(&["192.0.2.7".to_owned()], None).is_err());
+/// ```
+pub fn parse_host_addresses(flags: &[String], env: Option<&str>) -> Result<Vec<Cidr>, String> {
+    flags
+        .iter()
+        .map(String::as_str)
+        .chain(env.into_iter().flat_map(|text| text.split(',')))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            Cidr::parse(entry).map_err(|err| format!("host address {entry:?} is not a CIDR: {err}"))
+        })
+        .collect()
+}
+
+/// The index of the first of `ranges` that shares an address with any of
+/// `hosts`, if one does: a LAN range that covers an address the node host
+/// holds.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{first_overlap, Cidr};
+///
+/// let ranges = [Cidr::parse("10.0.0.0/24").unwrap(), Cidr::parse("10.0.1.0/24").unwrap()];
+/// let host = [Cidr::parse("10.0.1.7/32").unwrap()];
+/// assert_eq!(first_overlap(&ranges, &host), Some(1));
+/// assert_eq!(first_overlap(&ranges, &[]), None);
+/// ```
+pub fn first_overlap(ranges: &[Cidr], hosts: &[Cidr]) -> Option<usize> {
+    ranges
+        .iter()
+        .position(|range| hosts.iter().any(|host| range.overlaps(*host)))
+}
+
 /// Reads a list of ranges as `egress.lan_cidrs` is written: at most
 /// [`MAX_LAN_CIDRS`], each a [`Cidr`] that passes
 /// [`lan_refusal`](Cidr::lan_refusal), no two the same.
@@ -420,6 +477,26 @@ mod tests {
 
     fn ip(text: &str) -> IpAddr {
         text.parse().expect("an address")
+    }
+
+    #[test]
+    fn host_addresses_parse_from_flags_and_environment_and_reject_malformed() {
+        let found = parse_host_addresses(&["192.0.2.7/32".to_owned()], Some(" 2001:db8::7/128 ,,"));
+        assert_eq!(found.map(|v| v.len()), Ok(2));
+        assert_eq!(parse_host_addresses(&[], Some("")), Ok(Vec::new()));
+        for bad in [
+            "192.0.2.7",
+            "192.0.2.7/33",
+            "192.0.2.7/24",
+            "nonsense",
+            "2001:db8::7/129",
+        ] {
+            assert!(
+                parse_host_addresses(&[bad.to_owned()], None).is_err(),
+                "{bad}"
+            );
+            assert!(parse_host_addresses(&[], Some(&format!("192.0.2.1/32,{bad}"))).is_err());
+        }
     }
 
     #[test]

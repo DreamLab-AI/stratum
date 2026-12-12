@@ -451,12 +451,64 @@ pub(crate) enum Finished {
     /// The owner's slot is `assigned`.
     Assigned(WorkspaceSlot),
     /// The slot is still `reserved`: the runner did not answer, or is busy
-    /// with the slot. A later call, or the reconcile, finishes it.
-    Pending,
+    /// with the slot. A later call, or the reconcile, finishes it. The
+    /// reason is `Some` when the runner said why it cannot, and the cause is
+    /// the operator's (a per-slot host directory is missing): trying again
+    /// will not help.
+    Pending(Option<MissingSlotDir>),
     /// The owner holds no usable slot in this generation: none was
     /// reserved, every candidate failed its check, or the owner's slot
     /// waits for a wipe or is quarantined.
     NoSlot,
+}
+
+/// A per-slot host directory the runner found missing, which only the
+/// operator can make (`stratum-host.sh add-slots`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingSlotDir {
+    /// The credential directory (`workspace_auth_root`).
+    Credential,
+    /// The cache directory (`workspace_cache_root`).
+    Cache,
+    /// The member skill directory (`workspace_member_skills_root`).
+    Skill,
+}
+
+impl MissingSlotDir {
+    /// The directory a runner refusal's `field` names, if it names one.
+    pub(crate) fn from_field(field: Option<&str>) -> Option<Self> {
+        match field? {
+            "workspace_auth_root" => Some(Self::Credential),
+            "workspace_cache_root" => Some(Self::Cache),
+            "workspace_member_skills_root" => Some(Self::Skill),
+            _ => None,
+        }
+    }
+
+    /// The directory a runner's refusal of a reserve says is missing, if it
+    /// is that refusal: the operator's to fix, and the member is told so (the
+    /// setting's kind, never a path); the reservation itself stays `reserved`.
+    pub(crate) fn from_refusal(err: &ClientError) -> Option<Self> {
+        (err.code() == Some(codes::MOUNT_SOURCE_MISSING))
+            .then(|| Self::from_field(err.field()))
+            .flatten()
+    }
+
+    /// What a member is told: no host path, the kind of directory, and who
+    /// can fix it.
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::Credential => {
+                "the node has not prepared this slot's credential directory; ask the operator"
+            }
+            Self::Cache => {
+                "the node has not prepared this slot's cache directory; ask the operator"
+            }
+            Self::Skill => {
+                "the node has not prepared this slot's skill directory; ask the operator"
+            }
+        }
+    }
 }
 
 /// A slot's place among the slots whose reserve is in flight; it leaves
@@ -546,7 +598,7 @@ fn shown_assigned(app: &App, row: WorkspaceSlot, owner: DidNostr, generation: u6
     if sound {
         Finished::Assigned(row)
     } else {
-        Finished::Pending
+        Finished::Pending(None)
     }
 }
 
@@ -572,7 +624,7 @@ pub(crate) fn finish_reservation(
     let min = app.workspace_bytes_per_tenant();
     for _ in 0..MAX_RESERVE_TRIES {
         if app.stopping() {
-            return Finished::Pending;
+            return Finished::Pending(None);
         }
         // Step 1, under the locks: the row, and the claim on its reserve.
         let (row, reserving) = {
@@ -583,7 +635,7 @@ pub(crate) fn finish_reservation(
                 Ok(None) => return Finished::NoSlot,
                 Err(err) => {
                     tracing::warn!(error = %err, "an owner's slot could not be read");
-                    return Finished::Pending;
+                    return Finished::Pending(None);
                 }
             };
             match row.state() {
@@ -592,7 +644,7 @@ pub(crate) fn finish_reservation(
                 _ => return Finished::NoSlot,
             }
             let Some(reserving) = Reserving::claim(app, row.slot()) else {
-                return Finished::Pending;
+                return Finished::Pending(None);
             };
             (row, reserving)
         };
@@ -603,7 +655,7 @@ pub(crate) fn finish_reservation(
             min_usable_bytes: min,
         };
         let Some(answer) = reserve_or_stop(app, runner, row.slot(), request) else {
-            return Finished::Pending;
+            return Finished::Pending(None);
         };
         // Step 3, under the locks again, the row read again.
         let _owner = app.owners().blocking_lock(owner);
@@ -614,7 +666,7 @@ pub(crate) fn finish_reservation(
             Applied::TryNext => {}
         }
     }
-    Finished::Pending
+    Finished::Pending(None)
 }
 
 /// What applying one reserve answer came to.
@@ -644,7 +696,7 @@ fn apply_reserve_answer(
     min: u64,
     answer: Result<Reserved, ClientError>,
 ) -> Applied {
-    let pending = Applied::Finished(Finished::Pending);
+    let pending = Applied::Finished(Finished::Pending(None));
     let Some((owner, generation)) = row.owner().zip(row.generation()) else {
         return pending;
     };
@@ -706,7 +758,7 @@ fn apply_reserve_answer(
             } else {
                 tracing::warn!(slot = row.slot(), failures, error = %refused, "a reservation is not finished yet");
             }
-            return pending;
+            return Applied::Finished(Finished::Pending(MissingSlotDir::from_refusal(&refused)));
         }
     };
     app.slot_state.reserve_decided(row.slot());

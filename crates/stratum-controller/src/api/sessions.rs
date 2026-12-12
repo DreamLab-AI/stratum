@@ -43,7 +43,7 @@ use super::error::{json, ApiError};
 use super::{blocking, parse_body};
 use crate::runner_client::RunnerHandle;
 use crate::server::App;
-use crate::work::slots::{self, Finished};
+use crate::work::slots::{self, Finished, MissingSlotDir};
 
 /// Lifetime of a single-use attach ticket: 30 seconds.
 const TICKET_TTL_SECS: u64 = 30;
@@ -256,7 +256,8 @@ fn ensure_assigned_slot(
     // Finish the reservation (or verify an already-assigned slot against runner view).
     match slots::finish_reservation(app, runner, owner, generation) {
         Finished::Assigned(row) => Ok(row.slot().to_owned()),
-        Finished::Pending => Err(runner_unavailable(
+        Finished::Pending(Some(missing)) => Err(workspace_unavailable(missing.message())),
+        Finished::Pending(None) => Err(runner_unavailable(
             "the workspace slot is not prepared yet; try again",
         )),
         Finished::NoSlot => Err(workspace_unavailable(
@@ -347,6 +348,11 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
 }
 
 fn map_ensure_error(err: &ClientError) -> ApiError {
+    if err.code() == Some("mount_source_missing") {
+        if let Some(missing) = MissingSlotDir::from_field(err.field()) {
+            return workspace_unavailable(missing.message());
+        }
+    }
     match err.code() {
         Some("mount_source_missing") => workspace_unavailable(format!(
             "{}; {ASK_THE_OPERATOR}",
@@ -355,7 +361,8 @@ fn map_ensure_error(err: &ClientError) -> ApiError {
                     "the node's model gateway has no socket directory for you"
                 }
                 Some("workspace_memory_dir") => {
-                    "the node's shared memory has no directory for you"
+                    "the node's shared memory has no directory for you \
+                     (the operator makes it with `stratum-host.sh member-dirs`)"
                 }
                 _ => "a host directory this workspace needs does not exist",
             }
@@ -821,6 +828,22 @@ mod tests {
         );
         assert!(gateway.contains("workspace_unavailable"), "{gateway}");
         assert!(shown(Some("workspace_memory_dir")).contains("shared memory"));
+        assert!(
+            shown(Some("workspace_memory_dir")).contains("stratum-host.sh member-dirs"),
+            "the memory refusal names the operator command"
+        );
+        // A per-slot directory names its kind, with no path and no "try again".
+        for (field, phrase) in [
+            ("workspace_auth_root", "credential directory"),
+            ("workspace_cache_root", "cache directory"),
+            ("workspace_member_skills_root", "skill directory"),
+        ] {
+            let text = shown(Some(field));
+            assert!(text.contains(phrase), "{text}");
+            assert!(text.contains("workspace_unavailable"), "{text}");
+            assert!(text.contains(stratum_node_core::ASK_THE_OPERATOR), "{text}");
+            assert!(!text.contains("try again"), "{text}");
+        }
         assert!(shown(Some("mount")).contains("host directory"));
         assert!(!gateway.contains("could not start"), "{gateway}");
         // The client (`CliError::hint` in stratum-node-cli) keys its operator

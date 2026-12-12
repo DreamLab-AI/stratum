@@ -673,9 +673,12 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// 409 `workspace_mismatch` with `field` `marker`, `not_empty` (the
     /// slot or one of its member directories), `daemon_view_differs` or a
     /// [`SlotProblem`]; 409 `slot_too_small`; 502 `daemon_error` when the
-    /// check container left no report, or could not be made (a member
-    /// directory the runner is configured with must exist on the host for
-    /// every slot); 503 or 502 for the daemon. No marker is written by a
+    /// check container left no report or could not be made; 409
+    /// `mount_source_missing` (`field` `workspace_auth_root`,
+    /// `workspace_cache_root` or `workspace_member_skills_root`) when it
+    /// could not be made because a member directory the runner is
+    /// configured with does not exist on the host for this slot (the
+    /// operator makes it); 503 or 502 for the daemon. No marker is written by a
     /// refused reserve.
     pub async fn reserve(&self, slot: &str, request: &ReserveRequest) -> Result<Reserved, Refusal> {
         let store = self.slot_store(slot)?;
@@ -1091,6 +1094,30 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     );
                 }
                 self.discard_named(&spec.name).await;
+                // For the check container (a reserve's): a member directory
+                // the host has not made is the operator's to fix, and the member is told which setting it is (never
+                // the path, which the log above holds).
+                if let (
+                    SlotRole::Check,
+                    crate::backend::BackendError::MountSourceMissing { host_path },
+                ) = (role, &err)
+                {
+                    if let Some(dir) = self.workspace_extras.member_dir_of_source(host_path) {
+                        let (field, message) = crate::workspaces::member_dir_refusal(dir);
+                        tracing::warn!(
+                            slot,
+                            setting = field,
+                            host_path = host_path.as_str(),
+                            "slot check container not created: the per-slot host directory does not exist"
+                        );
+                        return Err(Refusal {
+                            status: 409,
+                            code: stratum_work_wire::runner::codes::MOUNT_SOURCE_MISSING,
+                            message,
+                            field: Some(field),
+                        });
+                    }
+                }
                 return Err(err.into());
             }
         };
