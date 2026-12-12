@@ -101,21 +101,20 @@ Sixty-nine items, in two reports, grouped below by what was done about them. The
 | Supply chain and CI (`.crate` check order, mutable action tags, shellcheck scope, deny ignore date, lock refresh guard) | **Fixed in #63** (full-commit action pins, whole-`deploy/` shellcheck, review-by date on the deny ignore, wider `refresh-lock.sh` checks) |
 | Release hygiene (alpha.20 and alpha.21 version mismatch) | a mid-release state, closed by the alpha.21 release commits |
 
-## Not tied to a merged change
+## Gap-analysis items without a merged fix
 
-These were verified as real or partly real and have **no merged fix and no test pinning one**. They are open or documented limits, and no issue was opened for them when this was written.
+These were verified as real or partly real. Each is now tracked in an issue, or was fixed in a merged change.
 
-- Logging of SQLite write errors in the sidecar poll (5.7): silent discard confirmed; the "tight loop" claim was wrong.
-- Federation transport negative tests: signature check and TLS 1.3-only are implemented and untested (7.3).
-- Gateway state directory mode 0755 (7.7): the database files are 0600, so contents are not readable.
-- No browser or WebAssembly tests (7.8).
-- `stratum application egress` help text (2.12).
-- A release step that builds the harness image on a plain host (8.1, and 8.4 and 8.8: unpinned packages, PATH-copied binaries, an unhardened database service): disclosed as not done in #63.
-- `stratum-hub` is published to crates.io only at `0.1.0-alpha.11`, so its install line says `--version <version>`.
+- **Logging of SQLite write errors in the sidecar poll and controller (5.7): fixed in #64.** The silent `let _ =` discards in `federation.rs`, `api/sessions.rs` and `api/members.rs` now go through `note_store_error` in `server.rs`, which logs at warn and names the operation. The "tight loop" claim was wrong, as the checking pass found. The unit test `note_store_error_tests` pins the helper's return value; it does not assert that the warning is logged.
+- Federation transport negative tests (7.3) and no browser or WebAssembly tests (7.8): [#70](https://github.com/DreamLab-AI/stratum/issues/70).
+- Unpinned apt packages and PATH-copied harness binaries (8.4), the unhardened database service (8.8), `scripts/build-web.sh` outside the shellcheck glob, no workflow linter and no CI check on the `deny.toml` review-by date: [#71](https://github.com/DreamLab-AI/stratum/issues/71).
+- A release step that builds the harness image on a plain host (8.1): existing issues [#47](https://github.com/DreamLab-AI/stratum/issues/47) and [#59](https://github.com/DreamLab-AI/stratum/issues/59).
+- Gateway state directory mode 0755 (7.7) and the `stratum application egress` help text (2.12): [#72](https://github.com/DreamLab-AI/stratum/issues/72).
+- `stratum-hub` is published to crates.io only at `0.1.0-alpha.11`, so its install line says `--version <version>`: [#73](https://github.com/DreamLab-AI/stratum/issues/73).
 
 ## Limits the second-round reviews left standing
 
-Each fix pull request was itself reviewed a second time before merge. These limits were found there and stay:
+Each fix pull request was itself reviewed a second time before merge. These limits were found there and stay. The design questions behind the first, second, fifth and sixth are tracked in [#74](https://github.com/DreamLab-AI/stratum/issues/74); the clock-step limit is documented in the gate's crate page, and a related scheduler case is [#46](https://github.com/DreamLab-AI/stratum/issues/46):
 
 - Connection caps in the egress proxy and the relays bound total use per instance, not one member's or one peer's share (#65 review).
 - The audit log's total size is unbounded; the federation rejection tally bounds only the rate (#64 review).
