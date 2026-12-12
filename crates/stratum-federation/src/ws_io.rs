@@ -128,6 +128,10 @@ where
         self.send_frame(Opcode::Text, text.as_bytes()).await
     }
 
+    pub(crate) async fn send_ping(&mut self) -> Result<(), WsIoError> {
+        self.send_frame(Opcode::Ping, &[]).await
+    }
+
     pub(crate) async fn send_pong(&mut self, payload: &[u8]) -> Result<(), WsIoError> {
         self.send_frame(Opcode::Pong, payload).await
     }

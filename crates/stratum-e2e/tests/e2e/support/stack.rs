@@ -1038,7 +1038,9 @@ impl Stack {
         target: &str,
         body: Option<(&[u8], &str)>,
     ) -> Response {
-        http::exchange(self.gate(), &tenant.signed_request(method, target, body))
+        http::through_start_hold(|| {
+            http::exchange(self.gate(), &tenant.signed_request(method, target, body))
+        })
     }
 
     /// An unsigned request sent raw to the gate.
@@ -1064,15 +1066,17 @@ impl Stack {
         body: Option<&[u8]>,
     ) -> Response {
         let url = format!("{ORIGIN}{target}");
-        let authorization = http::sign(&tenant.secret, method, &url, body, now_secs());
-        let mut headers = vec![("Authorization", authorization.as_str())];
-        if body.is_some() {
-            headers.push(("Content-Type", "application/octet-stream"));
-        }
-        http::exchange(
-            self.gate(),
-            &http::request(method, target, AUTHORITY, &headers, body),
-        )
+        http::through_start_hold(|| {
+            let authorization = http::sign(&tenant.secret, method, &url, body, now_secs());
+            let mut headers = vec![("Authorization", authorization.as_str())];
+            if body.is_some() {
+                headers.push(("Content-Type", "application/octet-stream"));
+            }
+            http::exchange(
+                self.gate(),
+                &http::request(method, target, AUTHORITY, &headers, body),
+            )
+        })
     }
 }
 

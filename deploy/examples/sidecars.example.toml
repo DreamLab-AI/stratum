@@ -17,6 +17,13 @@ docker_socket = "/var/run/docker.sock"
 # Only that user and root can connect.
 socket_owner = 327675
 socket_mode = "600"
+# A relayed stream with no byte in either direction for this long is closed
+# (at least 1; default 3600). Raise it for a sidecar that holds a quiet stream
+# open for longer, such as a long-polling or event-stream connection. The
+# relay also serves at most 512 connections at once for the whole host, not
+# per sidecar or per workspace (one past it is closed without an answer), and 64 container
+# network-namespace connects at once; those are not configurable.
+idle_timeout_secs = 3600
 
 [[sidecar]]
 name = "systemone"

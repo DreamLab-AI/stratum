@@ -82,7 +82,7 @@ Three things a member sends reach the upstream only where the route's operator a
 The body is split into its top-level fields and written again in key order. A duplicate key keeps its last value. The value of every field the gateway does not set is sent as the text it arrived as; nothing nested is parsed, so nesting depth is the upstream's to refuse. Three changes are made:
 
 - `model` becomes the route's `upstream` name for that model.
-- If the request sets no output limit, the route's `max_output_tokens` is written into `max_tokens` (or `max_completion_tokens` if the route's `max_tokens_field` says so). A request asking for more than the route's limit is refused, not lowered.
+- If the request sets no output limit, the route's `max_output_tokens` is written into `max_tokens` (or `max_completion_tokens` if the route's `max_tokens_field` says so). A request that sets one, in either `max_tokens` or `max_completion_tokens`, has the larger of the two kept in one field and the other removed, so the figure the reservation was made on is the one the upstream is sent. The field is the route's `max_tokens_field` when the operator set it; on a route that did not, it is the request's own, which is `max_completion_tokens` only when that was the one field the request carried (a reasoning model refuses `max_tokens`) and `max_tokens` otherwise. A request asking for more than the route's limit, or for 0, is refused, not lowered.
 - On a streamed `openai` request, `stream_options.include_usage` is set to `true`, so the stream ends with the usage. `stream_usage = false` on a route turns this off for an upstream that rejects the field; its streams are then charged the estimate.
 
 ## Budgets and metering
@@ -165,7 +165,7 @@ One TOML file, host-only, owned by root or the gateway's user and not writable b
 | `server_tools` | `true` lets a request define tools and connectors the upstream runs itself. Default `false`. |
 | `input_price`, `output_price` | The route's default prices; 0 if unset. |
 | `max_output_tokens` | The most output a request may ask for, and what is written in when it asks for none. Default 32768. |
-| `max_tokens_field` | `max_tokens` (default) or `max_completion_tokens`, for `openai` routes. |
+| `max_tokens_field` | `max_tokens` or `max_completion_tokens`, for `openai` routes. Left unset, the request's own field stands (see above); set, it forces the figure into that field. On a route with no field set, a request that carries only `max_completion_tokens` keeps its limit in that name and relies on the upstream honouring it; set the field for an upstream that honours only one of the two names. |
 | `stream_usage` | Default `true`; see above. |
 | `[[member]]` `id` | 64 lower-case hex: the member's public key, as the runner names a workspace's owner. Unique. |
 | `routes` | The routes granted to the member. |

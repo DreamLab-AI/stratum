@@ -115,12 +115,17 @@ impl Allowlist {
 ///   the IPv4-compatible `::/96`, NAT64 (`64:ff9b::/96` and
 ///   `64:ff9b:1::/48`), `fc00::/7`, `fe80::/10`, `fec0::/10` and
 ///   `ff00::/8`.
-/// - An IPv4-mapped address (`::ffff:a.b.c.d`) is judged as the IPv4 address
-///   it carries.
+/// - An IPv4-mapped address (`::ffff:a.b.c.d`) is refused, never judged by
+///   the IPv4 address it carries. No public service publishes one, and the
+///   mapped form is the one a list of the host's own IPv4 addresses (which
+///   is matched on the form given) would not catch. A caller that holds a
+///   mapped address from a socket and means the IPv4 address calls
+///   [`IpAddr::to_canonical`] first, as the gateway does.
 ///
 /// A range that translates to or embeds an IPv4 address (NAT64, 6to4,
-/// Teredo, IPv4-compatible) is refused rather than judged by the embedded
-/// address: the translating gateway may reach what the node cannot.
+/// Teredo, IPv4-compatible, IPv4-mapped) is refused rather than judged by
+/// the embedded address: the translating gateway may reach what the node
+/// cannot.
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
@@ -147,8 +152,8 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_public_v4(v4);
+    if ip.to_ipv4_mapped().is_some() {
+        return false;
     }
     let [s0, s1, ..] = ip.segments();
     let global_unicast = (s0 & 0xe000) == 0x2000;
@@ -294,6 +299,10 @@ mod tests {
             "4000::1",
             "8000::1",
             "e000::1",
+            // IPv4-mapped, whatever the IPv4 address: refused, not judged.
+            "::ffff:8.8.8.8",
+            "::ffff:93.184.216.35",
+            "::ffff:10.0.0.1",
         ];
         for text in refused {
             let ip: IpAddr = text.parse().expect(text);
@@ -331,7 +340,6 @@ mod tests {
             "203.0.112.1",
             "203.0.114.1",
             "223.255.255.255",
-            "::ffff:8.8.8.8",
             "2001:200::1",
             "2001:4860:4860::8888",
             "2606:4700:4700::1111",

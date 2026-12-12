@@ -35,10 +35,17 @@ pub(crate) const LD_JSON: &str = "application/ld+json";
 /// were written.
 pub(crate) const ANY: &str = "*/*";
 
-/// The largest resource body read or written: the ceiling of
-/// `limits.max_pod_body_bytes`, so no resource the gate accepted can be
-/// larger.
+/// The largest resource body read. A generous bound on what a pod server
+/// may hold: the gate's own limit applies to requests, not to what the pod
+/// server returns, so a resource written some other way can be larger than
+/// a write may be.
 pub(crate) const MAX_RESOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The largest body written: 50 MiB, the ceiling the node's configuration
+/// allows for `limits.max_pod_body_bytes` (default 16 MiB). A file over it
+/// is refused before it is read into memory, since the gate would refuse it
+/// with 413 whatever the node's setting.
+pub(crate) const MAX_PUT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// The largest container listing read. A listing names each child in well
 /// under 200 bytes, so 64 MiB holds far more children than an export walks.
@@ -295,8 +302,61 @@ pub(crate) const RATE_LIMIT_RETRIES: u32 = 5;
 /// The longest wait honoured from a `Retry-After`.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+/// The longest a write waits in all for a gate that has only just started
+/// (503 with `Retry-After` on a pod mutation), across its retries.
+const START_HOLD_BUDGET: Duration = Duration::from_secs(10);
+
+/// The most times such a write is sent again.
+const START_HOLD_RETRIES: u32 = 5;
+
 /// The wait used when `Retry-After` is an HTTP date rather than seconds.
 const DATE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Whether `body` is the gate's own error envelope with the code
+/// `gate_unavailable` (the gate sends it only for refusals made before a
+/// request is forwarded: the start hold, a pause, no directory, a full body
+/// budget).
+fn is_gate_unavailable(body: &[u8]) -> bool {
+    serde_json::from_slice::<ErrorEnvelope>(body)
+        .is_ok_and(|envelope| envelope.error.code == "gate_unavailable")
+}
+
+/// How long a pod mutation that the gate refused with 503 and `Retry-After`
+/// waits before it is signed afresh and sent again, or `None` when it must
+/// give up: the answer is not such a refusal, `retries` have been used, or
+/// the next wait would take the total past [`START_HOLD_BUDGET`].
+///
+/// The gate answers so for the first seconds after it starts (it cannot yet
+/// tell a fresh event from one it spent before it restarted), and when
+/// writes are paused. Records the wait in `waited` and `retries`.
+fn hold_delay(
+    request: &Request<'_>,
+    head: &Head,
+    body: &[u8],
+    waited: &mut Duration,
+    retries: &mut u32,
+) -> Option<Duration> {
+    let mutation = matches!(request.method, "PUT" | "DELETE");
+    if !mutation || head.status != 503 || !request.path.starts_with("/pods/") {
+        return None;
+    }
+    // Only the gate's own refusal, which it makes before forwarding anything.
+    // A 503 from the pod server, relayed, may follow a write that was applied:
+    // sending that again would turn a success into a 404 or a 412.
+    if !is_gate_unavailable(body) {
+        return None;
+    }
+    if *retries >= START_HOLD_RETRIES {
+        return None;
+    }
+    let delay = Duration::from_secs(head.retry_after.as_deref()?.trim().parse::<u64>().ok()?);
+    if waited.saturating_add(delay) > START_HOLD_BUDGET {
+        return None;
+    }
+    *waited += delay;
+    *retries += 1;
+    Some(delay)
+}
 
 impl GateClient {
     /// Builds a client for `target`.
@@ -361,10 +421,12 @@ impl GateClient {
         &self,
         request: &Request<'_>,
         key: Option<&NostrSecretKey>,
-        head: &Head,
+        answer: (&Head, &[u8]),
         busy_attempt: &mut u32,
         rate_attempt: &mut u32,
+        hold: &mut (u32, Duration),
     ) -> Result<Option<Duration>, CliError> {
+        let (head, body) = answer;
         if key.is_some() && head.status == 429 && request.path.starts_with("/pods/") {
             if *rate_attempt >= RATE_LIMIT_RETRIES {
                 return Ok(None);
@@ -389,7 +451,13 @@ impl GateClient {
             return Ok(Some(delay));
         }
         let Some(busy) = self.busy else {
-            return Ok(None);
+            // No busy retries asked for: a signed pod write still waits out a
+            // gate that has only just started, within a small budget, and is
+            // signed afresh each time.
+            if key.is_none() {
+                return Ok(None);
+            }
+            return Ok(hold_delay(request, head, body, &mut hold.1, &mut hold.0));
         };
         if head.status != 503 || *busy_attempt >= busy.attempts {
             return Ok(None);
@@ -452,6 +520,7 @@ impl GateClient {
     ) -> Result<Buffered, CliError> {
         let mut busy_attempt = 0;
         let mut rate_attempt = 0;
+        let mut hold = (0, Duration::ZERO);
         loop {
             let authorization = match key {
                 Some(key) => Some(self.sign(key, request)?),
@@ -461,9 +530,10 @@ impl GateClient {
             match self.retry_delay(
                 request,
                 key,
-                &response.head,
+                (&response.head, &response.body),
                 &mut busy_attempt,
                 &mut rate_attempt,
+                &mut hold,
             )? {
                 Some(delay) => {
                     thread::sleep(delay);
@@ -504,6 +574,7 @@ impl GateClient {
         let url = self.url(request.path);
         let mut busy_attempt = 0;
         let mut rate_attempt = 0;
+        let mut hold = (0, Duration::ZERO);
         loop {
             let authorization = self.sign(key, request)?;
             let mut response = self.send(request, Some(&authorization))?;
@@ -517,9 +588,10 @@ impl GateClient {
             match self.retry_delay(
                 request,
                 Some(key),
-                &head,
+                (&head, &body),
                 &mut busy_attempt,
                 &mut rate_attempt,
+                &mut hold,
             )? {
                 Some(delay) => {
                     thread::sleep(delay);
@@ -691,6 +763,74 @@ mod tests {
         assert!(!closed_mid_body(io::ErrorKind::TimedOut));
         assert!(!closed_mid_body(io::ErrorKind::ConnectionRefused));
         assert!(CLOSED_MID_BODY_HINT.contains("limits.max_pod_body_bytes"));
+    }
+
+    #[test]
+    fn a_write_waits_out_a_started_gate_within_the_budget_and_then_gives_up() {
+        const HOLD: &[u8] =
+            br#"{"error":{"code":"gate_unavailable","message":"this gate has just started"}}"#;
+        let put = Request::new("PUT", "/pods/abc/x", ANY);
+        let busy = |after: &str| Head {
+            status: 503,
+            retry_after: Some(after.to_owned()),
+            ..Head::default()
+        };
+        let mut waited = Duration::ZERO;
+        let mut retries = 0;
+        // 6 s, then 4 s: the budget of 10 s is used exactly.
+        assert_eq!(
+            hold_delay(&put, &busy("6"), HOLD, &mut waited, &mut retries),
+            Some(Duration::from_secs(6))
+        );
+        assert_eq!(
+            hold_delay(&put, &busy("4"), HOLD, &mut waited, &mut retries),
+            Some(Duration::from_secs(4))
+        );
+        // One more second would pass it.
+        assert_eq!(
+            hold_delay(&put, &busy("1"), HOLD, &mut waited, &mut retries),
+            None
+        );
+        // Reads, other statuses and an answer with no Retry-After are final.
+        let (mut w, mut r) = (Duration::ZERO, 0);
+        let get = Request::new("GET", "/pods/abc/x", ANY);
+        assert_eq!(hold_delay(&get, &busy("1"), HOLD, &mut w, &mut r), None);
+        let bad = Head {
+            status: 403,
+            retry_after: Some("1".to_owned()),
+            ..Head::default()
+        };
+        assert_eq!(hold_delay(&put, &bad, HOLD, &mut w, &mut r), None);
+        assert_eq!(
+            hold_delay(
+                &put,
+                &Head {
+                    status: 503,
+                    ..Head::default()
+                },
+                HOLD,
+                &mut w,
+                &mut r
+            ),
+            None
+        );
+        // Immediate retries are bounded by count as well.
+        for _ in 0..START_HOLD_RETRIES {
+            assert!(hold_delay(&put, &busy("0"), HOLD, &mut w, &mut r).is_some());
+        }
+        assert_eq!(hold_delay(&put, &busy("0"), HOLD, &mut w, &mut r), None);
+        // A 503 that is not the gate's own refusal (a pod server's, relayed,
+        // perhaps after the write was applied) is final, as is one with
+        // another code, or none.
+        let (mut w, mut r) = (Duration::ZERO, 0);
+        for body in [
+            &br#"{"error":{"code":"internal","message":"x"}}"#[..],
+            b"service unavailable",
+            b"",
+        ] {
+            assert_eq!(hold_delay(&put, &busy("1"), body, &mut w, &mut r), None);
+        }
+        assert_eq!((w, r), (Duration::ZERO, 0));
     }
 
     #[test]

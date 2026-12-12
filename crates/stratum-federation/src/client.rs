@@ -142,7 +142,7 @@ impl From<WsIoError> for RelayError {
     }
 }
 
-async fn connect_ws(
+pub(crate) async fn connect_ws(
     endpoint: &RelayEndpoint,
     tls_config: Arc<ClientConfig>,
 ) -> Result<

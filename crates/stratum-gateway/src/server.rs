@@ -420,6 +420,11 @@ impl Fields {
         }
     }
 
+    /// Drops a field.
+    fn remove(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+
     fn set<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) {
         let text = serde_json::to_string(value).expect("a value the gateway writes serialises");
         let raw = RawValue::from_string(text).expect("and is JSON");
@@ -878,12 +883,22 @@ fn shape(
             output_tokens: 0,
         });
     }
-    let asked = match endpoint {
-        Endpoint::ChatCompletions => fields
-            .whole("max_tokens")?
-            .max(fields.whole("max_completion_tokens")?),
-        Endpoint::Messages | Endpoint::CountTokens => fields.whole("max_tokens")?,
-    };
+    let mut named = Vec::with_capacity(2);
+    named.push(fields.whole("max_tokens")?);
+    if endpoint == Endpoint::ChatCompletions {
+        named.push(fields.whole("max_completion_tokens")?);
+    }
+    // A route with no `max_tokens_field` keeps the member's own choice of
+    // field when the request used `max_completion_tokens` alone (a reasoning
+    // model refuses `max_tokens`); otherwise the limit is written to
+    // `max_tokens`. A field the operator named always wins.
+    let only_completion = named.len() == 2 && named[0].is_none() && named[1].is_some();
+    // A zero in either field is refused, not ignored in favour of the other:
+    // what an upstream does with a zero limit is its own.
+    if named.contains(&Some(0)) {
+        return Err("the output limit must be at least 1".to_owned());
+    }
+    let asked = named.into_iter().flatten().max();
     let limit = match asked {
         Some(asked) if asked > route.max_output_tokens => {
             return Err(format!(
@@ -892,13 +907,23 @@ fn shape(
             ));
         }
         Some(asked) => asked,
-        None => {
-            // Written in, so the reservation is a limit the upstream is
-            // asked to keep.
-            fields.set(route.max_tokens_field.as_str(), &route.max_output_tokens);
-            route.max_output_tokens
-        }
+        None => route.max_output_tokens,
     };
+    // The limit is written into the one field this route's upstream honours
+    // (above), and the other is dropped: an upstream that reads only one of the two
+    // would otherwise apply its own default and ignore the small figure the
+    // reservation was made on.
+    let configured = match route.max_tokens_field {
+        Some(field) => field.as_str(),
+        None if only_completion => "max_completion_tokens",
+        None => "max_tokens",
+    };
+    for name in ["max_tokens", "max_completion_tokens"] {
+        if name != configured {
+            fields.remove(name);
+        }
+    }
+    fields.set(configured, &limit);
     let choices = match endpoint {
         Endpoint::ChatCompletions => fields.whole("n")?.unwrap_or(1),
         Endpoint::Messages | Endpoint::CountTokens => 1,
@@ -1416,7 +1441,7 @@ mod tests {
             models: vec![model.clone()],
             max_output_tokens: 1000,
             stream_usage: true,
-            max_tokens_field: MaxTokensField::MaxTokens,
+            max_tokens_field: None,
             anthropic_beta: std::collections::BTreeSet::new(),
             server_tools: crate::config::ServerTools::Refused,
         };
@@ -1461,8 +1486,11 @@ mod tests {
             json!({"model": "fast", "max_completion_tokens": 200, "n": 3}),
         )
         .expect("shaped");
-        assert_eq!(sent["max_completion_tokens"], 200);
-        assert!(sent.get("max_tokens").is_none(), "nothing is written in");
+        assert_eq!(sent["max_completion_tokens"], 200, "the member's own field");
+        assert!(
+            sent.get("max_tokens").is_none(),
+            "the other field is dropped"
+        );
         assert_eq!(shaped.output_tokens, 600, "200 for each of 3 choices");
 
         for body in [
@@ -1473,12 +1501,59 @@ mod tests {
             json!({"model": "fast", "n": 0}),
             json!({"model": "fast", "n": 129}),
             json!({"model": "fast", "max_tokens": 5.5}),
+            json!({"model": "fast", "max_tokens": 0}),
+            json!({"model": "fast", "max_completion_tokens": 0}),
+            json!({"model": "fast", "max_tokens": 5, "max_completion_tokens": 0}),
         ] {
             assert!(
                 shape_for(Endpoint::ChatCompletions, body.clone()).is_err(),
                 "{body}"
             );
         }
+    }
+
+    /// The member's small figure in the field the upstream ignores must not
+    /// become the reservation while the upstream applies its own default.
+    #[test]
+    fn a_limit_in_the_field_the_route_does_not_use_moves_to_the_one_it_does() {
+        let (sent, shaped) = shape_for(
+            Endpoint::ChatCompletions,
+            json!({"model": "fast", "max_completion_tokens": 1}),
+        )
+        .expect("shaped");
+        assert_eq!(sent["max_completion_tokens"], 1, "kept where it was sent");
+        assert!(sent.get("max_tokens").is_none(), "{sent}");
+        assert_eq!(shaped.output_tokens, 1);
+
+        // A route whose field the operator named forces the rename.
+        let (mut named_route, model) = route(Api::Openai);
+        named_route.max_tokens_field = Some(MaxTokensField::MaxTokens);
+        let mut fields = fields_of(&json!({"model": "fast", "max_completion_tokens": 7}));
+        let shaped =
+            shape(Endpoint::ChatCompletions, &named_route, &model, &mut fields).expect("shaped");
+        let sent: Value = serde_json::from_slice(&shaped.body).expect("json");
+        assert_eq!(sent["max_tokens"], 7, "explicit max_tokens_field wins");
+        assert!(sent.get("max_completion_tokens").is_none(), "{sent}");
+
+        // Both given: the larger is the limit, in the configured field alone.
+        let (sent, shaped) = shape_for(
+            Endpoint::ChatCompletions,
+            json!({"model": "fast", "max_tokens": 5, "max_completion_tokens": 900}),
+        )
+        .expect("shaped");
+        assert_eq!(sent["max_tokens"], 900);
+        assert!(sent.get("max_completion_tokens").is_none(), "{sent}");
+        assert_eq!(shaped.output_tokens, 900);
+
+        // The mirror: a route whose field is max_completion_tokens.
+        let (mut route, model) = route(Api::Openai);
+        route.max_tokens_field = Some(MaxTokensField::MaxCompletionTokens);
+        let mut fields = fields_of(&json!({"model": "fast", "max_tokens": 3}));
+        let shaped = shape(Endpoint::ChatCompletions, &route, &model, &mut fields).expect("shaped");
+        let sent: Value = serde_json::from_slice(&shaped.body).expect("json");
+        assert_eq!(sent["max_completion_tokens"], 3);
+        assert!(sent.get("max_tokens").is_none(), "{sent}");
+        assert_eq!(shaped.output_tokens, 3);
     }
 
     #[test]

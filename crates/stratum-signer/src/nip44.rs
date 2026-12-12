@@ -185,9 +185,214 @@ pub(crate) fn decrypt(conv_key: &[u8; 32], payload: &str) -> Result<Vec<u8>, Nip
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+    use sha2::{Digest as _, Sha256};
     use stratum_node_core::NostrSecretKey;
 
-    use super::{conversation_key, decrypt, encrypt, Nip44Error};
+    use super::{calc_padded_len, conversation_key, decrypt, encrypt, message_keys, Nip44Error};
+
+    /// The official NIP-44 v2 test vectors, `nip44.vectors.json` from
+    /// <https://github.com/paulmillr/nip44> (the `main` branch as fetched on
+    /// 12 December 2026, SHA-256
+    /// `269ed0f69e4c192512cc779e78c555090cebc7c785b609e338a62afc3ce25040`),
+    /// unmodified.
+    const VECTORS: &str = include_str!("../tests/vectors/nip44.vectors.json");
+
+    fn vectors() -> Value {
+        let all: Value = serde_json::from_str(VECTORS).expect("the vector file is JSON");
+        all["v2"].clone()
+    }
+
+    fn text<'a>(case: &'a Value, field: &str) -> &'a str {
+        case[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("{field} in {case}"))
+    }
+
+    fn bytes32(hex_text: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&hex::decode(hex_text).expect("hex"));
+        out
+    }
+
+    fn x_only_public(secret: &[u8; 32]) -> [u8; 32] {
+        *NostrSecretKey::from_bytes(secret)
+            .expect("a valid secret")
+            .public()
+            .as_bytes()
+    }
+
+    /// `valid.get_conversation_key`: the conversation key from `sec1` and the
+    /// x-only public key `pub2`.
+    #[test]
+    fn nip44_vectors_conversation_keys() {
+        let cases = vectors()["valid"]["get_conversation_key"].clone();
+        let cases = cases.as_array().expect("cases");
+        assert_ne!(cases.len(), 0, "the vector file has cases");
+        for case in cases {
+            let key = conversation_key(&bytes32(text(case, "sec1")), &bytes32(text(case, "pub2")))
+                .expect("a valid pair");
+            assert_eq!(hex::encode(*key), text(case, "conversation_key"), "{case}");
+        }
+    }
+
+    /// `invalid.get_conversation_key`: a secret of 0 or at least the curve
+    /// order, and a public key that is not on the curve, are refused.
+    #[test]
+    fn nip44_vectors_invalid_conversation_keys_are_refused() {
+        let cases = vectors()["invalid"]["get_conversation_key"].clone();
+        let cases = cases.as_array().expect("cases");
+        assert_ne!(cases.len(), 0, "the vector file has cases");
+        for case in cases {
+            assert_eq!(
+                conversation_key(&bytes32(text(case, "sec1")), &bytes32(text(case, "pub2"))),
+                Err(Nip44Error::InvalidKey),
+                "{case}"
+            );
+        }
+    }
+
+    /// `valid.get_message_keys`: the `ChaCha20` key and nonce and the HMAC key
+    /// from a conversation key and a nonce.
+    #[test]
+    fn nip44_vectors_message_keys() {
+        let set = vectors()["valid"]["get_message_keys"].clone();
+        let conv = bytes32(text(&set, "conversation_key"));
+        let cases = set["keys"].as_array().expect("keys");
+        assert_ne!(cases.len(), 0, "the vector file has cases");
+        for case in cases {
+            let keys = message_keys(&conv, &bytes32(text(case, "nonce"))).expect("keys");
+            assert_eq!(hex::encode(*keys.chacha_key), text(case, "chacha_key"));
+            assert_eq!(hex::encode(*keys.chacha_nonce), text(case, "chacha_nonce"));
+            assert_eq!(hex::encode(*keys.hmac_key), text(case, "hmac_key"));
+        }
+    }
+
+    /// `valid.calc_padded_len`: every `[unpadded, padded]` pair.
+    #[test]
+    fn nip44_vectors_padding_lengths() {
+        let cases = vectors()["valid"]["calc_padded_len"].clone();
+        let cases = cases.as_array().expect("cases");
+        assert_ne!(cases.len(), 0, "the vector file has cases");
+        for case in cases {
+            let unpadded = usize::try_from(case[0].as_u64().expect("unpadded")).expect("fits");
+            let padded = usize::try_from(case[1].as_u64().expect("padded")).expect("fits");
+            assert_eq!(calc_padded_len(unpadded), padded, "{unpadded}");
+        }
+    }
+
+    /// `valid.encrypt_decrypt`: the conversation key from the two secrets,
+    /// the payload from the plaintext and the fixed nonce, and the plaintext
+    /// back from the payload (with either party's key).
+    #[test]
+    fn nip44_vectors_encrypt_and_decrypt() {
+        let cases = vectors()["valid"]["encrypt_decrypt"].clone();
+        let cases = cases.as_array().expect("cases");
+        assert_ne!(cases.len(), 0, "the vector file has cases");
+        for case in cases {
+            let sec1 = bytes32(text(case, "sec1"));
+            let sec2 = bytes32(text(case, "sec2"));
+            let conv = conversation_key(&sec1, &x_only_public(&sec2)).expect("key");
+            assert_eq!(hex::encode(*conv), text(case, "conversation_key"), "{case}");
+            let reverse = conversation_key(&sec2, &x_only_public(&sec1)).expect("key");
+            assert_eq!(*conv, *reverse, "the key is symmetric");
+
+            let payload = encrypt(
+                &conv,
+                text(case, "plaintext").as_bytes(),
+                &bytes32(text(case, "nonce")),
+            )
+            .expect("encrypts");
+            assert_eq!(payload, text(case, "payload"), "{case}");
+            let plain = decrypt(&reverse, text(case, "payload")).expect("decrypts");
+            assert_eq!(plain, text(case, "plaintext").as_bytes(), "{case}");
+        }
+    }
+
+    /// `valid.encrypt_decrypt_long_msg`: a 65,535-byte message, checked by
+    /// the digests of its plaintext and its payload.
+    #[test]
+    fn nip44_vectors_the_longest_message() {
+        let cases = vectors()["valid"]["encrypt_decrypt_long_msg"].clone();
+        let cases = cases.as_array().expect("cases");
+        assert_ne!(cases.len(), 0, "the vector file has cases");
+        for case in cases {
+            let conv = bytes32(text(case, "conversation_key"));
+            let repeat = usize::try_from(case["repeat"].as_u64().expect("repeat")).expect("fits");
+            let plaintext = text(case, "pattern").repeat(repeat);
+            assert_eq!(
+                hex::encode(Sha256::digest(plaintext.as_bytes())),
+                text(case, "plaintext_sha256"),
+                "the vector's own plaintext digest"
+            );
+            let payload =
+                encrypt(&conv, plaintext.as_bytes(), &bytes32(text(case, "nonce"))).expect("ok");
+            assert_eq!(
+                hex::encode(Sha256::digest(payload.as_bytes())),
+                text(case, "payload_sha256")
+            );
+            assert_eq!(
+                decrypt(&conv, &payload).expect("decrypts"),
+                plaintext.as_bytes()
+            );
+        }
+    }
+
+    /// `invalid.encrypt_msg_lengths`: a plaintext of 0 bytes, or of more than
+    /// 65,535, is refused; 1 and 65,535 are not.
+    #[test]
+    fn nip44_vectors_plaintext_lengths_outside_the_range_are_refused() {
+        let lengths = vectors()["invalid"]["encrypt_msg_lengths"].clone();
+        let lengths = lengths.as_array().expect("lengths");
+        assert_ne!(lengths.len(), 0, "the vector file has cases");
+        let conv = [7u8; 32];
+        let nonce = [9u8; 32];
+        for length in lengths {
+            let length = usize::try_from(length.as_u64().expect("length")).expect("fits");
+            assert_eq!(
+                encrypt(&conv, &vec![b'a'; length], &nonce),
+                Err(Nip44Error::PlaintextLength),
+                "{length}"
+            );
+        }
+        for length in [1usize, 65_535] {
+            assert!(
+                encrypt(&conv, &vec![b'a'; length], &nonce).is_ok(),
+                "{length}"
+            );
+        }
+    }
+
+    /// `invalid.decrypt`: a payload with an unknown version, bad base64, a
+    /// bad MAC, a bad padding or a bad length is refused.
+    #[test]
+    fn nip44_vectors_invalid_payloads_are_refused() {
+        let cases = vectors()["invalid"]["decrypt"].clone();
+        let cases = cases.as_array().expect("cases");
+        assert_ne!(cases.len(), 0, "the vector file has cases");
+        for case in cases {
+            assert_eq!(
+                decrypt(
+                    &bytes32(text(case, "conversation_key")),
+                    text(case, "payload")
+                ),
+                Err(Nip44Error::InvalidPayload),
+                "{}",
+                text(case, "note")
+            );
+        }
+        // The payload size bounds of the specification: 132 to 87,472
+        // characters of base64.
+        let conv = [1u8; 32];
+        assert_eq!(
+            decrypt(&conv, &"A".repeat(131)),
+            Err(Nip44Error::InvalidPayload)
+        );
+        assert_eq!(
+            decrypt(&conv, &"A".repeat(87_473)),
+            Err(Nip44Error::InvalidPayload)
+        );
+    }
 
     #[test]
     fn ecdh_roundtrip_and_tamper_rejection() {

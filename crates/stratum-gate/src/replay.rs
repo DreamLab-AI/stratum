@@ -15,6 +15,16 @@ use stratum_node_core::{EventId, UnixTime};
 /// signed-request window.
 pub const REPLAY_RETENTION_SECS: u64 = 60;
 
+/// How far ahead of the gate's clock a pod mutation may be dated: 5
+/// seconds. Beside the signing skew (60 s, `stratum-node-core`'s default,
+/// which the gate does not change) this is the allowance for a client clock
+/// that runs fast, for mutations only. An event accepted before a restart is
+/// dated at most this far past the gate's start, so after a restart the
+/// gate refuses a mutation dated before its start plus this allowance for
+/// [`REPLAY_RETENTION_SECS`] more seconds, which is as long as any such
+/// event is fresh and its (forgotten) reservation could be spent again.
+pub const MUTATION_FUTURE_ALLOWANCE_SECS: u64 = 5;
+
 /// Default number of live events the cache holds: 65,536.
 pub const DEFAULT_REPLAY_CAPACITY: usize = 65_536;
 

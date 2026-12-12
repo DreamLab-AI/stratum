@@ -135,21 +135,23 @@ fn gate_refuses_before_the_pod_server_and_provisions_nothing() {
     let target = a.pod("with-admin-header.txt");
     let url = format!("{ORIGIN}{target}");
     let body = b"plain write";
-    let authorization = http::sign(&a.secret, "PUT", &url, Some(body), now_secs());
-    let response = http::exchange(
-        stack.gate(),
-        &http::request(
-            "PUT",
-            &target,
-            AUTHORITY,
-            &[
-                ("Authorization", &authorization),
-                ("x-pod-admin-key", admin_key),
-                ("Content-Type", "text/plain"),
-            ],
-            Some(body),
-        ),
-    );
+    let response = http::through_start_hold(|| {
+        let authorization = http::sign(&a.secret, "PUT", &url, Some(body), now_secs());
+        http::exchange(
+            stack.gate(),
+            &http::request(
+                "PUT",
+                &target,
+                AUTHORITY,
+                &[
+                    ("Authorization", &authorization),
+                    ("x-pod-admin-key", admin_key),
+                    ("Content-Type", "text/plain"),
+                ],
+                Some(body),
+            ),
+        )
+    });
     assert_eq!(response.status, 201, "{}", response.text());
     let after = tree(&stack.dirs.pods);
     // The pod server's own lock files under `.solid-pod-locks/` aside.

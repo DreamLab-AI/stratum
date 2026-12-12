@@ -4,10 +4,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use stratum_gate::{GateHandle, ManualClock};
 use stratum_node_core::NostrSecretKey;
 
 use crate::common::{
-    get_req, key, options, pk, send, sign, Controller, Dir, Harness, LogCapture, Upstream, T0,
+    get_req, key, options, pk, put_req, send, sign, Controller, Dir, Harness, LogCapture, Upstream,
+    T0,
 };
 
 #[tokio::test]
@@ -306,6 +308,192 @@ async fn events_from_before_start_are_refused_for_sixty_seconds() {
     gate.shutdown().await;
 }
 
+/// Finding 17 (option b): a pod mutation dated more than 5 s ahead of the
+/// gate's clock is refused at all times, with a message that names the
+/// client's clock; 5 s ahead is accepted; reads are not held to it.
+#[tokio::test]
+async fn a_mutation_dated_more_than_five_seconds_ahead_is_refused_and_five_is_accepted() {
+    let h = Harness::start().await;
+    let target = |n: u32| format!("/pods/{}/ahead{n}", pk(&h.a));
+    let put = |n: u32, at: u64| {
+        let t = target(n);
+        put_req(&t, &sign(&h.a, "PUT", &t, Some(b"x"), at), b"x")
+    };
+    let late = send(h.addr, &put(1, T0 + 6)).await;
+    assert_eq!(late.status, 401, "6 s ahead");
+    assert!(
+        String::from_utf8_lossy(&late.body).contains("clock is ahead"),
+        "{:?}",
+        String::from_utf8_lossy(&late.body)
+    );
+    assert_eq!(send(h.addr, &put(2, T0 + 5)).await.status, 201, "5 s ahead");
+    assert_eq!(send(h.addr, &put(3, T0 + 4)).await.status, 201, "4 s ahead");
+    // A read dated 6 s ahead is still inside the 60 s skew: unchanged.
+    let t = target(9);
+    let read = get_req(&t, Some(&sign(&h.a, "GET", &t, None, T0 + 6)));
+    assert_ne!(send(h.addr, &read).await.status, 401, "reads are unchanged");
+}
+
+/// A gate at clock `at` over a fresh upstream, ready to serve (the member
+/// directory has loaded). The caller shuts it down.
+async fn gate_at(
+    tmp: &std::path::Path,
+    a: &NostrSecretKey,
+    at: u64,
+) -> (GateHandle, ManualClock, std::net::SocketAddr, Controller) {
+    gate_at_with(tmp, a, at, |o| o).await
+}
+
+/// [`gate_at`] with the options changed first.
+async fn gate_at_with(
+    tmp: &std::path::Path,
+    a: &NostrSecretKey,
+    at: u64,
+    change: impl FnOnce(stratum_gate::GateOptions) -> stratum_gate::GateOptions,
+) -> (GateHandle, ManualClock, std::net::SocketAddr, Controller) {
+    let upstream = Upstream::start().await;
+    let controller = Controller::start(tmp, Dir::new(vec![(pk(a), "active")]));
+    let clock = ManualClock::new(at);
+    let log = LogCapture::default();
+    let gate = stratum_gate::start(change(options(&upstream, tmp, &clock, &log)))
+        .await
+        .expect("start");
+    let addr = gate.local_addr();
+    let target = format!("/pods/{}/x", pk(a));
+    for _ in 0..250 {
+        if send(addr, &get_req(&target, None)).await.status != 503 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (gate, clock, addr, controller)
+}
+
+/// Finding 17 (option b), the same-second restart: a gate at second N
+/// accepts a PUT dated N + 5 (the allowance is inclusive). The gate restarts
+/// in the same second, so its start is N and its floor N + 5. The same bytes
+/// are refused after the restart, through N + 65, and the hold ends at N + 66.
+#[tokio::test]
+async fn a_same_second_restart_does_not_let_the_boundary_event_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let a = key(1);
+    let target = format!("/pods/{}/same", pk(&a));
+    let raw = put_req(&target, &sign(&a, "PUT", &target, Some(b"x"), T0 + 5), b"x");
+
+    // Before the restart: a gate started at T0 - 10 (its floor is T0 - 5, so
+    // the event is past it) accepts the event, dated exactly now + 5.
+    let (gate, clock, addr, controller) = gate_at(tmp.path(), &a, T0 - 10).await;
+    clock.set(T0);
+    assert_eq!(send(addr, &raw).await.status, 201, "accepted at now + 5");
+    drop(controller);
+    gate.shutdown().await;
+
+    // The restarted gate: start = T0, floor = T0 + 5. The same bytes are held.
+    let (gate, clock, addr, _controller) = gate_at(tmp.path(), &a, T0).await;
+    let held = send(addr, &raw).await;
+    assert_eq!(held.status, 503, "at the floor, in the same second");
+    assert!(
+        held.header("retry-after")
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|n| n >= 1),
+        "Retry-After: {:?}",
+        held.header("retry-after")
+    );
+    clock.set(T0 + 65);
+    assert_eq!(
+        send(addr, &raw).await.status,
+        503,
+        "T0 + 65, the last second"
+    );
+    // At T0 + 66 the hold has ended. The old event is stale by its own date
+    // (more than 60 s); a freshly dated one is accepted.
+    clock.set(T0 + 66);
+    assert_eq!(send(addr, &raw).await.status, 401, "stale after the hold");
+    let t3 = format!("/pods/{}/after", pk(&a));
+    let after = put_req(&t3, &sign(&a, "PUT", &t3, Some(b"x"), T0 + 66), b"x");
+    assert_eq!(send(addr, &after).await.status, 201, "T0 + 66");
+    gate.shutdown().await;
+}
+
+/// Finding 17, the answer a client sees in the hold: a correctly clocked
+/// write (dated at or after the gate's start) is told to retry (503
+/// `Retry-After`, seconds until floor + 1, at least 1); one dated before the
+/// start stays 401 `before_start`.
+#[tokio::test]
+async fn a_write_in_the_start_hold_is_told_to_retry_and_a_stale_one_is_refused() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let a = key(1);
+    let (gate, clock, addr, _controller) = gate_at(tmp.path(), &a, T0 + 1).await;
+    let target = format!("/pods/{}/x", pk(&a));
+    let put = |n: u32, at: u64| {
+        let t = format!("{target}{n}");
+        put_req(&t, &sign(&a, "PUT", &t, Some(b"x"), at), b"x")
+    };
+    // Start T0 + 1, floor T0 + 6.
+    let held = send(addr, &put(1, T0 + 1)).await;
+    assert_eq!(held.status, 503, "dated at the start");
+    assert_eq!(held.header("retry-after"), Some("6"), "floor + 1 - now");
+    let at_floor = send(addr, &put(2, T0 + 6)).await;
+    assert_eq!(at_floor.status, 503, "dated at the floor");
+    assert_eq!(
+        send(addr, &put(3, T0)).await.status,
+        401,
+        "dated before the start"
+    );
+    // More than 5 s ahead of the clock: refused at all times.
+    assert_eq!(send(addr, &put(4, T0 + 7)).await.status, 401, "clock ahead");
+    // One second later an event dated floor + 1 is within the allowance and
+    // past the floor.
+    clock.set(T0 + 2);
+    assert_eq!(send(addr, &put(5, T0 + 7)).await.status, 201, "floor + 1");
+    // The hold's last second is floor + 60 = T0 + 66, and the one after it
+    // is clear for an event dated inside its signing window.
+    clock.set(T0 + 66);
+    assert_eq!(send(addr, &put(6, T0 + 6)).await.status, 503, "T0 + 66");
+    clock.set(T0 + 67);
+    assert_eq!(send(addr, &put(7, T0 + 7)).await.status, 201, "T0 + 67");
+    gate.shutdown().await;
+}
+
+/// A write the start hold refuses is not charged to the member's signed-pod
+/// rate budget: a client that honours `Retry-After` is not then answered 429
+/// for the tokens its refused attempts would have spent. The hold is tested
+/// after authentication and membership and before any token is taken; what
+/// bounds the 503 path is that only an authenticated active member reaches
+/// it, it reads no body, reserves no replay entry and lasts at most 65 s.
+#[tokio::test]
+async fn a_write_refused_by_the_start_hold_costs_no_rate_token() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let a = key(1);
+    let three = stratum_gate::PodRateLimits {
+        per_principal_rate: 1,
+        per_principal_burst: 3,
+        app_keys_rate: 1,
+        app_keys_burst: 3,
+        node_rate: 1,
+        node_burst: 3,
+    };
+    let (gate, clock, addr, _controller) = gate_at_with(tmp.path(), &a, T0 + 1, |o| {
+        o.with_pod_rate_limits(Some(three))
+    })
+    .await;
+    let target = format!("/pods/{}/x", pk(&a));
+    for n in 0..8u32 {
+        let t = format!("{target}{n}");
+        let raw = put_req(&t, &sign(&a, "PUT", &t, Some(b"x"), T0 + 1), b"x");
+        assert_eq!(send(addr, &raw).await.status, 503, "held attempt {n}");
+    }
+    clock.set(T0 + 67);
+    let t = format!("{target}after");
+    let raw = put_req(&t, &sign(&a, "PUT", &t, Some(b"x"), T0 + 67), b"x");
+    assert_eq!(
+        send(addr, &raw).await.status,
+        201,
+        "the burst is whole after the hold"
+    );
+    gate.shutdown().await;
+}
+
 /// K05: the replay reservation reads the clock afresh. An event presented
 /// a second time, whose body finishes arriving after the first
 /// presentation's entry was purged by another request, is refused as stale
@@ -395,11 +583,12 @@ async fn pause_is_tested_before_the_before_start_rule() {
         })
         .await
         .expect("pause applied");
-    // The gate started at T0; this event is fresh and dated before it.
+    // The harness gate started at T0 - 10 (its clock is then set to T0); this
+    // event is fresh and dated before the gate's start (T0 - 10).
     let body = b"data";
     let raw = crate::common::put_req(
         &target,
-        &sign(&h.a, "PUT", &target, Some(body), T0 - 5),
+        &sign(&h.a, "PUT", &target, Some(body), T0 - 11),
         body,
     );
     let r = send(h.addr, &raw).await;

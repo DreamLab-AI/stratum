@@ -898,6 +898,52 @@ async fn e3a_14_default_deadline_is_10_s_and_every_slot_comes_back() {
     }
 }
 
+/// E3a.12 with browser origins listed: the 404 for a member whose card names
+/// another key and the 404 for a key that is not a member are the same bytes,
+/// status, fields (`Vary` and the CORS fields included) and body, for a
+/// request with no `Origin`, a listed one and an unlisted one.
+#[tokio::test]
+async fn e3a_12_the_two_profile_404s_are_identical_with_browser_origins_listed() {
+    const FORUM: &str = "https://forum.example";
+    let h = Harness::start_with(|o| o, |d| d.browser_origins = Some(vec![FORUM.to_owned()])).await;
+    let (pa, pb, pc) = (pk(&h.a), pk(&h.b), pk(&h.c));
+    // The member's card names someone else's key.
+    h.upstream.set(Behaviour::Respond(card_ok(&card_of(&pb))));
+    let with = |target: &str, origin: Option<&str>| {
+        let raw = String::from_utf8(get_req(target, None)).expect("utf-8");
+        match origin {
+            None => raw.into_bytes(),
+            Some(origin) => {
+                let (line, rest) = raw.split_once("\r\n").expect("request line");
+                format!("{line}\r\nOrigin: {origin}\r\n{rest}").into_bytes()
+            }
+        }
+    };
+    for origin in [None, Some(FORUM), Some("https://stranger.example")] {
+        let member = send_raw(h.addr, &with(&card_path(&pa), origin)).await;
+        // An unlisted origin is refused before the route is known, for both.
+        let (want_member, want_stranger) = if origin == Some("https://stranger.example") {
+            ("origin_refused", "origin_refused")
+        } else {
+            ("profile_not_owner", "profile_owner_not_member")
+        };
+        assert_eq!(last_decision(&h), want_member, "origin {origin:?}");
+        let stranger = send_raw(h.addr, &with(&card_path(&pc), origin)).await;
+        assert_eq!(last_decision(&h), want_stranger, "origin {origin:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&member),
+            String::from_utf8_lossy(&stranger),
+            "origin {origin:?}: the two 404s are the same bytes"
+        );
+        if origin != Some("https://stranger.example") {
+            assert!(
+                String::from_utf8_lossy(&member).contains("Vary: Origin"),
+                "origin {origin:?}: both carry Vary"
+            );
+        }
+    }
+}
+
 /// Review R12: the owner is judged against the directory held when the
 /// answer is written, not the one held when the request arrived. An owner
 /// removed while the exchange is in flight gets the same 404 as a

@@ -12,7 +12,7 @@ use crate::error::CliError;
 use crate::exit;
 use crate::gate::{
     self, GateClient, Head, Precondition, Request, Route, ANY, LD_JSON, MAX_LISTING_BYTES,
-    MAX_RESOURCE_BYTES,
+    MAX_PUT_BYTES, MAX_RESOURCE_BYTES,
 };
 use crate::listing::{self, Child};
 use crate::origin::GateTarget;
@@ -160,7 +160,7 @@ impl Session {
 
     /// `stratum pod put <path> <file> [--content-type …] [--if-match <etag> |
     /// --create-only]`: writes a resource. Signed over the body, which is
-    /// read whole (at most 1 GiB) and sent with `Content-Length`.
+    /// read whole (at most 50 MiB) and sent with `Content-Length`.
     ///
     /// # Errors
     ///
@@ -470,7 +470,8 @@ fn is_header_value(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
-/// Reads a file to upload: a regular file of at most 1 GiB.
+/// Reads a file to upload: a regular file of at most 50 MiB, the most the node's
+/// `limits.max_pod_body_bytes` can be set to.
 fn read_upload(path: &Path) -> Result<Vec<u8>, CliError> {
     let fail = |message: String| CliError::FileContents {
         path: path.to_owned(),
@@ -483,18 +484,18 @@ fn read_upload(path: &Path) -> Result<Vec<u8>, CliError> {
     if !metadata.is_file() {
         return Err(fail("is not a regular file".to_owned()));
     }
-    if metadata.len() > MAX_RESOURCE_BYTES {
+    if metadata.len() > MAX_PUT_BYTES {
         return Err(fail(format!(
-            "is larger than {MAX_RESOURCE_BYTES} bytes, the most a pod accepts"
+            "is larger than {MAX_PUT_BYTES} bytes, the most a pod accepts"
         )));
     }
     let mut body = Vec::new();
-    file.take(MAX_RESOURCE_BYTES + 1)
+    file.take(MAX_PUT_BYTES + 1)
         .read_to_end(&mut body)
         .map_err(|err| fail(format!("cannot be read: {err}")))?;
-    if u64::try_from(body.len()).unwrap_or(u64::MAX) > MAX_RESOURCE_BYTES {
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) > MAX_PUT_BYTES {
         return Err(fail(format!(
-            "is larger than {MAX_RESOURCE_BYTES} bytes, the most a pod accepts"
+            "is larger than {MAX_PUT_BYTES} bytes, the most a pod accepts"
         )));
     }
     Ok(body)
@@ -528,6 +529,27 @@ mod tests {
     use super::*;
 
     const A: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    /// A file to upload is refused above 50 MiB, the most a node can be set
+    /// to accept, before any of it is read into memory (a sparse file stands
+    /// in for one that size).
+    #[test]
+    fn an_upload_over_the_write_ceiling_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let big = dir.path().join("big");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(MAX_PUT_BYTES + 1))
+            .expect("sparse file");
+        let err = read_upload(&big).expect_err("too large");
+        assert!(
+            err.to_string()
+                .contains(&format!("larger than {MAX_PUT_BYTES} bytes")),
+            "{err}"
+        );
+        let ok = dir.path().join("ok");
+        std::fs::write(&ok, b"hello").expect("write");
+        assert_eq!(read_upload(&ok).expect("reads"), b"hello");
+    }
 
     #[test]
     fn command_line_paths_resolve_or_say_why_not() {

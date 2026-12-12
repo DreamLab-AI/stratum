@@ -178,6 +178,16 @@ flows exclusively through `stratum-egress-proxy`:
   - Resolves DNS on the proxy side and REFUSES all loopback, RFC 1918
     private, link-local, ULA, and cloud-metadata IP addresses (anti-SSRF)
   - Tunnels opaque TLS bytes to approved destinations only
+  - Serves at most 1,024 connections at once (the next is answered
+    `503 Service Unavailable`) and closes a tunnel that carries no byte in
+    either direction for 900 seconds; a failed `accept` is logged and retried.
+  These limits are per proxy instance, not per workspace: one workspace can
+  hold every connection of its instance (the next is answered 503 for all of
+  them). Names are resolved as absolute names (`host.`), so an `/etc/hosts` or
+  `extra_hosts` pin must match that form, and an operator allowlist entry that
+  is a single label meant for a search domain no longer resolves; an
+  IPv4-mapped IPv6 answer is dropped from a tunnel's addresses, and a scheduled
+  job's tunnel refuses a whole answer that includes one.
 ```
 
 ### Default Allowlist Domains
@@ -212,7 +222,7 @@ and per-tenant MCP bridges:
   `/run/memory/memory.sock` (mounted only into that owner's container).
 - **Zero-config harness wiring:** At attach time,
   `/usr/local/bin/stratum-workspace-attach` writes the local stdio MCP shim
-  (`stratum-ws-bridge stdio --socket /run/memory/memory.sock`, which bridges stdio ↔ the socket) into
+  (`stratum-ws-bridge stdio --socket /run/memory/memory.sock`, which bridges stdio ↔ the socket and exits with status 1 and one line on standard error when the server closes the socket or a write to it fails (what the server had already sent is delivered first, and a failure of the harness's own output is named as such), so a harness sees the server end at once) into
   the tenant's harness MCP configurations (`claude`, `codex`, `agy`,
   `opencode`), exposing:
   - `memory_store(key, value, namespace?, tags?)`
@@ -221,10 +231,14 @@ and per-tenant MCP bridges:
   - `memory_list(namespace?, limit?)`
   - `memory_delete(key, namespace?)`
   - `memory_health()`
-- **Degraded behavior:** If an embedding endpoint is unavailable, `memory_store`
-  still commits durable source text with full-text/keyword search and
-  `memory_health` visibly reports `embeddings: degraded` without silently
-  switching backends.
+- **Degraded behavior:** With no `--embed-url`, `memory_store` commits the
+  source text with full-text/keyword search and `memory_health` reports
+  `embeddings: degraded`. With one configured, `memory_health` asks the
+  endpoint (3 seconds at most) and reports `active` only if it answered, or
+  `unreachable` with the reason. In `agentbox` mode a store whose embedding
+  fails is refused, with nothing written, rather than committing a row the
+  vector index cannot see; the `stratum` schema has no vector column and never
+  embeds.
 - **Shared existing RuVector Postgres & local embeddings:** For single-user
   hosts already running an `AgentBox` `ruvector-postgres` sidecar (with
   `public.memory_entries` using `jsonb` values and `ruvector(384)` HNSW
