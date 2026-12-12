@@ -359,8 +359,8 @@ pub use secret::{
     HeldSecret, SecretRecord, SecretRecordState, SecretReleaseError, SecretsReconciled,
 };
 pub use slot::{
-    MarkerIdentity, OwnerRecord, Quarantine, QuarantineCause, QuarantineSlot, SlotSeen, SlotState,
-    WipeFrom, WipeStart, WorkspaceEvidence, WorkspaceSlot,
+    MarkerIdentity, OwnerRecord, Quarantine, QuarantineCause, QuarantineSlot, Released, SlotSeen,
+    SlotState, WipeFrom, WipeStart, WorkspaceEvidence, WorkspaceSlot,
 };
 pub use store::{
     Administrator, AppliedRevision, Challenge, ClaimReceipt, NodeDidRecord, Store, TokenInstall,

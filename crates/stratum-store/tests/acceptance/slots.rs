@@ -18,8 +18,8 @@ use stratum_store::{
     InstallationError, InstallationKey, InstallationState, Intake, InvitationError,
     InvitationState, JobError, JobResult, JobState, LeaseState, MarkerIdentity, Mutation,
     NewInstallation, NewInvitation, NewJob, Outcome, OwnerRecord, PodData, PurgeError, Quarantine,
-    QuarantineCause, QuarantineSlot, RedeemError, Redemption, Removal, ResultKind, SlotError,
-    SlotSeen, SlotState, Store, StoredResponse, WipeFrom, WipeStart, WorkspaceEvidence,
+    QuarantineCause, QuarantineSlot, RedeemError, Redemption, Released, Removal, ResultKind,
+    SlotError, SlotSeen, SlotState, Store, StoredResponse, WipeFrom, WipeStart, WorkspaceEvidence,
     WorkspaceMode, WorkspaceSlot,
 };
 
@@ -239,6 +239,16 @@ impl Node {
         self.world.mutation(admin(), operation, operation, now)
     }
 
+    /// An administrator's request for a wipe, as the member route sends it:
+    /// bound to the member a [`WipeFrom::WipePending`] names.
+    fn admin_about(&mut self, operation: &str, from: WipeFrom) -> Mutation {
+        let mutation = self.admin(operation);
+        match from {
+            WipeFrom::WipePending { owner } => mutation.within_member(owner),
+            _ => mutation,
+        }
+    }
+
     /// Suspends and removes a member, waiving the archive.
     fn remove(&mut self, owner: DidNostr, tag: &str) {
         let now = self.tick();
@@ -299,7 +309,7 @@ impl Node {
 
     /// Runs a whole wipe: intent, then the result.
     fn wipe(&mut self, slot: &str, from: WipeFrom, operation: &str) -> WorkspaceSlot {
-        let begin = self.admin(operation);
+        let begin = self.admin_about(operation, from);
         let started = self
             .world
             .store
@@ -309,7 +319,7 @@ impl Node {
             matches!(started, WipeStart::Started(_)),
             "the wipe starts: {started:?}"
         );
-        let finish = self.admin(operation);
+        let finish = self.admin_about(operation, from);
         fresh(
             self.world
                 .store
@@ -325,8 +335,15 @@ impl Node {
         operation: &str,
         reason: Option<&str>,
     ) -> Result<Vec<WorkspaceSlot>, SlotError> {
-        let mutation = self.admin(operation);
-        self.world.store.release_workspace(&mutation, owner, reason)
+        let mutation = self.admin(operation).within_member(owner);
+        match self
+            .world
+            .store
+            .release_workspace(&mutation, owner, reason)?
+        {
+            Released::Slots(rows) => Ok(rows),
+            other => panic!("a replay where rows were expected: {other:?}"),
+        }
     }
 
     /// The member's whole row, as the table holds it.
@@ -3587,4 +3604,104 @@ fn e3b_38_release_with_a_foreign_operation_id_is_refused_before_anything_moves()
         1,
         "only B's release is recorded"
     );
+}
+
+/// Finding 7: an operation ID that finished a wipe of one member's slot is
+/// a conflict, not a replay, for another member's request with the same
+/// body against the same slot, on `wipe-workspace` and on
+/// `release-workspace`; the true retry of the first member still gets its
+/// stored answer. Nothing moves and nothing is written on the conflict.
+#[test]
+fn e3b_29_an_operation_id_finished_for_one_members_slot_is_a_conflict_for_the_next_member() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    node.release(a, "shared", None).expect("release A");
+    node.wipe("slot0", WipeFrom::WipePending { owner: a }, "shared");
+    assert_eq!(node.slot("slot0").state(), SlotState::Free, "A's wipe done");
+
+    // The true retry: the same member, the same slot, a new signing.
+    let retry = node.admin("shared").within_member(a);
+    assert!(
+        matches!(
+            node.world
+                .store
+                .begin_wipe(&retry, "slot0", WipeFrom::WipePending { owner: a }),
+            Ok(WipeStart::Replayed(_))
+        ),
+        "A's retry is answered from the stored wipe"
+    );
+
+    // B takes the slot and is removed.
+    let b = node.assigned(21, 3, "slot0");
+    node.remove(b, "b");
+    let before = node.snapshot();
+    assert_eq!(
+        node.release(b, "shared", None),
+        Err(SlotError::OperationConflict(
+            stratum_store::OperationConflictError
+        )),
+        "release: the ID finished A's wipe"
+    );
+    node.unchanged(&before, "a release under A's finished operation ID");
+    assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "B's slot");
+
+    node.release(b, "release-b", None).expect("release B");
+    let before = node.snapshot();
+    let begin = node.admin("shared").within_member(b);
+    assert_eq!(
+        node.world
+            .store
+            .begin_wipe(&begin, "slot0", WipeFrom::WipePending { owner: b }),
+        Err(SlotError::OperationConflict(
+            stratum_store::OperationConflictError
+        )),
+        "wipe-workspace: the ID finished A's wipe, so B's slot is not wiped"
+    );
+    node.unchanged(&before, "a wipe under A's finished operation ID");
+    assert_eq!(
+        node.slot("slot0").state(),
+        SlotState::WipePending,
+        "B's data is still waiting for its wipe"
+    );
+}
+
+/// Finding 7: a release whose operation ID already finished a wipe of this
+/// member's slot (the member admitted again under the same key and given the
+/// same slot) is a replay: the stored answer comes back and the slot does
+/// not move.
+#[test]
+fn e3b_29_a_release_that_finished_for_this_members_slot_is_answered_from_the_store() {
+    use WorkspaceEvidence::Absent;
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    node.release(a, "again", None).expect("release A");
+    node.wipe("slot0", WipeFrom::WipePending { owner: a }, "again");
+    let invited = node.issue(a, Absent).expect("issue once wiped");
+    node.redeem_with(a, invited, PodData::Absent, Absent)
+        .expect("admitted again");
+    let now = node.tick();
+    let admission = crate::common::op(&format!("admission-{invited}"));
+    node.world
+        .store
+        .mark_provisioned(a, &admission, now)
+        .expect("provisioned");
+    let now = node.tick();
+    let confirm = node.world.mutation(a, "confirm-again", "ok", now);
+    node.world
+        .store
+        .confirm_member(&confirm, &admission, ok)
+        .expect("confirmed");
+    assert_eq!(node.state(a), MemberState::Active, "admitted again");
+    let a = node.assigned(20, 5, "slot0");
+    assert_eq!(node.generation(a), 2, "admitted again");
+    node.remove(a, "a2");
+    let before = node.snapshot();
+    let retry = node.admin("again").within_member(a);
+    let Ok(Released::Replayed(_)) = node.world.store.release_workspace(&retry, a, None) else {
+        panic!("the finished operation is answered, not run again");
+    };
+    node.unchanged(&before, "a release replayed from the store");
+    assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "not moved");
 }

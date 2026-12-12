@@ -65,8 +65,8 @@ use stratum_node_core::{
     UnixTime, WipeBlockedEntry, WipeWorkspaceRequest, WipeWorkspaceResponse,
 };
 use stratum_store::{
-    MarkerIdentity, Mutation, OwnerRecord, Quarantine, QuarantineSlot, SlotError, SlotState,
-    StoredResponse, WipeFrom, WipeStart, WorkspaceSlot,
+    MarkerIdentity, Mutation, OwnerRecord, Quarantine, QuarantineSlot, Released, SlotError,
+    SlotState, StoredResponse, WipeFrom, WipeStart, WorkspaceSlot,
 };
 use stratum_work_wire::runner::{
     codes, is_slot_name, BlockedEntry, ClientError, RunnerClient, SlotMarker, WipeRequest,
@@ -554,7 +554,7 @@ fn wipe_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let (mutation, request) = match admin_post::<WipeWorkspaceRequest>(app, ctx, now, |r| {
         (r.node, r.operation_id.clone())
     })? {
-        Ok(parts) => parts,
+        Ok((mutation, request)) => (mutation.within_member(pk), request),
         Err(stored) => return Ok(from_stored(stored)),
     };
     if let Some(slot) = &request.slot {
@@ -636,7 +636,7 @@ fn release_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let (mutation, request) = match admin_post::<ReleaseWorkspaceRequest>(app, ctx, now, |r| {
         (r.node, r.operation_id.clone())
     })? {
-        Ok(parts) => parts,
+        Ok((mutation, request)) => (mutation.within_member(pk), request),
         Err(stored) => return Ok(from_stored(stored)),
     };
     if request
@@ -660,7 +660,11 @@ fn release_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             .release_workspace(&mutation, pk, request.reason.as_deref())
     };
     let rows = match released {
-        Ok(rows) => rows,
+        Ok(Released::Slots(rows)) => rows,
+        // A wipe finished under this operation ID for this member's slot:
+        // the retry gets what it stored, and nothing was moved.
+        Ok(Released::Replayed(stored)) => return Ok(from_stored(stored)),
+        Ok(_) => return Err(ApiError::internal(&"unknown release outcome").into()),
         // A finished operation sent again after the member was admitted
         // again still gets its stored answer.
         Err(SlotError::MemberNotDeparted) => {

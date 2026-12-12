@@ -10,7 +10,7 @@
 
 use serde_json::{json, Value};
 use stratum_node_core::{DidNostr, EventId, NostrSecretKey, UnixTime};
-use stratum_store::{Actor, Mutation, QuarantineCause, SlotState};
+use stratum_store::{Actor, Mutation, QuarantineCause, Released, SlotState};
 use stratum_work_wire::runner::{BlockedEntry, SlotProblem, WipeRequest};
 use stratum_work_wire::testing::{RunnerCall, ScriptedRunner, WipeBehaviour};
 
@@ -484,6 +484,75 @@ fn e3b_38_release_route_in_use_is_409_and_leaves_wipe_pending() {
     assert_eq!(audit_count(node, "workspace.wipe.done"), 1);
 }
 
+/// Finding 7: an operation ID that finished member A's release and wipe is
+/// a conflict, not a replay, for member B's request that names the same
+/// slot with a byte-identical body, on `release-workspace` and on
+/// `wipe-workspace`: nothing is wiped, B's slot does not move, and A's own
+/// retry still gets the stored answer.
+#[test]
+fn e3b_38_an_operation_id_finished_for_one_members_slot_is_a_conflict_for_the_next_member() {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    let node = &work.node;
+    let application = approved(&work, 0xab, "write");
+    let (a, b) = (tenant_a().public(), tenant_b().public());
+    installed_on(node, &tenant_a(), &application, "write", "slot0");
+    removed(node, &tenant_a());
+    work.runner.set_wipe(WipeBehaviour::Ok(4));
+    let body = json!({"operation_id": op("shared")});
+    let r = post(node, &member_release_path(a), &body);
+    let answer = json!({"slot": "slot0", "entries_removed": 4});
+    assert_eq!((r.status, r.json()), (200, answer.clone()), "{}", r.text());
+    assert_eq!(wipes(&work.runner).len(), 1, "A's slot was wiped");
+
+    // B is given the slot A left and is removed.
+    installed_on(node, &tenant_b(), &application, "write", "slot0");
+    let held = generation(node, b);
+    removed(node, &tenant_b());
+    let audit = node.audit_len();
+    let r = post(node, &member_release_path(b), &body);
+    assert_eq!(r.status, 409, "release: {}", r.text());
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    assert_eq!(
+        facts(node, "slot0"),
+        (SlotState::Assigned, Some((b, held)), None),
+        "B's slot did not move"
+    );
+    assert_eq!(wipes(&work.runner).len(), 1, "nothing more was wiped");
+    assert_eq!(node.audit_len(), audit, "the refusal wrote nothing");
+
+    // The wipe route: B purged, its slot waiting for a wipe.
+    let not_before = node
+        .store()
+        .member(b)
+        .expect("read")
+        .and_then(|m| m.purge_not_before())
+        .expect("purge_not_before");
+    node.clock.set(not_before.as_secs() + 1);
+    let now = UnixTime::from_secs(node.now());
+    {
+        let mut store = node.store();
+        store
+            .begin_purge(b, now, Actor::Operator)
+            .expect("begin the purge");
+        store
+            .finish_purge(b, held, now, Actor::Operator)
+            .expect("finish the purge");
+    }
+    let r = post(node, &member_wipe_path(b), &body);
+    assert_eq!(r.status, 409, "wipe-workspace: {}", r.text());
+    assert_eq!(wipes(&work.runner).len(), 1, "B's data was not wiped");
+    assert_eq!(
+        facts(node, "slot0"),
+        (SlotState::WipePending, Some((b, held)), None),
+        "B's slot waits for its own wipe"
+    );
+
+    // A's own retry is answered from the store.
+    let again = post(node, &member_release_path(a), &body);
+    assert_eq!((again.status, again.json()), (200, answer), "A's retry");
+    assert_eq!(wipes(&work.runner).len(), 1, "and wipes nothing");
+}
+
 /// E3b.38: a release that finished, sent again, gets its stored answer
 /// without asking the runner, even after the member's purge; and with
 /// nothing to release a new request is a 409.
@@ -564,6 +633,9 @@ fn e3b_38_crash_after_release_is_finished_by_wipe_workspace() {
         .store()
         .release_workspace(&mutation, a, None)
         .expect("release in the store only");
+    let Released::Slots(rows) = rows else {
+        panic!("a release that moved the slot: {rows:?}");
+    };
     assert_eq!(rows.len(), 1, "one slot");
     assert_eq!(
         facts(node, "slot0"),
