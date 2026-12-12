@@ -590,6 +590,9 @@ pub(crate) struct AppInner {
     pub(crate) attach_tickets: crate::api::sessions::TicketStore,
     /// NIP-98 event IDs already used on the session attach and stream routes.
     pub(crate) attach_replays: crate::api::sessions::ReplaySet,
+    /// Inbound federation messages refused, counted per sender and recorded
+    /// at most once a minute each.
+    pub(crate) federation_rejections: crate::memory::tally::SenderTally,
     /// Broadcast of member DIDs whose live interactive sessions must close
     /// immediately (suspension, removal, cancellation).
     pub(crate) session_revocations: broadcast::Sender<DidNostr>,
@@ -1048,6 +1051,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         slot_state: SlotShared::default(),
         attach_tickets: crate::api::sessions::TicketStore::default(),
         attach_replays: crate::api::sessions::ReplaySet::default(),
+        federation_rejections: crate::memory::tally::SenderTally::default(),
         session_revocations: broadcast::channel(64).0,
         federation_tls,
         federation_wake: Arc::new(Notify::new()),

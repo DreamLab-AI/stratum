@@ -792,8 +792,9 @@ impl Store {
     /// deduplicating by `(sender, recipient, rumor_id)`.
     ///
     /// If the sender is unknown, withdrawn, disallowed inbound or the kind is
-    /// not permitted, writes zero inbox rows and appends a
-    /// `federation.message_rejected` audit record.
+    /// not permitted, writes nothing and returns [`InboxCommit::Rejected`];
+    /// the caller counts it and records the tally with
+    /// [`record_federation_rejections`](Self::record_federation_rejections).
     ///
     /// For the two memory kinds (Step 4e,
     /// [`is_memory_kind`](stratum_node_core::is_memory_kind)) the row is
@@ -822,19 +823,11 @@ impl Store {
             Some(_) => None,
         };
         if let Some(reason) = rejection_reason {
-            let mut detail = AuditDetail::new();
-            detail.insert("sender".to_owned(), msg.sender.to_string());
-            detail.insert("rumor_id".to_owned(), msg.rumor_id.clone());
-            detail.insert("kind".to_owned(), msg.kind.to_string());
-            detail.insert("reason".to_owned(), reason.to_owned());
-            audit::append(
-                &tx,
-                now,
-                Actor::System,
-                action::FEDERATION_MESSAGE_REJECTED,
-                &detail,
-            )?;
-            tx.commit()?;
+            // Nothing is appended here: a sender that is unknown, withdrawn
+            // or not allowed needs no trust to deliver a wrap, so a record
+            // per message would let any party write the audit without limit.
+            // The caller counts the rejection and writes one record per
+            // sender a minute (`record_federation_rejections`).
             return Ok(InboxCommit::Rejected {
                 reason: reason.to_owned(),
             });
@@ -891,6 +884,54 @@ impl Store {
             created_at: msg.created_at,
             received_at: now,
         }))
+    }
+
+    /// Appends one `federation.message_rejected` record for the inbound
+    /// messages refused from one sender since its last record: the `sender`
+    /// (`other` for senders the caller could not track separately), `reason`
+    /// (the reasons, comma-separated), `counts` (each `reason:count`),
+    /// `count` (the total) and `since`. An empty tally writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn record_federation_rejections(
+        &mut self,
+        sender: Option<DidNostr>,
+        since: UnixTime,
+        counts: &std::collections::BTreeMap<&'static str, u64>,
+        now: UnixTime,
+    ) -> Result<(), DatabaseError> {
+        if counts.is_empty() {
+            return Ok(());
+        }
+        let reasons: Vec<&str> = counts.keys().copied().collect();
+        let each: Vec<String> = counts
+            .iter()
+            .map(|(reason, count)| format!("{reason}:{count}"))
+            .collect();
+        let total = counts
+            .values()
+            .fold(0u64, |sum, count| sum.saturating_add(*count));
+        let mut detail = AuditDetail::new();
+        detail.insert(
+            "sender".to_owned(),
+            sender.map_or_else(|| "other".to_owned(), |did| did.to_string()),
+        );
+        detail.insert("reason".to_owned(), reasons.join(","));
+        detail.insert("counts".to_owned(), each.join(","));
+        detail.insert("count".to_owned(), total.to_string());
+        detail.insert("since".to_owned(), since.as_secs().to_string());
+        let tx = self.write()?;
+        audit::append(
+            &tx,
+            now,
+            Actor::System,
+            action::FEDERATION_MESSAGE_REJECTED,
+            &detail,
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Lists at most `limit` outbound federation messages, newest first.

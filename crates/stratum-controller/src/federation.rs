@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::ClientConfig;
-use stratum_node_core::{DidNostr, SignedEvent, UnixTime, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND};
+use stratum_node_core::{
+    DidNostr, PeerState, SignedEvent, UnixTime, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND,
+};
 use stratum_signer::wire::FederationUnwrapResponse;
 use stratum_store::{InboxCommit, NewInboxMessage};
 use tokio::sync::{mpsc, watch};
@@ -26,6 +28,7 @@ use tokio::task::JoinHandle;
 
 use crate::memory::answer::{self, RequestWork};
 use crate::memory::remote;
+use crate::memory::tally::DueSender;
 use crate::server::{until_shutdown, App};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -66,10 +69,18 @@ pub(crate) async fn run(app: App) {
     let _ = tokio::join!(outbox_task, inbox_task, sub_task, prune_task);
 }
 
-/// Whether an inbound wrap stamped `created_at` is too old to accept at
-/// `now` (see [`REPLAY_WINDOW_SECS`]).
+/// How far ahead of the node's clock an inbound wrap may be dated: ten
+/// minutes, for the skew between two nodes' clocks. Far inside the one day
+/// between the replay window and the retention, so a wrap dated ahead
+/// cannot outlive its inbox row and be taken as new.
+pub(crate) const FUTURE_SKEW_SECS: u64 = 10 * 60;
+
+/// Whether an inbound wrap stamped `created_at` is outside what the node
+/// accepts at `now`: older than [`REPLAY_WINDOW_SECS`], or dated more than
+/// [`FUTURE_SKEW_SECS`] ahead.
 pub(crate) fn outside_replay_window(created_at: UnixTime, now: UnixTime) -> bool {
     now.as_secs().saturating_sub(created_at.as_secs()) > REPLAY_WINDOW_SECS
+        || created_at.as_secs().saturating_sub(now.as_secs()) > FUTURE_SKEW_SECS
 }
 
 /// Runs [`prune_pass`] now and then every [`PRUNE_INTERVAL`] until
@@ -141,11 +152,14 @@ pub(crate) async fn run_memory_prune(app: App) {
 /// gone at most a minute after its ten minutes end.
 pub(crate) async fn prune_memory(app: &App) {
     let flush_app = app.clone();
-    if tokio::task::spawn_blocking(move || answer::flush_refusals(&flush_app))
-        .await
-        .is_err()
+    if tokio::task::spawn_blocking(move || {
+        answer::flush_refusals(&flush_app);
+        flush_rejections(&flush_app);
+    })
+    .await
+    .is_err()
     {
-        tracing::warn!("memory refusal records not flushed");
+        tracing::warn!("memory refusal and federation rejection records not flushed");
     }
     let now = app.clock.now().as_secs();
     let seen_cutoff = UnixTime::from_secs(now.saturating_sub(MEMORY_SEEN_SECS));
@@ -288,6 +302,17 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
     }
 }
 
+/// The relays worth listening on: those of peers that are trusted and
+/// allowed to send to this node. A withdrawn peer's or an outbound-only
+/// peer's messages are refused anyway, so its relay is not subscribed.
+fn subscribed_relays(peers: &[stratum_store::FederationPeer]) -> HashSet<String> {
+    peers
+        .iter()
+        .filter(|peer| peer.state == PeerState::Trusted && peer.directions.allows_inbound())
+        .map(|peer| peer.relay_url.clone())
+        .collect()
+}
+
 async fn run_subscriptions(app: App, tls: Arc<ClientConfig>, in_tx: mpsc::Sender<SignedEvent>) {
     let mut shutdown = app.shutdown.subscribe();
     let node_hex = app.node_did.to_hex();
@@ -299,12 +324,7 @@ async fn run_subscriptions(app: App, tls: Arc<ClientConfig>, in_tx: mpsc::Sender
         }
         let desired: HashSet<String> = {
             let core = app.core();
-            core.store
-                .federation_peers()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.relay_url)
-                .collect()
+            subscribed_relays(&core.store.federation_peers().unwrap_or_default())
         };
 
         // Stop subscribers for relays no longer configured.
@@ -410,9 +430,12 @@ async fn run_inbox_processor(app: App, mut in_rx: mpsc::Receiver<SignedEvent>) {
 /// checks, returns the work of answering it.
 pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork> {
     if outside_replay_window(wrap.created_at(), app.clock.now()) {
-        tracing::debug!(
+        // Warn, not debug: a wrap dated ahead is a sender whose clock is
+        // wrong, which its operator should be able to see.
+        tracing::warn!(
             created_at = wrap.created_at().as_secs(),
-            "ignored inbound federation wrap older than the replay window"
+            now = app.clock.now().as_secs(),
+            "ignored inbound federation wrap outside the replay window (too old, or dated ahead)"
         );
         return None;
     }
@@ -477,12 +500,13 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
             );
         }
         Ok(InboxCommit::Rejected { reason }) => {
-            tracing::warn!(
+            tracing::debug!(
                 sender = %msg.sender,
                 rumor_id = %msg.rumor_id,
                 %reason,
                 "rejected inbound federation message"
             );
+            count_rejection(app, msg.sender, &reason, now);
         }
         Err(err) => {
             tracing::warn!(
@@ -497,14 +521,60 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
     None
 }
 
+/// The reasons the store rejects an inbound message for, as `'static`
+/// strings for the tally.
+fn rejection_reason(reason: &str) -> &'static str {
+    match reason {
+        "unknown_peer" => "unknown_peer",
+        "peer_withdrawn" => "peer_withdrawn",
+        "direction_not_allowed" => "direction_not_allowed",
+        "kind_not_allowed" => "kind_not_allowed",
+        _ => "other",
+    }
+}
+
+/// Counts a rejected inbound message against its sender and writes the
+/// sender's record when one is due: at most one `federation.message_rejected`
+/// record per sender a minute, however many wraps it sends.
+fn count_rejection(app: &App, sender: DidNostr, reason: &str, now: UnixTime) {
+    let due = app
+        .federation_rejections
+        .count(sender, rejection_reason(reason), now);
+    if let Some(due) = due {
+        write_rejections(app, &due, now);
+    }
+}
+
+fn write_rejections(app: &App, due: &DueSender, now: UnixTime) {
+    let written =
+        app.core()
+            .store
+            .record_federation_rejections(due.sender, due.since, &due.counts, now);
+    if let Err(err) = written {
+        tracing::warn!(error = %err, "federation rejections not audited");
+    }
+}
+
+/// Writes the rejection records that are due at the node's clock, so the
+/// counts of a sender that stopped are written too. Run by the memory prune
+/// each minute.
+pub(crate) fn flush_rejections(app: &App) {
+    let now = app.clock.now();
+    for due in app.federation_rejections.due(now) {
+        write_rejections(app, &due, now);
+    }
+}
+
 #[cfg(test)]
 mod retention_tests {
     use stratum_node_core::UnixTime;
 
-    use super::{outside_replay_window, REPLAY_WINDOW_SECS, RETENTION_SECS};
+    use super::{outside_replay_window, FUTURE_SKEW_SECS, REPLAY_WINDOW_SECS, RETENTION_SECS};
 
     // The window must stay inside the retention, checked at compile time.
     const _: () = assert!(REPLAY_WINDOW_SECS < RETENTION_SECS);
+    // A wrap dated ahead by the skew still expires before its row is pruned.
+    const _: () = assert!(FUTURE_SKEW_SECS < RETENTION_SECS - REPLAY_WINDOW_SECS);
     // An executed request is remembered well past its freshness window.
     const _: () = assert!(super::MEMORY_SEEN_SECS > 60);
 
@@ -521,5 +591,109 @@ mod retention_tests {
             !outside_replay_window(UnixTime::from_secs(10_000_100), now),
             "a wrap from slightly ahead of our clock is accepted"
         );
+    }
+
+    /// Finding 15: a wrap dated ahead by more than the skew could outlive
+    /// its inbox row and be taken as new; it is refused.
+    #[test]
+    fn wraps_dated_beyond_the_skew_ahead_are_refused() {
+        let now = UnixTime::from_secs(10_000_000);
+        let edge = UnixTime::from_secs(10_000_000 + FUTURE_SKEW_SECS);
+        assert!(!outside_replay_window(edge, now), "at the skew is accepted");
+        assert!(outside_replay_window(
+            UnixTime::from_secs(edge.as_secs() + 1),
+            now
+        ));
+        assert!(outside_replay_window(
+            UnixTime::from_secs(10_000_000 + 2 * 24 * 60 * 60),
+            now
+        ));
+    }
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use std::collections::HashSet;
+
+    use stratum_node_core::{FederationDirection, NostrSecretKey, PeerState, UnixTime};
+    use stratum_store::FederationPeer;
+
+    use super::subscribed_relays;
+
+    fn peer(
+        byte: u8,
+        relay: &str,
+        directions: FederationDirection,
+        state: PeerState,
+    ) -> FederationPeer {
+        FederationPeer {
+            peer: NostrSecretKey::from_hex(&format!("{byte:02x}").repeat(32))
+                .expect("key")
+                .public(),
+            relay_url: relay.to_owned(),
+            directions,
+            allowed_kinds: vec![1],
+            state,
+            updated_at: UnixTime::from_secs(0),
+        }
+    }
+
+    /// Finding 16: only a trusted peer that may send to this node keeps its
+    /// relay subscribed; a relay it shares with such a peer stays.
+    #[test]
+    fn only_trusted_peers_that_may_send_are_subscribed() {
+        let peers = [
+            peer(
+                1,
+                "wss://a.example",
+                FederationDirection::Both,
+                PeerState::Trusted,
+            ),
+            peer(
+                2,
+                "wss://b.example",
+                FederationDirection::Inbound,
+                PeerState::Trusted,
+            ),
+            peer(
+                3,
+                "wss://c.example",
+                FederationDirection::Outbound,
+                PeerState::Trusted,
+            ),
+            peer(
+                4,
+                "wss://d.example",
+                FederationDirection::Both,
+                PeerState::Withdrawn,
+            ),
+            peer(
+                5,
+                "wss://a.example",
+                FederationDirection::Outbound,
+                PeerState::Trusted,
+            ),
+            peer(
+                6,
+                "wss://e.example",
+                FederationDirection::Inbound,
+                PeerState::Withdrawn,
+            ),
+            peer(
+                7,
+                "wss://e.example",
+                FederationDirection::Both,
+                PeerState::Trusted,
+            ),
+        ];
+        assert_eq!(
+            subscribed_relays(&peers),
+            HashSet::from([
+                "wss://a.example".to_owned(),
+                "wss://b.example".to_owned(),
+                "wss://e.example".to_owned(),
+            ])
+        );
+        assert!(subscribed_relays(&peers[2..4]).is_empty());
     }
 }
