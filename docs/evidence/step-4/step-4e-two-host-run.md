@@ -40,7 +40,7 @@ Two nodes on `0.1.0-alpha.12`, built on each host from the release source, were 
 
 ## MG35 at `0.1.0-alpha.19`
 
-Run on 11 December 2026 on two nodes at `0.1.0-alpha.19`, the granting node on a public host and the asking node on a second host. The same maintenance window also ran the clock half of another contract's case; its result is recorded separately.
+Run on 11 December 2026 on two nodes at `0.1.0-alpha.19`, the granting node on a public host and the asking node on a second host. The same maintenance window also ran the clock half of another contract's case; its result is recorded in [the Step 4f host run](step-4f-slice-1-host-run.md#alpha19-sj39).
 
 **Baseline.** Before the window, a grant from a test member on the granting node to a test member on the asking node was in place. The grantee's search exited 0 and printed the granted snippet. A search for a key the grant does not name was refused, exit 53. Both clocks were synchronised (the granting node's clock was within a second of the asking node's).
 
