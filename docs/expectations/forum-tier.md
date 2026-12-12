@@ -118,8 +118,8 @@ Cases marked **config** are checked by `cargo test -p stratum-node-config`. **ga
 | FT55 | With both nodes up, `ss -ltn` on the VPS shows Stratum listeners on `127.0.0.1:7460`, `127.0.0.1:7461`, `127.0.0.1:7470` and `127.0.0.1:7471` only. From another machine none of the four ports opens on any of the VPS's addresses. | host |
 | FT56 | `docker ps` under the node daemon user shows each node's five services under its own project name; `docker volume ls` shows no volume shared by the two projects. | host |
 | FT57 | The forum node's runner is on its own tenant daemon user: its containers do not appear in the first node's tenant daemon, and the reverse. Each runner lists only containers labelled with its own node DID. | host |
-| FT58 | Each node's `/readyz` reports its own canonical origin, pod server reachable, `open_registrations: false`. | host |
-| FT59 | Through the tunnel, each public hostname reaches its own node: `stratum status --origin <each>` shows two different node DIDs. | host |
+| FT58 | Each node's `/readyz` reports its own node DID, pod server reachable, `open_registrations: false`; the canonical origin is read from `config show`. | host |
+| FT59 | Through the tunnel, each public hostname reaches its own node: the unsigned `GET /api/v1/admission/notice` on each shows two different node DIDs, each with its own origin. | host |
 | FT60 | A member of the first node is refused on the forum node with 403, and the reverse. | host |
 | FT61 | Removing the forum hostname's ingress makes requests to it fail while the first node's hostname keeps working; restoring it restores service. | host |
 | FT62 | A job and a workspace attach on the forum node run while the first node's member is attached to their own workspace, and neither node's slot is visible in the other's workspace. | host |
