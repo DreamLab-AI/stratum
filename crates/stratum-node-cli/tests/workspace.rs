@@ -388,6 +388,200 @@ fn e3b_29_a_wipe_asks_first_and_sends_nothing_that_names_no_slot() {
     assert!(node.take().is_empty(), "no request at all was made");
 }
 
+/// The member's own route.
+fn member_path() -> String {
+    format!("/api/v1/members/{}", member().to_hex())
+}
+
+/// The release route.
+fn release_path() -> String {
+    format!("/api/v1/members/{}/release-workspace", member().to_hex())
+}
+
+/// A member view in `state`, as the node sends it.
+fn member_view(state: &str) -> String {
+    json!({
+        "did": member(), "state": state, "generation": 1, "suspension": 1,
+        "reserved_at": 1_700_000_000, "provisioned_at": 1_700_000_010,
+        "activated_at": 1_700_000_020, "suspended_at": 1_700_000_100, "cancelled_at": null,
+        "removed_at": 1_700_000_200, "enforcement": null, "over_quota": false,
+        "pod_bytes": null, "measured_at": null, "measurement_ms": null,
+        "purge_not_before": 1_702_592_200, "archive": null, "authorisation": null,
+        "keys": null, "work": null, "workspace": null,
+    })
+    .to_string()
+}
+
+/// E3b.38: `member release-workspace` reads the member, then sends core's
+/// `ReleaseWorkspaceRequest` signed and addressed to the node, with the
+/// reason when given and without it when not, and prints the slot and the
+/// entries removed.
+#[test]
+fn e3b_38_release_workspace_prints_the_result_and_sends_the_request() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let did = member().to_string();
+    node.force(&member_path(), 200, &member_view("removed"));
+    node.force(
+        &release_path(),
+        200,
+        r#"{"slot":"slot1","entries_removed":1234}"#,
+    );
+    let run = fx.run(
+        &node.url(),
+        &[
+            "member",
+            "release-workspace",
+            did.as_str(),
+            "--yes",
+            "--operation-id",
+            "release-1",
+            "--reason",
+            "throwaway member",
+        ],
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stdout
+            .starts_with("released and wiped slot1: 1234 entries removed"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr
+            .contains("--operation-id release-1 --reason 'throwaway member'"),
+        "a retry repeats the reason: {}",
+        run.stderr
+    );
+    let requests = node.take();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("GET", "/readyz"),
+            ("GET", member_path().as_str()),
+            ("POST", release_path().as_str())
+        ],
+        "the node, then the member, then the release"
+    );
+    let sent = posts(&requests);
+    assert_signed_by_operator(sent[0]);
+    assert_eq!(
+        text(&sent[0].body),
+        format!(
+            r#"{{"node":"{}","operation_id":"release-1","reason":"throwaway member"}}"#,
+            node.did()
+        ),
+        "exactly core's ReleaseWorkspaceRequest, addressed to the node"
+    );
+
+    // Without a reason the member is absent from the body.
+    let run = fx.run(
+        &node.url(),
+        &[
+            "member",
+            "release-workspace",
+            did.as_str(),
+            "-y",
+            "--operation-id",
+            "release-2",
+        ],
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let requests = node.take();
+    assert_eq!(
+        text(&posts(&requests)[0].body),
+        format!(r#"{{"node":"{}","operation_id":"release-2"}}"#, node.did()),
+        "no reason, none sent"
+    );
+
+    // A cancelled member may be released too.
+    node.force(&member_path(), 200, &member_view("cancelled"));
+    let run = fx.run(
+        &node.url(),
+        &["member", "release-workspace", did.as_str(), "--yes"],
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+}
+
+/// E3b.38: the client asks first, refuses a member that has not left
+/// before asking, refuses a bad reason before any request, and maps the
+/// node's refusals to their exit codes.
+#[test]
+fn e3b_38_release_workspace_asks_first_refuses_early_and_maps_codes() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let did = member().to_string();
+    node.force(&member_path(), 200, &member_view("removed"));
+
+    // No --yes and no terminal: the member is read, nothing is released.
+    let run = fx.run(&node.url(), &["member", "release-workspace", did.as_str()]);
+    assert_eq!(
+        run.code,
+        i32::from(exit::NOT_CONFIRMED),
+        "stderr: {}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("pass --yes"), "{}", run.stderr);
+    assert!(posts(&node.take()).is_empty(), "nothing was sent");
+
+    // A reason the node would refuse never leaves the machine.
+    let long = "x".repeat(201);
+    for reason in ["", "two\nlines", long.as_str()] {
+        let run = fx.run(
+            &node.url(),
+            &[
+                "member",
+                "release-workspace",
+                did.as_str(),
+                "--yes",
+                "--reason",
+                reason,
+            ],
+        );
+        assert_eq!(
+            run.code,
+            i32::from(exit::USAGE),
+            "{reason:?}: {}",
+            run.stderr
+        );
+    }
+    assert!(node.take().is_empty(), "no request at all was made");
+
+    // A member who has not left is refused before the question.
+    for state in ["active", "suspended"] {
+        node.force(&member_path(), 200, &member_view(state));
+        let run = fx.run(
+            &node.url(),
+            &["member", "release-workspace", did.as_str(), "--yes"],
+        );
+        assert_ne!(run.code, 0, "{state}: {}", run.stdout);
+        assert!(
+            run.stderr.contains("suspend and remove the member first"),
+            "{state}: {}",
+            run.stderr
+        );
+        assert!(posts(&node.take()).is_empty(), "{state}: nothing was sent");
+    }
+
+    node.force(&member_path(), 200, &member_view("removed"));
+    for (status, code, exit_code) in [
+        (409, "workspace_in_use", exit::WORKSPACE_IN_USE),
+        (409, "workspace_mismatch", exit::WORKSPACE_MISMATCH),
+        (409, "conflict", exit::CONFLICT),
+        (503, "runner_unavailable", exit::RUNNER_UNAVAILABLE),
+    ] {
+        node.force(&release_path(), status, &refusal(code, "refused"));
+        let run = fx.run(
+            &node.url(),
+            &["member", "release-workspace", did.as_str(), "--yes"],
+        );
+        assert_eq!(run.code, i32::from(exit_code), "{code}: {}", run.stderr);
+    }
+}
+
 /// A node that answers `/readyz` at once and holds every other request
 /// for `hold` before answering `body`.
 fn slow_node(hold: Duration, body: &'static str) -> String {

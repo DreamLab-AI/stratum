@@ -675,7 +675,7 @@ fn action_body(
 }
 
 /// `GET /api/v1/members/<pk>`, checked to name `member`.
-fn read_member(
+pub(crate) fn read_member(
     client: &Client,
     key: &NostrSecretKey,
     member: &DidNostr,

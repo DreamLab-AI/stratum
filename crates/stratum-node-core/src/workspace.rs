@@ -243,6 +243,91 @@ pub struct WipeWorkspaceRequest {
     pub quarantined: bool,
 }
 
+/// The most characters a release's reason may hold.
+pub const MAX_RELEASE_REASON_CHARS: usize = 200;
+
+/// The body of `POST /api/v1/members/{pk}/release-workspace`: the node it
+/// is addressed to, the operation ID and an optional reason.
+///
+/// The administrator's release of a removed or cancelled member's
+/// workspace slot, before the grace ends: the slot goes to `wipe_pending`
+/// and the wipe runs in the same request, so the answer is a
+/// [`WipeWorkspaceResponse`]. Pod data is not touched. `reason`, if
+/// given, is recorded in the `workspace.released` audit record; it must
+/// be non-empty, at most [`MAX_RELEASE_REASON_CHARS`] characters and hold
+/// no control character ([`release_reason_is_valid`]). `node` is part of
+/// the signed body, as in [`WipeWorkspaceRequest`].
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::ReleaseWorkspaceRequest;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let body: ReleaseWorkspaceRequest = serde_json::from_str(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"release-1"}"#,
+/// )?;
+/// assert_eq!(body.reason, None);
+/// assert!(serde_json::from_str::<ReleaseWorkspaceRequest>(r#"{"operation_id":"x"}"#).is_err());
+/// assert!(serde_json::from_str::<ReleaseWorkspaceRequest>(
+///     r#"{"node":"did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","operation_id":"x","slot":"slot1"}"#
+/// ).is_err());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseWorkspaceRequest {
+    /// The node the request is addressed to.
+    pub node: DidNostr,
+    /// The administrator's operation ID.
+    pub operation_id: OperationId,
+    /// Why the slot is released, for the audit record; optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Whether `text` may be the reason of a [`ReleaseWorkspaceRequest`]: not
+/// empty, at most [`MAX_RELEASE_REASON_CHARS`] characters, and no control
+/// character or invisible formatting character (zero-width characters, byte
+/// order mark, bidirectional embeddings, overrides and isolates).
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::release_reason_is_valid;
+///
+/// assert!(release_reason_is_valid("throwaway member"));
+/// assert!(!release_reason_is_valid(""));
+/// assert!(!release_reason_is_valid("two\nlines"));
+/// assert!(!release_reason_is_valid("looks\u{202E}reversed"));
+/// assert!(!release_reason_is_valid("zero\u{200B}width"));
+/// assert!(!release_reason_is_valid(&"x".repeat(201)));
+/// ```
+pub fn release_reason_is_valid(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().count() <= MAX_RELEASE_REASON_CHARS
+        && !text
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+}
+
+/// Whether `c` is one of the invisible formatting characters that can make
+/// a recorded line read other than it is: the zero-width and direction
+/// marks U+200B to U+200F, the embeddings and overrides U+202A to U+202E,
+/// the word joiner and invisible operators U+2060 to U+2064, the isolates
+/// U+2066 to U+2069 and the byte order mark U+FEFF.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 /// The answer to a finished wipe: the slot, now free, and how many entries
 /// the finishing run removed.
 ///
@@ -364,9 +449,9 @@ pub struct WipeBlockedEntry {
 #[cfg(test)]
 mod tests {
     use super::{
-        MarkerView, QuarantineView, ReinstateSlotRequest, ReinstateSlotResponse, SlotEntry,
-        SlotListResponse, SlotRunnerView, WipeBlockedEntry, WipeWorkspaceRequest,
-        WipeWorkspaceResponse,
+        release_reason_is_valid, MarkerView, QuarantineView, ReinstateSlotRequest,
+        ReinstateSlotResponse, ReleaseWorkspaceRequest, SlotEntry, SlotListResponse,
+        SlotRunnerView, WipeBlockedEntry, WipeWorkspaceRequest, WipeWorkspaceResponse,
     };
     use crate::did::DidNostr;
     use crate::installations::WorkspaceSlotState;
@@ -492,6 +577,64 @@ mod tests {
                 "refused: {refused}"
             );
         }
+    }
+
+    #[test]
+    fn the_release_request_keeps_its_reason_optional_and_bounds_it() {
+        let node = format!(r#""node":"did:nostr:{KEY}""#);
+        let minimal: ReleaseWorkspaceRequest =
+            serde_json::from_str(&format!(r#"{{{node},"operation_id":"r-1"}}"#)).expect("minimal");
+        assert_eq!(minimal.reason, None, "reason defaults to none");
+        let text = serde_json::to_string(&minimal).expect("serialise");
+        assert!(
+            !text.contains("reason"),
+            "an absent reason is not written: {text}"
+        );
+        let full: ReleaseWorkspaceRequest = serde_json::from_str(&format!(
+            r#"{{{node},"operation_id":"r-2","reason":"throwaway member"}}"#
+        ))
+        .expect("full");
+        assert_eq!(full.reason.as_deref(), Some("throwaway member"));
+        let text = serde_json::to_string(&full).expect("serialise");
+        assert_eq!(
+            serde_json::from_str::<ReleaseWorkspaceRequest>(&text).expect("parse"),
+            full,
+            "round trip"
+        );
+        for refused in [
+            format!(r#"{{{node},"operation_id":"r-3","slot":"slot1"}}"#),
+            format!(r#"{{{node},"operation_id":"r-3","quarantined":true}}"#),
+            r#"{"operation_id":"r-3"}"#.to_owned(),
+        ] {
+            assert!(
+                serde_json::from_str::<ReleaseWorkspaceRequest>(&refused).is_err(),
+                "refused: {refused}"
+            );
+        }
+        assert!(release_reason_is_valid("a"));
+        assert!(
+            release_reason_is_valid(&"é".repeat(200)),
+            "counted in characters"
+        );
+        assert!(!release_reason_is_valid(&"é".repeat(201)));
+        assert!(!release_reason_is_valid(""));
+        assert!(!release_reason_is_valid("tab\there"));
+        for hidden in [
+            "a\u{200B}b",
+            "a\u{200F}b",
+            "a\u{202A}b",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
+            "a\u{2060}b",
+            "a\u{FEFF}b",
+        ] {
+            assert!(!release_reason_is_valid(hidden), "{hidden:?}");
+        }
+        assert!(
+            release_reason_is_valid("naïve café – ok"),
+            "ordinary accents pass"
+        );
     }
 
     #[test]

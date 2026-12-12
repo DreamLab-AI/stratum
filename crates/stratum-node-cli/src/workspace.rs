@@ -1,5 +1,6 @@
-//! `stratum workspace list|reinstate` and `stratum member wipe-workspace`:
-//! the administrator's commands for workspace slots, on the loopback API.
+//! `stratum workspace list|reinstate`, `stratum member wipe-workspace` and
+//! `stratum member release-workspace`: the administrator's commands for
+//! workspace slots, on the loopback API.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -7,14 +8,16 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value as Json};
 use stratum_node_core::{
-    DidNostr, ErrorCode, MarkerView, NostrSecretKey, ReinstateSlotRequest, ReinstateSlotResponse,
-    SlotEntry, SlotListResponse, WipeBlockedEntry, WipeWorkspaceRequest, WipeWorkspaceResponse,
-    WorkspaceSlotState,
+    release_reason_is_valid, DidNostr, ErrorCode, MarkerView, MemberState, NostrSecretKey,
+    ReinstateSlotRequest, ReinstateSlotResponse, ReleaseWorkspaceRequest, SlotEntry,
+    SlotListResponse, UnixTime, WipeBlockedEntry, WipeWorkspaceRequest, WipeWorkspaceResponse,
+    WorkspaceSlotState, MAX_RELEASE_REASON_CHARS,
 };
 
 use crate::client::{Client, Response};
 use crate::error::CliError;
 use crate::exit;
+use crate::lifecycle::read_member;
 use crate::output::sanitize;
 use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
 
@@ -82,6 +85,40 @@ pub struct WipeWorkspaceOptions {
     /// Wipe a `quarantined` slot (`--quarantined`) instead of one that is
     /// `wipe_pending`.
     pub quarantined: bool,
+    /// The operation ID; random when `None`.
+    pub operation_id: Option<String>,
+    /// Whether to ask first.
+    pub confirmation: Confirmation,
+}
+
+/// Options for [`Session::member_release_workspace`].
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_cli::{Confirmation, ReleaseWorkspaceOptions};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // `stratum member release-workspace <did> --reason "throwaway member" --yes`
+/// let options = ReleaseWorkspaceOptions {
+///     member: "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+///         .parse()?,
+///     reason: Some("throwaway member".to_owned()),
+///     operation_id: None,
+///     confirmation: Confirmation::Assumed,
+/// };
+/// assert_eq!(options.reason.as_deref(), Some("throwaway member"));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct ReleaseWorkspaceOptions {
+    /// The removed or cancelled member whose slot is released (`<did>`).
+    pub member: DidNostr,
+    /// Why, for the node's audit record (`--reason`); at most
+    /// [`MAX_RELEASE_REASON_CHARS`] characters, no control or invisible formatting
+    /// character ([`release_reason_is_valid`]).
+    pub reason: Option<String>,
     /// The operation ID; random when `None`.
     pub operation_id: Option<String>,
     /// Whether to ask first.
@@ -214,6 +251,129 @@ impl Session {
             "wiped {}: {} entries removed",
             sanitize(&answer.slot),
             answer.entries_removed
+        ))?;
+        Ok(exit::OK)
+    }
+
+    /// `stratum member release-workspace <did> [--reason <text>] [--yes]`:
+    /// frees a removed or cancelled member's workspace slot before the
+    /// grace ends, by deleting everything in it. Asks first. Signed.
+    ///
+    /// Reads the member first and refuses, before asking, one that is not
+    /// `removed` or `cancelled`. Then sends
+    /// `POST /api/v1/members/<pk>/release-workspace`, which moves the
+    /// member's slot to `wipe_pending` and wipes it in the same request: the
+    /// slot is free when the answer comes. The member's pod data, row and
+    /// purge time are not touched; the pod data stays until `stratumd
+    /// purge`. If the request is lost or the node stops part-way, the slot
+    /// waits for its wipe, and the same command again, or `member
+    /// wipe-workspace <did>`, finishes it.
+    ///
+    /// The body is core's [`ReleaseWorkspaceRequest`], addressed to the
+    /// node `/readyz` names. The request is allowed
+    /// [`WIPE_REQUEST_TIMEOUT`]. It cannot be undone; a workspace is not in
+    /// any backup.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Usage`] for a reason that is empty, too long or holds a
+    /// control character; [`CliError::Refused`] for a member that has not
+    /// left, or an answer for no slot; [`CliError::NotConfirmed`]; and key,
+    /// transport, protocol and server errors: `not_found` (no such member),
+    /// `conflict` (the member holds no slot to release), `workspace_in_use`,
+    /// `workspace_mismatch`, `workspace_wipe_incomplete` and
+    /// `runner_unavailable` (send the same request again).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use stratum_node_cli::{Confirmation, Output, OutputFormat, ReleaseWorkspaceOptions, Session};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let session = Session::new(
+    ///     "http://127.0.0.1:7460".parse()?,
+    ///     Some("operator.nsec".into()),
+    ///     Output::new(OutputFormat::Human),
+    /// );
+    /// session.member_release_workspace(&ReleaseWorkspaceOptions {
+    ///     member: "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    ///         .parse()?,
+    ///     reason: None,
+    ///     operation_id: None,
+    ///     confirmation: Confirmation::Prompt,
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn member_release_workspace(
+        &self,
+        options: &ReleaseWorkspaceOptions,
+    ) -> Result<u8, CliError> {
+        if let Some(reason) = options.reason.as_deref() {
+            if !release_reason_is_valid(reason) {
+                return Err(CliError::Usage(format!(
+                    "--reason must be 1 to {MAX_RELEASE_REASON_CHARS} characters with no control \
+                     or invisible formatting character"
+                )));
+            }
+        }
+        let operation_id = operation_id(options.operation_id.as_deref())?;
+        let key = self.key()?;
+        let client = self.client()?;
+        let ready = readyz(&client)?;
+        let (view, _raw) = read_member(&client, &key, &options.member)?;
+        if !matches!(view.state, MemberState::Removed | MemberState::Cancelled) {
+            return Err(CliError::Refused(format!(
+                "{} is {}: only a removed or cancelled member's workspace can be released; \
+                 suspend and remove the member first",
+                options.member, view.state
+            )));
+        }
+        let question = release_question(&options.member, view.purge_not_before);
+        if !self.confirmed(&question, options.confirmation)? {
+            return Err(CliError::NotConfirmed);
+        }
+        let reason_flag = options
+            .reason
+            .as_deref()
+            .map(|reason| format!(" --reason {}", shell_quote(reason)))
+            .unwrap_or_default();
+        self.output().note(&format!(
+            "operation id: {operation_id} (to retry after a lost response, pass --operation-id \
+             {operation_id}{reason_flag}: the retry must send the same request)"
+        ))?;
+        self.output().note(&format!(
+            "releasing and wiping {}'s workspace; the node may hold the request for up to 30 \
+             minutes",
+            options.member
+        ))?;
+        let body = to_body(&ReleaseWorkspaceRequest {
+            node: ready.node_did,
+            operation_id: operation_id.clone(),
+            reason: options.reason.clone(),
+        })?;
+        let path = format!("{MEMBERS}/{}/release-workspace", options.member.to_hex());
+        let response = client.post_with_timeout(&path, &body, &key, WIPE_REQUEST_TIMEOUT)?;
+        let (answer, _raw): (WipeWorkspaceResponse, Json) = slot_answer(response)?;
+        check_slot_name(&answer.slot).map_err(|_| {
+            CliError::Refused(format!(
+                "the node answered for {}, which is not a slot name",
+                sanitize(&answer.slot)
+            ))
+        })?;
+        self.output().json(&json!({
+            "operation_id": operation_id.as_str(),
+            "did": options.member,
+            "slot": answer.slot,
+            "reason": options.reason,
+            "entries_removed": answer.entries_removed,
+        }))?;
+        self.output().line(&format!(
+            "released and wiped {}: {} entries removed; {}'s pod data is kept until `stratumd \
+             purge`",
+            sanitize(&answer.slot),
+            answer.entries_removed,
+            options.member
         ))?;
         Ok(exit::OK)
     }
@@ -368,6 +528,26 @@ impl Session {
     }
 }
 
+/// `text` as one shell word, in single quotes, so a retry line printed for
+/// a reason holding `$`, backticks or quotes can be pasted as it is.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The question `member release-workspace` asks before it deletes: whose
+/// files go, when the pod data may be purged, and that nothing brings them
+/// back.
+fn release_question(member: &DidNostr, purge_not_before: Option<UnixTime>) -> String {
+    let not_before = purge_not_before.map_or_else(
+        || "no purge time recorded".to_owned(),
+        |at| format!("purge not before unix time {at}"),
+    );
+    format!(
+        "This deletes {member}'s workspace files now ({not_before}). Pod data is kept until \
+         `stratumd purge`. This cannot be undone."
+    )
+}
+
 /// Checks the options of a wipe and gives its route.
 fn wipe_target(options: &WipeWorkspaceOptions) -> Result<WipeTarget, CliError> {
     if let Some(slot) = options.slot.as_deref() {
@@ -520,6 +700,27 @@ fn describe_slot(entry: &SlotEntry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_in_the_retry_line_is_one_shell_word() {
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("two words"), "'two words'");
+        assert_eq!(shell_quote("$HOME `id` \"q\""), "'$HOME `id` \"q\"'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn the_release_question_names_the_member_the_purge_time_and_what_is_kept() {
+        assert_eq!(
+            release_question(&member(), Some(UnixTime::from_secs(1_767_225_600))),
+            format!(
+                "This deletes {}'s workspace files now (purge not before unix time \
+                 1767225600). Pod data is kept until `stratumd purge`. This cannot be undone.",
+                member()
+            )
+        );
+        assert!(release_question(&member(), None).contains("no purge time recorded"));
+    }
 
     fn member() -> DidNostr {
         DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")

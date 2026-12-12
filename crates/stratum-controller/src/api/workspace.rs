@@ -4,12 +4,14 @@
 //! |---|---|
 //! | `GET /api/v1/workspace/slots` | every slot: state, owner, sizes, quarantine and the runner's last report |
 //! | `POST /api/v1/members/{pk}/wipe-workspace` | wipes the member's slot that waits for a wipe, or a quarantined slot that names the member |
+//! | `POST /api/v1/members/{pk}/release-workspace` | releases the slot of a removed or cancelled member before the grace ends, then wipes it: `reserved` or `assigned` → `wipe_pending` → `free`; pod data is not touched |
 //! | `POST /api/v1/workspace/slots/{slot}/wipe` | wipes a quarantined slot, whoever its marker names |
 //! | `POST /api/v1/workspace/slots/{slot}/reinstate` | returns a quarantined slot whose marker and filesystem match to `assigned` |
 //!
 //! The bodies are `stratum_node_core`'s `SlotListResponse`,
-//! `WipeWorkspaceRequest`, `WipeWorkspaceResponse`, `ReinstateSlotRequest`
-//! and `ReinstateSlotResponse`.
+//! `WipeWorkspaceRequest`, `ReleaseWorkspaceRequest`,
+//! `WipeWorkspaceResponse` (the answer to a release too),
+//! `ReinstateSlotRequest` and `ReinstateSlotResponse`.
 //!
 //! [`router`] is merged into the loopback router in `api/mod.rs`, ahead of
 //! its fallback and inside the loopback request policy, so every handler
@@ -58,9 +60,9 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde::Serialize;
 use stratum_node_core::{
-    DidNostr, ErrorCode, MarkerView, QuarantineView, ReinstateSlotRequest, ReinstateSlotResponse,
-    SlotEntry, SlotListResponse, SlotRunnerView, UnixTime, WipeBlockedEntry, WipeWorkspaceRequest,
-    WipeWorkspaceResponse,
+    release_reason_is_valid, DidNostr, ErrorCode, MarkerView, QuarantineView, ReinstateSlotRequest,
+    ReinstateSlotResponse, ReleaseWorkspaceRequest, SlotEntry, SlotListResponse, SlotRunnerView,
+    UnixTime, WipeBlockedEntry, WipeWorkspaceRequest, WipeWorkspaceResponse,
 };
 use stratum_store::{
     MarkerIdentity, Mutation, OwnerRecord, Quarantine, QuarantineSlot, SlotError, SlotState,
@@ -106,6 +108,13 @@ fn slot_error(err: SlotError) -> Refusal {
             _ => "the slot's state does not allow this",
         }),
         SlotError::OwnerMismatch => ApiError::conflict("the slot does not name this member"),
+        SlotError::MemberNotDeparted => ApiError::conflict(
+            "only a removed or cancelled member's workspace can be released; \
+             suspend and remove the member first",
+        ),
+        SlotError::InvalidReason => {
+            ApiError::bad_request("reason must be one to 200 characters with no control or invisible formatting character")
+        }
         SlotError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
         }
@@ -604,6 +613,75 @@ fn wipe_slot(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     wipe(app, &mutation, &slot, Aim::Quarantined { names: None })
 }
 
+// ----------------------------------------------------------------- release
+
+/// `POST /api/v1/members/{pk}/release-workspace`: the administrator's
+/// release of a `removed` or `cancelled` member's slot before the grace
+/// ends. In one store transaction the member's `reserved` or `assigned`
+/// slot becomes `wipe_pending` (`workspace.released`), and the ordinary
+/// wipe then runs in the same request, with its intent first and the
+/// runner's in-use refusal. Pod data, the member row and
+/// `purge_not_before` are untouched.
+///
+/// Nothing is stored under the operation ID by the release itself: the
+/// wipe stores its answer, so a crash between the two leaves a
+/// `wipe_pending` slot that this request sent again, or the member's
+/// `wipe-workspace`, finishes. A finished operation sent again gets the
+/// wipe's stored answer.
+///
+/// Lock order is the wipe's: the owner's lock, then the slot lock, then the
+/// store. Both locks are released before the wipe, which takes its own.
+fn release_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
+    let pk = member_in_path(ctx, "/release-workspace")?;
+    let (mutation, request) = match admin_post::<ReleaseWorkspaceRequest>(app, ctx, now, |r| {
+        (r.node, r.operation_id.clone())
+    })? {
+        Ok(parts) => parts,
+        Err(stored) => return Ok(from_stored(stored)),
+    };
+    if request
+        .reason
+        .as_deref()
+        .is_some_and(|reason| !release_reason_is_valid(reason))
+    {
+        return Err(slot_error(SlotError::InvalidReason));
+    }
+    // Nothing is changed on a node that cannot then wipe.
+    if app.runner().is_none() {
+        return Err(Refusal::runner_unavailable(
+            "this node has no runner; nothing was changed",
+        ));
+    }
+    let released = {
+        let _owner = app.owners().blocking_lock(pk);
+        let _slot = app.slot_lock().blocking_lock();
+        let mut core = app.core();
+        core.store
+            .release_workspace(&mutation, pk, request.reason.as_deref())
+    };
+    let rows = match released {
+        Ok(rows) => rows,
+        // A finished operation sent again after the member was admitted
+        // again still gets its stored answer.
+        Err(SlotError::MemberNotDeparted) => {
+            return match replay_without_slot(app, &mutation, pk)? {
+                Some(stored) => Ok(from_stored(stored)),
+                None => Err(slot_error(SlotError::MemberNotDeparted)),
+            };
+        }
+        Err(SlotError::OwnerMismatch) => return Err(ApiError::not_found().into()),
+        Err(other) => return Err(slot_error(other)),
+    };
+    let Some(row) = rows.first() else {
+        return match replay_without_slot(app, &mutation, pk)? {
+            Some(stored) => Ok(from_stored(stored)),
+            None => Err(ApiError::conflict("the member holds no workspace slot to release").into()),
+        };
+    };
+    tracing::info!(slot = row.slot(), "workspace slot released");
+    wipe(app, &mutation, row.slot(), Aim::Pending { owner: pk })
+}
+
 // --------------------------------------------------------------- reinstate
 
 /// `POST /api/v1/workspace/slots/{slot}/reinstate`: a quarantined slot on
@@ -728,6 +806,10 @@ async fn wipe_member_route(State(app): State<App>, Extension(ctx): Ctx) -> Respo
     serve(app, ctx, wipe_member).await
 }
 
+async fn release_member_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    serve(app, ctx, release_member).await
+}
+
 async fn wipe_slot_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     serve(app, ctx, wipe_slot).await
 }
@@ -744,6 +826,10 @@ pub(super) fn router() -> Router<App> {
         .route(
             "/api/v1/members/{pk}/wipe-workspace",
             post(wipe_member_route),
+        )
+        .route(
+            "/api/v1/members/{pk}/release-workspace",
+            post(release_member_route),
         )
         .route("/api/v1/workspace/slots/{slot}/wipe", post(wipe_slot_route))
         .route(
