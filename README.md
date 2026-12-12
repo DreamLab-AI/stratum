@@ -100,7 +100,7 @@ Stratum is alpha software. Every part passes its automated tests; the table says
 | External egress for jobs, the server-name check | Run on one rootless host, with an upgrade in place; DNS rebinding only against a local resolver | [alpha.18](docs/evidence/step-4f/alpha18-host-run.md), [alpha.19](docs/evidence/step-4f/alpha19-host-run.md) |
 | LAN egress class | Not run | |
 | Time zones for schedules | Not run: the host case is armed for the clock changes of March and April 2027 | [alpha.19](docs/evidence/step-4f/alpha19-host-run.md) |
-| Workspace profile, MCP hub, floor file, decline recorder, tabs, skills added at run time | Run in part, with no harness in the image; a real decline end to end has not been run | [hub](docs/evidence/step-4b/hub-host-run.md), [alpha.10](docs/evidence/step-4b/alpha10-host-run.md), [alpha.17](docs/evidence/step-4b/alpha17-host-run.md) |
+| Workspace profile, MCP hub, floor file, decline recorder, tabs, skills added at run time | Run in part; no harness has been seen listing its servers, and a real decline end to end has not been run | [hub](docs/evidence/step-4b/hub-host-run.md), [alpha.10](docs/evidence/step-4b/alpha10-host-run.md), [alpha.17](docs/evidence/step-4b/alpha17-host-run.md) |
 | Member memory server, workspace egress proxy | Run | [alpha.17](docs/evidence/step-4c/alpha17-host-run.md) |
 | Model gateway | Run only against a stand-in model, with no harness; no request has reached a model provider | [alpha.17](docs/evidence/step-4c/alpha17-host-run.md), [alpha.18](docs/evidence/step-4f/alpha18-host-run.md) |
 | Multi-repo workspaces | Run on an overlay image, not the release image; the harness and network halves not run | [alpha.19](docs/evidence/multi-repo-workspaces/alpha19-host-run.md) |
@@ -109,7 +109,7 @@ Stratum is alpha software. Every part passes its automated tests; the table says
 | Browser origins, stewards, project mounts, the JSON-LD profile card | Not run | |
 | Signed RVF exports | Not run on a node | |
 
-No run on a host with rootful Docker is recorded, and the runs used test members. No node has yet been run from the `0.1.0-alpha.20` images: their mount points at mode `0700` were checked by building two of the images, and the clean stop on `SIGTERM` by tests only.
+No run on a host with rootful Docker is recorded, and the runs used test members. No node has yet been run from the `0.1.0-alpha.20` images: their mount points at mode `0700` were checked by building two images from the fixed `Dockerfile` before the tag, and the clean stop on `SIGTERM` by tests only.
 
 The [roadmap](docs/design/roadmap.md) gives the state of every feature, the [contracts](docs/expectations/) say what each must do, and the [evidence](docs/evidence/) holds the host-run records.
 
