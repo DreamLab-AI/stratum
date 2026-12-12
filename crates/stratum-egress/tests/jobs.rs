@@ -1795,11 +1795,27 @@ async fn sj171_host_address_in_range_is_refused() {
     let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
     assert_eq!(status, 403);
     assert_eq!(reason_count(&rig, 1, "address_class"), 1);
-    // The IPv6 host address.
+    // The IPv6 host address, as an answer for a name.
     rig.name("nas.home.example", &["fd12:3456::7"]);
     let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
     assert_eq!(status, 403);
     assert_eq!(reason_count(&rig, 1, "lan_host_address"), 4);
+    // The IPv6 host address dialled as a literal.
+    let mut client = begin_connect(&rig, 1, "[fd12:3456::7]:80").await;
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    assert!(String::from_utf8_lossy(&answer).contains("lan_host_address"));
+    assert_eq!(reason_count(&rig, 1, "lan_host_address"), 5);
+    // The IPv6 host address among others in an answer.
+    for answer in [
+        vec!["fd12:3456::8", "fd12:3456::7"],
+        vec!["fd12:3456::7", "fd12:3456::8"],
+    ] {
+        rig.name("nas.home.example", &answer);
+        let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
+        assert_eq!(status, 403, "{answer:?}");
+    }
+    assert_eq!(reason_count(&rig, 1, "lan_host_address"), 7);
     // Only the neighbour was ever dialled.
     assert_eq!(rig.events.count("connect"), 1);
 }
@@ -1912,6 +1928,20 @@ async fn sj175_external_name_resolving_to_a_host_address_is_refused() {
         assert_eq!(status, 403, "{answer:?}");
     }
     assert_eq!(reason_count(&rig, 1, "host_address"), 3);
+    assert_eq!(rig.events.count("connect"), 0, "nothing was dialled");
+    // The IPv4-mapped form of a host address does not slip past the list
+    // (which is matched on the form given): the whole answer is refused as
+    // an address no class may reach, alone or among a good address.
+    for answer in [
+        vec!["::ffff:93.184.216.35"],
+        vec![PUBLIC, "::ffff:93.184.216.35"],
+        vec!["::ffff:93.184.216.35", PUBLIC],
+    ] {
+        rig.name("api.example.org", &answer);
+        let (status, _) = connect(&rig, 1, "api.example.org:443").await;
+        assert_eq!(status, 403, "{answer:?}");
+    }
+    assert_eq!(reason_count(&rig, 1, "address_class"), 3);
     assert_eq!(rig.events.count("connect"), 0, "nothing was dialled");
     rig.name("api.example.org", &[PUBLIC]);
     let (status, _) = connect(&rig, 1, "api.example.org:443").await;
