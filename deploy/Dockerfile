@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Stratum images, Step 3b-2 / Step 4. Eleven runtime targets from one file:
+# Stratum images, Step 3b-2 / Step 4. Twelve runtime targets from one file:
 #
 #   node       stratumd, stratum-signer (for keymove) and the stratum client
 #   signer     stratum-signer alone
