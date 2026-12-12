@@ -579,14 +579,24 @@ fn validate_server(raw: RawServer) -> Result<Server, ConfigError> {
     })
 }
 
-/// The `idle_timeout_secs` setting: positive, and for `per_connection` only.
+/// How long a `per_connection` session may carry no traffic when the server
+/// sets no `idle_timeout_secs`. One socket is shared by every member's
+/// workspace and the number of sessions is capped, so a session that is held
+/// open and silent would lock the others out.
+const DEFAULT_IDLE_SECS: u64 = 900;
+
+/// The `idle_timeout_secs` setting: positive, and for `per_connection` only,
+/// which has [`DEFAULT_IDLE_SECS`] when it is not set.
 fn idle_timeout(
     name: &str,
     secs: Option<u64>,
     kind: ServerKind,
 ) -> Result<Option<Duration>, ConfigError> {
     match (secs, kind) {
-        (None, _) => Ok(None),
+        (None, ServerKind::Resident) => Ok(None),
+        (None, ServerKind::PerConnection { .. }) => {
+            Ok(Some(Duration::from_secs(DEFAULT_IDLE_SECS)))
+        }
         (Some(0), _) => Err(invalid(format!(
             "server {name}: idle_timeout_secs must be at least 1"
         ))),
@@ -939,7 +949,21 @@ mod tests {
         let server = &config.servers()[0];
         assert_eq!(server.stderr, StderrMode::Count);
         assert_eq!((&server.user, &server.group), (&None, &None));
-        assert_eq!(server.idle_timeout, None);
+        assert_eq!(server.idle_timeout, None, "a resident server has none");
+    }
+
+    /// A `per_connection` server with no `idle_timeout_secs` has a default,
+    /// not no limit: its socket is shared and its sessions are capped.
+    #[test]
+    fn a_per_connection_server_has_a_default_idle_timeout() {
+        let config = Config::parse(&base(
+            "[[server]]\nname = \"a\"\nkind = \"per_connection\"\ncommand = \"/bin/sh\"\n",
+        ))
+        .expect("valid");
+        assert_eq!(
+            config.servers()[0].idle_timeout,
+            Some(Duration::from_secs(900))
+        );
     }
 
     #[test]
