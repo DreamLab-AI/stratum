@@ -7,5 +7,5 @@ pub mod tls;
 mod ws_io;
 
 pub use client::{publish_event, subscribe_wraps, PublishOutcome, RelayEndpoint, RelayError};
-pub use relay::{RelayHandle, RelayServer};
+pub use relay::{RelayHandle, RelayLimits, RelayServer};
 pub use tls::{client_config, server_config, HandshakeInfo, TlsError};
