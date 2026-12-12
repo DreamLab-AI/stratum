@@ -95,6 +95,46 @@ event = "UserPromptSubmit"
 command = "/usr/local/bin/stratum-floor hook UserPromptSubmit"
 timeout = 10
 
+# Model gateway, for OpenCode only (owner decision of 12 December 2026,
+# docs/design/roadmap.md Step 4c; contract docs/expectations/step-4c-gateway.md).
+# When the member's own gateway socket is mounted, OpenCode gets a provider
+# that calls it and uses that provider by default. Claude Code, Codex and
+# Antigravity are not touched here: they keep their own provider logins
+# (decision D09's direct subscription route). With no socket the feature is
+# left out whole and OpenCode is unchanged.
+#
+# The attach script bridges the socket to http://127.0.0.1:8119 before the
+# projector runs. No key is held here: the gateway ignores whatever a harness
+# sends as one, so the placeholder below is not a secret.
+#
+# THE MODEL NAME IS A CONVENTION: the operator's gateway configuration must
+# offer a model named `default` on a route of the OpenAI API style (a route's
+# `models` entry, or a `{ name = "default", upstream = "..." }` alias), and
+# grant that route to each member who should use it. The gateway allows one
+# `default` per API style for the whole node, so every member's `default` is
+# the same route. A member not granted it, or whose route needs a consent not
+# yet recorded, gets 404 from OpenCode until they set their own `model` in
+# OpenCode's configuration (which the projector never overwrites) and list
+# that model under a provider of their own. The provider id is
+# `stratum-gateway`, not `stratum`, so it does not collide with the example
+# profile's or a member's own. The name cannot come from the node's configuration, because a
+# setting's value is not expanded from the environment. A route's
+# `max_output_tokens` must be at least OpenCode's own default request of
+# 32000, or the gateway refuses the request (the gateway's default is 32768).
+[[feature]]
+name = "model-gateway-opencode"
+requires = ["socket:/run/gateway/gateway.sock"]
+
+[[feature.setting]]
+harness = "opencode"
+key = "provider.stratum-gateway"
+value = { npm = "@ai-sdk/openai-compatible", name = "Stratum gateway", options = { baseURL = "http://127.0.0.1:8119/v1", apiKey = "held-by-the-gateway" }, models = { default = { name = "default" } } }
+
+[[feature.setting]]
+harness = "opencode"
+key = "model"
+value = "stratum-gateway/default"
+
 # Multi-repo workspaces with meta (https://github.com/gitkb/meta, MIT): one
 # `.meta.yaml` lists a workspace's repositories, and its MCP server answers
 # for all of them at once. Opt-in: the feature is applied only in an image

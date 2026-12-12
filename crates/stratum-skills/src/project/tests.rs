@@ -2064,3 +2064,121 @@ fn mr10_the_meta_skill_catalogue_fragment_parses_and_takes_no_reviewed_name() {
         reviewed.len() + fragment.len()
     );
 }
+
+/// Step 4c decision (12 December 2026): with the member's gateway socket
+/// mounted the shipped profile points `OpenCode`, and only `OpenCode`, at the
+/// gateway; without it nothing changes; the owner's own `model` stays.
+#[test]
+fn gateway_the_shipped_profile_points_opencode_and_only_opencode_at_the_gateway() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    const SOCKET: &str = "socket:/run/gateway/gateway.sock";
+    const OPENCODE: &str = ".config/opencode/opencode.json";
+    let status = |out: &Outcome| {
+        out.report
+            .features
+            .iter()
+            .find(|f| f.name == "model-gateway-opencode")
+            .map(|f| (f.status, f.reasons.clone()))
+            .expect("the feature is in the report")
+    };
+
+    // No socket: left out whole, with a reason, and no file differs from a
+    // run of a profile that never had the feature.
+    let without = {
+        let mut doc: toml_edit::DocumentMut = SHIPPED.parse().expect("the shipped profile");
+        let features = doc["feature"]
+            .as_array_of_tables_mut()
+            .expect("an array of features");
+        let before = features.len();
+        features.retain(|f| f["name"].as_str() != Some("model-gateway-opencode"));
+        assert_eq!(features.len(), before - 1, "one feature has that name");
+        doc.to_string()
+    };
+    let down = Fx::seeded();
+    let out = down.run(Some(SHIPPED), &[]);
+    let (state, reasons) = status(&out);
+    assert_ne!(state, Status::Applied);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("/run/gateway/gateway.sock")),
+        "{reasons:?}"
+    );
+    let never = Fx::seeded();
+    never.run(Some(&without), &[]);
+    // The ledger records the profile's own hash, which differs; every harness
+    // file is the same.
+    for ((rel, got), (_, want)) in down.snapshot().iter().zip(never.snapshot()) {
+        if rel != "ledger.json" {
+            assert_eq!(got, &want, "{rel} is inert without the socket");
+        }
+    }
+
+    // Socket present: OpenCode has the provider and uses it; the other three
+    // harnesses' files are byte for byte what they are without it.
+    let up = Fx::seeded();
+    let out = up.run(Some(SHIPPED), &[SOCKET]);
+    assert!(
+        out.report.clashes.is_empty() && out.report.refused.is_empty(),
+        "{:?}",
+        out.report
+    );
+    assert_eq!(status(&out).0, Status::Applied);
+    let config = up.json(OPENCODE);
+    assert_eq!(config["model"], "stratum-gateway/default");
+    let provider = &config["provider"]["stratum-gateway"];
+    assert_eq!(provider["npm"], "@ai-sdk/openai-compatible");
+    assert_eq!(provider["options"]["baseURL"], "http://127.0.0.1:8119/v1");
+    assert_eq!(provider["models"]["default"]["name"], "default");
+    assert_eq!(config["autoupdate"], true, "the owner's keys stay");
+    assert_eq!(
+        config["mcp"]["servers"]["mine"]["command"][0], "theirs",
+        "the owner's server stays"
+    );
+    // Nothing secret: the only key-like value is the placeholder.
+    assert_eq!(provider["options"]["apiKey"], "held-by-the-gateway");
+    let others = [
+        ".claude.json",
+        ".mcp.json",
+        ".claude/settings.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".claude/CLAUDE.md",
+        ".codex/AGENTS.md",
+    ];
+    for rel in others {
+        assert_eq!(up.read(rel), never.read(rel), "{rel} is not touched");
+        assert!(!up.read(rel).contains("8119"), "{rel} names no gateway");
+    }
+    let ledger = up.json("ledger.json").to_string();
+    assert!(ledger.contains("model-gateway-opencode"), "{ledger}");
+
+    // The owner's own default model is kept, and the refusal is reported.
+    let owner = Fx::seeded();
+    owner.put(OPENCODE, r#"{"model":"mine/theirs","mcp":{"servers":{}}}"#);
+    let out = owner.run(Some(SHIPPED), &[SOCKET]);
+    let config = owner.json(OPENCODE);
+    assert_eq!(config["model"], "mine/theirs");
+    assert!(
+        out.report.refused.iter().any(|r| r.what == "setting model"),
+        "{:?}",
+        out.report
+    );
+
+    // Taking the feature away again removes exactly what it wrote.
+    up.run(Some(&without), &[SOCKET]);
+    assert!(up.json(OPENCODE).get("provider").is_none());
+    assert!(up.json(OPENCODE).get("model").is_none());
+    for ((rel, got), (_, want)) in up.snapshot().iter().zip(never.snapshot()) {
+        if rel != "ledger.json" {
+            let json = Path::new(rel).extension().is_some_and(|e| e == "json");
+            if json {
+                let got: Value = serde_json::from_str(got).expect("json");
+                let want: Value = serde_json::from_str(&want).expect("json");
+                assert_eq!(got, want, "{rel} after the feature is removed");
+            } else {
+                assert_eq!(got, &want, "{rel} after the feature is removed");
+            }
+        }
+    }
+}

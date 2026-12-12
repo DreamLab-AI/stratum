@@ -1,7 +1,9 @@
 # Example profile features that point a harness at the node's model gateway,
-# read by `stratum-skills project --profile`. Not part of the shipped
-# workhorse profile: a harness sent to the gateway stops using its direct
-# subscription route, which is a choice for the member and the operator.
+# read by `stratum-skills project --profile`. The OpenCode feature below is
+# also in the shipped workhorse profile (decision of 12 December 2026); the
+# Claude Code feature is not: a harness sent to the gateway stops using its
+# direct subscription route, which is a choice for the member and the
+# operator.
 #
 # The gateway's socket is the member's own (/run/gateway/gateway.sock); the
 # attach script bridges it to http://127.0.0.1:8119. No key is needed or
@@ -9,8 +11,12 @@
 # so the placeholders below are not secrets. The model names must be ones
 # the gateway's configuration offers this member (GET /v1/models lists them).
 #
-# These settings have been checked against the profile schema only. No
-# harness has yet been run against the gateway.
+# These settings have been checked against the profile schema. OpenCode has
+# been run through the gateway with a configuration written by hand (contract
+# case G35); Claude Code has not been run against it.
+#
+# The OpenCode feature here has the same name as the one in the shipped
+# profile, so do not add both to one profile.
 #
 # Check it:  stratum-skills profile check --profile profile.gateway.example.toml
 schema = "stratum-profile/1"
