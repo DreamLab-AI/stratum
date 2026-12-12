@@ -55,7 +55,10 @@ const MAX_TICKETS_PER_OWNER: usize = 4;
 /// How long a used NIP-98 event ID is remembered: twice the signing window.
 const REPLAY_RETENTION_SECS: u64 = 120;
 /// Maximum event IDs remembered at once; above it, new requests get 429.
-const MAX_REPLAY_IDS: usize = 4096;
+/// It exceeds what the gate's node-wide tenant allowance can admit over
+/// [`REPLAY_RETENTION_SECS`] (7,320), so the gate's own limits can never
+/// fill the set and lock every member out.
+const MAX_REPLAY_IDS: usize = 8192;
 /// Timeout for connecting to `runner.sock` and reading its `101` upgrade head.
 const RUNNER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum size of the runner's HTTP/1.1 `101` response head.
@@ -1121,6 +1124,17 @@ mod tests {
         // the event on its own, so the entry is pruned.
         let after = UnixTime::from_secs(1000 + REPLAY_RETENTION_SECS + 1);
         assert_eq!(set.admit(event(1), after), Admit::Fresh);
+    }
+
+    #[test]
+    fn the_replay_set_holds_all_the_gate_can_admit_in_the_retention_window() {
+        let limits = stratum_gate::TENANT_RATE_LIMITS;
+        let admitted =
+            u64::from(limits.node_rate) * REPLAY_RETENTION_SECS + u64::from(limits.node_burst);
+        assert!(
+            u64::try_from(MAX_REPLAY_IDS).expect("fits") >= admitted,
+            "{MAX_REPLAY_IDS} ids cannot hold the {admitted} the gate admits in {REPLAY_RETENTION_SECS} s"
+        );
     }
 
     #[test]

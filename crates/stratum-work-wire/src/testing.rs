@@ -210,6 +210,7 @@ struct RunnerState {
     unreachable: bool,
     stops_fail: bool,
     owner_stops_fail: bool,
+    keep_workspaces_once: bool,
     workspaces: Vec<WorkspaceEntry>,
     pty_flood: usize,
     pty_eofs: usize,
@@ -293,6 +294,7 @@ impl ScriptedRunner {
             unreachable: false,
             stops_fail: false,
             owner_stops_fail: false,
+            keep_workspaces_once: false,
             workspaces: Vec::new(),
             pty_flood: 0,
             pty_eofs: 0,
@@ -482,6 +484,13 @@ impl ScriptedRunner {
     /// Makes owner stops work again after [`ScriptedRunner::fail_owner_stops`].
     pub fn allow_owner_stops(&self) {
         lock(&self.state).owner_stops_fail = false;
+    }
+
+    /// Makes the next owner stop succeed but leave the owner's workspace
+    /// workers running, as a stop that returned before the daemon had
+    /// stopped them would. Later owner stops stop them as usual.
+    pub fn keep_workspaces_through_next_owner_stop(&self) {
+        lock(&self.state).keep_workspaces_once = true;
     }
 
     /// Makes each later `GET /v1/workspaces/attach` stream send about
@@ -1132,7 +1141,9 @@ fn stop_owner(pk: &str, state: &Mutex<RunnerState>) -> Answer {
             None,
         );
     }
-    s.workspaces.retain(|w| w.owner != owner);
+    if !std::mem::take(&mut s.keep_workspaces_once) {
+        s.workspaces.retain(|w| w.owner != owner);
+    }
     let mut remaining = Vec::new();
     for model in s.containers.values_mut() {
         if model.entry.owner == owner {
