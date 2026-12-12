@@ -124,7 +124,7 @@ user = "stratum-rvf"
 max_connections = 4
 ```
 
-The hub gives the workspace `<socket_dir>/rvf.sock`; the sidecar's socket stays on the host. This entry has **not been run end to end**: only the sidecar's own socket has been tested. The hub's [configuration reference](crates/stratum-hub.md#configuration) is authoritative.
+The hub gives the workspace `<socket_dir>/rvf.sock`; the sidecar's socket stays on the host. A host run at alpha.20 ([record](evidence/step-4f/alpha20-host-run-2.md#alpha20-run2-cases)) ran a `per_connection` entry of this shape end to end: the hub exposed the sidecar's socket, a workspace listed the two tools, verified an export and was refused a path outside the export root, and removing the entry restored the hub's other servers. **That run used a small relay script in place of `socat`, so the `socat` line above has not been run.** The hub's [configuration reference](crates/stratum-hub.md#configuration) is authoritative.
 
 ## Limits
 

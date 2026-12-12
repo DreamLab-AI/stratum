@@ -1,0 +1,42 @@
+# `0.1.0-alpha.20` host run 2: the RVF hub entry and the Step 4b cases that were left (12 December 2026)
+
+One run on 12 December 2026, UTC, by one person with scripts written for the day, on two nodes at `0.1.0-alpha.20`: the **main node** (the rootless host of the [acceptance run](alpha20-host-run.md#alpha20-acceptance)) and the **forum node** (the one in the [forum-tier run](alpha20-forum-tier-run.md)). It took the cases those records left open: the RVF sidecar's hub entry and a read from a workspace, the Step 4b cases that need a harness, and the release of a removed member's workspace slot. It read the forum node and changed nothing there. On the main node it made one `stratum attach` as the node's administrator, one hub restart to add an entry and one to remove it. The records behind the host-status lines in the [roadmap](../../design/roadmap.md) and the [RVF guide](../../rvf-exports.md) are this file, the [acceptance run](alpha20-host-run.md) and the [forum-tier run](alpha20-forum-tier-run.md).
+
+The values below are counts, modes, status codes and refusal reasons. The record leaves out host names, addresses, user names, numeric user IDs, host paths, member keys, container and image identifiers and every hash. No secret was printed. The run did not log in and did not touch a credential.
+
+<a id="alpha20-run2-cases"></a>
+## The cases
+
+| Case | Verdict | What the run showed, and what a PARTIAL or NOT RUN lacks |
+|---|---|---|
+| RVF-hub-entry | PASS | A `per_connection` entry for the RVF sidecar was added to the hub's configuration. The candidate passed `stratum-hub --check`, and after one hub restart the hub listed ten servers (it had listed nine), with the sidecar's socket in the hub's socket directory, mode 600 and owned by the user the hub runs its servers as. The eight resident servers answered `initialize` over HTTP and the shared-memory server answered on its own socket, both before the entry and with it. **The entry that ran is not the one in the [guide](../../rvf-exports.md#registering-it-with-the-hub-an-operators-step-not-done-here):** its command was a small relay script that passes standard input and output to the sidecar's socket, in place of `socat`. The guide's `socat` line was not run. |
+| RVF-workspace-read | PASS | From the workspace worker of the node's second slot (its own user, not the operator's), the sidecar's socket was visible. `initialize` answered with the server name `stratum-rvf`; `tools/list` returned `rvf_pack` and `rvf_verify`; `rvf_verify` of an export packed on the host returned success; and `rvf_verify` of a path outside the export root (`../etc/passwd`) was refused with exit code 64 and the reason `rvf_path_refused`. **The control for a socket that does not exist printed nothing**, so it is not evidence either way; the path refusal is the negative control. The export held three records and the signing key was used once and discarded. |
+| Hub restored, the same nine servers answer | PASS | The original configuration was put back byte for byte (the checksum of the restored file equalled the one taken before) and the hub restarted. It listed nine servers, the sidecar's socket was gone, the socket directory held the same set as before, and the same eight resident servers and the shared-memory server answered. Exactly two hub restarts were made; each `systemctl restart` returned in 0.1 s and the hub answered within about 3 s. The sidecar's directory and the build tree were deleted at the end. |
+| F3, mount half | PASS | In the second slot's workspace the floor file and `/etc/claude-code/CLAUDE.md` were the same bytes, a write to the second was refused with `Permission denied`, and the mount options included `ro`. Shown before at alpha.10, alpha.17 and alpha.20; this is the fourth sight of it. |
+| F3, harness half (session and subagent) | NOT RUN | No model answered. The first attempt, made through `docker exec`, failed with `Can't reach the API server` because the exec carried no proxy environment (see [finding 2](#alpha20-run2-findings)). The second copied the session's proxy variables and certificate path and reached the API host (HTTP 404 on a request that makes no model call), but the harness answered `OAuth session expired and could not be refreshed` for all three prompts. The workspace's harness login had expired. The run did not log in. |
+| D15 (a real decline, recorded and shown at the next prompt) | NOT RUN | It needs a model turn that answers. None did, so no decline was made: the member's memory store held 0 entries before and after, the floor spool was empty and `stratum-floor list` and `flush` found nothing. One observation only: in `claude -p` the `UserPromptSubmit` hook ran and exited 0 with no output, which is what it should do with no records. |
+| S12, harness half (the harness lists the skill) | NOT RUN | The image lacks the meta feature: `meta` and `meta-mcp` were absent in the workspace, so the link profile cannot be projected there. No model turn was spent. |
+| Release a removed member's slot by shortening the grace | NOT RUN | The route cannot work: the purge date is fixed when the member is removed, from the grace configured at that moment, and a later change to `membership.removal_grace_days` does not move it. See [finding 1](#alpha20-run2-findings). The forum node's removed member's slot was not wiped and nothing there was changed. |
+
+**Counts:** PASS: RVF-hub-entry (with a relay script in place of `socat`), RVF-workspace-read (weak control), hub restored, F3 mount half. NOT RUN: F3 harness half, D15, S12 harness half, the slot release.
+
+<a id="alpha20-run2-findings"></a>
+## Findings
+
+1. **The purge date is fixed at removal.** `remove_member` computes `purge_not_before` once, from the grace the request carries (`crates/stratum-store/src/lifecycle.rs:769`), and the controller fills that grace from the configuration as it stands at the time of the request (`crates/stratum-controller/src/api/lifecycle.rs:235`; the doc comment at line 218 says the same: "fixed from the grace configured now"). Lowering `removal_grace_days` afterwards changes the date for later removals only. A removed member's slot therefore cannot be released earlier by configuration, which matters for a throwaway or never-used member on a node with few slots. On the forum node the slot held by a removed member cannot be wiped before the date fixed at its removal, which is 30 days after it. Issue #48 tracks the gap; the fix was not made here.
+2. **`docker exec` into a workspace carries no proxy environment.** The model API is reachable from a workspace only through the egress proxy that the attach session's environment names. A non-interactive harness run through `docker exec` must copy those variables and the certificate path from the session, or it fails with a DNS error before it reaches the API.
+3. **The second slot's harness login needs its owner.** F3's harness half and D15 cannot run until the owner logs in again there. A later run should check the login first and spend no turn if it has expired.
+
+<a id="alpha20-run2-state"></a>
+## What was left
+
+- **Main node:** ready, the public configuration hash and revision unchanged, the hub's configuration byte-equal to its state before the run, nine servers answering, and a root-only copy of the original configuration left beside it. The run's attach replaced the second slot's exited worker with a new container, which was then stopped (it exited 0 on `TERM`); the first slot's worker was not touched and is still running. The attach re-projected the harness files in the second slot, as every attach does. No decline record, no floor directory and no memory entry were made.
+- **Forum node:** ready, configuration hash and revision unchanged, the removed member's slot still assigned, the other slot free, the two real invitations still `issued`, the public origin answering 200.
+
+<a id="alpha20-run2-limits"></a>
+## Limits
+
+- The run was made once, by one person, on one host.
+- The relay script in the RVF hub entry was written for the run. It stood in for `socat`, so the claim is that the hub's `per_connection` entry exposes a sidecar socket to a workspace, not that the guide's `socat` command works.
+- The sidecar was built on the host from the repository's `sidecars/stratum-rvf` workspace and deleted afterwards. It is still in no image.
+- F3's harness half, D15 and S12's harness half have no verdict beyond NOT RUN, so the Step 4b box stays open.
