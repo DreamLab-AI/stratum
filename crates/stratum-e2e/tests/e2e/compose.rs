@@ -2706,8 +2706,8 @@ fn e3b_29_check_refuses_a_build_line_with_a_feature() {
         );
     }
     let changed = dockerfile.replacen(
-        "cargo auditable install stratum-node-cli",
-        "cargo auditable install --all-features stratum-node-cli",
+        "cargo auditable install --locked --path",
+        "cargo auditable install --all-features --locked --path",
         1,
     );
     assert_eq!(cargo_feature_flags(&changed).len(), 1);

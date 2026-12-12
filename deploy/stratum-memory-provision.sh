@@ -47,9 +47,19 @@ if ! docker exec "$PG_CONTAINER" psql -U stratum_admin -d postgres -tAc "SELECT 
     -c "CREATE DATABASE \"${DB}\" OWNER \"${ROLE}\";"
 fi
 
+# The isolation: nothing but the tenant's role may connect to its database. A
+# failure here stops the script (set -e) and is never masked: PostgreSQL grants
+# CONNECT and TEMP on a new database to PUBLIC, so a REVOKE that did not run
+# leaves the database open to every other role on the server.
 docker exec "$PG_CONTAINER" psql -U stratum_admin -d "${DB}" -v ON_ERROR_STOP=1 \
   -c "REVOKE ALL ON DATABASE \"${DB}\" FROM PUBLIC;" \
-  -c "GRANT ALL ON DATABASE \"${DB}\" TO \"${ROLE}\";" \
-  -c "CREATE EXTENSION IF NOT EXISTS ruvector;" || true
+  -c "GRANT ALL ON DATABASE \"${DB}\" TO \"${ROLE}\";"
+
+# The extension is a separate call: an image without `ruvector` is tolerated
+# (the database is still isolated), but said so on stderr rather than hidden.
+if ! docker exec "$PG_CONTAINER" psql -U stratum_admin -d "${DB}" -v ON_ERROR_STOP=1 \
+  -c "CREATE EXTENSION IF NOT EXISTS ruvector;"; then
+  echo "warning: CREATE EXTENSION ruvector failed in ${DB}; the database is provisioned without it" >&2
+fi
 
 echo "provisioned db=${DB} role=${ROLE} pw_file=${PW_FILE}"

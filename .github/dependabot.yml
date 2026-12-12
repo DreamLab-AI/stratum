@@ -1,0 +1,13 @@
+# Keeps the full-commit-SHA pins in .github/workflows current: each update names
+# the new commit and its version tag in the comment beside it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # dtolnay/rust-toolchain is pinned to the commit of a toolchain-named branch
+    # (1.99.1, 1.89): that branch name is what selects the Rust version, so a
+    # proposed `master` commit would silently change it.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain

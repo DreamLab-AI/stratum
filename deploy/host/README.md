@@ -591,12 +591,23 @@ file's `STRATUM_WORKSPACE_EGRESS_SOCKET` must be that path.
   from this script (first line differs); it replaces an older copy of its own.
   `--dry-run` prints what it would do.
 - `stratum-instance <instance> egress check` prints `PASS` or `FAIL` for the
-  socket path, the installed unit (same content as the release's), and that the
-  service is enabled and running, and exits 1 on any `FAIL`.
+  socket path, the installed unit (same content as the release's), the
+  `stratum-egress` user, that the service is enabled and running, and that the
+  running process belongs to that user (a unit copied by hand and reloaded
+  without a restart still runs as the old account), and exits 1 on any `FAIL`.
+  If a group named `stratum-egress` already exists without the user, `egress
+  install` makes the user in that group (`useradd -g`).
 
-The unit runs as the fixed user `nobody`, not `DynamicUser`: a dynamic user's
-state directory sits under the root-only `/var/lib/private`, so the tenant
-daemon could not reach the socket to mount it. The socket is kept out of `/run`
+The unit runs as the fixed system user `stratum-egress`, not as the shared
+`nobody` account and not as a `DynamicUser`: a dynamic user's state directory
+sits under the root-only `/var/lib/private`, so the tenant daemon could not
+reach the socket to mount it. `egress install` makes the user when it is
+missing (`useradd --system --user-group --no-create-home`, shell `nologin`),
+uses an existing one as it is, and refuses one that is uid 0; every instance on
+the host shares it. `egress check` fails while the user does not exist. On an
+install that ran as `nobody`, run `egress install` again after the upgrade: it
+replaces the unit and restarts the service, and systemd gives the state
+directory to the new user at that start. The socket is kept out of `/run`
 and `/etc`, where a rootless daemon has private copies. The proxy's built-in
 allowlist applies unless `/etc/stratum/egress-<instance>.env` names more:
 
@@ -726,16 +737,56 @@ the first node's host records alone:
   the state directory always come from the same instance file. So run every
   `undo` for an instance through the wrapper.
 
+## The tenant user's home: nothing is written or read as root
+
+The tenant daemon user owns its home, and after a container escape it is not
+trusted. `prepare` therefore makes `~/bin` with `mkdir` run as that user (a root
+`install -d` follows a final symlink and gives its target to the tenant user),
+and hashes or reads any file in that home (`~/bin/*`, the cgroup-slice drop-in)
+through the tenant user, with absolute tool paths, a 60 s timeout on a hash and,
+for text, a 4 KiB read under a 10 s timeout. A swapped FIFO or a symlink to an endless file then
+stalls or fills a process of the tenant's own, not the operator's root shell.
+Undo already removed these paths as the tenant user.
+
+`undo --with-bridges` compares each container's mount source with the bridge
+path both as written and with every symlink resolved (`realpath -m`), so a
+container that mounts a bridge through a symlinked parent or a symlink to it
+blocks the removal like one that names it directly.
+
+## Unit hardening
+
+What each service needs, and so what its unit keeps. A line is here only
+because the service's own code or `ExecStart` shows it is safe.
+
+| Unit | Added | Why it is safe |
+|---|---|---|
+| `stratum-sidecar-relay.service` | `CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_CHOWN CAP_FOWNER` | `setns(CLONE_NEWNET)` needs `CAP_SYS_ADMIN`; opening `/proc/<pid>/ns/net` of another user's process needs `CAP_SYS_PTRACE`; the sockets are chowned to `socket_owner` (`CAP_CHOWN`) and then chmodded, which root can no longer do on a file it has given away without `CAP_FOWNER`. The Docker socket and the state directory are root-owned, so no `CAP_DAC_OVERRIDE`. |
+| | `LimitNOFILE=8192`, `TasksMax=2048`, `MemoryMax=512M`, `LimitCORE=0` | Two descriptors a relayed connection. The workers (one a core), the blocking pool (512) and a thread per container connect (up to 512 more) stay under it; a thread that cannot start aborts the relay, so the cap is set above the worst case. |
+| | `ProtectKernelTunables/Modules/Logs`, `ProtectClock`, `ProtectControlGroups`, `PrivateDevices`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `SystemCallArchitectures=native`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `RestrictNamespaces=net` | The relay reads `/proc/<pid>/cgroup` and `/proc/<pid>/ns/net`, makes Unix and TCP sockets and calls `setns` with `CLONE_NEWNET` only. Left out on purpose: `RestrictNamespaces=yes`, `PrivateNetwork`, `ProtectProc=`/`ProcSubset=` (each stops every `container =` target). |
+| `stratum-hub.service` | `LimitCORE=0` | The hub holds `env_file` secrets in memory. |
+| `stratum-telemetry.service` | `LimitCORE=0`, `RestrictSUIDSGID`, `LockPersonality`, `ProtectKernelModules`, `ProtectKernelLogs` | Safe whoever the unit runs as. Not added, so a node without the `User=` drop-in keeps working: an empty `CapabilityBoundingSet` (root would lose the right to read a 0600 key owned by the operator), `ProtectHome`, `PrivateDevices`, `ProtectSystem=strict`, `RestrictAddressFamilies` (the probe's netlink and device use is not known). Put account-specific lines in the same drop-in as `User=`. |
+| `stratum-egress-proxy@.service` | `User=stratum-egress` | See above. The unit's other lines (empty capability set, `LimitCORE=0`, `LimitNOFILE`) were already in place. |
+
+**Not run on a host.** `systemd-analyze verify` was not available where these
+were written, and no `container =` target was exercised. Before a release that
+carries the relay unit, start it on a host with one container target and one
+TCP target and read a byte through each: a wrong capability set fails every
+netns connect at runtime, not at start.
+
 ## Tests
 
 `deploy/host/tests/stratum-instance-test.sh` and
 `deploy/host/tests/stratum-host-test.sh` need no root, no Docker daemon and no
 real user, and change nothing outside a temporary directory (`TMPDIR` moves it).
-The first stubs `runuser`, `getent`, `ip` and `systemctl` on `PATH`. The second
+`stratum-memory-provision-test.sh` runs `deploy/stratum-memory-provision.sh` with a
+fake `docker`, and `refresh-lock-test.sh` runs the stale-version guard of
+`deploy/refresh-lock.sh` on a copy of the files that name the version.
+The first stubs `runuser`, `getent`, `useradd`, `ip` and `systemctl` on `PATH`. The second
 sources `stratum-host.sh` (which runs `main` only when executed) in a subshell
 per case and replaces the functions that reach the host, then lets everything
 else, including each `rmdir`, `rm` and state-file write, run on files in the
-temporary directory. CI runs both, after `shellcheck -S warning`.
+temporary directory. CI runs all four, after `shellcheck -S warning` on every
+shell file under `deploy/`.
 
 > **Warning: undo an instance only through the wrapper.** In this release,
 > the image records in the state file (`image host <id>`) name no tenant user.

@@ -25,8 +25,8 @@
 # meta (https://github.com/gitkb/meta, MIT) into the image from the commit
 # pinned below. Without it no meta source is fetched, the image carries no
 # meta binary, and the profile feature `meta` is left out of every workspace
-# (docs/multi-repo-workspaces.md). NOT YET BUILT: this stage has been written
-# and not run (contract case MR11).
+# (docs/multi-repo-workspaces.md). The meta stage was built and run on one host
+# (contract case MR11; docs/evidence/multi-repo-workspaces/alpha19-host-run.md).
 #
 # Same `workspace/1` invariants as the slim image: digest-pinned base, UID/GID
 # 65532, works on a read-only root filesystem with `network_mode: none`, and

@@ -474,7 +474,7 @@ as_node() { as_user "$NODE_USER" "$NU" "$NH" "$@"; }
 
 tenant_writes_rootful() {
     [[ -e $ROOTFUL_SOCKET ]] || return 1
-    as_tenant test -w "$ROOTFUL_SOCKET"
+    as_tenant /usr/bin/test -w "$ROOTFUL_SOCKET"
 }
 
 DOCKER_CLI=''
@@ -561,7 +561,7 @@ check_tenant_user() {
             U2_MSG="the user is in the node daemon user's primary group"; return 1
         fi
         if [[ -e $NH ]] && [[ $(stat -c %u -- "$NH") == "$TU" ]]; then U2_MSG="owns the node daemon user's home"; return 1; fi
-        if [[ -e $NH ]] && as_tenant test -w "$NH"; then U2_MSG="can write the node daemon user's home"; return 1; fi
+        if [[ -e $NH ]] && as_tenant /usr/bin/test -w "$NH"; then U2_MSG="can write the node daemon user's home"; return 1; fi
     fi
     U2_MSG="uid $TU, home $TH, password locked, no SSH key, cannot write the rootful socket"
     return 0
@@ -644,6 +644,17 @@ extras_members() { # regular files directly under docker-rootless-extras/
 has_line() { grep -xF -- "$1" >/dev/null; }
 
 sha_of() { sha256sum -- "$1" | awk '{print $1}'; }
+# Files inside the tenant-owned home are hashed and read as the tenant user,
+# never as root: the tenant user can swap a path for a FIFO or a symlink to an
+# endless file between a check and the read, and root must not follow it.
+# Absolute tool paths, because as_user puts the tenant's own bin first on PATH.
+# Only the calls whose answer gates a root decision (the hash compare, the text
+# compare, the rootful-socket test) need that. The other as_tenant calls (env,
+# systemctl --user, sh -c, ln, rm, rmdir) act as the tenant on the tenant's own
+# state, so a shadowing binary there gains nothing: leave them as they are.
+tenant_sha_of() { as_tenant /usr/bin/timeout 60 /usr/bin/sha256sum -- "$1" | awk '{print $1}'; }
+# At most 4 KiB of a tenant-owned file, within 10 s; the caller compares it with fixed text.
+tenant_read_text() { as_tenant /usr/bin/timeout 10 /usr/bin/head -c 4096 -- "$1"; }
 
 verify_inputs() { # tarball and slirp4netns checksums and engine version
     local ev
@@ -669,7 +680,7 @@ installed_checksums_match() {
             U5_FACTS+=("not installed (optional): $name from the extras archive")
             continue
         fi
-        [[ $(tar -xzOf "$EXTRAS" "$m" | sha256sum | awk '{print $1}') == "$(sha_of "$TH/bin/$name")" ]] ||
+        [[ $(tar -xzOf "$EXTRAS" "$m" | sha256sum | awk '{print $1}') == "$(tenant_sha_of "$TH/bin/$name")" ]] ||
             { U5_MSG="$TH/bin/$name differs from $EXTRAS"; return 1; }
     done <<<"$members"
     for name in $EXTRAS_REQUIRED; do
@@ -677,7 +688,7 @@ installed_checksums_match() {
             { U5_MSG="$EXTRAS has no $name"; return 1; }
     done
     [[ -x $TH/bin/docker ]] || { U5_MSG="$TH/bin/docker missing (the setup tool needs it)"; return 1; }
-    [[ $(sha_of "$TH/bin/slirp4netns") == "$SLIRP_SHA" ]] || { U5_MSG="$TH/bin/slirp4netns differs from the given SHA-256"; return 1; }
+    [[ $(tenant_sha_of "$TH/bin/slirp4netns") == "$SLIRP_SHA" ]] || { U5_MSG="$TH/bin/slirp4netns differs from the given SHA-256"; return 1; }
     return 0
 }
 
@@ -747,8 +758,8 @@ check_parent_dir() { # PATH: root-owned 0755, outside both homes, traversable by
         [[ -n $rh ]] || continue
         if under "$p" "$(realpath -m -- "$rh")"; then U6_MSG="$p is inside a daemon user's home"; return 1; fi
     done
-    as_tenant test -x "$p" || { U6_MSG="the tenant daemon user cannot traverse $p"; return 1; }
-    as_node test -x "$p" || { U6_MSG="the node daemon user cannot traverse $p"; return 1; }
+    as_tenant /usr/bin/test -x "$p" || { U6_MSG="the tenant daemon user cannot traverse $p"; return 1; }
+    as_node /usr/bin/test -x "$p" || { U6_MSG="the node daemon user cannot traverse $p"; return 1; }
     return 0
 }
 
@@ -867,7 +878,7 @@ check_ws_dirs() {
     if [[ $pol == need-C ]] && ! has_nocow "$SLOT_DIR"; then U7_MSG="$SLOT_DIR is on btrfs with copy-on-write on (no attribute C)"; return 1; fi
     [[ -d $WS_ROOT && ! -L $WS_ROOT ]] || { U7_MSG="workspace root $WS_ROOT does not exist"; return 1; }
     [[ $(stat -c '%u:%g %a' -- "$WS_ROOT") == "0:0 755" ]] || { U7_MSG="$WS_ROOT is $(stat -c '%u:%g %a' -- "$WS_ROOT"), must be 0:0 755"; return 1; }
-    as_tenant test -x "$WS_ROOT" || { U7_MSG="the tenant daemon user cannot traverse $WS_ROOT"; return 1; }
+    as_tenant /usr/bin/test -x "$WS_ROOT" || { U7_MSG="the tenant daemon user cannot traverse $WS_ROOT"; return 1; }
     [[ -d $WS_ROOT/markers && ! -L $WS_ROOT/markers ]] || { U7_MSG="$WS_ROOT/markers does not exist"; return 1; }
     [[ $(stat -c '%u:%g %a' -- "$WS_ROOT/markers") == "$TU:$TG 700" ]] ||
         { U7_MSG="$WS_ROOT/markers is $(stat -c '%u:%g %a' -- "$WS_ROOT/markers"), expected $TU:$TG 700"; return 1; }
@@ -1326,7 +1337,7 @@ install_tenant_file() { # SRC NAME
     [[ ! -L $TH && ! -L $TH/bin ]] ||
         stop 5 "tenant daemon" "refusing symlink in tenant home path ($TH/bin)"
     if [[ -e $dest || -L $dest ]]; then
-        [[ -f $dest && ! -L $dest && $(sha_of "$dest") == "$(sha_of "$src")" ]] ||
+        [[ -f $dest && ! -L $dest && $(tenant_sha_of "$dest") == "$(sha_of "$src")" ]] ||
             stop 5 "tenant daemon" "$dest exists and differs; refusing to overwrite it"
         return 0
     fi
@@ -1355,7 +1366,9 @@ prep_item5() {
     verify_inputs || stop 5 "tenant daemon" "$U5_MSG"
     item_line 5 "tenant daemon" "checked: incomplete ($why); installing from $(basename -- "$EXTRAS") and slirp4netns, checksums verified"
     if [[ ! -d $TH/bin ]]; then
-        run install -d -o "$TU" -g "$TG" -m 0755 "$TH/bin" || stop 5 "tenant daemon" "cannot create $TH/bin"
+        # As the tenant user, never root: $TH is tenant-owned, and a root install -d
+        # follows a final symlink and chowns its target.
+        run as_tenant /bin/mkdir -m 0755 -- "$TH/bin" || stop 5 "tenant daemon" "cannot create $TH/bin"
         state_add "dir host tenant-bin $TH/bin"
     fi
     TMPD=$(mktemp -d)
@@ -1413,7 +1426,7 @@ check_slice() {
     slice_path_safe || { U5S_MSG="a symlink lies on the path to $f"; return 1; }
     [[ -f $f && ! -L $f ]] ||
         { U5S_MSG="$f is missing, so user.slice is not started before the tenant daemon after a reboot"; return 1; }
-    [[ $(cat -- "$f") == "$SLICE_DROPIN_TEXT" ]] || { U5S_MSG="$f is not the drop-in this script writes"; return 1; }
+    [[ $(tenant_read_text "$f") == "$SLICE_DROPIN_TEXT" ]] || { U5S_MSG="$f is not the drop-in this script writes"; return 1; }
     [[ -d $cg ]] ||
         { U5S_MSG="$cg does not exist, so the runner's cgroup bind would fail (user.slice is not started in the tenant manager)"; return 1; }
     [[ -r $cg/cgroup.controllers ]] || { U5S_MSG="cannot read $cg/cgroup.controllers"; return 1; }
@@ -1436,7 +1449,7 @@ prep_item5_slice() {
     if [[ -e $f || -L $f ]]; then
         # An existing drop-in is completed, never rewritten: if it is ours the
         # slice is only not started yet; if it differs it is somebody's.
-        [[ -f $f && ! -L $f && $(cat -- "$f") == "$SLICE_DROPIN_TEXT" ]] ||
+        [[ -f $f && ! -L $f && $(tenant_read_text "$f") == "$SLICE_DROPIN_TEXT" ]] ||
             stop 5 "tenant cgroup slice" "$f exists and differs; refusing to overwrite it"
     elif [[ $DRY_RUN == 1 ]]; then
         detail "would run as $TENANT_USER: write $f (Wants=user.slice, After=user.slice)"
@@ -1987,13 +2000,26 @@ load_mounts() {
     return 0
 }
 
+# True when A is B, below B, or above B.
+path_overlaps() { # A B
+    [[ $1 == "$2" || $1 == "$2"/* || $2 == "$1"/* ]]
+}
+
 # Prints "<daemon> <source>" and returns 0 when a container mounts PATH, below
-# it, or a directory above it; 1 when none does.
+# it, or a directory above it; 1 when none does. Both sides are compared as
+# written and with every symlink resolved, so a mount made through an alias of
+# the bridge path (a symlinked parent, or a symlink to the bridge) is matched.
 bridge_blocker() { # PATH
-    local p=$1 e src
+    local p=$1 e src rp rsrc
+    rp=$(realpath -m -- "$p" 2>/dev/null) || rp=$p
     for e in "${MOUNT_SOURCES[@]}"; do
         src=${e#* }
-        if [[ $src == "$p" || $src == "$p"/* || $p == "$src"/* ]]; then printf '%s\n' "$e"; return 0; fi
+        rsrc=$(realpath -m -- "$src" 2>/dev/null) || rsrc=$src
+        if path_overlaps "$p" "$src" || path_overlaps "$rp" "$rsrc" ||
+            path_overlaps "$p" "$rsrc" || path_overlaps "$rp" "$src"; then
+            printf '%s\n' "$e"
+            return 0
+        fi
     done
     return 1
 }

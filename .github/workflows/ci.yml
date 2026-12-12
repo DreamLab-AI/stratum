@@ -14,16 +14,16 @@ jobs:
     steps:
       # Full history: one end-to-end test builds the Step 3a gate from its
       # pinned commit to prove the upgrade order.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1 (the branch carries the toolchain)
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The pod server the gate fronts. Tests that need it fail without it,
       # so CI installs the exact pinned release once and caches the binary.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: pod-server
         with:
           path: ~/.cargo/bin/solid-pod-rs-server
@@ -40,9 +40,9 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89 (the branch carries the toolchain)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --all-targets --locked
   # crates/stratum-gate/web-dist is build output, committed so that a server
   # build needs no wasm toolchain. It runs in members' browsers with their
@@ -53,12 +53,12 @@ jobs:
   web-dist:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1 (the branch carries the toolchain)
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: wasm-bindgen
         with:
           path: ~/.cargo/bin/wasm-bindgen
@@ -84,17 +84,20 @@ jobs:
   deploy-scripts:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: shellcheck --version
-      - run: shellcheck -S warning deploy/host/stratum-host.sh deploy/host/stratum-instance deploy/host/tests/stratum-instance-test.sh deploy/host/tests/stratum-host-test.sh
+      # Every shell script under deploy/, found by its shebang, so a new one is covered without an edit here.
+      - run: grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' deploy | sort | xargs shellcheck -S warning
       - run: docker compose version
       - run: STRATUM_INSTANCE_TEST_COMPOSE=1 deploy/host/tests/stratum-instance-test.sh
       - run: deploy/host/tests/stratum-host-test.sh
+      - run: deploy/host/tests/stratum-memory-provision-test.sh
+      - run: deploy/host/tests/refresh-lock-test.sh
   supply-chain:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories bans licenses sources
   # The RVF export sidecar is a Cargo workspace of its own (sidecars/stratum-rvf),
@@ -106,14 +109,14 @@ jobs:
     env:
       MANIFEST: sidecars/stratum-rvf/Cargo.toml
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The declared `rust-version`, compiled as the root's `msrv` job does.
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89 (the branch carries the toolchain)
       - run: cargo check --manifest-path "$MANIFEST" --all-targets --locked
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1 (the branch carries the toolchain)
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: sidecars/stratum-rvf
       - run: cargo fmt --manifest-path "$MANIFEST" --check
@@ -131,7 +134,7 @@ jobs:
           ! grep -q 'rustc-cfg=nightly' $outputs
       # The sidecar's own policy (sidecars/stratum-rvf/deny.toml): the root
       # policy plus two dated exceptions.
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: sidecars/stratum-rvf/Cargo.toml
           command: check advisories bans licenses sources

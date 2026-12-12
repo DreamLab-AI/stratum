@@ -11,7 +11,9 @@ ignore = [
     # build time, by the `age` crate's translation macros (i18n-embed-fl, via
     # i18n-config), to read age's own bundled message files. No Stratum input
     # reaches it. Drop this entry when age moves off i18n-config's use of it.
-    "RUSTSEC-2026-0374",
+    # Reviewed 2026-12-12; review again by 2027-03-12 (and at every `age`
+    # update), and drop the entry as soon as `cargo deny check` no longer needs it.
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained; build-time only via age's i18n-config, and no Stratum input reaches it" },
 ]
 
 [licenses]

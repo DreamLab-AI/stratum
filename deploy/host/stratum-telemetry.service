@@ -23,6 +23,20 @@ StateDirectoryMode=0755
 NoNewPrivileges=yes
 ProtectSystem=full
 PrivateTmp=yes
+# Safe whoever the unit runs as. The operator key passes through a child, so no
+# core file; the kernel and personality lines remove what telemetry never uses.
+# Left out on purpose, so a node without the drop-in (the unit then runs as
+# root and may read a 0600 key owned by the operator through root's own
+# capabilities) keeps working: an empty CapabilityBoundingSet, ProtectHome (the
+# key and the `stratum` CLI may live in a home directory), PrivateDevices (the
+# probe may read GPU devices), ProtectSystem=strict (where the CLI writes is not
+# fixed) and RestrictAddressFamilies (whether the probe uses netlink is not
+# known). Put the account-specific lines in the same drop-in as User=.
+LimitCORE=0
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
 
 [Install]
 WantedBy=multi-user.target

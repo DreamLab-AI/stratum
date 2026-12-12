@@ -2,7 +2,8 @@
 # Regenerates deploy/Cargo.lock and deploy/stratum-node-cli.sha256 after the
 # workspace version has been bumped and the three published crates
 # (stratum-node-core, stratum-node-config, stratum-node-cli) have been
-# published to crates.io at that version.
+# published to crates.io at that version. Publish them in that order: the CLI
+# depends on the other two.
 #
 # Usage, from anywhere:   sh deploy/refresh-lock.sh
 # Needs: cargo, curl, sha256sum, and network access to crates.io.
@@ -38,9 +39,39 @@ grep -qx "version = \"$version\"" "$repo/Cargo.toml" || {
     echo "refresh-lock.sh: the root Cargo.toml version is not $version" >&2
     exit 1
 }
-# The Compose image tags and the README's install line repeat the version.
-stale=$(grep -n 'image: stratum-' "$deploy/compose.yml" "$deploy/tenant-compose.yml" | grep -v ":$version\$" || true)
-stale=$stale$(grep -n 'stratum-node-cli --version' "$deploy/README.md" | grep -v -- "--version $version " || true)
+# Every place that repeats the version must already name it: all the Compose
+# files' image tags, the quick start's image builds, the README's install line,
+# the instance example's release directory, and the RVF sidecar's own crate
+# version (the sidecar is a workspace of its own, so it is bumped by hand).
+# The lines below are printed as they are, with their file names.
+stale=''
+# add_stale LINES: append non-empty LINES (one per line) to $stale.
+add_stale() { [ -z "$1" ] || stale=$stale${stale:+
+}$1; }
+add_stale "$(grep -n 'image: stratum-' "$deploy"/compose*.yml "$deploy"/tenant-compose*.yml | grep -v ":$version\$" || true)"
+# Only the first mention: the later ones are the upgrade notes of older releases.
+add_stale "$(grep -n 'stratum-node-cli --version' "$deploy/README.md" | head -n 1 | grep -v -- "--version $version " || true)"
+cli_readme=$repo/crates/stratum-node-cli/README.md
+if [ -f "$cli_readme" ]; then
+    add_stale "$(grep -n 'stratum-node-cli --version' "$cli_readme" | head -n 1 | sed "s|^|$cli_readme:|" | grep -v -- "--version $version " || true)"
+fi
+host_readme=$deploy/host/README.md
+if [ -f "$host_readme" ]; then
+    # Only the first one: the tenant release directory further down is deliberately older.
+    add_stale "$(grep -n '^STRATUM_RELEASE_DIR=' "$host_readme" | head -n 1 | sed "s|^|$host_readme:|" | grep -v "/v$version\$" || true)"
+fi
+quick=$repo/docs/quick-start.md
+if [ -f "$quick" ]; then
+    add_stale "$(grep -no 'stratum-\(runner\|report\|node\):[0-9][0-9A-Za-z.+-]*' "$quick" | sed "s|^|$quick:|" | grep -v ":$version\$" || true)"
+fi
+example=$deploy/examples/instance.env.example
+if [ -f "$example" ]; then
+    add_stale "$(grep -n '^STRATUM_RELEASE_DIR=' "$example" | sed "s|^|$example:|" | grep -v "/v$version\$" || true)"
+fi
+rvf=$repo/sidecars/stratum-rvf/Cargo.toml
+if [ -f "$rvf" ]; then
+    add_stale "$(grep -n '^version = ' "$rvf" | head -n 1 | sed "s|^|$rvf:|" | grep -v "version = \"$version\"\$" || true)"
+fi
 if [ -n "$stale" ]; then
     printf 'refresh-lock.sh: these lines do not name %s:\n%s\n' "$version" "$stale" >&2
     exit 1
