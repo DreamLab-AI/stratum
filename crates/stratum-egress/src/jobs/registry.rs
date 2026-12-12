@@ -87,6 +87,9 @@ impl Refusal {
     pub(crate) const LEASE_EXPIRED: Self = Self::new(403, "lease_expired");
     pub(crate) const BYTE_CAP: Self = Self::new(403, "byte_cap");
     pub(crate) const ADDRESS_CLASS: Self = Self::new(403, "address_class");
+    /// An address of an external destination that is one of the node
+    /// host's own addresses (a name whose DNS points at the host).
+    pub(crate) const HOST_ADDRESS: Self = Self::new(403, "host_address");
     /// A LAN address that is one of the node host's own addresses.
     pub(crate) const LAN_HOST_ADDRESS: Self = Self::new(403, "lan_host_address");
     /// LAN ranges are configured but no host address was supplied, so the
@@ -302,6 +305,12 @@ pub(crate) struct LanPolicy {
 }
 
 impl LanPolicy {
+    /// Whether `ip` is one of the node host's own addresses, whatever the
+    /// class.
+    pub(crate) fn is_host(&self, ip: IpAddr) -> bool {
+        self.host.iter().any(|host| host.contains(ip))
+    }
+
     /// Why `ip` may not be reached as a LAN address, or `None` when it may.
     ///
     /// Without a reading of the service's own networks it reaches nothing.
@@ -319,7 +328,7 @@ impl LanPolicy {
         if self.host.is_empty() {
             return Some(Refusal::HOST_ADDRESSES_UNSET);
         }
-        if self.host.iter().any(|host| host.contains(ip)) {
+        if self.is_host(ip) {
             return Some(Refusal::LAN_HOST_ADDRESS);
         }
         None
@@ -375,12 +384,10 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
         for entry in leases.live.values() {
             let inner = entry.inner();
             for tunnel in inner.tunnels.values() {
-                if tunnel.class != Class::Lan {
-                    continue;
-                }
-                let holds = match tunnel.addr {
-                    Some(addr) => policy.refusal(addr).is_none(),
-                    None => true,
+                let holds = match (tunnel.class, tunnel.addr) {
+                    (Class::Lan, Some(addr)) => policy.refusal(addr).is_none(),
+                    (Class::External, Some(addr)) => !policy.is_host(addr),
+                    (_, None) => true,
                 };
                 if !holds {
                     let _ = tunnel.kill.send(true);
@@ -447,8 +454,13 @@ impl<R: Resolver, C: Connector> Egress<R, C> {
             .tunnels
             .get(&slot.id)
             .and_then(|t| t.addr);
-        addr.and_then(|addr| self.lan_policy().refusal(addr))
-            .unwrap_or(base)
+        let policy = self.lan_policy();
+        let class = slot.entry.inner().tunnels.get(&slot.id).map(|t| t.class);
+        addr.and_then(|addr| match class {
+            Some(Class::External) => policy.is_host(addr).then_some(Refusal::HOST_ADDRESS),
+            _ => policy.refusal(addr),
+        })
+        .unwrap_or(base)
     }
 
     /// Applies a view: serves each lease it lists with its destinations,

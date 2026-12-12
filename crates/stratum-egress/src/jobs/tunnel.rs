@@ -124,10 +124,21 @@ impl Connector for TcpConnector {
 /// Why `ip` does not belong to `class`, or `None` when it does: public for
 /// an external destination; inside the node's LAN ranges, clear of the
 /// table of addresses no class may reach, of this service's own networks
-/// and of the node host's own addresses, for a LAN one.
+/// and of the node host's own addresses, for a LAN one. The host's
+/// addresses are refused for an external destination too.
 fn class_refusal(class: Class, ip: IpAddr, policy: &LanPolicy) -> Option<Refusal> {
     match class {
-        Class::External => (!is_public_ip(ip)).then_some(Refusal::ADDRESS_CLASS),
+        Class::External => {
+            if !is_public_ip(ip) {
+                Some(Refusal::ADDRESS_CLASS)
+            } else if policy.is_host(ip) {
+                // A name the member controls can point at the host's own
+                // public address; an empty list refuses nothing here.
+                Some(Refusal::HOST_ADDRESS)
+            } else {
+                None
+            }
+        }
         // Without a reading of its own networks the service cannot tell
         // the host's gateway from a device: it reaches no LAN address.
         Class::Lan => policy.refusal(ip),

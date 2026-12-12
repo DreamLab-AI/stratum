@@ -1892,3 +1892,51 @@ async fn a_kill_for_a_host_address_before_the_200_is_recorded_under_its_cause() 
     assert!(text.contains("lan_host_address"), "{text}");
     assert_eq!(reason_count(&rig, 1, "lan_host_address"), 1);
 }
+
+/// SJ175: the host's addresses are refused for an external destination too
+/// (a name the member controls can point at the host's public address):
+/// 403 `host_address`, whole answer, nothing dialled; and an empty set
+/// refuses nothing in the external class.
+#[tokio::test(start_paused = true)]
+async fn sj175_external_name_resolving_to_a_host_address_is_refused() {
+    let rig = lan_rig(&["192.168.10.0/24"], &[("api.example.org", 443)], &[]);
+    rig.egress
+        .set_host_addresses(cidrs(&[HOST_ELSEWHERE, "93.184.216.35/32"]));
+    for answer in [
+        vec!["93.184.216.35"],
+        vec![PUBLIC, "93.184.216.35"],
+        vec!["93.184.216.35", PUBLIC],
+    ] {
+        rig.name("api.example.org", &answer);
+        let (status, _) = connect(&rig, 1, "api.example.org:443").await;
+        assert_eq!(status, 403, "{answer:?}");
+    }
+    assert_eq!(reason_count(&rig, 1, "host_address"), 3);
+    assert_eq!(rig.events.count("connect"), 0, "nothing was dialled");
+    rig.name("api.example.org", &[PUBLIC]);
+    let (status, _) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    // An empty set does not refuse the external class.
+    rig.egress.set_host_addresses(Vec::new());
+    let (status, _) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    rig.name("api.example.org", &["93.184.216.35"]);
+    let (status, _) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200, "no host address is known, so none is refused");
+}
+
+/// SJ175: an open external tunnel whose address becomes a host address is
+/// closed.
+#[tokio::test(start_paused = true)]
+async fn recheck_closes_external_tunnel_when_host_address_added() {
+    let rig = lan_rig(&["192.168.10.0/24"], &[("api.example.org", 443)], &[]);
+    rig.name("api.example.org", &[PUBLIC]);
+    let (status, mut client) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    rig.egress
+        .set_host_addresses(cidrs(&[HOST_ELSEWHERE, &format!("{PUBLIC}/32")]));
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest)).await;
+    assert!(end.is_ok(), "the tunnel is closed");
+    assert_eq!(rig.egress.open_tunnels(), 0);
+}
