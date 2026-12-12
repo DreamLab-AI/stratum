@@ -7,6 +7,7 @@
 //! | `free` | `reserved` | [`Store::consent_installation`] (the member), [`Store::reserve_slot`] (the reconcile) | `workspace.reserved` |
 //! | `reserved` | `assigned` | [`Store::assign_slot`] | `workspace.assigned` |
 //! | `reserved`, `assigned` | `wipe_pending` | [`Store::finish_purge`] | `workspace.wipe_pending` |
+//! | `reserved`, `assigned` | `wipe_pending` | [`Store::release_workspace`] (an administrator, owner `removed` or `cancelled`, before or after the grace) | `workspace.released` |
 //! | any | `quarantined` | [`Store::quarantine_slot`], [`Store::quarantine_slot_by`] (an administrator's request) | `workspace.quarantined` |
 //! | `wipe_pending`, `quarantined` | the same, wipe begun | [`Store::begin_wipe`] | `workspace.wipe.begun`, once per wipe |
 //! | `wipe_pending`, `quarantined` (wipe begun) | `free` | [`Store::finish_wipe`] | `workspace.wipe.done` |
@@ -61,14 +62,14 @@ use std::fmt;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use stratum_node_core::{DidNostr, UnixTime};
+use stratum_node_core::{release_reason_is_valid, DidNostr, MemberState, UnixTime};
 
 use crate::audit::{self, action, Actor, AuditDetail};
 use crate::db::{
     did_from_sql, from_sql_int, time_from_sql, time_to_sql, to_sql_int, DatabaseError,
 };
 use crate::error::SlotError;
-use crate::membership::{member, require_administrator, AdminRefusal};
+use crate::membership::{member, require_administrator, AdminRefusal, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema::STEP4_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
@@ -88,7 +89,8 @@ pub enum SlotState {
     /// Assigned: the marker names the owner and generation, and jobs may
     /// mount it.
     Assigned,
-    /// Its owner's pod data was purged; the administrator's wipe is due.
+    /// Its owner's pod data was purged, or the administrator released the
+    /// slot of a departed owner; the administrator's wipe is due.
     WipePending,
     /// The store and the runner disagree about it, or its filesystem
     /// failed a check; mounted into nobody until the administrator
@@ -683,6 +685,28 @@ pub(crate) fn mark_wipe_pending(
     actor: Actor,
     now: UnixTime,
 ) -> Result<Vec<WorkspaceSlot>, DatabaseError> {
+    move_to_wipe_pending(
+        tx,
+        (owner, generation),
+        actor,
+        action::WORKSPACE_WIPE_PENDING,
+        &AuditDetail::new(),
+        now,
+    )
+}
+
+/// Moves every `reserved` or `assigned` row of `(owner, generation)` to
+/// `wipe_pending` and appends `action` for each, with `base` merged into
+/// the record, inside the caller's transaction. A row in any other state
+/// is left alone, so a repeat moves nothing and writes nothing.
+fn move_to_wipe_pending(
+    tx: &Connection,
+    (owner, generation): (DidNostr, u64),
+    actor: Actor,
+    action: &str,
+    base: &AuditDetail,
+    now: UnixTime,
+) -> Result<Vec<WorkspaceSlot>, DatabaseError> {
     let sql = format!(
         "{SLOT_SELECT} WHERE owner = ?1 AND generation = ?2 \
          AND state IN ('reserved', 'assigned') ORDER BY slot"
@@ -700,13 +724,13 @@ pub(crate) fn mark_wipe_pending(
             params![row.slot, time_to_sql(now)?],
         )?;
         if changed == 1 {
-            let mut detail = slot_detail(&AuditDetail::new(), &row.slot, row.holder());
+            let mut detail = slot_detail(base, &row.slot, row.holder());
             detail.insert("from".to_owned(), row.state.as_str().to_owned());
             detail.insert(
                 "outcome".to_owned(),
                 SlotState::WipePending.as_str().to_owned(),
             );
-            audit::append(tx, now, actor, action::WORKSPACE_WIPE_PENDING, &detail)?;
+            audit::append(tx, now, actor, action, &detail)?;
             moved.push(reread(tx, &row.slot)?);
         }
     }
@@ -1164,6 +1188,90 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(quarantined)
+    }
+
+    /// Releases a departed member's workspace slot before the grace ends:
+    /// `reserved` or `assigned` → `wipe_pending`, by the administrator,
+    /// for a member that is `removed` or `cancelled`, at any time (before
+    /// or after `purge_not_before`). The wipe itself is the existing one
+    /// ([`begin_wipe`](Self::begin_wipe), [`finish_wipe`](Self::finish_wipe)),
+    /// which the caller runs next.
+    ///
+    /// In one immediate transaction: the signer must be the bound
+    /// administrator, the member must exist and be `removed` or
+    /// `cancelled`, and `reason`, if given, must be valid (see
+    /// [`release_reason_is_valid`]). The member's current-generation
+    /// `reserved` and `assigned` rows become `wipe_pending` and
+    /// `workspace.released` (the slot, owner, generation, prior state, the
+    /// member's state and `purge_not_before`, the operation and event ID,
+    /// and the reason) is appended for each. The member row, its pod
+    /// fields and `purge_not_before` are not touched, and neither is a
+    /// `quarantined` slot, which keeps its own path.
+    ///
+    /// Nothing is stored under the operation ID: the wipe that follows
+    /// stores the response. A repeat finds nothing to move and writes
+    /// nothing, so a release that is retried after a crash has one record.
+    ///
+    /// Returns every slot of the member's current generation that is
+    /// `wipe_pending` now, including one that already was (after a purge,
+    /// or an earlier release); empty when the member holds none.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotError::NotBound`], [`SlotError::NotAdministrator`],
+    /// [`SlotError::OwnerMismatch`] (the key holds no membership),
+    /// [`SlotError::MemberNotDeparted`], [`SlotError::InvalidReason`] and
+    /// [`SlotError::Database`].
+    pub fn release_workspace(
+        &mut self,
+        mutation: &Mutation,
+        owner: DidNostr,
+        reason: Option<&str>,
+    ) -> Result<Vec<WorkspaceSlot>, SlotError> {
+        let tx = self.write()?;
+        let found = member(&tx, owner)?;
+        let bound = mutation.bound_to_member(owner, found.as_ref().map(Member::generation));
+        let admin = require_administrator(&tx, &bound).map_err(admin_refusal)?;
+        let found = found.ok_or(SlotError::OwnerMismatch)?;
+        if !matches!(found.state(), MemberState::Removed | MemberState::Cancelled) {
+            return Err(SlotError::MemberNotDeparted);
+        }
+        if let Some(text) = reason {
+            if !release_reason_is_valid(text) {
+                return Err(SlotError::InvalidReason);
+            }
+        }
+        let generation = found.generation();
+        let mut base = mutation_detail(&bound);
+        base.insert("member_state".to_owned(), found.state().as_str().to_owned());
+        if let Some(not_before) = found.purge_not_before() {
+            base.insert(
+                "purge_not_before".to_owned(),
+                not_before.as_secs().to_string(),
+            );
+        }
+        if let Some(text) = reason {
+            base.insert("reason".to_owned(), text.to_owned());
+        }
+        move_to_wipe_pending(
+            &tx,
+            (owner, generation),
+            Actor::Principal(admin),
+            action::WORKSPACE_RELEASED,
+            &base,
+            bound.now(),
+        )?;
+        let sql = format!(
+            "{SLOT_SELECT} WHERE owner = ?1 AND generation = ?2 \
+             AND state = 'wipe_pending' ORDER BY slot"
+        );
+        let waiting = query_slots(
+            &tx,
+            &sql,
+            params![owner.to_string(), to_sql_int(generation)?],
+        )?;
+        tx.commit()?;
+        Ok(waiting)
     }
 
     /// Records the administrator's intent to wipe a slot, before the

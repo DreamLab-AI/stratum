@@ -318,6 +318,32 @@ impl Node {
         )
     }
 
+    /// The administrator's release of `owner`'s slot.
+    fn release(
+        &mut self,
+        owner: DidNostr,
+        operation: &str,
+        reason: Option<&str>,
+    ) -> Result<Vec<WorkspaceSlot>, SlotError> {
+        let mutation = self.admin(operation);
+        self.world.store.release_workspace(&mutation, owner, reason)
+    }
+
+    /// The member's whole row, as the table holds it.
+    fn member_row(&self, owner: DidNostr) -> Vec<String> {
+        let conn = raw(self.world.store.path());
+        let mut stmt = conn
+            .prepare("SELECT * FROM member WHERE did = ?1")
+            .expect("prepare");
+        let columns = stmt.column_count();
+        stmt.query_row([owner.to_string()], |row| {
+            (0..columns)
+                .map(|index| row.get::<_, Value>(index).map(|value| format!("{value:?}")))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .expect("the member row")
+    }
+
     fn issue(
         &mut self,
         subject: DidNostr,
@@ -345,6 +371,16 @@ impl Node {
         invitation: InvitationId,
         workspace: WorkspaceEvidence,
     ) -> Result<Redemption, RedeemError> {
+        self.redeem_with(signer, invitation, PodData::Absent, workspace)
+    }
+
+    fn redeem_with(
+        &mut self,
+        signer: DidNostr,
+        invitation: InvitationId,
+        pod_data: PodData,
+        workspace: WorkspaceEvidence,
+    ) -> Result<Redemption, RedeemError> {
         let now = self.tick();
         let mutation = self.world.mutation(signer, "redeem", "redeem", now);
         let admission = Admission {
@@ -353,7 +389,7 @@ impl Node {
             operation_id: crate::common::op(&format!("admission-{invitation}")),
             max_tenants: 16,
             intake: Intake::Open,
-            pod_data: PodData::Absent,
+            pod_data,
             workspace,
         };
         self.world.store.redeem(&mutation, &admission, ok)
@@ -3131,4 +3167,363 @@ fn e3b_28_every_slot_transition_is_audited_and_a_failed_guard_writes_nothing() {
     assert_eq!(written[11].detail()["entries_removed"], "7", "count");
 
     node.world.store.verify_audit().expect("the chain verifies");
+}
+
+/// E3b.38: the administrator releases the `assigned` slot of a removed
+/// member before the grace ends; the slot awaits its wipe, one
+/// `workspace.released` record says who, when and why, and the wipe frees
+/// it through the ordinary path.
+#[test]
+fn e3b_38_release_moves_a_removed_members_assigned_slot_to_wipe_pending_and_audits_it() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    let not_before = node
+        .world
+        .store
+        .member(a)
+        .expect("read")
+        .expect("member")
+        .purge_not_before()
+        .expect("a removed member has a purge time");
+    assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "kept");
+
+    let released = node
+        .release(a, "release-a", Some("throwaway member"))
+        .expect("release");
+    assert_eq!(released.len(), 1, "one slot");
+    let row = &released[0];
+    assert_eq!(
+        (
+            row.slot(),
+            row.state(),
+            row.owner(),
+            row.generation(),
+            row.wipe_begun_at()
+        ),
+        ("slot0", SlotState::WipePending, Some(a), Some(1), None),
+        "wipe_pending, still naming its owner, no wipe begun"
+    );
+    assert_eq!(
+        node.slot("slot0"),
+        *row,
+        "the store holds what was returned"
+    );
+
+    let audited = records(&node.world.store, action::WORKSPACE_RELEASED);
+    assert_eq!(audited.len(), 1, "one record");
+    let record = &audited[0];
+    assert_eq!(record.action(), "workspace.released", "the action name");
+    assert_eq!(
+        record.actor(),
+        Actor::Principal(admin()),
+        "the administrator"
+    );
+    let detail = record.detail();
+    assert_eq!(detail["target"], "slot0", "target");
+    assert_eq!(detail["owner"], a.to_string(), "owner");
+    assert_eq!(detail["generation"], "1", "generation");
+    assert_eq!(detail["from"], "assigned", "from");
+    assert_eq!(detail["outcome"], "wipe_pending", "outcome");
+    assert_eq!(detail["member_state"], "removed", "the member's state");
+    assert_eq!(
+        detail["purge_not_before"],
+        not_before.as_secs().to_string(),
+        "the purge time that was still ahead"
+    );
+    assert_eq!(detail["operation_id"], "release-a", "operation");
+    assert!(detail.contains_key("event_id"), "event");
+    assert_eq!(detail["reason"], "throwaway member", "reason");
+    assert!(
+        records(&node.world.store, action::WORKSPACE_WIPE_PENDING).is_empty(),
+        "no purge record: a purge did not run"
+    );
+
+    let freed = node.wipe("slot0", WipeFrom::WipePending { owner: a }, "wipe-a");
+    assert_eq!(freed.state(), SlotState::Free, "the wipe frees it");
+    assert_eq!(freed.owner(), None, "and clears the owner");
+    node.world.store.verify_audit().expect("the chain verifies");
+}
+
+/// E3b.38: a `reserved` slot goes too, and a release without a reason
+/// records none.
+#[test]
+fn e3b_38_release_moves_a_reserved_slot_too() {
+    let mut node = Node::new(&["slot0"]);
+    let (a, held) = node.reserved(20, 2, &["slot0"]);
+    assert_eq!(held.state(), SlotState::Reserved, "reserved");
+    node.remove(a, "a");
+    let released = node.release(a, "release-a", None).expect("release");
+    assert_eq!(released.len(), 1, "one slot");
+    assert_eq!(released[0].state(), SlotState::WipePending, "wipe_pending");
+    let audited = records(&node.world.store, action::WORKSPACE_RELEASED);
+    assert_eq!(audited[0].detail()["from"], "reserved", "from");
+    assert!(
+        !audited[0].detail().contains_key("reason"),
+        "no reason was given"
+    );
+}
+
+/// E3b.38: a cancelled member's slot row, which only a restored store can
+/// hold, is released like a removed member's.
+#[test]
+fn e3b_38_release_applies_to_a_cancelled_member() {
+    let mut node = Node::new(&["slot0"]);
+    let subject = did(30);
+    let invitation = node
+        .issue(subject, WorkspaceEvidence::Absent)
+        .expect("issue");
+    node.redeem(subject, invitation, WorkspaceEvidence::Absent)
+        .expect("redeem");
+    let mutation = node.admin("cancel-30");
+    node.world
+        .store
+        .cancel_member(&mutation, subject, Duration::from_secs(120), ok)
+        .expect("cancel");
+    assert_eq!(node.state(subject), MemberState::Cancelled, "cancelled");
+    assert_eq!(
+        node.release(subject, "release-none", None)
+            .expect("release"),
+        Vec::new(),
+        "a cancelled member holds no slot: nothing to move"
+    );
+    force(&node, "slot0", "reserved", Some((subject, 1)), None);
+    let released = node.release(subject, "release-30", None).expect("release");
+    assert_eq!(released.len(), 1, "the row a restored store holds");
+    assert_eq!(released[0].state(), SlotState::WipePending, "wipe_pending");
+    assert_eq!(
+        records(&node.world.store, action::WORKSPACE_RELEASED)[0].detail()["member_state"],
+        "cancelled",
+        "the member's state"
+    );
+}
+
+/// E3b.38: an `active` or `suspended` member's slot is never released, a
+/// key with no membership is refused, a bad reason is refused, and each
+/// refusal writes nothing.
+#[test]
+fn e3b_38_release_is_refused_for_active_and_suspended_members_and_writes_nothing() {
+    let mut node = Node::new(&["slot0", "slot1", "slot2"]);
+    let active = node.assigned(20, 2, "slot0");
+    let suspended = node.assigned(21, 3, "slot1");
+    let now = node.tick();
+    suspend(&mut node.world, suspended, "suspend-21", now);
+    assert_eq!(node.state(suspended), MemberState::Suspended, "suspended");
+
+    let before = node.snapshot();
+    for (owner, why) in [(active, "active"), (suspended, "suspended")] {
+        assert_eq!(
+            node.release(owner, &format!("release-{why}"), None),
+            Err(SlotError::MemberNotDeparted),
+            "{why}"
+        );
+        node.unchanged(&before, why);
+    }
+    assert_eq!(
+        node.release(did(99), "release-stranger", None),
+        Err(SlotError::OwnerMismatch),
+        "no membership"
+    );
+    node.unchanged(&before, "a key with no membership");
+
+    let gone = node.assigned(22, 4, "slot2");
+    node.remove(gone, "g");
+    let before = node.snapshot();
+    let too_long = "x".repeat(201);
+    for bad in ["", "two\nlines", "bell\u{7}", too_long.as_str()] {
+        assert_eq!(
+            node.release(gone, "release-bad", Some(bad)),
+            Err(SlotError::InvalidReason),
+            "reason {bad:?}"
+        );
+        node.unchanged(&before, "an invalid reason");
+    }
+    assert!(
+        records(&node.world.store, action::WORKSPACE_RELEASED).is_empty(),
+        "no record"
+    );
+    assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "active's");
+}
+
+/// E3b.38: only the bound administrator releases. Any other key, a
+/// steward's included (the store knows no other role), is refused and
+/// nothing is written.
+#[test]
+fn e3b_38_release_by_a_non_administrator_or_steward_is_refused_and_writes_nothing() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    let before = node.snapshot();
+    for (signer, why) in [(did(60), "a steward's key"), (a, "the member itself")] {
+        let now = node.tick();
+        let mutation = node.world.mutation(signer, "release-x", "release-x", now);
+        assert_eq!(
+            node.world.store.release_workspace(&mutation, a, None),
+            Err(SlotError::NotAdministrator),
+            "{why}"
+        );
+        node.unchanged(&before, why);
+    }
+    assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "kept");
+}
+
+/// E3b.38: a second release, with the same or another operation ID, finds
+/// the slot already waiting, returns it and writes nothing.
+#[test]
+fn e3b_38_release_twice_writes_one_record() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    let first = node.release(a, "release-a", None).expect("release");
+    let before = node.snapshot();
+    let again = node.release(a, "release-a", None).expect("same operation");
+    assert_eq!(again, first, "the same row comes back");
+    let other = node
+        .release(a, "release-b", None)
+        .expect("another operation");
+    assert_eq!(other, first, "and for another operation");
+    node.unchanged(&before, "a repeat");
+    assert_eq!(
+        records(&node.world.store, action::WORKSPACE_RELEASED).len(),
+        1,
+        "one record"
+    );
+    // After a wipe has begun, the release still names the slot, so a
+    // crashed request finds it.
+    let begin = node.admin("wipe-a");
+    node.world
+        .store
+        .begin_wipe(&begin, "slot0", WipeFrom::WipePending { owner: a })
+        .expect("begin");
+    let resumed = node.release(a, "release-c", None).expect("release");
+    assert_eq!(resumed.len(), 1, "still returned");
+    assert!(resumed[0].wipe_begun_at().is_some(), "with its wipe begun");
+    assert_eq!(
+        records(&node.world.store, action::WORKSPACE_RELEASED).len(),
+        1,
+        "still one record"
+    );
+}
+
+/// E3b.38: a quarantined slot keeps its own path: release neither moves
+/// nor returns it.
+#[test]
+fn e3b_38_release_leaves_a_quarantined_slot_alone() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.quarantine(
+        "slot0",
+        Quarantine {
+            cause: QuarantineCause::NotMounted,
+            marker: Some(marker(a, 1)),
+        },
+        OwnerRecord::Keep,
+    )
+    .expect("quarantine");
+    node.remove(a, "a");
+    let before = node.snapshot();
+    assert_eq!(
+        node.release(a, "release-a", None).expect("release"),
+        Vec::new(),
+        "nothing to release"
+    );
+    node.unchanged(&before, "a release over a quarantined slot");
+    assert_eq!(node.slot("slot0").state(), SlotState::Quarantined, "kept");
+}
+
+/// E3b.38: the member row, with its pod fields and `purge_not_before`, is
+/// the same after a release as before.
+#[test]
+fn e3b_38_release_leaves_member_row_pod_fields_and_purge_not_before_unchanged() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    let before = node.member_row(a);
+    node.release(a, "release-a", Some("tidy")).expect("release");
+    assert_eq!(node.member_row(a), before, "the member row");
+    node.wipe("slot0", WipeFrom::WipePending { owner: a }, "wipe-a");
+    assert_eq!(node.member_row(a), before, "and after the wipe");
+    assert!(
+        records(&node.world.store, action::PURGE_BEGUN).is_empty(),
+        "no purge began"
+    );
+}
+
+/// E3b.38: a purge after a release and wipe moves no slot, even one the
+/// freed slot has since gone to.
+#[test]
+fn e3b_38_purge_after_release_and_wipe_moves_no_slot_even_when_reassigned() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    node.release(a, "release-a", None).expect("release");
+    node.wipe("slot0", WipeFrom::WipePending { owner: a }, "wipe-a");
+    let b = node.assigned(21, 3, "slot0");
+    assert_eq!(node.slot("slot0").owner(), Some(b), "the freed slot is B's");
+
+    node.purge(a);
+    let held = node.slot("slot0");
+    assert_eq!(
+        (held.state(), held.owner()),
+        (SlotState::Assigned, Some(b)),
+        "B's slot is untouched by A's purge"
+    );
+    assert!(
+        records(&node.world.store, action::WORKSPACE_WIPE_PENDING).is_empty(),
+        "the purge moved nothing"
+    );
+
+    // A purge after only a release, before any wipe: the slot already
+    // waits, so the purge moves and records nothing more.
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    node.release(a, "release-a", None).expect("release");
+    let waiting = node.slot("slot0");
+    node.purge(a);
+    assert_eq!(node.slot("slot0").state(), SlotState::WipePending, "waits");
+    assert_eq!(node.slot("slot0").owner(), waiting.owner(), "same owner");
+    assert!(
+        records(&node.world.store, action::WORKSPACE_WIPE_PENDING).is_empty(),
+        "the purge recorded no move"
+    );
+}
+
+/// E3b.38: a release does not open the door to re-admission. While the pod
+/// data stands the key is refused; before the wipe it is refused for the
+/// workspace; once wiped and the pod data gone it is admitted.
+#[test]
+fn e3b_38_readmission_is_still_refused_while_pod_data_is_present_after_release() {
+    use WorkspaceEvidence::Absent;
+
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    node.release(a, "release-a", None).expect("release");
+
+    let before = node.snapshot();
+    assert_eq!(
+        node.issue(a, Absent),
+        Err(InvitationError::WorkspacePresent),
+        "before the wipe"
+    );
+    node.unchanged(&before, "an invitation before the wipe");
+
+    node.wipe("slot0", WipeFrom::WipePending { owner: a }, "wipe-a");
+    let invited = node.issue(a, Absent).expect("issue once wiped");
+    let before = node.snapshot();
+    assert_eq!(
+        node.redeem_with(a, invited, PodData::Present, Absent),
+        Err(RedeemError::PodDataPresent),
+        "the pod data is still there: the grace holds it"
+    );
+    node.unchanged(&before, "a redemption over pod data");
+    assert_eq!(node.state(a), MemberState::Removed, "not admitted");
+    let admitted = node
+        .redeem_with(a, invited, PodData::Absent, Absent)
+        .expect("redeem once the pod data is gone");
+    let Redemption::Admitted { member: back, .. } = admitted else {
+        panic!("admitted: {admitted:?}");
+    };
+    assert_eq!(back.generation(), 2, "the next generation");
 }

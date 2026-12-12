@@ -15,9 +15,10 @@ use stratum_node_cli::{
     FederationSendOptions, GateTarget, GrantExpiry, GuideApplyOptions, GuideCheckOptions,
     GuideDescribeOptions, InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl,
     MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, ProfileInitOptions,
-    PutOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme, SecretDeleteOptions,
-    SecretSetOptions, SecretSource, Session, SetupOptions, StewardInviteOptions, SuspendOptions,
-    TlsOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    PutOptions, ReleaseWorkspaceOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme,
+    SecretDeleteOptions, SecretSetOptions, SecretSource, Session, SetupOptions,
+    StewardInviteOptions, SuspendOptions, TlsOptions, WipeWorkspaceOptions, WriteCondition,
+    DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
 };
 use stratum_node_core::{
     ApplicationId, CalendarSchedule, DidNostr, EgressApproval, EventId, FederationDirection,
@@ -187,7 +188,7 @@ enum Command {
         command: InviteCommand,
     },
     /// List, show, repair, cancel, suspend, resume, archive and remove
-    /// members, and wipe a member's workspace (administrator).
+    /// members, and wipe or release a member's workspace (administrator).
     Member {
         #[command(subcommand)]
         command: MemberCommand,
@@ -1190,6 +1191,34 @@ enum MemberCommand {
     /// entry a wipe could not remove (exit 49). A wipe may take up to 30
     /// minutes; a rerun with the same --operation-id attaches to it.
     WipeWorkspace(WipeWorkspaceArgs),
+    /// Free a removed or cancelled member's workspace slot now, before the
+    /// grace ends: deletes everything in it. Cannot be undone; workspaces
+    /// are in no backup.
+    ///
+    /// The member's pod data, record and purge time are not touched; the pod
+    /// data stays until `stratumd purge`. Refused (exit 48) while a
+    /// container of the member, or one mounting the slot, exists. If the
+    /// request is lost, run it again with the same --operation-id, or use
+    /// `member wipe-workspace DID`.
+    ReleaseWorkspace(ReleaseWorkspaceArgs),
+}
+
+#[derive(Debug, Args)]
+struct ReleaseWorkspaceArgs {
+    /// The removed or cancelled member's did:nostr.
+    did: DidNostr,
+
+    /// Why, recorded in the node's audit trail (1 to 200 characters).
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+
+    /// Operation ID to reuse when retrying; random when omitted.
+    #[arg(long, value_name = "ID")]
+    operation_id: Option<String>,
+
+    /// Release without asking.
+    #[arg(long, short = 'y')]
+    yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1705,6 +1734,12 @@ impl YesFlag for WipeWorkspaceArgs {
     }
 }
 
+impl YesFlag for ReleaseWorkspaceArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 impl YesFlag for ReinstateArgs {
     fn yes(&self) -> bool {
         self.yes
@@ -2148,6 +2183,14 @@ fn run_member(session: &Session, command: MemberCommand) -> Result<u8, CliError>
                 member: args.did,
                 slot: args.slot,
                 quarantined: args.quarantined,
+                operation_id: args.operation_id,
+            })
+        }
+        MemberCommand::ReleaseWorkspace(args) => {
+            session.member_release_workspace(&ReleaseWorkspaceOptions {
+                confirmation: args.confirmation(),
+                member: args.did,
+                reason: args.reason,
                 operation_id: args.operation_id,
             })
         }

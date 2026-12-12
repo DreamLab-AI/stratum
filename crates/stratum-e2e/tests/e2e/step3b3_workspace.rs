@@ -25,6 +25,7 @@
 //!   `e3b_13_e3b_16_the_slot_is_the_only_bind_added_and_each_job_gets_only_its_own`.
 //!   What a job sees from inside (`/proc/self/mountinfo`, `EROFS`) is the
 //!   host trial's half.
+//! - E3b.38: `e3b_38_removed_member_slot_released_and_given_to_a_new_member`.
 //! - E3b.29: `e3b_29_end_to_end_wipe_after_purge_with_planted_entries`,
 //!   `e3b_29_rejoin_is_refused_until_the_wipe_is_done`,
 //!   `e3b_29_a_wipe_is_refused_while_a_container_of_the_owner_exists`,
@@ -44,7 +45,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::support::offline::purge;
+use crate::support::offline::{pod_entries, pod_files, purge};
 use crate::support::work::{
     image_id, probe_manifest, JobImage, Part, WorkStack, SLOT_USABLE_BYTES,
 };
@@ -669,6 +670,7 @@ fn e3b_13_e3b_16_the_slot_is_the_only_bind_added_and_each_job_gets_only_its_own(
 /// slot's name.
 struct Planted {
     stack: WorkStack,
+    app: String,
     b: Tenant,
     slot: String,
 }
@@ -698,7 +700,12 @@ fn planted() -> Planted {
         stack.workspace().slot_dir(&slot).join("planted").is_dir(),
         "the entries are in the slot"
     );
-    Planted { stack, b, slot }
+    Planted {
+        stack,
+        app,
+        b,
+        slot,
+    }
 }
 
 impl Planted {
@@ -833,6 +840,154 @@ fn e3b_29_end_to_end_wipe_after_purge_with_planted_entries() {
     assert_eq!(again.error_code(), "conflict", "{again}");
 
     scene.stack.node.admit(&scene.b);
+}
+
+/// E3b.38 end to end. B holds `slot0` with the probe's 58 planted entries,
+/// is suspended and removed, and the administrator releases the slot while
+/// the grace is still running. The release wipes in the same request (58
+/// entries), the slot is `free` with no marker and nothing in it, the audit
+/// has `workspace.released`, `workspace.wipe.begun` and `workspace.wipe.done`
+/// for it and no purge record, and the public configuration hash is
+/// unchanged. B's pod is byte for byte what it was, the member is still
+/// `removed` with the same purge time, and B's key is still refused
+/// `pod_data_present`. A new member C then installs with a workspace and is
+/// given the same slot, empty, with a marker naming C. A purge of B later
+/// moves no slot: C's stays `assigned`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario from removal to the later purge, each step asserted"
+)]
+fn e3b_38_removed_member_slot_released_and_given_to_a_new_member() {
+    let mut scene = planted();
+    let pk = scene.b.pk.clone();
+    let did = scene.b.did.clone();
+    // `status` exits 4 when a part of the stack is not ready; the hash is
+    // in its answer either way.
+    let hash_of = |stack: &WorkStack| {
+        stack.as_admin(&["--json", "status"]).json()["public_config_hash"].clone()
+    };
+    let hash_before = hash_of(&scene.stack);
+    assert!(hash_before.is_string(), "the node states its hash");
+    let pod_before = pod_files(&scene.stack.node.dirs.pods, &pk);
+    assert!(!pod_before.is_empty(), "B's pod holds files");
+
+    // A member that has not left is refused, and nothing is touched.
+    let early = scene
+        .stack
+        .as_admin(&["--json", "member", "release-workspace", &did, "--yes"]);
+    assert_ne!(early.code, 0, "an active member: {early}");
+    assert_eq!(
+        slot_entry(&scene.stack, &scene.slot)["state"],
+        "assigned",
+        "the slot is untouched"
+    );
+    let not_before = scene.retire();
+    assert_eq!(
+        slot_entry(&scene.stack, &scene.slot)["state"],
+        "assigned",
+        "removal alone leaves the slot assigned"
+    );
+    let removed_before = scene.stack.node.show(&did);
+    assert_eq!(removed_before["state"], "removed", "{removed_before}");
+
+    let released = scene
+        .stack
+        .as_admin(&[
+            "--json",
+            "member",
+            "release-workspace",
+            &did,
+            "--yes",
+            "--reason",
+            "end to end",
+        ])
+        .ok()
+        .json();
+    assert_eq!(released["slot"], scene.slot.as_str(), "{released}");
+    assert_eq!(released["entries_removed"], PLANTED, "{released}");
+
+    let workspace = scene.stack.workspace();
+    let free = slot_entry(&scene.stack, &scene.slot);
+    assert_eq!(free["state"], "free", "{free}");
+    assert!(free["owner"].is_null(), "{free}");
+    assert!(workspace.marker(&scene.slot).is_none(), "no marker");
+    assert!(
+        names_in(&workspace.slot_dir(&scene.slot)).is_empty(),
+        "the slot is empty"
+    );
+    for action in [
+        "workspace.released",
+        "workspace.wipe.begun",
+        "workspace.wipe.done",
+    ] {
+        assert_eq!(scene.stack.audited(action, &scene.slot), 1, "{action}");
+    }
+    assert_eq!(
+        scene.stack.audited("workspace.wipe_pending", &scene.slot),
+        0,
+        "no purge moved it"
+    );
+    assert_eq!(
+        hash_of(&scene.stack),
+        hash_before,
+        "the public configuration"
+    );
+
+    // B's pod and membership are untouched, and the key is still refused.
+    assert_eq!(
+        pod_files(&scene.stack.node.dirs.pods, &pk),
+        pod_before,
+        "B's pod is byte for byte what it was"
+    );
+    let removed_after = scene.stack.node.show(&did);
+    assert_eq!(removed_after["state"], "removed", "{removed_after}");
+    assert_eq!(
+        removed_after["purge_not_before"], removed_before["purge_not_before"],
+        "the purge time"
+    );
+    let early = scene.invite().code(exit::POD_DATA_PRESENT);
+    assert!(early.text().contains("pod_data_present"), "{early}");
+
+    // The slot goes to a new member, empty.
+    let c = scene.stack.member("c", b"c's input");
+    let report = install_with(&scene.stack, &c, &scene.app, "write");
+    assert_eq!(
+        report["workspace"]["slot"],
+        scene.slot.as_str(),
+        "C is given the released slot: {report}"
+    );
+    let marker = scene
+        .stack
+        .workspace()
+        .marker(&scene.slot)
+        .expect("C's marker");
+    assert_eq!(marker["owner"], c.pk.as_str(), "{marker}");
+    assert!(
+        names_in(&scene.stack.workspace().slot_dir(&scene.slot)).is_empty(),
+        "C finds the slot empty"
+    );
+    assert_eq!(slot_of(&scene.stack, &c), scene.slot);
+
+    // The purge comes later, as it always did, and moves no slot.
+    scene.stack.stop(Part::Controller);
+    wait_for_purge(not_before);
+    purge(&scene.stack.node.dirs, &did).ok();
+    assert!(
+        pod_entries(&scene.stack.node.dirs.pods, &pk).is_empty(),
+        "B's pod data is purged"
+    );
+    scene.stack.set_clock("real 0");
+    scene.stack.start(Part::Controller);
+    wait_runner_read(&scene.stack);
+    let held = slot_entry(&scene.stack, &scene.slot);
+    assert_eq!(held["state"], "assigned", "{held}");
+    assert_eq!(held["owner"], c.did.as_str(), "{held}");
+    assert_eq!(
+        scene.stack.audited("workspace.wipe_pending", &scene.slot),
+        0,
+        "the purge moved nothing"
+    );
 }
 
 /// E3b.29: a key whose slot has not been wiped cannot be admitted again,

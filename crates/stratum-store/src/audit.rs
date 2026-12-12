@@ -135,6 +135,10 @@ pub mod action {
     pub const WORKSPACE_ASSIGNED: &str = "workspace.assigned";
     /// A purge moved an owner's workspace slot to `wipe_pending`.
     pub const WORKSPACE_WIPE_PENDING: &str = "workspace.wipe_pending";
+    /// The administrator released the workspace slot of a removed or
+    /// cancelled member: `reserved` or `assigned` → `wipe_pending`, before
+    /// or after the grace, with the optional reason. Pod data is untouched.
+    pub const WORKSPACE_RELEASED: &str = "workspace.released";
     /// The administrator's wipe of a workspace slot began.
     pub const WORKSPACE_WIPE_BEGUN: &str = "workspace.wipe.begun";
     /// A workspace slot was wiped and is `free` again.
@@ -236,7 +240,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 76] = [
+    pub(crate) const RESERVED: [&str; 77] = [
         GENESIS,
         NODE_DID_RECORDED,
         BOOTSTRAP_TOKEN_INSTALLED,
@@ -287,6 +291,7 @@ pub mod action {
         WORKSPACE_RESERVED,
         WORKSPACE_ASSIGNED,
         WORKSPACE_WIPE_PENDING,
+        WORKSPACE_RELEASED,
         WORKSPACE_WIPE_BEGUN,
         WORKSPACE_WIPE_DONE,
         WORKSPACE_QUARANTINED,

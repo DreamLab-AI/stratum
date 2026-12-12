@@ -9,8 +9,8 @@
 //! `stratumd purge` records it.
 
 use serde_json::{json, Value};
-use stratum_node_core::{DidNostr, NostrSecretKey, UnixTime};
-use stratum_store::{Actor, QuarantineCause, SlotState};
+use stratum_node_core::{DidNostr, EventId, NostrSecretKey, UnixTime};
+use stratum_store::{Actor, Mutation, QuarantineCause, SlotState};
 use stratum_work_wire::runner::{BlockedEntry, SlotProblem, WipeRequest};
 use stratum_work_wire::testing::{RunnerCall, ScriptedRunner, WipeBehaviour};
 
@@ -56,6 +56,10 @@ pub(crate) fn post(node: &Node, path: &str, body: &Value) -> Resp {
 
 pub(crate) fn member_wipe_path(did: DidNostr) -> String {
     format!("/api/v1/members/{}/wipe-workspace", did.to_hex())
+}
+
+pub(crate) fn member_release_path(did: DidNostr) -> String {
+    format!("/api/v1/members/{}/release-workspace", did.to_hex())
 }
 
 pub(crate) fn slot_wipe_path(slot: &str) -> String {
@@ -114,6 +118,42 @@ fn node_with_a_slot_waiting() -> (WorkNode, u64) {
         "the purge moved the slot to wipe_pending"
     );
     (work, purged_generation)
+}
+
+/// Suspends and removes (archive waived) `member`, and no more: the grace
+/// is running and the slot is still the member's. Returns the generation
+/// and `purge_not_before`.
+fn removed(node: &Node, member: &NostrSecretKey) -> (u64, u64) {
+    let did = member.public();
+    let held = generation(node, did);
+    let r = member_action(node, member, "suspend");
+    assert_eq!(r.status, 200, "suspend: {}", r.text());
+    let body = json!({"node": node.did.to_string(), "operation_id": op("remove"), "require_archive": false});
+    let r = post(
+        node,
+        &format!("/api/v1/members/{}/remove", did.to_hex()),
+        &body,
+    );
+    assert_eq!(r.status, 200, "remove: {}", r.text());
+    let not_before = r.json()["purge_not_before"]
+        .as_u64()
+        .expect("purge_not_before");
+    (held, not_before)
+}
+
+/// A node with one slot assigned to tenant A, then A removed and the grace
+/// still running: `slot0` is A's and nothing has been purged.
+fn node_with_a_removed_members_slot() -> (WorkNode, u64, u64) {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    let application = approved(&work, 0xab, "write");
+    installed_on(&work.node, &tenant_a(), &application, "write", "slot0");
+    let (held, not_before) = removed(&work.node, &tenant_a());
+    assert_eq!(
+        facts(&work.node, "slot0"),
+        (SlotState::Assigned, Some((tenant_a().public(), held)), None),
+        "removal keeps the slot"
+    );
+    (work, held, not_before)
 }
 
 /// A node whose `slot0` is quarantined with no owner because its marker
@@ -241,6 +281,330 @@ fn e3b_29_wipe_route_refuses_unless_wipe_pending() {
         .admin_get(&admin(), &format!("/api/v1/members/{}", a.to_hex()))
         .json();
     assert_eq!(view["workspace"], json!(null), "the member view is clear");
+}
+
+/// E3b.38: releasing a removed member's slot wipes it in the same request,
+/// before the grace ends. The runner is told whose marker to expect, the
+/// slot is free and can be given to another member, the audit trail has
+/// `workspace.released`, `workspace.wipe.begun` and `workspace.wipe.done`
+/// and no purge record, and the member and its purge time are untouched.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "refusals that touch nothing, the release, its audit and the slot's next owner"
+)]
+fn e3b_38_release_route_wipes_and_frees_the_slot() {
+    let (work, held, not_before) = node_with_a_removed_members_slot();
+    let node = &work.node;
+    let a = tenant_a().public();
+    let view_path = format!("/api/v1/members/{}", a.to_hex());
+    let view_before = node.admin_get(&admin(), &view_path).json();
+    assert!(node.now() < not_before, "the grace is still running");
+
+    // Refusals that touch nothing.
+    let audit = node.audit_len();
+    let body = json!({"operation_id": op("release")});
+    let r = node.admin_post(
+        &tenant_b(),
+        &member_release_path(a),
+        addressed(node, &body).to_string().as_bytes(),
+    );
+    assert_eq!(r.status, 403, "only the administrator: {}", r.text());
+    let r = node.admin_post(
+        &admin(),
+        &member_release_path(a),
+        body.to_string().as_bytes(),
+    );
+    assert_eq!(r.status, 400, "a body that names no node: {}", r.text());
+    for reason in ["", "two\nlines"] {
+        let r = post(
+            node,
+            &member_release_path(a),
+            &json!({"operation_id": op("release"), "reason": reason}),
+        );
+        assert_eq!(r.status, 400, "reason {reason:?}: {}", r.text());
+    }
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release"), "slot": "slot0"}),
+    );
+    assert_eq!(r.status, 400, "an unknown member of the body: {}", r.text());
+    let r = post(
+        node,
+        &member_release_path(key(0x77).public()),
+        &json!({"operation_id": op("release")}),
+    );
+    assert_eq!(r.status, 404, "a key with no membership: {}", r.text());
+    assert!(wipes(&work.runner).is_empty(), "the runner was never asked");
+    assert_eq!(node.audit_len(), audit, "nothing was recorded");
+
+    work.runner.set_wipe(WipeBehaviour::Ok(5));
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release"), "reason": "throwaway member"}),
+    );
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"slot": "slot0", "entries_removed": 5})),
+        "{}",
+        r.text()
+    );
+    assert_eq!(
+        wipes(&work.runner),
+        [(
+            "slot0".to_owned(),
+            WipeRequest {
+                expect: Some(marker(a, held)),
+                quarantined: false
+            }
+        )],
+        "the runner was told whose marker to expect"
+    );
+    assert_eq!(facts(node, "slot0"), (SlotState::Free, None, None));
+    assert_eq!(audit_count(node, "workspace.released"), 1);
+    assert_eq!(audit_count(node, "workspace.wipe.begun"), 1);
+    assert_eq!(audit_count(node, "workspace.wipe.done"), 1);
+    assert_eq!(audit_count(node, "workspace.wipe_pending"), 0, "no purge");
+    assert_eq!(audit_count(node, "purge.begun"), 0, "no purge");
+    let released = node
+        .store()
+        .audit_entries(0, 1_000_000)
+        .expect("audit")
+        .into_iter()
+        .map(|entry| entry.record().clone())
+        .find(|record| record.action() == "workspace.released")
+        .expect("the record");
+    assert_eq!(released.detail()["reason"], "throwaway member", "reason");
+    assert_eq!(released.detail()["member_state"], "removed", "state");
+    assert_eq!(
+        released.detail()["purge_not_before"],
+        not_before.to_string(),
+        "the purge time that was still ahead"
+    );
+    assert_eq!(
+        node.admin_get(&admin(), &view_path).json()["state"],
+        view_before["state"],
+        "the member is still removed"
+    );
+    assert_eq!(
+        node.admin_get(&admin(), &view_path).json()["purge_not_before"],
+        view_before["purge_not_before"],
+        "and its purge time is the same"
+    );
+
+    // The freed slot goes to another member, empty.
+    let application = approved(&work, 0xac, "write");
+    installed_on(node, &tenant_b(), &application, "write", "slot0");
+    assert_eq!(
+        facts(node, "slot0"),
+        (
+            SlotState::Assigned,
+            Some((tenant_b().public(), generation(node, tenant_b().public()))),
+            None
+        ),
+        "B holds it"
+    );
+}
+
+/// E3b.38: a runner that finds the slot in use refuses the wipe; the slot
+/// stays `wipe_pending` with its intent recorded, and the same release
+/// sent again, or another, finishes it with one `workspace.released`.
+#[test]
+fn e3b_38_release_route_in_use_is_409_and_leaves_wipe_pending() {
+    let (work, held, _) = node_with_a_removed_members_slot();
+    let node = &work.node;
+    let a = tenant_a().public();
+    let waiting = (SlotState::WipePending, Some((a, held)), None);
+
+    work.runner.set_wipe(WipeBehaviour::InUse);
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release")}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "workspace_in_use"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(facts(node, "slot0"), waiting, "waits for its wipe");
+    assert!(
+        row(node, "slot0").wipe_begun_at().is_some(),
+        "the intent is recorded"
+    );
+    assert_eq!(audit_count(node, "workspace.released"), 1);
+
+    work.runner.set_wipe(WipeBehaviour::Ok(2));
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release-again")}),
+    );
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"slot": "slot0", "entries_removed": 2})),
+        "{}",
+        r.text()
+    );
+    assert_eq!(facts(node, "slot0"), (SlotState::Free, None, None));
+    assert_eq!(audit_count(node, "workspace.released"), 1, "recorded once");
+    assert_eq!(audit_count(node, "workspace.wipe.begun"), 1, "begun once");
+    assert_eq!(audit_count(node, "workspace.wipe.done"), 1);
+}
+
+/// E3b.38: a release that finished, sent again, gets its stored answer
+/// without asking the runner, even after the member's purge; and with
+/// nothing to release a new request is a 409.
+#[test]
+fn e3b_38_release_replay_returns_the_stored_response() {
+    let (work, held, not_before) = node_with_a_removed_members_slot();
+    let node = &work.node;
+    let a = tenant_a().public();
+    work.runner.set_wipe(WipeBehaviour::Ok(9));
+    let body = json!({"operation_id": op("release")});
+    let r = post(node, &member_release_path(a), &body);
+    let answer = json!({"slot": "slot0", "entries_removed": 9});
+    assert_eq!((r.status, r.json()), (200, answer.clone()), "{}", r.text());
+
+    let again = post(node, &member_release_path(a), &body);
+    assert_eq!(
+        (again.status, again.json()),
+        (200, answer.clone()),
+        "resend"
+    );
+    assert_eq!(wipes(&work.runner).len(), 1, "wiped once");
+
+    // The purge runs later, as the operator's command does; the resend is
+    // still answered.
+    node.clock.set(not_before + 1);
+    let now = UnixTime::from_secs(node.now());
+    {
+        let mut store = node.store();
+        store
+            .begin_purge(a, now, Actor::Operator)
+            .expect("begin the purge");
+        store
+            .finish_purge(a, held, now, Actor::Operator)
+            .expect("finish the purge");
+    }
+    assert_eq!(
+        audit_count(node, "workspace.wipe_pending"),
+        0,
+        "no slot moved"
+    );
+    let after = post(node, &member_release_path(a), &body);
+    assert_eq!(
+        (after.status, after.json()),
+        (200, answer),
+        "after the purge"
+    );
+    assert_eq!(wipes(&work.runner).len(), 1, "still wiped once");
+
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release-new")}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "nothing left to release: {}",
+        r.text()
+    );
+    assert_eq!(audit_count(node, "workspace.released"), 1);
+}
+
+/// E3b.38: a crash between the release and the wipe leaves the slot
+/// `wipe_pending`, and the member's `wipe-workspace` finishes it.
+#[test]
+fn e3b_38_crash_after_release_is_finished_by_wipe_workspace() {
+    let (work, held, _) = node_with_a_removed_members_slot();
+    let node = &work.node;
+    let a = tenant_a().public();
+    // The release alone, as a request that died after its transaction.
+    let mutation = Mutation::new(
+        EventId::from_bytes([0xcd; 32]),
+        admin().public(),
+        UnixTime::from_secs(node.now()),
+    )
+    .with_operation_id(op("release").parse().expect("an operation id"));
+    let rows = node
+        .store()
+        .release_workspace(&mutation, a, None)
+        .expect("release in the store only");
+    assert_eq!(rows.len(), 1, "one slot");
+    assert_eq!(
+        facts(node, "slot0"),
+        (SlotState::WipePending, Some((a, held)), None)
+    );
+    assert!(wipes(&work.runner).is_empty(), "nothing wiped yet");
+
+    work.runner.set_wipe(WipeBehaviour::Ok(4));
+    let r = post(
+        node,
+        &member_wipe_path(a),
+        &json!({"operation_id": op("wipe")}),
+    );
+    assert_eq!(
+        (r.status, r.json()),
+        (200, json!({"slot": "slot0", "entries_removed": 4})),
+        "{}",
+        r.text()
+    );
+    assert_eq!(facts(node, "slot0"), (SlotState::Free, None, None));
+    assert_eq!(audit_count(node, "workspace.released"), 1);
+    assert_eq!(audit_count(node, "workspace.wipe.done"), 1);
+}
+
+/// E3b.38: an active or suspended member's slot is not released: 409, the
+/// runner is not asked and nothing is recorded.
+#[test]
+fn e3b_38_release_route_refuses_a_suspended_member() {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    let node = &work.node;
+    let a = tenant_a().public();
+    let application = approved(&work, 0xab, "write");
+    installed_on(node, &tenant_a(), &application, "write", "slot0");
+
+    let audit = node.audit_len();
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release")}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "an active member: {}",
+        r.text()
+    );
+    assert_eq!(node.audit_len(), audit, "nothing recorded");
+
+    let r = member_action(node, &tenant_a(), "suspend");
+    assert_eq!(r.status, 200, "suspend: {}", r.text());
+    let audit = node.audit_len();
+    let r = post(
+        node,
+        &member_release_path(a),
+        &json!({"operation_id": op("release-2")}),
+    );
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (409, "conflict"),
+        "a suspended member: {}",
+        r.text()
+    );
+    assert!(
+        r.text().contains("suspend and remove the member first"),
+        "the refusal says what to do: {}",
+        r.text()
+    );
+    assert_eq!(node.audit_len(), audit, "nothing recorded");
+    assert!(wipes(&work.runner).is_empty(), "the runner was never asked");
+    assert_eq!(facts(node, "slot0").0, SlotState::Assigned, "kept");
 }
 
 /// E3b.29: a quarantined slot is wiped only when the request says

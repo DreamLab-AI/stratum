@@ -901,7 +901,11 @@ impl Store {
     /// (the purge's actor) appended: the workspace outlives the pod data
     /// until the administrator wipes it, and the key is not admitted again
     /// before that. A `reserved` slot goes too, since a crash between the
-    /// reservation and the marker may have left a marker on it.
+    /// reservation and the marker may have left a marker on it. A slot the
+    /// administrator already released ([`Store::release_workspace`]) is
+    /// `wipe_pending` or free by then and is not moved again, so a purge
+    /// after a release writes no slot record and takes no slot that has
+    /// since gone to another owner.
     ///
     /// # Errors
     ///

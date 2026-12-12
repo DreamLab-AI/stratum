@@ -869,6 +869,14 @@ pub enum SlotError {
     /// membership the store holds, or already hold another slot.
     #[error("owner and generation do not match the workspace slot")]
     OwnerMismatch,
+    /// The member is not `removed` or `cancelled`, so its workspace slot
+    /// cannot be released.
+    #[error("member has not departed; its workspace slot cannot be released")]
+    MemberNotDeparted,
+    /// The reason given for a release is empty, too long or holds a
+    /// control character.
+    #[error("release reason is empty, too long or holds a control character")]
+    InvalidReason,
     /// The operation ID was already used by a different request.
     #[error(transparent)]
     OperationConflict(#[from] OperationConflictError),

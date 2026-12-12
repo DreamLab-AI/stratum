@@ -332,6 +332,10 @@ impl CliError {
 }
 
 /// The advice for a server error code a person can meet, or `None`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm of advice for each server code a person can meet"
+)]
 fn server_hint(code: &str) -> Option<&'static str> {
     let hint = {
         match code {
@@ -386,7 +390,8 @@ fn server_hint(code: &str) -> Option<&'static str> {
             "workspace_present" => {
                 "this key's workspace slot from an earlier membership has not been wiped: the \
                  administrator runs `stratum member wipe-workspace <did>` (after `stratumd purge \
-                 --member <did>`), and then issues a new invitation"
+                 --member <did>`), or `stratum member release-workspace <did>` to free a \
+                 removed member's slot before the purge, and then issues a new invitation"
             }
             "workspace_in_use" => {
                 "a container of the slot's owner, or one that mounts the slot, still exists, so \
@@ -402,7 +407,9 @@ fn server_hint(code: &str) -> Option<&'static str> {
                 "the slot's marker or filesystem is not what the request expects, and the node \
                  has quarantined the slot. `stratum workspace list` shows the cause and whom the \
                  marker names; then `stratum workspace reinstate <slot>` returns it to its \
-                 owner, or `stratum member wipe-workspace --slot <slot> --quarantined` empties it"
+                 owner, or `stratum member wipe-workspace --slot <slot> --quarantined` empties \
+                 it. (`stratum member release-workspace <did>` frees a removed member's slot \
+                 that is not quarantined)"
             }
             "application_unavailable" => {
                 "the application is withdrawn or disabled and cannot be installed now; \

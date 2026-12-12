@@ -27,9 +27,9 @@
 //!   `guide` (`describe`, `check`, `apply`; see below),
 //!   `sign-challenge`, `audit checkpoint`, `backup`, `invite`
 //!   (`create`, `list`, `revoke`), `member` (`list`, `show`, `repair`,
-//!   `cancel`, `suspend`, `resume`, `archive`, `remove`, `wipe-workspace`;
-//!   see [`SuspendOptions`], [`RemoveOptions`] and
-//!   [`WipeWorkspaceOptions`]), `workspace` (`list`, `reinstate`),
+//!   `cancel`, `suspend`, `resume`, `archive`, `remove`, `wipe-workspace`,
+//!   `release-workspace`; see [`SuspendOptions`], [`RemoveOptions`],
+//!   [`WipeWorkspaceOptions`] and [`ReleaseWorkspaceOptions`]), `workspace` (`list`, `reinstate`),
 //!   `application` (`add`, `list`, `withdraw`, `approve`, `disable`; see
 //!   [`ApplicationAction`]) and `installations`.
 //!   Every authenticated request is signed with
@@ -187,7 +187,7 @@ pub use steward::{StewardInviteOptions, MAX_STEWARD_INVITATION_LIFETIME, STEWARD
 pub use tls::{KeyExchange, TlsOptions};
 pub use token::{BootstrapToken, TokenFileError};
 pub use url::{LoopbackUrl, ParseUrlError};
-pub use workspace::{WipeWorkspaceOptions, WIPE_REQUEST_TIMEOUT};
+pub use workspace::{ReleaseWorkspaceOptions, WipeWorkspaceOptions, WIPE_REQUEST_TIMEOUT};
 
 /// The default node URL: the loopback address the controller listens on by
 /// default.

@@ -74,7 +74,8 @@
 //!   ([`QuarantineView`], [`MarkerView`]) and the runner's last report
 //!   ([`SlotRunnerView`]); [`WipeWorkspaceRequest`] and
 //!   [`ReinstateSlotRequest`] are the bodies of the wipe and reinstatement
-//!   routes, and [`WipeBlockedEntry`] names the entry a wipe stopped at.
+//!   routes, [`ReleaseWorkspaceRequest`] is the body of the release of a
+//!   departed member's slot (answered with a [`WipeWorkspaceResponse`]), and [`WipeBlockedEntry`] names the entry a wipe stopped at.
 //! - **Profile document.** [`profile_card_path`] and [`profile_owner`] give
 //!   the one public path per pod and the gate's byte-exact matcher for it;
 //!   [`profile_card`] and [`profile_acl`] are the document and ACL a client
@@ -263,9 +264,9 @@ pub use sessions::{
     MAX_SESSION_NAME_LEN, MAX_TERM_DIM, MAX_WS_PAYLOAD_BYTES,
 };
 pub use workspace::{
-    MarkerView, QuarantineView, ReinstateSlotRequest, ReinstateSlotResponse, SlotEntry,
-    SlotListResponse, SlotRunnerView, WipeBlockedEntry, WipeWorkspaceRequest,
-    WipeWorkspaceResponse,
+    release_reason_is_valid, MarkerView, QuarantineView, ReinstateSlotRequest,
+    ReinstateSlotResponse, ReleaseWorkspaceRequest, SlotEntry, SlotListResponse, SlotRunnerView,
+    WipeBlockedEntry, WipeWorkspaceRequest, WipeWorkspaceResponse, MAX_RELEASE_REASON_CHARS,
 };
 
 /// The version of the signed-request profile [`verify_request`] enforces and
