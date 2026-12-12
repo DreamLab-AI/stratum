@@ -34,7 +34,7 @@ use stratum_node_core::{
 };
 use stratum_signer::client::ClientError;
 use stratum_signer::wire::{codes as signer_codes, SetSecretWire};
-use stratum_store::{SecretRecord, SecretRecordState};
+use stratum_store::{Mutation, SecretRecord, SecretRecordState, StoredResponse};
 
 use super::{
     authenticate_read, check_node, from_stored, installation_in_path, json, manifest_of, owned,
@@ -132,6 +132,21 @@ pub(super) fn list(app: &App, ctx: &super::RequestCtx, now: UnixTime) -> Answer 
     ))
 }
 
+/// The store's read-only checks of a secret change, run before the signer is
+/// asked (see `Store::precheck_secret_change`).
+fn precheck(
+    app: &App,
+    mutation: &Mutation,
+    id: &str,
+    name: &str,
+    set: bool,
+) -> Result<Option<StoredResponse>, Refusal> {
+    app.core()
+        .store
+        .precheck_secret_change(mutation, id, name, set)
+        .map_err(super::installation_error)
+}
+
 /// `POST /api/v1/installations/{id}/secret`.
 pub(super) fn set(app: &App, ctx: &super::RequestCtx, now: UnixTime) -> Answer {
     let id = installation_in_path(ctx, "/secret")?;
@@ -160,6 +175,12 @@ pub(super) fn set(app: &App, ctx: &super::RequestCtx, now: UnixTime) -> Answer {
             .find(|declared| declared.name == request.name)
             .ok_or_else(undeclared)?
     };
+    // What the record call would refuse is found before the signer is
+    // changed: a finished operation, a conflicting operation ID, an
+    // installation that is no longer open and an owner who is not active.
+    if let Some(stored) = precheck(app, &mutation, &id, &request.name, true)? {
+        return Ok(from_stored(stored));
+    }
     // The exact bytes the member signed. A body that is not UTF-8 is not a
     // JSON text and was refused when it was parsed.
     let body = ctx
@@ -225,6 +246,9 @@ pub(super) fn delete(app: &App, ctx: &super::RequestCtx, now: UnixTime) -> Answe
             .ok_or_else(undeclared)?;
         (declared, installation.app_pk())
     };
+    if let Some(stored) = precheck(app, &mutation, &id, &request.name, false)? {
+        return Ok(from_stored(stored));
+    }
     // An installation whose key does not exist yet holds nothing at the
     // signer.
     if let Some(pk) = app_pk {
