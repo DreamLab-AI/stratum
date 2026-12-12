@@ -152,6 +152,10 @@ define_stubs() {
     id() { if [[ ${1:-} == -u && ${!#} == memuser ]]; then echo 4242; else command id "$@"; fi; }
     getent() { if [[ ${2:-} == memuser ]]; then echo 'memuser:x:4242:4242::/nonexistent:/bin/false'; else command getent "$@"; fi; }
     ip() { cat -- "$CASE/ip.out"; }
+    # The tenant user's commands: logged, then run as the test's own user.
+    # The absolute tool paths the script names are run by base name (the host
+    # running the tests may not have them at those paths).
+    as_tenant() { local c=$1; shift; printf 'as_tenant %s %s\n' "$c" "$*" >>"$LOG"; command "${c##*/}" "$@"; }
 }
 
 OUT='' RC=0
@@ -609,6 +613,77 @@ host_eval '
 '
 expect "check_reports_missing_member_dir" "$(rc_is 0)" "$(has "PASS  item 9 member directory $HEX1: $MEMDIR/$HEX1, owner uid 4242, group 165535, 0750")" \
     "$(has "FAIL  item 9 member directory $HEX2: $MEMDIR/$HEX2 does not exist (member-dirs makes it)")" "$(has 'fails=1')"
+
+# ---------------------------------------------------------------------------
+# undo --with-bridges compares resolved paths (a mount through a symlink alias).
+
+new_case
+ln -s -- "$PARENT" "$CASE/alias"
+mounts node "$CASE/alias/proj/lease"
+host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+expect "undo_with_bridges_refuses_a_bridge_mounted_through_a_symlinked_parent" "$(rc_is 1)" "$(exists "$LEASE")" "$(gone "$RUNNER")" \
+    "$(has "FAILED: $LEASE left in place: a container on the node daemon mounts $CASE/alias/proj/lease")"
+
+new_case
+ln -s -- "$RUNNER" "$CASE/runner-link"
+mounts tenant "$CASE/runner-link/runner.sock"
+host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+expect "undo_with_bridges_refuses_a_bridge_mounted_through_a_symlink_to_it" "$(rc_is 1)" "$(exists "$RUNNER")" \
+    "$(has "FAILED: $RUNNER left in place: a container on the tenant daemon mounts $CASE/runner-link/runner.sock")"
+
+new_case
+mkdir -p -- "$CASE/elsewhere"
+ln -s -- "$CASE/elsewhere" "$CASE/other-link"
+mounts node "$CASE/other-link"
+host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+expect "undo_with_bridges_ignores_a_mount_that_resolves_elsewhere" "$(rc_is 0)" "$(gone "$LEASE")" "$(gone "$RUNNER")"
+
+# ---------------------------------------------------------------------------
+# prepare item 5 never lets root write or read inside the tenant-owned home.
+
+new_case
+mkdir -p -- "$CASE/home/tenant"
+tar -czf "$CASE/extras.tgz" -C "$CASE" --files-from=/dev/null
+host_eval '
+    EXTRAS=$CASE/extras.tgz DOCKER_CLI=/usr/bin/true DRY_RUN=0
+    load_tenant
+    dry_skip() { return 1; }
+    tenant_writes_rootful() { return 1; }
+    check_rootless() { U5_MSG="incomplete"; return 1; }
+    verify_inputs() { return 0; }
+    extras_members() { :; }
+    install_tenant_file() { :; }
+    state_add() { :; }
+    note_created() { :; }
+    stop() { printf "stopped: %s\n" "$*"; exit 1; }
+    prep_item5
+'
+expect "prepare_makes_tenant_bin_as_the_tenant_not_as_root" "$(log_has "as_tenant /bin/mkdir -m 0755 -- $CASE/home/tenant/bin")" \
+    "$(log_lacks "install -d")" "$(t test -d "$CASE/home/tenant/bin")"
+
+new_case
+mkdir -p -- "$CASE/home/tenant/bin"
+printf 'payload\n' >"$CASE/src"
+cp -- "$CASE/src" "$CASE/home/tenant/bin/tool"
+host_eval 'load_tenant; DRY_RUN=0; stop() { printf "stopped: %s\n" "$*"; exit 1; }; install_tenant_file "$CASE/src" tool'
+expect "installed_tenant_file_is_hashed_as_the_tenant" "$(rc_is 0)" "$(log_has "as_tenant /usr/bin/sha256sum -- $CASE/home/tenant/bin/tool")"
+printf 'other\n' >"$CASE/home/tenant/bin/tool"
+host_eval 'load_tenant; DRY_RUN=0; stop() { printf "stopped: %s\n" "$*"; exit 1; }; install_tenant_file "$CASE/src" tool'
+expect "a_differing_tenant_file_is_refused" "$(rc_is 1)" "$(has 'exists and differs; refusing to overwrite it')"
+
+new_case
+mkdir -p -- "$CASE/home/tenant"
+head -c 20000 /dev/zero | tr '\0' 'x' >"$CASE/home/tenant/big"
+host_eval 'load_tenant
+    as_tenant() { printf "as_tenant %s\n" "$*" >>"$LOG"; shift 3; command head "$@"; }
+    tenant_read_text "$TH/big" | wc -c'
+expect "tenant_files_are_read_bounded_and_as_the_tenant" "$(rc_is 0)" "$(t eq "$OUT" 4096)" \
+    "$(log_has "as_tenant /usr/bin/timeout 10 /usr/bin/head -c 4096 -- $CASE/home/tenant/big")"
+
+# No root-side install -d, chown or cat under the tenant or node home may come back.
+leaks=$(grep -nE '^[^#]*(install -d|chown|chmod|mkdir)[^|;]*\$\{?(TH|NH)\b' "$SCRIPT" | grep -vE 'as_tenant|as_node' || true)
+leaks+=$(grep -nE '^[^#]*\$\(cat -- [^)]*\$\{?(TH|NH)\b' "$SCRIPT" || true)
+if [[ -z $leaks ]]; then pass "no_root_write_or_read_under_a_daemon_user_home"; else fail "no_root_write_or_read_under_a_daemon_user_home" "$leaks"; fi
 
 # ---------------------------------------------------------------------------
 # host-addresses.

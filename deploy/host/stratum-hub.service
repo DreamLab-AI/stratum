@@ -57,6 +57,8 @@ SystemCallArchitectures=native
 # them. Raise them for a heavy server.
 MemoryMax=2G
 TasksMax=512
+# The hub holds env_file secrets in memory; a core file would keep them on disk.
+LimitCORE=0
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -62,10 +62,19 @@ RUN apt-get update \
  && command -v readelf >/dev/null
 
 COPY deploy/cargo-auditable.sha256 /pins/
-RUN cargo install cargo-auditable --version "=${CARGO_AUDITABLE_VERSION}" --locked \
- && archive=$(find "$CARGO_HOME/registry/cache" -name "cargo-auditable-${CARGO_AUDITABLE_VERSION}.crate") \
- && test -n "$archive" \
- && echo "$(cat /pins/cargo-auditable.sha256)  $archive" | sha256sum -c -
+# The archive is downloaded, checked against its pin and only then unpacked and
+# built: a build script of the crate or of a dependency never runs before the
+# check, and what is built is the file that was checked. The crate carries its
+# own Cargo.lock, which --locked then holds.
+ADD https://static.crates.io/crates/cargo-auditable/cargo-auditable-${CARGO_AUDITABLE_VERSION}.crate /auditable/cargo-auditable.crate
+WORKDIR /auditable
+RUN echo "$(cat /pins/cargo-auditable.sha256)  cargo-auditable.crate" | sha256sum -c - \
+ && tar -xzf cargo-auditable.crate --no-same-owner \
+ && test -f "cargo-auditable-${CARGO_AUDITABLE_VERSION}/Cargo.lock" \
+ && cargo install --locked --path "cargo-auditable-${CARGO_AUDITABLE_VERSION}" \
+ && command -v cargo-auditable >/dev/null \
+ && rm -rf /auditable
+WORKDIR /
 
 # Fails the build if any named binary lacks the cargo-auditable section, so a
 # silent fallback to a plain build cannot pass. Also lists each binary's
@@ -162,15 +171,18 @@ RUN install -d -o 65532 -g 65532 -m 0700 \
       /vol/signer-app /vol/proxy-run /vol/egress-run
 
 
-# --- The client, from crates.io with its own lock file. The downloaded
-# archive must match the committed checksum.
+# --- The client, from crates.io with its own lock file. The archive is
+# downloaded and checked against the committed checksum before it is unpacked,
+# so no build script of the client or its dependencies runs ahead of the check.
 FROM tools AS client
 ARG STRATUM_VERSION
 COPY deploy/stratum-node-cli.sha256 /pins/
-RUN cargo auditable install stratum-node-cli --version "=${STRATUM_VERSION}" --locked --root /out \
- && archive=$(find "$CARGO_HOME/registry/cache" -name "stratum-node-cli-${STRATUM_VERSION}.crate") \
- && test -n "$archive" \
- && echo "$(cat /pins/stratum-node-cli.sha256)  $archive" | sha256sum -c - \
+ADD https://static.crates.io/crates/stratum-node-cli/stratum-node-cli-${STRATUM_VERSION}.crate /cli/stratum-node-cli.crate
+WORKDIR /cli
+RUN echo "$(cat /pins/stratum-node-cli.sha256)  stratum-node-cli.crate" | sha256sum -c - \
+ && tar -xzf stratum-node-cli.crate --no-same-owner \
+ && test -f "stratum-node-cli-${STRATUM_VERSION}/Cargo.lock" \
+ && cargo auditable install --locked --path "stratum-node-cli-${STRATUM_VERSION}" --root /out \
  && assert-auditable /out/bin/stratum
 
 

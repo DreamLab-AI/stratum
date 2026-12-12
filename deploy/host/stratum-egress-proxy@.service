@@ -8,12 +8,14 @@
 # names it as STRATUM_WORKSPACE_EGRESS_SOCKET, which `stratum-instance
 # <instance> egress check` compares with it.
 #
-# A fixed unprivileged user, not DynamicUser: a dynamic user's state directory
-# lives under the root-only /var/lib/private, so the tenant daemon could not
-# reach the socket to mount it. The state directory is mode 0755 for the same
-# reason; the socket itself is 0666 and is the only thing in it. Put the
-# socket outside /run and /etc: a rootless tenant daemon has private copies of
-# both and cannot mount what was written there after it started.
+# A fixed unprivileged user of its own, `stratum-egress` (made by
+# `stratum-instance <instance> egress install`, shared by every instance on the
+# host), not the shared `nobody` account and not DynamicUser: a dynamic user's
+# state directory lives under the root-only /var/lib/private, so the tenant
+# daemon could not reach the socket to mount it. The state directory is mode
+# 0755 for the same reason; the socket itself is 0666 and is the only thing in
+# it. Put the socket outside /run and /etc: a rootless tenant daemon has private
+# copies of both and cannot mount what was written there after it started.
 #
 # The built-in allowlist covers the harnesses and package registries. To add
 # hosts, write /etc/stratum/egress-<instance>.allow (one pattern per line, `#`
@@ -28,7 +30,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=nobody
+User=stratum-egress
 EnvironmentFile=-/etc/stratum/egress-%i.env
 ExecStart=/usr/local/bin/stratum-egress-proxy --socket /var/lib/stratum-egress-%i/egress.sock --mode 666 $STRATUM_EGRESS_PROXY_ARGS
 Restart=on-failure

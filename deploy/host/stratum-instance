@@ -840,7 +840,30 @@ do_host() { # CMD ARGS...
 # Two regular files with the same content (coreutils only).
 same_file() { [[ -f $1 && -f $2 && $(sha256sum <"$1") == "$(sha256sum <"$2")" ]]; }
 
+# The account the egress unit runs as: its own, so no other service on the host
+# shares its uid (and can signal it or read its /proc entries). One for every
+# instance; made by `egress install`.
+EGRESS_USER=stratum-egress
+
 egress_socket_for() { printf '/var/lib/stratum-egress-%s/egress.sock' "$1"; }
+
+nologin_shell() { command -v nologin 2>/dev/null || printf '/usr/sbin/nologin'; }
+
+# Makes the egress account when it is missing; an existing one is used as it is
+# (never uid 0). Its state directory is chowned by systemd at the next start, so
+# an install that ran as `nobody` is moved over by the restart below.
+ensure_egress_user() {
+    local entry uid
+    if entry=$(getent passwd "$EGRESS_USER" 2>/dev/null); then
+        IFS=: read -r _ _ uid _ <<<"$entry"
+        [[ $uid != 0 ]] || die "$EGRESS_USER is uid 0; the egress proxy must not run as root"
+        return 0
+    fi
+    command -v useradd >/dev/null 2>&1 || die "useradd not found; create the system user $EGRESS_USER and run egress install again"
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$(nologin_shell)" -- "$EGRESS_USER" ||
+        die "cannot create the user $EGRESS_USER"
+    printf 'created the system user %s\n' "$EGRESS_USER"
+}
 
 # egress install|check [--dry-run] for the selected instance.
 do_egress() { # SUBCOMMAND [--dry-run]
@@ -869,6 +892,8 @@ do_egress() { # SUBCOMMAND [--dry-run]
         else printf 'FAIL  egress socket: STRATUM_WORKSPACE_EGRESS_SOCKET is %s, the unit serves %s\n' "${have:-unset}" "$want"; fails=$((fails + 1)); fi
         if [[ -f $dest && ! -L $dest ]] && same_file "$src" "$dest"; then printf 'PASS  egress unit: %s matches the release\n' "$dest"
         else printf 'FAIL  egress unit: %s is missing, a symlink or differs from the release (egress install)\n' "$dest"; fails=$((fails + 1)); fi
+        if getent passwd "$EGRESS_USER" >/dev/null 2>&1; then printf 'PASS  egress user: %s exists\n' "$EGRESS_USER"
+        else printf 'FAIL  egress user: %s does not exist (egress install makes it)\n' "$EGRESS_USER"; fails=$((fails + 1)); fi
         if command -v systemctl >/dev/null 2>&1; then
             if systemctl is-enabled --quiet "$unit" 2>/dev/null; then printf 'PASS  egress service: %s is enabled\n' "$unit"
             else printf 'FAIL  egress service: %s is not enabled\n' "$unit"; fails=$((fails + 1)); fi
@@ -901,6 +926,8 @@ do_egress() { # SUBCOMMAND [--dry-run]
     fi
     if [[ $dry == 1 ]]; then
         printf 'DRY RUN: nothing will be changed.\n'
+        if getent passwd "$EGRESS_USER" >/dev/null 2>&1; then printf 'egress user %s exists\n' "$EGRESS_USER"
+        else printf 'would run: useradd --system --user-group --no-create-home --home-dir /nonexistent --shell %s -- %s\n' "$(nologin_shell)" "$EGRESS_USER"; fi
         printf 'would install %s as %s\n' "$src" "$dest"
         printf 'would run: systemctl daemon-reload\n'
         printf 'would run: systemctl enable --now %s\n' "$unit"
@@ -908,6 +935,7 @@ do_egress() { # SUBCOMMAND [--dry-run]
         printf 'would then serve %s (mode 666)\n' "$want"
         return 0
     fi
+    ensure_egress_user
     if ! same_file "$src" "$dest" 2>/dev/null; then
         tmp=$(mktemp -- "$UNIT_DIR/.stratum-egress.XXXXXX")
         install -m 0644 -- "$src" "$tmp"

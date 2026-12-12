@@ -153,7 +153,7 @@ if ! command -v nix-store >/dev/null 2>&1; then
       done < <(grep -aoE '/nix/store/[a-z0-9]{32}-[A-Za-z0-9._+-]+' "$lib" | sort -u)
     done
     have_gcc_lib=0
-    for f in "$OUT_DIR"/nix-store/*/lib/libgcc_s.so.1; do have_gcc_lib=1; done
+    for _ in "$OUT_DIR"/nix-store/*/lib/libgcc_s.so.1; do have_gcc_lib=1; done
     if [ "$have_gcc_lib" -eq 0 ]; then
       echo "warn: $(basename "$glibc_dir") names no directory with libgcc_s.so.1; the image's load check will fail" >&2
     fi

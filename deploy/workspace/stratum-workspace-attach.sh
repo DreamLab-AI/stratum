@@ -129,6 +129,7 @@ if [ "$WORKHORSE" = 1 ]; then
   # codebase-memory's daemon socket wants a directory it owns under a parent
   # that is not world-writable (so not /tmp); the tmpfs home is that, and
   # its socket does not outlive the worker.
+  # shellcheck disable=SC2174  # $HOME exists; .cbm-run is the only component made
   mkdir -p -m 0700 "$HOME/.cbm-run"
   mkdir -p /workspace/.stratum
 fi
@@ -195,10 +196,14 @@ if [ "$WORKHORSE" = 1 ]; then
     PROFILE_ARGS=""
     [ -f "$PROFILE" ] && PROFILE_ARGS="--profile $PROFILE"
     # shellcheck disable=SC2086
-    "$SKILLS_BIN" project --home "$HOME" --mcp "$REGISTRY" --store "$SKILLS_STORE" \
+    # A broken profile must not stop the workspace attaching: the failure is
+    # recorded in project.log and said once on stderr, and attach goes on.
+    if ! "$SKILLS_BIN" project --home "$HOME" --mcp "$REGISTRY" --store "$SKILLS_STORE" \
       --sidecars "$SIDECAR_DIR" $PROFILE_ARGS \
       --report /workspace/.stratum/projection-report.json \
-      >/workspace/.stratum/project.log 2>&1 || true
+      >/workspace/.stratum/project.log 2>&1; then
+      echo "stratum-skills project failed (see /workspace/.stratum/project.log)" >&2
+    fi
     if ! pgrep -f "stratum-skills check" >/dev/null 2>&1; then
       nohup "$SKILLS_BIN" check --store "$SKILLS_STORE" --sidecars "$SIDECAR_DIR" --mcp "$REGISTRY" \
         --json /workspace/.stratum/skills-check.json \

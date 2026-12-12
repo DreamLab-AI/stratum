@@ -59,6 +59,7 @@ case "\$2" in
     stratum-node) echo "stratum-node:x:991:991::$T/home/node:/bin/bash" ;;
     stratum-jobs) echo "stratum-jobs:x:992:992::$T/home/jobs:/bin/bash" ;;
     stratum-jobs-forum) echo "stratum-jobs-forum:x:990:990::$T/home/jobs-forum:/bin/bash" ;;
+    stratum-egress) [[ -e $T/egress-user ]] || exit 2; echo "stratum-egress:x:\${STRATUM_TEST_EGRESS_UID:-993}:993::/nonexistent:/usr/sbin/nologin" ;;
     *) exit 2 ;;
 esac
 EOF
@@ -100,7 +101,13 @@ case $1 in
     *) exit 0 ;;
 esac
 EOF
-chmod 0755 "$STUBS/getent" "$STUBS/runuser" "$STUBS/ip" "$STUBS/systemctl"
+# `useradd` stand-in: records the call and makes the account exist for getent.
+cat >"$STUBS/useradd" <<'EOF'
+#!/bin/bash
+printf 'useradd %s\n' "$*" >>"$STRATUM_TEST_USERADD"
+: >"$STRATUM_TEST_EGRESS_USER_FILE"
+EOF
+chmod 0755 "$STUBS/useradd" "$STUBS/getent" "$STUBS/runuser" "$STUBS/ip" "$STUBS/systemctl"
 
 export PATH="$STUBS:$PATH"
 export STRATUM_INSTANCE_DIR=$INST
@@ -108,6 +115,7 @@ export STRATUM_TEST_LOG=$LOG
 export STRATUM_TEST_CONFIG=$T/config.yaml
 export STRATUM_TEST_IPOUT=$T/ip.out STRATUM_TEST_IPLOG=$T/ip.log STRATUM_TEST_SYSTEMCTL=$T/systemctl.log
 export STRATUM_UNIT_DIR=$T/units
+export STRATUM_TEST_USERADD=$T/useradd.log STRATUM_TEST_EGRESS_USER_FILE=$T/egress-user
 ADDRS=192.0.2.10/32,198.51.100.1/32,2001:db8::10/128
 write_ip() {
     cat >"$STRATUM_TEST_IPOUT" <<'EOF'
@@ -169,8 +177,9 @@ write_forum() {
 
 reset() {
     rm -f -- "$INST"/* "$LOG" "$STRATUM_TEST_IPLOG" "$STRATUM_TEST_SYSTEMCTL" "$STRATUM_UNIT_DIR"/*
-    : >"$LOG"; : >"$STRATUM_TEST_IPLOG"; : >"$STRATUM_TEST_SYSTEMCTL"
-    unset STRATUM_TEST_IP_FAIL STRATUM_TEST_NOT_ENABLED STRATUM_TEST_NOT_ACTIVE
+    : >"$LOG"; : >"$STRATUM_TEST_IPLOG"; : >"$STRATUM_TEST_SYSTEMCTL"; : >"$STRATUM_TEST_USERADD"
+    rm -f -- "$STRATUM_TEST_EGRESS_USER_FILE"
+    unset STRATUM_TEST_EGRESS_UID STRATUM_TEST_IP_FAIL STRATUM_TEST_NOT_ENABLED STRATUM_TEST_NOT_ACTIVE
     write_ip
     write_unified
     write_forum
@@ -679,23 +688,26 @@ reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"
 run_wrapper forum egress install --dry-run
 if expect_rc "egress_unit_install_dry_run" 0 && [[ $OUT == *"would install $UNIT as $T/units/stratum-egress-proxy@.service"* ]] &&
     [[ $OUT == *"would run: systemctl daemon-reload"* && $OUT == *"would run: systemctl enable --now stratum-egress-proxy@forum"* ]] &&
+    [[ $OUT == *"would run: useradd --system --user-group --no-create-home"*"-- stratum-egress"* ]] && [[ ! -s $STRATUM_TEST_USERADD ]] &&
     [[ ! -e $T/units/stratum-egress-proxy@.service && ! -s $STRATUM_TEST_SYSTEMCTL ]]; then
     pass "egress_unit_install_dry_run: says what it would do and does none of it"
 else fail "egress_unit_install_dry_run" "out: $OUT" "err: $ERR" "systemctl: $(cat "$STRATUM_TEST_SYSTEMCTL")"; fi
 
 run_wrapper forum egress install
 if expect_rc "egress install" 0 && [[ $(sha256sum <"$UNIT") == "$(sha256sum <"$T/units/stratum-egress-proxy@.service")" ]] &&
-    [[ $(cat "$STRATUM_TEST_SYSTEMCTL") == $'systemctl daemon-reload\nsystemctl enable --now stratum-egress-proxy@forum' ]]; then
+    [[ $(cat "$STRATUM_TEST_SYSTEMCTL") == $'systemctl daemon-reload\nsystemctl enable --now stratum-egress-proxy@forum' ]] &&
+    [[ $OUT == *"created the system user stratum-egress"* && $(wc -l <"$STRATUM_TEST_USERADD") == 1 ]] &&
+    grep -q -- '^useradd --system --user-group --no-create-home --home-dir /nonexistent --shell .* -- stratum-egress$' "$STRATUM_TEST_USERADD"; then
     pass "egress install copies the unit, reloads systemd and enables stratum-egress-proxy@forum"
 else fail "egress install copies the unit, reloads systemd and enables stratum-egress-proxy@forum" "out: $OUT" "err: $ERR" "systemctl: $(cat "$STRATUM_TEST_SYSTEMCTL")"; fi
 
 : >"$STRATUM_TEST_SYSTEMCTL"
 run_wrapper forum egress install
-if expect_rc "egress install again" 0 && [[ $OUT == *"already installed"* ]]; then pass "a second egress install finds the unit installed and still enables it"
+if expect_rc "egress install again" 0 && [[ $OUT == *"already installed"* ]] && [[ $(wc -l <"$STRATUM_TEST_USERADD") == 1 ]]; then pass "a second egress install finds the unit installed and still enables it"
 else fail "a second egress install finds the unit installed and still enables it" "out: $OUT" "err: $ERR"; fi
 
 run_wrapper forum egress check
-if expect_rc "egress check" 0 && [[ $OUT == *"PASS  egress socket"* && $OUT == *"PASS  egress unit"* && $OUT == *"is enabled"* && $OUT == *"is running"* ]]; then
+if expect_rc "egress check" 0 && [[ $OUT == *"PASS  egress socket"* && $OUT == *"PASS  egress unit"* && $OUT == *"is enabled"* && $OUT == *"is running"* && $OUT == *"PASS  egress user: stratum-egress exists"* ]]; then
     pass "egress check passes for the installed unit and the matching socket"
 else fail "egress check passes for the installed unit and the matching socket" "out: $OUT" "err: $ERR"; fi
 
@@ -738,15 +750,36 @@ reset
 run_wrapper forum egress install
 expect_rc "egress install without the socket setting" 2 && expect_err_has "egress install without the socket setting" "STRATUM_WORKSPACE_EGRESS_SOCKET" && pass "egress install needs the instance's socket setting"
 
+# The account: an existing one is used as it is, uid 0 is refused, a missing one
+# fails the check.
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"; : >"$STRATUM_TEST_EGRESS_USER_FILE"
+run_wrapper forum egress install
+if expect_rc "egress install with the user present" 0 && [[ ! -s $STRATUM_TEST_USERADD && $OUT != *"created the system user"* ]]; then pass "egress install leaves an existing stratum-egress account alone"
+else fail "egress install leaves an existing stratum-egress account alone" "out: $OUT" "err: $ERR"; fi
+
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"; : >"$STRATUM_TEST_EGRESS_USER_FILE"
+STRATUM_TEST_EGRESS_UID=0 run_wrapper forum egress install
+if expect_rc "egress install, user is uid 0" 2 && expect_err_has "egress install, user is uid 0" "must not run as root" && [[ ! -e $T/units/stratum-egress-proxy@.service && ! -s $STRATUM_TEST_SYSTEMCTL ]]; then
+    pass "egress install refuses a stratum-egress account that is uid 0"
+else fail "egress install refuses a stratum-egress account that is uid 0" "err: $ERR"; fi
+
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"
+run_wrapper forum egress install
+rm -f -- "$STRATUM_TEST_EGRESS_USER_FILE"
+run_wrapper forum egress check
+if expect_rc "egress check, user missing" 1 && [[ $OUT == *"FAIL  egress user: stratum-egress does not exist"* ]]; then pass "egress check fails when the stratum-egress account is missing"
+else fail "egress check fails when the stratum-egress account is missing" "out: $OUT"; fi
+
 # The unit itself: a fixed user (a dynamic user's state directory is under the
 # root-only /var/lib/private), the socket where the template says, and the
 # allowlist only when its environment file names one.
 unit_ok=1
-for want in 'User=nobody' 'StateDirectory=stratum-egress-%i' 'StateDirectoryMode=0755' 'EnvironmentFile=-/etc/stratum/egress-%i.env' \
+for want in 'User=stratum-egress' 'StateDirectory=stratum-egress-%i' 'StateDirectoryMode=0755' 'EnvironmentFile=-/etc/stratum/egress-%i.env' \
     'ExecStart=/usr/local/bin/stratum-egress-proxy --socket /var/lib/stratum-egress-%i/egress.sock --mode 666 $STRATUM_EGRESS_PROXY_ARGS' \
     'NoNewPrivileges=yes' 'ProtectSystem=strict' 'CapabilityBoundingSet=' 'WantedBy=multi-user.target'; do
     grep -qxF -- "$want" "$UNIT" || { unit_ok=0; printf '      unit lacks: %s\n' "$want"; }
 done
+if grep -q '^User=nobody' "$UNIT"; then unit_ok=0; printf '      unit runs as the shared nobody account\n'; fi
 if grep -q '^DynamicUser' "$UNIT"; then unit_ok=0; printf '      unit uses DynamicUser\n'; fi
 if [[ $unit_ok == 1 ]]; then pass "the egress unit serves the template socket as a fixed user with hardening"; else fail "the egress unit serves the template socket as a fixed user with hardening"; fi
 

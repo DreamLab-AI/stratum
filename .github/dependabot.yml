@@ -1,0 +1,8 @@
+# Keeps the full-commit-SHA pins in .github/workflows current: each update names
+# the new commit and its version tag in the comment beside it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

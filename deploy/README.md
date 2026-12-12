@@ -275,7 +275,7 @@ If the workspace is in use (a container of the member, or one mounting the slot,
 - **`remove-slots --slot <slot>`** (repeatable) takes the named slots out of a project, and their per-slot directories with `rmdir`, only once the slot is gone and the directory is empty. Contents are never deleted. It touches no bridge. Use `--dry-run` first.
 - **`undo --project <name>` keeps the bridge directories** (the lease and runner bridges and the project directory) and prints `kept (in service)` for each, unless you pass `--with-bridges`. With it, any bridge mounted by a container on the node, tenant or rootful daemon is refused, as is an ancestor of one, and every bridge is refused if a daemon cannot be listed. `undo --dry-run` ends with a "would remove directories" line and exits as the real run would.
 - **`member-dirs`** makes `<memory dir>/<member hex>` for each `--member` (also `check --memory-dir <dir> --member <hex>`), the one command a new member needs before their first attach when memory is on. `--memory-dir` must be root-owned and not group- or world-writable.
-- **`stratum-instance <instance> egress install|check [--dry-run]`** installs `deploy/host/stratum-egress-proxy@.service` and enables `stratum-egress-proxy@<instance>`, the allowlisting proxy that workspaces with no network reach over a Unix socket (`/var/lib/stratum-egress-<instance>/egress.sock`). `install` needs root and refuses to replace a unit it did not write. `check` fails unless `STRATUM_WORKSPACE_EGRESS_SOCKET` in the instance file is that path, so a node that keeps its proxy socket elsewhere must change one or the other before it uses the unit. **The unit runs as `nobody`,** a shared account, because a dynamic user's state directory would be unreachable to the tenant daemon. The proxy is a separate program from the egress service above and does not check host addresses. A node that does not run the proxy is not affected.
+- **`stratum-instance <instance> egress install|check [--dry-run]`** installs `deploy/host/stratum-egress-proxy@.service` and enables `stratum-egress-proxy@<instance>`, the allowlisting proxy that workspaces with no network reach over a Unix socket (`/var/lib/stratum-egress-<instance>/egress.sock`). `install` needs root and refuses to replace a unit it did not write. `check` fails unless `STRATUM_WORKSPACE_EGRESS_SOCKET` in the instance file is that path, so a node that keeps its proxy socket elsewhere must change one or the other before it uses the unit. **The unit runs as its own system user, `stratum-egress`,** which `egress install` creates when it is missing (not `nobody`, a shared account, and not a dynamic user, whose state directory would be unreachable to the tenant daemon); a node that installed the alpha.21 unit runs `egress install` again to move over (the unit is replaced and restarted). The proxy is a separate program from the egress service above and does not check host addresses. A node that does not run the proxy is not affected.
 
 **Harnesses.**
 
@@ -773,7 +773,7 @@ Install, as root:
 install -m 0755 stratum-telemetry /usr/local/bin/
 install -m 0644 deploy/host/stratum-telemetry.service /etc/systemd/system/
 install -m 0644 deploy/examples/telemetry.example.env /etc/stratum/telemetry.env   # then fill it in
-systemctl edit stratum-telemetry.service    # [Service] User= and Group= of the operator account
+systemctl edit stratum-telemetry.service    # [Service] User= and Group= of the operator account (without it the daemon runs as root)
 systemctl enable --now stratum-telemetry.service
 ```
 
