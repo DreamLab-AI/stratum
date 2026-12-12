@@ -178,6 +178,9 @@ flows exclusively through `stratum-egress-proxy`:
   - Resolves DNS on the proxy side and REFUSES all loopback, RFC 1918
     private, link-local, ULA, and cloud-metadata IP addresses (anti-SSRF)
   - Tunnels opaque TLS bytes to approved destinations only
+  - Serves at most 1,024 connections at once (the next is answered
+    `503 Service Unavailable`) and closes a tunnel that carries no byte in
+    either direction for 60 seconds; a failed `accept` is logged and retried
 ```
 
 ### Default Allowlist Domains

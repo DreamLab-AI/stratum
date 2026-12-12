@@ -204,7 +204,7 @@ async fn handle_client(
             break;
         }
     }
-    let Some((remote_addr, mut upstream)) = upstream else {
+    let Some((remote_addr, upstream)) = upstream else {
         write_error(&mut client, "502 Bad Gateway", "upstream connect failed").await?;
         return Ok(());
     };
@@ -299,8 +299,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 }
 
 /// Copies both ways between `client` and `upstream` until either side closes
-/// or nothing has moved in either direction for `idle`.
-async fn tunnel<A, B>(client: A, upstream: B, idle: Duration)
+/// or nothing has moved in either direction for `idle`, then drops both.
+pub async fn tunnel<A, B>(client: A, upstream: B, idle: Duration)
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -452,6 +452,6 @@ mod tests {
         task.await.expect("tunnel ends");
         let mut rest = Vec::new();
         client_side.read_to_end(&mut rest).await.expect("closed");
-        assert!(rest.is_empty());
+        assert_eq!(rest, Vec::<u8>::new());
     }
 }

@@ -22,6 +22,7 @@
 //! docker_socket = "/var/run/docker.sock"   # for container targets
 //! socket_owner = 327675                    # the workspace user as the host sees it
 //! socket_mode = "600"
+//! idle_timeout_secs = 300                  # a relayed stream quiet this long is closed
 //!
 //! [[sidecar]]
 //! name = "systemone"
@@ -44,13 +45,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use stratum_egress::proxy::tunnel;
+
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Relayed connections served at once, across every sidecar socket. Each
+/// holds two descriptors.
+const MAX_CONNECTIONS: usize = 512;
+/// Connects into a container's network namespace in flight at once. Each is
+/// a blocking-pool task that starts a thread of its own.
+const MAX_NETNS_CONNECTS: usize = 64;
+/// The default for `idle_timeout_secs`.
+const DEFAULT_IDLE_SECS: u64 = 300;
+/// Pause after a failed `accept`, so a descriptor shortage is waited out
+/// rather than spun on at full CPU.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Time allowed for the whole Docker inspect call.
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most bytes read from the Docker socket for one inspect answer. The
+/// container's JSON is tens of kilobytes.
+const DOCKER_ANSWER_CAP: u64 = 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -79,12 +99,20 @@ struct Config {
     /// Socket permissions, octal; `600` with `socket_owner`.
     #[serde(default = "default_mode")]
     socket_mode: String,
+    /// Seconds a relayed stream may carry no byte in either direction before
+    /// it is closed. At least 1; default 300.
+    #[serde(default = "default_idle")]
+    idle_timeout_secs: u64,
     #[serde(default)]
     sidecar: Vec<Sidecar>,
 }
 
 fn default_mode() -> String {
     "600".to_owned()
+}
+
+fn default_idle() -> u64 {
+    DEFAULT_IDLE_SECS
 }
 
 fn default_docker() -> PathBuf {
@@ -152,6 +180,32 @@ struct Resolved {
 #[derive(Debug, Default)]
 struct PidCache(Mutex<BTreeMap<String, Resolved>>);
 
+/// What every connection of the process shares.
+#[derive(Debug)]
+struct Shared {
+    cache: PidCache,
+    docker: PathBuf,
+    /// Bounds concurrent relayed connections.
+    connections: Arc<Semaphore>,
+    /// Bounds concurrent netns connects.
+    netns: Semaphore,
+    idle: Duration,
+}
+
+/// The container's network namespace was not the one resolved: the PID was
+/// recycled, or the container restarted. The cached PID is dropped and the
+/// container looked up again.
+#[derive(Debug)]
+struct StaleNetns;
+
+impl std::fmt::Display for StaleNetns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the process is no longer the container")
+    }
+}
+
+impl std::error::Error for StaleNetns {}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -162,6 +216,9 @@ async fn main() -> Result<()> {
         .with_context(|| format!("read {}", args.config.display()))?;
     let config: Config =
         toml::from_str(&text).with_context(|| format!("parse {}", args.config.display()))?;
+    if config.idle_timeout_secs == 0 {
+        bail!("idle_timeout_secs must be at least 1");
+    }
     let mut seen = BTreeSet::new();
     let mut plan = Vec::new();
     for sc in &config.sidecar {
@@ -192,8 +249,13 @@ async fn main() -> Result<()> {
     if config.socket_owner.is_none() && mode & 0o077 != 0 {
         tracing::warn!("no socket_owner: every host account can connect to the sidecar sockets");
     }
-    let cache = Arc::new(PidCache::default());
-    let docker = Arc::new(config.docker_socket.clone());
+    let shared = Arc::new(Shared {
+        cache: PidCache::default(),
+        docker: config.docker_socket.clone(),
+        connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        netns: Semaphore::new(MAX_NETNS_CONNECTS),
+        idle: Duration::from_secs(config.idle_timeout_secs),
+    });
     let mut tasks = Vec::new();
     for (sc, target) in plan {
         let path = sc.socket(&config.socket_dir);
@@ -202,30 +264,18 @@ async fn main() -> Result<()> {
         }
         let listener =
             UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
+        // Mode first, while this process still owns the socket: after the
+        // chown it would need CAP_FOWNER to change it.
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
         // Each socket belongs to the workspace user alone (and root).
         if let Some(uid) = config.socket_owner {
             std::os::unix::fs::chown(&path, Some(uid), None)
                 .with_context(|| format!("chown {} to {uid}", path.display()))?;
         }
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
         tracing::info!(socket = %path.display(), ?target, "relay listening");
-        let cache = Arc::clone(&cache);
-        let docker = Arc::clone(&docker);
-        tasks.push(tokio::spawn(async move {
-            loop {
-                let Ok((client, _)) = listener.accept().await else { continue };
-                let target = target.clone();
-                let cache = Arc::clone(&cache);
-                let docker = Arc::clone(&docker);
-                let label = format!("{}-{}", sc.name, sc.port);
-                tokio::spawn(async move {
-                    match connect(&target, &cache, &docker).await {
-                        Ok(upstream) => relay(client, upstream).await,
-                        Err(e) => tracing::warn!(sidecar = %label, error = %format!("{e:#}"), "upstream connect failed"),
-                    }
-                });
-            }
-        }));
+        let shared = Arc::clone(&shared);
+        let label = format!("{}-{}", sc.name, sc.port);
+        tasks.push(tokio::spawn(accept_loop(listener, target, label, shared)));
     }
     stop.wait().await;
     for sc in &config.sidecar {
@@ -234,11 +284,39 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn relay(mut client: UnixStream, mut upstream: TcpStream) {
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+/// Accepts on one sidecar socket for ever. An `accept` error is transient
+/// (typically descriptor exhaustion): it is logged and the loop pauses, so
+/// it does not spin. Over the connection cap the new client is dropped.
+async fn accept_loop(listener: UnixListener, target: Target, label: String, shared: Arc<Shared>) {
+    loop {
+        let client = match listener.accept().await {
+            Ok((client, _)) => client,
+            Err(err) => {
+                tracing::warn!(sidecar = %label, error = %err, "accept failed; retrying");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&shared.connections).try_acquire_owned() else {
+            tracing::warn!(sidecar = %label, cap = MAX_CONNECTIONS, "relay at its connection cap; client dropped");
+            continue;
+        };
+        let target = target.clone();
+        let shared = Arc::clone(&shared);
+        let label = label.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            match connect(&target, &shared).await {
+                Ok(upstream) => tunnel(client, upstream, shared.idle).await,
+                Err(e) => {
+                    tracing::warn!(sidecar = %label, error = %format!("{e:#}"), "upstream connect failed");
+                }
+            }
+        });
+    }
 }
 
-async fn connect(target: &Target, cache: &PidCache, docker: &Path) -> Result<TcpStream> {
+async fn connect(target: &Target, shared: &Shared) -> Result<TcpStream> {
     match target {
         Target::Tcp(addr) => {
             let addr = addr.clone();
@@ -249,38 +327,81 @@ async fn connect(target: &Target, cache: &PidCache, docker: &Path) -> Result<Tcp
             Ok(stream)
         }
         Target::Netns { container, port } => {
-            let resolved = resolve(container, cache, docker).await?;
             let port = *port;
-            let std_stream =
-                tokio::task::spawn_blocking(move || connect_in_netns(resolved.pid, port))
-                    .await
-                    .context("netns connect task")??;
-            std_stream.set_nonblocking(true)?;
-            Ok(TcpStream::from_std(std_stream)?)
+            // Two goes at most: the second follows a container that
+            // restarted or a recycled PID, with a fresh look-up.
+            for attempt in 0..2 {
+                let resolved = resolve(
+                    container,
+                    shared,
+                    if attempt == 0 {
+                        Lookup::Cached
+                    } else {
+                        Lookup::Fresh
+                    },
+                )
+                .await?;
+                let permit = shared.netns.acquire().await.context("netns limit")?;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    connect_in_netns(Path::new("/proc"), resolved.pid, &resolved.id, port)
+                })
+                .await
+                .context("netns connect task")?;
+                drop(permit);
+                match outcome {
+                    Ok(std_stream) => {
+                        std_stream.set_nonblocking(true)?;
+                        return Ok(TcpStream::from_std(std_stream)?);
+                    }
+                    Err(e) if attempt == 0 && e.downcast_ref::<StaleNetns>().is_some() => {
+                        tracing::info!(container = %container, "container PID is stale; looking it up again");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            bail!("container {container}: its PID changed twice while connecting")
         }
     }
 }
 
-/// The cached PID if it still belongs to the container; otherwise asks
-/// Docker again.
-async fn resolve(container: &str, cache: &PidCache, docker: &Path) -> Result<Resolved> {
-    let cached = cache.0.lock().expect("pid cache").get(container).cloned();
-    if let Some(r) = cached {
-        let cgroup = fs::read_to_string(format!("/proc/{}/cgroup", r.pid)).unwrap_or_default();
-        if cgroup.contains(&r.id) {
-            return Ok(r);
+/// Whether [`resolve`] may use the cached PID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Cached,
+    Fresh,
+}
+
+/// The cached PID if it still belongs to the container; otherwise (or when
+/// `lookup` is `Fresh`) asks Docker again.
+async fn resolve(container: &str, shared: &Shared, lookup: Lookup) -> Result<Resolved> {
+    if lookup == Lookup::Cached {
+        let cached = shared
+            .cache
+            .0
+            .lock()
+            .expect("pid cache")
+            .get(container)
+            .cloned();
+        if let Some(r) = cached {
+            let cgroup = fs::read_to_string(format!("/proc/{}/cgroup", r.pid)).unwrap_or_default();
+            if cgroup.contains(&r.id) {
+                return Ok(r);
+            }
         }
     }
-    let fresh = inspect(container, docker).await?;
-    cache
+    let found = inspect(container, &shared.docker).await?;
+    shared
+        .cache
         .0
         .lock()
         .expect("pid cache")
-        .insert(container.to_owned(), fresh.clone());
-    Ok(fresh)
+        .insert(container.to_owned(), found.clone());
+    Ok(found)
 }
 
 /// `GET /containers/<name>/json` over the Docker socket: `State.Pid`, `Id`.
+/// The whole call takes at most [`DOCKER_TIMEOUT`] and the answer is read up
+/// to [`DOCKER_ANSWER_CAP`] bytes.
 async fn inspect(container: &str, docker: &Path) -> Result<Resolved> {
     let valid = container
         .chars()
@@ -288,13 +409,27 @@ async fn inspect(container: &str, docker: &Path) -> Result<Resolved> {
     if !valid {
         bail!("container name {container:?} is not valid");
     }
+    tokio::time::timeout(DOCKER_TIMEOUT, inspect_unbounded(container, docker))
+        .await
+        .with_context(|| {
+            format!("container {container}: the Docker socket did not answer in time")
+        })?
+}
+
+async fn inspect_unbounded(container: &str, docker: &Path) -> Result<Resolved> {
     let mut s = UnixStream::connect(docker)
         .await
         .with_context(|| format!("connect {}", docker.display()))?;
     let req = format!("GET /containers/{container}/json HTTP/1.0\r\nHost: docker\r\n\r\n");
     s.write_all(req.as_bytes()).await?;
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await?;
+    (&mut s)
+        .take(DOCKER_ANSWER_CAP + 1)
+        .read_to_end(&mut buf)
+        .await?;
+    if u64::try_from(buf.len()).map_or(true, |n| n > DOCKER_ANSWER_CAP) {
+        bail!("container {container}: the Docker answer is over {DOCKER_ANSWER_CAP} bytes");
+    }
     let text = String::from_utf8_lossy(&buf);
     let (head, body) = text
         .split_once("\r\n\r\n")
@@ -317,26 +452,50 @@ async fn inspect(container: &str, docker: &Path) -> Result<Resolved> {
     })
 }
 
-/// Connects to `127.0.0.1:port` from inside the network namespace of `pid`.
+/// Opens the network namespace of `pid` and checks, after holding it, that
+/// the process is still the container `id`.
+///
+/// The order is the point: the descriptor is opened first, then the cgroup
+/// is read. If the PID was recycled before the open, the cgroup names
+/// another container; if it is recycled after, the open descriptor still
+/// pins the container's own namespace. Either way `setns` on this
+/// descriptor lands in the container or not at all.
+fn open_verified_netns(proc_root: &Path, pid: u32, id: &str) -> Result<fs::File> {
+    let ns = fs::File::open(proc_root.join(format!("{pid}/ns/net")))
+        .with_context(|| format!("open netns of {pid}"))?;
+    let cgroup = fs::read_to_string(proc_root.join(format!("{pid}/cgroup"))).unwrap_or_default();
+    if !cgroup.contains(id) {
+        return Err(StaleNetns.into());
+    }
+    Ok(ns)
+}
+
+/// Connects to `127.0.0.1:port` from inside the network namespace of `pid`,
+/// which must still be the container `id` ([`open_verified_netns`]).
 /// Runs on a thread of its own: the namespace switch affects only this
 /// thread, which ends when the connection is made; the socket keeps the
-/// namespace it was created in.
-fn connect_in_netns(pid: u32, port: u16) -> Result<StdTcpStream> {
-    let handle = std::thread::spawn(move || -> Result<StdTcpStream> {
-        let ns = fs::File::open(format!("/proc/{pid}/ns/net"))
-            .with_context(|| format!("open netns of {pid}"))?;
-        rustix::thread::move_into_link_name_space(
-            std::os::fd::AsFd::as_fd(&ns),
-            Some(rustix::thread::LinkNameSpaceType::Network),
-        )
-        .context("setns into the container's network namespace")?;
-        let addr: SocketAddr = ("127.0.0.1", port)
-            .to_socket_addrs()?
-            .next()
-            .context("address")?;
-        StdTcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-            .with_context(|| format!("127.0.0.1:{port} in the container"))
-    });
+/// namespace it was created in. A thread that cannot be started is an error,
+/// not a panic.
+fn connect_in_netns(proc_root: &Path, pid: u32, id: &str, port: u16) -> Result<StdTcpStream> {
+    let proc_root = proc_root.to_owned();
+    let id = id.to_owned();
+    let handle = std::thread::Builder::new()
+        .name("netns-connect".into())
+        .spawn(move || -> Result<StdTcpStream> {
+            let ns = open_verified_netns(&proc_root, pid, &id)?;
+            rustix::thread::move_into_link_name_space(
+                std::os::fd::AsFd::as_fd(&ns),
+                Some(rustix::thread::LinkNameSpaceType::Network),
+            )
+            .context("setns into the container's network namespace")?;
+            let addr: SocketAddr = ("127.0.0.1", port)
+                .to_socket_addrs()?
+                .next()
+                .context("address")?;
+            StdTcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+                .with_context(|| format!("127.0.0.1:{port} in the container"))
+        })
+        .context("start the netns thread")?;
     handle
         .join()
         .map_err(|_| anyhow::anyhow!("netns thread panicked"))?
@@ -376,5 +535,153 @@ mod tests {
         let mut s = sc(Some("a:1"), None, None);
         s.name = "../x".into();
         assert!(s.target().is_err());
+    }
+
+    fn shared(cap: usize, docker: PathBuf) -> Arc<Shared> {
+        Arc::new(Shared {
+            cache: PidCache::default(),
+            docker,
+            connections: Arc::new(Semaphore::new(cap)),
+            netns: Semaphore::new(MAX_NETNS_CONNECTS),
+            idle: Duration::from_secs(300),
+        })
+    }
+
+    /// Over the connection cap a client is dropped, and the loop keeps
+    /// accepting: a client that arrives after a slot frees is relayed.
+    #[tokio::test]
+    async fn the_relay_drops_a_client_over_its_connection_cap_and_keeps_accepting() {
+        let dir = tempfile::tempdir().expect("dir");
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = upstream.local_addr().expect("addr");
+        let echo = tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = upstream.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4];
+                    while let Ok(n) = c.read(&mut b).await {
+                        if n == 0 || c.write_all(&b[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let sock = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let state = shared(1, PathBuf::from("/nonexistent"));
+        let task = tokio::spawn(accept_loop(
+            listener,
+            Target::Tcp(addr.to_string()),
+            "t-1".into(),
+            Arc::clone(&state),
+        ));
+
+        let mut first = UnixStream::connect(&sock).await.expect("first");
+        first.write_all(b"ping").await.expect("write");
+        let mut got = [0u8; 4];
+        first.read_exact(&mut got).await.expect("echo");
+        assert_eq!(&got, b"ping");
+
+        // The one slot is held: the second client is closed unanswered.
+        let mut second = UnixStream::connect(&sock).await.expect("second");
+        let mut rest = Vec::new();
+        second.read_to_end(&mut rest).await.expect("closed");
+        assert_eq!(rest, Vec::<u8>::new());
+
+        // The slot frees; a later client is relayed.
+        drop(first);
+        let mut third = loop {
+            let mut c = UnixStream::connect(&sock).await.expect("third");
+            c.write_all(b"pong").await.expect("write");
+            let mut b = [0u8; 4];
+            match c.read_exact(&mut b).await {
+                Ok(_) => {
+                    assert_eq!(&b, b"pong");
+                    break c;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let _ = third.shutdown().await;
+        task.abort();
+        echo.abort();
+    }
+
+    /// A Docker socket that accepts and never answers is given up on after
+    /// the call's time limit, not waited on for ever.
+    #[tokio::test(start_paused = true)]
+    async fn inspect_gives_up_on_a_docker_socket_that_never_answers() {
+        let dir = tempfile::tempdir().expect("dir");
+        let sock = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let holder = tokio::spawn(async move {
+            let (_held, _) = listener.accept().await.expect("accept");
+            std::future::pending::<()>().await;
+        });
+        let err = inspect("agentbox", &sock).await.expect_err("times out");
+        assert!(
+            format!("{err:#}").contains("did not answer in time"),
+            "{err:#}"
+        );
+        holder.abort();
+    }
+
+    /// An answer over the byte cap is refused, not buffered.
+    #[tokio::test]
+    async fn inspect_refuses_an_answer_over_the_byte_cap() {
+        let dir = tempfile::tempdir().expect("dir");
+        let sock = dir.path().join("docker.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let server = tokio::spawn(async move {
+            let (mut c, _) = listener.accept().await.expect("accept");
+            let mut req = [0u8; 256];
+            let _ = c.read(&mut req).await;
+            let big = vec![b'a'; 2 * 1024 * 1024];
+            let _ = c.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+            let _ = c.write_all(&big).await;
+        });
+        let err = inspect("agentbox", &sock).await.expect_err("too large");
+        assert!(format!("{err:#}").contains("over"), "{err:#}");
+        server.abort();
+    }
+
+    /// A fake `/proc/<pid>` with a given cgroup text.
+    fn fake_proc(cgroup: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("dir");
+        let pid = dir.path().join("77");
+        fs::create_dir_all(pid.join("ns")).expect("ns");
+        fs::write(pid.join("ns/net"), "").expect("net");
+        fs::write(pid.join("cgroup"), cgroup).expect("cgroup");
+        dir
+    }
+
+    /// The namespace descriptor is only handed on when, after it is held,
+    /// the process's cgroup names the container; otherwise the connect is
+    /// refused as stale before any `setns`.
+    #[test]
+    fn a_pid_that_is_no_longer_the_container_is_refused_before_setns() {
+        let id = "a".repeat(64);
+        let other = fake_proc(&format!("0::/docker/{}\n", "b".repeat(64)));
+        let err = open_verified_netns(other.path(), 77, &id).expect_err("stale");
+        assert!(err.downcast_ref::<StaleNetns>().is_some());
+        let err = connect_in_netns(other.path(), 77, &id, 1).expect_err("stale");
+        assert!(err.downcast_ref::<StaleNetns>().is_some());
+
+        let same = fake_proc(&format!("0::/docker/{id}\n"));
+        open_verified_netns(same.path(), 77, &id).expect("the container's own PID");
+    }
+
+    #[test]
+    fn idle_timeout_is_300_seconds_unless_set() {
+        let text = "socket_dir = \"/x\"\nidle_timeout_secs = 0\n";
+        let config: Config = toml::from_str(text).expect("parses");
+        assert_eq!(config.idle_timeout_secs, 0, "main refuses a zero");
+        let config: Config = toml::from_str("socket_dir = \"/x\"").expect("parses");
+        assert_eq!(config.idle_timeout_secs, DEFAULT_IDLE_SECS);
     }
 }
