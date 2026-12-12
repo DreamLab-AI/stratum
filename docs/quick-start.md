@@ -71,7 +71,7 @@ dc restart node
 
 `config apply` shows the change and asks before applying.
 
-Until the name is served publicly, members reach the node on its host with `--connect 127.0.0.1:7461`. To serve it, run a tunnel connector on the host that points the public name at the gate's loopback listener (`http://127.0.0.1:7461`) and leaves the `Host` header as the public name; the node opens no inbound port. Members then need only `--origin https://stratum.example`, and the client opens TLS 1.3 to that name. The details and the checks to run afterwards are in [the client reference](crates/stratum-node-cli.md#public-origin) and [its contract](expectations/public-origin.md). The tunnel has not been run on a host yet.
+Until the name is served publicly, members reach the node on its host with `--connect 127.0.0.1:7461`. To serve it, run a tunnel connector on the host that points the public name at the gate's loopback listener (`http://127.0.0.1:7461`) and leaves the `Host` header as the public name; the node opens no inbound port. Members then need only `--origin https://stratum.example`, and the client opens TLS 1.3 to that name. The details and the checks to run afterwards are in [the client reference](crates/stratum-node-cli.md#public-origin) and [its contract](expectations/public-origin.md). A tunnel connector has been run on a host ([public-origin record](evidence/public-origin/host-run.md)).
 
 **7. Start the runner.** It runs on the tenant daemon, as the tenant daemon user, and needs the node's identity. Build its image and the report application's, and save both where the tenant daemon user can read them:
 
