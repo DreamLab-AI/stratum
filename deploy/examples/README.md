@@ -18,7 +18,7 @@ keep it there.
 | [profile.gateway.example.toml](profile.gateway.example.toml) | `stratum-skills project --profile`: optional features that point a harness at the model gateway | the workspace operator |
 | [floor.example.md](floor.example.md) | `STRATUM_WORKSPACE_FLOOR_FILE` (see [deploy/README.md](../README.md#host-side)): the floor instruction file mounted read-only into workspaces | the node administrator |
 
-The repository [README](../../README.md#quick-start) uses them in order, and
+The [quick start](../../docs/quick-start.md) uses them in order, and
 [deploy/README.md](../README.md) and [deploy/host/README.md](../host/README.md)
 explain every value.
 

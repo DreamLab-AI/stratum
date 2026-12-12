@@ -4,7 +4,7 @@ Source decision: D09 in [ADR](../design/ADR.md) (the "declaratively ordered per-
 
 ## Status of this contract
 
-Revision 1 (8 December 2026), written with the build of `stratum-sessions`. Cases marked **tests** are checked by `cargo test -p stratum-sessions`. T16 to T21 and T23 to T25 run against a real tmux server on a private socket and say `skipped` on standard error on a machine without tmux; they have been run on tmux 3.8 only. Cases marked **host** need a workspace on a node and are not yet run. Nothing here has been run in a workspace container.
+Revision 1 (8 December 2026), written with the build of `stratum-sessions`. Cases marked **tests** are checked by `cargo test -p stratum-sessions`. T16 to T21 and T23 to T25 run against a real tmux server on a private socket and say `skipped` on standard error on a machine without tmux; they have been run on tmux 3.8 only. Cases marked **host** need a workspace on a node. Some were run at alpha.10 and alpha.17 ([alpha.10](../evidence/step-4b/alpha10-host-run.md), [alpha.17](../evidence/step-4b/alpha17-host-run.md)), and T30 and T31 at alpha.20 ([record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)); the rest are marked in the table.
 
 ## What this slice delivers, and what it leaves out
 
@@ -77,8 +77,8 @@ Left out, with the reason:
 | T27 | In a real workspace on an image that carries the binary, the first `stratum attach` shows the eight tabs with `alpha` current, and every tab has the proxy variables, the memory socket variable and the secrets file's names. Detaching and attaching again changes nothing. | host: passed except the secrets names, [record](../evidence/step-4b/alpha10-host-run.md) |
 | T28 | A member declaration written in the workspace takes effect at the first attach after the worker restarts, takes effect at once with `stratum-sessions apply` and `apply --reorder`, and is still there after the worker restarts. | host: passed, [record](../evidence/step-4b/alpha10-host-run.md) |
 | T29 | T16 to T21 hold on the tmux the image ships (Debian bookworm, 3.3a). | host: `stratum-sessions list` on 3.3a at alpha.17; T16 to T21 not run on the image, [record](../evidence/step-4b/alpha17-host-run.md) |
-| T30 | On an image without the binary, an attach still seeds the eight tabs. | host |
-| T31 | On a node that sets `--workspace-auth-root`, a job granted the slot can neither read nor write the member declaration. | host |
+| T30 | On an image without the binary, an attach still seeds the eight tabs. | host: passed at alpha.20, with a control on the unchanged image, [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance) |
+| T31 | On a node that sets `--workspace-auth-root`, a job granted the slot can neither read nor write the member declaration. | host: passed at alpha.20 (the job read the slot file and could not read or write the declaration), [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance) |
 
 What `stratum-sessions` does not do, stated so that nobody relies on it:
 

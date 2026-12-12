@@ -4,7 +4,7 @@ The definition of a Stratum node's configuration file, `stratum.toml`. One stati
 
 It is published on crates.io because both the node and the `stratum` client use it: during setup the client recomputes the preview itself and refuses to sign unless it matches the node's byte for byte. It does no filesystem, network, clock or environment access and never resolves a secret reference.
 
-Diagrams and the register of known limits: [PUB-02](../diagrams/published/02-node-config.md) (PUB-02.10 for the Step 3b-2 fields). Where the removal grace and the quota are applied: [FLOW-04](../diagrams/flows/04-member-lifecycle.md).
+Diagrams and the register of known limits: [PUB-02](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/published-02-node-config.md) (PUB-02.10 for the Step 3b-2 fields). Where the removal grace and the quota are applied: [FLOW-04](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-04-member-lifecycle.md).
 
 ## What it provides
 

@@ -168,7 +168,7 @@ Deleting it is not reversible.
 
 Wipe a slot with `stratum member wipe-workspace` before `undo`, with the
 runner still up: the wipe empties it and removes its marker, and `undo` then
-treats it as empty.
+treats it as empty (on a stopped or trial project only: see the warning below).
 
 ### The runner's scratch in `markers/`
 
@@ -199,6 +199,16 @@ and its rootless daemon already exist from the host spike, and they stay.
 
 `undo --project P` reverses only that project's slots and bridge directories.
 This is how a trial project is removed beside the operator's (E3b.37).
+
+**Warning: do not run `undo` on a node in service.** It is not a way to remove
+one slot from a running project. After `add-slots`, `undo --project P` reverses
+**every** item the state file records for that project and removes each one that
+is empty, including the live lease bridge directory, which is empty between
+jobs. The proxy keeps the old inode until restarted, job leases fail until the
+directory is made again, and `undo` ends with exit 1 ("some items were left in
+place"), which reads as a partial failure. Read the whole `--dry-run` output
+first, not a `tail` of it ([finding](../../docs/evidence/step-4f/alpha20-host-run.md#alpha20-findings)).
+
 `undo --host` reverses the host-wide items, and only once no project's records
 remain.
 

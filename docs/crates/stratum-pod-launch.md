@@ -2,7 +2,7 @@
 
 The entrypoint of the pod container, and its binary of the same name. Unpublished (`publish = false`): it exists to start the node's own pod server, so it is built from this repository and never installed from crates.io. Unix only.
 
-Diagrams and the findings recorded against this crate: [NODE-05, the pod server's entrypoint](../diagrams/node/05-pod-launch.md) · [the Step 2 system](../diagrams/flows/03-step2-system.md) · [the Step 3 system](../diagrams/flows/06-step3-system.md) · [the pod image and its mounts](../diagrams/deploy/01-container-deployment.md)
+Diagrams and the findings recorded against this crate: [NODE-05, the pod server's entrypoint](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-05-pod-launch.md) · [the Step 2 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-03-step2-system.md) · [the Step 3 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-06-step3-system.md) · [the pod image and its mounts](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/deploy-01-container-deployment.md)
 
 ## What it is for
 
@@ -89,4 +89,4 @@ On success the process becomes the pod server and there is no status of its own.
 - A `canonical-origin` file without its trailing newline is refused, not retried, so the controller must write it whole.
 - A second binary, `stratum-pod-launch-stand-in`, is built with the package for tests only; it prints its arguments and environment. The container image must copy only `stratum-pod-launch`.
 
-The findings above are marked in place in [NODE-05](../diagrams/node/05-pod-launch.md).
+The findings above are marked in place in [NODE-05](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-05-pod-launch.md).

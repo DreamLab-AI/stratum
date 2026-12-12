@@ -2,7 +2,7 @@
 
 The end-to-end test crate for Steps 2, 3a and 3b-1. Unpublished (`publish = false`) and holding no library code: its one test target, `e2e`, runs the real programs together.
 
-Diagrams: none of its own; see [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md), [the Step 2 system](../diagrams/flows/03-step2-system.md) and [the Step 3 system](../diagrams/flows/06-step3-system.md), and, for what the compose-file scenario checks, [the container deployment](../diagrams/deploy/01-container-deployment.md).
+Diagrams: none of its own; see [Step 3b-2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md), [the Step 2 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-03-step2-system.md) and [the Step 3 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-06-step3-system.md), and, for what the compose-file scenario checks, [the container deployment](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/deploy-01-container-deployment.md).
 
 ## What it is for
 

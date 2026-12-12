@@ -2,7 +2,7 @@
 
 The request filter in front of the pod server, and its binary, `stratum-gate`. Unpublished (`publish = false`): it is built from this repository and shipped in the node's container image, never installed from crates.io.
 
-Diagrams: [the gate request filter](../diagrams/node/04-gate.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [the member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [the step 2 system](../diagrams/flows/03-step2-system.md) · [the step 3 system](../diagrams/flows/06-step3-system.md)
+Diagrams: [the gate request filter](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-04-gate.md) · [Step 3b-2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md) · [the member lifecycle](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-04-member-lifecycle.md) · [the step 2 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-03-step2-system.md) · [the step 3 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-06-step3-system.md)
 
 ## What it is for
 

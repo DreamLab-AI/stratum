@@ -289,7 +289,7 @@ Details, limits and what is still unconfirmed:
 
 ## 8. Host Project Directories (Operator Opt-In, Off by Default)
 
-**Built, not run on a host.** The host operator may bind existing checkouts
+**Run on a host in part (alpha.20, [record](evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)).** The host operator may bind existing checkouts
 on the host into a named member's workspace, at their host path, read-only
 unless an entry says `rw`, from a root-written file the runner reads at start
 (`--project-mounts-file`, `deploy/tenant-compose.projects.yml`). Nothing a

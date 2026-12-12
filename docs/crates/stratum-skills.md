@@ -270,7 +270,7 @@ Nothing inspects what a member skill says. A skill is instructions to an agent, 
 
 ### What is not built
 
-A quota the member cannot exceed (M3), and a notice inside the harness for a linked member skill (M1). Everything in this section is built and tested in this repository, and none of it has had a host run. Still to be observed in a real workspace: a skill added there being found by `skills_search` and surviving a restart (S3); and the attach-time `check` report marking it member-made, the opt-in linking it into each harness, and `add` refusing past a limit with exit 3 (S12). In particular, that the attach script's `check` and `project` see `STRATUM_SKILLS_MEMBER_STORE` has only been tested by setting the variable for the binary, not on a node.
+A quota the member cannot exceed (M3), and a notice inside the harness for a linked member skill (M1). Everything in this section is built and tested in this repository, and has been run on a host in part: a skill added in a workspace was found by `skills_search` as member-made (alpha.10), and S12's link, shipped-profile and limit cases passed at alpha.17 ([records](../evidence/step-4b/alpha17-host-run.md)); the add, shipped and restore cases passed again at alpha.20 ([record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)). Still to be observed in a real workspace: a harness listing the linked skill (S12), and the wipe's refusals. In particular, that the attach script's `check` and `project` see `STRATUM_SKILLS_MEMBER_STORE` has only been tested by setting the variable for the binary, not on a node.
 
 ## Tool filter
 

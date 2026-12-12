@@ -2,7 +2,7 @@
 
 Custody of every key a Stratum node holds: the node key and one application key per installation. Internal to the node: it is not published to crates.io and is used by `stratum-controller` and the end-to-end tests. Unix only (the target is Linux).
 
-Diagrams and the findings recorded against this crate: [NODE-02, the signer](../diagrams/node/02-signer.md) for the crate itself, and [FLOW-05, key custody end to end](../diagrams/flows/05-key-custody.md) for how the controller, the store and the signer share custody. The backup and restore around it are in [FLOW-02](../diagrams/flows/02-backup-restore.md).
+Diagrams and the findings recorded against this crate: [NODE-02, the signer](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-02-signer.md) for the crate itself, and [FLOW-05, key custody end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-05-key-custody.md) for how the controller, the store and the signer share custody. The backup and restore around it are in [FLOW-02](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-02-backup-restore.md).
 
 ## What it is for
 

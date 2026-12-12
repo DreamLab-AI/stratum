@@ -2,7 +2,7 @@
 
 A node's configuration has 25 fields. If you would rather talk it through with a model than read the schema, `stratum guide` lets a model in a harness you already use propose values, while the checking and the applying stay with `stratum` and with you.
 
-**Status: built and run on a host.** The commands are in the client, tested against its fake node, and were run against a live node on 8 December 2026: [record](evidence/guided-setup/host-run.md). They are on `main`, not yet in a published release.
+**Status: built and run on a host.** The commands are in the client, tested against its fake node, and were run against a live node on 8 December 2026: [record](evidence/guided-setup/host-run.md). They were released in `0.1.0-alpha.12`.
 
 Stratum starts no model, holds no model credential and makes no network call for this beyond the loopback requests to your node. A node configured this way is identical to one configured with `stratum config apply --set`.
 

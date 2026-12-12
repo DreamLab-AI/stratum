@@ -4,7 +4,7 @@ The wire types and blocking clients for the node's two internal Step 3b-2 socket
 
 Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
-Diagrams: [NODE-06, the runner](../diagrams/node/06-runner.md) · [NODE-07, the pod proxy](../diagrams/node/07-pod-proxy.md) · [NODE-09, the work engine](../diagrams/node/09-work-engine.md)
+Diagrams: [NODE-06, the runner](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-06-runner.md) · [NODE-07, the pod proxy](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-07-pod-proxy.md) · [NODE-09, the work engine](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-09-work-engine.md)
 
 ## What it is for
 
