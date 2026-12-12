@@ -163,3 +163,21 @@ async fn upstream_down_is_502_and_never_retried() {
     assert_eq!(r.error_code(), "bad_gateway", "code");
     assert_eq!(h.upstream.count(), 1, "one attempt");
 }
+
+/// A pod server cannot forge the gate's start-hold marker: a `Stratum-Hold`
+/// field on its 503 is not in the relayed list, so it is dropped (the
+/// client's hold retry keys on that field).
+#[tokio::test]
+async fn a_pod_servers_stratum_hold_field_is_not_relayed() {
+    let h = Harness::start().await;
+    let target = format!("/pods/{}/forged", pk(&h.a));
+    h.upstream.set(Behaviour::Respond(
+        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nStratum-Hold: start\r\nContent-Length: 0\r\n\r\n"
+            .to_vec(),
+    ));
+    let raw = h.signed_put(&h.a, &target, b"x");
+    let r = send(h.addr, &raw).await;
+    assert_eq!(r.status, 503, "the pod server's own answer");
+    assert_eq!(r.header("retry-after"), Some("1"), "Retry-After is relayed");
+    assert_eq!(r.header("stratum-hold"), None, "the marker is not");
+}
