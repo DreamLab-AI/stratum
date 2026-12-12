@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use stratum_gate::{GateHandle, ManualClock};
 use stratum_node_core::NostrSecretKey;
 
 use crate::common::{
@@ -333,56 +334,115 @@ async fn a_mutation_dated_more_than_five_seconds_ahead_is_refused_and_five_is_ac
     assert_ne!(send(h.addr, &read).await.status, 401, "reads are unchanged");
 }
 
-/// Finding 17 (option b), the scenario in the report: an event dated T+59 is
-/// used at T; the gate restarts at T+1 with an empty replay cache. The event
-/// is refused after the restart, for as long as it is fresh, and the guard
-/// ends exactly at start + 5 + 60.
-#[tokio::test]
-async fn a_mutation_used_before_a_restart_is_refused_after_it_and_the_guard_ends_on_the_boundary() {
-    // Before the restart (clock T0): an event dated T0 + 59 is refused as
-    // too far ahead, so it cannot have been spent.
-    let h = Harness::start().await;
-    let t = format!("/pods/{}/replayed", pk(&h.a));
-    let event = |at: u64| put_req(&t, &sign(&h.a, "PUT", &t, Some(b"x"), at), b"x");
-    assert_eq!(send(h.addr, &event(T0 + 59)).await.status, 401, "before");
-
-    // After a restart at T0 + 1, the same event is refused too.
-    let tmp = tempfile::tempdir().expect("tempdir");
+/// A gate at clock `at` over a fresh upstream, ready to serve (the member
+/// directory has loaded). The caller shuts it down.
+async fn gate_at(
+    tmp: &std::path::Path,
+    a: &NostrSecretKey,
+    at: u64,
+) -> (
+    GateHandle,
+    ManualClock,
+    std::net::SocketAddr,
+    Controller,
+) {
     let upstream = Upstream::start().await;
-    let a = key(1);
-    let _controller = Controller::start(tmp.path(), Dir::new(vec![(pk(&a), "active")]));
-    let clock = stratum_gate::ManualClock::new(T0 + 1);
+    let controller = Controller::start(tmp, Dir::new(vec![(pk(a), "active")]));
+    let clock = ManualClock::new(at);
     let log = LogCapture::default();
-    let gate = stratum_gate::start(options(&upstream, tmp.path(), &clock, &log))
+    let gate = stratum_gate::start(options(&upstream, tmp, &clock, &log))
         .await
         .expect("start");
     let addr = gate.local_addr();
-    let target = format!("/pods/{}/x", pk(&a));
+    let target = format!("/pods/{}/x", pk(a));
     for _ in 0..250 {
         if send(addr, &get_req(&target, None)).await.status != 503 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    (gate, clock, addr, controller)
+}
+
+/// Finding 17 (option b), the same-second restart: a gate at second N
+/// accepts a PUT dated N + 5 (the allowance is inclusive). The gate restarts
+/// in the same second, so its start is N and its floor N + 5. The same bytes
+/// are refused after the restart, through N + 65, and the hold ends at N + 66.
+#[tokio::test]
+async fn a_same_second_restart_does_not_let_the_boundary_event_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let a = key(1);
+    let target = format!("/pods/{}/same", pk(&a));
+    let raw = put_req(&target, &sign(&a, "PUT", &target, Some(b"x"), T0 + 5), b"x");
+
+    // Before the restart: a gate started at T0 - 10 (its floor is T0 - 5, so
+    // the event is past it) accepts the event, dated exactly now + 5.
+    let (gate, clock, addr, controller) = gate_at(tmp.path(), &a, T0 - 10).await;
+    clock.set(T0);
+    assert_eq!(send(addr, &raw).await.status, 201, "accepted at now + 5");
+    drop(controller);
+    gate.shutdown().await;
+
+    // The restarted gate: start = T0, floor = T0 + 5. The same bytes are held.
+    let (gate, clock, addr, _controller) = gate_at(tmp.path(), &a, T0).await;
+    let held = send(addr, &raw).await;
+    assert_eq!(held.status, 503, "at the floor, in the same second");
+    assert!(
+        held.header("retry-after")
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|n| n >= 1),
+        "Retry-After: {:?}",
+        held.header("retry-after")
+    );
+    clock.set(T0 + 65);
+    assert_eq!(send(addr, &raw).await.status, 503, "T0 + 65, the last second");
+    // At T0 + 66 the hold has ended. The old event is stale by its own date
+    // (more than 60 s); a freshly dated one is accepted.
+    clock.set(T0 + 66);
+    assert_eq!(send(addr, &raw).await.status, 401, "stale after the hold");
+    let t3 = format!("/pods/{}/after", pk(&a));
+    let after = put_req(&t3, &sign(&a, "PUT", &t3, Some(b"x"), T0 + 66), b"x");
+    assert_eq!(send(addr, &after).await.status, 201, "T0 + 66");
+    gate.shutdown().await;
+}
+
+/// Finding 17, the answer a client sees in the hold: a correctly clocked
+/// write (dated at or after the gate's start) is told to retry (503
+/// `Retry-After`, seconds until floor + 1, at least 1); one dated before the
+/// start stays 401 `before_start`.
+#[tokio::test]
+async fn a_write_in_the_start_hold_is_told_to_retry_and_a_stale_one_is_refused() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let a = key(1);
+    let (gate, clock, addr, _controller) = gate_at(tmp.path(), &a, T0 + 1).await;
+    let target = format!("/pods/{}/x", pk(&a));
     let put = |n: u32, at: u64| {
         let t = format!("{target}{n}");
         put_req(&t, &sign(&a, "PUT", &t, Some(b"x"), at), b"x")
     };
-    // Start is T0 + 1, so the floor is T0 + 6 and the guard lasts until
-    // T0 + 66. T0 + 59 is more than 5 s ahead of T0 + 1: refused.
-    assert_eq!(send(addr, &put(1, T0 + 59)).await.status, 401, "after");
-    // Dated before the floor: refused. At the floor: accepted.
-    assert_eq!(send(addr, &put(2, T0 + 5)).await.status, 401, "start + 4");
-    assert_eq!(send(addr, &put(3, T0 + 6)).await.status, 201, "start + 5");
-    // Still inside the guard at T0 + 65, the last second of it.
-    clock.set(T0 + 65);
-    assert_eq!(send(addr, &put(4, T0 + 5)).await.status, 401, "T0 + 65");
-    // At T0 + 66 the guard has ended: an event dated before the floor but
-    // still inside the signing window is accepted again (its reservation, had
-    // there been one, was lost; nothing dated before the floor can be older
-    // than 60 s, so none could have been spent before the restart).
+    // Start T0 + 1, floor T0 + 6.
+    let held = send(addr, &put(1, T0 + 1)).await;
+    assert_eq!(held.status, 503, "dated at the start");
+    assert_eq!(held.header("retry-after"), Some("6"), "floor + 1 - now");
+    let at_floor = send(addr, &put(2, T0 + 6)).await;
+    assert_eq!(at_floor.status, 503, "dated at the floor");
+    assert_eq!(
+        send(addr, &put(3, T0)).await.status,
+        401,
+        "dated before the start"
+    );
+    // More than 5 s ahead of the clock: refused at all times.
+    assert_eq!(send(addr, &put(4, T0 + 7)).await.status, 401, "clock ahead");
+    // One second later an event dated floor + 1 is within the allowance and
+    // past the floor.
+    clock.set(T0 + 2);
+    assert_eq!(send(addr, &put(5, T0 + 7)).await.status, 201, "floor + 1");
+    // The hold's last second is floor + 60 = T0 + 66, and the one after it
+    // is clear for an event dated inside its signing window.
     clock.set(T0 + 66);
-    assert_eq!(send(addr, &put(5, T0 + 6)).await.status, 201, "T0 + 66");
+    assert_eq!(send(addr, &put(6, T0 + 6)).await.status, 503, "T0 + 66");
+    clock.set(T0 + 67);
+    assert_eq!(send(addr, &put(7, T0 + 7)).await.status, 201, "T0 + 67");
     gate.shutdown().await;
 }
 
@@ -476,11 +536,11 @@ async fn pause_is_tested_before_the_before_start_rule() {
         .await
         .expect("pause applied");
     // The harness gate started at T0 - 10 (its clock is then set to T0); this
-    // event is fresh and dated before the start guard's floor (T0 - 5).
+    // event is fresh and dated before the gate's start (T0 - 10).
     let body = b"data";
     let raw = crate::common::put_req(
         &target,
-        &sign(&h.a, "PUT", &target, Some(body), T0 - 6),
+        &sign(&h.a, "PUT", &target, Some(body), T0 - 11),
         body,
     );
     let r = send(h.addr, &raw).await;

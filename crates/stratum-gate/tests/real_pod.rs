@@ -450,7 +450,7 @@ impl Fixture {
                 // 5 s after its start (finding 17): wait that out, so that
                 // a write signed now is past it.
                 tokio::time::sleep(Duration::from_secs(
-                    stratum_gate::MUTATION_FUTURE_ALLOWANCE_SECS + 1,
+                    stratum_gate::MUTATION_FUTURE_ALLOWANCE_SECS + 2,
                 ))
                 .await;
                 return f;

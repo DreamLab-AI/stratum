@@ -682,6 +682,11 @@ impl Stack {
         self.gate_addr = Some(addr);
         self.gate_boot = boot;
         self.gate = Some(proc);
+        // The gate holds every pod mutation dated within 5 s of its start
+        // (finding 17) and answers it 503; a test that writes at once would
+        // be refused. Wait the hold out, with a second to spare for the whole
+        // second the gate counts its start in.
+        std::thread::sleep(Duration::from_secs(7));
     }
 
     /// Stops the gate with SIGTERM.

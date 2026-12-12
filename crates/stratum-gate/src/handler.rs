@@ -1511,7 +1511,29 @@ async fn pod(
         )));
     }
     let floor = start.saturating_add(allowance);
-    if now.as_secs() < floor.saturating_add(REPLAY_RETENTION_SECS) && created < floor {
+    // A mutation dated at the floor is inside the hold too: a gate that
+    // restarts in the same whole second as the one that accepted an event
+    // dated (second + allowance) has the same floor, and that event is still
+    // fresh. A read keeps the strict test, because its allowance is nil.
+    let end = floor.saturating_add(REPLAY_RETENTION_SECS);
+    let held = if mutation {
+        created <= floor && now.as_secs() <= end
+    } else {
+        created < floor && now.as_secs() < end
+    };
+    if held {
+        if mutation && created >= start {
+            // Correctly clocked, signed after this gate started: only the
+            // hold is in the way, so say when to try again.
+            let wait = floor.saturating_add(1).saturating_sub(now.as_secs()).max(1);
+            return Err(Stop::Refuse(
+                Refusal::unavailable(
+                    "this gate has just started; resend the request shortly",
+                    "start_hold",
+                )
+                .with_header("Retry-After", wait.to_string()),
+            ));
+        }
         return Err(Stop::Refuse(Refusal::unauthorized(
             "event is older than this gate's start",
             "before_start",
