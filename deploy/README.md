@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach the node's own listeners: the gate and the administrative API bind loopback. The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.21 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.22 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -238,6 +238,72 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 **Cause.** The host step for the egress bridge gave the default ACL only to the egress service's host user. The runner makes each lease directory mode 0770 and the service binds the socket 0660, so the job, which runs as 65532 on the tenant daemon (a different host UID from the service's on rootless daemons), had no entry. The text above and the comments in `compose.egress.yml` and `tenant-compose.egress.yml` are corrected here.
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
+
+## Upgrading from `0.1.0-alpha.21`
+
+`0.1.0-alpha.22` is a hardening release that follows an outside review of alpha.21. It changes no feature and adds no command. It makes single-use attach and stream requests, bounds what a workspace worker may use, binds wipe and release operation ids to the member, makes enforcement retry and prove stops, bounds the network components (egress proxy, sidecar relay, hub, memory service, federation relay), holds pod writes for a few seconds after a gate starts, and hardens the host units. Most of it is checked by tests and by reading the code, not on a host: see [What has not been run on a host](#what-has-not-been-run-on-a-host-alpha22) at the end of this section.
+
+**The store schema does not change.** It stays at schema 10 (`DB_SCHEMA_VERSION` is 10 in both releases), so rolling back to alpha.21 needs no restore (take `stratum backup` as you would before any upgrade). The one wire change is additive: `GET /v1/containers` on the runner gains an optional `workspaces` list, which an alpha.21 controller ignores.
+
+**What you must do.**
+
+1. Rebuild the images at the new tag (every image is tagged with the version). **Upgrade the runner before the controller**, then the node project, in the order of [the alpha.18 upgrade](#upgrading-from-010-alpha18). The new controller's proof that a removed or suspended member's workers have stopped needs the runner's `workspaces` list. The reverse order also parses and is safe, but the old gap (a running workspace worker is not seen by the proof) stays open until both are new. `cargo install stratum-node-cli --version 0.1.0-alpha.22 --locked` for the client.
+2. **Before upgrading a node whose workspace workers must survive**, compare each running worker's image and its memory, swap, pids and CPU limits with the new runner's spec (`docker inspect`). A running worker is recreated only at its member's next attach, and only if its image or those limits differ from the new runner's spec; recreating it ends its tmux sessions once. A runner restart alone does not touch it. **Do not change `STRATUM_WORKSPACE_IMAGE` or the workspace sizing flags in the same upgrade.**
+3. **Check that the workspace daemon applies cgroup limits** (delegation). A daemon without cgroup delegation now makes every workspace ensure fail: the runner reads the limits back after the start, force-removes a worker whose limits were not applied and refuses with `workspace_unavailable` (field `limits`), and the member is told to ask the operator.
+4. Roll out the host changes in the order of "Host units" below.
+5. Nothing else in your settings, manifests or consents needs changing.
+
+**Sessions and workspaces (in the order a member meets them).**
+
+- **Attach and stream signatures are single use.** The controller keeps each NIP-98 event id for two minutes (a bounded set of 8192 ids) and answers a repeat 401. Every CLI since alpha.2 signs with a fresh nonce, so no deployed CLI is affected; a third-party client that resends a signed `Authorization` header gets 401. The web client's behaviour is not verified from this repository.
+- **A member holds at most four live tickets** (the oldest is evicted), and **a full ticket or replay table answers 429 `rate_limited`**, not 503 `runner_unavailable`. A script that matches the 503 needs the new status.
+- **A client that does not read for 10 seconds is disconnected** (the tmux session continues), and a revocation is no longer held behind a stalled client.
+- **A controller restart now stops the workers of removed members as well as suspended ones.** Every start enqueues one `stop_owner` and one list per removed member.
+- **Enforcement retries back off** from 5 seconds, doubling to a ceiling of 60 seconds, while stops stay unproven, and reset once nothing is queued. A stop that succeeds while a workspace worker still runs is not recorded as a proof.
+- **Wipe and release operation ids are bound to the member and the slot.** A member-scoped `wipe-workspace` or `release-workspace` that finished before the upgrade and is retried with the same `--operation-id` afterwards answers 409, not the stored answer. A release that finishes under the new binding is answered from the store when it is sent again.
+- **Release and wipe answer 409 while a reservation of the slot is in flight.**
+- **Secret changes are pre-checked** (operation id, owner and installation state) before the signer is asked.
+
+**Gate.** Two timing rules apply to pod writes (PUT and DELETE) and are not configurable; reads are unchanged.
+
+- **A write dated more than five seconds ahead of the gate's clock is refused** (401 `clock_ahead`). Check the clocks of the nodes and of any client machine before upgrading.
+- **For about five seconds after a gate starts, pod writes get 503 with `Retry-After`** (the hold lasts at most 65 seconds from the start for writes dated before it, which get 401 `before_start`). The alpha.22 CLI re-signs and retries (at most five tries, about ten seconds in all). **An alpha.21 CLI reports the 503 as an error: run the command again.** The browser front page does not retry (a retry would prompt the member's extension again). A write refused by the hold takes no rate token.
+- A backwards clock step across a gate restart is outside what the hold covers.
+
+**Network components.** All the caps below are per instance or per host, not per peer or per workspace: one workspace can hold a whole cap.
+
+| Component | Rule | Default | Configurable |
+|---|---|---|---|
+| Egress proxy | idle tunnel | 900 s | no |
+| Egress proxy | connections | 1024 per instance; over the cap, 503 | no |
+| Sidecar relay | idle stream | 3600 s | `idle_timeout_secs` in the sidecar file |
+| Sidecar relay | connections | 512 per host; over the cap, closed unanswered | no |
+| Sidecar relay | concurrent network-namespace connects, Docker answer | 64; 10 s and 1 MiB | no |
+| Hub | `per_connection` idle | 3600 s when unset | `idle_timeout_secs` per server |
+| `stratum-ws-bridge stdio` | server closes the socket, or a write fails | exits 1 with one line on stderr (it was a dead pipe until the next call) | no |
+| Federation relay | handshake, idle, connections, subscriptions per connection, queue | 10 s, 300 s (a ping every quarter), 256, 16 (`CLOSED` beyond), 256 events (the connection closes) | `RelayLimits` in the library API |
+| Memory service | embedding call, request line, connections | 10 s connect and 30 s total with a 1 MiB answer cap; 8 MiB; 32 per surface | no |
+| `stratum pod put` | body size | 50 MiB (it was 1 GiB) | no |
+
+The idle defaults are new: a tunnel or stream quiet for longer than the default is now closed, so a long-lived idle session through the proxy or the relay is cut. Raise `idle_timeout_secs` where the relay or the hub needs more.
+
+- **Federation:** rejected inbound messages are tallied per sender, one `federation.message_rejected` audit record a minute carrying a count (64 senders tracked, the rest together as `other`), where the audit held one record per rejected message. Wraps dated more than 10 minutes ahead are dropped unread. Only trusted peers that may send keep their relay subscribed. The tally bounds the rate of audit rows, not their total size.
+- **Gateway token-limit field.** On a route with no `max_tokens_field`, the output limit stays in the request's own field (`max_completion_tokens` only when that was the one field sent, otherwise `max_tokens`) and the other field is removed. An explicit `max_tokens_field` on the route forces that field. Any present limit of zero is refused. A request carrying only `max_completion_tokens` relies on the upstream honouring that name; set `max_tokens_field` on the route if it does not.
+- **IPv4-mapped IPv6 addresses are treated as their IPv4 address** in the host and LAN checks: a job tunnel whose DNS answer holds one is refused whole, the egress proxy drops such answers, and the gateway canonicalises an address before it checks it.
+- A hand-written SHA-1 (the WebSocket accept key in `stratum-node-core`) is replaced by the RustCrypto `sha1` crate, which is that published crate's one new dependency. The official NIP-44 v2 test vectors were added for the signer and pass unmodified.
+
+**Host units and scripts (rollout gates).** Roll these out one node first, in this order.
+
+1. **Sidecar relay unit.** Keep the alpha.21 unit for rollback. Install the new `stratum-sidecar-relay.service` (capability bounding set `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_CHOWN`, `CAP_FOWNER`; `LimitNOFILE=8192`, `TasksMax=2048`, `MemoryMax=512M`, `LimitCORE=0`, and the Protect and Restrict lines). Run `systemd-analyze verify /etc/systemd/system/stratum-sidecar-relay.service`, restart, then read a byte through one `container =` target (a rootful and a tenant-daemon container if you use both) and through one TCP target. Watch `journalctl -u stratum-sidecar-relay` for `EPERM` on `open /proc/<pid>/ns/net` or `setns`: a wrong capability set fails at connect time, not at start.
+2. **`/etc/stratum/sidecars.toml` must be readable by root without `CAP_DAC_OVERRIDE`**, which the bounding set no longer holds: owned by root, or readable by others. The same holds for the Docker socket (root-owned on a stock install). Otherwise the relay fails at start.
+3. **The egress proxy unit now runs as `stratum-egress`, not `nobody`, and is installed only through `stratum-instance <instance> egress install`.** The command creates the account (a system user with no home and a `nologin` shell; it keeps an existing one and refuses uid 0) and replaces the unit. An install that ran as `nobody` keeps doing so until you run `egress install` again, and `egress check` fails until then. **Re-run `egress install` after upgrading, then `egress check`**, which now also fails while the running process is not `stratum-egress`. A unit copied by hand without the account fails to start (status 217/USER) and workspace egress goes down on that node. Before installing, make each allow file named by `--allowlist-file` readable by `stratum-egress` (mode 0644 owned by root is fine): the proxy reads it itself and stops if it cannot.
+4. **Telemetry without the `User=` drop-in stays root**, unchanged. The telemetry and hub units gain `LimitCORE=0` (telemetry also `RestrictSUIDSGID`, `LockPersonality`, `ProtectKernelModules` and `ProtectKernelLogs`) on the next unit install; nothing else changes.
+5. **Host scripts.** Tenant-home files are now made, hashed and read as the tenant, not as root. `stratum-memory-provision.sh` exits non-zero when its REVOKE or GRANT fails, and reports a missing extension on stderr. The attach script says on stderr when `stratum-skills project` failed. `undo --with-bridges` compares mount sources by path as written and by `realpath -m` (issue #56 keeps the remaining text comparison). `refresh-lock.sh` refuses more stale version lines than before.
+6. **Image builds** verify the `.crate` archives they install by checksum before unpacking (`deploy/Dockerfile` for `tools` and `client`, `Dockerfile.workspace.harnesses` for the bridge), and `Dockerfile.workspace.harnesses` now always downloads the cargo-auditable `.crate`. A build host needs network access to the registry for that.
+
+### What has not been run on a host (alpha.22)
+
+Everything above was checked by tests and by reading the code. Not run on a host: the relay's capability set with a `container =` target and a TCP target, and `RestrictNamespaces=net` with `setns`; the hardened telemetry unit with a real probe; the `stratum-egress` account, `egress install` and `egress check`; the Dockerfile builds; the cgroup read-back on a real daemon; the single-use replay set and ticket cap with a real client; and the start hold across a real gate restart. Known limits that remain are listed in the release notes (issues #46, #47, #56 to #59 and #70 to #74).
 
 ## Upgrading from `0.1.0-alpha.20`
 
