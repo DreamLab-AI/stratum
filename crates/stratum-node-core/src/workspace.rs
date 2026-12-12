@@ -289,8 +289,10 @@ pub struct ReleaseWorkspaceRequest {
 
 /// Whether `text` may be the reason of a [`ReleaseWorkspaceRequest`]: not
 /// empty, at most [`MAX_RELEASE_REASON_CHARS`] characters, and no control
-/// character or invisible formatting character (zero-width characters, byte
-/// order mark, bidirectional embeddings, overrides and isolates).
+/// character or invisible formatting character (zero-width characters, the
+/// soft hyphen, line and paragraph separators, byte order mark,
+/// bidirectional marks, embeddings, overrides and isolates, and the tag
+/// characters).
 ///
 /// # Examples
 ///
@@ -302,6 +304,9 @@ pub struct ReleaseWorkspaceRequest {
 /// assert!(!release_reason_is_valid("two\nlines"));
 /// assert!(!release_reason_is_valid("looks\u{202E}reversed"));
 /// assert!(!release_reason_is_valid("zero\u{200B}width"));
+/// assert!(!release_reason_is_valid("soft\u{AD}hyphen"));
+/// assert!(!release_reason_is_valid("line\u{2028}separator"));
+/// assert!(!release_reason_is_valid("tag\u{E0041}character"));
 /// assert!(!release_reason_is_valid(&"x".repeat(201)));
 /// ```
 pub fn release_reason_is_valid(text: &str) -> bool {
@@ -313,18 +318,24 @@ pub fn release_reason_is_valid(text: &str) -> bool {
 }
 
 /// Whether `c` is one of the invisible formatting characters that can make
-/// a recorded line read other than it is: the zero-width and direction
-/// marks U+200B to U+200F, the embeddings and overrides U+202A to U+202E,
-/// the word joiner and invisible operators U+2060 to U+2064, the isolates
-/// U+2066 to U+2069 and the byte order mark U+FEFF.
+/// a recorded line read other than it is: the soft hyphen U+00AD, the Arabic
+/// letter mark U+061C, the zero-width and direction marks U+200B to U+200F,
+/// the line and paragraph separators U+2028 and U+2029, the embeddings and
+/// overrides U+202A to U+202E, the word joiner and invisible operators U+2060
+/// to U+2064, the isolates U+2066 to U+2069, the byte order mark U+FEFF and
+/// the tag block U+E0000 to U+E007F.
 fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{2029}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -628,6 +639,13 @@ mod tests {
             "a\u{2069}b",
             "a\u{2060}b",
             "a\u{FEFF}b",
+            "a\u{00AD}b",
+            "a\u{061C}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{E0000}b",
+            "a\u{E0041}b",
+            "a\u{E007F}b",
         ] {
             assert!(!release_reason_is_valid(hidden), "{hidden:?}");
         }

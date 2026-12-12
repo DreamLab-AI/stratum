@@ -594,7 +594,20 @@ if expect_rc "no global address" 2 && [[ ! -s $LOG ]]; then pass "a host with no
 else fail "a host with no global-scope address does not start the node on an empty list" "log: $(cat "$LOG")"; fi
 
 reset; set_key "$INST/forum.env" STRATUM_EGRESS_HOST_ADDRESSES 192.0.2.1
-refused_with "an address without its prefix length is refused" "must be comma-separated CIDRs"
+refused_with "an address without its prefix length is refused" "must be comma-separated canonical CIDRs"
+
+# The wrapper accepts what stratum_node_core::parse_host_addresses accepts:
+# canonical text, a prefix within the family's width, no bit set below it.
+for bad in 192.0.2.7/24 192.0.2.7/33 192.0.2.07/32 2001:DB8::7/128 2001:db8:0:0:0:0:0:7/128 2001:db8::7/129 2001:db8::7/32 ::ffff:c000:201/128 1:0:0:2:0:0:0:3/128; do
+    reset; set_key "$INST/forum.env" STRATUM_EGRESS_HOST_ADDRESSES "$bad"
+    refused_with "a host address the node would refuse is refused here: $bad" "must be comma-separated canonical CIDRs"
+done
+for good in 192.0.2.0/24 2001:db8::7/128,192.0.2.7/32, 2001:db8::/32 ::ffff:192.0.2.1/128 1:0:0:2::3/128; do
+    reset; set_key "$INST/forum.env" STRATUM_EGRESS_HOST_ADDRESSES "$good"
+    run_wrapper forum node ps
+    if expect_rc "accepted host address $good" 0; then pass "a host address the node accepts is accepted here: $good"
+    else fail "a host address the node accepts is accepted here: $good" "log: $(cat "$LOG")"; fi
+done
 
 # ---------------------------------------------------------------------------
 # The per-slot roots, the memory directory and the new host commands.

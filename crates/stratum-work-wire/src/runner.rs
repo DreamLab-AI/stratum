@@ -121,8 +121,9 @@ pub mod codes {
     /// list the member), `workspace_memory_dir` (the shared memory does not),
     /// `workspace_auth_root`, `workspace_cache_root` or
     /// `workspace_member_skills_root` (the per-slot directory under that
-    /// root is missing; also the field of a slot reserve or wipe refused
-    /// for the same reason), or `mount` (any other).
+    /// root is missing; also the field of a slot reserve's check container
+    /// refused for the same reason: a wipe's container still answers
+    /// `daemon_error`), or `mount` (any other).
     pub const MOUNT_SOURCE_MISSING: &str = "mount_source_missing";
     /// 409: a reserve found the slot's usable size below the request's
     /// `min_usable_bytes`. No marker was written.
