@@ -105,6 +105,16 @@ work from any tab.
   disturbing any ad-hoc manual tabs or panes the tenant created. The declared
   tabs are applied only when the session does not exist; a default work tab
   the tenant closed stays closed until `stratum-sessions apply --reopen`.
+- Each signed attach and stream request is accepted once: the controller
+  remembers its event ID for two minutes, so a captured request sent again
+  is refused with 401. A member keeps at most four unused attach tickets; a
+  further attach discards the oldest. When the node holds too many pending
+  tickets or remembered requests, an attach is answered 429 `rate_limited`
+  (it was 503 `runner_unavailable`); try again shortly. Clients must sign
+  each attach with a fresh nonce, as `stratum attach` does.
+- A client that stops reading for 10 seconds while the workspace sends output
+  is disconnected (the tmux session keeps running); a suspension or a node
+  shutdown closes a stream at once, even one blocked on such a client.
 - Suspending the tenant (`stratum member suspend`) stops the workspace
   container immediately, terminating the tmux server and all child processes.
 

@@ -54,7 +54,12 @@ fn usage_row(report: stratum_work_wire::egress::UsageReport) -> Option<EgressUsa
             .host
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
-    if !(bucket || named) || report.port == 0 {
+    // A LAN destination may be an IP literal in canonical text, and an IPv6
+    // one holds `:`. The node's own LAN predicate keeps the untrusted service
+    // from pushing any other address, a mapped form or a zone into the audit.
+    let literal = report.host.parse::<std::net::IpAddr>().is_ok()
+        && stratum_node_core::is_valid_lan_host(&report.host);
+    if !(bucket || named || literal) || report.port == 0 {
         return None;
     }
     if !report.reason.is_empty() && !is_reason(&report.reason) {
@@ -159,6 +164,23 @@ mod tests {
             "the bucket"
         );
         assert!(usage_row(report("a-b.c0.example", 8443, "")).is_some());
+        // A canonical LAN IP literal, IPv6 included, is a destination.
+        for literal in ["10.1.2.3", "fd12:3456::7", "fc00::1"] {
+            assert!(
+                usage_row(report(literal, 8080, "")).is_some(),
+                "{literal}: its usage counts toward the day"
+            );
+        }
+        for bad in [
+            "FD12:3456::7",
+            "::ffff:10.1.2.3",
+            "fd12:3456::7%eth0",
+            "[fd12:3456::7]",
+            "2001:db8::1",
+            "fd12:3456:0:0:0:0:0:7",
+        ] {
+            assert!(usage_row(report(bad, 8080, "")).is_none(), "{bad:?}");
+        }
 
         assert!(
             usage_row(report("-", 1, "")).is_none(),

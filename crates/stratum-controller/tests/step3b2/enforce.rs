@@ -402,6 +402,93 @@ fn e3b_23_work_is_stopped_only_by_a_list_that_began_30_s_after_the_start() {
     assert_eq!(view["enforcement"], "enforced", "{view}");
 }
 
+/// E3b.22 (finding 2): a failed owner stop is retried and never followed by
+/// a proving list. The owner's workspace worker, which the job list does
+/// not show, goes on running while the stop fails; `work` stays
+/// `stopping` and no list is sent for the owner; once the stop works the
+/// worker is stopped and the scope proven.
+#[test]
+fn e3b_22_a_failed_owner_stop_is_retried_and_never_proven_while_a_workspace_worker_runs() {
+    let mark = Instant::now();
+    let work = WorkNode::start();
+    active(&work.node, &tenant_a());
+    let a = tenant_a().public();
+    work.runner.insert_workspace(a, 1, "slot0");
+    work.runner.fail_owner_stops();
+    lifecycle(&work.node, &tenant_a(), "suspend");
+
+    sleep_until(mark, AFTER_MARGIN);
+    let view = member(&work.node, &a);
+    assert_eq!(
+        view["work"], "stopping",
+        "a stop that failed proves nothing: {view}"
+    );
+    assert!(
+        work.runner.calls().contains(&RunnerCall::StopOwner(a)),
+        "the stop was tried"
+    );
+    assert!(
+        !work.runner.calls().contains(&RunnerCall::List(Some(a))),
+        "no list followed a failed stop"
+    );
+    assert_eq!(work.runner.workspaces().len(), 1, "the worker still runs");
+
+    work.runner.allow_owner_stops();
+    wait_for("work stopped once the stop works", ACT, || {
+        member(&work.node, &a)["work"] == "stopped"
+    });
+    assert!(
+        work.runner.workspaces().is_empty(),
+        "the worker was stopped"
+    );
+}
+
+/// E3b.22 (finding 2): an owner stop that returns `Ok` while the owner's
+/// workspace worker still runs proves nothing. The first stop leaves the
+/// worker; the work stays `stopping` and no proof is recorded; the retry's
+/// stop removes it and the scope is proven.
+#[test]
+fn e3b_22_a_stop_that_leaves_a_workspace_worker_running_is_not_a_proof() {
+    let mark = Instant::now();
+    let work = WorkNode::start();
+    active(&work.node, &tenant_a());
+    let a = tenant_a().public();
+    // An empty list proves nothing until the start margin has passed, so the
+    // suspension comes after it: only the worker then blocks the proof.
+    sleep_until(mark, AFTER_MARGIN);
+    work.runner.insert_workspace(a, 1, "slot0");
+    work.runner.keep_workspaces_through_next_owner_stop();
+    lifecycle(&work.node, &tenant_a(), "suspend");
+
+    // The first round: the stop succeeded and the list shows the worker.
+    wait_for("the first list after the stop", ACT, || {
+        work.runner.calls().contains(&RunnerCall::List(Some(a)))
+    });
+    assert_eq!(work.runner.workspaces().len(), 1, "the worker still runs");
+    let view = member(&work.node, &a);
+    assert_eq!(
+        view["work"], "stopping",
+        "a running workspace worker blocks the proof: {view}"
+    );
+
+    // No proof was recorded, so the work is retried: a second stop.
+    wait_for("the retry's second stop", ACT, || {
+        work.runner
+            .calls()
+            .iter()
+            .filter(|call| **call == RunnerCall::StopOwner(a))
+            .count()
+            >= 2
+    });
+    wait_for("work stopped once the retry stops the worker", ACT, || {
+        member(&work.node, &a)["work"] == "stopped"
+    });
+    assert!(
+        work.runner.workspaces().is_empty(),
+        "the worker was stopped"
+    );
+}
+
 /// E3b.22: with the runner unreachable, `work` stays `stopping` well after
 /// the 30 s margin; once it answers again, the retried work stops the
 /// containers and proves the scope stopped.

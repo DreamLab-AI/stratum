@@ -65,8 +65,8 @@ use stratum_node_core::{
     UnixTime, WipeBlockedEntry, WipeWorkspaceRequest, WipeWorkspaceResponse,
 };
 use stratum_store::{
-    MarkerIdentity, Mutation, OwnerRecord, Quarantine, QuarantineSlot, SlotError, SlotState,
-    StoredResponse, WipeFrom, WipeStart, WorkspaceSlot,
+    MarkerIdentity, Mutation, OwnerRecord, Quarantine, QuarantineSlot, Released, SlotError,
+    SlotState, StoredResponse, WipeFrom, WipeStart, WorkspaceSlot,
 };
 use stratum_work_wire::runner::{
     codes, is_slot_name, BlockedEntry, ClientError, RunnerClient, SlotMarker, WipeRequest,
@@ -302,6 +302,10 @@ enum Begun {
     Replayed(StoredResponse),
 }
 
+/// The 409 for a release or a wipe that meets a reservation of its slot.
+const RESERVING: &str =
+    "a reservation of this member's slot is running; send the request again once it has finished";
+
 /// Step 1: under the owner's lock and the slot lock, refuses a slot whose
 /// wipe is running here or that does not name the member asked for, then
 /// records the wipe begun. The store answers a finished operation before
@@ -336,6 +340,9 @@ fn begin(app: &App, mutation: &Mutation, slot: &str, aim: Aim) -> Result<Begun, 
         }
         if app.is_wiping(slot) {
             return Err(ApiError::conflict("a wipe of this slot is already running").into());
+        }
+        if app.is_reserving(slot) {
+            return Err(ApiError::conflict(RESERVING).into());
         }
         if app.runner().is_none() {
             return Err(Refusal::runner_unavailable(
@@ -554,7 +561,7 @@ fn wipe_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let (mutation, request) = match admin_post::<WipeWorkspaceRequest>(app, ctx, now, |r| {
         (r.node, r.operation_id.clone())
     })? {
-        Ok(parts) => parts,
+        Ok((mutation, request)) => (mutation.within_member(pk), request),
         Err(stored) => return Ok(from_stored(stored)),
     };
     if let Some(slot) = &request.slot {
@@ -636,7 +643,7 @@ fn release_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
     let (mutation, request) = match admin_post::<ReleaseWorkspaceRequest>(app, ctx, now, |r| {
         (r.node, r.operation_id.clone())
     })? {
-        Ok(parts) => parts,
+        Ok((mutation, request)) => (mutation.within_member(pk), request),
         Err(stored) => return Ok(from_stored(stored)),
     };
     if request
@@ -656,11 +663,25 @@ fn release_member(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
         let _owner = app.owners().blocking_lock(pk);
         let _slot = app.slot_lock().blocking_lock();
         let mut core = app.core();
+        // A reservation of the member's slot is out at the runner: moving
+        // the row now would let the runner's marker land on a slot the store
+        // no longer calls the member's. Nothing is changed; send it again.
+        if core.store.workspace_slots_naming(pk)?.iter().any(|row| {
+            row.state() == SlotState::Reserved
+                && row.owner() == Some(pk)
+                && app.is_reserving(row.slot())
+        }) {
+            return Err(ApiError::conflict(RESERVING).into());
+        }
         core.store
             .release_workspace(&mutation, pk, request.reason.as_deref())
     };
     let rows = match released {
-        Ok(rows) => rows,
+        Ok(Released::Slots(rows)) => rows,
+        // A wipe finished under this operation ID for this member's slot:
+        // the retry gets what it stored, and nothing was moved.
+        Ok(Released::Replayed(stored)) => return Ok(from_stored(stored)),
+        Ok(_) => return Err(ApiError::internal(&"unknown release outcome").into()),
         // A finished operation sent again after the member was admitted
         // again still gets its stored answer.
         Err(SlotError::MemberNotDeparted) => {

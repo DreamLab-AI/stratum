@@ -13,6 +13,7 @@
 //! | `answer` | the granting node's answer: MG11 to MG24; MG9 after a restart without grant sockets; the prune of executed requests; refusals before a grant, aggregated per peer |
 //! | `remote` | the asking node: MG29, MG30, the prune of remote requests, and a round trip between two nodes |
 //! | `admin_message` | the Step 4a administrator message, held to the escaped content measure |
+//! | `inbox` | inbound wraps from senders the node does not trust: one audit record per sender a minute, and wraps dated ahead refused unread |
 
 #[path = "../step2/common.rs"]
 #[expect(
@@ -24,6 +25,7 @@ mod common;
 mod admin_message;
 mod answer;
 mod grants;
+mod inbox;
 mod peer;
 mod remote;
 mod support;

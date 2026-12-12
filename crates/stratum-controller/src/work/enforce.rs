@@ -28,8 +28,10 @@
 //! that began after every create of unknown outcome had passed its
 //! `not_after`, at least 30 s after this process started, showing no
 //! container of the scope that may run. Unreachable runners and signers
-//! prove nothing: the work is retried every [`RETRY_INTERVAL`] for as long
-//! as its cause is current and unproven, so the part stays `stopping`
+//! prove nothing: the work is retried, first after [`RETRY_INTERVAL`] and then
+//! at doubling waits up to [`MAX_RETRY_INTERVAL`] (the wait starts again
+//! once nothing is queued), for as long as its cause is current and
+//! unproven, so the part stays `stopping`
 //! (or `disabling`) meanwhile.
 
 use std::sync::Arc;
@@ -51,6 +53,19 @@ use crate::server::App;
 
 /// How long the worker waits before it tries unproven work again.
 pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The ceiling of the retry back-off: the wait doubles after each round
+/// that leaves work unproven, from [`RETRY_INTERVAL`] up to this, and
+/// returns to [`RETRY_INTERVAL`] once a round leaves nothing queued.
+pub(crate) const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The wait after a round that left work queued, given the wait before it
+/// (`None` for the first such round).
+fn next_retry_delay(previous: Option<Duration>) -> Duration {
+    previous.map_or(RETRY_INTERVAL, |wait| {
+        wait.saturating_mul(2).min(MAX_RETRY_INTERVAL)
+    })
+}
 
 /// The longest a signing window can last: the signer refuses an `until`
 /// more than a day ahead. A lease whose deadline passed longer ago than
@@ -153,7 +168,8 @@ enum Step {
     /// Nothing is left to do: the cause is stale, or every effect is done
     /// and proven.
     Done,
-    /// Try again after [`RETRY_INTERVAL`].
+    /// Try again after the retry wait ([`RETRY_INTERVAL`], backing off to
+    /// [`MAX_RETRY_INTERVAL`]).
     Retry,
 }
 
@@ -183,6 +199,7 @@ pub(crate) async fn run(app: App) {
     }
     let worker = Worker::new(app.clone(), &runner);
     let mut queue = worker.full_pass().await;
+    let mut backoff: Option<Duration> = None;
     loop {
         let taken = app.work().enforce.take();
         if taken.overflowed {
@@ -201,9 +218,11 @@ pub(crate) async fn run(app: App) {
             _ = shutdown.wait_for(|stopping| *stopping) => break,
         }
         let pending = !queue.is_empty();
+        backoff = pending.then(|| next_retry_delay(backoff));
+        let wait = backoff.unwrap_or(RETRY_INTERVAL);
         tokio::select! {
             () = app.work().enforce.woken() => {}
-            () = tokio::time::sleep(RETRY_INTERVAL), if pending => {}
+            () = tokio::time::sleep(wait), if pending => {}
             _ = shutdown.wait_for(|stopping| *stopping) => break,
         }
     }
@@ -304,7 +323,12 @@ impl Worker {
             .read(|store, now| {
                 let mut work = Vec::new();
                 for member in store.members()? {
-                    if member.state() == MemberState::Suspended {
+                    // A removed member's worker may still run after a restart
+                    // lost the in-memory proof: stopping again is idempotent.
+                    if matches!(
+                        member.state(),
+                        MemberState::Suspended | MemberState::Removed
+                    ) {
                         work.push(Work::Suspension {
                             owner: member.did(),
                             suspension: member.suspension(),
@@ -429,18 +453,30 @@ impl Worker {
         if !self.check_runner_node().await {
             return Step::Retry;
         }
+        // A failed stop must never be followed by a proving list: a worker
+        // the stop could not reach would then be recorded as stopped.
         if let Err(err) = self.slow(move |client| client.stop_owner(&owner)).await {
-            tracing::warn!(member = %owner, error = %err, "owner stop failed; work stays stopping");
+            tracing::warn!(member = %owner, error = %err, "owner stop failed; retrying");
+            drop(guard);
+            return Step::Retry;
         }
         let (began, list) = self.list(owner).await;
         let proven = match list {
-            Ok(list) => parts::judge_list(
-                &mut guard,
-                &list.containers,
-                |entry| entry.owner == owner,
-                began,
-                self.app.owners().started(),
-            ),
+            Ok(list) => {
+                // The owner's workspace worker is not a job entry; the
+                // list shows it apart, and a running one is not stopped.
+                let workspace_running = list
+                    .workspaces
+                    .iter()
+                    .any(|w| w.owner == owner && w.state.may_run());
+                parts::judge_list(
+                    &mut guard,
+                    &list.containers,
+                    |entry| entry.owner == owner,
+                    began,
+                    self.app.owners().started(),
+                ) && !workspace_running
+            }
             Err(err) => {
                 tracing::warn!(member = %owner, error = %err, "runner list failed; work stays stopping");
                 false
@@ -879,13 +915,37 @@ mod tests {
     use stratum_node_core::{ApplicationId, InstallationId, NostrSecretKey};
     use stratum_work_wire::lease::LeaseId;
 
-    use super::{enqueue, Step, Work};
+    use std::time::Duration;
+
+    use super::{enqueue, next_retry_delay, Step, Work, MAX_RETRY_INTERVAL, RETRY_INTERVAL};
     use crate::work::wake::WakeCause;
 
     fn owner() -> stratum_node_core::DidNostr {
         NostrSecretKey::from_hex(&"01".repeat(32))
             .expect("fixed test key")
             .public()
+    }
+
+    #[test]
+    fn the_retry_wait_doubles_to_a_ceiling() {
+        let mut wait = None;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let next = next_retry_delay(wait);
+            seen.push(next.as_secs());
+            wait = Some(next);
+        }
+        assert_eq!(seen, [5, 10, 20, 40, 60, 60]);
+        assert_eq!(next_retry_delay(None), RETRY_INTERVAL);
+        assert_eq!(
+            next_retry_delay(Some(MAX_RETRY_INTERVAL)),
+            MAX_RETRY_INTERVAL
+        );
+        assert_eq!(
+            next_retry_delay(Some(Duration::MAX)),
+            MAX_RETRY_INTERVAL,
+            "no overflow"
+        );
     }
 
     #[test]

@@ -13,6 +13,16 @@ use crate::common::{admin, bind, key, op, Node, PodStandIn, Resp, Start, Volume}
 /// without `--federation-ca-file`.
 pub(crate) const RELAY: &str = "wss://relay.stratum.example";
 
+/// The real time, which a node's manual clock is set to: a peer's signer
+/// dates its wraps by the real clock, and a node refuses a wrap dated more
+/// than ten minutes ahead of its own.
+pub(crate) fn real_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs()
+}
+
 /// Both memory kinds, as a peer must allow them.
 pub(crate) const MEMORY_KINDS: [u16; 2] = [MEMORY_REQUEST_KIND, MEMORY_ANSWER_KIND];
 
@@ -78,6 +88,7 @@ impl GrantNode {
                 }
             })
             .run();
+        node.clock.set(real_now());
         bind(
             &node,
             &volume,
@@ -95,7 +106,7 @@ impl GrantNode {
     /// Stops the node and starts it again on the same volume and pod, with
     /// a grant socket directory or without one. The store, and so every
     /// grant and peer, carries over; the new node's clock starts again at
-    /// the harness's epoch.
+    /// the real time.
     pub(crate) fn restart(self, grants: Grants) -> Self {
         let Self {
             node,
@@ -115,6 +126,7 @@ impl GrantNode {
                 }
             })
             .run();
+        node.clock.set(real_now());
         Self {
             node,
             grant_dir,

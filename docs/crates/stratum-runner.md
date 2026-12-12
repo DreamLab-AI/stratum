@@ -77,7 +77,7 @@ This has not had a host run: it is covered by the runner's tests on temporary di
 | `GET /v1/info` | boot, node, daemon facts, image IDs, `slots` (always empty) | 503 `daemon_unavailable`, 502 `daemon_error` |
 | `GET /v1/images/{image_id}` | `image_id`, `volumes` | 400 on a malformed ID; 404 `image_absent` |
 | `POST /v1/containers` | name, ID, state, `limits_verified` | 400 naming the member; 409 `create_expired`, `image_absent`, `image_has_volumes`, `container_identity_conflict`; 503, 502 |
-| `GET /v1/containers[?owner=<hex>]` | every container carrying this node's label, or one owner's | 400 on any other query |
+| `GET /v1/containers[?owner=<hex>]` | every container carrying this node's label, or one owner's, as `containers` (jobs); the workspace workers apart, as `workspaces` (owner, generation, state, slot; omitted when there are none, and absent from an older runner's answer), so that a controller proving an owner's work stopped sees them | 400 on any other query |
 | `POST /v1/containers/{lease}/stop` | state and exit code | 404 for an unknown lease; 503, 502 |
 | `DELETE /v1/containers/{lease}` | `{}` (also when already gone) | 409 for a running container |
 | `POST /v1/owners/{pk}/stop` | the owner's containers left afterwards | any failed stop fails the call |

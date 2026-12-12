@@ -27,7 +27,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use stratum_node_core::{
     clamp_term_size, is_valid_session_name, ws, AttachControl, AttachRequest, AttachTicketResponse,
-    DidNostr, ErrorCode, MemberState, UnixTime, ASK_THE_OPERATOR, ATTACH_TICKET_HEADER,
+    DidNostr, ErrorCode, EventId, MemberState, UnixTime, ASK_THE_OPERATOR, ATTACH_TICKET_HEADER,
     MAX_WS_PAYLOAD_BYTES,
 };
 use stratum_store::{SlotError, SlotState};
@@ -49,6 +49,16 @@ use crate::work::slots::{self, Finished, MissingSlotDir};
 const TICKET_TTL_SECS: u64 = 30;
 /// Maximum outstanding attach tickets held in memory at once.
 const MAX_TICKETS: usize = 256;
+/// Maximum live attach tickets per member. A further attach evicts that
+/// member's oldest ticket, so one member cannot fill the table.
+const MAX_TICKETS_PER_OWNER: usize = 4;
+/// How long a used NIP-98 event ID is remembered: twice the signing window.
+const REPLAY_RETENTION_SECS: u64 = 120;
+/// Maximum event IDs remembered at once; above it, new requests get 429.
+/// It exceeds what the gate's node-wide tenant allowance can admit over
+/// [`REPLAY_RETENTION_SECS`] (7,320), so the gate's own limits can never
+/// fill the set and lock every member out.
+const MAX_REPLAY_IDS: usize = 8192;
 /// Timeout for connecting to `runner.sock` and reading its `101` upgrade head.
 const RUNNER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum size of the runner's HTTP/1.1 `101` response head.
@@ -61,6 +71,9 @@ const MAX_WS_BUF: usize = MAX_WS_PAYLOAD_BYTES * 2;
 const MAX_RUNNER_BUF: usize = pty_frame::MAX_LEN * 2;
 /// Size of one socket read chunk during PTY bridging.
 const READ_BUF_LEN: usize = 8 * 1024;
+/// Longest a write to the client may take. A client that does not read for
+/// this long is disconnected; tmux keeps the session.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Ctx = Extension<Arc<RequestCtx>>;
 
@@ -75,6 +88,9 @@ pub(crate) struct AttachTicket {
     cols: u16,
     rows: u16,
     expires_at: UnixTime,
+    /// Position in issue order, set by [`TicketStore::insert`]; the clock
+    /// does not order tickets issued in the same second.
+    serial: u64,
 }
 
 /// Outcome of attempting to consume an attach ticket.
@@ -88,29 +104,109 @@ enum TakeTicket {
     MissingOrExpired,
 }
 
+/// Bounded in-memory set of NIP-98 event IDs already used on the session
+/// routes. The attach ticket travels in a header the signature does not
+/// cover, so without this a captured attach and stream pair could be
+/// replayed within the signing window.
+#[derive(Debug, Default)]
+pub(crate) struct ReplaySet {
+    inner: Mutex<HashMap<EventId, UnixTime>>,
+}
+
+/// Outcome of presenting an event ID to the [`ReplaySet`].
+#[derive(Debug, PartialEq, Eq)]
+enum Admit {
+    /// First sight; the ID is now remembered.
+    Fresh,
+    /// The ID was used before.
+    Replayed,
+    /// The set is full of unexpired IDs; the request is not admitted.
+    Full,
+}
+
+impl ReplaySet {
+    /// Checks and records `id` in one step, after pruning IDs older than
+    /// [`REPLAY_RETENTION_SECS`].
+    fn admit(&self, id: EventId, now: UnixTime) -> Admit {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let horizon = now.as_secs().saturating_sub(REPLAY_RETENTION_SECS);
+        map.retain(|_, seen| seen.as_secs() >= horizon);
+        if map.contains_key(&id) {
+            return Admit::Replayed;
+        }
+        if map.len() >= MAX_REPLAY_IDS {
+            return Admit::Full;
+        }
+        map.insert(id, now);
+        Admit::Fresh
+    }
+
+    /// Admits `id` or returns the refusal for the route: 401 for a replay,
+    /// 429 `rate_limited` when the set is full.
+    fn require_fresh(&self, id: EventId, now: UnixTime) -> Result<(), ApiError> {
+        match self.admit(id, now) {
+            Admit::Fresh => Ok(()),
+            Admit::Replayed => Err(ApiError::unauthorized(
+                "this signed request has already been used",
+            )),
+            Admit::Full => Err(ApiError::coded(
+                ErrorCode::RATE_LIMITED,
+                "too many session requests; try again shortly",
+            )),
+        }
+    }
+}
+
 /// In-memory store of single-use attach tickets.
 #[derive(Debug, Default)]
 pub(crate) struct TicketStore {
-    inner: Mutex<HashMap<String, AttachTicket>>,
+    inner: Mutex<Tickets>,
+}
+
+/// The tickets and the next issue serial, under one lock.
+#[derive(Debug, Default)]
+struct Tickets {
+    map: HashMap<String, AttachTicket>,
+    next_serial: u64,
 }
 
 impl TicketStore {
-    /// Inserts a newly minted ticket after sweeping expired entries.
-    /// Returns `false` if the store is full.
-    fn insert(&self, token: String, ticket: AttachTicket, now: UnixTime) -> bool {
-        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, entry| entry.expires_at > now);
-        if map.len() >= MAX_TICKETS {
+    /// Inserts a newly minted ticket after sweeping expired entries. At
+    /// [`MAX_TICKETS_PER_OWNER`] the owner's oldest ticket is evicted.
+    /// Returns `false` if the store is full of other members' tickets.
+    fn insert(&self, token: String, mut ticket: AttachTicket, now: UnixTime) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let tickets = &mut *guard;
+        tickets.map.retain(|_, entry| entry.expires_at > now);
+        let owned: Vec<(&String, u64)> = tickets
+            .map
+            .iter()
+            .filter(|(_, entry)| entry.owner == ticket.owner)
+            .map(|(key, entry)| (key, entry.serial))
+            .collect();
+        if owned.len() >= MAX_TICKETS_PER_OWNER {
+            if let Some(oldest) = owned
+                .iter()
+                .min_by_key(|(_, serial)| *serial)
+                .map(|(key, _)| (*key).clone())
+            {
+                tickets.map.remove(&oldest);
+            }
+        }
+        if tickets.map.len() >= MAX_TICKETS {
             return false;
         }
-        map.insert(token, ticket);
+        ticket.serial = tickets.next_serial;
+        tickets.next_serial = tickets.next_serial.wrapping_add(1);
+        tickets.map.insert(token, ticket);
         true
     }
 
     /// Atomically validates and consumes `token` for `signer`.
     /// A ticket belonging to another owner is NOT removed.
     fn take(&self, token: &str, signer: DidNostr, now: UnixTime) -> TakeTicket {
-        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let map = &mut guard.map;
         map.retain(|_, entry| entry.expires_at > now);
         match map.get(token) {
             None => TakeTicket::MissingOrExpired,
@@ -123,8 +219,8 @@ impl TicketStore {
 
     /// Invalidates all pending attach tickets belonging to `owner`.
     pub(crate) fn revoke_owner(&self, owner: DidNostr) {
-        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, entry| entry.owner != owner);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.map.retain(|_, entry| entry.owner != owner);
     }
 }
 
@@ -197,15 +293,18 @@ fn ensure_assigned_slot(
                     owner: m.owner,
                     generation: m.generation,
                 });
-                let _ = core.store.record_slot_seen(
-                    &stratum_store::SlotSeen {
-                        slot: &seen.slot,
-                        marker,
-                        any_marker,
-                        total_bytes: seen.total_bytes,
-                        usable_bytes: seen.usable_bytes,
-                    },
-                    now,
+                crate::server::note_store_error(
+                    "record_slot_seen",
+                    core.store.record_slot_seen(
+                        &stratum_store::SlotSeen {
+                            slot: &seen.slot,
+                            marker,
+                            any_marker,
+                            total_bytes: seen.total_bytes,
+                            usable_bytes: seen.usable_bytes,
+                        },
+                        now,
+                    ),
                 );
             }
         }
@@ -271,6 +370,7 @@ fn ensure_assigned_slot(
 /// returns a single-use attach ticket.
 fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let verified = ctx.authenticate(now)?;
+    app.attach_replays.require_fresh(verified.event_id(), now)?;
     let signer = verified.signer();
     let (generation, _) = {
         let core = app.core();
@@ -329,9 +429,11 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         cols,
         rows,
         expires_at,
+        serial: 0,
     };
     if !app.attach_tickets.insert(token.clone(), ticket, now) {
-        return Err(runner_unavailable(
+        return Err(ApiError::coded(
+            ErrorCode::RATE_LIMITED,
             "too many pending attach tickets; try again",
         ));
     }
@@ -348,6 +450,14 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
 }
 
 fn map_ensure_error(err: &ClientError) -> ApiError {
+    // The daemon did not apply the worker's resource limits (it has no
+    // cgroup delegation, say): retrying cannot help, the operator must act.
+    if err.code() == Some("workspace_unavailable") && err.field() == Some("limits") {
+        return workspace_unavailable(format!(
+            "the node's container daemon did not apply the workspace's resource limits; \
+             {ASK_THE_OPERATOR}"
+        ));
+    }
     if err.code() == Some("mount_source_missing") {
         if let Some(missing) = MissingSlotDir::from_field(err.field()) {
             return workspace_unavailable(missing.message());
@@ -414,6 +524,7 @@ async fn stream_handshake(
 ) -> Result<Response, ApiError> {
     let now = app.clock.now();
     let verified = ctx.authenticate(now)?;
+    app.attach_replays.require_fresh(verified.event_id(), now)?;
     let signer = verified.signer();
 
     let upgrade = single_header_str(request.headers(), &header::UPGRADE)?.unwrap_or_default();
@@ -484,9 +595,11 @@ async fn stream_handshake(
             on_upgrade,
             runner_stream,
             runner_buf,
-            owner,
-            revocations,
-            shutdown,
+            Ends {
+                owner,
+                revocations,
+                shutdown,
+            },
         )
         .await;
         tracing::info!(member = %owner, slot = %slot, session = %session, "workspace session stream closed");
@@ -595,16 +708,80 @@ async fn write_pty_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> st
     stream.flush().await
 }
 
+/// What ends a bridge from outside: the owner's revocation or the server's
+/// shutdown.
+struct Ends {
+    owner: DidNostr,
+    revocations: broadcast::Receiver<DidNostr>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl Ends {
+    /// Resolves once the owner is revoked (or the revocation channel lagged
+    /// or closed) or the server is shutting down.
+    async fn ended(&mut self) {
+        loop {
+            tokio::select! {
+                biased;
+                revoked = self.revocations.recv() => match revoked {
+                    Ok(did) if did != self.owner => {}
+                    Ok(_)
+                    | Err(
+                        broadcast::error::RecvError::Lagged(_)
+                        | broadcast::error::RecvError::Closed,
+                    ) => return,
+                },
+                changed = self.shutdown.changed() => {
+                    if changed.is_err() || *self.shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+type Client = TokioIo<hyper::upgrade::Upgraded>;
+
+/// Writes `bytes` to the client and flushes, within [`CLIENT_WRITE_TIMEOUT`].
+async fn write_timed(client: &mut Client, bytes: &[u8]) -> bool {
+    let write = async {
+        client.write_all(bytes).await?;
+        client.flush().await
+    };
+    matches!(
+        tokio::time::timeout(CLIENT_WRITE_TIMEOUT, write).await,
+        Ok(Ok(()))
+    )
+}
+
+/// As [`write_timed`], and given up at once when the bridge is ended from
+/// outside, so that a client that does not read cannot hold a revocation or
+/// a shutdown behind its write.
+async fn write_client(client: &mut Client, bytes: &[u8], ends: &mut Ends) -> bool {
+    tokio::select! {
+        biased;
+        () = ends.ended() => false,
+        written = write_timed(client, bytes) => written,
+    }
+}
+
+/// Best-effort WebSocket close to the client, within [`CLIENT_WRITE_TIMEOUT`].
+async fn close_client(client: &mut Client) {
+    let close = ws::encode_frame(ws::Opcode::Close, &[], None);
+    let _ = write_timed(client, &close).await;
+}
+
 /// Bridges an upgraded client WebSocket connection with the runner's
 /// `stratum-pty` stream, closing immediately when `owner` is revoked or the
-/// server shuts down.
+/// server shuts down. Every write to the client is bounded by
+/// [`CLIENT_WRITE_TIMEOUT`] and given up when the bridge is ended from
+/// outside; on any end the runner is sent EOF.
 async fn bridge_session(
     on_upgrade: OnUpgrade,
     mut runner: UnixStream,
     mut runner_buf: Vec<u8>,
-    owner: DidNostr,
-    mut revocations: broadcast::Receiver<DidNostr>,
-    mut shutdown: watch::Receiver<bool>,
+    mut ends: Ends,
 ) {
     let Ok(Ok(upgraded)) = tokio::time::timeout(UPGRADE_TIMEOUT, on_upgrade).await else {
         let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
@@ -616,7 +793,7 @@ async fn bridge_session(
     let mut runner_tmp = vec![0u8; READ_BUF_LEN];
 
     // Drain any initial PTY frames that arrived right behind the runner's 101.
-    if drain_runner_frames(&mut runner_buf, &mut client).await != Flow::Continue {
+    if drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await != Flow::Continue {
         let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
         return;
     }
@@ -624,30 +801,10 @@ async fn bridge_session(
     loop {
         tokio::select! {
             biased;
-            revoked = revocations.recv() => {
-                let should_close = match revoked {
-                    Ok(did) => did == owner,
-                    Err(
-                        broadcast::error::RecvError::Lagged(_)
-                        | broadcast::error::RecvError::Closed,
-                    ) => true,
-                };
-                if should_close {
-                    let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
-                    let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                    let _ = client.write_all(&close).await;
-                    let _ = client.flush().await;
-                    break;
-                }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
-                    let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                    let _ = client.write_all(&close).await;
-                    let _ = client.flush().await;
-                    break;
-                }
+            () = ends.ended() => {
+                let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                close_client(&mut client).await;
+                break;
             }
             read = client.read(&mut client_tmp) => {
                 match read {
@@ -661,7 +818,8 @@ async fn bridge_session(
                             break;
                         }
                         ws_buf.extend_from_slice(&client_tmp[..n]);
-                        if drain_client_frames(&mut ws_buf, &mut client, &mut runner).await != Flow::Continue {
+                        if drain_client_frames(&mut ws_buf, &mut client, &mut runner, &mut ends).await != Flow::Continue {
+                            let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
                             break;
                         }
                     }
@@ -670,20 +828,17 @@ async fn bridge_session(
             read = runner.read(&mut runner_tmp) => {
                 match read {
                     Ok(0) | Err(_) => {
-                        let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                        let _ = client.write_all(&close).await;
-                        let _ = client.flush().await;
+                        close_client(&mut client).await;
                         break;
                     }
                     Ok(n) => {
                         if runner_buf.len().saturating_add(n) > MAX_RUNNER_BUF {
-                            let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                            let _ = client.write_all(&close).await;
-                            let _ = client.flush().await;
+                            close_client(&mut client).await;
                             break;
                         }
                         runner_buf.extend_from_slice(&runner_tmp[..n]);
-                        if drain_runner_frames(&mut runner_buf, &mut client).await != Flow::Continue {
+                        if drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await != Flow::Continue {
+                            let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
                             break;
                         }
                     }
@@ -701,8 +856,9 @@ enum Flow {
 
 async fn drain_client_frames(
     ws_buf: &mut Vec<u8>,
-    client: &mut TokioIo<hyper::upgrade::Upgraded>,
+    client: &mut Client,
     runner: &mut UnixStream,
+    ends: &mut Ends,
 ) -> Flow {
     loop {
         match ws::decode_frame(ws_buf, ws::Role::Server) {
@@ -737,16 +893,14 @@ async fn drain_client_frames(
                     }
                     ws::Opcode::Ping => {
                         let pong = ws::encode_frame(ws::Opcode::Pong, &frame.payload, None);
-                        if client.write_all(&pong).await.is_err() || client.flush().await.is_err() {
+                        if !write_client(client, &pong, ends).await {
                             return Flow::Close;
                         }
                     }
                     ws::Opcode::Pong => {}
                     ws::Opcode::Close => {
                         let _ = write_pty_frame(runner, pty_frame::EOF, &[]).await;
-                        let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                        let _ = client.write_all(&close).await;
-                        let _ = client.flush().await;
+                        close_client(client).await;
                         return Flow::Close;
                     }
                     _ => return Flow::Close,
@@ -763,7 +917,8 @@ async fn drain_client_frames(
 
 async fn drain_runner_frames(
     runner_buf: &mut Vec<u8>,
-    client: &mut TokioIo<hyper::upgrade::Upgraded>,
+    client: &mut Client,
+    ends: &mut Ends,
 ) -> Flow {
     loop {
         if runner_buf.len() < 5 {
@@ -789,14 +944,12 @@ async fn drain_runner_frames(
         match tag {
             pty_frame::DATA => {
                 let frame = ws::encode_frame(ws::Opcode::Binary, &payload, None);
-                if client.write_all(&frame).await.is_err() || client.flush().await.is_err() {
+                if !write_client(client, &frame, ends).await {
                     return Flow::Close;
                 }
             }
             pty_frame::EOF => {
-                let close = ws::encode_frame(ws::Opcode::Close, &[], None);
-                let _ = client.write_all(&close).await;
-                let _ = client.flush().await;
+                close_client(client).await;
                 return Flow::Close;
             }
             _ => return Flow::Close,
@@ -806,9 +959,13 @@ async fn drain_runner_frames(
 
 #[cfg(test)]
 mod tests {
-    use stratum_node_core::{DidNostr, NostrSecretKey, UnixTime};
+    use axum::http::StatusCode;
+    use stratum_node_core::{DidNostr, EventId, NostrSecretKey, UnixTime};
 
-    use super::{map_ensure_error, AttachTicket, TakeTicket, TicketStore};
+    use super::{
+        map_ensure_error, Admit, AttachTicket, ReplaySet, TakeTicket, TicketStore, MAX_REPLAY_IDS,
+        MAX_TICKETS_PER_OWNER, REPLAY_RETENTION_SECS,
+    };
 
     /// G41: a member the node's gateway does not list is told so, not that
     /// "the runner could not start the workspace worker".
@@ -861,6 +1018,22 @@ mod tests {
         }
     }
 
+    /// A daemon that did not apply the worker's limits is the operator's to
+    /// fix: the member is told so, not to try again.
+    #[test]
+    fn a_workspace_whose_limits_were_not_applied_is_named_to_the_member() {
+        let refused = stratum_work_wire::runner::ClientError::Refused {
+            status: 409,
+            code: "workspace_unavailable".to_owned(),
+            message: String::new(),
+            field: Some("limits".to_owned()),
+        };
+        let text = format!("{:?}", map_ensure_error(&refused));
+        assert!(text.contains("workspace_unavailable"), "{text}");
+        assert!(text.contains("resource limits"), "{text}");
+        assert!(text.contains(stratum_node_core::ASK_THE_OPERATOR), "{text}");
+    }
+
     fn test_did(byte: u8) -> DidNostr {
         NostrSecretKey::from_bytes(&[byte; 32])
             .expect("valid secret key")
@@ -877,6 +1050,7 @@ mod tests {
             cols: 80,
             rows: 24,
             expires_at: UnixTime::from_secs(expires_at),
+            serial: 0,
         }
     }
 
@@ -930,5 +1104,92 @@ mod tests {
             ),
             "bob ticket expired at boundary"
         );
+    }
+
+    fn event(n: u32) -> EventId {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        EventId::from_bytes(bytes)
+    }
+
+    #[test]
+    fn a_used_event_id_is_refused_until_it_ages_out() {
+        let set = ReplaySet::default();
+        let t0 = UnixTime::from_secs(1000);
+        assert_eq!(set.admit(event(1), t0), Admit::Fresh);
+        assert_eq!(set.admit(event(1), t0), Admit::Replayed);
+        let within = UnixTime::from_secs(1000 + REPLAY_RETENTION_SECS);
+        assert_eq!(set.admit(event(1), within), Admit::Replayed);
+        // Past twice the signing window the NIP-98 freshness check refuses
+        // the event on its own, so the entry is pruned.
+        let after = UnixTime::from_secs(1000 + REPLAY_RETENTION_SECS + 1);
+        assert_eq!(set.admit(event(1), after), Admit::Fresh);
+    }
+
+    #[test]
+    fn the_replay_set_holds_all_the_gate_can_admit_in_the_retention_window() {
+        let limits = stratum_gate::TENANT_RATE_LIMITS;
+        let admitted =
+            u64::from(limits.node_rate) * REPLAY_RETENTION_SECS + u64::from(limits.node_burst);
+        assert!(
+            u64::try_from(MAX_REPLAY_IDS).expect("fits") >= admitted,
+            "{MAX_REPLAY_IDS} ids cannot hold the {admitted} the gate admits in {REPLAY_RETENTION_SECS} s"
+        );
+    }
+
+    #[test]
+    fn a_full_replay_set_refuses_new_ids_with_429() {
+        let set = ReplaySet::default();
+        let now = UnixTime::from_secs(1000);
+        for n in 0..u32::try_from(MAX_REPLAY_IDS).expect("fits") {
+            assert_eq!(set.admit(event(n), now), Admit::Fresh);
+        }
+        let err = set
+            .require_fresh(event(u32::MAX), now)
+            .expect_err("full set refuses");
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(set.admit(event(0), now), Admit::Replayed);
+    }
+
+    #[test]
+    fn a_member_over_the_cap_loses_their_oldest_ticket_only() {
+        let store = TicketStore::default();
+        let alice = test_did(0x11);
+        let bob = test_did(0x22);
+        let now = UnixTime::from_secs(1000);
+        assert!(store.insert("bob".to_owned(), make_ticket(bob, 1040), now));
+        for n in 0..=MAX_TICKETS_PER_OWNER {
+            let expires = 1010 + u64::try_from(n).expect("fits");
+            assert!(store.insert(format!("a{n}"), make_ticket(alice, expires), now));
+        }
+        assert!(
+            matches!(store.take("a0", alice, now), TakeTicket::MissingOrExpired),
+            "the oldest ticket was evicted"
+        );
+        for n in 1..=MAX_TICKETS_PER_OWNER {
+            assert!(
+                matches!(
+                    store.take(&format!("a{n}"), alice, now),
+                    TakeTicket::Valid(_)
+                ),
+                "ticket a{n} survives"
+            );
+        }
+        assert!(
+            matches!(store.take("bob", bob, now), TakeTicket::Valid(_)),
+            "another member is unaffected"
+        );
+    }
+
+    #[test]
+    fn a_member_at_the_cap_does_not_block_another_when_the_table_has_room() {
+        let store = TicketStore::default();
+        let alice = test_did(0x11);
+        let bob = test_did(0x22);
+        let now = UnixTime::from_secs(1000);
+        for n in 0..MAX_TICKETS_PER_OWNER * 3 {
+            assert!(store.insert(format!("a{n}"), make_ticket(alice, 1030), now));
+        }
+        assert!(store.insert("b".to_owned(), make_ticket(bob, 1030), now));
     }
 }

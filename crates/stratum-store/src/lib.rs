@@ -356,11 +356,12 @@ pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
 pub use schedule::{CalendarPass, IntervalPass, MissedReason, MissedRun, CLOCK_STEP_SLACK_SECS};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};
 pub use secret::{
-    HeldSecret, SecretRecord, SecretRecordState, SecretReleaseError, SecretsReconciled,
+    HeldSecret, SecretChange, SecretRecord, SecretRecordState, SecretReleaseError,
+    SecretsReconciled,
 };
 pub use slot::{
-    MarkerIdentity, OwnerRecord, Quarantine, QuarantineCause, QuarantineSlot, SlotSeen, SlotState,
-    WipeFrom, WipeStart, WorkspaceEvidence, WorkspaceSlot,
+    MarkerIdentity, OwnerRecord, Quarantine, QuarantineCause, QuarantineSlot, Released, SlotSeen,
+    SlotState, WipeFrom, WipeStart, WorkspaceEvidence, WorkspaceSlot,
 };
 pub use store::{
     Administrator, AppliedRevision, Challenge, ClaimReceipt, NodeDidRecord, Store, TokenInstall,

@@ -40,6 +40,9 @@ pub struct Mutation {
     /// The route target the store binds the operation ID to, for a
     /// mutation whose target is not in its body; set only by the store.
     target: Option<Target>,
+    /// The member a workspace-slot operation is about, when its route names
+    /// one in the path; set by the route through [`Mutation::within_member`].
+    member: Option<DidNostr>,
 }
 
 /// What a targeted operation is bound to, and the domain tag of its
@@ -61,6 +64,14 @@ const TARGET_FINGERPRINT_TAG: &[u8] = b"stratum-store/operation-target/v1\0";
 /// conflict rather than a replay.
 const MEMBER_FINGERPRINT_TAG: &[u8] = b"stratum-store/operation-member/v2\0";
 
+/// Domain tag of a member-scoped workspace-slot operation's fingerprint,
+/// whose target names the slot and the member. A slot wipe or release that
+/// finished under the slot-only binding (`TARGET_FINGERPRINT_TAG`) does not
+/// match one fingerprinted under this tag, so retrying it after the upgrade
+/// is a conflict rather than a replay: the same step 3 accepted for member
+/// operations (`MEMBER_FINGERPRINT_TAG`).
+const SLOT_MEMBER_FINGERPRINT_TAG: &[u8] = b"stratum-store/operation-slot-member/v1\0";
+
 impl Mutation {
     /// Builds a context from a verified event ID, its signer and the current
     /// time.
@@ -72,6 +83,7 @@ impl Mutation {
             request_sha256: None,
             operation_id: None,
             target: None,
+            member: None,
         }
     }
 
@@ -86,6 +98,7 @@ impl Mutation {
             request_sha256: request.payload(),
             operation_id: None,
             target: None,
+            member: None,
         }
     }
 
@@ -101,6 +114,18 @@ impl Mutation {
     #[must_use]
     pub fn with_operation_id(mut self, operation_id: OperationId) -> Self {
         self.operation_id = Some(operation_id);
+        self
+    }
+
+    /// Marks the mutation as one about `member`'s workspace slot, for a
+    /// route that names the member in its path (`wipe-workspace`,
+    /// `release-workspace`). The store then binds the operation ID to the
+    /// slot **and** the member, so an ID that finished for one member's slot
+    /// is a conflict, not a replay, for another member's request that
+    /// names the same slot with the same body.
+    #[must_use]
+    pub fn within_member(mut self, member: DidNostr) -> Self {
+        self.member = Some(member);
         self
     }
 
@@ -139,6 +164,21 @@ impl Mutation {
                 text: target,
             }),
             ..self.clone()
+        }
+    }
+
+    /// The same mutation bound to `slot`, and to the member it is about
+    /// when [`within_member`](Self::within_member) named one.
+    pub(crate) fn bound_to_slot(&self, slot: &str) -> Self {
+        match self.member {
+            Some(member) => Self {
+                target: Some(Target {
+                    tag: SLOT_MEMBER_FINGERPRINT_TAG,
+                    text: format!("workspace-slot:{slot}:member:{}", member.to_hex()),
+                }),
+                ..self.clone()
+            },
+            None => self.bound_to(format!("workspace-slot:{slot}")),
         }
     }
 

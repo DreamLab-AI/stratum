@@ -15,19 +15,19 @@ use std::sync::{Arc, PoisonError};
 use futures_util::StreamExt as _;
 use stratum_node_core::{clamp_term_size, is_valid_session_name, DidNostr, ErrorCode, ImageId};
 use stratum_work_wire::runner::{
-    pty_frame, ContainerState, WorkspaceEnsureRequest, WorkspaceEnsured, LABEL_GENERATION,
-    LABEL_NODE, LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE, LABEL_SLOT, ROLE_WORKSPACE,
-    WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
+    pty_frame, ContainerState, RunLimits, WorkspaceEnsureRequest, WorkspaceEnsured,
+    LABEL_GENERATION, LABEL_NODE, LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE, LABEL_SLOT,
+    ROLE_WORKSPACE, WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::backend::{
     BackendError, ContainerId, ContainerSpec, ExecSpec, ListedWorker, PtySession, RuntimeBackend,
 };
-use crate::cgroup::CgroupReader;
+use crate::cgroup::{CgroupLimits, CgroupReader};
 use crate::profile::{
     bind_mount_differences, project_bind_changes, workspace_container_name, workspace_spec,
-    ProjectBindChanges, WorkspaceSockets, JOB_USER,
+    NormalisedProfile, ProjectBindChanges, WorkspaceSockets, JOB_USER,
 };
 use crate::refusal::Refusal;
 use crate::service::{HeldWorker, Runner, StartError};
@@ -89,6 +89,33 @@ fn labels_match(
         && labels.get(LABEL_SLOT).map(String::as_str) == Some(slot)
         && labels.get(LABEL_ROLE).map(String::as_str) == Some(ROLE_WORKSPACE)
         && labels.get(LABEL_PROFILE).map(String::as_str) == Some(WORKSPACE_PROFILE_VERSION)
+}
+
+/// The limits a workspace spec asks of the daemon, as the cgroup files read.
+fn spec_limits(spec: &ContainerSpec) -> RunLimits {
+    RunLimits {
+        cpus_milli: u32::try_from(spec.nano_cpus / 1_000_000).unwrap_or(u32::MAX),
+        memory_bytes: u64::try_from(spec.memory).unwrap_or_default(),
+        pids: u64::try_from(spec.pids_limit).unwrap_or_default(),
+        tmp_bytes: 0,
+    }
+}
+
+/// What differs between a running worker and the spec ensure would create
+/// now, beyond the mounts: the image and the resource limits.
+fn config_differences(found: &NormalisedProfile, spec: &ContainerSpec) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if found.image != spec.image.as_str() {
+        out.push("image");
+    }
+    if found.memory != spec.memory
+        || found.memory_swap != spec.memory_swap
+        || found.pids_limit != spec.pids_limit
+        || found.nano_cpus != spec.nano_cpus
+    {
+        out.push("limits");
+    }
+    out
 }
 
 /// Logs why the start sweep removes `name` (PM25). A worker that holds a
@@ -404,7 +431,11 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             // added, removed or changed, or another fixed mount) is never
             // reused: it is replaced below, as a worker of another identity.
             let differing = bind_mount_differences(&existing.profile, &spec);
-            if identity && differing.is_empty() {
+            // The image and the limits are part of the configuration too: an
+            // operator who changes the workspace image or tightens a limit
+            // must not leave the old worker running under the new setting.
+            let drifted = config_differences(&existing.profile, &spec);
+            if identity && differing.is_empty() && drifted.is_empty() {
                 return Ok(WorkspaceEnsured {
                     container_id: existing.id.as_str().to_owned(),
                     slot: request.slot.clone(),
@@ -416,7 +447,8 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     owner = %request.owner.to_hex(),
                     container = %name,
                     ?differing,
-                    "workspace worker mounts differ from the configuration; recreating it"
+                    ?drifted,
+                    "workspace worker differs from the configuration; recreating it"
                 );
             }
             // Forced, so a failed kill cannot leave it (PM36).
@@ -493,7 +525,38 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             let _ = self.backend.remove(&handle.id).await;
             return Err(err.into());
         }
+        // A daemon without cgroup delegation drops the limits without a
+        // word. A worker that runs for days must not be the one place they
+        // are never read back: it is killed and removed, as a job is.
+        if !self.workspace_limits_applied(&handle.id, spec) {
+            // Forced, so a failed kill cannot leave it; one the daemon will
+            // not remove holds its owner (PM32).
+            self.remove_or_hold(owner, &handle.id, &spec.name).await;
+            return Err(workspace_unavailable(
+                "limits",
+                "the daemon did not apply the workspace worker's resource limits; it was removed",
+            ));
+        }
         Ok(handle)
+    }
+
+    /// Whether the four cgroup limit files of the started worker read back as
+    /// its spec asked.
+    fn workspace_limits_applied(&self, id: &ContainerId, spec: &ContainerSpec) -> bool {
+        let wanted = CgroupLimits::expected(&spec_limits(spec));
+        match self.cgroup.read(id) {
+            Ok(read) => {
+                let mismatches = read.mismatches(&wanted);
+                if !mismatches.is_empty() {
+                    tracing::warn!(%id, ?mismatches, "workspace worker limits not applied");
+                }
+                mismatches.is_empty()
+            }
+            Err(err) => {
+                tracing::warn!(%id, error = %err, "workspace worker limits not readable");
+                false
+            }
+        }
     }
 
     /// The refusal for a create the daemon refused because `source`, one of

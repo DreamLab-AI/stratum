@@ -857,6 +857,27 @@ pub struct ContainerList {
     /// The containers carrying the node's label (and the owner's, when
     /// asked).
     pub containers: Vec<ContainerEntry>,
+    /// The workspace workers carrying the node's label (and the owner's,
+    /// when asked). A workspace worker has no lease or installation, so it
+    /// is not a [`ContainerEntry`]; it is listed here so that a controller
+    /// proving an owner's work stopped sees it. Absent from an older
+    /// runner's answer, and left out of the answer when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<WorkspaceEntry>,
+}
+
+/// One workspace worker in `GET /v1/containers`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WorkspaceEntry {
+    /// The owner label, as 64 hex digits.
+    #[serde(with = "hex_pk")]
+    pub owner: DidNostr,
+    /// The generation label.
+    pub generation: u64,
+    /// The state.
+    pub state: ContainerState,
+    /// The workspace slot mounted, from the [`LABEL_SLOT`] label.
+    pub slot: Option<String>,
 }
 
 /// The answer to `DELETE /v1/containers/{lease}`: `{}`.

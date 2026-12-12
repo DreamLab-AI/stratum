@@ -374,6 +374,18 @@ pub enum WipeFrom {
     Quarantined,
 }
 
+/// What [`Store::release_workspace`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Released {
+    /// Every slot of the member's current generation that is `wipe_pending`
+    /// now; empty when the member holds none.
+    Slots(Vec<WorkspaceSlot>),
+    /// A wipe already finished under this operation ID for one of the
+    /// member's slots: its stored response. Nothing was changed.
+    Replayed(StoredResponse),
+}
+
 /// What [`Store::begin_wipe`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -576,7 +588,7 @@ fn insert_quarantine(detail: &mut AuditDetail, quarantine: &Quarantine) {
 }
 
 fn bound_slot(mutation: &Mutation, slot: &str) -> Mutation {
-    mutation.bound_to(format!("workspace-slot:{slot}"))
+    mutation.bound_to_slot(slot)
 }
 
 fn admin_refusal(refusal: AdminRefusal) -> SlotError {
@@ -1216,9 +1228,11 @@ impl Store {
     /// stores the response. A repeat finds nothing to move and writes
     /// nothing, so a release that is retried after a crash has one record.
     ///
-    /// Returns every slot of the member's current generation that is
-    /// `wipe_pending` now, including one that already was (after a purge,
-    /// or an earlier release); empty when the member holds none.
+    /// Returns [`Released::Slots`]: every slot of the member's current
+    /// generation that is `wipe_pending` now, including one that already
+    /// was (after a purge, or an earlier release); empty when the member
+    /// holds none. Or [`Released::Replayed`] when a wipe finished under the
+    /// operation ID for one of the member's slots.
     ///
     /// # Errors
     ///
@@ -1231,7 +1245,7 @@ impl Store {
         mutation: &Mutation,
         owner: DidNostr,
         reason: Option<&str>,
-    ) -> Result<Vec<WorkspaceSlot>, SlotError> {
+    ) -> Result<Released, SlotError> {
         let tx = self.write()?;
         let found = member(&tx, owner)?;
         let bound = mutation.bound_to_member(owner, found.as_ref().map(Member::generation));
@@ -1258,11 +1272,16 @@ impl Store {
             params![owner.to_string(), to_sql_int(generation)?],
         )?;
         for row in &candidates {
-            mutation::peek(
+            // A wipe that finished under this operation ID for this
+            // member's slot: the request is a replay, answered with what the
+            // wipe stored, and nothing moves.
+            if let Some(stored) = mutation::peek(
                 &tx,
                 &bound_slot(mutation, &row.slot),
                 action::WORKSPACE_WIPE_DONE,
-            )?;
+            )? {
+                return Ok(Released::Replayed(stored));
+            }
         }
         let mut base = mutation_detail(&bound);
         base.insert("member_state".to_owned(), found.state().as_str().to_owned());
@@ -1293,7 +1312,7 @@ impl Store {
             params![owner.to_string(), to_sql_int(generation)?],
         )?;
         tx.commit()?;
-        Ok(waiting)
+        Ok(Released::Slots(waiting))
     }
 
     /// Records the administrator's intent to wipe a slot, before the

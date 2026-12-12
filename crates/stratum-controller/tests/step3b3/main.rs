@@ -29,4 +29,5 @@ mod support;
 
 mod api;
 mod review;
+mod sessions;
 mod slots;

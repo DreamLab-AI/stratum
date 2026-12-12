@@ -103,6 +103,17 @@ impl SecretRecord {
     }
 }
 
+/// What a secret request asks of the store; see
+/// [`Store::precheck_secret_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SecretChange {
+    /// `POST …/secret`: the value is set or replaced.
+    Set,
+    /// `POST …/secret-delete`: the value is removed.
+    Delete,
+}
+
 const SECRET_COLUMNS: &str = "installation_id, name, state, event_id, set_at, updated_at";
 
 fn read_secret(row: &rusqlite::Row<'_>) -> Result<SecretRecord, DatabaseError> {
@@ -270,6 +281,58 @@ impl Store {
             return Err(InstallationError::InvalidId);
         }
         self.record_secret_change(mutation, id, name, None, respond)
+    }
+
+    /// The checks of [`record_secret_set`](Self::record_secret_set) and
+    /// [`record_secret_deleted`](Self::record_secret_deleted) that need no
+    /// write, run before the signer is asked: the operation ID (a finished
+    /// operation answers with its stored response, a different request is a
+    /// conflict), the installation, its owner and the installation's state.
+    /// Nothing is written. The record call after the signer stays
+    /// authoritative; this only keeps a request that cannot be recorded from
+    /// changing the signer first.
+    ///
+    /// `change` says whether the request is a set or a delete. Returns the
+    /// stored response of a finished operation, or `None` to go on.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of the record calls that need no event ID:
+    /// [`InstallationError::InvalidId`], [`InstallationError::UnknownInstallation`],
+    /// [`InstallationError::NotOwner`], [`InstallationError::MemberNotActive`],
+    /// [`InstallationError::InvalidTransition`],
+    /// [`InstallationError::OperationConflict`] and
+    /// [`InstallationError::Database`].
+    pub fn precheck_secret_change(
+        &self,
+        mutation: &Mutation,
+        id: &str,
+        name: &str,
+        change: SecretChange,
+    ) -> Result<Option<StoredResponse>, InstallationError> {
+        if !is_valid_secret_name(name) {
+            return Err(InstallationError::InvalidId);
+        }
+        let act = match change {
+            SecretChange::Set => action::SECRET_SET,
+            SecretChange::Delete => action::SECRET_DELETED,
+        };
+        let bound = bound_installation(mutation, id);
+        if let Some(stored) = mutation::peek(&self.conn, &bound, act)? {
+            return Ok(Some(stored));
+        }
+        let found =
+            fetch_installation(&self.conn, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        require_owner(&self.conn, &bound, &found)?;
+        if !matches!(
+            found.state(),
+            InstallationState::PendingConsent | InstallationState::Active
+        ) {
+            return Err(InstallationError::InvalidTransition {
+                from: found.state(),
+            });
+        }
+        Ok(None)
     }
 
     fn record_secret_change<F>(

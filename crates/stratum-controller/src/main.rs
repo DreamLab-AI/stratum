@@ -138,12 +138,7 @@ struct ServeArgs {
     /// `STRATUM_EGRESS_HOST_ADDRESSES`. A configuration change whose
     /// `egress.lan_cidrs` covers one is refused. The egress service is given
     /// the same list.
-    #[arg(
-        long = "host-address",
-        value_name = "CIDR",
-        env = "STRATUM_EGRESS_HOST_ADDRESSES",
-        value_delimiter = ','
-    )]
+    #[arg(long = "host-address", value_name = "CIDR", value_delimiter = ',')]
     host_addresses: Vec<String>,
     /// Debug-only file-backed test clock for end-to-end suites.
     #[cfg(debug_assertions)]
@@ -360,8 +355,16 @@ fn serve(args: ServeArgs) -> Result<()> {
     if let Some(ca_file) = args.federation_ca_file {
         options = options.with_federation_ca_file(ca_file);
     }
-    let host_addresses = stratum_node_core::parse_host_addresses(&args.host_addresses, None)
-        .map_err(|err| anyhow::anyhow!(err))?;
+    // The flags and the variable are unioned, as `stratum-egress-jobs` does
+    // for the same list: clap's own `env` fallback would drop the variable
+    // whenever one flag was given, and the controller would check LAN
+    // ranges against a shorter list than the egress service enforces.
+    let host_addresses = host_addresses_of(
+        &args.host_addresses,
+        std::env::var(stratum_node_core::HOST_ADDRESSES_ENV)
+            .ok()
+            .as_deref(),
+    )?;
     options = options.with_host_addresses(host_addresses);
     if let Some(dir) = args.memory_grant_dir {
         options = options.with_memory_grant_dir(dir);
@@ -612,6 +615,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
+/// The node host's addresses: every `--host-address` and every entry of
+/// `STRATUM_EGRESS_HOST_ADDRESSES`, together.
+fn host_addresses_of(flags: &[String], env: Option<&str>) -> Result<Vec<stratum_node_core::Cidr>> {
+    stratum_node_core::parse_host_addresses(flags, env).map_err(|err| anyhow::anyhow!(err))
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -623,5 +632,59 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr().lock(), "stratumd: error: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::{host_addresses_of, Cli};
+
+    fn cidrs(flags: &[&str], env: Option<&str>) -> Vec<String> {
+        let flags: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
+        host_addresses_of(&flags, env)
+            .expect("parses")
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// Finding (v4 2.5): a flag does not hide the variable, nor the variable
+    /// a flag; both are kept, in the order flags then variable, and a blank
+    /// entry is skipped.
+    #[test]
+    fn host_address_flags_and_the_environment_are_unioned() {
+        assert_eq!(
+            cidrs(&["192.0.2.9/32"], Some("192.0.2.7/32, 192.0.2.8/32,")),
+            ["192.0.2.9/32", "192.0.2.7/32", "192.0.2.8/32"]
+        );
+        assert_eq!(cidrs(&[], Some("192.0.2.7/32")), ["192.0.2.7/32"]);
+        assert_eq!(cidrs(&["192.0.2.9/32"], None), ["192.0.2.9/32"]);
+        assert!(host_addresses_of(&["192.0.2.9".to_owned()], None).is_err());
+    }
+
+    /// The flag itself takes no value from the environment, so the union
+    /// above is the only place the variable is read.
+    #[test]
+    fn the_host_address_flag_has_no_environment_fallback_of_its_own() {
+        let cli = Cli::try_parse_from([
+            "stratumd",
+            "serve",
+            "--state-dir",
+            "state",
+            "--host-address",
+            "192.0.2.9/32",
+        ])
+        .expect("parses");
+        let rendered = format!("{cli:?}");
+        assert!(rendered.contains("192.0.2.9/32"), "{rendered}");
+        let command = <Cli as clap::CommandFactory>::command();
+        let serve = command.find_subcommand("serve").expect("serve");
+        let arg = serve
+            .get_arguments()
+            .find(|arg| arg.get_id() == "host_addresses")
+            .expect("the flag");
+        assert!(arg.get_env().is_none(), "no clap env on the flag");
     }
 }

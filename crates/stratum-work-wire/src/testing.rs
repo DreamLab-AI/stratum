@@ -13,7 +13,7 @@
 //! test uses and this crate stays free of tokio.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,10 +31,10 @@ use crate::proxy::{
     AppliedRevision, LeaseView, LeaseViewQuery, ResultAck, ResultReport, LEASES_PATH, RESULTS_PATH,
 };
 use crate::runner::{
-    call, codes, BlockedEntry, ClientError, ContainerEntry, ContainerList, ContainerState,
-    CreateRequest, Created, DaemonInfo, EgressPrepared, ImageFacts, Info, OwnerStopped,
-    RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits, RunnerClient, SlotInfo,
-    SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceMount,
+    call, codes, pty_frame, BlockedEntry, ClientError, ContainerEntry, ContainerList,
+    ContainerState, CreateRequest, Created, DaemonInfo, EgressPrepared, ImageFacts, Info,
+    OwnerStopped, RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits, RunnerClient,
+    SlotInfo, SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceEntry, WorkspaceMount,
 };
 
 /// How a [`ScriptedRunner`] answers `POST /v1/slots/{slot}/reserve`.
@@ -209,6 +209,11 @@ struct RunnerState {
     delay: Duration,
     unreachable: bool,
     stops_fail: bool,
+    owner_stops_fail: bool,
+    owner_stops_keeping_workspaces: u32,
+    workspaces: Vec<WorkspaceEntry>,
+    pty_flood: usize,
+    pty_eofs: usize,
     refuse_next: Option<(u16, String)>,
     calls: Vec<RunnerCall>,
     next_id: u64,
@@ -288,6 +293,11 @@ impl ScriptedRunner {
             delay: Duration::ZERO,
             unreachable: false,
             stops_fail: false,
+            owner_stops_fail: false,
+            owner_stops_keeping_workspaces: 0,
+            workspaces: Vec::new(),
+            pty_flood: 0,
+            pty_eofs: 0,
             refuse_next: None,
             calls: Vec::new(),
             next_id: 0,
@@ -464,6 +474,55 @@ impl ScriptedRunner {
         lock(&self.state).stops_fail = false;
     }
 
+    /// Makes every `POST /v1/owners/{pk}/stop` fail with 503
+    /// `daemon_unavailable`, stopping nothing: the daemon cannot be reached
+    /// for the owner stop. The call is still recorded.
+    pub fn fail_owner_stops(&self) {
+        lock(&self.state).owner_stops_fail = true;
+    }
+
+    /// Makes owner stops work again after [`ScriptedRunner::fail_owner_stops`].
+    pub fn allow_owner_stops(&self) {
+        lock(&self.state).owner_stops_fail = false;
+    }
+
+    /// Makes the next owner stop succeed but leave the owner's workspace
+    /// workers running, as a stop that returned before the daemon had
+    /// stopped them would. Later owner stops stop them as usual.
+    pub fn keep_workspaces_through_next_owner_stop(&self) {
+        lock(&self.state).owner_stops_keeping_workspaces = 1;
+    }
+
+    /// Makes each later `GET /v1/workspaces/attach` stream send about
+    /// `bytes` of PTY output as soon as it is upgraded, as fast as the
+    /// controller takes it.
+    pub fn flood_pty(&self, bytes: usize) {
+        lock(&self.state).pty_flood = bytes;
+    }
+
+    /// How many end-of-stream frames the controller has sent on attach
+    /// streams.
+    pub fn pty_eofs(&self) -> usize {
+        lock(&self.state).pty_eofs
+    }
+
+    /// Adds a running workspace worker of `owner` in `generation`, listed
+    /// in `workspaces` by `GET /v1/containers` and removed by a working
+    /// owner stop, as the real runner does.
+    pub fn insert_workspace(&self, owner: DidNostr, generation: u64, slot: &str) {
+        lock(&self.state).workspaces.push(WorkspaceEntry {
+            owner,
+            generation,
+            state: ContainerState::Running,
+            slot: Some(slot.to_owned()),
+        });
+    }
+
+    /// The workspace workers the double holds.
+    pub fn workspaces(&self) -> Vec<WorkspaceEntry> {
+        lock(&self.state).workspaces.clone()
+    }
+
     /// Refuses the next call, whatever its route, with `status` and `code`.
     pub fn refuse_next(&self, status: u16, code: &str) {
         lock(&self.state).refuse_next = Some((status, code.to_owned()));
@@ -586,6 +645,17 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
         return;
     }
     std::thread::sleep(delay);
+    if request.method == "GET" && request.target.starts_with("/v1/workspaces/attach") {
+        record(
+            state,
+            RunnerCall::Other {
+                method: request.method.clone(),
+                target: request.target,
+            },
+        );
+        hold_pty_stream(&mut stream, state);
+        return;
+    }
     let refused = lock(state).refuse_next.take();
     let (status, body, hang) = match refused {
         Some((status, code)) => {
@@ -600,6 +670,57 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
     };
     std::thread::sleep(hang);
     let _ = write_response(&mut stream, status, &body);
+}
+
+/// Answers a `GET /v1/workspaces/attach` with `101 Switching Protocols`
+/// and then keeps the stream open until the controller closes it: a runner
+/// whose PTY session never ends. It first sends the flood of PTY output the
+/// test asked for ([`ScriptedRunner::flood_pty`]), from a thread of its own
+/// so that a client that does not read cannot keep it from reading, and it
+/// counts each end-of-stream frame the controller sends
+/// ([`ScriptedRunner::pty_eofs`]).
+fn hold_pty_stream(stream: &mut UnixStream, state: &Mutex<RunnerState>) {
+    let head =
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: stratum-pty\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let flood = lock(state).pty_flood;
+    if flood > 0 {
+        if let Ok(mut writer) = stream.try_clone() {
+            std::thread::spawn(move || {
+                let mut frame = vec![0u8; 5 + 8 * 1024];
+                frame[0] = pty_frame::DATA;
+                frame[1..5].copy_from_slice(&(8u32 * 1024).to_be_bytes());
+                let mut sent = 0;
+                while sent < flood && writer.write_all(&frame).is_ok() {
+                    sent += frame.len();
+                }
+            });
+        }
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        match stream.read(&mut sink) {
+            Ok(0) => return,
+            Ok(n) => {
+                if sink[..n]
+                    .windows(5)
+                    .any(|w| w == [pty_frame::EOF, 0, 0, 0, 0])
+                {
+                    lock(state).pty_eofs += 1;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return,
+        }
+    }
 }
 
 fn record(state: &Mutex<RunnerState>, call: RunnerCall) {
@@ -631,6 +752,7 @@ fn route(request: &Request, state: &Mutex<RunnerState>) -> Option<(u16, Vec<u8>,
         ("POST", ["v1", "containers"]) => create(&request.body, state),
         ("POST", ["v1", "containers", lease, "stop"]) => plain(stop(lease, state)),
         ("POST", ["v1", "owners", pk, "stop"]) => plain(stop_owner(pk, state)),
+        ("POST", ["v1", "workspaces", "ensure"]) => plain(ensure_workspace(request, state)),
         ("GET", ["v1", "containers"]) => plain(list(query, state)),
         ("DELETE", ["v1", "containers", lease]) => plain(remove(lease, state)),
         ("POST", ["v1", "egress", lease]) => plain(prepare_egress(lease, state)),
@@ -645,6 +767,26 @@ fn route(request: &Request, state: &Mutex<RunnerState>) -> Option<(u16, Vec<u8>,
             plain(refuse(404, codes::NOT_FOUND, "no such route", None))
         }
     })
+}
+
+/// `POST /v1/workspaces/ensure`: starts a workspace worker for the owner
+/// and slot named, which the double does not model beyond the answer.
+fn ensure_workspace(request: &Request, state: &Mutex<RunnerState>) -> Answer {
+    record(
+        state,
+        RunnerCall::Other {
+            method: request.method.clone(),
+            target: request.target.clone(),
+        },
+    );
+    match serde_json::from_slice::<crate::runner::WorkspaceEnsureRequest>(&request.body) {
+        Ok(ensure) => ok(&crate::runner::WorkspaceEnsured {
+            container_id: "0".repeat(64),
+            slot: ensure.slot,
+            reused: false,
+        }),
+        Err(_) => refuse(400, codes::BAD_REQUEST, "malformed ensure request", None),
+    }
 }
 
 fn mismatch(field: &str) -> Answer {
@@ -991,6 +1133,19 @@ fn stop_owner(pk: &str, state: &Mutex<RunnerState>) -> Answer {
     };
     record(state, RunnerCall::StopOwner(owner));
     let mut s = lock(state);
+    if s.owner_stops_fail {
+        return refuse(
+            503,
+            codes::DAEMON_UNAVAILABLE,
+            "scripted: the owner stop did not take effect",
+            None,
+        );
+    }
+    if s.owner_stops_keeping_workspaces > 0 {
+        s.owner_stops_keeping_workspaces -= 1;
+    } else {
+        s.workspaces.retain(|w| w.owner != owner);
+    }
     let mut remaining = Vec::new();
     for model in s.containers.values_mut() {
         if model.entry.owner == owner {
@@ -1017,13 +1172,23 @@ fn list(query: &str, state: &Mutex<RunnerState>) -> Answer {
         None => return refuse(400, codes::BAD_REQUEST, "unknown query", Some("query")),
     };
     record(state, RunnerCall::List(owner));
-    let containers = lock(state)
+    let s = lock(state);
+    let containers = s
         .containers
         .values()
         .filter(|m| owner.is_none_or(|o| m.entry.owner == o))
         .map(|m| m.entry.clone())
         .collect();
-    ok(&ContainerList { containers })
+    let workspaces = s
+        .workspaces
+        .iter()
+        .filter(|w| owner.is_none_or(|o| w.owner == o))
+        .cloned()
+        .collect();
+    ok(&ContainerList {
+        containers,
+        workspaces,
+    })
 }
 
 fn prepare_egress(lease: &str, state: &Mutex<RunnerState>) -> Answer {
