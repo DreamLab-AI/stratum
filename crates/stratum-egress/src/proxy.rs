@@ -1,20 +1,56 @@
 //! Async HTTP `CONNECT` tunnel server over a Unix domain socket.
 
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::time::timeout;
+use tokio::sync::Semaphore;
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 
+use crate::jobs::absolute_name;
 use crate::policy::{is_public_ip, Allowlist};
 
 const MAX_HEADER_BYTES: usize = 8192;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Most tunnels (and handshakes) served at once. Each holds two descriptors,
+/// and the unit's `LimitNOFILE` is 4096, so this leaves room for the
+/// listener, the resolver and the log.
+pub const MAX_CONNECTIONS: usize = 1024;
+/// How long a tunnel may carry no byte in either direction before it is
+/// closed.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pause after a failed `accept`, so that a descriptor shortage is waited out
+/// rather than spun on.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The limits one proxy applies.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Most connections served at once; the next one is answered `503`.
+    pub max_connections: usize,
+    /// Quiet time after which a tunnel is closed.
+    pub idle: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_CONNECTIONS,
+            idle: IDLE_TIMEOUT,
+        }
+    }
+}
 
 /// Binds `socket_path` (removing any stale socket first, setting `socket_mode`)
 /// and serves allowlisted HTTP `CONNECT` tunnels until Ctrl-C / SIGTERM.
@@ -44,28 +80,74 @@ pub async fn serve_unix(
         "stratum-egress-proxy listening"
     );
 
-    loop {
-        tokio::select! {
-            () = stop.wait() => {
-                tracing::info!("shutting down stratum-egress-proxy");
-                break;
-            }
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                let list = Arc::clone(&allowlist);
-                tokio::spawn(async move {
-                    if let Err(err) = handle_client(stream, list).await {
-                        tracing::debug!(error = %err, "egress tunnel closed");
-                    }
-                });
-            }
-        }
-    }
+    serve_listener(listener, allowlist, Limits::default(), stop.wait()).await;
     let _ = std::fs::remove_file(socket_path);
     Ok(())
 }
 
-async fn handle_client(mut client: UnixStream, allowlist: Arc<Allowlist>) -> anyhow::Result<()> {
+/// Accepts connections on `listener` until `stop` completes.
+///
+/// An `accept` error (descriptor exhaustion, an aborted connection) is
+/// transient: it is logged and the loop pauses briefly and carries on, so one
+/// bad moment does not take the proxy down for every workspace. Over
+/// `limits.max_connections` the new connection is answered `503` and closed.
+pub async fn serve_listener(
+    listener: UnixListener,
+    allowlist: Arc<Allowlist>,
+    limits: Limits,
+    stop: impl Future<Output = ()>,
+) {
+    let permits = Arc::new(Semaphore::new(limits.max_connections));
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            () = &mut stop => {
+                tracing::info!("shutting down stratum-egress-proxy");
+                break;
+            }
+            accepted = listener.accept() => {
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "accept failed; retrying");
+                        sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    tracing::warn!(cap = limits.max_connections, "egress proxy at its connection cap");
+                    refuse_busy(&stream);
+                    continue;
+                };
+                let list = Arc::clone(&allowlist);
+                tokio::spawn(async move {
+                    if let Err(err) = handle_client(stream, list, limits.idle).await {
+                        tracing::debug!(error = %err, "egress tunnel closed");
+                    }
+                    drop(permit);
+                });
+            }
+        }
+    }
+}
+
+/// Best-effort `503` on a connection over the cap. A fresh socket's send
+/// buffer is empty, so the one small non-blocking write lands or is skipped;
+/// nothing waits on the client.
+fn refuse_busy(stream: &UnixStream) {
+    let body = "egress proxy is at its connection limit";
+    let resp = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.try_write(resp.as_bytes());
+}
+
+async fn handle_client(
+    mut client: UnixStream,
+    allowlist: Arc<Allowlist>,
+    idle: Duration,
+) -> anyhow::Result<()> {
     let head = timeout(HANDSHAKE_TIMEOUT, read_http_head(&mut client)).await??;
     let req_line = head.lines().next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
@@ -98,7 +180,9 @@ async fn handle_client(mut client: UnixStream, allowlist: Arc<Allowlist>) -> any
         return Ok(());
     }
 
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    // The absolute name (root label), so the host's resolver does not try the
+    // search list first; the allowlist was matched on the bare name above.
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((absolute_name(host), port))
         .await?
         .filter(|addr| is_public_ip(addr.ip()))
         .collect();
@@ -131,8 +215,111 @@ async fn handle_client(mut client: UnixStream, allowlist: Arc<Allowlist>) -> any
         .await?;
     client.flush().await?;
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    tunnel(client, upstream, idle).await;
     Ok(())
+}
+
+/// When the last byte moved, in milliseconds since `origin`.
+#[derive(Debug)]
+struct Activity {
+    origin: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    fn last(&self) -> Instant {
+        self.origin + Duration::from_millis(self.last_ms.load(Ordering::Relaxed))
+    }
+
+    /// Completes once nothing has moved for `idle`.
+    async fn quiet_for(&self, idle: Duration) {
+        loop {
+            let seen = self.last();
+            sleep_until(seen + idle).await;
+            if self.last() == seen {
+                return;
+            }
+        }
+    }
+}
+
+/// A stream that records every byte it moves.
+struct Counted<S> {
+    inner: S,
+    activity: Arc<Activity>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.activity.touch();
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(polled, Poll::Ready(Ok(n)) if n > 0) {
+            self.activity.touch();
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Copies both ways between `client` and `upstream` until either side closes
+/// or nothing has moved in either direction for `idle`.
+async fn tunnel<A, B>(client: A, upstream: B, idle: Duration)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let activity = Arc::new(Activity::new());
+    let mut client = Counted {
+        inner: client,
+        activity: Arc::clone(&activity),
+    };
+    let mut upstream = Counted {
+        inner: upstream,
+        activity: Arc::clone(&activity),
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        () = activity.quiet_for(idle) => {
+            tracing::debug!("egress tunnel closed after being idle");
+        }
+    }
 }
 
 async fn read_http_head(stream: &mut UnixStream) -> anyhow::Result<String> {
@@ -171,4 +358,100 @@ async fn write_error(stream: &mut UnixStream, status: &str, body: &str) -> anyho
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+
+    fn serve(
+        dir: &tempfile::TempDir,
+        limits: Limits,
+    ) -> (
+        std::path::PathBuf,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let path = dir.path().join("egress.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let allowlist = Arc::new(Allowlist::new(vec!["example.org".to_owned()], vec![443]));
+        let task = tokio::spawn(async move {
+            serve_listener(listener, allowlist, limits, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+        (path, stop_tx, task)
+    }
+
+    /// A connection over the cap is answered 503 and closed, and the proxy
+    /// keeps accepting: once a held connection goes, a new one is served.
+    #[tokio::test]
+    async fn a_connection_over_the_cap_gets_503_and_the_server_keeps_accepting() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (path, stop, task) = serve(
+            &dir,
+            Limits {
+                max_connections: 2,
+                idle: Duration::from_secs(60),
+            },
+        );
+        // Two clients that send nothing hold both permits (in the handshake).
+        let first = UnixStream::connect(&path).await.expect("first");
+        let second = UnixStream::connect(&path).await.expect("second");
+        tokio::task::yield_now().await;
+
+        let mut third = UnixStream::connect(&path).await.expect("third");
+        let mut answer = String::new();
+        third.read_to_string(&mut answer).await.expect("answer");
+        assert!(answer.starts_with("HTTP/1.1 503"), "got {answer:?}");
+
+        // A held connection closes: its permit returns and a new client is
+        // served (a bad request line is answered, not refused as busy).
+        drop(first);
+        let fourth = loop {
+            let mut c = UnixStream::connect(&path).await.expect("fourth");
+            c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.expect("write");
+            let mut got = String::new();
+            c.read_to_string(&mut got).await.expect("read");
+            if got.starts_with("HTTP/1.1 405") {
+                break c;
+            }
+            assert!(got.starts_with("HTTP/1.1 503"), "got {got:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        drop(fourth);
+        drop(second);
+        let _ = stop.send(());
+        task.await.expect("serve ends");
+    }
+
+    /// A tunnel that carries no byte for the idle limit is closed; one that
+    /// keeps moving bytes is not.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_tunnel_closes_after_the_idle_limit_and_a_busy_one_does_not() {
+        let idle = Duration::from_secs(60);
+        let (mut client_side, client) = duplex(1024);
+        let (mut upstream_side, upstream) = duplex(1024);
+        let task = tokio::spawn(tunnel(client, upstream, idle));
+
+        // Traffic every 40 s keeps it open well past one idle period.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            client_side.write_all(b"x").await.expect("write");
+            let mut b = [0u8; 1];
+            upstream_side.read_exact(&mut b).await.expect("read");
+            assert!(!task.is_finished(), "a busy tunnel must stay open");
+        }
+        // Then silence: it closes once the idle limit has passed.
+        tokio::time::sleep(idle + Duration::from_secs(1)).await;
+        task.await.expect("tunnel ends");
+        let mut rest = Vec::new();
+        client_side.read_to_end(&mut rest).await.expect("closed");
+        assert!(rest.is_empty());
+    }
 }
