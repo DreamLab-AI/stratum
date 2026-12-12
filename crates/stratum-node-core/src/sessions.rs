@@ -154,6 +154,7 @@ pub enum AttachControl {
 /// Minimal, zero-I/O RFC 6455 WebSocket handshake and frame codec.
 pub mod ws {
     use base64::Engine as _;
+    use sha1::{Digest as _, Sha1};
 
     use super::{MAX_WS_PAYLOAD_BYTES, STANDARD};
 
@@ -240,7 +241,7 @@ pub mod ws {
         let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
         input.extend_from_slice(client_key.trim().as_bytes());
         input.extend_from_slice(WS_GUID);
-        STANDARD.encode(sha1(&input))
+        STANDARD.encode(Sha1::digest(&input))
     }
 
     /// Returns `true` when `key` is a plausible RFC 6455 `Sec-WebSocket-Key`
@@ -386,74 +387,6 @@ pub mod ws {
             }
         }
         Ok(Some((Frame { opcode, payload }, total)))
-    }
-
-    /// Pure RFC 3174 SHA-1 used exclusively for the RFC 6455 §1.3
-    /// `Sec-WebSocket-Accept` handshake header (never for cryptographic
-    /// security; authentication is BIP-340 NIP-98 + single-use tickets).
-    fn sha1(data: &[u8]) -> [u8; 20] {
-        let mut h0: u32 = 0x6745_2301;
-        let mut h1: u32 = 0xEFCD_AB89;
-        let mut h2: u32 = 0x98BA_DCFE;
-        let mut h3: u32 = 0x1032_5476;
-        let mut h4: u32 = 0xC3D2_E1F0;
-
-        let bit_len = u64::try_from(data.len())
-            .unwrap_or(u64::MAX)
-            .wrapping_mul(8);
-        let mut msg = data.to_vec();
-        msg.push(0x80);
-        while msg.len() % 64 != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-
-        for block in msg.as_chunks::<64>().0 {
-            let mut schedule = [0u32; 80];
-            for (idx, word) in block.as_chunks::<4>().0.iter().enumerate() {
-                schedule[idx] = u32::from_be_bytes(*word);
-            }
-            for idx in 16..80 {
-                schedule[idx] = (schedule[idx - 3]
-                    ^ schedule[idx - 8]
-                    ^ schedule[idx - 14]
-                    ^ schedule[idx - 16])
-                    .rotate_left(1);
-            }
-            let (mut s0, mut s1, mut s2, mut s3, mut s4) = (h0, h1, h2, h3, h4);
-            for (round, &word) in schedule.iter().enumerate() {
-                let (mix, constant) = match round {
-                    0..=19 => ((s1 & s2) | ((!s1) & s3), 0x5A82_7999),
-                    20..=39 => (s1 ^ s2 ^ s3, 0x6ED9_EBA1),
-                    40..=59 => ((s1 & s2) | (s1 & s3) | (s2 & s3), 0x8F1B_BCDC),
-                    _ => (s1 ^ s2 ^ s3, 0xCA62_C1D6),
-                };
-                let temp = s0
-                    .rotate_left(5)
-                    .wrapping_add(mix)
-                    .wrapping_add(s4)
-                    .wrapping_add(constant)
-                    .wrapping_add(word);
-                s4 = s3;
-                s3 = s2;
-                s2 = s1.rotate_left(30);
-                s1 = s0;
-                s0 = temp;
-            }
-            h0 = h0.wrapping_add(s0);
-            h1 = h1.wrapping_add(s1);
-            h2 = h2.wrapping_add(s2);
-            h3 = h3.wrapping_add(s3);
-            h4 = h4.wrapping_add(s4);
-        }
-
-        let mut out = [0u8; 20];
-        out[0..4].copy_from_slice(&h0.to_be_bytes());
-        out[4..8].copy_from_slice(&h1.to_be_bytes());
-        out[8..12].copy_from_slice(&h2.to_be_bytes());
-        out[12..16].copy_from_slice(&h3.to_be_bytes());
-        out[16..20].copy_from_slice(&h4.to_be_bytes());
-        out
     }
 }
 
