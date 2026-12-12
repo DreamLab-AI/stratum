@@ -1196,7 +1196,10 @@ fn a_write_to_a_gate_that_has_just_started_is_retried_with_fresh_signatures() {
 
     // `pod rm` has no busy retries of its own: the start-hold retry is what
     // carries it through two refusals.
-    gate.with(|st| st.busy_next = 2);
+    gate.with(|st| {
+        st.busy_next = 2;
+        st.busy_field = Some(("Stratum-Hold".to_owned(), "start".to_owned()));
+    });
     let rm = run(&fx, &gate, &["pod", "rm", "y.txt", "--yes"]);
     assert_eq!(rm.code, 0, "stderr: {}", rm.stderr);
     let requests = gate.take();
@@ -1217,6 +1220,22 @@ fn a_write_to_a_gate_that_has_just_started_is_retried_with_fresh_signatures() {
     );
     let sent = gate.take().iter().filter(|r| r.method == "DELETE").count();
     assert_eq!(sent, 6, "the first try and five retries");
+
+    // A 503 with `Retry-After` but without the gate's marker (a pod server's,
+    // relayed) is not retried by this path: one try, then the error.
+    gate.with(|st| {
+        st.busy_next = 50;
+        st.busy_field = None;
+    });
+    let rm = run(&fx, &gate, &["pod", "rm", "y.txt", "--yes"]);
+    assert_eq!(
+        rm.code,
+        i32::from(exit::GATE_UNAVAILABLE),
+        "stderr: {}",
+        rm.stderr
+    );
+    let sent = gate.take().iter().filter(|r| r.method == "DELETE").count();
+    assert_eq!(sent, 1, "no retry without the marker");
 }
 
 #[test]

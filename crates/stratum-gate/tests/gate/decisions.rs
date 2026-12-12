@@ -433,6 +433,7 @@ async fn a_write_in_the_start_hold_is_told_to_retry_and_a_stale_one_is_refused()
     let held = send(addr, &put(1, T0 + 1)).await;
     assert_eq!(held.status, 503, "dated at the start");
     assert_eq!(held.header("retry-after"), Some("6"), "floor + 1 - now");
+    assert_eq!(held.header("stratum-hold"), Some("start"), "the marker");
     let at_floor = send(addr, &put(2, T0 + 6)).await;
     assert_eq!(at_floor.status, 503, "dated at the floor");
     assert_eq!(
@@ -594,6 +595,11 @@ async fn pause_is_tested_before_the_before_start_rule() {
     let r = send(h.addr, &raw).await;
     assert_eq!(r.status, 503, "paused, decision 9");
     assert_eq!(r.header("retry-after"), Some("10"), "retry-after");
+    assert_eq!(
+        r.header("stratum-hold"),
+        None,
+        "a pause is not the start hold"
+    );
     // Writes resume: the same event is now refused by the before-start rule.
     h.controller.update(|d| {
         d.rev += 1;
