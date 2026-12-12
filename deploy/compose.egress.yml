@@ -41,6 +41,10 @@ services:
   node:
     environment:
       STRATUM_EGRESS_SOCKET_DIR: /run/egress
+      # The node host's own addresses (comma-separated CIDRs, IPv4 /32 and
+      # IPv6 /128), the same value the egress service gets below: a
+      # configuration whose egress.lan_cidrs covers one is refused.
+      STRATUM_EGRESS_HOST_ADDRESSES: ${STRATUM_EGRESS_HOST_ADDRESSES:-}
     volumes:
       # The controller binds egress.sock here (mode 0600); only the egress
       # service mounts it besides, read-only.
@@ -61,6 +65,14 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp
+    environment:
+      # Required for LAN egress: with egress.lan_cidrs set and this empty,
+      # every LAN tunnel is refused (host_addresses_unset). Every address
+      # the host holds, comma-separated, IPv4 as /32 and IPv6 as /128;
+      # stratum-instance fills it from the host, and `stratum-host.sh
+      # host-addresses` prints it. An address the host gains later is not
+      # covered until the next start.
+      STRATUM_EGRESS_HOST_ADDRESSES: ${STRATUM_EGRESS_HOST_ADDRESSES:-}
     command:
       - --controller-socket
       - /run/egress/egress.sock

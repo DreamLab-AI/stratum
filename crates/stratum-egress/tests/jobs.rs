@@ -933,10 +933,17 @@ fn lan_item(n: u8, external: &[(&str, u16)], lan: &[(&str, u16)]) -> EgressLease
 fn lan_rig(ranges: &[&str], external: &[(&str, u16)], lan: &[(&str, u16)]) -> Rig {
     let rig = rig(Limits::default());
     rig.egress.set_own_networks(Vec::new());
+    // A host address outside every range used here: the LAN class fails
+    // closed without any, and this one excludes nothing the tests dial.
+    rig.egress.set_host_addresses(cidrs(&[HOST_ELSEWHERE]));
     rig.egress
         .apply_view(&lan_view(ranges, vec![lan_item(1, external, lan)]));
     rig
 }
+
+/// A node host address (documentation range) that lies in no LAN range the
+/// tests allow.
+const HOST_ELSEWHERE: &str = "192.0.2.1/32";
 
 /// SJ145: a LAN destination that is an IP literal is connected to as written
 /// and never resolved; it needs no TLS hello; one outside the ranges, or not
@@ -1093,6 +1100,7 @@ async fn sj147_the_services_own_networks_are_never_lan_and_unread_means_closed()
 
 fn rig_without_own() -> Rig {
     let rig = rig(Limits::default());
+    rig.egress.set_host_addresses(cidrs(&[HOST_ELSEWHERE]));
     rig.egress.apply_view(&lan_view(
         &["192.168.0.0/16"],
         vec![lan_item(
@@ -1745,4 +1753,142 @@ async fn a_kill_during_the_last_failed_dial_is_recorded_under_its_cause_not_conn
         "nothing connected"
     );
     assert_eq!(rig.egress.open_tunnels(), 0);
+}
+
+// ------------------------------------------------ the node host's own addresses
+
+/// SJ175: a host address inside an allowed range is refused as
+/// `lan_host_address` and never dialled, for a literal and for a name, in
+/// either family; a neighbour in the same range still works; and the
+/// IPv4-mapped form of a host address is refused too (as `address_class`,
+/// the table of addresses no class may reach catching it first).
+#[tokio::test(start_paused = true)]
+async fn sj171_host_address_in_range_is_refused() {
+    let rig = lan_rig(
+        &["192.168.10.0/24", "fd12:3456::/48"],
+        &[],
+        &[
+            ("192.168.10.7", 80),
+            ("192.168.10.8", 80),
+            ("nas.home.example", 445),
+            ("fd12:3456::7", 80),
+        ],
+    );
+    rig.egress
+        .set_host_addresses(cidrs(&["192.168.10.7/32", "fd12:3456::7/128"]));
+    let (status, _) = connect(&rig, 1, "192.168.10.8:80").await;
+    assert_eq!(status, 200, "a neighbour of the host address is a device");
+    let mut client = begin_connect(&rig, 1, "192.168.10.7:80").await;
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    assert!(String::from_utf8_lossy(&answer).contains("lan_host_address"));
+    assert_eq!(reason_count(&rig, 1, "lan_host_address"), 1);
+    // A name that answers with the host address, alone or among others.
+    for answer in [vec!["192.168.10.7"], vec!["192.168.10.8", "192.168.10.7"]] {
+        rig.name("nas.home.example", &answer);
+        let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
+        assert_eq!(status, 403);
+    }
+    assert_eq!(reason_count(&rig, 1, "lan_host_address"), 3);
+    // The mapped form of the host address, as an answer for a name.
+    rig.name("nas.home.example", &["::ffff:192.168.10.7"]);
+    let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
+    assert_eq!(status, 403);
+    assert_eq!(reason_count(&rig, 1, "address_class"), 1);
+    // The IPv6 host address.
+    rig.name("nas.home.example", &["fd12:3456::7"]);
+    let (status, _) = connect(&rig, 1, "nas.home.example:445").await;
+    assert_eq!(status, 403);
+    assert_eq!(reason_count(&rig, 1, "lan_host_address"), 4);
+    // Only the neighbour was ever dialled.
+    assert_eq!(rig.events.count("connect"), 1);
+}
+
+/// SJ175: with LAN ranges configured and no host address supplied, every
+/// LAN tunnel is refused as `host_addresses_unset`, an address outside the
+/// ranges stays `address_class`, and the external class is unaffected.
+#[tokio::test(start_paused = true)]
+async fn sj171_host_addresses_unset_refuses_lan_when_ranges_set() {
+    let rig = lan_rig(
+        &["192.168.10.0/24"],
+        &[("api.example.org", 443)],
+        &[("192.168.10.7", 80), ("192.168.99.7", 80)],
+    );
+    rig.egress.set_host_addresses(Vec::new());
+    let (status, _) = connect(&rig, 1, "192.168.10.7:80").await;
+    assert_eq!(status, 403);
+    assert_eq!(reason_count(&rig, 1, "host_addresses_unset"), 1);
+    let (status, _) = connect(&rig, 1, "192.168.99.7:80").await;
+    assert_eq!(status, 403);
+    assert_eq!(reason_count(&rig, 1, "address_class"), 1);
+    assert_eq!(rig.events.count("connect"), 0, "nothing was dialled");
+    rig.name("api.example.org", &[PUBLIC]);
+    let (status, _) = connect(&rig, 1, "api.example.org:443").await;
+    assert_eq!(status, 200);
+    // Supplying one opens the class again.
+    rig.egress.set_host_addresses(cidrs(&[HOST_ELSEWHERE]));
+    let (status, _) = connect(&rig, 1, "192.168.10.7:80").await;
+    assert_eq!(status, 200);
+}
+
+/// SJ175: a host address learned while a LAN tunnel is open closes that
+/// tunnel, and so does clearing the list; the refusal is the real cause.
+#[tokio::test(start_paused = true)]
+async fn recheck_closes_tunnel_when_host_address_added() {
+    for how in ["added", "cleared"] {
+        let rig = lan_rig(
+            &["192.168.10.0/24"],
+            &[],
+            &[("192.168.10.7", 80), ("192.168.10.8", 80)],
+        );
+        let (status, mut seven) = connect(&rig, 1, "192.168.10.7:80").await;
+        assert_eq!(status, 200, "{how}");
+        let (status, mut eight) = connect(&rig, 1, "192.168.10.8:80").await;
+        assert_eq!(status, 200, "{how}");
+        assert_eq!(rig.egress.open_tunnels(), 2, "{how}");
+        if how == "added" {
+            rig.egress
+                .set_host_addresses(cidrs(&[HOST_ELSEWHERE, "192.168.10.7/32"]));
+        } else {
+            rig.egress.set_host_addresses(Vec::new());
+        }
+        let mut rest = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), seven.read_to_end(&mut rest)).await;
+        assert!(end.is_ok(), "{how}: the tunnel to .7 is closed");
+        if how == "added" {
+            assert_eq!(rig.egress.open_tunnels(), 1, "the other stays");
+            let probe =
+                tokio::time::timeout(Duration::from_millis(50), eight.read(&mut [0u8; 1])).await;
+            assert!(probe.is_err(), "and it is still quiet");
+        } else {
+            let end =
+                tokio::time::timeout(Duration::from_secs(2), eight.read_to_end(&mut rest)).await;
+            assert!(end.is_ok(), "every LAN tunnel is closed");
+            assert_eq!(rig.egress.open_tunnels(), 0);
+        }
+    }
+}
+
+/// SJ175: a tunnel cut between the connect and the 200 because the host
+/// address set now covers it is refused under `lan_host_address`, with no
+/// 200.
+#[tokio::test(start_paused = true)]
+async fn a_kill_for_a_host_address_before_the_200_is_recorded_under_its_cause() {
+    let rig = lan_rig(&["192.168.10.0/24"], &[], &[("nas.home.example", 445)]);
+    rig.name("nas.home.example", &["192.168.10.7"]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *rig.connector.hold.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut client = begin_connect(&rig, 1, "nas.home.example:445").await;
+    while rig.events.count("connect ") == 0 {
+        tokio::task::yield_now().await;
+    }
+    rig.egress
+        .set_host_addresses(cidrs(&[HOST_ELSEWHERE, "192.168.10.7/32"]));
+    gate.notify_one();
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(text.contains("lan_host_address"), "{text}");
+    assert_eq!(reason_count(&rig, 1, "lan_host_address"), 1);
 }

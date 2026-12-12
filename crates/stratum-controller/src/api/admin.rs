@@ -96,6 +96,18 @@ pub(super) fn apply(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
     let Some(doc) = result.into_document() else {
         return Err(ApiError::invalid(errors));
     };
+    // A LAN range that covers an address the node host holds would have the
+    // egress service dial the host: refused here, where the host's addresses
+    // are known (the rules module is pure and cannot know them).
+    if let Some(index) =
+        stratum_node_core::first_overlap(doc.config().egress_lan_cidrs(), &app.host_addresses)
+    {
+        return Err(ApiError::invalid(serde_json::json!([{
+            "kind": "conflict",
+            "path": "egress.lan_cidrs",
+            "message": format!("entry {} holds an address of the node's host", index + 1),
+        }])));
+    }
     let activates =
         configs::strictest_difference(&runtime.running, &doc).is_none_or(|c| c == ApplyClass::Live);
     let hash = doc.public_hash().to_hex();

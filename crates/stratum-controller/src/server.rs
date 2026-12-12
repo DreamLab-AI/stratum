@@ -252,6 +252,7 @@ pub struct ServeOptions {
     memory_grant_dir: Option<PathBuf>,
     memory_read_timeout: Duration,
     memory_prune_interval: Duration,
+    host_addresses: Vec<stratum_node_core::Cidr>,
 }
 
 impl ServeOptions {
@@ -282,7 +283,20 @@ impl ServeOptions {
             memory_grant_dir: None,
             memory_read_timeout: crate::memory::MEMORY_READ_TIMEOUT,
             memory_prune_interval: crate::memory::MEMORY_PRUNE_INTERVAL,
+            host_addresses: Vec::new(),
         }
+    }
+
+    /// Tells the controller the node host's own addresses (the same list
+    /// the egress service is given as `STRATUM_EGRESS_HOST_ADDRESSES`): a
+    /// configuration change whose `egress.lan_cidrs` covers one is
+    /// refused, so that the egress service is never asked to reach the
+    /// host. Without any, no such check is made here; the egress service
+    /// itself fails closed.
+    #[must_use]
+    pub fn with_host_addresses(mut self, addresses: Vec<stratum_node_core::Cidr>) -> Self {
+        self.host_addresses = addresses;
+        self
     }
 
     /// Enables memory grants (Step 4e): the directory under which each
@@ -555,6 +569,9 @@ pub(crate) struct AppInner {
     pub(crate) proxy_view: ProxyView,
     /// The egress service's tracker (Step 4f, slice 3).
     pub(crate) egress: crate::egress::EgressTracker,
+    /// The node host's own addresses, for refusing a LAN range that covers
+    /// one when a configuration is applied. Empty when none were given.
+    pub(crate) host_addresses: Vec<stratum_node_core::Cidr>,
     /// The three work workers' wake-ups.
     pub(crate) work: WorkHandles,
     /// The work engine's in-memory facts for this start: leases launching
@@ -1022,6 +1039,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         owners: OwnerLocks::new(stratum_work_wire::lease::MonoNanos::now()),
         proxy_view,
         egress,
+        host_addresses: options.host_addresses.clone(),
         work: WorkHandles::default(),
         work_state: Arc::default(),
         enforce_state: Arc::default(),

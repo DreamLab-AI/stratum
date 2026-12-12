@@ -5383,6 +5383,65 @@ async fn pm30_the_runner_asks_the_daemon_for_its_data_root() {
     ));
 }
 
+/// A per-slot credential, cache or skill directory the host never made is
+/// named by its setting, for the worker's create and for a reserve's check
+/// container alike, and the refusal carries no path. A missing memory
+/// directory names the operator command that makes it.
+#[tokio::test]
+async fn missing_slot_dir_names_its_setting() {
+    for (dir, root, setting, phrase) in [
+        (
+            MemberDir::Auth,
+            AUTH_ROOT,
+            "workspace_auth_root",
+            "credential",
+        ),
+        (
+            MemberDir::Cache,
+            CACHE_ROOT,
+            "workspace_cache_root",
+            "cache",
+        ),
+        (
+            MemberDir::MemberSkills,
+            SKILLS_ROOT,
+            "workspace_member_skills_root",
+            "skill",
+        ),
+    ] {
+        let site = Site::new();
+        let runner = site.workspace_runner(all_roots()).await;
+        site.backend.lack_host_path(&format!("{root}/slot0"));
+        // The worker's create.
+        site.plant_marker(&marker_for("slot0", did(2), 1));
+        let refusal = runner
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect_err("the daemon has no such directory");
+        assert_eq!(refusal.status, 409, "{dir:?}");
+        assert_eq!(refusal.code, "mount_source_missing", "{dir:?}");
+        assert_eq!(refusal.field, Some(setting));
+        assert!(refusal.message.contains(phrase), "{}", refusal.message);
+        assert!(refusal.message.contains("operator"), "{}", refusal.message);
+        assert!(!refusal.message.contains(root), "no host path is shown");
+        assert_eq!(site.backend.container_count(), 0, "{setting}: no worker");
+        // The reserve's check container, on a slot with no marker.
+        let site = Site::new();
+        let runner = site.workspace_runner(all_roots()).await;
+        site.backend.lack_host_path(&format!("{root}/slot0"));
+        let refusal = runner
+            .reserve("slot0", &reserve_for(did(2), 1))
+            .await
+            .expect_err("the check container cannot be made");
+        assert_eq!(refusal.status, 409, "{dir:?}");
+        assert_eq!(refusal.code, "mount_source_missing", "{dir:?}");
+        assert_eq!(refusal.field, Some(setting));
+        assert!(refusal.message.contains(phrase), "{}", refusal.message);
+        assert!(!refusal.message.contains(root), "no host path is shown");
+        assert_eq!(site.marker_bytes("slot0"), None, "{setting}: no marker");
+    }
+}
+
 /// G41: a member the gateway does not list has no directory to mount. The
 /// daemon refuses the create; the runner refuses the ensure with its own
 /// code and a message that names the gateway, makes no worker (so none is
@@ -5394,6 +5453,7 @@ async fn g41_a_member_without_a_gateway_directory_is_refused_with_the_cause() {
         ("workspace_gateway_dir", "/srv/gw", "model gateway"),
         ("workspace_memory_dir", "/srv/mem", "shared memory"),
     ] {
+        let named_command = setting != "workspace_memory_dir";
         let site = Site::new();
         let runner = site.workspace_runner_with_member_dirs().await;
         site.plant_marker(&marker_for("slot0", did(2), 1));
@@ -5408,6 +5468,11 @@ async fn g41_a_member_without_a_gateway_directory_is_refused_with_the_cause() {
         assert_eq!(refusal.field, Some(setting));
         assert!(refusal.message.contains(phrase), "{}", refusal.message);
         assert!(refusal.message.contains("operator"), "{}", refusal.message);
+        assert!(
+            named_command || refusal.message.contains("stratum-host.sh member-dirs"),
+            "{}",
+            refusal.message
+        );
         assert!(
             site.backend.container_count() == 0,
             "{setting}: no worker is left"

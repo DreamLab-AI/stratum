@@ -355,6 +355,23 @@ impl WorkspaceExtras {
             })
             .collect()
     }
+
+    /// Which member directory a missing host path `source` is: the one whose
+    /// configured root is its parent (`<root>/<slot>`), if any. Used to name
+    /// the setting the operator has to fix when the daemon refuses a create
+    /// because a bind source does not exist.
+    pub(crate) fn member_dir_of_source(&self, source: &str) -> Option<MemberDir> {
+        let (parent, _) = source.trim_end_matches('/').rsplit_once('/')?;
+        MemberDir::ALL.into_iter().find(|dir| {
+            let root = match dir {
+                MemberDir::Auth => &self.auth_root,
+                MemberDir::Cache => &self.cache_root,
+                MemberDir::MemberSkills => &self.member_skills_root,
+            };
+            root.as_deref()
+                .is_some_and(|root| root.trim_end_matches('/') == parent)
+        })
+    }
 }
 
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {

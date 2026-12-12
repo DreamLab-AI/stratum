@@ -1159,7 +1159,11 @@ fn workspace_answer(
             });
             Ok(json(StatusCode::OK, &answer))
         }
-        Finished::Pending => Err(Refusal::runner_unavailable(
+        Finished::Pending(Some(missing)) => Err(Refusal::Api(ApiError::coded(
+            ErrorCode::WORKSPACE_UNAVAILABLE,
+            format!("consent recorded; {}", missing.message()),
+        ))),
+        Finished::Pending(None) => Err(Refusal::runner_unavailable(
             "consent recorded; the workspace slot is not prepared yet: send the request again",
         )),
         Finished::NoSlot => Ok(from_stored(stored)),

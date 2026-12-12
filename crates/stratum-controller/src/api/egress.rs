@@ -148,6 +148,12 @@ mod tests {
     fn sj123_a_report_is_kept_only_in_the_grammar_the_store_keeps() {
         assert!(usage_row(report("api.example.org", 443, "")).is_some());
         assert!(usage_row(report("api.example.org", 443, "not_listed")).is_some());
+        // The host-address refusals reach the record verbatim (SJ175).
+        for reason in ["lan_host_address", "host_addresses_unset"] {
+            let row = usage_row(report("192.168.10.7", 80, reason));
+            assert!(row.is_some(), "{reason}");
+            assert!(is_reason(reason), "{reason}");
+        }
         assert!(
             usage_row(report("-", 1, "not_listed")).is_some(),
             "the bucket"

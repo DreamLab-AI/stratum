@@ -1554,3 +1554,45 @@ pub(crate) fn restarted_with_the_runner_down(
     node.clock.set(real_now());
     (node, runner, pod, volume)
 }
+
+/// A per-slot credential, cache or skill directory the host never made is
+/// named to the member, with no host path, in place of "send the request
+/// again"; the slot stays `reserved`, and once the runner can make the
+/// check the slot reconcile finishes it.
+#[test]
+fn e_slot_dir_missing_is_named_not_try_again() {
+    for (field, phrase) in [
+        ("workspace_auth_root", "credential directory"),
+        ("workspace_cache_root", "cache directory"),
+        ("workspace_member_skills_root", "skill directory"),
+    ] {
+        let work = slot_node(vec![slot("slot0")]);
+        let node = &work.node;
+        let application = approved(&work, 0xab, "write");
+        let created = install(node, &tenant_a(), &application, "write");
+        work.runner
+            .set_reserve(ReserveBehaviour::MountMissing(field));
+        let r = consent(node, &tenant_a(), &created);
+        let text = r.text();
+        assert_eq!(
+            r.json()["error"]["code"],
+            "workspace_unavailable",
+            "{field}: {text}"
+        );
+        assert!(text.contains(phrase), "{field}: {text}");
+        assert!(text.contains("ask the operator"), "{field}: {text}");
+        assert!(!text.contains("send the request again"), "{field}: {text}");
+        assert!(!text.contains("try again"), "{field}: {text}");
+        assert!(!text.contains('/'), "{field}: no path is shown: {text}");
+        assert_eq!(
+            facts(node, "slot0").0,
+            SlotState::Reserved,
+            "{field}: the slot waits"
+        );
+        // The operator makes the directory; the slot reconcile finishes it.
+        work.runner.set_reserve(ReserveBehaviour::Ok);
+        wait_kicking(node, "the reservation to be finished", || {
+            facts(node, "slot0").0 == SlotState::Assigned
+        });
+    }
+}

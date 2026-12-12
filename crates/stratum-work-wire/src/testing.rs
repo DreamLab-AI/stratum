@@ -55,6 +55,11 @@ pub enum ReserveBehaviour {
     Mismatch(&'static str),
     /// Refuse a listed slot 409 `slot_too_small`. No marker is written.
     TooSmall,
+    /// Refuse a listed slot 409 `mount_source_missing` with this `field`
+    /// (`workspace_auth_root`, `workspace_cache_root` or
+    /// `workspace_member_skills_root`), as a runner whose per-slot host
+    /// directory was never made does. Nothing changes.
+    MountMissing(&'static str),
     /// Close the connection without an answer, as an unreachable runner
     /// does, for reserves only. Nothing changes.
     Down,
@@ -697,6 +702,12 @@ fn reserve(slot: &str, body: &[u8], state: &Mutex<RunnerState>) -> Option<Answer
             codes::SLOT_TOO_SMALL,
             "the slot's usable size is below the minimum",
             None,
+        ),
+        ReserveBehaviour::MountMissing(field) => refuse(
+            409,
+            codes::MOUNT_SOURCE_MISSING,
+            "a per-slot host directory does not exist",
+            Some(field),
         ),
         ReserveBehaviour::Ok | ReserveBehaviour::Down => {
             let wanted = SlotMarker {
