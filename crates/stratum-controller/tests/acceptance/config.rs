@@ -453,4 +453,27 @@ fn a_claim_whose_lan_cidrs_cover_a_host_address_is_refused() {
         claimed.text()
     );
     assert_eq!(head_revision(&server.state), 0, "nothing was claimed");
+    // The refusal comes before anything is written: the bootstrap token is
+    // still on disk and the challenge is not spent, so the same claim sent
+    // again is refused for the same reason, not as a used challenge.
+    assert_eq!(
+        crate::common::read_token(&server.state),
+        token,
+        "the bootstrap token is untouched"
+    );
+    let again = server.send(&crate::common::claim_request(
+        &server,
+        &key,
+        &issued.json(),
+        Some(&token),
+    ));
+    assert_eq!(again.status, 422, "second claim: {}", again.text());
+    assert!(
+        again
+            .text()
+            .contains("entry 1 holds an address of the node's host"),
+        "{}",
+        again.text()
+    );
+    assert_eq!(head_revision(&server.state), 0, "still nothing claimed");
 }

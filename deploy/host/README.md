@@ -563,8 +563,16 @@ An instance file that has a `STRATUM_EGRESS_HOST_ADDRESSES=` line, even an empty
 one, decides for itself and the host is not read. If the addresses cannot be
 read, or the host has no global-scope address, the node is not started: set the
 line by hand. The value is read at start; an address the host gains later is not
-covered until the node project is restarted. A line in the file must be CIDRs
-with a prefix length. `stratum-host.sh host-addresses` prints the same value for
+covered until the node project is restarted. A line in the file is checked by the rule the node and the egress service
+apply to it (`parse_host_addresses` in `stratum-node-core`): comma-separated CIDRs,
+blank entries ignored, each in the canonical text of
+its family (IPv4 with no leading zeros; IPv6 in lower case, with no leading zeros
+in a group and the longest run of zero groups written `::`, as `ip` prints it; a
+mapped address as `::ffff:192.0.2.1`), a prefix of 0 to 32 (IPv4) or 0 to 128
+(IPv6) written without a leading zero, and no address bit set below the prefix.
+`192.0.2.7/32` and `2001:db8::7/128` pass; `192.0.2.7/24` (host bits set),
+`2001:DB8::7/128` and an address with no prefix are refused, as they would stop
+the node starting. `stratum-host.sh host-addresses` prints the same value for
 a deployment without the wrapper.
 
 ### The egress proxy's unit
@@ -624,7 +632,7 @@ STRATUM_PROJECT=stratum-unified
 STRATUM_HOST_PROJECT=stratum
 STRATUM_TENANT_PROJECT=stratum-tenant
 # The node project's files, and this script.
-STRATUM_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.20
+STRATUM_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.21
 # The tenant project's files.
 STRATUM_TENANT_RELEASE_DIR=/opt/stratum-releases/v0.1.0-alpha.12
 # Under STRATUM_HOST_PROJECT.
