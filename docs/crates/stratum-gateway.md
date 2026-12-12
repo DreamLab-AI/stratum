@@ -82,7 +82,7 @@ Three things a member sends reach the upstream only where the route's operator a
 The body is split into its top-level fields and written again in key order. A duplicate key keeps its last value. The value of every field the gateway does not set is sent as the text it arrived as; nothing nested is parsed, so nesting depth is the upstream's to refuse. Three changes are made:
 
 - `model` becomes the route's `upstream` name for that model.
-- If the request sets no output limit, the route's `max_output_tokens` is written into `max_tokens` (or `max_completion_tokens` if the route's `max_tokens_field` says so). A request asking for more than the route's limit is refused, not lowered.
+- If the request sets no output limit, the route's `max_output_tokens` is written into `max_tokens` (or `max_completion_tokens` if the route's `max_tokens_field` says so). A request that sets one, in either `max_tokens` or `max_completion_tokens`, has the larger of the two moved into the route's field and the other removed, so the figure the reservation was made on is the one the upstream is sent. A request asking for more than the route's limit, or for 0, is refused, not lowered.
 - On a streamed `openai` request, `stream_options.include_usage` is set to `true`, so the stream ends with the usage. `stream_usage = false` on a route turns this off for an upstream that rejects the field; its streams are then charged the estimate.
 
 ## Budgets and metering
