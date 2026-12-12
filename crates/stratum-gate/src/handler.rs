@@ -24,7 +24,7 @@ use crate::http::{
 };
 use crate::log::{Entry, RouteClass};
 use crate::ratelimit::{AdmissionRoute, StewardEvent};
-use crate::replay::{ReserveError, REPLAY_RETENTION_SECS};
+use crate::replay::{ReserveError, MUTATION_FUTURE_ALLOWANCE_SECS, REPLAY_RETENTION_SECS};
 use crate::upstream::{exchange, read_limited, relay_with, Outgoing, Target, UpstreamError};
 use crate::web::{self, WebSurface, WebTarget};
 use crate::{len_u64, Shared, WEB_RESPONSE_DEADLINE};
@@ -1491,9 +1491,27 @@ async fn pod(
     // its body arrived; and the cache purges by this same clock.
     let now = shared.clock.now();
     let start = shared.started_at.as_secs();
-    if now.as_secs() < start.saturating_add(REPLAY_RETENTION_SECS)
-        && checked.created_at().as_secs() < start
-    {
+    let created = checked.created_at().as_secs();
+    // A mutation is held to a tighter rule than a read. Dated more than the
+    // allowance ahead of this clock it is refused at all times, so that any
+    // event accepted before a restart was dated before (start + allowance);
+    // and a mutation dated before (start + allowance) is refused until that
+    // event could no longer be fresh, because the restart forgot whether it
+    // was spent.
+    let mutation = access != Access::Read;
+    let allowance = if mutation {
+        MUTATION_FUTURE_ALLOWANCE_SECS
+    } else {
+        0
+    };
+    if mutation && created > now.as_secs().saturating_add(MUTATION_FUTURE_ALLOWANCE_SECS) {
+        return Err(Stop::Refuse(Refusal::unauthorized(
+            "the client's clock is ahead of this gate's; set it right and sign again",
+            "clock_ahead",
+        )));
+    }
+    let floor = start.saturating_add(allowance);
+    if now.as_secs() < floor.saturating_add(REPLAY_RETENTION_SECS) && created < floor {
         return Err(Stop::Refuse(Refusal::unauthorized(
             "event is older than this gate's start",
             "before_start",

@@ -7,7 +7,8 @@ use std::time::Duration;
 use stratum_node_core::NostrSecretKey;
 
 use crate::common::{
-    get_req, key, options, pk, send, sign, Controller, Dir, Harness, LogCapture, Upstream, T0,
+    get_req, key, options, pk, put_req, send, sign, Controller, Dir, Harness, LogCapture, Upstream,
+    T0,
 };
 
 #[tokio::test]
@@ -306,6 +307,85 @@ async fn events_from_before_start_are_refused_for_sixty_seconds() {
     gate.shutdown().await;
 }
 
+/// Finding 17 (option b): a pod mutation dated more than 5 s ahead of the
+/// gate's clock is refused at all times, with a message that names the
+/// client's clock; 5 s ahead is accepted; reads are not held to it.
+#[tokio::test]
+async fn a_mutation_dated_more_than_five_seconds_ahead_is_refused_and_five_is_accepted() {
+    let h = Harness::start().await;
+    let target = |n: u32| format!("/pods/{}/ahead{n}", pk(&h.a));
+    let put = |n: u32, at: u64| {
+        let t = target(n);
+        put_req(&t, &sign(&h.a, "PUT", &t, Some(b"x"), at), b"x")
+    };
+    let late = send(h.addr, &put(1, T0 + 6)).await;
+    assert_eq!(late.status, 401, "6 s ahead");
+    assert!(
+        String::from_utf8_lossy(&late.body).contains("clock is ahead"),
+        "{:?}",
+        String::from_utf8_lossy(&late.body)
+    );
+    assert_eq!(send(h.addr, &put(2, T0 + 5)).await.status, 201, "5 s ahead");
+    assert_eq!(send(h.addr, &put(3, T0 + 4)).await.status, 201, "4 s ahead");
+    // A read dated 6 s ahead is still inside the 60 s skew: unchanged.
+    let t = target(9);
+    let read = get_req(&t, Some(&sign(&h.a, "GET", &t, None, T0 + 6)));
+    assert_ne!(send(h.addr, &read).await.status, 401, "reads are unchanged");
+}
+
+/// Finding 17 (option b), the scenario in the report: an event dated T+59 is
+/// used at T; the gate restarts at T+1 with an empty replay cache. The event
+/// is refused after the restart, for as long as it is fresh, and the guard
+/// ends exactly at start + 5 + 60.
+#[tokio::test]
+async fn a_mutation_used_before_a_restart_is_refused_after_it_and_the_guard_ends_on_the_boundary() {
+    // Before the restart (clock T0): an event dated T0 + 59 is refused as
+    // too far ahead, so it cannot have been spent.
+    let h = Harness::start().await;
+    let t = format!("/pods/{}/replayed", pk(&h.a));
+    let event = |at: u64| put_req(&t, &sign(&h.a, "PUT", &t, Some(b"x"), at), b"x");
+    assert_eq!(send(h.addr, &event(T0 + 59)).await.status, 401, "before");
+
+    // After a restart at T0 + 1, the same event is refused too.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let upstream = Upstream::start().await;
+    let a = key(1);
+    let _controller = Controller::start(tmp.path(), Dir::new(vec![(pk(&a), "active")]));
+    let clock = stratum_gate::ManualClock::new(T0 + 1);
+    let log = LogCapture::default();
+    let gate = stratum_gate::start(options(&upstream, tmp.path(), &clock, &log))
+        .await
+        .expect("start");
+    let addr = gate.local_addr();
+    let target = format!("/pods/{}/x", pk(&a));
+    for _ in 0..250 {
+        if send(addr, &get_req(&target, None)).await.status != 503 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let put = |n: u32, at: u64| {
+        let t = format!("{target}{n}");
+        put_req(&t, &sign(&a, "PUT", &t, Some(b"x"), at), b"x")
+    };
+    // Start is T0 + 1, so the floor is T0 + 6 and the guard lasts until
+    // T0 + 66. T0 + 59 is more than 5 s ahead of T0 + 1: refused.
+    assert_eq!(send(addr, &put(1, T0 + 59)).await.status, 401, "after");
+    // Dated before the floor: refused. At the floor: accepted.
+    assert_eq!(send(addr, &put(2, T0 + 5)).await.status, 401, "start + 4");
+    assert_eq!(send(addr, &put(3, T0 + 6)).await.status, 201, "start + 5");
+    // Still inside the guard at T0 + 65, the last second of it.
+    clock.set(T0 + 65);
+    assert_eq!(send(addr, &put(4, T0 + 5)).await.status, 401, "T0 + 65");
+    // At T0 + 66 the guard has ended: an event dated before the floor but
+    // still inside the signing window is accepted again (its reservation, had
+    // there been one, was lost; nothing dated before the floor can be older
+    // than 60 s, so none could have been spent before the restart).
+    clock.set(T0 + 66);
+    assert_eq!(send(addr, &put(5, T0 + 6)).await.status, 201, "T0 + 66");
+    gate.shutdown().await;
+}
+
 /// K05: the replay reservation reads the clock afresh. An event presented
 /// a second time, whose body finishes arriving after the first
 /// presentation's entry was purged by another request, is refused as stale
@@ -395,11 +475,12 @@ async fn pause_is_tested_before_the_before_start_rule() {
         })
         .await
         .expect("pause applied");
-    // The gate started at T0; this event is fresh and dated before it.
+    // The harness gate started at T0 - 10 (its clock is then set to T0); this
+    // event is fresh and dated before the start guard's floor (T0 - 5).
     let body = b"data";
     let raw = crate::common::put_req(
         &target,
-        &sign(&h.a, "PUT", &target, Some(body), T0 - 5),
+        &sign(&h.a, "PUT", &target, Some(body), T0 - 6),
         body,
     );
     let r = send(h.addr, &raw).await;

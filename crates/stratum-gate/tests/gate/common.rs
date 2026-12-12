@@ -601,11 +601,15 @@ impl Harness {
         let mut dir = Dir::new(vec![(pk(&key_a), "active"), (pk(&key_b), "active")]);
         dir_change(&mut dir);
         let controller = Controller::start(tmp.path(), dir);
-        let clock = ManualClock::new(T0);
+        // The gate starts ten seconds before T0 and the clock is then set to
+        // T0: a request signed at T0 is past the start guard, which holds
+        // pod mutations dated within 5 s of the start (`decisions.rs`).
+        let clock = ManualClock::new(T0 - 10);
         let log = LogCapture::default();
         let gate = stratum_gate::start(opts(options(&upstream, tmp.path(), &clock, &log)))
             .await
             .expect("gate starts");
+        clock.set(T0);
         let addr = gate.local_addr();
         let h = Self {
             gate: Some(gate),

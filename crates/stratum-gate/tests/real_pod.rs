@@ -446,6 +446,13 @@ impl Fixture {
                 .status
                 != 503
             {
+                // The gate refuses a pod mutation dated within the first
+                // 5 s after its start (finding 17): wait that out, so that
+                // a write signed now is past it.
+                tokio::time::sleep(Duration::from_secs(
+                    stratum_gate::MUTATION_FUTURE_ALLOWANCE_SECS + 1,
+                ))
+                .await;
                 return f;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
