@@ -290,15 +290,18 @@ fn ensure_assigned_slot(
                     owner: m.owner,
                     generation: m.generation,
                 });
-                let _ = core.store.record_slot_seen(
-                    &stratum_store::SlotSeen {
-                        slot: &seen.slot,
-                        marker,
-                        any_marker,
-                        total_bytes: seen.total_bytes,
-                        usable_bytes: seen.usable_bytes,
-                    },
-                    now,
+                crate::server::note_store_error(
+                    "record_slot_seen",
+                    core.store.record_slot_seen(
+                        &stratum_store::SlotSeen {
+                            slot: &seen.slot,
+                            marker,
+                            any_marker,
+                            total_bytes: seen.total_bytes,
+                            usable_bytes: seen.usable_bytes,
+                        },
+                        now,
+                    ),
                 );
             }
         }

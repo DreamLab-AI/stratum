@@ -539,10 +539,12 @@ pub(super) fn repair(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
     let current = read_member()?;
     if let Err(err) = pods.client.provision(&did, &pod_url(&origin, &did)) {
         tracing::warn!(member = %did, error = %err, "repair: provisioning failed");
-        let _ = app
-            .core()
-            .store
-            .record_provision_failure(did, &err.to_string());
+        crate::server::note_store_error(
+            "record_provision_failure",
+            app.core()
+                .store
+                .record_provision_failure(did, &err.to_string()),
+        );
         return Err(ApiError::pod_unavailable(format!(
             "provisioning failed: {err}"
         )));

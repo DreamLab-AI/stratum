@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 use crate::memory::answer::{self, RequestWork};
 use crate::memory::remote;
 use crate::memory::tally::DueSender;
-use crate::server::{until_shutdown, App};
+use crate::server::{note_store_error, until_shutdown, App};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -271,11 +271,14 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
                 let reason = format!("relay rejected event: {}", outcome.message);
                 tracing::warn!(peer = %entry.peer, rumor_id = %entry.rumor_id, %reason, "federation publish rejected");
                 let mut core = app.core();
-                let _ = core.store.record_federation_retry(
-                    &entry.rumor_id,
-                    &reason,
-                    next_retry,
-                    attempt_now,
+                note_store_error(
+                    "record_federation_retry",
+                    core.store.record_federation_retry(
+                        &entry.rumor_id,
+                        &reason,
+                        next_retry,
+                        attempt_now,
+                    ),
                 );
             }
             Err(err) => {
@@ -291,11 +294,14 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
                     "federation publish failed; will retry"
                 );
                 let mut core = app.core();
-                let _ = core.store.record_federation_retry(
-                    &entry.rumor_id,
-                    &reason,
-                    next_retry,
-                    attempt_now,
+                note_store_error(
+                    "record_federation_retry",
+                    core.store.record_federation_retry(
+                        &entry.rumor_id,
+                        &reason,
+                        next_retry,
+                        attempt_now,
+                    ),
                 );
             }
         }

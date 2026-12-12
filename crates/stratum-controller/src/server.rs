@@ -969,6 +969,22 @@ fn begin_shutdown(app: &App) {
     }
 }
 
+/// Logs, at warn, a store write whose failure the caller cannot act on
+/// (`what` names the operation; the error text of the store carries no
+/// secret or member content). Returns the value of a successful write.
+pub(crate) fn note_store_error<T, E: std::fmt::Display>(
+    what: &str,
+    result: Result<T, E>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(err) => {
+            tracing::warn!(operation = what, error = %err, "store write failed");
+            None
+        }
+    }
+}
+
 /// Resolves once `shutdown` becomes `true`.
 pub(crate) async fn until_shutdown(mut shutdown: watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopping| *stopping).await;
@@ -1471,4 +1487,15 @@ fn bind_proxy_socket(dir: &Path, private: &[&Path]) -> Result<tokio::net::UnixLi
         }
     }
     sockets::bind(&shared, PROXY_SOCKET_NAME).map_err(BootError::Socket)
+}
+
+#[cfg(test)]
+mod note_store_error_tests {
+    use super::note_store_error;
+
+    #[test]
+    fn a_failed_write_is_dropped_and_a_good_one_passes_through() {
+        assert_eq!(note_store_error("op", Ok::<_, String>(3)), Some(3));
+        assert_eq!(note_store_error("op", Err::<u8, _>("disk full")), None);
+    }
 }
