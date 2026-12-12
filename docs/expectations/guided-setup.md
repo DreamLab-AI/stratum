@@ -4,7 +4,7 @@ Roadmap: [Guided setup (optional)](../design/roadmap.md). Direction: [scope, "Sc
 
 ## Status of this contract
 
-Revision 2 (8 December 2026). Revision 1 was written with the build; revision 2 follows a security review of it and changes GS1, GS2, GS4, GS7, GS9, GS10 and GS13, and adds GS17 and GS18. Cases marked **tests** are checked by `cargo test -p stratum-node-cli` against the client's fake node, which previews and applies with the same `stratum-node-config` library the controller uses. Cases marked **host** need a real node and an operator's own model harness and are not yet run. The roadmap item was ticked on the alpha.12 host run, which did not run GS16 or the racing-409 clause of GS15 (no model was involved; see the [record](../evidence/guided-setup/host-run.md) and the roadmap row): those cases remain open.
+Revision 2 (8 December 2026). Revision 1 was written with the build; revision 2 follows a security review of it and changes GS1, GS2, GS4, GS7, GS9, GS10 and GS13, and adds GS17 and GS18. Cases marked **tests** are checked by `cargo test -p stratum-node-cli` against the client's fake node, which previews and applies with the same `stratum-node-config` library the controller uses. Cases marked **host** need a real node and an operator's own model harness and are not yet run. The roadmap item is ticked only after the host cases pass.
 
 ## What was already there, and what this adds
 

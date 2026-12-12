@@ -143,7 +143,7 @@ Mutating routes are checked in this order: signature, administrator, stored resp
 - No administrator rotation and no rebind route. A lost administrator key means restore or reinstall.
 - No secret resolution: secret references in the configuration are stored and redacted, never resolved.
 - `storage.state_dir` in the configuration has no effect in Step 1; `--state-dir` is authoritative.
-- No federation without the switch. `federation.egress_enabled` (off by default) gates the outbox and the answering of memory requests (Step 4e); with it off the node connects to no other node.
+- No sending without the switch. `federation.egress_enabled` (off by default) gates what the node sends to other nodes: the outbox worker, `POST /api/v1/federation/messages` (refused with a message naming the setting), the memory request route and the answering of memory requests (Step 4e).
 - No custody of keys, and no route that creates an application key.
 - No deletion of pod data from the running server: removal leaves the data until `stratumd purge`.
 - No HTTP access to pod data. It calls only the pod server's provision route and its NodeInfo; it reads the pod data directory only to back it up, to archive one member, to measure free space and each pod's size, and to test for a key's pod data; it writes it only in an offline restore and deletes from it only in an offline purge.
