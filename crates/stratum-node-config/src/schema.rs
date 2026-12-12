@@ -840,7 +840,7 @@ static FIELDS: &[FieldDescriptor] = &[
             and the member consented to, and only addresses inside egress.lan_cidrs. \
             Loopback, link-local addresses, the named cloud metadata addresses (169.254.169.254, fd00:ec2::254, 100.100.100.200, fd20:ce::254), multicast, the egress service's own \
             networks and any address in a translated form are refused whatever the ranges \
-            say. It does not know the host's own addresses: keep egress.lan_cidrs off every address the host holds (no firewall form is documented or measured for rootless Docker). Needs the egress service and at least one range. Turning it off takes effect \
+            say. The egress service also refuses every address it is given as one of the node host's own (STRATUM_EGRESS_HOST_ADDRESSES, read at start), and a range that holds one is refused at apply; keep egress.lan_cidrs off every address the host holds, including any it gains later (no firewall form is documented or measured for rootless Docker). Needs the egress service and at least one range. Turning it off takes effect \
             at the egress service's next poll, within seconds.",
         apply_class: ApplyClass::Live,
         rule: None,
@@ -857,10 +857,12 @@ static FIELDS: &[FieldDescriptor] = &[
             named cloud metadata addresses are refused one by one, so a range that holds them \
             stays writable). Write the narrowest ranges that hold the devices, and keep them \
             off every address this node holds itself: the egress service refuses an address on \
-            a network it is itself attached to (its Docker bridge, whose gateway is the host), \
-            but it does not know the node's address on your LAN or on its other Docker \
-            bridges, and a job allowed to reach a range that holds one can reach every port \
-            the node publishes there. No firewall rule has been run on a host (the rootful rules are documented but unmeasured, and no rootless form exists), so no range may cover any address the host holds. The network and broadcast address of each IPv4 range are never \
+            a network it is itself attached to (its Docker bridge, whose gateway is the host) \
+            and any address listed in STRATUM_EGRESS_HOST_ADDRESSES (the host's own addresses, \
+            read at start), and a range that holds one of those is refused when applied. An \
+            address the host gains after the start is not on the list, and a job allowed to \
+            reach a range that holds one can reach every port the node publishes there. No \
+            firewall rule has been run on a host (the rootful rules are documented but unmeasured, and no rootless form exists), so no range may cover any address the host holds. The network and broadcast address of each IPv4 range are never \
             reached.",
         apply_class: ApplyClass::Live,
         rule: Some(rules::lan_cidrs),
