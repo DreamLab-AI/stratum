@@ -1,6 +1,6 @@
 # Step 4e: memory grants between two nodes (8 December 2026)
 
-Two nodes on `0.1.0-alpha.12`, built on each host from the release source, were run through the contract's two-host cases ([step 4e](../../expectations/step-4e.md#two-real-nodes), steps in [memory grants](../../memory-grants.md#a-run-on-two-nodes)). Six of the seven cases pass. MG35 was not run: it needs a host's clock moved, and neither host was one to do that on.
+Two nodes on `0.1.0-alpha.12`, built on each host from the release source, were run through the contract's two-host cases ([step 4e](../../expectations/step-4e.md#two-real-nodes), steps in [memory grants](../../memory-grants.md#a-run-on-two-nodes)). Six of the seven cases pass. MG35 was not run on that day: it needs a host's clock moved, and neither host was one to do that on. It was run later, at `0.1.0-alpha.19` ([MG35 at alpha.19](#mg35-at-alpha19)), and passes.
 
 ## Setup
 
@@ -21,7 +21,7 @@ Two nodes on `0.1.0-alpha.12`, built on each host from the release source, were 
 | MG32 | A revoked the grant (`revoked (member)`); G's search exited 53 two seconds later. A granted again; G's search exited 0. | pass |
 | MG33 | The administrator suspended A: G's search exited 53 (audit reason `grantor_state`). Resumed: exit 0. Withdrew node B as a peer: G's search had no answer and ended after the 30 second wait with exit 8, and A's grant list showed the grant `revoked (peer_withdrawn)`. Node B was added again with the same kinds: G's search answered `refused`, exit 53. A granted again: exit 0. | pass |
 | MG34 | Run with one change, below. G sent a request with `--wait-secs 0`. Node B's log showed it delivered to the relay; node B's controller was stopped four seconds after the send. Node A answered five seconds after the send (`state=published`). Node B was started 2 minutes 27 seconds after the send: its log shows the kind 24511 message committed and then `memory answer names no pending request from this peer; dropped`. `stratum memory remote show` printed `expired: no answer arrived within 120 s; a later one is dropped`, exit 57. A search straight afterwards exited 0. | pass |
-| MG35 | Not run. | open |
+| MG35 | Not run in this run. Run later: [MG35 at alpha.19](#mg35-at-alpha19). | pass (later) |
 | MG36 | Twenty searches by G with the default wait, each exit 0: 2,043 to 2,057 ms, median 2,051 ms. The client looks for the answer every two seconds (`POLL_INTERVAL`), and every answer was there at the first look, so the figure is that interval and not the round trip. In MG34 the request reached the relay 42 ms after node B accepted it, and node A published its answer about 200 ms after committing the request. | recorded |
 | MG37 | T ran G's search with T's own key: `refused`, exit 53. On node A the audit holds one aggregated `memory_grant.refused` record for node B covering it (`reason` `grant`, `counts` `grant:1`, no grantor, grantee or request named) and no `memory_grant.read` for T. | pass |
 
@@ -34,6 +34,36 @@ Two nodes on `0.1.0-alpha.12`, built on each host from the release source, were 
 
 ## Not covered
 
-- MG35 (a clock 90 seconds off answers `stale`, exit 54) is checked only by the automated tests.
+- MG35 was not run in this run (see [MG35 at alpha.19](#mg35-at-alpha19)).
 - The entries were inserted with SQL by the database administrator, not written through the member's memory socket.
 - `memory remote retrieve` was not exercised on the hosts; every request was a search.
+
+<a id="mg35-at-alpha19"></a>
+## MG35 at `0.1.0-alpha.19`
+
+Run on 11 December 2026 on two nodes at `0.1.0-alpha.19`, the granting node on a public host and the asking node on a second host. The same maintenance window also ran the clock half of another contract's case; its result is recorded in [the Step 4f host run](step-4f-slice-1-host-run.md#alpha19-sj39).
+
+**Baseline.** Before the window, a grant from a test member on the granting node to a test member on the asking node was in place. The grantee's search exited 0 and printed the granted snippet. A search signed by a member whose key the grant does not name was refused, exit 53 (that refusal, 0/53, is from the setup run about two minutes before the window; the window's own pre-flight re-checked only the exit 0). The two clocks agreed to the second, and the granting host reported NTP synchronised.
+
+**What was done.**
+
+1. The granting node's own clock was moved. Its time was recorded first (epoch and uptime, with the state of time synchronisation), and a watchdog timer was armed on that host to put the clock back after 420 seconds if the run died.
+2. Time synchronisation was switched off and the clock stepped 90 seconds ahead (20:47:59 became 20:49:29).
+3. The grantee's search from the asking node ran with the granting node 90 seconds ahead.
+4. The clock was restored **without using the network**: true time was computed as the recorded epoch plus the uptime elapsed since, and set directly. Time synchronisation was then switched back on and the host reported it synchronised. By the output's own timestamps the clock showed the wrong time for about seven seconds of true time. The watchdog was then cancelled.
+5. The same search ran again, up to three times 20 seconds apart until it exited 0. Only the final exit code was printed, so whether the first attempt succeeded is not recorded.
+
+| Step | Observed |
+|---|---|
+| Granting node 90 s ahead, granted search from the asking node | exit 54 (`stale`) |
+| Clock restored, time synchronisation on, watchdog cancelled | search exit 0 |
+
+**MG35 passes as written.** One node's clock was off, requests to it answered `stale`, and once corrected they worked.
+
+**Not shown.**
+
+- Only the granting node's clock was moved. The asking node's clock being 90 seconds off was not run.
+- One skew (+90 s, ahead), one request each side of it. No other offsets, and no search for the edge of the freshness window.
+- An extra, informational request to the skewed node's own gate was refused (`signed request is not valid`). It is not a contract case and is not counted.
+- How soon after the correction the search worked (the script retried up to three times and printed only the last exit code).
+- The baseline used test members and a test entry, not a member's real memory.

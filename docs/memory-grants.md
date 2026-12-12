@@ -79,7 +79,7 @@ It waits up to `--wait-secs` (default 30, at most 120) and prints the answer. Wi
 
 ## A run on two nodes
 
-Contract cases MG31 to MG37 need two real nodes and a relay. All but MG35 have been run ([record](evidence/step-4/step-4e-two-host-run.md)). Node A grants, node B asks.
+Contract cases MG31 to MG37 need two real nodes and a relay. All have been run: MG35 at `0.1.0-alpha.19`, the rest at `0.1.0-alpha.12` ([record](evidence/step-4/step-4e-two-host-run.md)). Node A grants, node B asks.
 
 **Setup.** On both: the federation override (`deploy/compose.federation.yml`, `STRATUM_FEDERATION_CA_FILE`), distinct canonical origins (`https://node-a.stratum.example`, `https://node-b.stratum.example`), synchronised clocks, peers added both ways with kinds 14, 24510 and 24511, and `federation.egress_enabled = true`. On A: member **A** active, their memory server running with `--grant-socket` as above with entries in `project-notes` and in `private`, and the controller started with `--memory-grant-dir /run/stratum-mg` and that directory mounted. On B: member **G** active (the grantee) and a second active member **T**. Record each node's DID (`stratum status`).
 
