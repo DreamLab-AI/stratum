@@ -1,0 +1,42 @@
+{
+  "mcpServers": {
+    "alpha-memory": {
+      "args": [
+        "stdio",
+        "--socket",
+        "/run/sidecars/alpha.sock"
+      ],
+      "command": "/usr/local/bin/alpha-bridge",
+      "disabled": false
+    },
+    "beta-http": {
+      "disabled": false,
+      "headers": {
+        "X-Key": ""
+      },
+      "serverUrl": "https://beta.example.org/mcp"
+    },
+    "browser-gpu": {
+      "disabled": false,
+      "serverUrl": "http://browsercontainer:8931/sse"
+    },
+    "email-gateway": {
+      "disabled": false,
+      "headers": {
+        "Authorization": "Bearer x"
+      },
+      "serverUrl": "http://email-mcp-gateway:8765/mcp"
+    },
+    "mine": {
+      "command": "theirs",
+      "disabled": false
+    },
+    "skills": {
+      "args": [
+        "serve"
+      ],
+      "command": "stratum-skills",
+      "disabled": false
+    }
+  }
+}

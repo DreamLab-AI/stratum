@@ -75,7 +75,7 @@ value = "beta"
 "#;
 
 /// The owner's own files, present before the first projection.
-const OWNER_FILES: [(&str, &str); 6] = [
+const OWNER_FILES: [(&str, &str); 7] = [
     (
         ".claude.json",
         r#"{"mcpServers":{"mine":{"command":"theirs"}},"numStartups":3}"#,
@@ -93,6 +93,10 @@ const OWNER_FILES: [(&str, &str); 6] = [
         r#"{"mcpServers":{"mine":{"command":"theirs"}},"ui":{"hideBanner":true}}"#,
     ),
     (
+        ".gemini/config/mcp_config.json",
+        r#"{"mcpServers":{"mine":{"command":"theirs","disabled":false}}}"#,
+    ),
+    (
         ".config/opencode/opencode.json",
         r#"{"mcp":{"servers":{"mine":{"type":"local","command":["theirs"]}}},"autoupdate":true}"#,
     ),
@@ -100,12 +104,13 @@ const OWNER_FILES: [(&str, &str); 6] = [
 ];
 
 /// Everything the projector can write, in a fixed order.
-const WRITTEN: [&str; 9] = [
+const WRITTEN: [&str; 10] = [
     ".claude.json",
     ".mcp.json",
     ".claude/settings.json",
     ".codex/config.toml",
     ".gemini/settings.json",
+    ".gemini/config/mcp_config.json",
     ".config/opencode/opencode.json",
     ".claude/CLAUDE.md",
     ".codex/AGENTS.md",
@@ -243,6 +248,7 @@ fn every_harness_file_matches_its_golden_and_a_second_run_changes_nothing() {
         (".claude/settings.json", "claude-settings.json"),
         (".codex/config.toml", "codex.toml"),
         (".gemini/settings.json", "gemini.json"),
+        (".gemini/config/mcp_config.json", "gemini-mcp-config.json"),
         (".config/opencode/opencode.json", "opencode.json"),
         (".claude/CLAUDE.md", "CLAUDE.md"),
         (".codex/AGENTS.md", "AGENTS.md"),
@@ -338,7 +344,15 @@ fn removing_a_feature_removes_exactly_its_entries() {
     fresh.run(Some(ALPHA_ONLY), &[ALPHA_SOCK]);
     for ((rel, got), (_, want)) in fx.snapshot().iter().zip(fresh.snapshot()) {
         // The ledger too: the same files and the same record of them.
-        assert_eq!(got, &want, "{rel}");
+        if rel == ".gemini/settings.json" {
+            // A fresh workspace never touches this file (nothing to write
+            // into it), so it keeps the owner's layout; the other was edited
+            // and rewritten. The same content.
+            let parse = |t: &str| serde_json::from_str::<Value>(t).expect("json");
+            assert_eq!(parse(got), parse(&want), "{rel}");
+        } else {
+            assert_eq!(got, &want, "{rel}");
+        }
     }
     // Beta's marks are gone; alpha's and the owner's are not.
     let ours = fx.read(".claude/settings.json");
@@ -1918,10 +1932,16 @@ fn mr8_the_shipped_profile_projects_meta_behind_the_filter_only_where_meta_is() 
             "{rel}"
         );
     }
-    // Antigravity.
+    // Antigravity (`agy`): its own file, in its own shape.
     assert_eq!(
-        fx.json(".gemini/settings.json")["mcpServers"]["meta"],
-        serde_json::json!({"command": FILTER, "args": args, "env": env})
+        fx.json(".gemini/config/mcp_config.json")["mcpServers"]["meta"],
+        serde_json::json!({"command": FILTER, "args": args, "env": env, "disabled": false})
+    );
+    assert!(
+        fx.json(".gemini/settings.json")["mcpServers"]
+            .get("meta")
+            .is_none(),
+        "agy ignores servers in settings.json, so none are written there"
     );
     // OpenCode: the command and its arguments are one list.
     let mut command = vec![FILTER];
@@ -1965,7 +1985,7 @@ fn mr8_the_shipped_profile_projects_meta_behind_the_filter_only_where_meta_is() 
         ".claude.json",
         ".mcp.json",
         ".codex/config.toml",
-        ".gemini/settings.json",
+        ".gemini/config/mcp_config.json",
         ".config/opencode/opencode.json",
     ] {
         assert_eq!(
@@ -2181,4 +2201,170 @@ fn gateway_the_shipped_profile_points_opencode_and_only_opencode_at_the_gateway(
             }
         }
     }
+}
+
+// ---- agy reads ~/.gemini/config/mcp_config.json (P8) -------------------------------
+
+/// What `agy` 1.5.20 wrote for four servers (invented names, `example.org`):
+/// the shape the projector must produce.
+const AGY_FIXTURE: &str = include_str!("../../tests/fixtures/agy-mcp_config.json");
+
+/// The same four servers, as the registry file declares them.
+const AGY_REGISTRY: &str = r#"{"mcpServers":{
+  "fs-example":{"command":"npx","args":["-y","@example/server-files","/work"],"env":{"EXAMPLE_KEY":"example-value"}},
+  "bare-example":{"command":"/usr/bin/example-server"},
+  "web-example":{"type":"http","url":"https://example.org/mcp","headers":{"X-Example":"example-value"}},
+  "plain-example":{"type":"http","url":"http://example.org/sse"}
+}}"#;
+
+impl Fx {
+    /// A fixture whose registry is the four servers of the agy fixture.
+    fn with_agy_registry(self) -> Self {
+        fs::write(self.dir.path().join("registry.json"), AGY_REGISTRY).expect("registry");
+        self
+    }
+}
+
+#[test]
+fn p8_agy_servers_are_written_to_config_mcp_config_json() {
+    let fx = Fx::seeded().with_agy_registry();
+    let out = fx.run(None, &[]);
+    assert!(out.report.refused.is_empty(), "{:?}", out.report);
+    let want: Value = serde_json::from_str(AGY_FIXTURE).expect("the fixture is JSON");
+    let got = fx.json(".gemini/config/mcp_config.json");
+    for (name, entry) in want["mcpServers"].as_object().expect("servers") {
+        assert_eq!(&got["mcpServers"][name], entry, "{name} as agy writes it");
+    }
+    assert_eq!(
+        got["mcpServers"]["mine"]["command"], "theirs",
+        "the owner's entry in agy's file stays"
+    );
+    assert_eq!(
+        fx.json("ledger.json")["files"][".gemini/config/mcp_config.json"]["servers"]["fs-example"],
+        "registry"
+    );
+    let first = fx.snapshot();
+    fx.run(None, &[]);
+    assert_eq!(fx.snapshot(), first, "a second run changes nothing");
+}
+
+#[test]
+fn p8_the_file_is_created_with_its_directory_and_not_readable_by_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new().with_agy_registry();
+    fx.run(None, &[]);
+    let file = fx.home.join(".gemini/config/mcp_config.json");
+    assert!(file.is_file(), "the parent directory was made");
+    let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "a file that may hold expanded secrets");
+    assert!(
+        !fx.home.join(".gemini/settings.json").exists(),
+        "with nothing for settings.json, it is not created"
+    );
+}
+
+/// A ledger as alpha.20 wrote it: servers recorded against `settings.json`.
+fn alpha20_ledger(names: &[&str]) -> String {
+    let servers: serde_json::Map<String, Value> = names
+        .iter()
+        .map(|n| ((*n).to_owned(), Value::from("registry")))
+        .collect();
+    serde_json::json!({
+        "schema": "stratum-ledger/1",
+        "files": {".gemini/settings.json": {"servers": servers}}
+    })
+    .to_string()
+}
+
+#[test]
+fn p8_servers_the_ledger_wrote_to_gemini_settings_are_removed_on_next_run_and_owner_entries_kept() {
+    let fx = Fx::new();
+    fx.put(
+        ".gemini/settings.json",
+        r#"{"mcpServers":{"skills":{"command":"stratum-skills","args":["serve"]},"email-gateway":{"httpUrl":"x"},"browser-gpu":{"url":"y"},"mine":{"command":"theirs"}},"ui":{"hideBanner":true}}"#,
+    );
+    fx.put(
+        "ledger.json",
+        &alpha20_ledger(&["skills", "email-gateway", "browser-gpu"]),
+    );
+    fx.run(None, &[]);
+    let settings = fx.json(".gemini/settings.json");
+    assert_eq!(
+        settings["mcpServers"],
+        serde_json::json!({"mine": {"command": "theirs"}}),
+        "ours are gone, the owner's stays"
+    );
+    assert_eq!(settings["ui"]["hideBanner"], true);
+    assert!(fx.json(".gemini/config/mcp_config.json")["mcpServers"]["skills"].is_object());
+    let ledger = fx.json("ledger.json");
+    assert!(
+        ledger["files"].get(".gemini/settings.json").is_none(),
+        "the migrated record is gone: {ledger}"
+    );
+    let first = fx.snapshot();
+    fx.run(None, &[]);
+    assert_eq!(fx.snapshot(), first, "a second run changes nothing");
+}
+
+#[test]
+fn p8_an_owner_entry_of_a_registry_name_in_gemini_settings_is_not_removed() {
+    let fx = Fx::new();
+    // `skills` is the owner's here: the (alpha.20) ledger records only the other.
+    fx.put(
+        ".gemini/settings.json",
+        r#"{"mcpServers":{"skills":{"command":"theirs"},"email-gateway":{"httpUrl":"x"}}}"#,
+    );
+    fx.put("ledger.json", &alpha20_ledger(&["email-gateway"]));
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.json(".gemini/settings.json")["mcpServers"],
+        serde_json::json!({"skills": {"command": "theirs"}})
+    );
+}
+
+#[test]
+fn p8_a_settings_file_that_held_only_our_servers_loses_the_empty_table() {
+    let fx = Fx::new();
+    fx.put(
+        ".gemini/settings.json",
+        r#"{"mcpServers":{"skills":{"command":"stratum-skills"}}}"#,
+    );
+    fx.put("ledger.json", &alpha20_ledger(&["skills"]));
+    fx.run(None, &[]);
+    assert_eq!(fx.json(".gemini/settings.json"), serde_json::json!({}));
+}
+
+#[test]
+fn p8_settings_slots_for_agy_stay_in_settings_json() {
+    let fx = Fx::seeded();
+    fx.run(Some(TWO_FEATURES), &[ALPHA_SOCK]);
+    assert_eq!(fx.json(".gemini/settings.json")["ui"]["theme"], "dark");
+    assert_eq!(fx.json(".gemini/settings.json")["ui"]["hideBanner"], true);
+    let mcp = fx.json(".gemini/config/mcp_config.json");
+    assert!(
+        mcp.get("ui").is_none(),
+        "no settings key in agy's server file"
+    );
+    assert_eq!(
+        fx.json("ledger.json")["files"][".gemini/settings.json"]["settings"]["ui.theme"]
+            ["features"],
+        serde_json::json!(["beta"])
+    );
+    assert!(
+        fx.json("ledger.json")["files"][".gemini/settings.json"]
+            .get("servers")
+            .is_none(),
+        "settings.json records no servers"
+    );
+}
+
+#[test]
+fn p8_a_deleted_gemini_settings_file_is_not_recreated_and_its_record_is_dropped() {
+    let fx = Fx::new();
+    fx.put("ledger.json", &alpha20_ledger(&["skills"]));
+    fx.run(None, &[]);
+    assert!(!fx.home.join(".gemini/settings.json").exists());
+    assert!(fx.json("ledger.json")["files"]
+        .get(".gemini/settings.json")
+        .is_none());
 }

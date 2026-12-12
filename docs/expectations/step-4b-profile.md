@@ -43,7 +43,7 @@ Left out, with where it goes:
 | P5 | The projector does not overwrite an owner-set settings key or an owner-defined server of the same name. It reports the refusal. | tests |
 | P6 | A profile with an unknown key or a malformed name is rejected before anything is written. | tests |
 | P7 | A registry-only deployment (no profile) behaves as before, and its earlier state file is migrated without losing ownership. | tests |
-| P8 | Each of the four harnesses starts and lists the projected servers after an attach. | host: `claude`, `codex` and `opencode` passed at alpha.20; **`agy` failed** (it reads `~/.gemini/config/mcp_config.json`, not the `settings.json` the projector writes), [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance) |
+| P8 | Each of the four harnesses starts and lists the projected servers after an attach. | host: `claude`, `codex` and `opencode` passed at alpha.20; **`agy` failed** (it reads `~/.gemini/config/mcp_config.json`, not the `settings.json` the projector writes), [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance). Built in alpha.21 (the projector writes `agy`'s own file in the shape `agy mcp add` writes, and removes the servers it wrote to `settings.json`; unit cases `p8_*`); the host run has not been done, so `agy` stays open. It must list the registry's SSE entry as well, which the fixture does not cover |
 | P9 | A workspace on a minimal profile shows none of another profile's features. | host: passed at alpha.17, [record](../evidence/step-4b/alpha17-host-run.md) |
 
 ## Hub (`stratum-hub`)

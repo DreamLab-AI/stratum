@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "bare-example": {
+      "command": "/usr/bin/example-server",
+      "disabled": false
+    },
+    "fs-example": {
+      "args": [
+        "-y",
+        "@example/server-files",
+        "/work"
+      ],
+      "command": "npx",
+      "disabled": false,
+      "env": {
+        "EXAMPLE_KEY": "example-value"
+      }
+    },
+    "plain-example": {
+      "disabled": false,
+      "serverUrl": "http://example.org/sse"
+    },
+    "web-example": {
+      "disabled": false,
+      "headers": {
+        "X-Example": "example-value"
+      },
+      "serverUrl": "https://example.org/mcp"
+    }
+  }
+}

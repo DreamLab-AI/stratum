@@ -248,14 +248,19 @@ JSON
 JSON
   fi
 
-  # Antigravity CLI (agy) settings
-  if [ ! -f "$AUTH_ROOT/gemini/settings.json" ]; then
-    cat > "$AUTH_ROOT/gemini/settings.json" << 'JSON'
+  # Antigravity CLI (agy) MCP servers. agy reads `~/.gemini/config/mcp_config.json`
+  # and ignores `mcpServers` in `~/.gemini/settings.json`; the shape is the one
+  # `agy mcp add` writes (no "type", "disabled" always present). A settings.json
+  # seeded by an earlier release is left alone: agy ignores it.
+  if [ ! -f "$AUTH_ROOT/gemini/config/mcp_config.json" ]; then
+    mkdir -p "$AUTH_ROOT/gemini/config"
+    cat > "$AUTH_ROOT/gemini/config/mcp_config.json" << 'JSON'
 {
   "mcpServers": {
     "stratum-memory": {
+      "args": ["stdio", "--socket", "/run/memory/memory.sock"],
       "command": "/usr/local/bin/stratum-ws-bridge",
-      "args": ["stdio", "--socket", "/run/memory/memory.sock"]
+      "disabled": false
     }
   }
 }
@@ -369,7 +374,7 @@ fi
 # session. Seeds the same eight tabs imperatively.
 if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   # Tab 0: System (systemscape or top)
-  if [ -x /usr/local/bin/systemscape ]; then
+  if timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then
     SYS_CMD="exec /usr/local/bin/systemscape"
   else
     SYS_CMD="exec top"
@@ -387,7 +392,7 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:1" @stratum-owned 1
 
   # Tab 2: Activity (systemscape --activity or live workspace watcher)
-  if [ -x /usr/local/bin/systemscape ]; then
+  if timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then
     ACT_CMD="exec /usr/local/bin/systemscape --activity"
   else
     ACT_CMD="while :; do clear; echo \"=== Stratum Workspace Activity ===\"; ps -eo pid,pcpu,pmem,etime,comm --sort=-pcpu | head -20; sleep 3; done"
@@ -397,7 +402,7 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:2" @stratum-owned 1
 
   # Tab 3: Federation (systemscape --federation /run/telemetry across LAN peers)
-  if [ -x /usr/local/bin/systemscape ] && [ -d /run/telemetry ]; then
+  if [ -d /run/telemetry ] && timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then
     FED_CMD="exec /usr/local/bin/systemscape --federation /run/telemetry"
   else
     FED_CMD="while :; do clear; echo \"=== Stratum Federation Hardware Monitor ===\"; ls -la /run/telemetry 2>/dev/null || echo \"no /run/telemetry mount\"; sleep 3; done"

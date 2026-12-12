@@ -7,11 +7,48 @@
 # with the declared tabs it applies (/etc/stratum/sessions.toml).
 #
 # Build context is staged by `deploy/workspace-bundle.sh`:
-#   deploy/workspace-bundle.sh /tmp/ws-ctx /path/to/stratum-ws-bridge /path/to/stratum-sessions
+#   deploy/workspace-bundle.sh /tmp/ws-ctx - /path/to/stratum-sessions
 #   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:0.1.0-alpha.20 /tmp/ws-ctx
+#
+# `stratum-ws-bridge` is built here, in the `bridge` stage, from the source the
+# bundle staged under src/ (`-` as the second argument): cargo-auditable, the
+# deployment lock and the pinned cargo-auditable checksum, as deploy/Dockerfile
+# builds it. A path in that argument stages a prebuilt binary instead, which
+# wins over the built one. The stage needs the network (crates.io); the final
+# stage does not.
+#
+# The last build step runs deploy/workspace/check-binaries-load.sh, with no
+# network: every ELF binary in /usr/local/bin must load and run `--version`,
+# and a Nix glibc must have its libgcc_s. A bundle with a binary that cannot
+# load fails the build.
 #
 # Preserves all workspace/1 invariants: digest-pinned base, UID/GID 65532,
 # read-only rootfs, network_mode: none, zero declared VOLUMEs.
+
+# --- stratum-ws-bridge, from the source in the bundle (src/). Empty src/ means
+# a prebuilt binary was bundled, and nothing is built. The toolchain image and
+# the cargo-auditable version are the same as deploy/Dockerfile's: change them
+# together.
+FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS bridge
+ARG CARGO_AUDITABLE_VERSION=0.7.8
+COPY pins/ /pins/
+COPY src/ /build/
+WORKDIR /build
+RUN set -eu; \
+    mkdir -p /out/bin; \
+    if [ -f Cargo.toml ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends binutils; \
+      rm -rf /var/lib/apt/lists/*; \
+      cargo install cargo-auditable --version "=${CARGO_AUDITABLE_VERSION}" --locked; \
+      archive=$(find "$CARGO_HOME/registry/cache" -name "cargo-auditable-${CARGO_AUDITABLE_VERSION}.crate"); \
+      test -n "$archive"; \
+      echo "$(cat /pins/cargo-auditable.sha256)  $archive" | sha256sum -c -; \
+      cargo auditable build --release --locked -p stratum-egress --bin stratum-ws-bridge; \
+      readelf -S -W target/release/stratum-ws-bridge | grep -q " \.dep-v0 "; \
+      install -m 0755 target/release/stratum-ws-bridge /out/bin/stratum-ws-bridge; \
+    fi
+
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
@@ -35,6 +72,10 @@ RUN apt-get update \
  && install -d -m 0700 -o 65532 -g 65532 /run/tmux /run/egress /run/memory /run/telemetry /home/stratum
 
 COPY nix-store/ /nix/store/
+# The built stratum-ws-bridge first, then the bundle's bin/: a binary the
+# bundle carries (a prebuilt stratum-ws-bridge, stratum-sessions, the
+# harnesses) wins.
+COPY --from=bridge /out/bin/ /usr/local/bin/
 COPY bin/ /usr/local/bin/
 COPY etc/tmux.conf /etc/stratum/tmux.conf
 COPY etc/sessions.toml /etc/stratum/sessions.toml
@@ -42,6 +83,12 @@ COPY etc/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach
 RUN chmod 0644 /etc/stratum/tmux.conf /etc/stratum/sessions.toml \
  && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge \
  && if [ -f /usr/local/bin/stratum-sessions ]; then chmod 0755 /usr/local/bin/stratum-sessions; fi
+
+# Every bundled binary must load. No network, a throwaway HOME, the script
+# bind-mounted from the context so it leaves nothing in the image. `bash`
+# because the script uses arrays; the image's /bin/sh is dash.
+RUN --network=none --mount=type=bind,source=etc/check-binaries-load.sh,target=/run/check-binaries-load.sh \
+    bash /run/check-binaries-load.sh /usr/local/bin
 
 USER 65532:65532
 WORKDIR /workspace
