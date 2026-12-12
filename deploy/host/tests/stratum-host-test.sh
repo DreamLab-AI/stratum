@@ -1,0 +1,637 @@
+#!/bin/bash
+# Tests for deploy/host/stratum-host.sh: undo and remove-slots (bridge
+# directories in service, per-slot directories), the per-slot and member
+# directories, and host-addresses. Self-contained: no root, no Docker daemon,
+# no real user, nothing outside a throwaway directory.
+#
+#   deploy/host/tests/stratum-host-test.sh
+#
+# The script under test hard-sets PATH, so PATH shims could not reach it.
+# Instead each case sources it in a subshell (it runs main only when executed)
+# and replaces the few functions that touch the host: need_root, root_owned,
+# the user lookups, install, findmnt, systemctl, umount, ip, and the three
+# per-daemon container listers. Everything else, including every rm, rmdir and
+# state-file write, runs for real on files under the temporary directory.
+
+set -Euo pipefail
+export LC_ALL=C
+
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+SCRIPT=$(cd -- "$HERE/.." && pwd)/stratum-host.sh
+SAVED_PATH=$PATH
+
+# Nothing the caller exported may stand in for a test's own arguments.
+while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep '^STRATUM_' || true)
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/stratum-host-test.XXXXXX")
+T=$(cd -- "$T" && pwd -P)
+trap 'rm -rf -- "$T"' EXIT
+
+PASSED=0
+FAILED=0
+pass() { PASSED=$((PASSED + 1)); printf 'ok    %s\n' "$1"; }
+fail() { FAILED=$((FAILED + 1)); printf 'FAIL  %s\n' "$1"; shift; local l; for l in "$@"; do printf '      %s\n' "$l"; done; }
+
+# ---------------------------------------------------------------------------
+# Fixture: a project "proj" whose state file records what prepare and
+# add-slots would have made, laid out under $T/case.
+
+CASE=$T/case
+PARENT=$CASE/bridges
+PROJ=$PARENT/proj
+LEASE=$PROJ/lease
+RUNNER=$PROJ/runner
+SLOTDIR=$CASE/slots
+WSROOT=$CASE/ws
+MARKERS=$WSROOT/markers
+AUTH=$CASE/auth
+CACHE=$CASE/cache
+SKILLS=$CASE/skills
+STATE=$CASE/state
+MEMDIR=$CASE/memory
+LOG=$CASE/calls.log
+HEX1=$(printf 'a%.0s' {1..64})
+HEX2=$(printf 'b%.0s' {1..64})
+
+# new_case SLOTS...: a fresh tree; each named slot gets an image, a mount
+# point, a unit record and, under each of the three roots, a directory.
+new_case() {
+    rm -rf -- "$CASE"
+    mkdir -p -- "$PROJ" "$LEASE" "$RUNNER" "$SLOTDIR" "$MARKERS" "$AUTH" "$CACHE" "$SKILLS" "$MEMDIR" "$STATE"
+    chmod 0700 "$STATE"
+    : >"$LOG"
+    {
+        printf 'dir host bridge-parent %s\n' "$PARENT"
+        printf 'dir proj project-dir %s\n' "$PROJ"
+        printf 'dir proj lease %s\n' "$LEASE"
+        printf 'dir proj runner %s\n' "$RUNNER"
+        printf 'dir proj slot-dir %s\n' "$SLOTDIR"
+        printf 'dir proj workspace-root %s\n' "$WSROOT"
+        printf 'dir proj markers %s\n' "$MARKERS"
+        printf 'dir proj auth-root %s\n' "$AUTH"
+        printf 'dir proj cache-root %s\n' "$CACHE"
+        printf 'dir proj member-skills-root %s\n' "$SKILLS"
+    } >"$STATE/stratum-host.state"
+    local n
+    for n in "$@"; do
+        : >"$SLOTDIR/$n.img"
+        mkdir -p -- "$WSROOT/$n"
+        mkdir -m 0700 -- "$AUTH/$n" "$CACHE/$n" "$SKILLS/$n"
+        printf 'dir proj mountpoint %s\n' "$WSROOT/$n" >>"$STATE/stratum-host.state"
+        printf 'slot proj %s %s %s stratum-test-%s.mount\n' "$n" "$SLOTDIR/$n.img" "$WSROOT/$n" "$n" >>"$STATE/stratum-host.state"
+        printf 'dir proj slot-auth %s\n' "$AUTH/$n" >>"$STATE/stratum-host.state"
+        printf 'dir proj slot-cache %s\n' "$CACHE/$n" >>"$STATE/stratum-host.state"
+        printf 'dir proj slot-member-skills %s\n' "$SKILLS/$n" >>"$STATE/stratum-host.state"
+    done
+    rm -f -- "$CASE"/daemon-*
+}
+
+# The container listers read files: daemon-<name>.mounts holds one host path
+# per line (one container with those mounts), daemon-<name>.down makes the
+# daemon unreachable.
+fake_daemon() { # NAME ARGS...
+    local name=$1
+    shift
+    printf 'daemon %s %s\n' "$name" "$*" >>"$LOG"
+    [[ ! -e $CASE/daemon-$name.down ]] || return 1
+    case $1 in
+        ps) [[ -s $CASE/daemon-$name.mounts ]] && printf 'c0ffee%s\n' "$name"; return 0 ;;
+        inspect) cat -- "$CASE/daemon-$name.mounts" 2>/dev/null; return 0 ;;
+    esac
+    return 1
+}
+
+mounts() { printf '%s\n' "${@:2}" >"$CASE/daemon-$1.mounts"; } # NAME PATH...
+
+# The replacements, defined after the script is sourced. The variables the
+# stubs set are the script's own, read by the functions under test.
+# shellcheck disable=SC2034
+define_stubs() {
+    TMU=165535 TMG=165535
+    need_root() { :; }
+    need_cmds() { :; }
+    subid_files_only() { return 0; }
+    root_owned() { return 0; }
+    load_tenant() { TU=990 TG=990 TH=$CASE/home/tenant; }
+    load_node() { NU=991 NG=991 NH=$CASE/home/node; }
+    load_subids() { TMU=165535 TMG=165535 NMU=265535 NMG=265535; }
+    slot_unit() { printf 'stratum-test-%s.mount\n' "$1"; }
+    daemon_tenant() { fake_daemon tenant "$@"; }
+    daemon_node() { fake_daemon node "$@"; }
+    daemon_rootful() { fake_daemon rootful "$@"; }
+    findmnt() { [[ -d ${!#} ]]; }
+    systemctl() { printf 'systemctl %s\n' "$*" >>"$LOG"; }
+    umount() { printf 'umount %s\n' "$*" >>"$LOG"; }
+    # install -d -o OWNER -g GROUP -m MODE [--] PATH: make the directory with
+    # the mode, record the call (the owner needs root).
+    install() {
+        local mode='' path=''
+        printf 'install %s\n' "$*" >>"$LOG"
+        while [[ $# -gt 0 ]]; do
+            case $1 in
+                -d) shift ;;
+                -o|-g) shift 2 ;;
+                -m) mode=$2; shift 2 ;;
+                --) shift ;;
+                *) path=$1; shift ;;
+            esac
+        done
+        mkdir -m "$mode" -- "$path"
+    }
+    # A root reads 0:0, a per-slot directory the tenant-mapped ids, a member
+    # directory the memory user and group; the mode is the real one.
+    dir_facts() {
+        local mode
+        mode=$(stat -c %a -- "$1")
+        case $1 in
+            "$AUTH"|"$CACHE"|"$SKILLS"|"$MEMDIR") printf '0:0 %s\n' "$mode" ;;
+            "$MEMDIR"/*) printf '4242:165535 %s\n' "$mode" ;;
+            *) printf '165535:165535 %s\n' "$mode" ;;
+        esac
+    }
+    id() { if [[ ${1:-} == -u && ${!#} == memuser ]]; then echo 4242; else command id "$@"; fi; }
+    getent() { if [[ ${2:-} == memuser ]]; then echo 'memuser:x:4242:4242::/nonexistent:/bin/false'; else command getent "$@"; fi; }
+    ip() { cat -- "$CASE/ip.out"; }
+}
+
+OUT='' RC=0
+# host_run ARGS...: stratum-host.sh's main, as if run with these arguments.
+host_run() {
+    RC=0
+    (
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        PATH=$SAVED_PATH
+        define_stubs
+        # shellcheck disable=SC2034
+        UNIT_DIR=$CASE/units
+        main "$@"
+    ) >"$T/out" 2>&1 || RC=$?
+    OUT=$(cat -- "$T/out")
+}
+
+# host_eval SNIPPET: run shell code with the script's functions and the stubs.
+host_eval() {
+    RC=0
+    (
+        # shellcheck source=/dev/null
+        source "$SCRIPT"
+        PATH=$SAVED_PATH
+        define_stubs
+        # shellcheck disable=SC2034
+        UNIT_DIR=$CASE/units
+        eval "$1"
+    ) >"$T/out" 2>&1 || RC=$?
+    OUT=$(cat -- "$T/out")
+}
+
+# The arguments undo and remove-slots are given.
+PROJ_ARGS=(--project proj --state-dir "$STATE" --bridge-parent "$PARENT" --slot-dir "$SLOTDIR" --workspace-root "$WSROOT"
+    --auth-root "$AUTH" --cache-root "$CACHE" --member-skills-root "$SKILLS" --rootful-socket "$CASE/no-such.sock")
+BRIDGE_ARGS=(--tenant-user tenantu --node-user nodeu)
+
+expect() { # NAME CONDITION-RESULT...: pass if every following word is "0"
+    local name=$1 w
+    shift
+    for w in "$@"; do [[ $w == 0 ]] || { fail "$name" "output: $OUT"; return 1; }; done
+    pass "$name"
+}
+# t CMD ARGS...: print 0 if the command succeeds, 1 if not (expect takes 0s).
+t() { if "$@"; then printf 0; else printf 1; fi; }
+eq() { [[ $1 == "$2" ]]; }
+contains() { [[ $1 == *"$2"* ]]; }
+lacks() { [[ $1 != *"$2"* ]]; }
+has() { t contains "$OUT" "$1"; }
+exists() { t test -e "$1"; }
+gone() { t test ! -e "$1"; }
+rc_is() { t eq "$RC" "$1"; }
+state_has_rec() { t grep -qF -- "$1" "$STATE/stratum-host.state"; }
+state_lacks_rec() { if grep -qF -- "$1" "$STATE/stratum-host.state"; then printf 1; else printf 0; fi; }
+log_has() { t grep -qF -- "$1" "$LOG"; }
+log_lacks() { if grep -qF -- "$1" "$LOG"; then printf 1; else printf 0; fi; }
+
+# ---------------------------------------------------------------------------
+# undo --project keeps the bridges unless --with-bridges.
+
+new_case
+host_run undo "${PROJ_ARGS[@]}"
+expect "undo_project_keeps_bridges_without_flag" "$(rc_is 0)" "$(exists "$LEASE")" "$(exists "$RUNNER")" "$(exists "$PROJ")" \
+    "$(has "kept (in service): $LEASE; pass --with-bridges to remove")" "$(has "kept (in service): $RUNNER")" \
+    "$(state_has_rec "dir proj lease $LEASE")" "$(state_has_rec "dir proj runner $RUNNER")" "$(state_has_rec "dir proj project-dir $PROJ")" \
+    "$(gone "$MARKERS")" "$(gone "$SLOTDIR")" "$(gone "$AUTH")" "$(log_lacks 'daemon ')"
+
+new_case
+host_run undo "${PROJ_ARGS[@]}"
+expect "kept_items_exit_zero" "$(rc_is 0)" "$(has 'undo: done.')" "$(t lacks "$OUT" FAILED)"
+
+# ---------------------------------------------------------------------------
+# undo --with-bridges refuses a bridge any container mounts, and fails closed.
+
+new_case
+mounts node "$LEASE"
+mounts tenant "$RUNNER/runner.sock"
+host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+expect "undo_with_bridges_refuses_mounted_bridge" "$(rc_is 1)" "$(exists "$LEASE")" "$(exists "$RUNNER")" "$(exists "$PROJ")" \
+    "$(has "FAILED: $LEASE left in place: a container on the node daemon mounts $LEASE")" \
+    "$(has "FAILED: $RUNNER left in place: a container on the tenant daemon mounts $RUNNER/runner.sock")" \
+    "$(has "FAILED: $PROJ left in place: a container on the")" "$(state_has_rec "dir proj lease $LEASE")"
+
+new_case
+mounts node "$PARENT"
+host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+expect "undo_with_bridges_refuses_a_bridge_whose_parent_is_mounted" "$(rc_is 1)" "$(exists "$LEASE")" "$(exists "$RUNNER")"
+
+new_case
+: >"$CASE/daemon-tenant.down"
+host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+expect "undo_with_bridges_fails_closed_when_the_tenant_daemon_cannot_be_listed" "$(rc_is 1)" "$(exists "$LEASE")" "$(exists "$RUNNER")" "$(exists "$PROJ")" \
+    "$(has "the tenant daemon's containers cannot be listed")"
+
+new_case
+: >"$CASE/daemon-node.down"
+host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+expect "undo_with_bridges_fails_closed_when_the_node_daemon_cannot_be_listed" "$(rc_is 1)" "$(exists "$LEASE")" "$(exists "$RUNNER")" \
+    "$(has "the node daemon's containers cannot be listed")"
+
+new_case
+host_run undo "${PROJ_ARGS[@]}" --tenant-user tenantu --with-bridges
+expect "undo_with_bridges_needs_both_users" "$(rc_is 2)" "$(has '--with-bridges needs --tenant-user and --node-user')" "$(exists "$LEASE")"
+
+new_case
+host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+expect "undo_with_bridges_removes_unmounted_bridges" "$(rc_is 0)" "$(gone "$LEASE")" "$(gone "$RUNNER")" "$(gone "$PROJ")" \
+    "$(state_lacks_rec "dir proj lease")" "$(exists "$PARENT")" "$(log_has 'daemon tenant ps -aq')" "$(log_has 'daemon node ps -aq')"
+
+# A rootful daemon is listed too when its socket exists (python3 makes the socket file).
+if command -v python3 >/dev/null 2>&1; then
+    new_case
+    python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$CASE/rootful.sock"
+    mounts rootful "$LEASE"
+    host_run undo "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges --rootful-socket "$CASE/rootful.sock"
+    expect "undo_with_bridges_lists_the_rootful_daemon_when_its_socket_exists" "$(rc_is 1)" "$(exists "$LEASE")" \
+        "$(has "a container on the rootful daemon mounts $LEASE")"
+else
+    printf 'skip  rootful daemon listing (python3 not found)\n'
+fi
+
+# ---------------------------------------------------------------------------
+# The dry run.
+
+new_case slot0
+host_run undo --dry-run "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+summary=$(grep '^would remove directories: ' <<<"$OUT" || true)
+listed=" ${summary#would remove directories: } "
+all=0
+for d in "$LEASE" "$RUNNER" "$PROJ" "$MARKERS" "$WSROOT" "$SLOTDIR" "$AUTH" "$CACHE" "$SKILLS" "$AUTH/slot0" "$CACHE/slot0" "$SKILLS/slot0" "$WSROOT/slot0"; do
+    [[ $listed == *" $d "* ]] || { all=1; printf '      not listed: %s\n' "$d"; }
+done
+expect "dry_run_prints_summary_line" "$(rc_is 0)" "$all" "$(t contains "$(tail -n2 <<<"$OUT" | head -n1)" 'would remove directories: ')" \
+    "$(exists "$LEASE")" "$(exists "$SLOTDIR/slot0.img")" "$(state_has_rec "dir proj lease $LEASE")" "$(log_lacks 'umount')" "$(log_lacks 'install')"
+
+new_case
+host_run undo --dry-run "${PROJ_ARGS[@]}"
+listed=" ${OUT##*would remove directories: } "
+expect "dry_run_summary_leaves_kept_bridges_out" "$(rc_is 0)" "$(has 'would remove directories: ')" "$(t lacks "$listed" " $LEASE ")" "$(t lacks "$listed" " $RUNNER ")" "$(t lacks "$listed" " $PROJ ")" \
+    "$(has "kept (in service): $LEASE")" "$(exists "$MARKERS")"
+
+new_case
+mounts node "$LEASE"
+host_run undo --dry-run "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+listed=" ${OUT##*would remove directories: } "
+expect "dry_run_reports_a_mounted_bridge_as_refused" "$(rc_is 1)" "$(t lacks "$listed" " $LEASE ")" \
+    "$(has "FAILED: $LEASE left in place")" "$(exists "$LEASE")"
+
+new_case
+rm -f -- "$STATE/stratum-host.state"
+host_run undo --dry-run "${PROJ_ARGS[@]}"
+expect "dry_run_with_nothing_recorded_says_none" "$(rc_is 0)" "$(has 'would remove directories: none')"
+
+# ---------------------------------------------------------------------------
+# remove-slots touches only the named slot.
+
+new_case slot0 slot1
+host_run remove-slots "${PROJ_ARGS[@]}" --slot slot1
+expect "remove_slots_touches_only_named_slot" "$(rc_is 0)" \
+    "$(gone "$SLOTDIR/slot1.img")" "$(gone "$WSROOT/slot1")" "$(gone "$AUTH/slot1")" "$(gone "$CACHE/slot1")" "$(gone "$SKILLS/slot1")" \
+    "$(exists "$SLOTDIR/slot0.img")" "$(exists "$WSROOT/slot0")" "$(exists "$AUTH/slot0")" "$(exists "$CACHE/slot0")" "$(exists "$SKILLS/slot0")" \
+    "$(exists "$LEASE")" "$(exists "$RUNNER")" "$(exists "$PROJ")" "$(exists "$MARKERS")" "$(exists "$SLOTDIR")" "$(exists "$AUTH")" \
+    "$(state_lacks_rec "slot proj slot1 ")" "$(state_has_rec "slot proj slot0 ")" "$(state_lacks_rec "slot-auth $AUTH/slot1")" "$(state_has_rec "slot-auth $AUTH/slot0")" \
+    "$(state_has_rec "dir proj lease $LEASE")" "$(log_lacks 'daemon ')" \
+    "$(has 'Take slot1 out of STRATUM_SLOTS')"
+
+new_case slot0 slot1
+printf 'marker\n' >"$MARKERS/slot1"
+host_run remove-slots "${PROJ_ARGS[@]}" --slot slot1
+expect "remove_slots_keeps_a_slot_that_holds_a_marker" "$(rc_is 1)" "$(exists "$SLOTDIR/slot1.img")" "$(exists "$AUTH/slot1")" "$(exists "$MARKERS/slot1")" \
+    "$(has 'slot1 holds tenant data or a marker')" "$(state_has_rec "slot proj slot1 ")"
+
+new_case slot0 slot1
+printf 'x\n' >"$AUTH/slot1/credentials"
+host_run remove-slots "${PROJ_ARGS[@]}" --slot slot1
+expect "remove_slots_never_deletes_the_contents_of_a_per_slot_directory" "$(rc_is 1)" "$(gone "$SLOTDIR/slot1.img")" "$(exists "$AUTH/slot1/credentials")" \
+    "$(gone "$CACHE/slot1")" "$(has "$AUTH/slot1 holds a member's files")" "$(state_has_rec "slot-auth $AUTH/slot1")"
+# Once the files are gone, the same command finishes the job.
+rm -f -- "$AUTH/slot1/credentials"
+host_run remove-slots "${PROJ_ARGS[@]}" --slot slot1
+expect "remove_slots_finishes_an_interrupted_removal" "$(rc_is 0)" "$(gone "$AUTH/slot1")" "$(state_lacks_rec "slot-auth $AUTH/slot1")"
+
+new_case slot0
+host_run remove-slots "${PROJ_ARGS[@]}" --slot slot7
+expect "remove_slots_names_a_slot_it_does_not_know_as_already_gone" "$(rc_is 0)" "$(has 'slot7: already gone')" "$(exists "$SLOTDIR/slot0.img")"
+
+new_case slot0
+: >"$SLOTDIR/slot7.img"
+host_run remove-slots "${PROJ_ARGS[@]}" --slot slot7
+expect "remove_slots_refuses_an_unrecorded_slot_image" "$(rc_is 1)" "$(exists "$SLOTDIR/slot7.img")" "$(has 'slot7 is not recorded for project proj')"
+
+# A live slot the state file does not record (hand-made, adopted) keeps its per-slot directories,
+# for remove-slots and for undo --project alike (review finding 1).
+new_case slot0 slot7
+sed -i '/^slot proj slot7 /d' "$STATE/stratum-host.state"
+host_run remove-slots "${PROJ_ARGS[@]}" --slot slot7
+expect "remove_slots_keeps_the_directories_of_an_unrecorded_live_slot" "$(rc_is 1)" "$(exists "$SLOTDIR/slot7.img")" "$(exists "$AUTH/slot7")" "$(exists "$CACHE/slot7")" "$(exists "$SKILLS/slot7")"
+host_run undo "${PROJ_ARGS[@]}"
+expect "undo_project_keeps_the_directories_of_an_unrecorded_live_slot" "$(rc_is 1)" "$(exists "$SLOTDIR/slot7.img")" "$(exists "$AUTH/slot7")" "$(exists "$CACHE/slot7")" "$(exists "$SKILLS/slot7")"
+
+# The --slot-dir record is not a per-slot directory: a non-empty one is left with a plain "not empty".
+new_case slot0
+: >"$SLOTDIR/stray"
+host_run undo "${PROJ_ARGS[@]}"
+expect "undo_slot_dir_record_is_not_treated_as_member_data" "$(rc_is 1)" "$(exists "$SLOTDIR/stray")" "$(t lacks "$OUT" "wipe-workspace")"
+
+# A dry run exits as the real run will when a per-slot directory holds files.
+new_case slot0
+: >"$AUTH/slot0/credentials"
+host_run undo --dry-run "${PROJ_ARGS[@]}"
+expect "dry_run_fails_where_a_per_slot_directory_holds_files" "$(rc_is 1)" "$(has "FAILED: $AUTH/slot0 holds a member's files")" "$(exists "$AUTH/slot0/credentials")"
+
+# Runner scratch in markers/ is counted as removed in the dry run.
+new_case
+mkdir -p -- "$MARKERS/reports"
+: >"$MARKERS/reports/r.json"; : >"$MARKERS/.tmp-x"
+host_run undo --dry-run "${PROJ_ARGS[@]}" "${BRIDGE_ARGS[@]}" --with-bridges
+summary=$(grep '^would remove directories: ' <<<"$OUT" || true)
+listed=" ${summary#would remove directories: } "
+expect "dry_run_counts_runner_scratch_as_removed" "$(rc_is 0)" "$(t contains "$summary" 'would remove directories: ')" "$(t contains "$listed" " $MARKERS ")" "$(exists "$MARKERS/.tmp-x")"
+
+# undo --project --host --dry-run stops where the real run stops: a kept bridge record remains.
+new_case
+host_run undo --dry-run "${PROJ_ARGS[@]}" --host --tenant-user tenantu
+expect "dry_run_with_host_stops_while_bridge_records_remain" "$(rc_is 1)" "$(has 'stopped before host-wide items')" "$(t lacks "$OUT" 'would uninstall')"
+
+new_case slot0 slot1
+host_run remove-slots --dry-run "${PROJ_ARGS[@]}" --slot slot0
+summary=$(grep '^would remove directories: ' <<<"$OUT" || true)
+listed=" ${summary#would remove directories: } "
+expect "remove_slots_dry_run_changes_nothing" "$(rc_is 0)" "$(exists "$SLOTDIR/slot0.img")" "$(exists "$AUTH/slot0")" "$(state_has_rec "slot proj slot0 ")" \
+    "$(t contains "$listed" " $WSROOT/slot0 ")" "$(t contains "$listed" " $AUTH/slot0 ")" "$(t contains "$listed" " $CACHE/slot0 ")" "$(t contains "$listed" " $SKILLS/slot0 ")" "$(t lacks "$listed" " $WSROOT/slot1 ")"
+
+new_case slot0
+host_run remove-slots "${PROJ_ARGS[@]}"
+expect "remove_slots_needs_a_slot" "$(rc_is 2)" "$(has 'remove-slots needs at least one --slot')"
+host_run undo "${PROJ_ARGS[@]}" --slot slot0
+expect "slot_applies_only_to_remove_slots" "$(rc_is 2)" "$(has '--slot applies only to remove-slots')"
+host_run remove-slots "${PROJ_ARGS[@]}" --slot slot0 --with-bridges
+expect "with_bridges_applies_only_to_undo" "$(rc_is 2)" "$(has '--with-bridges applies only to undo')"
+host_run remove-slots "${PROJ_ARGS[@]}" --slot 'slot0/../x'
+expect "remove_slots_refuses_a_bad_slot_name" "$(rc_is 2)" "$(has 'invalid --slot')"
+
+# undo of the whole project removes the per-slot directories with the slots.
+new_case slot0 slot1
+host_run undo "${PROJ_ARGS[@]}"
+expect "undo_removes_per_slot_directories_with_their_slots_and_the_roots_it_made" "$(rc_is 0)" \
+    "$(gone "$AUTH")" "$(gone "$CACHE")" "$(gone "$SKILLS")" "$(gone "$SLOTDIR")" "$(gone "$WSROOT")" "$(exists "$LEASE")"
+
+new_case slot0
+printf 'x\n' >"$SKILLS/slot0/skill"
+host_run undo "${PROJ_ARGS[@]}"
+expect "undo_keeps_a_per_slot_directory_that_holds_files" "$(rc_is 1)" "$(exists "$SKILLS/slot0/skill")" "$(exists "$SKILLS")" "$(has "$SKILLS/slot0 holds a member's files")"
+
+# ---------------------------------------------------------------------------
+# Option validation.
+
+new_case
+host_run check --tenant-user tenantu --auth-root "$AUTH" --cache-root "$AUTH"
+expect "the same directory for two per-slot roots is refused" "$(rc_is 2)" "$(has 'overlaps')"
+host_run check --tenant-user tenantu --auth-root "$AUTH" --cache-root "$AUTH/inner"
+expect "a per-slot root inside another is refused" "$(rc_is 2)" "$(has 'overlaps')"
+host_run check --tenant-user tenantu --workspace-root "$WSROOT" --auth-root "$WSROOT/inner"
+expect "a per-slot root inside the workspace root is refused" "$(rc_is 2)" "$(has 'overlaps')"
+host_run check --tenant-user tenantu --slot-dir "$SLOTDIR" --member-skills-root "$SLOTDIR"
+expect "a per-slot root equal to the slot directory is refused" "$(rc_is 2)" "$(has 'overlaps')"
+host_run check --tenant-user tenantu --bridge-parent "$PARENT" --cache-root "$PARENT/x"
+expect "a per-slot root inside the bridge parent is refused" "$(rc_is 2)" "$(has 'overlaps')"
+host_run check --tenant-user tenantu --member nothex --memory-dir "$MEMDIR"
+expect "an invalid --member is refused" "$(rc_is 2)" "$(has 'invalid --member')"
+host_run add-slots --memory-dir "$MEMDIR"
+expect "--memory-dir applies only to check and member-dirs" "$(rc_is 2)" "$(has 'apply only to check and member-dirs')"
+host_run prepare --auth-root "$AUTH"
+expect "--auth-root does not apply to prepare" "$(rc_is 2)" "$(has 'apply only to check, add-slots, remove-slots and undo')"
+
+# ---------------------------------------------------------------------------
+# Per-slot directories: add-slots makes them, check reports them.
+
+new_case
+rmdir -- "$AUTH" "$CACHE" "$SKILLS"
+rm -f -- "$STATE/stratum-host.state"
+host_eval '
+    DRY_RUN=0 PROJECT=proj STATE_DIR=$STATE CMD=add-slots
+    AUTH_ROOT=$AUTH CACHE_ROOT=$CACHE SKILLS_ROOT=$SKILLS
+    existing_slots() { printf "slot0\nslot1\n"; }
+    state_init_rw
+    ensure_slot_roots
+    ensure_slot_dirs
+'
+modes=$(for r in "$AUTH" "$CACHE" "$SKILLS"; do for n in slot0 slot1; do printf '%s ' "$(stat -c %a -- "$r/$n")"; done; done)
+rmodes=$(for r in "$AUTH" "$CACHE" "$SKILLS"; do printf '%s ' "$(stat -c %a -- "$r")"; done)
+expect "add_slots_creates_per_slot_dirs_0700" "$(rc_is 0)" "$(t eq "$modes" '700 700 700 700 700 700 ')" \
+    "$(t eq "$rmodes" '755 755 755 ')" \
+    "$(log_has "install -d -o 165535 -g 165535 -m 0700 -- $AUTH/slot0")" "$(log_has "install -d -o 165535 -g 165535 -m 0700 -- $SKILLS/slot1")" \
+    "$(log_has "install -d -o root -g root -m 0755 $AUTH")" \
+    "$(state_has_rec "dir proj slot-auth $AUTH/slot0")" "$(state_has_rec "dir proj slot-cache $CACHE/slot1")" "$(state_has_rec "dir proj slot-member-skills $SKILLS/slot0")" \
+    "$(state_has_rec "dir proj auth-root $AUTH")" "$(state_has_rec "dir proj member-skills-root $SKILLS")" "$(has 'created auth directory')"
+
+# A second run changes nothing and records nothing more.
+before=$(wc -l <"$STATE/stratum-host.state")
+: >"$LOG"
+host_eval '
+    DRY_RUN=0 PROJECT=proj STATE_DIR=$STATE CMD=add-slots
+    AUTH_ROOT=$AUTH CACHE_ROOT=$CACHE SKILLS_ROOT=$SKILLS
+    existing_slots() { printf "slot0\nslot1\n"; }
+    state_init_rw
+    STATE_FILE=$STATE/stratum-host.state
+    ensure_slot_roots
+    ensure_slot_dirs
+'
+expect "add_slots_per_slot_dirs_are_idempotent" "$(rc_is 0)" "$(log_lacks 'install')" "$(t eq "$(wc -l <"$STATE/stratum-host.state")" "$before")" \
+    "$(has 'already present: auth directory')"
+
+# A directory that existed before is never recorded (undo must not remove it).
+new_case
+rm -f -- "$STATE/stratum-host.state"
+mkdir -m 0700 -- "$CACHE/slot0"
+host_eval '
+    DRY_RUN=0 PROJECT=proj STATE_DIR=$STATE CMD=add-slots
+    CACHE_ROOT=$CACHE
+    existing_slots() { printf "slot0\nslot1\n"; }
+    state_init_rw
+    ensure_slot_roots
+    ensure_slot_dirs
+'
+expect "add_slots_never_records_a_per_slot_dir_that_existed" "$(rc_is 0)" "$(state_lacks_rec "slot-cache $CACHE/slot0")" "$(state_has_rec "slot-cache $CACHE/slot1")" "$(log_lacks "$CACHE/slot0")"
+
+# A symlink on the path, a wrong-mode directory and a root that is not root's are refused.
+new_case
+rm -f -- "$STATE/stratum-host.state"
+mkdir -p -- "$CASE/elsewhere"
+ln -s -- "$CASE/elsewhere" "$AUTH/slot0"
+host_eval '
+    DRY_RUN=0 PROJECT=proj STATE_DIR=$STATE CMD=add-slots
+    AUTH_ROOT=$AUTH
+    existing_slots() { printf "slot0\n"; }
+    state_init_rw
+    ensure_slot_roots
+    ensure_slot_dirs
+'
+expect "add_slots_refuses_a_symlink_as_a_per_slot_dir" "$(rc_is 1)" "$(has "$AUTH/slot0 is a symlink")" "$(log_lacks 'install')"
+
+new_case
+rm -f -- "$STATE/stratum-host.state"
+mkdir -m 0755 -- "$CACHE/slot0"
+host_eval '
+    DRY_RUN=0 PROJECT=proj STATE_DIR=$STATE CMD=add-slots
+    CACHE_ROOT=$CACHE
+    existing_slots() { printf "slot0\n"; }
+    state_init_rw
+    ensure_slot_roots
+    ensure_slot_dirs
+'
+expect "add_slots_refuses_a_per_slot_dir_with_the_wrong_mode" "$(rc_is 1)" "$(has "expected 165535:165535 700")" "$(log_lacks 'install')"
+
+new_case
+rm -f -- "$STATE/stratum-host.state"
+host_eval '
+    DRY_RUN=0 PROJECT=proj STATE_DIR=$STATE CMD=add-slots
+    AUTH_ROOT=$AUTH
+    dir_facts() { printf "%s\n" "1000:1000 755"; }
+    existing_slots() { printf "slot0\n"; }
+    state_init_rw
+    ensure_slot_roots
+'
+expect "add_slots_refuses_a_root_that_is_not_roots" "$(rc_is 1)" "$(has 'must be 0:0 755')"
+
+new_case
+rm -f -- "$STATE/stratum-host.state"
+ln -s -- "$CASE/elsewhere" "$CASE/linkroot"
+host_eval '
+    DRY_RUN=0 PROJECT=proj STATE_DIR=$STATE CMD=add-slots
+    AUTH_ROOT=$CASE/linkroot
+    state_init_rw
+    ensure_slot_roots
+'
+expect "add_slots_refuses_a_root_that_is_a_symlink" "$(rc_is 1)" "$(has 'is a symlink')"
+
+# The dry run reports what it would do and does it nowhere.
+new_case
+rmdir -- "$AUTH"
+rm -f -- "$STATE/stratum-host.state"
+host_eval '
+    DRY_RUN=1 PROJECT=proj STATE_DIR=$STATE CMD=add-slots
+    AUTH_ROOT=$AUTH
+    DRY_NEW_SLOTS=(slot2)
+    existing_slots() { printf "slot0\n"; }
+    state_init_rw
+    ensure_slot_roots
+    ensure_slot_dirs
+'
+expect "add_slots_dry_run_names_every_per_slot_dir_and_makes_none" "$(rc_is 0)" "$(gone "$AUTH")" "$(has "would create auth directory $AUTH/slot0")" \
+    "$(has "would create auth directory $AUTH/slot2")" "$(has "would create the auth root $AUTH")" "$(log_lacks 'install')"
+
+# check: one PASS or FAIL per slot per root.
+new_case slot0 slot1
+rmdir -- "$CACHE/slot1"
+chmod 0755 "$SKILLS/slot0"
+host_eval '
+    CMD=check AUTH_ROOT=$AUTH CACHE_ROOT=$CACHE SKILLS_ROOT=$SKILLS
+    TMU=165535 TMG=165535
+    existing_slots() { printf "slot0\nslot1\n"; }
+    check_slot_dirs
+    printf "fails=%s\n" "$SLOTDIR_FAILS"
+'
+expect "check_reports_missing_per_slot_dir" "$(rc_is 0)" "$(has "PASS  item 7 slot auth directory slot0: $AUTH/slot0, 165535:165535 0700")" \
+    "$(has "FAIL  item 7 slot cache directory slot1: $CACHE/slot1 does not exist")" "$(has "FAIL  item 7 slot member-skills directory slot0: $SKILLS/slot0 is 165535:165535 755")" \
+    "$(has 'fails=2')" "$(has "PASS  item 7 slot member-skills directory slot1")"
+
+# ---------------------------------------------------------------------------
+# member-dirs and check --memory-dir.
+
+new_case
+host_run member-dirs --tenant-user tenantu --memory-dir "$MEMDIR" --memory-user memuser --member "$HEX1" --member "$HEX2" --gateway-dir "$CASE/gw"
+expect "member_dirs_creates_owner_group_mode" "$(rc_is 0)" "$(t eq "$(stat -c %a -- "$MEMDIR/$HEX1")" 750)" "$(t eq "$(stat -c %a -- "$MEMDIR/$HEX2")" 750)" \
+    "$(log_has "install -d -o 4242 -g 165535 -m 0750 -- $MEMDIR/$HEX1")" "$(log_has "install -d -o 4242 -g 165535 -m 0750 -- $MEMDIR/$HEX2")" \
+    "$(has "created $MEMDIR/$HEX1 (owner memuser, group 165535, 0750)")" "$(has "gateway directory not present yet: $CASE/gw/$HEX1")" \
+    "$(t lacks "$(cat -- "$STATE/stratum-host.state")" "$MEMDIR")"
+
+# Run again: nothing is changed.
+: >"$LOG"
+host_run member-dirs --tenant-user tenantu --memory-dir "$MEMDIR" --memory-user memuser --member "$HEX1"
+expect "member_dirs_is_idempotent" "$(rc_is 0)" "$(log_lacks 'install')" "$(has "already present: $MEMDIR/$HEX1, owner uid 4242, group 165535, 0750")"
+
+# An existing directory with another mode is reported, not changed.
+new_case
+mkdir -m 0755 -- "$MEMDIR/$HEX1"
+host_run member-dirs --tenant-user tenantu --memory-dir "$MEMDIR" --memory-user memuser --member "$HEX1"
+expect "member_dirs_does_not_change_an_existing_directory" "$(rc_is 1)" "$(has 'is group:mode 165535 755, expected 165535 750')" "$(t eq "$(stat -c %a -- "$MEMDIR/$HEX1")" 755)"
+
+host_run member-dirs --tenant-user tenantu --memory-dir "$CASE/no-such" --memory-user memuser --member "$HEX1"
+expect "member_dirs_refuses_a_missing_memory_dir" "$(rc_is 2)" "$(has 'does not exist or is a symlink')"
+
+new_case
+chmod 0775 -- "$MEMDIR"
+host_run member-dirs --tenant-user tenantu --memory-dir "$MEMDIR" --memory-user memuser --member "$HEX1"
+expect "member_dirs_refuses_a_group_writable_memory_dir" "$(rc_is 2)" "$(has 'not writable by group or others')" "$(gone "$MEMDIR/$HEX1")"
+
+new_case
+host_run member-dirs --tenant-user tenantu --memory-dir "$MEMDIR" --memory-user memuser
+expect "member_dirs_needs_a_member" "$(rc_is 2)" "$(has 'needs at least one --member')"
+
+new_case
+host_run member-dirs --dry-run --tenant-user tenantu --memory-dir "$MEMDIR" --memory-user memuser --member "$HEX1"
+expect "member_dirs_dry_run_makes_nothing" "$(rc_is 0)" "$(gone "$MEMDIR/$HEX1")" "$(has "would create $MEMDIR/$HEX1")" "$(log_lacks 'install')"
+
+new_case
+mkdir -m 0750 -- "$MEMDIR/$HEX1"
+host_eval '
+    MEMORY_DIR=$MEMDIR MEMORY_USER=memuser TMG=165535 GATEWAY_DIR=
+    MEMBERS=("$HEX1" "$HEX2")
+    check_member_dirs
+    printf "fails=%s\n" "$MEMBERDIR_FAILS"
+'
+expect "check_reports_missing_member_dir" "$(rc_is 0)" "$(has "PASS  item 9 member directory $HEX1: $MEMDIR/$HEX1, owner uid 4242, group 165535, 0750")" \
+    "$(has "FAIL  item 9 member directory $HEX2: $MEMDIR/$HEX2 does not exist (member-dirs makes it)")" "$(has 'fails=1')"
+
+# ---------------------------------------------------------------------------
+# host-addresses.
+
+new_case
+cat >"$CASE/ip.out" <<'EOF'
+1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
+1: lo    inet6 ::1/128 scope host noprefixroute \       valid_lft forever preferred_lft forever
+2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic eth0\       valid_lft 3600sec preferred_lft 3600sec
+2: eth0    inet6 2001:db8::10/64 scope global dynamic mngtmpaddr \       valid_lft 86400sec preferred_lft 14400sec
+2: eth0    inet6 fe80::1/64 scope link \       valid_lft forever preferred_lft forever
+3: docker0    inet 198.51.100.1/24 brd 198.51.100.255 scope global docker0\       valid_lft forever preferred_lft forever
+3: docker0    inet 198.51.100.1/24 brd 198.51.100.255 scope global secondary docker0\       valid_lft forever preferred_lft forever
+4: tun0    inet 203.0.113.7 peer 203.0.113.8/32 scope global tun0\       valid_lft forever preferred_lft forever
+EOF
+host_run host-addresses
+expect "host_addresses_lists_every_global_address_once" "$(rc_is 0)" \
+    "$(t eq "$OUT" '192.0.2.10/32,198.51.100.1/32,2001:db8::10/128,203.0.113.7/32')"
+: >"$CASE/ip.out"
+host_run host-addresses
+expect "host_addresses_with_none_is_an_error" "$(rc_is 2)" "$(has 'no global-scope host address found')"
+host_run host-addresses --dry-run
+expect "host_addresses_takes_no_dry_run" "$(rc_is 2)" "$(has '--dry-run does not apply to host-addresses')"
+
+printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
+((FAILED == 0))

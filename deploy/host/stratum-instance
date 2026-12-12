@@ -6,7 +6,8 @@
 #   stratum-instance check
 #   stratum-instance <instance> node   <docker compose arguments>
 #   stratum-instance <instance> tenant <docker compose arguments>
-#   stratum-instance <instance> host   <check|prepare|add-slots|undo> [options]
+#   stratum-instance <instance> host   <check|prepare|add-slots|remove-slots|member-dirs|host-addresses|undo> [options]
+#   stratum-instance <instance> egress <install|check> [--dry-run]
 #
 # Instance files are <instance-dir>/<instance>.env (default
 # /etc/stratum/instances, or $STRATUM_INSTANCE_DIR). Each is a plain
@@ -28,6 +29,7 @@ umask 022
 
 PROG=${0##*/}
 INSTANCE_DIR=${STRATUM_INSTANCE_DIR:-/etc/stratum/instances}
+UNIT_DIR=${STRATUM_UNIT_DIR:-/etc/systemd/system}
 MAX_SLOTS=256
 
 # Every instance file must set these.
@@ -41,7 +43,9 @@ REQUIRED_KEYS=(STRATUM_INSTANCE STRATUM_PROJECT STRATUM_TENANT_PROJECT STRATUM_N
 OPTIONAL_KEYS=(STRATUM_NODE_OVERRIDES STRATUM_TENANT_OVERRIDES STRATUM_TENANT_HOME STRATUM_NODE_DOCKER_SOCKET
     STRATUM_SLOT_DIR STRATUM_WORKSPACE_ROOT STRATUM_SLOT_COUNT STRATUM_USABLE_SIZE STRATUM_SLOTS STRATUM_NODE_DID
     STRATUM_TENANT_DOCKER_SOCKET STRATUM_TENANT_CGROUP_SLICE STRATUM_PUBLIC_ORIGIN STRATUM_SHARE_TENANT_DAEMON
-    STRATUM_HOST_PROJECT STRATUM_TENANT_RELEASE_DIR)
+    STRATUM_HOST_PROJECT STRATUM_TENANT_RELEASE_DIR STRATUM_WORKSPACE_AUTH_ROOT STRATUM_WORKSPACE_CACHE_ROOT
+    STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT STRATUM_WORKSPACE_MEMORY_DIR STRATUM_WORKSPACE_GATEWAY_DIR
+    STRATUM_WORKSPACE_EGRESS_SOCKET STRATUM_EGRESS_HOST_ADDRESSES)
 # For a node that predates this script (see deploy/host/README.md, "Adopting
 # a node that predates the wrapper"):
 #   STRATUM_HOST_PROJECT         stratum-host.sh's --project, which names the
@@ -54,14 +58,24 @@ OPTIONAL_KEYS=(STRATUM_NODE_OVERRIDES STRATUM_TENANT_OVERRIDES STRATUM_TENANT_HO
 # root is bind-mounted recursively and would carry the other node's slots.
 PORT_KEYS=(STRATUM_NODE_PORT STRATUM_GATE_PORT)
 NAME_KEYS=(STRATUM_PROJECT STRATUM_TENANT_PROJECT)
-DIR_KEYS=(STRATUM_RUNNER_BRIDGE STRATUM_LEASE_BRIDGE STRATUM_STATE_DIR STRATUM_SLOT_DIR STRATUM_WORKSPACE_ROOT)
+DIR_KEYS=(STRATUM_RUNNER_BRIDGE STRATUM_LEASE_BRIDGE STRATUM_STATE_DIR STRATUM_SLOT_DIR STRATUM_WORKSPACE_ROOT
+    STRATUM_WORKSPACE_AUTH_ROOT STRATUM_WORKSPACE_CACHE_ROOT STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT)
 # Host-script variables this script passes as options from the instance file.
 # They are removed from stratum-host.sh's environment, so a value left
 # exported in the caller's shell can never stand in for the instance's.
 HOST_OWNED_ENV=(STRATUM_TENANT_USER STRATUM_TENANT_HOME STRATUM_NODE_USER STRATUM_BRIDGE_PARENT STRATUM_PROJECT
-    STRATUM_STATE_DIR STRATUM_SLOT_DIR STRATUM_WORKSPACE_ROOT STRATUM_SLOTS STRATUM_USABLE_SIZE)
+    STRATUM_STATE_DIR STRATUM_SLOT_DIR STRATUM_WORKSPACE_ROOT STRATUM_SLOTS STRATUM_USABLE_SIZE
+    STRATUM_WORKSPACE_AUTH_ROOT STRATUM_WORKSPACE_CACHE_ROOT STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT
+    STRATUM_WORKSPACE_MEMORY_DIR STRATUM_WORKSPACE_GATEWAY_DIR STRATUM_NODE_DOCKER_SOCKET)
 # Options the caller may not pass to `host`, because the instance file sets them.
-HOST_RESERVED_OPTS=" --tenant-user --tenant-home --node-user --bridge-parent --project --state-dir --slot-dir --workspace-root --slots --usable-size "
+HOST_RESERVED_OPTS=" --tenant-user --tenant-home --node-user --bridge-parent --project --state-dir --slot-dir --workspace-root --slots --usable-size --auth-root --cache-root --member-skills-root --memory-dir --gateway-dir --node-socket "
+# The egress proxy's unit (deploy/host/stratum-egress-proxy@.service): its
+# first line, which marks a copy this script made, and the socket path it
+# serves for instance <i>.
+EGRESS_UNIT=stratum-egress-proxy@.service
+EGRESS_UNIT_HEADER='# Managed by stratum-instance (egress install): replaced on the next install; keep local changes in a drop-in.'
+# Extra variables for the node project's own environment (as_user clears it).
+EXTRA_ENV=()
 # Compose subcommands that create or start containers: the resolved
 # configuration is checked for ports off loopback before these run.
 STARTING_SUBCOMMANDS=" up create start restart run "
@@ -72,7 +86,8 @@ Usage:
   $PROG check
   $PROG <instance> node   <docker compose arguments>
   $PROG <instance> tenant <docker compose arguments>
-  $PROG <instance> host   <check|prepare|add-slots|undo> [stratum-host.sh options]
+  $PROG <instance> host   <check|prepare|add-slots|remove-slots|member-dirs|host-addresses|undo> [stratum-host.sh options]
+  $PROG <instance> egress <install|check> [--dry-run]
 
 check    Read every <instance>.env in $INSTANCE_DIR (\$STRATUM_INSTANCE_DIR)
          and refuse (exit 1) any file that is malformed or that shares a port,
@@ -90,9 +105,24 @@ host     As root: STRATUM_RELEASE_DIR/deploy/host/stratum-host.sh with the insta
          --tenant-user, --node-user, --bridge-parent, --project (STRATUM_HOST_PROJECT,
          default STRATUM_PROJECT), --state-dir and, when
          set, --tenant-home, --slot-dir, --workspace-root, --slots STRATUM_SLOT_COUNT,
-         --usable-size. Pass the host-wide inputs (--rootless-extras, --slirp4netns,
+         --usable-size, --auth-root, --cache-root, --member-skills-root (check,
+         add-slots, remove-slots, undo), --memory-dir and --gateway-dir (check,
+         member-dirs) and --node-socket, from the same-named STRATUM_WORKSPACE_*
+         keys. Pass the host-wide inputs (--rootless-extras, --slirp4netns,
          their SHA-256, --image, --dry-run, --host, ...) as options or in the
          environment as for stratum-host.sh.
+
+egress   As root: install copies the release's stratum-egress-proxy@.service to
+         $UNIT_DIR (\$STRATUM_UNIT_DIR) and enables stratum-egress-proxy@<instance>,
+         which serves /var/lib/stratum-egress-<instance>/egress.sock; the instance's
+         STRATUM_WORKSPACE_EGRESS_SOCKET must be that path. check verifies the path,
+         the installed unit and that the service is enabled and running.
+         --dry-run (install) prints what it would do and changes nothing.
+
+When it starts the node project (up, create, start, restart, run) and the
+instance file has no STRATUM_EGRESS_HOST_ADDRESSES line, node sets that variable
+for the project from the host's own global-scope addresses (IPv4 /32, IPv6
+/128, docker bridges included), read live from \`ip -o addr show\`.
 
 node, tenant and host run check first and do nothing if it fails. The command
 they run replaces the wrapper, so its exit status is returned unchanged.
@@ -277,11 +307,11 @@ check_file() { # INDEX
         v=$(get "$i" "$k")
         [[ -z $v ]] || valid_project "$v" || refuse "$f: $k=$v is not a valid Compose project name (lower-case letters, digits, '-', '_')"
     done
-    for k in STRATUM_BRIDGE_PARENT "${DIR_KEYS[@]}" STRATUM_TENANT_HOME; do
+    for k in STRATUM_BRIDGE_PARENT "${DIR_KEYS[@]}" STRATUM_TENANT_HOME STRATUM_WORKSPACE_MEMORY_DIR STRATUM_WORKSPACE_GATEWAY_DIR; do
         v=$(get "$i" "$k")
         [[ -z $v ]] || valid_dir "$v" || refuse "$f: $k=$v must be absolute and canonical (no symlinks, '..' or trailing '/')"
     done
-    for k in STRATUM_NODE_DOCKER_SOCKET STRATUM_TENANT_DOCKER_SOCKET STRATUM_TENANT_CGROUP_SLICE; do
+    for k in STRATUM_NODE_DOCKER_SOCKET STRATUM_TENANT_DOCKER_SOCKET STRATUM_TENANT_CGROUP_SLICE STRATUM_WORKSPACE_EGRESS_SOCKET; do
         v=$(get "$i" "$k")
         [[ -z $v ]] || valid_abs "$v" || refuse "$f: $k=$v must be an absolute path"
     done
@@ -325,6 +355,10 @@ check_file() { # INDEX
         done
         [[ -z $sc ]] || ((count <= 10#$sc)) || refuse "$f: STRATUM_SLOTS names $count slots, more than STRATUM_SLOT_COUNT=$sc"
     fi
+
+    v=$(get "$i" STRATUM_EGRESS_HOST_ADDRESSES)
+    [[ -z $v || $v =~ ^[0-9A-Fa-f:.]+/[0-9]{1,3}(,[0-9A-Fa-f:.]+/[0-9]{1,3})*$ ]] ||
+        refuse "$f: STRATUM_EGRESS_HOST_ADDRESSES=$v must be comma-separated CIDRs (IPv4 /32, IPv6 /128), or leave the line out to have it read from the host at start"
 
     v=$(get "$i" STRATUM_SHARE_TENANT_DAEMON)
     [[ -z $v || $v == yes || $v == no ]] || refuse "$f: STRATUM_SHARE_TENANT_DAEMON must be yes or no"
@@ -444,7 +478,7 @@ as_user() { # MODE USER SOCKET CMD...
     [[ -n $sock ]] || sock=/run/user/$uid/docker.sock
     local -a envs=(HOME="$home" USER="$u" LOGNAME="$u" PATH="$home/bin:/usr/local/bin:/usr/bin:/bin"
         XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
-        DOCKER_HOST="unix://$sock")
+        DOCKER_HOST="unix://$sock" "${EXTRA_ENV[@]}")
     local -a pre=()
     [[ $(id -un) == "$u" ]] || pre=(runuser -u "$u" --)
     if [[ $mode == exec ]]; then
@@ -580,6 +614,25 @@ check_compose_args() { # ARGS...
     return 0
 }
 
+# Every global-scope address of this host, as a comma-separated CIDR list
+# (IPv4 /32, IPv6 /128). The same computation as `stratum-host.sh host-addresses`.
+host_addresses() {
+    local lines list
+    lines=$(ip -o addr show) || return 1
+    list=$(awk '
+        {
+            fam = ""; addr = ""; glob = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "inet" || $i == "inet6") { fam = $i; addr = $(i + 1) }
+                if ($i == "scope" && $(i + 1) == "global") glob = 1
+            }
+            sub(/\/.*$/, "", addr)
+            if (glob && addr ~ /^[0-9A-Fa-f:.]+$/) print addr (fam == "inet" ? "/32" : "/128")
+        }' <<<"$lines" | sort -u | paste -sd ',' -) || return 1
+    [[ -n $list ]] || return 1
+    printf '%s\n' "$list"
+}
+
 do_compose() { # KIND ARGS...
     local kind=$1 u sock out bad
     shift
@@ -591,6 +644,14 @@ do_compose() { # KIND ARGS...
     fi
     check_compose_args "$@"
     build_compose "$kind"
+    # The egress service refuses the host's own addresses, which only the host
+    # can list. An instance file that has the line (even empty) decides for itself.
+    if [[ $kind == node && $STARTING_SUBCOMMANDS == *" $SUB "* && -z ${LINE[$SEL|STRATUM_EGRESS_HOST_ADDRESSES]+set} ]]; then
+        local addrs
+        addrs=$(host_addresses) ||
+            die "cannot read the host's global-scope addresses ('ip -o addr show'); set STRATUM_EGRESS_HOST_ADDRESSES in ${FILES[$SEL]} (comma-separated CIDRs: IPv4 /32, IPv6 /128). Nothing was started"
+        EXTRA_ENV=(STRATUM_EGRESS_HOST_ADDRESSES="$addrs")
+    fi
     cd -- "$compose_dir"
     if [[ $STARTING_SUBCOMMANDS == *" $SUB "* ]]; then
         out=$(as_user run "$u" "$sock" "${compose_cmd[@]}" config) ||
@@ -607,9 +668,12 @@ do_compose() { # KIND ARGS...
 
 do_host() { # CMD ARGS...
     local cmd=${1:-} a script i v
-    [[ -n $cmd ]] || die "host needs a stratum-host.sh command: check, prepare, add-slots or undo"
+    [[ -n $cmd ]] || die "host needs a stratum-host.sh command: check, prepare, add-slots, remove-slots, member-dirs, host-addresses or undo"
     shift
-    case $cmd in check|prepare|add-slots|undo) ;; *) die "unknown host command '$cmd' (check, prepare, add-slots, undo)" ;; esac
+    case $cmd in
+        check|prepare|add-slots|remove-slots|member-dirs|host-addresses|undo) ;;
+        *) die "unknown host command '$cmd' (check, prepare, add-slots, remove-slots, member-dirs, host-addresses, undo)" ;;
+    esac
     local undo_host=0
     for a in "$@"; do
         if [[ $HOST_RESERVED_OPTS == *" ${a%%=*} "* ]]; then
@@ -642,9 +706,111 @@ do_host() { # CMD ARGS...
             opts+=(--slots "$(get "$SEL" STRATUM_SLOT_COUNT)" --usable-size "$(get "$SEL" STRATUM_USABLE_SIZE)")
         fi
     fi
+    # The per-slot roots, from the keys the tenant project reads, so the host
+    # script makes and removes exactly what the runner mounts.
+    if [[ $cmd == check || $cmd == add-slots || $cmd == remove-slots || $cmd == undo ]]; then
+        v=$(get "$SEL" STRATUM_WORKSPACE_AUTH_ROOT); [[ -z $v ]] || opts+=(--auth-root "$v")
+        v=$(get "$SEL" STRATUM_WORKSPACE_CACHE_ROOT); [[ -z $v ]] || opts+=(--cache-root "$v")
+        v=$(get "$SEL" STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT); [[ -z $v ]] || opts+=(--member-skills-root "$v")
+    fi
+    if [[ $cmd == check || $cmd == member-dirs ]]; then
+        v=$(get "$SEL" STRATUM_WORKSPACE_MEMORY_DIR); [[ -z $v ]] || opts+=(--memory-dir "$v")
+        v=$(get "$SEL" STRATUM_WORKSPACE_GATEWAY_DIR); [[ -z $v ]] || opts+=(--gateway-dir "$v")
+    fi
+    if [[ $cmd == undo ]]; then
+        v=$(get "$SEL" STRATUM_NODE_DOCKER_SOCKET); [[ -z $v ]] || opts+=(--node-socket "$v")
+    fi
     local -a unset_env=()
     for v in "${HOST_OWNED_ENV[@]}"; do unset_env+=(-u "$v"); done
     exec env "${unset_env[@]}" "$script" "$cmd" "${opts[@]}" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# The egress proxy's unit.
+
+# Two regular files with the same content (coreutils only).
+same_file() { [[ -f $1 && -f $2 && $(sha256sum <"$1") == "$(sha256sum <"$2")" ]]; }
+
+egress_socket_for() { printf '/var/lib/stratum-egress-%s/egress.sock' "$1"; }
+
+# egress install|check [--dry-run] for the selected instance.
+do_egress() { # SUBCOMMAND [--dry-run]
+    local sub=${1:-} dry=0 inst rel src dest unit want have fails=0 tmp
+    [[ -n $sub ]] || die "egress needs install or check"
+    shift
+    for a in "$@"; do
+        case $a in
+            --dry-run) [[ $sub == install ]] || die "--dry-run applies only to egress install"; dry=1 ;;
+            *) die "unknown egress option '$a'" ;;
+        esac
+    done
+    case $sub in install|check) ;; *) die "unknown egress command '$sub' (install, check)" ;; esac
+    inst=$(get "$SEL" STRATUM_INSTANCE)
+    rel=$(get "$SEL" STRATUM_RELEASE_DIR)
+    src=$rel/deploy/host/$EGRESS_UNIT
+    dest=$UNIT_DIR/$EGRESS_UNIT
+    unit=stratum-egress-proxy@$inst
+    want=$(egress_socket_for "$inst")
+    have=$(get "$SEL" STRATUM_WORKSPACE_EGRESS_SOCKET)
+    [[ -f $src && ! -L $src ]] || die "$src is missing; the release has no egress unit"
+    [[ $(head -n1 -- "$src") == "$EGRESS_UNIT_HEADER" ]] || die "$src is not the unit this script installs (first line differs)"
+
+    if [[ $sub == check ]]; then
+        if [[ $have == "$want" ]]; then printf 'PASS  egress socket: STRATUM_WORKSPACE_EGRESS_SOCKET is %s\n' "$want"
+        else printf 'FAIL  egress socket: STRATUM_WORKSPACE_EGRESS_SOCKET is %s, the unit serves %s\n' "${have:-unset}" "$want"; fails=$((fails + 1)); fi
+        if [[ -f $dest && ! -L $dest ]] && same_file "$src" "$dest"; then printf 'PASS  egress unit: %s matches the release\n' "$dest"
+        else printf 'FAIL  egress unit: %s is missing, a symlink or differs from the release (egress install)\n' "$dest"; fails=$((fails + 1)); fi
+        if command -v systemctl >/dev/null 2>&1; then
+            if systemctl is-enabled --quiet "$unit" 2>/dev/null; then printf 'PASS  egress service: %s is enabled\n' "$unit"
+            else printf 'FAIL  egress service: %s is not enabled\n' "$unit"; fails=$((fails + 1)); fi
+            if systemctl is-active --quiet "$unit" 2>/dev/null; then printf 'PASS  egress service: %s is running\n' "$unit"
+            else printf 'FAIL  egress service: %s is not running\n' "$unit"; fails=$((fails + 1)); fi
+        else
+            printf 'FAIL  egress service: systemctl not found\n'; fails=$((fails + 1))
+        fi
+        if [[ -f /etc/stratum/egress-$inst.env ]]; then printf 'INFO  egress allowlist: /etc/stratum/egress-%s.env is present\n' "$inst"
+        else printf 'INFO  egress allowlist: no /etc/stratum/egress-%s.env; the proxy uses its built-in allowlist\n' "$inst"; fi
+        ((fails == 0)) || exit 1
+        return 0
+    fi
+
+    # install: the socket the instance names must be the one the unit serves.
+    [[ $have == "$want" ]] ||
+        die "STRATUM_WORKSPACE_EGRESS_SOCKET in ${FILES[$SEL]} is '${have:-unset}'; the unit serves $want, so set it to that path first"
+    [[ $dry == 1 || -w $UNIT_DIR ]] || die "egress install needs write access to $UNIT_DIR (run as root)"
+    local replaced=0
+    [[ -x /usr/local/bin/stratum-egress-proxy ]] || printf 'WARN: /usr/local/bin/stratum-egress-proxy is not installed; the service will not start until it is\n'
+    if [[ -e $dest || -L $dest ]]; then
+        [[ -f $dest && ! -L $dest ]] || die "$dest is not a regular file; refusing to replace it"
+        if same_file "$src" "$dest"; then
+            printf 'already installed: %s\n' "$dest"
+        else
+            [[ $(head -n1 -- "$dest") == "$EGRESS_UNIT_HEADER" ]] || die "$dest was not made by this script (first line differs); refusing to replace it"
+            printf 'replacing %s (it differs from the release)\n' "$dest"
+            replaced=1
+        fi
+    fi
+    if [[ $dry == 1 ]]; then
+        printf 'DRY RUN: nothing will be changed.\n'
+        printf 'would install %s as %s\n' "$src" "$dest"
+        printf 'would run: systemctl daemon-reload\n'
+        printf 'would run: systemctl enable --now %s\n' "$unit"
+        if ((replaced)); then printf 'would run: systemctl try-restart %s (the running copy still has the old unit)\n' "$unit"; fi
+        printf 'would then serve %s (mode 666)\n' "$want"
+        return 0
+    fi
+    if ! same_file "$src" "$dest" 2>/dev/null; then
+        tmp=$(mktemp -- "$UNIT_DIR/.stratum-egress.XXXXXX")
+        install -m 0644 -- "$src" "$tmp"
+        mv -f -- "$tmp" "$dest"
+        printf 'installed %s\n' "$dest"
+    fi
+    systemctl daemon-reload
+    systemctl enable --now "$unit"
+    # enable --now leaves a running service on its old ExecStart: restart it when the unit was replaced.
+    if ((replaced)); then systemctl try-restart "$unit"; fi
+    printf 'enabled and started %s; the proxy serves %s\n' "$unit" "$want"
+    printf 'next: recreate the tenant runner so it mounts the socket, then run: %s %s egress check\n' "$PROG" "$inst"
 }
 
 main() {
@@ -653,17 +819,18 @@ main() {
         -h|--help) usage; exit 0 ;;
         check) [[ $# -eq 1 ]] || die "check takes no arguments"; do_check; exit 0 ;;
     esac
-    [[ $# -ge 2 ]] || die "usage: $PROG <instance> node|tenant|host ... (see --help)"
+    [[ $# -ge 2 ]] || die "usage: $PROG <instance> node|tenant|host|egress ... (see --help)"
     local name=$1 kind=$2
     shift 2
     case $kind in
-        node|tenant|host) ;;
-        *) die "unknown command '$kind' for instance $name: node, tenant or host" ;;
+        node|tenant|host|egress) ;;
+        *) die "unknown command '$kind' for instance $name: node, tenant, host or egress" ;;
     esac
     select_instance "$name"
     case $kind in
         node|tenant) do_compose "$kind" "$@" ;;
         host) do_host "$@" ;;
+        egress) do_egress "$@" ;;
     esac
 }
 
