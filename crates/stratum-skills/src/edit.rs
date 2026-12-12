@@ -139,14 +139,35 @@ fn claude_shape(s: &Server) -> Value {
     }
 }
 
-fn gemini_shape(s: &Server) -> Value {
+/// `agy`'s entry, as `agy mcp add` writes it (see
+/// `tests/fixtures/agy-mcp_config.json`): no `type`, the URL under
+/// `serverUrl`, `disabled` always, and `args`, `env` and `headers` only when
+/// there is something in them. `agy` knows two kinds, stdio and http, and
+/// takes any URL as the second, so a legacy SSE server is written as one.
+fn agy_shape(s: &Server) -> Value {
+    let mut entry = Map::new();
     match s {
         Server::Stdio { command, args, env } => {
-            json!({"command": command, "args": args, "env": env})
+            entry.insert("command".into(), json!(command));
+            if !args.is_empty() {
+                entry.insert("args".into(), json!(args));
+            }
+            if !env.is_empty() {
+                entry.insert("env".into(), json!(env));
+            }
         }
-        Server::Http { url, headers } => json!({"httpUrl": url, "headers": headers}),
-        Server::Sse { url } => json!({"url": url}),
+        Server::Http { url, headers } => {
+            entry.insert("serverUrl".into(), json!(url));
+            if !headers.is_empty() {
+                entry.insert("headers".into(), json!(headers));
+            }
+        }
+        Server::Sse { url } => {
+            entry.insert("serverUrl".into(), json!(url));
+        }
     }
+    entry.insert("disabled".into(), json!(false));
+    Value::Object(entry)
 }
 
 fn opencode_shape(s: &Server) -> Value {
@@ -690,8 +711,8 @@ fn parse_json(text: &str, file: &str) -> Result<Value> {
 }
 
 /// Edits a JSON harness file: `~/.claude.json`, `~/.mcp.json`,
-/// `~/.claude/settings.json`, `~/.gemini/settings.json` or
-/// `~/.config/opencode/opencode.json`.
+/// `~/.claude/settings.json`, `~/.gemini/settings.json`,
+/// `~/.gemini/config/mcp_config.json` or `~/.config/opencode/opencode.json`.
 ///
 /// # Errors
 ///
@@ -720,13 +741,27 @@ pub(crate) fn edit_json(
             claude_shape,
             &mut acc,
         ),
-        Target::GeminiSettings => merge_servers(
+        Target::AntigravityMcp => merge_servers(
             object_at(&mut root, "mcpServers"),
             &desired.servers,
             &old.servers,
-            gemini_shape,
+            agy_shape,
             &mut acc,
         ),
+        // Up to alpha.20 the servers were written here, where `agy` does
+        // not read them. Nothing is wanted here now, so the names the ledger
+        // recorded are removed on the next run and the owner's own entries
+        // are left. Without a record there is nothing to do, and the file
+        // is not touched (`mcpServers` is not added to it).
+        Target::GeminiSettings if !old.servers.is_empty() => {
+            let servers = object_at(&mut root, "mcpServers");
+            merge_servers(servers, &desired.servers, &old.servers, agy_shape, &mut acc);
+            if servers.is_empty() {
+                if let Some(map) = root.as_object_mut() {
+                    map.remove("mcpServers");
+                }
+            }
+        }
         Target::OpenCodeConfig => {
             // OpenCode 2 keeps servers under `mcp.servers`. The flat
             // `mcp.<name>` shape is the older one, and the projector wrote it

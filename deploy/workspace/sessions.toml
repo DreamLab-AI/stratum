@@ -28,7 +28,7 @@ focus = "alpha"
 [[sessions.tabs]]
 slug = "system"
 name = "System"
-command = ["/bin/bash", "-lc", "if [ -x /usr/local/bin/systemscape ]; then exec /usr/local/bin/systemscape; else exec top; fi"]
+command = ["/bin/bash", "-lc", "if timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then exec /usr/local/bin/systemscape; else exec top; fi"]
 
 [[sessions.tabs]]
 slug = "sessions"
@@ -49,7 +49,7 @@ done
 slug = "activity"
 name = "Activity"
 command = ["/bin/bash", "-lc", '''
-if [ -x /usr/local/bin/systemscape ]; then exec /usr/local/bin/systemscape --activity; fi
+if timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then exec /usr/local/bin/systemscape --activity; fi
 while :; do
   clear
   echo '=== Stratum Workspace Activity ==='
@@ -62,7 +62,7 @@ done
 slug = "federation"
 name = "Federation"
 command = ["/bin/bash", "-lc", '''
-if [ -x /usr/local/bin/systemscape ] && [ -d /run/telemetry ]; then exec /usr/local/bin/systemscape --federation /run/telemetry; fi
+if [ -d /run/telemetry ] && timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then exec /usr/local/bin/systemscape --federation /run/telemetry; fi
 while :; do
   clear
   echo '=== Stratum Federation Hardware Monitor ==='

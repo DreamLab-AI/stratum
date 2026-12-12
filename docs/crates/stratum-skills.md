@@ -76,10 +76,12 @@ Where each thing goes:
 |---|---|---|---|---|
 | Claude Code | `~/.claude.json`, `~/.mcp.json` | `~/.claude/settings.json` | `~/.claude/settings.json` | `~/.claude/CLAUDE.md` |
 | Codex | `~/.codex/config.toml` (no SSE servers) | `~/.codex/config.toml` | none | `~/.codex/AGENTS.md` |
-| Antigravity | `~/.gemini/settings.json` | `~/.gemini/settings.json` | none | none |
+| Antigravity (`agy`) | `~/.gemini/config/mcp_config.json` | `~/.gemini/settings.json` | none | none |
 | `OpenCode` | `~/.config/opencode/opencode.json` | `~/.config/opencode/opencode.json` | none | none |
 
 Hook events are a closed list (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Notification`, `Stop`, `SubagentStop`, `PreCompact`, `SessionStart`, `SessionEnd`): a misspelt event would never fire. A settings key may not reach into a harness's MCP section or Claude Code's `hooks`; those are accounted for through `[feature.mcp]` and `[[feature.hook]]`.
+
+`agy` reads its servers from `~/.gemini/config/mcp_config.json` and ignores `mcpServers` in `settings.json`. Up to alpha.20 the projector wrote them to `settings.json`. From alpha.21 it writes `mcp_config.json` in `agy`'s own shape (`command`, `args` and `env` for stdio; `serverUrl` and `headers` for HTTP; no `type`; `disabled: false`), and the next run removes the servers the ledger records in `settings.json`, leaving any entry the owner put there. A ledger written by alpha.20 reads unchanged. The shape is the one `agy mcp add` writes (fixture: `crates/stratum-skills/tests/fixtures/agy-mcp_config.json`, captured from `agy` 1.5.20). Servers a member disables with `agy mcp disable` are written enabled again at the next projection, as for any other entry the ledger owns.
 
 ### Behaviour
 

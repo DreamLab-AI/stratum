@@ -87,14 +87,16 @@
         }
       }
     },
-    ".gemini/settings.json": {
+    ".gemini/config/mcp_config.json": {
       "servers": {
         "alpha-memory": "alpha",
         "beta-http": "beta",
         "browser-gpu": "registry",
         "email-gateway": "registry",
         "skills": "registry"
-      },
+      }
+    },
+    ".gemini/settings.json": {
       "settings": {
         "ui.theme": {
           "features": [

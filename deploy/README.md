@@ -76,6 +76,45 @@ The node needs two things Compose cannot order for it:
 - Every binary is built with `cargo-auditable` (version pinned, archive checked against `deploy/cargo-auditable.sha256`). The build fails if any binary lacks the embedded dependency list. `cargo audit bin <binary>` reads it.
 - `/readyz` reports `build`: the workspace version and the SHA-256 of `deploy/Cargo.lock`. Compare it with `sha256sum deploy/Cargo.lock`.
 
+### The slim harness image (`Dockerfile.workspace.harnesses`)
+
+This image carries the four coding harnesses, the two monitoring TUIs, `stratum-ws-bridge` and, if given, `stratum-sessions`. (The workhorse image, below, is built differently.) It is built from a staged context, not from the repository root. The harness binaries come from the build host's `PATH`: they are not fetched by version and checksum (that is planned for a later release), so the build host is part of what you trust.
+
+1. On a host that has the harnesses (a Nix host such as an Agentbox host), stage the context:
+
+   ```sh
+   deploy/workspace-bundle.sh /tmp/ws-ctx - [/path/to/stratum-sessions]
+   ```
+
+   `-` means `stratum-ws-bridge` is built in the image, from the source the script stages under `src/` with `deploy/registry-workspace.sh`, `deploy/Cargo.lock` and `deploy/cargo-auditable.sha256`, with `cargo-auditable` and `--locked`, as `deploy/Dockerfile` builds it. A path in that place stages a prebuilt binary, which wins over the built one. `stratum-sessions` is not in the deployment lock yet, so it is a prebuilt binary you give (build it with `cargo auditable`); without it the attach script seeds the tabs itself.
+2. Build it where the Docker daemon is (the bind paths are the host's):
+
+   ```sh
+   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:<version> /tmp/ws-ctx
+   ```
+
+   The first stage needs the network (crates.io); the final stage and its check do not.
+
+What the staging copies. With `nix-store` on the build host, the full runtime closure of each harness's package, less the harness packages themselves (they are already in `bin/`). Without it, the Nix libraries each binary's interpreter and `RUNPATH` name, and every store path the staged glibc's `libc.so.6` and loader name. glibc loads `libgcc_s` at run time for unwinding and thread cancellation, looks only in the "system search path" stored in its loader, and no `RUNPATH` names it; at alpha.20 a binary without it failed only when it first needed it.
+
+What the image build checks. The last step runs `deploy/workspace/check-binaries-load.sh` with no network. A Nix glibc must have every store path its `libc.so.6` and loader name, and a `libgcc_s.so.1` in a directory the loader reports as its system search path (`ld.so --help`); one elsewhere in the store does not count. Every ELF file in `/usr/local/bin` is run with `--version` (10 seconds, no input, a throwaway home) and the build fails if it cannot be executed or its output says a library is missing. A binary that does not know `--version` passes if it loads. The script is bind-mounted, so it leaves nothing in the image.
+
+The attach script and `sessions.toml` start `systemscape` only if `systemscape --version` succeeds within 5 seconds, so a binary that cannot load falls back to `top` or `ps` and the tab stays open.
+
+Release step, once per release, on a host (CI does not build this image): stage a context and prove that a broken bundle fails the build. Each of these must fail at the load-check step, and the unmodified context must pass.
+
+```sh
+build() { docker build -f deploy/Dockerfile.workspace.harnesses -t ws-check /tmp/ws-ctx; }
+deploy/workspace-bundle.sh /tmp/ws-ctx -
+build                                                  # must pass
+rm -rf /tmp/ws-ctx/nix-store/*-glibc-*;  build         # must fail: a binary cannot be executed
+deploy/workspace-bundle.sh /tmp/ws-ctx -
+rm -rf /tmp/ws-ctx/nix-store/*-gcc-*-lib /tmp/ws-ctx/nix-store/*-gcc-*-libgcc
+build                                                  # must fail: no libgcc_s.so.1
+```
+
+Record the output with the host run. Then, in a workspace from the image: the System, Activity and Federation tabs stay open, and `agy mcp list` lists the projected servers (`~/.gemini/config/mcp_config.json`).
+
 ## Networks
 
 Five networks in the node project, each joining only the ends that need it. The tenant project has none: the runner and every job container run with `network_mode: none`.

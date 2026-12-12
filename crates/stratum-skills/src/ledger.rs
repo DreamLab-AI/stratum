@@ -40,8 +40,13 @@ pub(crate) enum Target {
     ClaudeSettings,
     /// `~/.codex/config.toml`: Codex servers and settings.
     CodexConfig,
-    /// `~/.gemini/settings.json`: Antigravity servers and settings.
+    /// `~/.gemini/settings.json`: Antigravity's settings. It carried the
+    /// MCP servers up to alpha.20; `agy` does not read them there (see
+    /// [`Target::AntigravityMcp`]), so the projector now only removes the
+    /// ones it wrote.
     GeminiSettings,
+    /// `~/.gemini/config/mcp_config.json`: `agy`'s MCP servers.
+    AntigravityMcp,
     /// `~/.config/opencode/opencode.json`: `OpenCode` servers and settings.
     OpenCodeConfig,
     /// `~/.claude/CLAUDE.md`: Claude Code's instructions.
@@ -52,11 +57,12 @@ pub(crate) enum Target {
 
 impl Target {
     /// Every target, in the order they are written.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::ClaudeJson,
         Self::McpJson,
         Self::ClaudeSettings,
         Self::GeminiSettings,
+        Self::AntigravityMcp,
         Self::OpenCodeConfig,
         Self::CodexConfig,
         Self::ClaudeMd,
@@ -71,15 +77,31 @@ impl Target {
             Self::ClaudeSettings => ".claude/settings.json",
             Self::CodexConfig => ".codex/config.toml",
             Self::GeminiSettings => ".gemini/settings.json",
+            Self::AntigravityMcp => ".gemini/config/mcp_config.json",
             Self::OpenCodeConfig => ".config/opencode/opencode.json",
             Self::ClaudeMd => ".claude/CLAUDE.md",
             Self::CodexMd => ".codex/AGENTS.md",
         }
     }
 
-    /// Does this file carry MCP servers?
+    /// Does this file carry MCP servers? `~/.gemini/settings.json` does not:
+    /// `agy` ignores `mcpServers` there.
     pub(crate) fn has_servers(self) -> bool {
-        !matches!(self, Self::ClaudeSettings | Self::ClaudeMd | Self::CodexMd)
+        !matches!(
+            self,
+            Self::ClaudeSettings | Self::GeminiSettings | Self::ClaudeMd | Self::CodexMd
+        )
+    }
+
+    /// Did the code that wrote the first ledger format put servers in this
+    /// file? That code wrote Antigravity's servers into `settings.json` and
+    /// knew no `mcp_config.json`.
+    fn wrote_servers_before_the_ledger(self) -> bool {
+        match self {
+            Self::GeminiSettings => true,
+            Self::AntigravityMcp => false,
+            other => other.has_servers(),
+        }
     }
 }
 
@@ -281,7 +303,10 @@ impl Ledger {
         if names.is_empty() {
             return Ok(ledger);
         }
-        for target in Target::ALL.into_iter().filter(|t| t.has_servers()) {
+        for target in Target::ALL
+            .into_iter()
+            .filter(|t| t.wrote_servers_before_the_ledger())
+        {
             let legacy_flat = if target == Target::OpenCodeConfig {
                 // `servers` is the table the new shape lives in, not a name.
                 names.iter().filter(|n| *n != "servers").cloned().collect()
@@ -406,6 +431,53 @@ mod tests {
                 "{t:?} did"
             );
         }
+        assert!(
+            l.entries(Target::AntigravityMcp).is_empty(),
+            "the first format's code never wrote agy's file, so it owns nothing there"
+        );
+    }
+
+    #[test]
+    fn p8_a_ledger_from_alpha20_without_the_new_target_reads() {
+        let text = r#"{
+  "schema": "stratum-ledger/1",
+  "files": {
+    ".gemini/settings.json": {"servers": {"skills": "skills"}},
+    ".claude.json": {"servers": {"skills": "skills"}}
+  }
+}"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ledger.json");
+        std::fs::write(&path, text).expect("write");
+        let l = Ledger::read(&path, &BTreeSet::new()).expect("an alpha.20 ledger reads");
+        assert_eq!(
+            l.entries(Target::GeminiSettings).servers.get("skills"),
+            Some(&"skills".to_owned())
+        );
+        assert!(l.entries(Target::AntigravityMcp).is_empty());
+        assert!(!l.entries(Target::AntigravityMcp).created);
+    }
+
+    #[test]
+    fn p8_only_agys_own_file_and_the_other_server_files_carry_servers() {
+        let with: Vec<Target> = Target::ALL
+            .into_iter()
+            .filter(|t| t.has_servers())
+            .collect();
+        assert_eq!(
+            with,
+            vec![
+                Target::ClaudeJson,
+                Target::McpJson,
+                Target::AntigravityMcp,
+                Target::OpenCodeConfig,
+                Target::CodexConfig,
+            ]
+        );
+        assert_eq!(
+            Target::AntigravityMcp.rel(),
+            ".gemini/config/mcp_config.json"
+        );
     }
 
     #[test]

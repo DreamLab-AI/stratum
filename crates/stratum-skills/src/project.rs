@@ -7,7 +7,9 @@
 //! - **MCP servers**, from the registry (`/etc/stratum/mcp.json`, treated as
 //!   the implicit feature `registry`, which has no requirements) and from the
 //!   features of the optional profile, into Claude Code (`~/.claude.json`),
-//!   Codex (`~/.codex/config.toml`), Antigravity (`~/.gemini/settings.json`),
+//!   Codex (`~/.codex/config.toml`), Antigravity (`agy` reads its servers
+//!   from `~/.gemini/config/mcp_config.json`, not from
+//!   `~/.gemini/settings.json`),
 //!   `OpenCode` (`~/.config/opencode/opencode.json`) and a plain
 //!   `~/.mcp.json`, each in that harness's own format. `${VAR}` is resolved
 //!   from the environment at projection time, because not every harness
@@ -635,6 +637,12 @@ fn apply_target(
     if target == Target::ClaudeSettings && !desired.has_profile_content() && old.is_empty() {
         return Ok(Vec::new());
     }
+    // Antigravity's settings carry no servers now: with no settings key to
+    // write and no server of ours left to remove, the file is not touched
+    // (and not created).
+    if target == Target::GeminiSettings && desired.settings.is_empty() && old.is_empty() {
+        return Ok(Vec::new());
+    }
     let path = home.join(target.rel());
     // Only a file that is not there is empty. One that is there and cannot
     // be read (not UTF-8, no permission, a directory) is the owner's, and
@@ -644,6 +652,13 @@ fn apply_target(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
+    if target == Target::GeminiSettings && !existed && desired.settings.is_empty() {
+        // The owner removed the file and there is nothing to put in it: drop
+        // the stale server record instead of recreating it as `{}`.
+        ledger.set(target, Entries::default());
+        saver.save(ledger)?;
+        return Ok(Vec::new());
+    }
     let mut edited: Edited = match target {
         Target::CodexConfig => edit_codex(&text, desired, &old)?,
         Target::ClaudeMd | Target::CodexMd => {

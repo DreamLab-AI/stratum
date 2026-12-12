@@ -12,8 +12,9 @@ This document specifies each default feature as it moves into Stratum.
 
 ## 1. Coding Harnesses Included by Default
 
-The workspace image (`deploy/Dockerfile.workspace`, assembled with pinned Nix
-closures via `deploy/workspace-bundle.sh`) ships the four primary coding
+The workspace image (`deploy/Dockerfile.workspace.harnesses`, assembled from
+the Nix runtime closures of the harnesses via `deploy/workspace-bundle.sh`, and
+checked at build time by `deploy/workspace/check-binaries-load.sh`) ships the four primary coding
 harnesses plus core CLI tooling:
 
 | Command | Package | Role |
@@ -119,7 +120,8 @@ owner-only directory inside the tenant's workspace slot:
 /workspace/.stratum-auth/   (mode 0700, owned by 65532:65532)
 ├── claude/                 -> symlinked from ~/.claude (+ ~/.claude.json)
 ├── codex/                  -> symlinked from ~/.codex
-├── gemini/                 -> symlinked from ~/.gemini (Antigravity CLI)
+├── gemini/                 -> symlinked from ~/.gemini (Antigravity CLI;
+│                              its MCP servers are in config/mcp_config.json)
 ├── opencode-config/        -> symlinked from ~/.config/opencode
 ├── opencode-data/          -> symlinked from ~/.local/share/opencode
 └── gh/                     -> symlinked from ~/.config/gh
