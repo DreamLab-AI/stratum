@@ -1426,6 +1426,21 @@ async fn pod(
             .peek_available(shared.clock.monotonic(), &signer, listener)
             .map_err(Refusal::rate_limited)?;
     }
+    // The hold's 503 is tested here as well (its 401s stay at decision 10,
+    // after the pause), before a token is taken and before the body is
+    // read: a request it refuses is then not charged to
+    // the member's signed-pod budget, so a client that waits out the hold
+    // is not answered 429 afterwards. Only an authenticated active member
+    // reaches this point (6 to 8), the refusal reads no body and reserves
+    // nothing, and the hold ends 65 s after the start. The test is repeated
+    // below against the clock read after the body.
+    start_guard(
+        shared,
+        access,
+        checked.created_at().as_secs(),
+        shared.clock.now().as_secs(),
+        GuardScope::HoldOnly,
+    )?;
     // 9. The body: its size from Content-Length, before anything is read
     // (over the directory's limit, or over the listener's or whole budget so
     // that it could never fit, is 413); then its reservation from the body
@@ -1490,55 +1505,13 @@ async fn pod(
     // minute, is refused; so is one that has left the signing window while
     // its body arrived; and the cache purges by this same clock.
     let now = shared.clock.now();
-    let start = shared.started_at.as_secs();
-    let created = checked.created_at().as_secs();
-    // A mutation is held to a tighter rule than a read. Dated more than the
-    // allowance ahead of this clock it is refused at all times, so that any
-    // event accepted before a restart was dated before (start + allowance);
-    // and a mutation dated before (start + allowance) is refused until that
-    // event could no longer be fresh, because the restart forgot whether it
-    // was spent.
-    let mutation = access != Access::Read;
-    let allowance = if mutation {
-        MUTATION_FUTURE_ALLOWANCE_SECS
-    } else {
-        0
-    };
-    if mutation && created > now.as_secs().saturating_add(MUTATION_FUTURE_ALLOWANCE_SECS) {
-        return Err(Stop::Refuse(Refusal::unauthorized(
-            "the client's clock is ahead of this gate's; set it right and sign again",
-            "clock_ahead",
-        )));
-    }
-    let floor = start.saturating_add(allowance);
-    // A mutation dated at the floor is inside the hold too: a gate that
-    // restarts in the same whole second as the one that accepted an event
-    // dated (second + allowance) has the same floor, and that event is still
-    // fresh. A read keeps the strict test, because its allowance is nil.
-    let hold_ends = floor.saturating_add(REPLAY_RETENTION_SECS);
-    let in_hold = if mutation {
-        created <= floor && now.as_secs() <= hold_ends
-    } else {
-        created < floor && now.as_secs() < hold_ends
-    };
-    if in_hold {
-        if mutation && created >= start {
-            // Correctly clocked, signed after this gate started: only the
-            // hold is in the way, so say when to try again.
-            let wait = floor.saturating_add(1).saturating_sub(now.as_secs()).max(1);
-            return Err(Stop::Refuse(
-                Refusal::unavailable(
-                    "this gate has just started; resend the request shortly",
-                    "start_hold",
-                )
-                .with_header("Retry-After", wait.to_string()),
-            ));
-        }
-        return Err(Stop::Refuse(Refusal::unauthorized(
-            "event is older than this gate's start",
-            "before_start",
-        )));
-    }
+    start_guard(
+        shared,
+        access,
+        checked.created_at().as_secs(),
+        now.as_secs(),
+        GuardScope::Full,
+    )?;
     match shared
         .replay
         .reserve(checked.event_id(), checked.created_at(), now)
@@ -1676,6 +1649,84 @@ fn is_pod_relayed_field(name: &str) -> bool {
     POD_RELAYED_FIELDS
         .iter()
         .any(|keep| name.eq_ignore_ascii_case(keep))
+}
+
+/// Which refusals [`start_guard`] may return.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardScope {
+    /// Only the 503 `start_hold`, tested early.
+    HoldOnly,
+    /// Every refusal, tested at decision 10.
+    Full,
+}
+
+/// The start guard for a signed pod request dated `created`, at the gate's
+/// clock `now` (whole seconds).
+///
+/// A mutation is held to a tighter rule than a read. Dated more than the
+/// allowance ahead of this clock it is refused at all times (401
+/// `clock_ahead`), so that any event accepted before a restart was dated
+/// before (start + allowance); and a mutation dated before (start +
+/// allowance) is refused until that event could no longer be fresh, because
+/// the restart forgot whether it was spent: 503 `start_hold` with
+/// `Retry-After` for one signed after the gate started, 401 `before_start`
+/// for an older one. A mutation dated at the floor is inside the hold too: a
+/// gate that restarts in the same whole second as the one that accepted an
+/// event dated (second + allowance) has the same floor, and that event is
+/// still fresh. A read keeps the strict test, because its allowance is nil.
+///
+/// With [`GuardScope::HoldOnly`] only the 503 is returned and every other
+/// outcome is `Ok`: the early test before a rate token is taken.
+fn start_guard(
+    shared: &Shared,
+    access: Access,
+    created: u64,
+    now: u64,
+    scope: GuardScope,
+) -> Result<(), Stop> {
+    let hold_only = scope == GuardScope::HoldOnly;
+    let start = shared.started_at.as_secs();
+    let mutation = access != Access::Read;
+    let allowance = if mutation {
+        MUTATION_FUTURE_ALLOWANCE_SECS
+    } else {
+        0
+    };
+    if !hold_only && mutation && created > now.saturating_add(MUTATION_FUTURE_ALLOWANCE_SECS) {
+        return Err(Stop::Refuse(Refusal::unauthorized(
+            "the client's clock is ahead of this gate's; set it right and sign again",
+            "clock_ahead",
+        )));
+    }
+    let floor = start.saturating_add(allowance);
+    let hold_ends = floor.saturating_add(REPLAY_RETENTION_SECS);
+    let in_hold = if mutation {
+        created <= floor && now <= hold_ends
+    } else {
+        created < floor && now < hold_ends
+    };
+    if !in_hold {
+        return Ok(());
+    }
+    if mutation && created >= start {
+        // Correctly clocked, signed after this gate started: only the hold
+        // is in the way, so say when to try again.
+        let wait = floor.saturating_add(1).saturating_sub(now).max(1);
+        return Err(Stop::Refuse(
+            Refusal::unavailable(
+                "this gate has just started; resend the request shortly",
+                "start_hold",
+            )
+            .with_header("Retry-After", wait.to_string()),
+        ));
+    }
+    if hold_only {
+        return Ok(());
+    }
+    Err(Stop::Refuse(Refusal::unauthorized(
+        "event is older than this gate's start",
+        "before_start",
+    )))
 }
 
 /// Confines an answer from a pod before it is relayed: a member's file

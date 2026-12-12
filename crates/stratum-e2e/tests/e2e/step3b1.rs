@@ -971,12 +971,23 @@ fn e3b_9_step3a_gate_as_built_refuses_app_key_not_member_and_keeps_serving_membe
     );
     eventually(
         "current gate admits the owner",
-        Duration::from_secs(15),
+        Duration::from_secs(90),
         || {
             let resp = http::exchange(
                 member,
                 &signed_by(&owner, "PUT", &item, Some((b"hello notes", "text/plain"))),
             );
+            if resp.status == 503 {
+                // The gate has only just started and holds pod writes for
+                // its first minute: wait as a client should (the answer's
+                // `Retry-After`, bounded), then sign afresh.
+                let wait = resp
+                    .header("retry-after")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 10);
+                std::thread::sleep(Duration::from_secs(wait));
+            }
             (200..300).contains(&resp.status).then_some(())
         },
     );

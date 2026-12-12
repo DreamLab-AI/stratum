@@ -341,11 +341,21 @@ async fn gate_at(
     a: &NostrSecretKey,
     at: u64,
 ) -> (GateHandle, ManualClock, std::net::SocketAddr, Controller) {
+    gate_at_with(tmp, a, at, |o| o).await
+}
+
+/// [`gate_at`] with the options changed first.
+async fn gate_at_with(
+    tmp: &std::path::Path,
+    a: &NostrSecretKey,
+    at: u64,
+    change: impl FnOnce(stratum_gate::GateOptions) -> stratum_gate::GateOptions,
+) -> (GateHandle, ManualClock, std::net::SocketAddr, Controller) {
     let upstream = Upstream::start().await;
     let controller = Controller::start(tmp, Dir::new(vec![(pk(a), "active")]));
     let clock = ManualClock::new(at);
     let log = LogCapture::default();
-    let gate = stratum_gate::start(options(&upstream, tmp, &clock, &log))
+    let gate = stratum_gate::start(change(options(&upstream, tmp, &clock, &log)))
         .await
         .expect("start");
     let addr = gate.local_addr();
@@ -442,6 +452,45 @@ async fn a_write_in_the_start_hold_is_told_to_retry_and_a_stale_one_is_refused()
     assert_eq!(send(addr, &put(6, T0 + 6)).await.status, 503, "T0 + 66");
     clock.set(T0 + 67);
     assert_eq!(send(addr, &put(7, T0 + 7)).await.status, 201, "T0 + 67");
+    gate.shutdown().await;
+}
+
+/// A write the start hold refuses is not charged to the member's signed-pod
+/// rate budget: a client that honours `Retry-After` is not then answered 429
+/// for the tokens its refused attempts would have spent. The hold is tested
+/// after authentication and membership and before any token is taken; what
+/// bounds the 503 path is that only an authenticated active member reaches
+/// it, it reads no body, reserves no replay entry and lasts at most 65 s.
+#[tokio::test]
+async fn a_write_refused_by_the_start_hold_costs_no_rate_token() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let a = key(1);
+    let three = stratum_gate::PodRateLimits {
+        per_principal_rate: 1,
+        per_principal_burst: 3,
+        app_keys_rate: 1,
+        app_keys_burst: 3,
+        node_rate: 1,
+        node_burst: 3,
+    };
+    let (gate, clock, addr, _controller) = gate_at_with(tmp.path(), &a, T0 + 1, |o| {
+        o.with_pod_rate_limits(Some(three))
+    })
+    .await;
+    let target = format!("/pods/{}/x", pk(&a));
+    for n in 0..8u32 {
+        let t = format!("{target}{n}");
+        let raw = put_req(&t, &sign(&a, "PUT", &t, Some(b"x"), T0 + 1), b"x");
+        assert_eq!(send(addr, &raw).await.status, 503, "held attempt {n}");
+    }
+    clock.set(T0 + 67);
+    let t = format!("{target}after");
+    let raw = put_req(&t, &sign(&a, "PUT", &t, Some(b"x"), T0 + 67), b"x");
+    assert_eq!(
+        send(addr, &raw).await.status,
+        201,
+        "the burst is whole after the hold"
+    );
     gate.shutdown().await;
 }
 
