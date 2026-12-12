@@ -155,7 +155,14 @@ define_stubs() {
     # The tenant user's commands: logged, then run as the test's own user.
     # The absolute tool paths the script names are run by base name (the host
     # running the tests may not have them at those paths).
-    as_tenant() { local c=$1; shift; printf 'as_tenant %s %s\n' "$c" "$*" >>"$LOG"; command "${c##*/}" "$@"; }
+    as_tenant() {
+        local c=$1 a argv=()
+        shift
+        printf 'as_tenant %s %s\n' "$c" "$*" >>"$LOG"
+        # An absolute tool path (also one nested after `timeout N`) that is missing here is run by base name.
+        for a in "$@"; do if [[ $a == /usr/bin/* || $a == /bin/* ]] && [[ ! -x $a ]]; then argv+=("${a##*/}"); else argv+=("$a"); fi; done
+        command "${c##*/}" "${argv[@]}"
+    }
 }
 
 OUT='' RC=0
@@ -666,7 +673,7 @@ mkdir -p -- "$CASE/home/tenant/bin"
 printf 'payload\n' >"$CASE/src"
 cp -- "$CASE/src" "$CASE/home/tenant/bin/tool"
 host_eval 'load_tenant; DRY_RUN=0; stop() { printf "stopped: %s\n" "$*"; exit 1; }; install_tenant_file "$CASE/src" tool'
-expect "installed_tenant_file_is_hashed_as_the_tenant" "$(rc_is 0)" "$(log_has "as_tenant /usr/bin/sha256sum -- $CASE/home/tenant/bin/tool")"
+expect "installed_tenant_file_is_hashed_as_the_tenant" "$(rc_is 0)" "$(log_has "as_tenant /usr/bin/timeout 60 /usr/bin/sha256sum -- $CASE/home/tenant/bin/tool")"
 printf 'other\n' >"$CASE/home/tenant/bin/tool"
 host_eval 'load_tenant; DRY_RUN=0; stop() { printf "stopped: %s\n" "$*"; exit 1; }; install_tenant_file "$CASE/src" tool'
 expect "a_differing_tenant_file_is_refused" "$(rc_is 1)" "$(has 'exists and differs; refusing to overwrite it')"
@@ -680,8 +687,11 @@ host_eval 'load_tenant
 expect "tenant_files_are_read_bounded_and_as_the_tenant" "$(rc_is 0)" "$(t eq "$OUT" 4096)" \
     "$(log_has "as_tenant /usr/bin/timeout 10 /usr/bin/head -c 4096 -- $CASE/home/tenant/big")"
 
-# No root-side install -d, chown or cat under the tenant or node home may come back.
-leaks=$(grep -nE '^[^#]*(install -d|chown|chmod|mkdir)[^|;]*\$\{?(TH|NH)\b' "$SCRIPT" | grep -vE 'as_tenant|as_node' || true)
+# No root-side write or read under the tenant or node home may come back: any
+# mutating or reading verb, or a redirect, naming $TH or $NH must go through
+# as_tenant or as_node (tests with [[ ]] and stat open nothing and are not matched).
+leaks=$(grep -nE '^[^#]*\b(install -d|chown|chmod|mkdir|cp|ln|mv|touch|tee|rm|rmdir|sha256sum|head|tail|cat|dd)\b[^|;]*\$\{?(TH|NH)\b' "$SCRIPT" | grep -vE 'as_tenant|as_node' || true)
+leaks+=$(grep -nE '^[^#]*>>?[^|;&]*\$\{?(TH|NH)\b' "$SCRIPT" | grep -vE 'as_tenant|as_node|>&2|>/dev/null' || true)
 leaks+=$(grep -nE '^[^#]*\$\(cat -- [^)]*\$\{?(TH|NH)\b' "$SCRIPT" || true)
 if [[ -z $leaks ]]; then pass "no_root_write_or_read_under_a_daemon_user_home"; else fail "no_root_write_or_read_under_a_daemon_user_home" "$leaks"; fi
 

@@ -852,6 +852,14 @@ nologin_shell() { command -v nologin 2>/dev/null || printf '/usr/sbin/nologin'; 
 # Makes the egress account when it is missing; an existing one is used as it is
 # (never uid 0). Its state directory is chowned by systemd at the next start, so
 # an install that ran as `nobody` is moved over by the restart below.
+EGRESS_GROUP_ARGS=()
+# Sets EGRESS_GROUP_ARGS: a group that already carries the account's name is
+# reused (useradd --user-group refuses to make a second one), otherwise made.
+egress_group_args() {
+    if getent group "$EGRESS_USER" >/dev/null 2>&1; then EGRESS_GROUP_ARGS=(-g "$EGRESS_USER")
+    else EGRESS_GROUP_ARGS=(--user-group); fi
+}
+
 ensure_egress_user() {
     local entry uid
     if entry=$(getent passwd "$EGRESS_USER" 2>/dev/null); then
@@ -860,14 +868,15 @@ ensure_egress_user() {
         return 0
     fi
     command -v useradd >/dev/null 2>&1 || die "useradd not found; create the system user $EGRESS_USER and run egress install again"
-    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$(nologin_shell)" -- "$EGRESS_USER" ||
-        die "cannot create the user $EGRESS_USER"
+    egress_group_args
+    useradd --system "${EGRESS_GROUP_ARGS[@]}" --no-create-home --home-dir /nonexistent --shell "$(nologin_shell)" -- "$EGRESS_USER" ||
+        die "cannot create the user $EGRESS_USER (useradd failed; if a conflicting account or group exists, remove or rename it, or create the system user by hand)"
     printf 'created the system user %s\n' "$EGRESS_USER"
 }
 
 # egress install|check [--dry-run] for the selected instance.
 do_egress() { # SUBCOMMAND [--dry-run]
-    local sub=${1:-} dry=0 inst rel src dest unit want have fails=0 tmp
+    local sub=${1:-} dry=0 inst rel src dest unit want have fails=0 tmp pid run_user
     [[ -n $sub ]] || die "egress needs install or check"
     shift
     for a in "$@"; do
@@ -897,7 +906,15 @@ do_egress() { # SUBCOMMAND [--dry-run]
         if command -v systemctl >/dev/null 2>&1; then
             if systemctl is-enabled --quiet "$unit" 2>/dev/null; then printf 'PASS  egress service: %s is enabled\n' "$unit"
             else printf 'FAIL  egress service: %s is not enabled\n' "$unit"; fails=$((fails + 1)); fi
-            if systemctl is-active --quiet "$unit" 2>/dev/null; then printf 'PASS  egress service: %s is running\n' "$unit"
+            if systemctl is-active --quiet "$unit" 2>/dev/null; then
+                printf 'PASS  egress service: %s is running\n' "$unit"
+                # The unit on disk can be right while the process still runs the old one
+                # (copied by hand and reloaded, never restarted): ask the process itself.
+                pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null) || pid=
+                run_user=''
+                if [[ $pid =~ ^[0-9]+$ && $pid -gt 0 ]]; then run_user=$(stat -c %U -- "/proc/$pid" 2>/dev/null) || run_user=''; fi
+                if [[ $run_user == "$EGRESS_USER" ]]; then printf 'PASS  egress process: %s runs as %s\n' "$unit" "$EGRESS_USER"
+                else printf 'FAIL  egress process: %s runs as %s, not %s (egress install restarts it)\n' "$unit" "${run_user:-an unknown user}" "$EGRESS_USER"; fails=$((fails + 1)); fi
             else printf 'FAIL  egress service: %s is not running\n' "$unit"; fails=$((fails + 1)); fi
         else
             printf 'FAIL  egress service: systemctl not found\n'; fails=$((fails + 1))
@@ -927,7 +944,10 @@ do_egress() { # SUBCOMMAND [--dry-run]
     if [[ $dry == 1 ]]; then
         printf 'DRY RUN: nothing will be changed.\n'
         if getent passwd "$EGRESS_USER" >/dev/null 2>&1; then printf 'egress user %s exists\n' "$EGRESS_USER"
-        else printf 'would run: useradd --system --user-group --no-create-home --home-dir /nonexistent --shell %s -- %s\n' "$(nologin_shell)" "$EGRESS_USER"; fi
+        else
+            egress_group_args
+            printf 'would run: useradd --system %s --no-create-home --home-dir /nonexistent --shell %s -- %s\n' "${EGRESS_GROUP_ARGS[*]}" "$(nologin_shell)" "$EGRESS_USER"
+        fi
         printf 'would install %s as %s\n' "$src" "$dest"
         printf 'would run: systemctl daemon-reload\n'
         printf 'would run: systemctl enable --now %s\n' "$unit"

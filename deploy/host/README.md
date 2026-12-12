@@ -592,8 +592,11 @@ file's `STRATUM_WORKSPACE_EGRESS_SOCKET` must be that path.
   `--dry-run` prints what it would do.
 - `stratum-instance <instance> egress check` prints `PASS` or `FAIL` for the
   socket path, the installed unit (same content as the release's), the
-  `stratum-egress` user, and that the service is enabled and running, and exits
-  1 on any `FAIL`.
+  `stratum-egress` user, that the service is enabled and running, and that the
+  running process belongs to that user (a unit copied by hand and reloaded
+  without a restart still runs as the old account), and exits 1 on any `FAIL`.
+  If a group named `stratum-egress` already exists without the user, `egress
+  install` makes the user in that group (`useradd -g`).
 
 The unit runs as the fixed system user `stratum-egress`, not as the shared
 `nobody` account and not as a `DynamicUser`: a dynamic user's state directory
@@ -740,8 +743,8 @@ The tenant daemon user owns its home, and after a container escape it is not
 trusted. `prepare` therefore makes `~/bin` with `mkdir` run as that user (a root
 `install -d` follows a final symlink and gives its target to the tenant user),
 and hashes or reads any file in that home (`~/bin/*`, the cgroup-slice drop-in)
-through the tenant user, with absolute tool paths and, for text, a 4 KiB read
-under a 10 s timeout. A swapped FIFO or a symlink to an endless file then
+through the tenant user, with absolute tool paths, a 60 s timeout on a hash and,
+for text, a 4 KiB read under a 10 s timeout. A swapped FIFO or a symlink to an endless file then
 stalls or fills a process of the tenant's own, not the operator's root shell.
 Undo already removed these paths as the tenant user.
 

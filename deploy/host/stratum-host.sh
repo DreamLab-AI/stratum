@@ -648,7 +648,11 @@ sha_of() { sha256sum -- "$1" | awk '{print $1}'; }
 # never as root: the tenant user can swap a path for a FIFO or a symlink to an
 # endless file between a check and the read, and root must not follow it.
 # Absolute tool paths, because as_user puts the tenant's own bin first on PATH.
-tenant_sha_of() { as_tenant /usr/bin/sha256sum -- "$1" | awk '{print $1}'; }
+# Only the calls whose answer gates a root decision (the hash compare, the text
+# compare, the rootful-socket test) need that. The other as_tenant calls (env,
+# systemctl --user, sh -c, ln, rm, rmdir) act as the tenant on the tenant's own
+# state, so a shadowing binary there gains nothing: leave them as they are.
+tenant_sha_of() { as_tenant /usr/bin/timeout 60 /usr/bin/sha256sum -- "$1" | awk '{print $1}'; }
 # At most 4 KiB of a tenant-owned file, within 10 s; the caller compares it with fixed text.
 tenant_read_text() { as_tenant /usr/bin/timeout 10 /usr/bin/head -c 4096 -- "$1"; }
 

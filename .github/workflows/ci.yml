@@ -87,7 +87,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: shellcheck --version
       # Every shell script under deploy/, found by its shebang, so a new one is covered without an edit here.
-      - run: grep -rlE '^#!.*(ba)?sh' deploy | sort | xargs shellcheck -S warning
+      - run: grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' deploy | sort | xargs shellcheck -S warning
       - run: docker compose version
       - run: STRATUM_INSTANCE_TEST_COMPOSE=1 deploy/host/tests/stratum-instance-test.sh
       - run: deploy/host/tests/stratum-host-test.sh

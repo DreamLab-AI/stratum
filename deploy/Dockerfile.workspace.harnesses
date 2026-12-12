@@ -14,8 +14,10 @@
 # bundle staged under src/ (`-` as the second argument): cargo-auditable, the
 # deployment lock and the pinned cargo-auditable checksum, as deploy/Dockerfile
 # builds it. A path in that argument stages a prebuilt binary instead, which
-# wins over the built one. The stage needs the network (crates.io); the final
-# stage does not.
+# wins over the built one. The stage needs the network (crates.io) even when a
+# prebuilt binary is staged, because the ADD of the cargo-auditable archive
+# always runs. The image as a whole never built offline: the final stage runs
+# apt-get update. Only the binary-load check below runs with no network.
 #
 # The last build step runs deploy/workspace/check-binaries-load.sh, with no
 # network: every ELF binary in /usr/local/bin must load and run `--version`,

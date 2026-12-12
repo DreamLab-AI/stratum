@@ -55,6 +55,7 @@ chmod 0755 "$REL/deploy/host/stratum-host.sh"
 
 cat >"$STUBS/getent" <<EOF
 #!/bin/bash
+if [[ \$1 == group ]]; then [[ -e $T/egress-group ]] || exit 2; echo "stratum-egress:x:993:"; exit 0; fi
 case "\$2" in
     stratum-node) echo "stratum-node:x:991:991::$T/home/node:/bin/bash" ;;
     stratum-jobs) echo "stratum-jobs:x:992:992::$T/home/jobs:/bin/bash" ;;
@@ -98,6 +99,7 @@ printf 'systemctl %s\n' "$*" >>"$STRATUM_TEST_SYSTEMCTL"
 case $1 in
     is-enabled) [[ ${STRATUM_TEST_NOT_ENABLED:-0} != 1 ]] ;;
     is-active) [[ ${STRATUM_TEST_NOT_ACTIVE:-0} != 1 ]] ;;
+    show) echo "${STRATUM_TEST_MAINPID:-4242}" ;;
     *) exit 0 ;;
 esac
 EOF
@@ -107,7 +109,13 @@ cat >"$STUBS/useradd" <<'EOF'
 printf 'useradd %s\n' "$*" >>"$STRATUM_TEST_USERADD"
 : >"$STRATUM_TEST_EGRESS_USER_FILE"
 EOF
-chmod 0755 "$STUBS/useradd" "$STUBS/getent" "$STUBS/runuser" "$STUBS/ip" "$STUBS/systemctl"
+# `stat` stand-in: /proc/<pid> reports $STRATUM_TEST_PROC_USER as the owner; anything else is the real stat.
+cat >"$STUBS/stat" <<EOF
+#!/bin/bash
+if [[ \${!#} == /proc/* ]]; then echo "\${STRATUM_TEST_PROC_USER:-stratum-egress}"; exit 0; fi
+exec $(command -v stat) "\$@"
+EOF
+chmod 0755 "$STUBS/stat" "$STUBS/useradd" "$STUBS/getent" "$STUBS/runuser" "$STUBS/ip" "$STUBS/systemctl"
 
 export PATH="$STUBS:$PATH"
 export STRATUM_INSTANCE_DIR=$INST
@@ -178,8 +186,8 @@ write_forum() {
 reset() {
     rm -f -- "$INST"/* "$LOG" "$STRATUM_TEST_IPLOG" "$STRATUM_TEST_SYSTEMCTL" "$STRATUM_UNIT_DIR"/*
     : >"$LOG"; : >"$STRATUM_TEST_IPLOG"; : >"$STRATUM_TEST_SYSTEMCTL"; : >"$STRATUM_TEST_USERADD"
-    rm -f -- "$STRATUM_TEST_EGRESS_USER_FILE"
-    unset STRATUM_TEST_EGRESS_UID STRATUM_TEST_IP_FAIL STRATUM_TEST_NOT_ENABLED STRATUM_TEST_NOT_ACTIVE
+    rm -f -- "$STRATUM_TEST_EGRESS_USER_FILE" "$T/egress-group"
+    unset STRATUM_TEST_PROC_USER STRATUM_TEST_EGRESS_UID STRATUM_TEST_IP_FAIL STRATUM_TEST_NOT_ENABLED STRATUM_TEST_NOT_ACTIVE
     write_ip
     write_unified
     write_forum
@@ -769,6 +777,25 @@ rm -f -- "$STRATUM_TEST_EGRESS_USER_FILE"
 run_wrapper forum egress check
 if expect_rc "egress check, user missing" 1 && [[ $OUT == *"FAIL  egress user: stratum-egress does not exist"* ]]; then pass "egress check fails when the stratum-egress account is missing"
 else fail "egress check fails when the stratum-egress account is missing" "out: $OUT"; fi
+
+# The process: a running proxy that still has the old account fails the check
+# even when the unit file on disk is the release's.
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"
+run_wrapper forum egress install
+STRATUM_TEST_PROC_USER=nobody run_wrapper forum egress check
+if expect_rc "egress check, process runs as nobody" 1 && [[ $OUT == *"FAIL  egress process: stratum-egress-proxy@forum runs as nobody, not stratum-egress"* ]]; then
+    pass "egress check fails when the running proxy is not the stratum-egress user"
+else fail "egress check fails when the running proxy is not the stratum-egress user" "out: $OUT"; fi
+
+# A group named stratum-egress without the account: it is reused, not duplicated.
+reset; set_key "$INST/forum.env" STRATUM_WORKSPACE_EGRESS_SOCKET "$EGRESS_SOCK"; : >"$T/egress-group"
+run_wrapper forum egress install --dry-run
+dry_ok=0; [[ $OUT == *"would run: useradd --system -g stratum-egress --no-create-home"* ]] && dry_ok=1
+run_wrapper forum egress install
+if expect_rc "egress install, group exists" 0 && ((dry_ok)) && grep -q -- '^useradd --system -g stratum-egress --no-create-home' "$STRATUM_TEST_USERADD" && ! grep -q -- '--user-group' "$STRATUM_TEST_USERADD"; then
+    pass "egress install reuses an existing stratum-egress group instead of --user-group"
+else fail "egress install reuses an existing stratum-egress group instead of --user-group" "out: $OUT" "err: $ERR" "useradd: $(cat "$STRATUM_TEST_USERADD")"; fi
+rm -f -- "$T/egress-group"
 
 # The unit itself: a fixed user (a dynamic user's state directory is under the
 # root-only /var/lib/private), the socket where the template says, and the
