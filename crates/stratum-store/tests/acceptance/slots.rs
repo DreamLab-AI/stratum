@@ -329,6 +329,10 @@ impl Node {
     }
 
     /// The administrator's release of `owner`'s slot.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "a replay where rows are expected is a failure of the test, not an outcome"
+    )]
     fn release(
         &mut self,
         owner: DidNostr,

@@ -103,6 +103,17 @@ impl SecretRecord {
     }
 }
 
+/// What a secret request asks of the store; see
+/// [`Store::precheck_secret_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SecretChange {
+    /// `POST …/secret`: the value is set or replaced.
+    Set,
+    /// `POST …/secret-delete`: the value is removed.
+    Delete,
+}
+
 const SECRET_COLUMNS: &str = "installation_id, name, state, event_id, set_at, updated_at";
 
 fn read_secret(row: &rusqlite::Row<'_>) -> Result<SecretRecord, DatabaseError> {
@@ -281,8 +292,8 @@ impl Store {
     /// authoritative; this only keeps a request that cannot be recorded from
     /// changing the signer first.
     ///
-    /// `set` is `true` for a set and `false` for a delete. Returns the stored
-    /// response of a finished operation, or `None` to go on.
+    /// `change` says whether the request is a set or a delete. Returns the
+    /// stored response of a finished operation, or `None` to go on.
     ///
     /// # Errors
     ///
@@ -297,15 +308,14 @@ impl Store {
         mutation: &Mutation,
         id: &str,
         name: &str,
-        set: bool,
+        change: SecretChange,
     ) -> Result<Option<StoredResponse>, InstallationError> {
         if !is_valid_secret_name(name) {
             return Err(InstallationError::InvalidId);
         }
-        let act = if set {
-            action::SECRET_SET
-        } else {
-            action::SECRET_DELETED
+        let act = match change {
+            SecretChange::Set => action::SECRET_SET,
+            SecretChange::Delete => action::SECRET_DELETED,
         };
         let bound = bound_installation(mutation, id);
         if let Some(stored) = mutation::peek(&self.conn, &bound, act)? {

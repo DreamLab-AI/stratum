@@ -179,12 +179,13 @@ fn e3b_22_a_restart_stops_a_removed_members_workspace_worker() {
     let a = tenant_a().public();
     let (generation, _) = removed(&work.node, &tenant_a());
     // The worker appears after the removal's own enforcement ran, as one
-    // whose stop never took effect.
+    // whose stop never took effect; stops keep failing, so that no retry of
+    // the live work removes it before the restart.
     work.runner.fail_owner_stops();
     work.runner.insert_workspace(a, generation, "slot0");
-    work.runner.allow_owner_stops();
 
     let (node, runner, _pod, _volume) = crate::slots::restarted_with_the_runner_down(work);
+    runner.allow_owner_stops();
     runner.come_up();
     wait_for("the removed member's worker to be stopped", || {
         runner.workspaces().is_empty()

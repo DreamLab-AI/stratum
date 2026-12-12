@@ -165,7 +165,7 @@ mod tests {
         );
         assert!(usage_row(report("a-b.c0.example", 8443, "")).is_some());
         // A canonical LAN IP literal, IPv6 included, is a destination.
-        for literal in ["192.168.10.7", "fd12:3456::7", "fc00::1"] {
+        for literal in ["10.1.2.3", "fd12:3456::7", "fc00::1"] {
             assert!(
                 usage_row(report(literal, 8080, "")).is_some(),
                 "{literal}: its usage counts toward the day"

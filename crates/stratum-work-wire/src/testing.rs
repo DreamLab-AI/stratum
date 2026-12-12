@@ -641,7 +641,7 @@ fn serve_one(mut stream: UnixStream, state: &Mutex<RunnerState>) {
             state,
             RunnerCall::Other {
                 method: request.method.clone(),
-                target: request.target.clone(),
+                target: request.target,
             },
         );
         hold_pty_stream(&mut stream, state);

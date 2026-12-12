@@ -444,6 +444,14 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
 }
 
 fn map_ensure_error(err: &ClientError) -> ApiError {
+    // The daemon did not apply the worker's resource limits (it has no
+    // cgroup delegation, say): retrying cannot help, the operator must act.
+    if err.code() == Some("workspace_unavailable") && err.field() == Some("limits") {
+        return workspace_unavailable(format!(
+            "the node's container daemon did not apply the workspace's resource limits; \
+             {ASK_THE_OPERATOR}"
+        ));
+    }
     if err.code() == Some("mount_source_missing") {
         if let Some(missing) = MissingSlotDir::from_field(err.field()) {
             return workspace_unavailable(missing.message());
@@ -1002,6 +1010,22 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    /// A daemon that did not apply the worker's limits is the operator's to
+    /// fix: the member is told so, not to try again.
+    #[test]
+    fn a_workspace_whose_limits_were_not_applied_is_named_to_the_member() {
+        let refused = stratum_work_wire::runner::ClientError::Refused {
+            status: 409,
+            code: "workspace_unavailable".to_owned(),
+            message: String::new(),
+            field: Some("limits".to_owned()),
+        };
+        let text = format!("{:?}", map_ensure_error(&refused));
+        assert!(text.contains("workspace_unavailable"), "{text}");
+        assert!(text.contains("resource limits"), "{text}");
+        assert!(text.contains(stratum_node_core::ASK_THE_OPERATOR), "{text}");
     }
 
     fn test_did(byte: u8) -> DidNostr {

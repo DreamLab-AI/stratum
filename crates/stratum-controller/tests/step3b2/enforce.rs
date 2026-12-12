@@ -424,18 +424,11 @@ fn e3b_22_a_failed_owner_stop_is_retried_and_never_proven_while_a_workspace_work
         "a stop that failed proves nothing: {view}"
     );
     assert!(
-        work.runner
-            .calls()
-            .iter()
-            .any(|call| *call == RunnerCall::StopOwner(a)),
+        work.runner.calls().contains(&RunnerCall::StopOwner(a)),
         "the stop was tried"
     );
     assert!(
-        !work
-            .runner
-            .calls()
-            .iter()
-            .any(|call| *call == RunnerCall::List(Some(a))),
+        !work.runner.calls().contains(&RunnerCall::List(Some(a))),
         "no list followed a failed stop"
     );
     assert_eq!(work.runner.workspaces().len(), 1, "the worker still runs");

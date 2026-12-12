@@ -5,7 +5,7 @@
 use stratum_node_core::UnixTime;
 use stratum_store::{
     action, Actor, AppendAuditError, AuditDetail, HeldSecret, InstallationError,
-    InvalidActionError, JobCreate, JobError, JobState, NewJob, Outcome, ResultKind,
+    InvalidActionError, JobCreate, JobError, JobState, NewJob, Outcome, ResultKind, SecretChange,
     SecretRecordState, SecretReleaseError,
 };
 
@@ -222,36 +222,43 @@ fn sj63_a_set_is_refused_for_a_suspended_owner_and_a_withdrawn_installation() {
 fn sj63_the_precheck_finds_replays_conflicts_and_refusals_before_the_signer_and_writes_nothing() {
     let mut world = world();
     let id = hex_id(INSTALLATION);
-    let check = |world: &mut World, operation: &str, body: &str, set: bool, time: u64| {
-        let mutation = world.mutation(did(OWNER), operation, body, at(time));
-        world
-            .store
-            .precheck_secret_change(&mutation, &id, "api_token", set)
-    };
+    let check =
+        |world: &mut World, operation: &str, body: &str, change: SecretChange, time: u64| {
+            let mutation = world.mutation(did(OWNER), operation, body, at(time));
+            world
+                .store
+                .precheck_secret_change(&mutation, &id, "api_token", change)
+        };
 
     // A fresh request goes on.
     let before = snapshot(world.store.path());
-    assert_eq!(check(&mut world, "d-1", "d-1", false, 100), Ok(None));
+    assert_eq!(
+        check(&mut world, "d-1", "d-1", SecretChange::Delete, 100),
+        Ok(None)
+    );
     assert_unchanged(&world, &before, "a precheck that goes on");
 
     // A finished delete, sent again with a new signing: its stored answer.
     delete(&mut world, "d-1", "api_token", at(110)).expect("delete");
     assert!(
-        matches!(check(&mut world, "d-1", "d-1", false, 120), Ok(Some(_))),
+        matches!(
+            check(&mut world, "d-1", "d-1", SecretChange::Delete, 120),
+            Ok(Some(_))
+        ),
         "a finished operation answers from the store"
     );
     // The same operation ID with another body, or for the other action, is
     // a conflict: the signer is not to be touched for it.
     assert!(
         matches!(
-            check(&mut world, "d-1", "another body", false, 130),
+            check(&mut world, "d-1", "another body", SecretChange::Delete, 130),
             Err(InstallationError::OperationConflict(_))
         ),
         "another body"
     );
     assert!(
         matches!(
-            check(&mut world, "d-1", "d-1", true, 140),
+            check(&mut world, "d-1", "d-1", SecretChange::Set, 140),
             Err(InstallationError::OperationConflict(_))
         ),
         "another action"
@@ -265,7 +272,7 @@ fn sj63_the_precheck_finds_replays_conflicts_and_refusals_before_the_signer_and_
         .expect("withdraw");
     assert!(
         matches!(
-            check(&mut world, "d-2", "d-2", true, 160),
+            check(&mut world, "d-2", "d-2", SecretChange::Set, 160),
             Err(InstallationError::InvalidTransition { .. })
         ),
         "a withdrawn installation"
@@ -273,7 +280,7 @@ fn sj63_the_precheck_finds_replays_conflicts_and_refusals_before_the_signer_and_
     let mut world = self::world();
     suspend(&mut world, did(OWNER), "sus-1", at(100));
     assert_eq!(
-        check(&mut world, "d-3", "d-3", true, 110),
+        check(&mut world, "d-3", "d-3", SecretChange::Set, 110),
         Err(InstallationError::MemberNotActive),
         "a suspended owner"
     );

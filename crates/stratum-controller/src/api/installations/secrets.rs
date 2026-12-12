@@ -34,7 +34,7 @@ use stratum_node_core::{
 };
 use stratum_signer::client::ClientError;
 use stratum_signer::wire::{codes as signer_codes, SetSecretWire};
-use stratum_store::{Mutation, SecretRecord, SecretRecordState, StoredResponse};
+use stratum_store::{Mutation, SecretChange, SecretRecord, SecretRecordState, StoredResponse};
 
 use super::{
     authenticate_read, check_node, from_stored, installation_in_path, json, manifest_of, owned,
@@ -139,11 +139,11 @@ fn precheck(
     mutation: &Mutation,
     id: &str,
     name: &str,
-    set: bool,
+    change: SecretChange,
 ) -> Result<Option<StoredResponse>, Refusal> {
     app.core()
         .store
-        .precheck_secret_change(mutation, id, name, set)
+        .precheck_secret_change(mutation, id, name, change)
         .map_err(super::installation_error)
 }
 
@@ -178,7 +178,7 @@ pub(super) fn set(app: &App, ctx: &super::RequestCtx, now: UnixTime) -> Answer {
     // What the record call would refuse is found before the signer is
     // changed: a finished operation, a conflicting operation ID, an
     // installation that is no longer open and an owner who is not active.
-    if let Some(stored) = precheck(app, &mutation, &id, &request.name, true)? {
+    if let Some(stored) = precheck(app, &mutation, &id, &request.name, SecretChange::Set)? {
         return Ok(from_stored(stored));
     }
     // The exact bytes the member signed. A body that is not UTF-8 is not a
@@ -246,7 +246,7 @@ pub(super) fn delete(app: &App, ctx: &super::RequestCtx, now: UnixTime) -> Answe
             .ok_or_else(undeclared)?;
         (declared, installation.app_pk())
     };
-    if let Some(stored) = precheck(app, &mutation, &id, &request.name, false)? {
+    if let Some(stored) = precheck(app, &mutation, &id, &request.name, SecretChange::Delete)? {
         return Ok(from_stored(stored));
     }
     // An installation whose key does not exist yet holds nothing at the
