@@ -706,7 +706,7 @@ For multi-repo workspaces, build the image with `docker build --build-arg WITH_M
 ### Host side
 
 1. Copy the store to the host (`/var/lib/stratum/skills`, root-owned, world-readable) and point the egress proxy at the hosts the skills need: add `--allowlist-file /var/lib/stratum/skills/egress-allowlist.txt` to `stratum-egress-proxy`.
-2. Install `stratum-sidecar-relay` (static binary) and its unit, write `/etc/stratum/sidecars.toml` from the example with your addresses and the tenant-mapped 65532 as `socket_owner` (so only the workspace user can connect), and start it.
+2. Install `stratum-sidecar-relay` (static binary) and its unit, write `/etc/stratum/sidecars.toml` from the example with your addresses and the tenant-mapped 65532 as `socket_owner` (so only the workspace user can connect), and start it. A relayed stream that carries no byte for `idle_timeout_secs` (default 300) is closed, and the relay serves at most 512 connections at once; raise `idle_timeout_secs` for a sidecar that holds a quiet stream open longer.
 3. Make the cache and credential directories of every slot, each owned by the tenant-mapped 65532 and mode 0700: `<cache-root>/<slot>` and `<auth-root>/<slot>`. Make them for every slot, used or not, and keep them when a member leaves: a wipe of the slot empties them, and a slot whose directory is missing can be neither wiped nor given to a member. Move anything already in the slot's `.stratum-auth` into the credential directory and leave the slot's copy empty.
 4. Add to the tenant env file, then recreate the runner with the three tenant files and `deploy/tenant-compose.defaults.yml`:
 
