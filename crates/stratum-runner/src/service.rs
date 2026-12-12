@@ -244,7 +244,7 @@ pub struct Runner<B, C> {
     ceilings: Ceilings,
     boot: BootId,
     pub(crate) backend: B,
-    cgroup: C,
+    pub(crate) cgroup: C,
     locks: Arc<OwnerLocks>,
     pending: Arc<Pending>,
     /// The slot flags; no slot for a runner started without slots.

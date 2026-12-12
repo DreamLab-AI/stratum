@@ -34,7 +34,7 @@ use tokio::sync::oneshot;
 
 use super::{blocking, capture_logs, daemon, did, image, lease, logs, node, raw, request, BRIDGE};
 use crate::backend::{BindMount, BindOptions, ContainerSpec};
-use crate::fake::{FakeBackend, FakeCgroup};
+use crate::fake::{FakeBackend, FakeCgroup, LimitsMode};
 use crate::profile::{build_spec, expected, mount_workspace, oneoff_spec, OneOffSources, JOB_USER};
 use crate::projects::{ProjectMode, ProjectMounts};
 use crate::refusal::Refusal;
@@ -300,6 +300,17 @@ impl Site {
         extras: WorkspaceExtras,
         projects: ProjectMounts,
     ) -> TestRunner {
+        self.workspace_runner_of_image(extras, projects, image(1))
+            .await
+    }
+
+    /// [`Site::workspace_runner_with`] starting workers from `image`.
+    async fn workspace_runner_of_image(
+        &self,
+        extras: WorkspaceExtras,
+        projects: ProjectMounts,
+        workspace_image: ImageId,
+    ) -> TestRunner {
         let store = SlotStore::open(
             self.config(),
             Box::new(FakeSlotProbe::new(self.facts_dir())),
@@ -317,7 +328,7 @@ impl Site {
             Runner::start_with_slots(config, self.backend.clone(), cgroup, store)
                 .await
                 .expect("the runner starts")
-                .with_workspace_image(Some(image(1)))
+                .with_workspace_image(Some(workspace_image))
                 .with_workspace_extras(extras)
                 .with_project_mounts(projects),
         )
@@ -4752,6 +4763,84 @@ async fn pm17_a_changed_configuration_recreates_the_workspace() {
             .expect("reused");
         assert!(third.reused, "{what}: reused once current");
     }
+}
+
+/// Finding 8.1: a workspace worker whose limits the daemon did not apply
+/// is not kept. The limit files are read back after the start, as a job's
+/// are, and a worker that reads wrong is removed and refused.
+#[tokio::test]
+async fn a_workspace_worker_whose_limits_were_not_applied_is_removed_and_refused() {
+    for mode in [LimitsMode::Withhold, LimitsMode::SwapUnlimited] {
+        let site = Site::new();
+        site.plant_marker(&marker_for("slot0", did(2), 1));
+        site.backend.set_limits(mode);
+        let runner = site.workspace_runner(WorkspaceExtras::default()).await;
+        let refused = runner
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect_err("limits not applied");
+        assert_eq!(refused.field, Some("limits"), "{mode:?}: {refused:?}");
+        assert_eq!(site.backend.container_count(), 0, "{mode:?}: none left");
+        assert!(
+            site.backend
+                .calls()
+                .iter()
+                .any(|call| matches!(call, crate::fake::FakeCall::ForceRemove(_))),
+            "{mode:?}: removed by force"
+        );
+    }
+}
+
+/// Finding 8.2: a running worker made from another image, or under other
+/// limits than the configuration gives now, is replaced, not reused.
+#[tokio::test]
+async fn a_workspace_worker_of_another_image_or_other_limits_is_replaced() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    site.backend.add_image(&image(2), &[]);
+    let old = site.workspace_runner(WorkspaceExtras::default()).await;
+    let first = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let same = old
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("reused");
+    assert!(same.reused, "an unchanged configuration reuses it");
+
+    // The operator names another image.
+    let newer = site
+        .workspace_runner_of_image(
+            WorkspaceExtras::default(),
+            ProjectMounts::default(),
+            image(2),
+        )
+        .await;
+    let second = newer
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("replaced");
+    assert!(!second.reused, "another image: never reused");
+    assert_ne!(second.container_id, first.container_id);
+    assert!(
+        force_removed(&site, &first.container_id),
+        "the old one went"
+    );
+
+    // The operator tightens a limit.
+    let mut tighter = WorkspaceExtras::default();
+    tighter.sizing.memory_bytes /= 2;
+    let tight = site
+        .workspace_runner_of_image(tighter, ProjectMounts::default(), image(2))
+        .await;
+    let third = tight
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("replaced again");
+    assert!(!third.reused, "other limits: never reused");
+    assert_ne!(third.container_id, second.container_id);
+    assert_eq!(site.backend.container_count(), 1, "one worker left");
 }
 
 /// PM18: attaching to a workspace whose mounts differ from the current list
