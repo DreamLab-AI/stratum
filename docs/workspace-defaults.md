@@ -224,10 +224,14 @@ and per-tenant MCP bridges:
   - `memory_list(namespace?, limit?)`
   - `memory_delete(key, namespace?)`
   - `memory_health()`
-- **Degraded behavior:** If an embedding endpoint is unavailable, `memory_store`
-  still commits durable source text with full-text/keyword search and
-  `memory_health` visibly reports `embeddings: degraded` without silently
-  switching backends.
+- **Degraded behavior:** With no `--embed-url`, `memory_store` commits the
+  source text with full-text/keyword search and `memory_health` reports
+  `embeddings: degraded`. With one configured, `memory_health` asks the
+  endpoint (3 seconds at most) and reports `active` only if it answered, or
+  `unreachable` with the reason. In `agentbox` mode a store whose embedding
+  fails is refused, with nothing written, rather than committing a row the
+  vector index cannot see; the `stratum` schema has no vector column and never
+  embeds.
 - **Shared existing RuVector Postgres & local embeddings:** For single-user
   hosts already running an `AgentBox` `ruvector-postgres` sidecar (with
   `public.memory_entries` using `jsonb` values and `ruvector(384)` HNSW

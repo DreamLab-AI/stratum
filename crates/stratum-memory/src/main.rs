@@ -53,14 +53,24 @@
 
 mod guard;
 
+/// The longest request line a client may send, in bytes. A longer one closes
+/// the connection.
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Clients served at once on each socket; the next is closed unanswered.
+const MAX_CONNECTIONS: usize = 32;
+/// Pause after a failed `accept`, so a descriptor shortage is waited out.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio_postgres::{Client, NoTls};
 
 use guard::{
@@ -315,6 +325,8 @@ async fn main() -> anyhow::Result<()> {
         "stratum-memory MCP sidecar listening"
     );
 
+    let member_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let grant_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         tokio::select! {
             () = stop.wait() => {
@@ -322,11 +334,24 @@ async fn main() -> anyhow::Result<()> {
                 break;
             }
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                spawn_connection(stream, &state, Surface::Member);
+                match accepted {
+                    Ok((stream, _)) => {
+                        spawn_connection(stream, &state, Surface::Member, &member_slots);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "accept failed; retrying");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    }
+                }
             }
             accepted = accept_optional(grant_listener.as_ref()) => {
-                spawn_connection(accepted?, &state, Surface::Grant);
+                match accepted {
+                    Ok(stream) => spawn_connection(stream, &state, Surface::Grant, &grant_slots),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "grant accept failed; retrying");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    }
+                }
             }
         }
     }
@@ -414,13 +439,63 @@ async fn accept_optional(listener: Option<&UnixListener>) -> std::io::Result<Uni
     }
 }
 
-fn spawn_connection(stream: UnixStream, state: &Arc<MemoryState>, surface: Surface) {
+fn spawn_connection(
+    stream: UnixStream,
+    state: &Arc<MemoryState>,
+    surface: Surface,
+    slots: &Arc<Semaphore>,
+) {
+    let Ok(permit) = Arc::clone(slots).try_acquire_owned() else {
+        tracing::warn!(
+            ?surface,
+            cap = MAX_CONNECTIONS,
+            "too many clients; one closed"
+        );
+        return;
+    };
     let state = Arc::clone(state);
     tokio::spawn(async move {
         if let Err(err) = serve_connection(stream, state, surface).await {
             tracing::debug!(error = %err, ?surface, "memory MCP client closed");
         }
+        drop(permit);
     });
+}
+
+/// What one capped line read found.
+#[derive(Debug, PartialEq, Eq)]
+enum LineRead {
+    /// The stream ended with nothing more.
+    End,
+    /// A line, without its newline, is in the buffer.
+    Line,
+    /// More than the cap arrived with no newline.
+    TooLong,
+}
+
+/// Reads one `\n`-terminated line into `buf` (cleared first) without ever
+/// holding more than `cap` bytes of it: a client cannot grow the buffer by
+/// not sending a newline.
+async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<LineRead> {
+    buf.clear();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let read = reader.take(limit).read_until(b'\n', buf).await?;
+    if read == 0 {
+        return Ok(LineRead::End);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        return Ok(LineRead::Line);
+    }
+    if buf.len() > cap {
+        return Ok(LineRead::TooLong);
+    }
+    // The stream ended in the middle of a line: that is the last line.
+    Ok(LineRead::Line)
 }
 
 async fn init_schema(db: &Client, requested: SchemaArg) -> anyhow::Result<(bool, SchemaMode)> {
@@ -485,9 +560,35 @@ async fn serve_connection(
     surface: Surface,
 ) -> anyhow::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
-    let mut lines = BufReader::new(read_half).lines();
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
+    let mut reader = BufReader::new(read_half);
+    let mut line = Vec::new();
+    loop {
+        match read_capped_line(&mut reader, &mut line, MAX_LINE_BYTES).await? {
+            LineRead::End => break,
+            LineRead::TooLong => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request line is over {MAX_LINE_BYTES} bytes")
+                    }
+                });
+                write_json_line(&mut write_half, &resp).await?;
+                anyhow::bail!("request line over {MAX_LINE_BYTES} bytes");
+            }
+            LineRead::Line => {}
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "parse error: the request is not UTF-8" }
+            });
+            write_json_line(&mut write_half, &resp).await?;
+            continue;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1072,8 +1173,16 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         .query_one("SELECT count(*) FROM memory_entries", &[])
         .await?
         .get(0);
+    // Asked, not assumed: a configured endpoint that does not answer is
+    // reported as unreachable, not as active.
     let embeddings = match &state.embed_url {
-        Some(url) => format!("active ({} via {url})", state.embed_model),
+        Some(url) => {
+            match fetch_embedding_with(url, &state.embed_model, "health", EmbedLimits::PROBE).await
+            {
+                Ok(_) => format!("active ({} via {url})", state.embed_model),
+                Err(err) => format!("unreachable ({} via {url}: {err})", state.embed_model),
+            }
+        }
         None => "degraded (full-text/keyword active; no embedding endpoint configured)".to_owned(),
     };
     Ok(json!({
@@ -1147,9 +1256,59 @@ async fn maybe_embed(state: &MemoryState, text: &str) -> Option<String> {
     }
 }
 
+/// The bounds on one call to the embedding endpoint.
+#[derive(Debug, Clone, Copy)]
+struct EmbedLimits {
+    /// Time to open the connection.
+    connect: Duration,
+    /// Time for the whole call, connect included.
+    total: Duration,
+    /// Most response bytes read, head and body together.
+    response_bytes: usize,
+}
+
+impl EmbedLimits {
+    /// A store or a search: an embedding of 4096 numbers is about 100 KB.
+    const CALL: Self = Self {
+        connect: Duration::from_secs(10),
+        total: Duration::from_secs(30),
+        response_bytes: 1024 * 1024,
+    };
+    /// The health probe: short, so a dead endpoint does not stall a health
+    /// check.
+    const PROBE: Self = Self {
+        connect: Duration::from_secs(2),
+        total: Duration::from_secs(3),
+        response_bytes: 1024 * 1024,
+    };
+}
+
 /// Minimal HTTP/1.1 POST client for local OpenAI-compatible `/v1/embeddings`
 /// endpoints (such as Xinference on `http://127.0.0.1:9997/v1/embeddings`).
 async fn fetch_embedding_http(url: &str, model: &str, text: &str) -> anyhow::Result<Vec<f64>> {
+    fetch_embedding_with(url, model, text, EmbedLimits::CALL).await
+}
+
+async fn fetch_embedding_with(
+    url: &str,
+    model: &str,
+    text: &str,
+    limits: EmbedLimits,
+) -> anyhow::Result<Vec<f64>> {
+    tokio::time::timeout(
+        limits.total,
+        fetch_embedding_inner(url, model, text, limits),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("embedding endpoint did not answer in {:?}", limits.total))?
+}
+
+async fn fetch_embedding_inner(
+    url: &str,
+    model: &str,
+    text: &str,
+    limits: EmbedLimits,
+) -> anyhow::Result<Vec<f64>> {
     let stripped = url
         .strip_prefix("http://")
         .ok_or_else(|| anyhow::anyhow!("only http:// embed URLs are supported: {url}"))?;
@@ -1168,29 +1327,43 @@ async fn fetch_embedding_http(url: &str, model: &str, text: &str) -> anyhow::Res
         body.len()
     );
 
-    let mut stream = TcpStream::connect(host_port).await?;
+    let mut stream = tokio::time::timeout(limits.connect, TcpStream::connect(host_port))
+        .await
+        .map_err(|_| anyhow::anyhow!("connecting to {host_port} timed out"))??;
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    let mut raw_bytes = Vec::new();
-    stream.read_to_end(&mut raw_bytes).await?;
-    let text_resp = String::from_utf8(raw_bytes)?;
-    let (head, body_raw) = text_resp
-        .split_once("\r\n\r\n")
+    let cap = u64::try_from(limits.response_bytes).unwrap_or(u64::MAX);
+    let mut raw = Vec::new();
+    (&mut stream)
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut raw)
+        .await?;
+    if raw.len() > limits.response_bytes {
+        anyhow::bail!("embedding response is over {} bytes", limits.response_bytes);
+    }
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from {url}"))?;
+    let head = std::str::from_utf8(&raw[..split])
+        .map_err(|_| anyhow::anyhow!("the response head from {url} is not text"))?;
+    let body_raw = &raw[split + 4..];
     let status = head.lines().next().unwrap_or("");
     if !status.contains(" 200 ") {
         anyhow::bail!("embedding endpoint returned {status}");
     }
-    let body_json = if head
+    let decoded;
+    let body_bytes: &[u8] = if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        decode_chunked(body_raw)?
+        decoded = decode_chunked(body_raw)?;
+        &decoded
     } else {
-        body_raw.to_owned()
+        body_raw
     };
-    let parsed: Value = serde_json::from_str(&body_json)?;
+    let parsed: Value = serde_json::from_slice(body_bytes)?;
     let arr = parsed
         .pointer("/data/0/embedding")
         .and_then(Value::as_array)
@@ -1205,21 +1378,35 @@ async fn fetch_embedding_http(url: &str, model: &str, text: &str) -> anyhow::Res
     Ok(vec)
 }
 
-fn decode_chunked(input: &str) -> anyhow::Result<String> {
-    let mut out = String::new();
+/// Decodes a chunked body, on bytes: a chunk size counts bytes, and a chunk
+/// may end inside a multi-byte character. Every size line must be hex, every
+/// chunk must be whole and followed by its CRLF, and the body must end with
+/// the zero chunk.
+fn decode_chunked(input: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
     let mut rem = input;
-    while let Some((len_line, after_len)) = rem.split_once("\r\n") {
-        let len = usize::from_str_radix(len_line.trim(), 16)?;
+    loop {
+        let eol = rem
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| anyhow::anyhow!("truncated chunked HTTP response"))?;
+        let size_line = std::str::from_utf8(&rem[..eol])
+            .map_err(|_| anyhow::anyhow!("chunk size is not text"))?;
+        let size_text = size_line.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(size_text, 16)
+            .map_err(|_| anyhow::anyhow!("chunk size {size_text:?} is not hexadecimal"))?;
+        rem = &rem[eol + 2..];
         if len == 0 {
-            break;
+            return Ok(out);
         }
-        if after_len.len() < len {
-            anyhow::bail!("truncated chunked HTTP response");
-        }
-        out.push_str(&after_len[..len]);
-        rem = after_len[len..].strip_prefix("\r\n").unwrap_or("");
+        let data = rem
+            .get(..len)
+            .ok_or_else(|| anyhow::anyhow!("truncated chunked HTTP response"))?;
+        out.extend_from_slice(data);
+        rem = rem[len..]
+            .strip_prefix(b"\r\n")
+            .ok_or_else(|| anyhow::anyhow!("chunk is not followed by CRLF"))?;
     }
-    Ok(out)
 }
 
 fn req_str<'a>(args: &'a Value, field: &str) -> anyhow::Result<&'a str> {
@@ -1482,7 +1669,171 @@ mod tests {
 
     #[test]
     fn chunked_decoder_parses_chunks() {
-        let decoded = decode_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
-        assert_eq!(decoded, "hello world");
+        let decoded = decode_chunked(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
+        assert_eq!(decoded, b"hello world");
+    }
+
+    /// Serves one canned HTTP answer on a local port and returns its URL.
+    async fn serve_once(answer: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "http://{}/v1/embeddings",
+            listener.local_addr().expect("addr")
+        );
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let mut head = [0u8; 1024];
+            let _ = conn.read(&mut head).await;
+            let _ = conn.write_all(&answer).await;
+            let _ = conn.shutdown().await;
+        });
+        url
+    }
+
+    fn quick() -> EmbedLimits {
+        EmbedLimits {
+            connect: Duration::from_millis(500),
+            total: Duration::from_millis(500),
+            response_bytes: 1024,
+        }
+    }
+
+    /// A chunk boundary inside a multi-byte character used to panic the
+    /// whole process (`panic = "abort"`); it now decodes.
+    #[test]
+    fn a_chunk_boundary_inside_a_multibyte_character_decodes_without_panicking() {
+        let text = "é".as_bytes();
+        assert_eq!(text.len(), 2);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"1\r\n");
+        body.push(text[0]);
+        body.extend_from_slice(b"\r\n1\r\n");
+        body.push(text[1]);
+        body.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(decode_chunked(&body).expect("decodes"), text);
+    }
+
+    #[test]
+    fn a_malformed_chunked_body_is_an_error() {
+        // A chunk larger than the data.
+        assert!(decode_chunked(b"ff\r\nshort\r\n0\r\n\r\n").is_err());
+        // A size line that is not hexadecimal.
+        assert!(decode_chunked(b"zz\r\nhello\r\n0\r\n\r\n").is_err());
+        // No CRLF after the data.
+        assert!(decode_chunked(b"5\r\nhelloXX0\r\n\r\n").is_err());
+        // No zero chunk.
+        assert!(decode_chunked(b"5\r\nhello\r\n").is_err());
+        // A chunk extension is ignored.
+        assert_eq!(
+            decode_chunked(b"5;ext=1\r\nhello\r\n0\r\n\r\n").expect("decodes"),
+            b"hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_embedding_answer_with_a_multibyte_name_split_across_chunks_is_read() {
+        let json = "{\"model\":\"é\",\"data\":[{\"embedding\":[0.5,1.0]}]}".as_bytes();
+        let cut = json.iter().position(|b| *b == 0xC3).expect("é") + 1;
+        let mut answer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for part in [&json[..cut], &json[cut..]] {
+            answer.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            answer.extend_from_slice(part);
+            answer.extend_from_slice(b"\r\n");
+        }
+        answer.extend_from_slice(b"0\r\n\r\n");
+        let url = serve_once(answer).await;
+        let vec = fetch_embedding_with(&url, "m", "t", EmbedLimits::CALL)
+            .await
+            .expect("embedding");
+        assert_eq!(vec, [0.5, 1.0]);
+    }
+
+    /// An endpoint that accepts and never answers is given up on.
+    #[tokio::test]
+    async fn an_embedding_endpoint_that_never_answers_is_given_up_on() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let holder = tokio::spawn(async move {
+            let (_held, _) = listener.accept().await.expect("accept");
+            std::future::pending::<()>().await;
+        });
+        let started = std::time::Instant::now();
+        let err = fetch_embedding_with(&url, "m", "t", quick())
+            .await
+            .expect_err("times out");
+        assert!(err.to_string().contains("did not answer"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        holder.abort();
+    }
+
+    /// A body over the response cap is refused, not buffered.
+    #[tokio::test]
+    async fn an_embedding_response_over_the_byte_cap_is_refused() {
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n".to_vec();
+        answer.extend(std::iter::repeat_n(b'a', 4096));
+        let url = serve_once(answer).await;
+        let err = fetch_embedding_with(&url, "m", "t", quick())
+            .await
+            .expect_err("too large");
+        assert!(err.to_string().contains("over 1024 bytes"), "{err}");
+    }
+
+    /// The health probe reports an endpoint that does not answer as such.
+    #[tokio::test]
+    async fn an_unreachable_endpoint_is_an_error_the_health_report_can_show() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/", listener.local_addr().expect("addr"));
+        drop(listener);
+        assert!(fetch_embedding_with(&url, "m", "t", quick()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_request_line_is_read_up_to_the_cap_and_no_further() {
+        async fn read(input: &[u8], cap: usize) -> (LineRead, Vec<u8>) {
+            let mut reader = BufReader::new(input);
+            let mut buf = Vec::new();
+            let outcome = read_capped_line(&mut reader, &mut buf, cap)
+                .await
+                .expect("read");
+            (outcome, buf)
+        }
+        assert_eq!(
+            read(b"abc\nrest", 8).await,
+            (LineRead::Line, b"abc".to_vec())
+        );
+        assert_eq!(read(b"abcd\n", 4).await, (LineRead::Line, b"abcd".to_vec()));
+        assert_eq!(read(b"abcde\n", 4).await.0, LineRead::TooLong);
+        assert_eq!(
+            read(&[b'x'; 100], 4).await.0,
+            LineRead::TooLong,
+            "no newline"
+        );
+        assert_eq!(read(b"tail", 8).await, (LineRead::Line, b"tail".to_vec()));
+        assert_eq!(read(b"", 8).await.0, LineRead::End);
+
+        // Two lines in turn, the second after the first on one reader.
+        let mut reader = BufReader::new(&b"one\ntwo\n"[..]);
+        let mut buf = Vec::new();
+        for want in [&b"one"[..], b"two"] {
+            assert_eq!(
+                read_capped_line(&mut reader, &mut buf, 8)
+                    .await
+                    .expect("read"),
+                LineRead::Line
+            );
+            assert_eq!(buf, want);
+        }
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf, 8)
+                .await
+                .expect("read"),
+            LineRead::End
+        );
     }
 }
