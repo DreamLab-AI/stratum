@@ -4,7 +4,7 @@ The library a job links to talk to its lease socket. Unpublished (`publish = fal
 
 Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
-Diagrams: [NODE-08, the job library and the report](../diagrams/node/08-sdk-report.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md)
+Diagrams: [NODE-08, the job library and the report](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-08-sdk-report.md) · [Step 3b-2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md)
 
 ## What it is for
 

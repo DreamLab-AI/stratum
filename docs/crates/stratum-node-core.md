@@ -4,7 +4,7 @@ The shared vocabulary of a Stratum node: who a principal is, what a signed reque
 
 The crate does no I/O at all. It never reads a clock, a random source, the environment, the filesystem or the network. The current time, the request the server received, the body bytes, the policy and the signing randomness are all passed in. That keeps every check deterministic and makes the crate usable anywhere, including in a browser.
 
-Diagrams and the register of known limits: [PUB-01](../diagrams/published/01-node-core.md). The Step 3b-2 types are used end to end in [FLOW-07](../diagrams/flows/07-step3b2-system.md). The member lifecycle these types serve is drawn in [FLOW-04](../diagrams/flows/04-member-lifecycle.md).
+Diagrams and the register of known limits: [PUB-01](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/published-01-node-core.md). The Step 3b-2 types are used end to end in [FLOW-07](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md). The member lifecycle these types serve is drawn in [FLOW-04](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-04-member-lifecycle.md).
 
 ## What it provides
 
@@ -84,7 +84,7 @@ Known limits: the schedule bounds and the container limit are defined here and a
 
 ## Step 4f additions: calendar schedules (slice 1)
 
-Contract: [Step 4f, slice 1](../expectations/step-4f.md). Guide: [scheduled jobs](../scheduled-jobs.md). Built; not run on a host.
+Contract: [Step 4f, slice 1](../expectations/step-4f.md). Guide: [scheduled jobs](../scheduled-jobs.md). Released in `0.1.0-alpha.13`; its host cases run ([record](../evidence/step-4/step-4f-slice-1-host-run.md)).
 
 - **`calendar`.** `CalendarSchedule` is a restricted five-field cron (`minute hour day-of-month month day-of-week`; `*`, numbers, lists, ranges, steps; weekday 0 to 6, Sunday 0) read in UTC. `parse(cron, tz)` and `FromStr` validate; each refusal is a `CalendarError` with a `CalendarRule` (`name`, `macro`, `field_count`, `last_day`, `nearest_weekday`, `nth_weekday`, `question_mark`, `sunday_seven`, `out_of_range`, `zero_step`, `reversed_range`, `both_days`, `no_possible_date`, `time_zone`, `too_long`, `syntax`) and, where one field broke it, a `CalendarField`. The message never echoes the text. `latest_at_or_before`, `next_after`, `occurrences_between` (first, last and a count to a cap, then `more`) and `min_gap_secs` are what a scheduler and a client's preview need; `period_of` and `period_time` convert between an occurrence and a calendar job's period (whole minutes since the epoch). `calendar_time_text` writes a time as `YYYY-MM-DD HH:MM UTC`. On the wire a schedule is `{"cron":"…","tz":"UTC"}`, and deserialising validates.
 - **No clock and no dependency.** Every function takes the time. The date arithmetic is integer arithmetic over days since the epoch (the `civil_from_days` algorithm), with no time-zone data. `min_gap_secs` walks one 400-year Gregorian cycle of days, stopping at the first pair of consecutive matching days, so it is exact across month ends and leap years.

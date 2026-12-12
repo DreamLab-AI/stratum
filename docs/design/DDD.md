@@ -32,6 +32,8 @@ flowchart LR
     Admission -->|membership status| Install
     Install -->|scoped lease| Worker[Worker runner]
     Worker -->|lease token| PodProxy[Pod proxy, one process per lease socket]
+    Install -->|declared secrets, released once per lease| Worker
+    Worker -->|approved, consented destinations only| JobEgress[Job egress service]
     PodProxy -->|app-signed NIP-98| PodGate
     Obsidian[Obsidian tenant editor] -->|conditional sync| PodGate
     Pod -->|tenant revision| VC[VisionClaw]
@@ -42,6 +44,9 @@ flowchart LR
     Config -->|peer agreements| Bridge[Federation adapter]
     Agentbox[Agentbox peer] <--> Bridge
     Bridge -->|app-signed delivery under tenant inbox grant| PodGate
+    Tenant -->|signed memory grant to a peer's principal| MemGrant[Memory grants]
+    Bridge -->|grantee-signed request and answer| MemGrant
+    MemGrant -->|read-only grant socket| Memory[Member memory]
 ```
 
 The controller owns orchestration state. The pod service owns resource bytes and effective access control. The runner owns an attempt's temporary execution environment. On the federation boundary translate an external envelope into an authorised inbox operation only after identity and recipient checks. Keep payloads inert. None of these contexts needs to understand how the setup frontend renders TOML.
@@ -96,6 +101,8 @@ flowchart LR
         Relay[Sidecar relay] --> Sidecars[Named sidecars]
         PerConn --> SharedDB[(Shared memory corpus)]
         TenantMem[stratum-memory] --> TenantDB[(Tenant memory, one database per member)]
+        Egress[stratum-egress proxy] -->|allowlisted HTTPS| Named[Named hosts]
+        Gateway[stratum-gateway, one socket per member] -->|budgeted, consented routes| Models[Model routes]
         HubCfg --> Hub
     end
     subgraph WS[Workspace container, no network]
@@ -107,6 +114,8 @@ flowchart LR
     Bridge -->|Unix socket| Hub
     Bridge -->|Unix socket| Relay
     Bridge -->|Unix socket| TenantMem
+    Bridge -->|Unix socket| Egress
+    Bridge -->|Unix socket, read-only mount| Gateway
     TenantMem -. read-only, never writes .-> SharedDB
 ```
 

@@ -4,7 +4,7 @@ The proxy between job containers and the gate, and its binary, `stratum-pod-prox
 
 Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.
 
-Diagrams: [NODE-07, the pod proxy](../diagrams/node/07-pod-proxy.md) · [NODE-09, the proxy view](../diagrams/node/09-work-engine.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [the Step 3b-2 deployment](../diagrams/deploy/02-step3b2-deployment.md)
+Diagrams: [NODE-07, the pod proxy](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-07-pod-proxy.md) · [NODE-09, the proxy view](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-09-work-engine.md) · [Step 3b-2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md) · [the Step 3b-2 deployment](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/deploy-02-step3b2-deployment.md)
 
 ## What it is for
 

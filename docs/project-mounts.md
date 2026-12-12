@@ -2,7 +2,7 @@
 
 A host operator can bind existing project checkouts on the host into their own interactive workspace (or another named member's), at the path they have on the host, read-only by default and read-write per entry. `/workspace` stays the Stratum slot. Project directories are not part of the slot: a slot's wipe or reassignment never touches them.
 
-Decision D17 in the [decision record](design/ADR.md). [Contract](expectations/project-mounts.md) (PM1 to PM35). Built and not yet run on a host.
+Decision D17 in the [decision record](design/ADR.md). [Contract](expectations/project-mounts.md) (PM1 to PM35). Run on a host in part at `0.1.0-alpha.20` ([record](evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)): PM22 to PM24 and the refusals and accepts of PM31 passed on one rootless host. Not run there: the host check `check-project-mounts` (PM20), the control that a second member gets none of the entries (PM14), and the API answer `reused: true` (PM31, which was inferred from an unchanged worker).
 
 ## What it is, and what it is not
 

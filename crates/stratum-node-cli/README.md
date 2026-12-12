@@ -24,10 +24,12 @@ It depends only on the published `stratum-node-core` and
 ## Install
 
 ```sh
-cargo install stratum-node-cli
+cargo install stratum-node-cli --version 0.1.0-alpha.20 --locked
 ```
 
-This installs the `stratum` binary. Minimum supported Rust version: 1.89.
+Every release so far is a pre-release, which Cargo installs only when the
+version is named; use the version of the node you talk to. This installs the
+`stratum` binary. Minimum supported Rust version: 1.89.
 The TLS transport uses `rustls` with the `aws-lc-rs` provider, which is
 built from C sources, so the build needs a C compiler (and, on targets
 without pre-generated bindings, CMake).
@@ -99,6 +101,11 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum application list` | Lists every application: state, name and version, image ID, approval time and installation count (signed). |
 | `stratum application withdraw\|approve\|disable <id> [--operation-id id] [--yes]` | `withdraw` stops new installations (existing ones keep running); `approve` makes a withdrawn application installable again; `disable` is the final emergency stop: every installation's key is disabled and its jobs stopped (signed). Asks first. |
 | `stratum installations` | Lists every installation on the node: owner, application, state, key-disable reasons, job counts and grant state; never a job's result body (signed). |
+| `stratum federation peer add <did> --relay <wss url> [--directions both\|inbound\|outbound] [--kind n …] [--operation-id id] [--yes]` | Introduces or updates a trusted peer node: its relay, the directions allowed and the inner message kinds (repeat `--kind`; it replaces the default, 14) (signed). |
+| `stratum federation peer list` | Lists the trusted peers (signed). |
+| `stratum federation peer withdraw <did> [--operation-id id] [--yes]` | Withdraws trust from a peer, with an audit record; the node then refuses its messages and sends it none (signed). |
+| `stratum federation send <did> -m <text> [--kind n] [--recipient-member <did>] [--operation-id id] [--yes]` | Sends a gift-wrapped message to a trusted peer node: at most 4,096 bytes as escaped in the message (signed). |
+| `stratum federation messages` | Lists outbound and inbound federation messages (signed). |
 
 Every administrator command that changes a member prints its operation ID
 before sending. The node binds an operation ID to its action, the member,
@@ -546,8 +553,9 @@ shown again after you are resumed.
 
 ## Calendar schedules
 
-*First slice of Step 4f: built and tested against one node with a settable
-clock; not yet run on a host.* An installation can run on a calendar instead
+*First slice of Step 4f, released in `0.1.0-alpha.13` and run on a host
+([record](https://github.com/DreamLab-AI/stratum/blob/main/docs/evidence/step-4/step-4f-slice-1-host-run.md));
+time zones are not yet run on a host.* An installation can run on a calendar instead
 of an interval:
 
 ```sh

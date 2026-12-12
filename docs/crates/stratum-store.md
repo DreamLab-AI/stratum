@@ -2,7 +2,7 @@
 
 The durable state of a Stratum node, in one SQLite file (`<state_dir>/stratum.db`). Internal to the node: it is not published to crates.io and is used only by `stratum-controller`. The read-write connection runs with `secure_delete` on, so deleted rows (such as a peer's memory answers once read) are overwritten in the file; older page images can remain in the write-ahead log until it is checkpointed and reused.
 
-Diagrams and the findings recorded against this crate: [NODE-01, the store](../diagrams/node/01-store.md) · [NODE-09, the work engine](../diagrams/node/09-work-engine.md) · [Step 3b-2 end to end](../diagrams/flows/07-step3b2-system.md) · [Step 2 end to end](../diagrams/flows/03-step2-system.md) · [member lifecycle](../diagrams/flows/04-member-lifecycle.md) · [key custody](../diagrams/flows/05-key-custody.md) · [Step 3 system](../diagrams/flows/06-step3-system.md).
+Diagrams and the findings recorded against this crate: [NODE-01, the store](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-01-store.md) · [NODE-09, the work engine](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/node-09-work-engine.md) · [Step 3b-2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md) · [Step 2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-03-step2-system.md) · [member lifecycle](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-04-member-lifecycle.md) · [key custody](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-05-key-custody.md) · [Step 3 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-06-step3-system.md).
 
 ## What it is for
 
@@ -90,7 +90,7 @@ Known limits: an expired grant's row stays `active` until something revokes it, 
 
 ## Step 4f additions: calendar schedules and fair claims (slice 1)
 
-Contract: [Step 4f, slice 1](../expectations/step-4f.md). Built; not run on a host.
+Contract: [Step 4f, slice 1](../expectations/step-4f.md). Released in `0.1.0-alpha.13`; its host cases run ([record](../evidence/step-4/step-4f-slice-1-host-run.md)).
 
 Schema 7 is slice 1's migration and carries nothing for the later slices, which will each bring their own. A file at schema 1 to 6 is migrated on open, in the one transaction that appends `store.migrated`; **there is no downgrade**. It adds `installation.schedule_cron`, `schedule_missed`, `schedule_paused`, `schedule_cursor`, `schedule_rev`, `schedule_changes_from` and `schedule_changes`, and `job.scheduled_for`. `installation.schedule_tz` is written by its default (`UTC`) alone. It also adds six indexes, because `lease` and `job` rows are never deleted and the scheduler reads them every second: `lease_current_installation` and `lease_current_owner` (partial: current leases), `lease_job`, `lease_installation`, `job_pending` (partial) and `job_in_progress` (partial). The statements that depend on a partial index name it with `INDEXED BY`, and `src/plans.rs` asks SQLite for the plan of each (`cargo test -p stratum-store --lib plans::`; `plans::print_the_plans`, ignored, prints them). A read-only handle on a schema 4 to 6 file reads installations and jobs as they are, with no calendar schedule. Two fixtures written by the `0.1.0-alpha.12` store are migrated in the tests: `tests/fixtures/step6.db` and the fuller `tests/fixtures/step6-populated.db`, whose generator is beside it.
 
