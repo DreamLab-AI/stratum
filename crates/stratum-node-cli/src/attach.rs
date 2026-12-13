@@ -677,7 +677,7 @@ impl Session {
     pub fn attach(&self, target: &GateTarget, options: &AttachOptions) -> Result<u8, CliError> {
         if !is_valid_session_name(&options.session) {
             return Err(CliError::Usage(
-                "session name must be 1..=32 ASCII letters, digits, '-' or '_'".to_owned(),
+                "session name must be 1..=32 characters: lowercase letters, digits, '-' or '_', starting with a lowercase letter or digit".to_owned(),
             ));
         }
         let key = self.key()?;
@@ -705,7 +705,7 @@ impl Session {
         let body = to_body(&attach_req)?;
         let request = Request::new("POST", ATTACH_PATH, JSON).with_body(&body, JSON);
         let (ticket, _raw): (AttachTicketResponse, serde_json::Value) = gate
-            .fetch(&request, Some(&key), MAX_RESPONSE_BYTES)?
+            .fetch_when_node_starts(&request, &key, MAX_RESPONSE_BYTES, *self.output())?
             .into_json(Route::Admission)?;
         let ticket = Ticket::parse(ticket.ticket)?;
         redact::register_text_secret(ticket.as_str());

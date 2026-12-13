@@ -587,6 +587,28 @@ fn insert_quarantine(detail: &mut AuditDetail, quarantine: &Quarantine) {
     }
 }
 
+/// Whether `row` is the member's own slot in the sense that matters for the
+/// operation-ID replay of a wipe or release: the request names a member (the
+/// member-scoped routes) and the row names that member, as owner or as the
+/// quarantine's marker, in any state but `free`. A wipe that finished under
+/// an operation ID leaves its slot `free`, so while the member holds a slot
+/// again, in whatever state, a finished operation found only by its ID is an
+/// earlier membership's, not this request's retry, and is a conflict. A
+/// request that names no member (the quarantined-slot route) is never held to
+/// this: a finished wipe resent for a slot quarantined again is answered from
+/// the store, as it always was. Another member's slot is not this request's
+/// concern, so that member's retry of a finished operation is still answered.
+fn wipe_waits_for(row: &WorkspaceSlot, mutation: &Mutation) -> bool {
+    row.state != SlotState::Free
+        && mutation.member().is_some_and(|member| {
+            row.owner == Some(member)
+                || row
+                    .quarantine
+                    .and_then(|quarantine| quarantine.marker)
+                    .is_some_and(|marker| marker.owner == member)
+        })
+}
+
 fn bound_slot(mutation: &Mutation, slot: &str) -> Mutation {
     mutation.bound_to_slot(slot)
 }
@@ -1231,8 +1253,11 @@ impl Store {
     /// Returns [`Released::Slots`]: every slot of the member's current
     /// generation that is `wipe_pending` now, including one that already
     /// was (after a purge, or an earlier release); empty when the member
-    /// holds none. Or [`Released::Replayed`] when a wipe finished under the
-    /// operation ID for one of the member's slots.
+    /// holds none. Or [`Released::Replayed`] when this exact signed request
+    /// (its event ID) was answered before. A wipe that finished under the
+    /// operation ID for a slot the member's current generation holds is a
+    /// [`SlotError::OperationConflict`]: it finished an earlier generation's
+    /// work, and the data now in the slot is still to be wiped.
     ///
     /// # Errors
     ///
@@ -1275,10 +1300,16 @@ impl Store {
             // A wipe that finished under this operation ID for this
             // member's slot: the request is a replay, answered with what the
             // wipe stored, and nothing moves.
-            if let Some(stored) = mutation::peek(
+            //
+            // The member's current generation holds this slot, so a wipe
+            // that finished under the ID earlier was a previous
+            // generation's: the ID is a conflict (the event itself still
+            // gets its stored answer).
+            if let Some(stored) = mutation::peek_pending(
                 &tx,
                 &bound_slot(mutation, &row.slot),
                 action::WORKSPACE_WIPE_DONE,
+                mutation::Work::Waiting,
             )? {
                 return Ok(Released::Replayed(stored));
             }
@@ -1322,7 +1353,11 @@ impl Store {
     /// `workspace.wipe.done` and the slot, so a finished operation returns
     /// [`WipeStart::Replayed`] with the response
     /// [`finish_wipe`](Self::finish_wipe) stored, whatever the slot holds
-    /// now. Then the signer must be the bound administrator, and the slot
+    /// now. The exception is a request that names a member
+    /// ([`Mutation::within_member`]) whose slot now waits for that member's
+    /// wipe: an operation ID that finished an earlier generation's wipe is
+    /// then [`SlotError::OperationConflict`], and only the request's own
+    /// event ID is answered from the store. Then the signer must be the bound administrator, and the slot
     /// `wipe_pending` for the owner named ([`WipeFrom::WipePending`]) or
     /// `quarantined` ([`WipeFrom::Quarantined`]). The time is recorded as
     /// the wipe's start if none is, and `workspace.wipe.begun` appended;
@@ -1346,8 +1381,13 @@ impl Store {
     ) -> Result<WipeStart, SlotError> {
         let tx = self.write()?;
         let bound = bound_slot(mutation, slot);
+        let waiting = if fetch_slot(&tx, slot)?.is_some_and(|row| wipe_waits_for(&row, mutation)) {
+            mutation::Work::Waiting
+        } else {
+            mutation::Work::None
+        };
         if let ReplayCheck::Replayed(stored) =
-            mutation::check(&tx, &bound, action::WORKSPACE_WIPE_DONE)?
+            mutation::check_pending(&tx, &bound, action::WORKSPACE_WIPE_DONE, waiting)?
         {
             tx.commit()?;
             return Ok(WipeStart::Replayed(stored));
@@ -1413,8 +1453,13 @@ impl Store {
     {
         let tx = self.write()?;
         let bound = bound_slot(mutation, slot);
+        let waiting = if fetch_slot(&tx, slot)?.is_some_and(|row| wipe_waits_for(&row, mutation)) {
+            mutation::Work::Waiting
+        } else {
+            mutation::Work::None
+        };
         if let ReplayCheck::Replayed(stored) =
-            mutation::check(&tx, &bound, action::WORKSPACE_WIPE_DONE)?
+            mutation::check_pending(&tx, &bound, action::WORKSPACE_WIPE_DONE, waiting)?
         {
             tx.commit()?;
             return Ok(Outcome::Replayed(stored));

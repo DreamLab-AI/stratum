@@ -108,9 +108,34 @@ struct Facts {
 #[derive(Debug, Default)]
 pub(crate) struct EnforceState {
     facts: Mutex<Facts>,
+    /// Full scans a test makes fail before reads succeed again.
+    scan_failures: Mutex<u32>,
 }
 
 impl EnforceState {
+    /// A state whose first `count` full scans fail (for tests; 0 otherwise).
+    pub(crate) fn failing_scans(count: u32) -> Self {
+        Self {
+            facts: Mutex::default(),
+            scan_failures: Mutex::new(count),
+        }
+    }
+
+    /// Whether this full scan is to fail by injection; consumes one failure.
+    pub(crate) fn take_scan_failure(&self) -> bool {
+        let mut left = self
+            .scan_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match left.checked_sub(1) {
+            Some(rest) => {
+                *left = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn facts(&self) -> std::sync::MutexGuard<'_, Facts> {
         self.facts.lock().unwrap_or_else(PoisonError::into_inner)
     }

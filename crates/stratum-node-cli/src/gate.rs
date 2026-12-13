@@ -299,6 +299,12 @@ pub(crate) const BUSY_RETRIES: u32 = 3;
 /// sent again with a fresh signature and nonce (E3b.11a).
 pub(crate) const RATE_LIMIT_RETRIES: u32 = 5;
 
+/// The longest `stratum attach` waits in all for a node that has only just
+/// started (503 `busy` with `Retry-After` from the session routes): a request
+/// dated a minute ahead and a client clock a minute slow, with room to spare.
+/// The node's own wait is at most about two minutes.
+const NODE_START_BUDGET: Duration = Duration::from_secs(180);
+
 /// The longest wait honoured from a `Retry-After`.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
@@ -356,6 +362,22 @@ fn hold_delay(
     *waited += delay;
     *retries += 1;
     Some(delay)
+}
+
+/// How long to wait when the answer is the controller's 503 `busy` with a
+/// `Retry-After` in seconds (a node that has only just started), at least one
+/// second and at most [`MAX_RETRY_DELAY`]; `None` for any other answer.
+fn node_start_delay(head: &Head, body: &[u8]) -> Option<Duration> {
+    if head.status != 503 {
+        return None;
+    }
+    let busy = serde_json::from_slice::<ErrorEnvelope>(body)
+        .is_ok_and(|envelope| envelope.error.code == "busy");
+    if !busy {
+        return None;
+    }
+    let seconds = head.retry_after.as_deref()?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds.max(1)).min(MAX_RETRY_DELAY))
 }
 
 impl GateClient {
@@ -540,6 +562,45 @@ impl GateClient {
                 }
                 None => return Ok(response),
             }
+        }
+    }
+
+    /// As [`fetch`](Self::fetch), and while the node answers 503 `busy` with
+    /// a `Retry-After` (a controller that has only just started refuses
+    /// session requests until their signed time is past what it accepted
+    /// before), waits and signs afresh, up to [`NODE_START_BUDGET`] in all.
+    /// The first wait is noted once on standard error through `output`.
+    ///
+    /// The wait has its own budget: the retries of [`fetch`](Self::fetch)
+    /// for the gate's own 429 and 503 answers are counted inside each call
+    /// and cannot use it up.
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch`](Self::fetch).
+    pub(crate) fn fetch_when_node_starts(
+        &self,
+        request: &Request<'_>,
+        key: &NostrSecretKey,
+        limit: u64,
+        output: Output,
+    ) -> Result<Buffered, CliError> {
+        let mut waited = Duration::ZERO;
+        let mut noted = false;
+        loop {
+            let response = self.fetch(request, Some(key), limit)?;
+            let Some(delay) = node_start_delay(&response.head, &response.body) else {
+                return Ok(response);
+            };
+            if waited.saturating_add(delay) > NODE_START_BUDGET {
+                return Ok(response);
+            }
+            if !noted {
+                output.note("the node has only just started; waiting for it, then trying again")?;
+                noted = true;
+            }
+            waited += delay;
+            thread::sleep(delay);
         }
     }
 

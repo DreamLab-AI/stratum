@@ -198,6 +198,13 @@ struct Model {
     image_id: ImageId,
 }
 
+/// Whether an attach stream reads the controller's input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtyInput {
+    Read,
+    Stalled,
+}
+
 #[derive(Debug)]
 struct RunnerState {
     info: Info,
@@ -214,6 +221,7 @@ struct RunnerState {
     workspaces: Vec<WorkspaceEntry>,
     pty_flood: usize,
     pty_eofs: usize,
+    pty_input: PtyInput,
     refuse_next: Option<(u16, String)>,
     calls: Vec<RunnerCall>,
     next_id: u64,
@@ -298,6 +306,7 @@ impl ScriptedRunner {
             workspaces: Vec::new(),
             pty_flood: 0,
             pty_eofs: 0,
+            pty_input: PtyInput::Read,
             refuse_next: None,
             calls: Vec::new(),
             next_id: 0,
@@ -498,6 +507,14 @@ impl ScriptedRunner {
     /// controller takes it.
     pub fn flood_pty(&self, bytes: usize) {
         lock(&self.state).pty_flood = bytes;
+    }
+
+    /// Makes each later `GET /v1/workspaces/attach` stream stop reading its
+    /// input as soon as it is upgraded, as a runner whose PTY takes no input
+    /// would: the controller's writes to it fill the socket and block, and no
+    /// end-of-stream frame is ever read.
+    pub fn stall_pty_input(&self) {
+        lock(&self.state).pty_input = PtyInput::Stalled;
     }
 
     /// How many end-of-stream frames the controller has sent on attach
@@ -701,6 +718,14 @@ fn hold_pty_stream(stream: &mut UnixStream, state: &Mutex<RunnerState>) {
     }
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut sink = [0u8; 1024];
+    if lock(state).pty_input == PtyInput::Stalled {
+        // Never read: hold the socket open until the controller drops it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        return;
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while std::time::Instant::now() < deadline {
         match stream.read(&mut sink) {

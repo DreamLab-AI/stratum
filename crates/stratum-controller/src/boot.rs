@@ -449,13 +449,14 @@ const KEYSTORE_HEADER_PREFIX: &[u8] = stratum_signer::KEYSTORE_HEADER_PREFIX.as_
 
 /// Names in the state directory the controller itself writes, beside
 /// which nothing is expected.
-const KNOWN_STATE_NAMES: [&str; 6] = [
+const KNOWN_STATE_NAMES: [&str; 7] = [
     DATABASE_FILE_NAME,
     "stratum.db-wal",
     "stratum.db-shm",
     "stratum.db-journal",
     crate::token::BOOTSTRAP_TOKEN_FILE_NAME,
     crate::projection::CONFIG_FILE_NAME,
+    crate::api::sessions::CEILING_FILE_NAME,
 ];
 
 /// What [`scan_state_for_keys`] found.

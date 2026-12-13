@@ -197,6 +197,34 @@ fn e3b_22_a_restart_stops_a_removed_members_workspace_worker() {
     drop(node);
 }
 
+/// Finding 4 of the alpha.22 external review: a failed full scan at start
+/// (a transient store read error) must not lose the sweep. One scan fails,
+/// reads then succeed, and with no further administrative mutation the
+/// leftover workspace worker of the removed member is stopped by the retry.
+#[test]
+fn e3b_22_a_failed_startup_scan_is_retried_and_the_leftover_worker_is_stopped() {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    let application = approved(&work, 0xab, "write");
+    installed_on(&work.node, &tenant_a(), &application, "write", "slot0");
+    let a = tenant_a().public();
+    let (generation, _) = removed(&work.node, &tenant_a());
+    work.runner.fail_owner_stops();
+    work.runner.insert_workspace(a, generation, "slot0");
+
+    let (node, runner, _pod, _volume) = crate::slots::restarted_with_failing_scans(work, 1);
+    runner.allow_owner_stops();
+    runner.come_up();
+    wait_for(
+        "the retried scan to stop the removed member's worker",
+        || runner.workspaces().is_empty(),
+    );
+    assert!(
+        runner.calls().contains(&RunnerCall::StopOwner(a)),
+        "the retried scan stopped the owner"
+    );
+    drop(node);
+}
+
 // --------------------------------------------------------------- tests
 
 /// E3b.29: a wipe is refused unless the slot waits for a wipe. A member

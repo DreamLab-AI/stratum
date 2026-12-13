@@ -438,6 +438,10 @@ pub const SECRET_MISSING: u8 = 66;
 /// of their own and fall to [`UNKNOWN_SERVER_ERROR`] (21) if they ever reach
 /// the client.
 ///
+/// `busy` is also the controller's 503 to a session request while the node has
+/// only just started; `stratum attach` waits that out, and only if it never
+/// clears does `busy` reach the person, as exit 21 with the node's message.
+///
 /// The first ten are the answers a job sees on its lease socket: the pod
 /// proxy's own refusals (`lease_revoked`, `outside_grant`, `lease_starting`,
 /// `lease_expired`, `busy`, `pod_auth_refused`) and the signer's refusals the

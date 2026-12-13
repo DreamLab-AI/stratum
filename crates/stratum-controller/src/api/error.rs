@@ -18,6 +18,8 @@ pub(crate) struct ApiError {
     code: &'static str,
     message: Cow<'static, str>,
     errors: Option<serde_json::Value>,
+    /// Seconds for a `Retry-After` header, when the refusal is retryable at a known time.
+    retry_after: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -40,7 +42,14 @@ impl ApiError {
             code,
             message: message.into(),
             errors: None,
+            retry_after: None,
         }
+    }
+
+    /// Adds a `Retry-After` header of `secs` seconds (at least 1).
+    pub(crate) fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs.max(1));
+        self
     }
 
     /// An error with one of the codes `stratum-node-core` defines, at the
@@ -279,7 +288,14 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        json_bytes(self.status, self.body())
+        let retry_after = self.retry_after;
+        let mut response = json_bytes(self.status, self.body());
+        if let Some(secs) = retry_after {
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }
 

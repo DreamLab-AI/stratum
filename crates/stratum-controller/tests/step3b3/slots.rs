@@ -1539,6 +1539,20 @@ pub(crate) fn restarted_with_the_runner_down(
     crate::common::PodStandIn,
     crate::common::Volume,
 ) {
+    restarted_with_failing_scans(work, 0)
+}
+
+/// As [`restarted_with_the_runner_down`], with the enforcement worker's
+/// first `scan_failures` full scans of the store failing.
+pub(crate) fn restarted_with_failing_scans(
+    work: WorkNode,
+    scan_failures: u32,
+) -> (
+    Node,
+    ScriptedRunner,
+    crate::common::PodStandIn,
+    crate::common::Volume,
+) {
     let WorkNode {
         node,
         runner,
@@ -1549,7 +1563,11 @@ pub(crate) fn restarted_with_the_runner_down(
     node.stop();
     let pods = pods_with_work(&volume, pod.upstream());
     let node = Start::new(&volume, &pod)
-        .tune(move |options| options.with_pods(pods))
+        .tune(move |options| {
+            options
+                .with_pods(pods)
+                .with_enforce_scan_failures(scan_failures)
+        })
         .run();
     node.clock.set(real_now());
     (node, runner, pod, volume)
