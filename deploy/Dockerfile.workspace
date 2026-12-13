@@ -1,4 +1,5 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# The BuildKit frontend, pinned by digest like the base images below (the digest of tag 1, which is 1.29.0 on 2026-12-13; Docker Hub registry API). Refresh it with the base images.
 #
 # Stratum interactive workspace worker image (Step 4b/4c).
 #

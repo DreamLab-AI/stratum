@@ -656,17 +656,49 @@ tenant_sha_of() { as_tenant /usr/bin/timeout 60 /usr/bin/sha256sum -- "$1" | awk
 # At most 4 KiB of a tenant-owned file, within 10 s; the caller compares it with fixed text.
 tenant_read_text() { as_tenant /usr/bin/timeout 10 /usr/bin/head -c 4096 -- "$1"; }
 
+# The two installer inputs are copied once into a root-private directory and
+# every later read (hash, tar listing, unpack, copy to the tenant) uses the
+# copy. The given paths may sit where the tenant daemon account can replace
+# them, so they are opened exactly once, here, and never again: a path swapped
+# for a symlink to a root-only file after this point is never read, and a swap
+# before it is caught by the checksum of the copy. EXTRAS and SLIRP then name
+# the staged copies; EXTRAS_GIVEN and SLIRP_GIVEN keep the operator's paths
+# for messages. The directory is made in /tmp (sticky, so no other user can
+# rename it away), not under an inherited TMPDIR, and is removed by cleanup on every exit.
+STAGE_DIR='' EXTRAS_GIVEN='' SLIRP_GIVEN=''
+stage_one() { # GIVEN-PATH SUBDIR -> the staged path on stdout
+    local src=$1 dir=$STAGE_DIR/$2 dst
+    dst=$dir/$(basename -- "$src")
+    mkdir -m 0700 -- "$dir" || return 1
+    # -P: a final symlink is copied as a symlink (and refused below), not followed.
+    timeout 300 cp -P --no-preserve=all -- "$src" "$dst" || return 1
+    [[ -f $dst && ! -L $dst && $(stat -c '%u %h' -- "$dst") == "$EUID 1" ]] || return 1
+    printf '%s\n' "$dst"
+}
+stage_inputs() { # on failure U5_MSG says which input
+    [[ -z $STAGE_DIR ]] || return 0
+    local d e s
+    d=$(mktemp -d -p /tmp) || { U5_MSG="cannot create a staging directory for the installer inputs"; return 1; }
+    chmod 0700 -- "$d" || { rm -rf -- "$d"; U5_MSG="cannot restrict the staging directory"; return 1; }
+    STAGE_DIR=$d
+    e=$(stage_one "$EXTRAS" extras) || { U5_MSG="cannot copy $EXTRAS (a symlink, not a regular file, or unreadable)"; rm -rf -- "$STAGE_DIR"; STAGE_DIR=''; return 1; }
+    s=$(stage_one "$SLIRP" slirp) || { U5_MSG="cannot copy $SLIRP (a symlink, not a regular file, or unreadable)"; rm -rf -- "$STAGE_DIR"; STAGE_DIR=''; return 1; }
+    EXTRAS_GIVEN=$EXTRAS SLIRP_GIVEN=$SLIRP EXTRAS=$e SLIRP=$s
+}
+
 verify_inputs() { # tarball and slirp4netns checksums and engine version
     local ev
     [[ -n $EXTRAS && -n $SLIRP ]] || { U5_MSG="pass --rootless-extras and --slirp4netns with their SHA-256 to verify checksums"; return 1; }
-    [[ -f $EXTRAS && -r $EXTRAS ]] || { U5_MSG="cannot read $EXTRAS"; return 1; }
-    [[ -f $SLIRP && -r $SLIRP ]] || { U5_MSG="cannot read $SLIRP"; return 1; }
-    [[ $(sha_of "$EXTRAS") == "$EXTRAS_SHA" ]] || { U5_MSG="SHA-256 of $EXTRAS does not match"; return 1; }
-    [[ $(sha_of "$SLIRP") == "$SLIRP_SHA" ]] || { U5_MSG="SHA-256 of $SLIRP does not match"; return 1; }
+    [[ -f $EXTRAS && -r $EXTRAS ]] || { U5_MSG="cannot read ${EXTRAS_GIVEN:-$EXTRAS}"; return 1; }
+    [[ -f $SLIRP && -r $SLIRP ]] || { U5_MSG="cannot read ${SLIRP_GIVEN:-$SLIRP}"; return 1; }
+    stage_inputs || return 1
+    # From here EXTRAS and SLIRP are the staged copies: the bytes hashed are the bytes used.
+    [[ $(sha_of "$EXTRAS") == "$EXTRAS_SHA" ]] || { U5_MSG="SHA-256 of $EXTRAS_GIVEN does not match"; return 1; }
+    [[ $(sha_of "$SLIRP") == "$SLIRP_SHA" ]] || { U5_MSG="SHA-256 of $SLIRP_GIVEN does not match"; return 1; }
     ev=$(engine_version) || { U5_MSG="dockerd not found; the engine package must be installed"; return 1; }
     [[ $(basename -- "$EXTRAS") == "docker-rootless-extras-$ev.tgz" ]] ||
         { U5_MSG="the extras archive must be docker-rootless-extras-$ev.tgz for the installed engine $ev"; return 1; }
-    if [[ $'\n'$(extras_members)$'\n' == *$'\n'BAD:* ]]; then U5_MSG="unexpected entries in $EXTRAS"; return 1; fi
+    if [[ $'\n'$(extras_members)$'\n' == *$'\n'BAD:* ]]; then U5_MSG="unexpected entries in ${EXTRAS_GIVEN:-$EXTRAS}"; return 1; fi
     return 0
 }
 
@@ -681,11 +713,11 @@ installed_checksums_match() {
             continue
         fi
         [[ $(tar -xzOf "$EXTRAS" "$m" | sha256sum | awk '{print $1}') == "$(tenant_sha_of "$TH/bin/$name")" ]] ||
-            { U5_MSG="$TH/bin/$name differs from $EXTRAS"; return 1; }
+            { U5_MSG="$TH/bin/$name differs from ${EXTRAS_GIVEN:-$EXTRAS}"; return 1; }
     done <<<"$members"
     for name in $EXTRAS_REQUIRED; do
         [[ $'\n'$members$'\n' == *$'\n'"docker-rootless-extras/$name"$'\n'* ]] ||
-            { U5_MSG="$EXTRAS has no $name"; return 1; }
+            { U5_MSG="${EXTRAS_GIVEN:-$EXTRAS} has no $name"; return 1; }
     done
     [[ -x $TH/bin/docker ]] || { U5_MSG="$TH/bin/docker missing (the setup tool needs it)"; return 1; }
     [[ $(tenant_sha_of "$TH/bin/slirp4netns") == "$SLIRP_SHA" ]] || { U5_MSG="$TH/bin/slirp4netns differs from the given SHA-256"; return 1; }
@@ -869,11 +901,40 @@ slot_holds_data() { # NAME -> 0 if it holds data, a marker, or cannot be checked
     return 1
 }
 
+# SLOT_DIR and every ancestor of it must be beyond a non-root user's reach: a
+# user who can write the slot directory, or replace any directory above it,
+# can race the creation of an image there (add-slots runs fallocate, chmod and
+# mkfs.ext4 as root on the path). The slot directory itself must be root's and
+# closed to group and others; an ancestor must not be writable by a non-root
+# owner, nor by group or others unless it carries the sticky bit (as /tmp does).
+# ACLs need no separate check: a named user or group entry that can write needs
+# w in the ACL mask, and stat shows the mask as the group bits, so it reads as
+# group-writable here.
+# A sticky ancestor still protects only entries other users own, so an image
+# directory is never kept in a world-writable place by choice; the allowance is
+# for system layouts. Sets U7_MSG on refusal.
+slot_dir_chain_safe() {
+    local p=$SLOT_DIR mode
+    mode=$(stat -c %a -- "$p")
+    root_owned "$p" || { U7_MSG="$p is not owned by root"; return 1; }
+    (((8#$mode & 8#022) == 0)) || { U7_MSG="$p is writable by group or others (mode $mode); a non-root user could race the creation of a slot image there"; return 1; }
+    while [[ $p != / ]]; do
+        p=$(dirname -- "$p")
+        mode=$(stat -c %a -- "$p") || { U7_MSG="cannot stat $p, an ancestor of the slot directory"; return 1; }
+        if ! root_owned "$p" && (((8#$mode & 8#200) != 0)); then
+            U7_MSG="$p, above the slot directory, is owned by a non-root user who can write it"; return 1
+        fi
+        if (((8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0)); then
+            U7_MSG="$p, above the slot directory, is writable by group or others without the sticky bit (mode $mode)"; return 1
+        fi
+    done
+}
+
 U7_MSG=''
 check_ws_dirs() {
     local pol
     [[ -d $SLOT_DIR && ! -L $SLOT_DIR ]] || { U7_MSG="slot directory $SLOT_DIR does not exist"; return 1; }
-    [[ $(stat -c %u -- "$SLOT_DIR") == 0 ]] || { U7_MSG="$SLOT_DIR is not owned by root"; return 1; }
+    slot_dir_chain_safe || return 1
     pol=$(cow_policy "$SLOT_DIR") || { U7_MSG="$SLOT_DIR is on $(fs_type "$SLOT_DIR"); supported: btrfs (with copy-on-write off), ext4, xfs"; return 1; }
     if [[ $pol == need-C ]] && ! has_nocow "$SLOT_DIR"; then U7_MSG="$SLOT_DIR is on btrfs with copy-on-write on (no attribute C)"; return 1; fi
     [[ -d $WS_ROOT && ! -L $WS_ROOT ]] || { U7_MSG="workspace root $WS_ROOT does not exist"; return 1; }
@@ -1230,6 +1291,7 @@ cleanup() {
     if [[ -n $TMP_IMG ]]; then rm -f -- "$TMP_IMG" || true; fi
     if [[ -n $TMP_MNTDIR ]]; then rmdir -- "$TMP_MNTDIR" 2>/dev/null || true; fi
     if [[ -n $TMPD ]]; then rm -rf -- "$TMPD" || true; fi
+    if [[ -n $STAGE_DIR ]]; then rm -rf -- "$STAGE_DIR" || true; fi
 }
 trap cleanup EXIT
 
@@ -1371,8 +1433,8 @@ prep_item5() {
         run as_tenant /bin/mkdir -m 0755 -- "$TH/bin" || stop 5 "tenant daemon" "cannot create $TH/bin"
         state_add "dir host tenant-bin $TH/bin"
     fi
-    TMPD=$(mktemp -d)
-    tar -xzf "$EXTRAS" -C "$TMPD" || stop 5 "tenant daemon" "cannot unpack $EXTRAS"
+    TMPD=$(mktemp -d -p /tmp)
+    tar -xzf "$EXTRAS" -C "$TMPD" || stop 5 "tenant daemon" "cannot unpack ${EXTRAS_GIVEN:-$EXTRAS}"
     members=$(extras_members)
     while IFS= read -r m; do
         name=${m#docker-rootless-extras/}
@@ -1613,6 +1675,32 @@ EOF
     mv -f -- "$tmp" "$UNIT_DIR/$unit"
 }
 
+# The image is made exclusively and never through a path another user could
+# have pointed elsewhere: a unique name in the slot directory (mktemp creates
+# it O_EXCL, root, 0600), hard-linked to its final name (ln -T fails if the
+# name exists, symlink or not, and never follows one), then the temporary name
+# is dropped. The result must be a regular, empty, root-owned file with one
+# link (root: add-slots needs root); its device and inode are kept (SLOT_IMG_ID) and slot_image_is_ours
+# checks them before every fallocate and mkfs. add-slots refuses a slot
+# directory a non-root user can write (check_ws_dirs), so this is the second
+# fence, not the first.
+SLOT_IMG_ID=''
+slot_image_is_ours() { # IMG
+    [[ -f $1 && ! -L $1 ]] && [[ $(stat -c '%u %h %d:%i' -- "$1") == "$EUID 1 $SLOT_IMG_ID" ]]
+}
+make_slot_image() { # IMG NAME
+    local img=$1 tmp
+    tmp=$(mktemp -- "$SLOT_DIR/.$2.XXXXXX") || stop 7 "workspace slots" "cannot create a temporary image in $SLOT_DIR"
+    TMP_IMG=$tmp
+    [[ -f $tmp && ! -L $tmp && $(stat -c '%u %h %a %s' -- "$tmp") == "$EUID 1 600 0" ]] ||
+        stop 7 "workspace slots" "$tmp is not a fresh root-owned 0600 file; image removed"
+    SLOT_IMG_ID=$(stat -c '%d:%i' -- "$tmp")
+    ln -T -- "$tmp" "$img" || stop 7 "workspace slots" "$img appeared while it was being made; refusing to use it"
+    rm -f -- "$tmp" || stop 7 "workspace slots" "cannot remove $tmp"
+    TMP_IMG=$img
+    slot_image_is_ours "$img" || stop 7 "workspace slots" "$img is not the file just created; image removed"
+}
+
 create_slot() { # NAME
     local n=$1 img mnt unit size usable attempt=1 ok=0 pol alloc fsize
     img=$(slot_image "$n"); mnt=$(slot_mount "$n"); unit=$(slot_unit "$n")
@@ -1628,14 +1716,15 @@ create_slot() { # NAME
     fi
     mkdir -m 0755 -- "$mnt" || stop 7 "workspace slots" "cannot create $mnt"
     TMP_MNTDIR=$mnt
-    TMP_IMG=$img
+    make_slot_image "$img" "$n"
     size=$USABLE
     while ((attempt <= SLOT_ATTEMPTS)); do
+        slot_image_is_ours "$img" || stop 7 "workspace slots" "$img was replaced while it was being made; image removed"
         fallocate -l "$size" -- "$img" || stop 7 "workspace slots" "fallocate $img failed"
-        chmod 0600 -- "$img"
         # Disable discard and lazy inode/journal init so neither mke2fs nor
         # the kernel's ext4lazyinit thread (REQ_OP_WRITE_ZEROES -> loop
         # FALLOC_FL_PUNCH_HOLE) punches holes into the fallocated slot image.
+        slot_image_is_ours "$img" || stop 7 "workspace slots" "$img was replaced while it was being made; image removed"
         mkfs.ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 "$img" || stop 7 "workspace slots" "mkfs.ext4 $img failed"
         mount -o loop,nodev,nosuid,noexec -- "$img" "$mnt" || stop 7 "workspace slots" "mount of $img failed"
         TMP_MOUNT=$mnt

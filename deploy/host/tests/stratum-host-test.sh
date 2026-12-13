@@ -15,6 +15,7 @@
 
 set -Euo pipefail
 export LC_ALL=C
+umask 022
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 SCRIPT=$(cd -- "$HERE/.." && pwd)/stratum-host.sh
@@ -694,6 +695,129 @@ leaks=$(grep -nE '^[^#]*\b(install -d|chown|chmod|mkdir|cp|ln|mv|touch|tee|rm|rm
 leaks+=$(grep -nE '^[^#]*>>?[^|;&]*\$\{?(TH|NH)\b' "$SCRIPT" | grep -vE 'as_tenant|as_node|>&2|>/dev/null' || true)
 leaks+=$(grep -nE '^[^#]*\$\(cat -- [^)]*\$\{?(TH|NH)\b' "$SCRIPT" || true)
 if [[ -z $leaks ]]; then pass "no_root_write_or_read_under_a_daemon_user_home"; else fail "no_root_write_or_read_under_a_daemon_user_home" "$leaks"; fi
+
+# ---------------------------------------------------------------------------
+# Slot directory and image creation (Astra finding 2): a writable slot
+# directory or ancestor is refused, and the image is made without following a
+# symlink raced into its place.
+
+new_case
+chmod 0700 "$SLOTDIR"
+host_eval 'SLOT_DIR=$SLOTDIR; WS_ROOT=$WSROOT; slot_dir_chain_safe'
+expect "slot_dir_in_a_private_chain_is_accepted" "$(rc_is 0)"
+chmod 0770 "$SLOTDIR"
+host_eval 'SLOT_DIR=$SLOTDIR; slot_dir_chain_safe || { printf "%s\n" "$U7_MSG"; exit 1; }'
+expect "group_writable_slot_dir_is_refused" "$(rc_is 1)" "$(has 'is writable by group or others')"
+chmod 0702 "$SLOTDIR"
+host_eval 'SLOT_DIR=$SLOTDIR; slot_dir_chain_safe || { printf "%s\n" "$U7_MSG"; exit 1; }'
+expect "other_writable_slot_dir_is_refused" "$(rc_is 1)" "$(has 'is writable by group or others')"
+chmod 0700 "$SLOTDIR"
+host_eval 'SLOT_DIR=$SLOTDIR; root_owned() { [[ $1 != "$SLOTDIR" ]]; }; slot_dir_chain_safe || { printf "%s\n" "$U7_MSG"; exit 1; }'
+expect "slot_dir_not_owned_by_root_is_refused" "$(rc_is 1)" "$(has 'is not owned by root')"
+
+# An unsafe ancestor: writable by group, no sticky bit; the same with the sticky bit is allowed.
+mkdir -p -- "$CASE/up/mid/slots"
+chmod 0700 "$CASE/up/mid/slots"
+chmod 0755 "$CASE/up"
+chmod 0775 "$CASE/up/mid"
+host_eval 'SLOT_DIR=$CASE/up/mid/slots; slot_dir_chain_safe || { printf "%s\n" "$U7_MSG"; exit 1; }'
+expect "writable_ancestor_without_sticky_is_refused" "$(rc_is 1)" "$(has "$CASE/up/mid, above the slot directory, is writable by group or others without the sticky bit")"
+chmod 1777 "$CASE/up/mid"
+host_eval 'SLOT_DIR=$CASE/up/mid/slots; slot_dir_chain_safe'
+expect "writable_sticky_ancestor_is_allowed" "$(rc_is 0)"
+chmod 0755 "$CASE/up/mid"
+host_eval 'SLOT_DIR=$CASE/up/mid/slots; root_owned() { [[ $1 != "$CASE/up" ]]; }; slot_dir_chain_safe || { printf "%s\n" "$U7_MSG"; exit 1; }'
+expect "non_root_owned_writable_ancestor_is_refused" "$(rc_is 1)" "$(has "$CASE/up, above the slot directory, is owned by a non-root user")"
+# A named ACL entry that lets another user write raises the ACL mask, which stat shows as the group bits: refused by the mode check.
+if command -v setfacl >/dev/null 2>&1 && setfacl -m u:nobody:rwx "$CASE/up/mid/slots" 2>/dev/null; then
+    host_eval 'SLOT_DIR=$CASE/up/mid/slots; slot_dir_chain_safe || { printf "%s\n" "$U7_MSG"; exit 1; }'
+    expect "slot_dir_with_a_named_write_acl_is_refused" "$(rc_is 1)" "$(has 'is writable by group or others')"
+else
+    printf 'skip  slot_dir_with_a_named_write_acl_is_refused (no setfacl or ACLs here)\n'
+fi
+
+# Image creation. The stubs stand in for the privileged tools; the race is a
+# symlink to a victim file planted just after the "does not exist" checks (the
+# script's next call is mkdir of the mount point).
+slot_stubs='SLOT_DIR=$SLOTDIR; WS_ROOT=$WSROOT; USABLE=4194304; SLOT_ATTEMPTS=3; DRY_RUN=0; PROJECT=proj
+    state_add() { :; }; note_created() { :; }; write_unit() { :; }; slot_status() { S_MSG=ok; return 0; }
+    slot_mount() { printf "%s/%s\n" "$WSROOT" "$1"; }; slot_image() { printf "%s/%s.img\n" "$SLOTDIR" "$1"; }
+    usable_bytes() { echo 99999999; }; mount() { :; }; chown() { :; }
+    mkfs.ext4() { printf "mkfs %s\n" "$*" >>"$LOG"; }
+    fallocate() { printf "fallocate %s\n" "$*" >>"$LOG"; command fallocate "$@"; }
+    stop() { printf "stopped: %s\n" "$*"; exit 1; }'
+new_case
+mkdir -p -- "$WSROOT"
+printf 'victim\n' >"$CASE/victim"
+host_eval "$slot_stubs"'
+    mkdir() { command mkdir "$@"; ln -s "$CASE/victim" "$SLOTDIR/slot9.img"; }
+    create_slot slot9'
+expect "a_symlink_raced_into_the_image_path_is_not_followed" "$(rc_is 1)" "$(has 'appeared while it was being made')" \
+    "$(t eq "$(cat -- "$CASE/victim")" victim)" "$(log_lacks "fallocate")" "$(log_lacks "mkfs")"
+expect "the_temporary_image_is_removed_after_a_lost_race" "$(t eq "$(find "$SLOTDIR" -name '.slot9.*' | wc -l)" 0)"
+
+new_case
+mkdir -p -- "$WSROOT"
+host_eval "$slot_stubs"'
+    create_slot slot9'
+expect "a_slot_image_is_made_exclusively_with_one_link_and_mode_0600" "$(rc_is 0)" "$(log_has "fallocate -l 4194304 -- $SLOTDIR/slot9.img")" \
+    "$(log_has "mkfs -q -F")" "$(t eq "$(stat -c '%a %h' -- "$SLOTDIR/slot9.img")" '600 1')" "$(t eq "$(find "$SLOTDIR" -name '.slot9.*' | wc -l)" 0)"
+
+new_case
+mkdir -p -- "$WSROOT"
+printf 'victim\n' >"$CASE/victim"
+host_eval "$slot_stubs"'
+    usable_bytes() { rm -f -- "$SLOTDIR/slot9.img"; ln -s "$CASE/victim" "$SLOTDIR/slot9.img"; echo 1; }
+    create_slot slot9'
+expect "an_image_swapped_for_a_symlink_between_attempts_is_not_formatted_again" "$(rc_is 1)" "$(has 'was replaced while it was being made')" \
+    "$(t eq "$(cat -- "$CASE/victim")" victim)"
+
+# ---------------------------------------------------------------------------
+# Installer inputs (Astra finding 3): copied once into a root-private staging
+# directory, verified there, and only the copies used afterwards.
+
+new_case
+mkdir -p -- "$CASE/home/tenant/bin" "$CASE/in" "$CASE/pack/docker-rootless-extras"
+printf 'rootlesskit\n' >"$CASE/pack/docker-rootless-extras/rootlesskit"
+tar -czf "$CASE/in/docker-rootless-extras-27.0.0.tgz" -C "$CASE/pack" docker-rootless-extras
+printf 'genuine slirp\n' >"$CASE/in/slirp4netns"
+printf 'ROOT ONLY SECRET\n' >"$CASE/secret"
+EX_SHA=$(sha256sum "$CASE/in/docker-rootless-extras-27.0.0.tgz" | awk '{print $1}')
+SL_SHA=$(sha256sum "$CASE/in/slirp4netns" | awk '{print $1}')
+inputs='load_tenant; DRY_RUN=0; EXTRAS=$CASE/in/docker-rootless-extras-27.0.0.tgz SLIRP=$CASE/in/slirp4netns EXTRAS_SHA='$EX_SHA' SLIRP_SHA='$SL_SHA'
+    engine_version() { echo 27.0.0; }; state_add() { :; }; stop() { printf "stopped: %s\n" "$*"; exit 1; }'
+host_eval "$inputs"'
+    verify_inputs || { echo "U5: $U5_MSG"; exit 1; }
+    [[ $STAGE_DIR == */* && $(stat -c %a -- "$STAGE_DIR") == 700 ]] || { echo "bad stage dir"; exit 1; }
+    [[ $SLIRP == "$STAGE_DIR"/* && $EXTRAS == "$STAGE_DIR"/* ]] || { echo "not staged"; exit 1; }
+    # The attacker now swaps the given path for a symlink to a root-only file.
+    rm -f -- "$CASE/in/slirp4netns"; ln -s "$CASE/secret" "$CASE/in/slirp4netns"
+    install_tenant_file "$SLIRP" slirp4netns
+    cat -- "$TH/bin/slirp4netns"
+    cleanup'
+expect "installer_inputs_are_staged_and_a_later_swap_is_never_read" "$(rc_is 0)" "$(has 'genuine slirp')" "$(t lacks "$OUT" SECRET)"
+
+host_eval "$inputs"'
+    verify_inputs; s=$STAGE_DIR; cleanup; [[ ! -e $s ]] && echo removed'
+expect "the_staging_directory_is_removed_on_exit" "$(rc_is 0)" "$(has removed)"
+
+# A swap that lands before the copy is caught by the checksum of the copy.
+new_case
+mkdir -p -- "$CASE/home/tenant/bin" "$CASE/in"
+printf 'genuine slirp\n' >"$CASE/in/slirp4netns"
+printf 'ROOT ONLY SECRET\n' >"$CASE/secret"
+tar -czf "$CASE/in/docker-rootless-extras-27.0.0.tgz" -C "$CASE" --files-from=/dev/null
+EX_SHA=$(sha256sum "$CASE/in/docker-rootless-extras-27.0.0.tgz" | awk '{print $1}')
+SL_SHA=$(sha256sum "$CASE/in/slirp4netns" | awk '{print $1}')
+rm -f -- "$CASE/in/slirp4netns"; ln -s "$CASE/secret" "$CASE/in/slirp4netns"
+host_eval "$inputs"'
+    verify_inputs && echo "accepted"; echo "$U5_MSG"; ls -- "$TH/bin"'
+expect "a_symlinked_input_is_refused_and_nothing_is_installed" "$(has 'cannot copy')" "$(t lacks "$OUT" accepted)" "$(t lacks "$OUT" slirp4netns$'\n')"
+# Same bytes at the checksum, different bytes copied: the staged copy decides.
+rm -f -- "$CASE/in/slirp4netns"; printf 'tampered\n' >"$CASE/in/slirp4netns"
+host_eval "$inputs"'
+    verify_inputs && echo "accepted"; echo "$U5_MSG"'
+expect "a_replaced_input_with_a_different_checksum_is_refused" "$(has 'SHA-256 of')" "$(t lacks "$OUT" accepted)"
 
 # ---------------------------------------------------------------------------
 # host-addresses.
