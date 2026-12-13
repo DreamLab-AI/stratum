@@ -62,6 +62,11 @@ GATEWAY_DIR=${STRATUM_WORKSPACE_GATEWAY_DIR:-}
 # check reports the installed version and compares nothing.
 RELAY_BIN=${STRATUM_RELAY_BIN:-/usr/local/bin/stratum-relay}
 RELEASE_VERSION=${STRATUM_RELEASE_VERSION:-}
+# Default release version: the one-line RELEASE_VERSION file shipped beside this
+# script (the release step bumps it; CI checks it equals the workspace version).
+SCRIPT_SOURCE=${BASH_SOURCE[0]}
+VERSION_FILE=
+VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 # The node daemon's socket (undo --with-bridges); default /run/user/<uid>/docker.sock.
 NODE_SOCKET=${STRATUM_NODE_DOCKER_SOCKET:-}
 MEMBERS=()
@@ -113,7 +118,7 @@ Options (environment variable in brackets):
   --slot NAME               remove-slots: a slot to remove, such as slot3 (repeatable)
   --node-socket PATH        the node daemon's socket, undo --with-bridges [STRATUM_NODE_DOCKER_SOCKET]
   --relay-bin PATH          check: the installed federation relay (default /usr/local/bin/stratum-relay) [STRATUM_RELAY_BIN]
-  --release-version VER     check: the release's version, e.g. 0.1.0-alpha.24, that the relay must report [STRATUM_RELEASE_VERSION]
+  --release-version VER     check: override the version in RELEASE_VERSION beside this script that the relay must report [STRATUM_RELEASE_VERSION]
   --dry-run                 prepare, add-slots, remove-slots, member-dirs, undo: print what would be done
   --host                    undo: also reverse host-wide items (8, 5, 4, 3, 2, the bridge parent)
   --with-bridges            undo: also remove the lease and runner bridge directories, unless a container mounts them
@@ -248,7 +253,7 @@ validate_common() {
     if [[ $CMD != check ]] && [[ -n ${STRATUM_RELAY_BIN:-} || -n $RELEASE_VERSION || $RELAY_BIN != /usr/local/bin/stratum-relay ]]; then
         die "--relay-bin and --release-version apply only to check"
     fi
-    if [[ -n $RELEASE_VERSION ]] && [[ ! $RELEASE_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+    if [[ -n $RELEASE_VERSION ]] && [[ ! $RELEASE_VERSION =~ $VERSION_RE ]]; then
         die "invalid --release-version: expected a version such as 0.1.0-alpha.24"
     fi
     if [[ -n $EXTRAS && -z $EXTRAS_SHA ]] || [[ -z $EXTRAS && -n $EXTRAS_SHA ]]; then
@@ -1197,6 +1202,25 @@ do_host_addresses() {
 # is then not applicable). Return 0 pass, 1 fail, 2 not applicable, 3 version
 # reported but not compared (no release version given: never a pass); R_MSG says why.
 
+# release_default: when no version was given, read VERSION_FILE into
+# RELEASE_VERSION. Same rule as the relay binary: a regular file, no symlink,
+# root-owned, not writable by group or others; one short line, validated, data.
+# Anything else leaves RELEASE_VERSION empty and sets RV_WHY.
+RV_WHY=''
+release_default() {
+    local f=$VERSION_FILE facts line
+    RV_WHY=''
+    [[ -z $RELEASE_VERSION ]] || return 0
+    if [[ -z $f ]]; then f=$(dirname -- "$(realpath -- "$SCRIPT_SOURCE")")/RELEASE_VERSION; fi
+    if [[ ! -e $f && ! -L $f ]]; then RV_WHY="no $f beside the script and no --release-version"; return 0; fi
+    if [[ -L $f || ! -f $f ]]; then RV_WHY="$f is not a regular file"; return 0; fi
+    facts=$(stat -c '%a' -- "$f") || { RV_WHY="cannot stat $f"; return 0; }
+    if ! root_owned "$f" || (( (8#$facts & 8#022) != 0 )); then RV_WHY="$f is not root-owned or is writable by group or others"; return 0; fi
+    line=$(head -c 100 -- "$f" | sed -n 1p) || line=''
+    if [[ ! $line =~ $VERSION_RE ]]; then RV_WHY="$f does not hold a version"; return 0; fi
+    RELEASE_VERSION=$line
+}
+
 R_MSG=''
 check_relay() {
     local p=$RELAY_BIN facts mode owner raw first
@@ -1231,7 +1255,8 @@ check_relay() {
         return 1
     fi
     first=${BASH_REMATCH[1]}
-    if [[ -z $RELEASE_VERSION ]]; then R_MSG="$p reports $first; not compared with the release (give --release-version)"; return 3; fi
+    release_default
+    if [[ -z $RELEASE_VERSION ]]; then R_MSG="$p reports $first; not compared with the release ($RV_WHY; give --release-version)"; return 3; fi
     if [[ $first != "$RELEASE_VERSION" ]]; then
         R_MSG="$p is version $first, the release is $RELEASE_VERSION: rebuild the relay from the release, replace the binary and restart stratum-relay.service"
         return 1

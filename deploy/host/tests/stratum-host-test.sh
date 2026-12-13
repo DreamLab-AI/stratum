@@ -856,7 +856,7 @@ fake_relay() {
 }
 # relay_check VERSION [SETUP]: run check_relay as the script would; RC is its status.
 relay_check() {
-    host_eval 'TU=990; RELAY_BIN='"$RELAYBIN"'; RELEASE_VERSION='"$1"'; '"${2:-}"'
+    host_eval 'TU=990; RELAY_BIN='"$RELAYBIN"'; RELEASE_VERSION='"$1"'; VERSION_FILE='"$CASE"'/none; '"${2:-}"'
         check_relay; rc=$?; echo "$R_MSG"; exit "$rc"'
 }
 
@@ -865,7 +865,36 @@ fake_relay 'if [ "$1" = --version ]; then echo "stratum-relay 0.1.0-alpha.24"; e
 relay_check 0.1.0-alpha.24
 expect "relay_matching_version_passes" "$(rc_is 0)" "$(has 'reports 0.1.0-alpha.24, the release')"
 relay_check ''
-expect "relay_without_a_release_version_is_not_a_pass" "$(rc_is 3)" "$(has 'not compared with the release')"
+expect "relay_without_a_release_version_is_not_a_pass" "$(rc_is 3)" "$(has 'not compared with the release')" "$(has 'beside the script')"
+# The default comes from the RELEASE_VERSION file beside the script.
+printf '0.1.0-alpha.24\n' >"$CASE/rv"; chmod 0644 "$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv'
+expect "bare_check_uses_the_release_version_file_and_passes_on_a_match" "$(rc_is 0)" "$(has 'the release')"
+printf '0.1.0-alpha.25\n' >"$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv'
+expect "bare_check_fails_a_relay_older_than_the_version_file" "$(rc_is 1)" "$(has 'the release is 0.1.0-alpha.25')"
+relay_check 0.1.0-alpha.24 'VERSION_FILE='"$CASE"'/rv'
+expect "release_version_flag_overrides_the_file" "$(rc_is 0)"
+printf 'not a version; touch %s/pwned2\n' "$CASE" >"$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv'
+expect "a_malformed_version_file_gives_info_and_is_data" "$(rc_is 3)" "$(has 'does not hold a version')" "$(gone "$CASE/pwned2")"
+printf '0.1.0-alpha.24\n' >"$CASE/rv"; chmod 0666 "$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv'
+expect "a_world_writable_version_file_gives_info" "$(rc_is 3)" "$(has 'writable by group or others')"
+chmod 0644 "$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv; root_owned() { [[ $1 != '"$CASE"'/rv ]]; }'
+expect "a_version_file_not_owned_by_root_gives_info" "$(rc_is 3)" "$(has 'not root-owned')"
+ln -sf "$CASE/rv" "$CASE/rvlink"
+relay_check '' 'VERSION_FILE='"$CASE"'/rvlink'
+expect "a_symlinked_version_file_gives_info" "$(rc_is 3)" "$(has 'not a regular file')"
+
+# CI guard: the shipped file equals the workspace version (run from a checkout).
+ROOT_TOML=$(cd -- "$HERE/../../.." && pwd)/Cargo.toml
+if [[ -f $ROOT_TOML ]]; then
+    WS_VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\(.*\)"$/\1/p}' "$ROOT_TOML" | sed -n 1p)
+    FILE_VERSION=$(cat -- "$HERE/../RELEASE_VERSION")
+    expect "release_version_file_equals_the_workspace_version" "$(t test -n "$WS_VERSION")" "$(t eq "$FILE_VERSION" "$WS_VERSION")"
+fi
 relay_check 0.1.0-alpha.25
 expect "relay_older_than_the_release_fails_and_says_rebuild" "$(rc_is 1)" "$(has 'is version 0.1.0-alpha.24, the release is 0.1.0-alpha.25')" "$(has 'rebuild the relay')"
 
