@@ -24,6 +24,11 @@
 # whose user differs from its own without both, since the standard library
 # ignores a failed clearing of supplementary groups. Remove them only if no
 # [[server]] has a `user`.
+# CAP_KILL: the hub stops a server by signalling its process group (SIGTERM,
+# then SIGKILL) and ignores the result. A group owned by another user cannot
+# be signalled without it, so a hung server, or a process left behind in the
+# group, would outlive its session until the hub stops. Remove it only if no
+# [[server]] has a `user`.
 #
 # Children run inside this sandbox. Add what a server needs to ReadWritePaths=;
 # a `docker exec` child also needs `group = "docker"` (the Docker socket's
@@ -41,7 +46,7 @@ RestartSec=2
 KillMode=mixed
 TimeoutStopSec=30
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID CAP_KILL
 ProtectHome=yes
 ProtectSystem=strict
 ProtectKernelTunables=yes
