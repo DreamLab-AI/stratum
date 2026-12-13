@@ -8,7 +8,7 @@
 
 Stratum turns a single Linux host into a shared home for applications and AI coding workspaces, where each member holds the keys to their own data. The operator invites people and approves the software. Each member brings a Nostr key, gets a personal [Solid pod](https://solidproject.org/), and decides which applications may read or write which parts of it. The node never holds a member's key.
 
-Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see [Where it stands](#where-it-stands) and [Maturity](#maturity). The current pre-release is `0.1.0-alpha.23`.
+Written in Rust, with `unsafe` forbidden. Licensed AGPL-3.0-only. In alpha: see [Where it stands](#where-it-stands) and [Maturity](#maturity). The current pre-release is `0.1.0-alpha.24`.
 
 ## What you get
 
@@ -87,7 +87,7 @@ Five limits of the current release are worth knowing:
 
 ## Where it stands
 
-Pre-release `0.1.0-alpha.23` is published on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.23), and its three client and library crates (`stratum-node-core`, `stratum-node-config` and `stratum-node-cli`) are on crates.io at the same version, as is `stratum-hub`. The deployment lock and the client checksum are refreshed for it. It is a hardening release that follows a third outside review of `0.1.0-alpha.22`; the earlier `0.1.0-alpha.22` is also published.
+Pre-release `0.1.0-alpha.24` is published on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.24), and its three client and library crates (`stratum-node-core`, `stratum-node-config` and `stratum-node-cli`) are on crates.io at the same version. `stratum-hub` is unchanged since alpha.23 and stays on crates.io at `0.1.0-alpha.23`. The deployment lock and the client checksum are refreshed for it. It follows the host run of `0.1.0-alpha.23` and issues #89, #90 and #93; the earlier `0.1.0-alpha.23` and `0.1.0-alpha.22` are also published.
 
 **What works today.** Install a node, claim it, invite members and give each a pod behind the gate. Run approved applications as isolated jobs on a schedule, with secrets and approved egress. Open a private AI coding workspace with `stratum attach`. Connect two nodes and share memory between them under a grant. Back up, restore and read a hash-chained audit trail. Since `0.1.0-alpha.14`, the node also serves browser origins the operator lists, takes steward invitations, mounts named project directories into a workspace, and runs several nodes on one host.
 
