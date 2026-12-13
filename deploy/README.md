@@ -282,7 +282,7 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 ### What has not been run on a host (alpha.24)
 
-Nothing in alpha.24 has been run on a host yet; the host rerun follows the release. Each change has tests that failed first, and CI runs them. Specifically not run on a host:
+Nothing in alpha.24 has been run on a host yet; the host rerun follows the release. Each change has tests that CI runs; the socket-lock tests were not shown to fail against the old code, and the stream end-reason tests fail without the change only by not compiling. Specifically not run on a host:
 
 - **PM31:** a client reading `reused` from a real attach, on a node with a worker that is kept and one that is replaced after a drift.
 - **Issue #89:** the `member suspend --wait` timeout message after a real controller restart.
