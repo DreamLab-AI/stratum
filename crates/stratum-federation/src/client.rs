@@ -229,7 +229,7 @@ pub async fn subscribe_wraps(
     tls_config: Arc<ClientConfig>,
     recipient_hex: &str,
     tx: &mpsc::Sender<SignedEvent>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<HandshakeInfo, RelayError> {
     let endpoint = RelayEndpoint::parse(relay_url)?;
     let (mut ws, handshake) = timeout(Duration::from_secs(10), connect_ws(&endpoint, tls_config))
@@ -250,43 +250,161 @@ pub async fn subscribe_wraps(
             "#p": [recipient_hex]
         }
     ]))?;
-    ws.send_text(&req).await?;
+    run_subscription(&mut ws, &req, tx, shutdown, &SubscriptionLimits::default()).await?;
+    Ok(handshake)
+}
+
+/// The time bounds of a subscription: a peer relay that stops reading or
+/// stops speaking cannot hold it (or the shutdown of the node that owns it).
+#[derive(Debug, Clone, Copy)]
+struct SubscriptionLimits {
+    /// Most time any one write to the relay may take.
+    write: Duration,
+    /// Most time without a frame from the relay. A relay pings every quarter
+    /// of its own idle limit (75 s at its default of 300 s), so a live one
+    /// is never silent this long; an error here makes the owner reconnect.
+    idle: Duration,
+}
+
+impl Default for SubscriptionLimits {
+    fn default() -> Self {
+        Self {
+            write: Duration::from_secs(10),
+            idle: Duration::from_secs(360),
+        }
+    }
+}
+
+/// One bounded write; the transport is left part-written on error, so the
+/// subscription ends.
+async fn write_within<F>(limit: Duration, write: F) -> Result<(), RelayError>
+where
+    F: std::future::Future<Output = Result<(), WsIoError>>,
+{
+    timeout(limit, write)
+        .await
+        .map_err(|_| RelayError::Timeout)?
+        .map_err(RelayError::from)
+}
+
+/// Sends the `REQ`, then forwards verified gift wraps to `tx` until the
+/// relay ends the stream, `shutdown` flips, or the relay stalls: no write
+/// takes longer than `limits.write`, no silence lasts longer than
+/// `limits.idle`, and a full `tx` does not hold off `shutdown`.
+async fn run_subscription<S>(
+    ws: &mut WsStream<S>,
+    req: &str,
+    tx: &mpsc::Sender<SignedEvent>,
+    mut shutdown: watch::Receiver<bool>,
+    limits: &SubscriptionLimits,
+) -> Result<(), RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    write_within(limits.write, ws.send_text(req)).await?;
 
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    let _ = ws.send_close().await;
-                    return Ok(handshake);
+                    // Best effort: a relay that does not take the close in
+                    // a second is dropped instead.
+                    let _ = write_within(limits.write.min(Duration::from_secs(1)), ws.send_close()).await;
+                    return Ok(());
                 }
             }
-            frame_res = ws.recv() => {
-                let Some(frame) = frame_res? else {
-                    return Ok(handshake);
+            frame_res = timeout(limits.idle, ws.recv()) => {
+                let Some(frame) = frame_res.map_err(|_| RelayError::Timeout)?? else {
+                    return Ok(());
                 };
                 match frame.opcode {
                     Opcode::Text => {
-                        if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&frame.payload) {
-                            if arr.first().and_then(Value::as_str) == Some("EVENT") {
-                                if let Some(ev_val) = arr.get(2) {
-                                    if let Ok(ev) = serde_json::from_value::<SignedEvent>(ev_val.clone()) {
-                                        if ev.kind() == NIP59_GIFT_WRAP_KIND && tx.send(ev).await.is_err() {
-                                            return Ok(handshake);
-                                        }
+                        if let Some(ev) = gift_wrap_of(&frame.payload) {
+                            tokio::select! {
+                                sent = tx.send(ev) => {
+                                    if sent.is_err() {
+                                        return Ok(());
                                     }
                                 }
+                                _ = shutdown.changed() => return Ok(()),
                             }
                         }
                     }
                     Opcode::Ping => {
-                        ws.send_pong(&frame.payload).await?;
+                        write_within(limits.write, ws.send_pong(&frame.payload)).await?;
                     }
                     Opcode::Close => {
-                        return Ok(handshake);
+                        return Ok(());
                     }
                     Opcode::Binary | Opcode::Pong | _ => {}
                 }
             }
         }
+    }
+}
+
+/// The gift wrap in a relay's `["EVENT", sub, event]` message, if it is one.
+fn gift_wrap_of(payload: &[u8]) -> Option<SignedEvent> {
+    let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(payload) else {
+        return None;
+    };
+    if arr.first().and_then(Value::as_str) != Some("EVENT") {
+        return None;
+    }
+    let ev = serde_json::from_value::<SignedEvent>(arr.get(2)?.clone()).ok()?;
+    (ev.kind() == NIP59_GIFT_WRAP_KIND).then_some(ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt as _;
+
+    fn quick() -> SubscriptionLimits {
+        SubscriptionLimits {
+            write: Duration::from_millis(300),
+            idle: Duration::from_millis(400),
+        }
+    }
+
+    /// A relay that floods pings and never reads cannot wedge the
+    /// subscription (and so the shutdown of its owner): the pong writes are
+    /// bounded, and it ends well inside the test's limit.
+    #[tokio::test]
+    async fn a_peer_that_floods_pings_and_never_reads_cannot_hang_the_subscription() {
+        let (ours, mut peer) = tokio::io::duplex(256);
+        let flood =
+            tokio::spawn(async move { while peer.write_all(&[0x89, 0x00]).await.is_ok() {} });
+        let (tx, _rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut ws = WsStream::client_over(ours);
+        let run = tokio::spawn(async move {
+            run_subscription(&mut ws, r#"["REQ","s",{}]"#, &tx, stop_rx, &quick()).await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop_tx.send(true).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the subscription ends with its pong writes blocked")
+            .unwrap();
+        assert!(ended.is_ok() || matches!(ended, Err(RelayError::Timeout)));
+        flood.abort();
+    }
+
+    /// A relay that goes silent is given up on at the idle limit (so the
+    /// owner reconnects) instead of leaving the subscription dead.
+    #[tokio::test]
+    async fn a_silent_peer_ends_the_subscription_at_the_idle_limit() {
+        let (ours, _peer) = tokio::io::duplex(4096);
+        let (tx, _rx) = mpsc::channel(4);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let mut ws = WsStream::client_over(ours);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_subscription(&mut ws, r#"["REQ","s",{}]"#, &tx, stop_rx, &quick()),
+        )
+        .await
+        .expect("ends by itself");
+        assert!(matches!(ended, Err(RelayError::Timeout)), "{ended:?}");
     }
 }

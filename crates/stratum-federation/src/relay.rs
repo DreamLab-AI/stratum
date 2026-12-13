@@ -433,7 +433,9 @@ async fn handle_connection(
                 match frame.opcode {
                     Opcode::Text => {
                         if let Err(err) = handle_client_text(
-                            &mut ws, &state, conn_id, &out_tx, &overflow, &limits, &frame.payload,
+                            &mut ws,
+                            &ConnCtx { state: &state, conn_id, out_tx: &out_tx, overflow: &overflow, limits: &limits, shutdown: shutdown.clone() },
+                            &frame.payload,
                         ).await {
                             break Err(err);
                         }
@@ -460,18 +462,32 @@ async fn handle_connection(
     result
 }
 
+/// What one client message needs from its connection.
+struct ConnCtx<'a> {
+    state: &'a Arc<RwLock<RelayState>>,
+    conn_id: u64,
+    out_tx: &'a mpsc::Sender<(String, Arc<SignedEvent>)>,
+    overflow: &'a Arc<Notify>,
+    limits: &'a RelayLimits,
+    /// The relay's shutdown signal, so a long reply can stop for it.
+    shutdown: watch::Receiver<bool>,
+}
+
 async fn handle_client_text<S>(
     ws: &mut WsStream<S>,
-    state: &Arc<RwLock<RelayState>>,
-    conn_id: u64,
-    out_tx: &mpsc::Sender<(String, Arc<SignedEvent>)>,
-    overflow: &Arc<Notify>,
-    limits: &RelayLimits,
+    ctx: &ConnCtx<'_>,
     payload: &[u8],
 ) -> Result<(), BoxError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let ConnCtx {
+        state,
+        conn_id,
+        limits,
+        ..
+    } = ctx;
+    let conn_id = *conn_id;
     let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(payload) else {
         return Ok(());
     };
@@ -502,7 +518,7 @@ where
                 }
             }
         }
-        Some("REQ") => handle_req(ws, state, conn_id, out_tx, overflow, limits, &arr).await?,
+        Some("REQ") => handle_req(ws, ctx, &arr).await?,
         Some("CLOSE") => {
             if let Some(sub_id) = arr.get(1).and_then(Value::as_str) {
                 state
@@ -521,16 +537,22 @@ where
 /// steps, then sends `EOSE`.
 async fn handle_req<S>(
     ws: &mut WsStream<S>,
-    state: &Arc<RwLock<RelayState>>,
-    conn_id: u64,
-    out_tx: &mpsc::Sender<(String, Arc<SignedEvent>)>,
-    overflow: &Arc<Notify>,
-    limits: &RelayLimits,
+    ctx: &ConnCtx<'_>,
     arr: &[Value],
 ) -> Result<(), BoxError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let ConnCtx {
+        state,
+        conn_id,
+        out_tx,
+        overflow,
+        limits,
+        ..
+    } = ctx;
+    let conn_id = *conn_id;
+    let mut shutdown = ctx.shutdown.clone();
     let Some(sub_id) = arr.get(1).and_then(Value::as_str) else {
         return Ok(());
     };
@@ -568,7 +590,7 @@ where
                 } else {
                     filters
                 },
-                tx: out_tx.clone(),
+                tx: (*out_tx).clone(),
                 overflow: Arc::clone(overflow),
             },
         );
@@ -577,23 +599,36 @@ where
     // History goes out in bounded steps, each taking the lock afresh
     // and sharing the stored events, so a client that is not reading
     // pins one step, not the store.
-    loop {
-        let (batch, next) = state
-            .read()
-            .await
-            .replay_batch(&replay_filters, cursor, end);
-        cursor = next;
-        for ev in &batch {
-            let msg = event_message(sub_id, ev)?;
-            send_text(ws, limits.write_timeout, &msg).await?;
+    //
+    // The whole replay has the idle limit as its deadline and stops for
+    // shutdown: a client that reads just fast enough for each write to pass
+    // cannot hold its connection permit through a long history. Events
+    // evicted from the store while the replay is paused are skipped (the
+    // cursor moves to the oldest still stored), so a replay sends the events
+    // still present when it reaches them.
+    let replay = async {
+        loop {
+            let (batch, next) = state
+                .read()
+                .await
+                .replay_batch(&replay_filters, cursor, end);
+            cursor = next;
+            for ev in &batch {
+                let msg = event_message(sub_id, ev)?;
+                send_text(ws, limits.write_timeout, &msg).await?;
+            }
+            if cursor >= end {
+                break;
+            }
         }
-        if cursor >= end {
-            break;
-        }
+        let eose = serde_json::to_string(&serde_json::json!(["EOSE", sub_id]))?;
+        send_text(ws, limits.write_timeout, &eose).await
+    };
+    tokio::select! {
+        done = timeout(limits.idle_timeout, replay) => done
+            .map_err(|_| BoxError::from("replay to the client took longer than the idle limit"))?,
+        _ = shutdown.changed() => Err(BoxError::from("relay shutting down")),
     }
-    let eose = serde_json::to_string(&serde_json::json!(["EOSE", sub_id]))?;
-    send_text(ws, limits.write_timeout, &eose).await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -975,49 +1010,11 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(seen.len(), total, "every stored event is replayed once");
-        // Eviction while a replay is paused skips what is gone, never panics.
-        state.first_seq = 10;
-        for _ in 0..10 {
-            state.events.pop_front();
-        }
-        let (batch, _) = state.replay_batch(&[], 0, end);
-        assert!(batch.len() <= REPLAY_BATCH);
-    }
-
-    /// More history than one step is replayed whole, in order, then `EOSE`.
-    #[tokio::test]
-    async fn history_longer_than_one_step_is_replayed_in_full_and_in_order() {
-        let rig = rig(RelayLimits::default()).await;
-        let recipient = NostrSecretKey::from_hex(&"44".repeat(32)).unwrap().public();
-        let total = REPLAY_BATCH * 2 + 7;
-        let mut publisher = rig.client().await;
-        let mut ids = Vec::new();
-        for n in 0..total {
-            let ev = signed_wrap(&recipient, u8::try_from(n).unwrap());
-            ids.push(ev.id().to_hex());
-            let msg = serde_json::to_string(&serde_json::json!(["EVENT", ev])).unwrap();
-            publisher.send_text(&msg).await.expect("publish");
-            let ok = publisher.recv().await.expect("recv").expect("frame");
-            assert!(String::from_utf8(ok.payload).unwrap().contains("true"));
-        }
-        let mut reader = rig.client().await;
-        reader
-            .send_text(r#"["REQ","h",{"kinds":[1059]}]"#)
-            .await
-            .expect("req");
-        let mut got = Vec::new();
-        loop {
-            let frame = reader.recv().await.expect("recv").expect("frame");
-            let v: Value = serde_json::from_slice(&frame.payload).expect("json");
-            match v[0].as_str() {
-                Some("EVENT") => got.push(v[2]["id"].as_str().unwrap().to_owned()),
-                Some("EOSE") => break,
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-        assert_eq!(got, ids);
-        rig.handle.shutdown().await;
+        let stored: Vec<String> = state.events.iter().map(|e| e.id().to_hex()).collect();
+        assert_eq!(
+            seen, stored,
+            "every stored event is replayed once, in order"
+        );
     }
 
     /// A client that floods pings and never reads the pongs blocks the
@@ -1072,16 +1069,143 @@ mod tests {
         rig.handle.shutdown().await;
     }
 
-    /// A write to a peer that never reads gives up at its limit, for any
-    /// frame kind.
+    /// A `CLOSE` to a peer that never reads is given up at its limit, so
+    /// cleanup can always drop the transport.
     #[tokio::test]
-    async fn a_pong_to_a_peer_that_never_reads_times_out() {
-        let (relay_side, _peer_side) = tokio::io::duplex(64);
+    async fn a_close_to_a_peer_that_never_reads_is_given_up() {
+        let (relay_side, _peer_side) = tokio::io::duplex(1);
         let mut ws = WsStream::server_over(relay_side);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            send_close(&mut ws, Duration::from_secs(60)),
+        )
+        .await
+        .expect("the close is bounded by CLOSE_TIMEOUT, not the write limit");
+    }
+
+    fn replay_fixture(total: usize) -> (RelayState, Vec<String>) {
+        let recipient = NostrSecretKey::from_hex(&"44".repeat(32)).unwrap().public();
+        let mut state = RelayState::new();
+        for n in 0..total {
+            state.store_and_fanout(&signed_wrap(&recipient, u8::try_from(n).unwrap()));
+        }
+        let ids = state.events.iter().map(|e| e.id().to_hex()).collect();
+        (state, ids)
+    }
+
+    /// A paused replay whose oldest events were evicted resumes at the oldest
+    /// still stored and sends exactly those, in order.
+    #[test]
+    fn a_replay_resumed_after_eviction_skips_what_is_gone_and_only_that() {
+        let (mut state, _) = replay_fixture(REPLAY_BATCH * 2 + 5);
+        let end = state.end_seq();
+        let (first_batch, cursor) = state.replay_batch(&[], 0, end);
+        assert_eq!(first_batch.len(), REPLAY_BATCH);
+        assert_eq!(cursor, u64::try_from(REPLAY_BATCH).unwrap());
+        // Evict the oldest events past the cursor while the replay waits.
+        let evicted = REPLAY_BATCH + 10;
+        for _ in 0..evicted {
+            state.events.pop_front();
+        }
+        state.first_seq += u64::try_from(evicted).unwrap();
+        let survivors: Vec<String> = state.events.iter().map(|e| e.id().to_hex()).collect();
+        let mut got = Vec::new();
+        let mut at = cursor;
+        loop {
+            let (batch, next) = state.replay_batch(&[], at, end);
+            got.extend(batch.iter().map(|e| e.id().to_hex()));
+            at = next;
+            if at >= end {
+                break;
+            }
+        }
+        assert_eq!(got, survivors, "exactly the events still stored, in order");
+    }
+
+    /// One duplex-backed `REQ` against a store of `total` events, with the
+    /// reader taking a few bytes at a time.
+    async fn trickle_req(
+        limits: RelayLimits,
+        total: usize,
+        stop: Option<watch::Sender<bool>>,
+        stop_rx: watch::Receiver<bool>,
+        stop_after: Duration,
+    ) -> (Result<(), BoxError>, Duration) {
+        use tokio::io::AsyncReadExt as _;
+        let (state, _) = replay_fixture(total);
+        let state = Arc::new(RwLock::new(state));
+        let (relay_side, mut reader) = tokio::io::duplex(64);
+        let mut ws = WsStream::server_over(relay_side);
+        let (out_tx, _out_rx) = mpsc::channel(8);
+        let overflow = Arc::new(Notify::new());
+        let drain = tokio::spawn(async move {
+            let mut byte = [0u8; 8];
+            // Slow but steady: every write is taken well inside the write
+            // limit, so only the replay's own deadline can end it.
+            while reader.read(&mut byte).await.is_ok_and(|n| n > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        if let Some(stop) = stop {
+            tokio::spawn(async move {
+                tokio::time::sleep(stop_after).await;
+                let _ = stop.send(true);
+            });
+        }
+        let ctx = ConnCtx {
+            state: &state,
+            conn_id: 1,
+            out_tx: &out_tx,
+            overflow: &overflow,
+            limits: &limits,
+            shutdown: stop_rx,
+        };
         let started = tokio::time::Instant::now();
-        let result = send_pong(&mut ws, Duration::from_millis(200), &[7u8; 125]).await;
-        assert!(result.is_err(), "the pong write is bounded");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let result = handle_req(
+            &mut ws,
+            &ctx,
+            &[serde_json::json!("REQ"), serde_json::json!("h")],
+        )
+        .await;
+        drain.abort();
+        (result, started.elapsed())
+    }
+
+    /// A reader that takes each write inside the write limit but reads too
+    /// slowly to finish the history is given up on at the idle limit, so it
+    /// cannot hold its connection permit through a long replay.
+    #[tokio::test]
+    async fn a_trickle_reader_is_cut_off_at_the_idle_limit() {
+        let limits = RelayLimits {
+            idle_timeout: Duration::from_millis(500),
+            write_timeout: Duration::from_secs(30),
+            ..RelayLimits::default()
+        };
+        let (_stop, stop_rx) = watch::channel(false);
+        let (result, took) = trickle_req(limits, 200, None, stop_rx, Duration::ZERO).await;
+        assert!(result.is_err(), "the replay did not finish");
+        assert!(
+            took < Duration::from_secs(5),
+            "ended at the idle limit: {took:?}"
+        );
+    }
+
+    /// A replay stops for the relay's shutdown instead of finishing.
+    #[tokio::test]
+    async fn a_replay_stops_for_shutdown() {
+        let limits = RelayLimits {
+            idle_timeout: Duration::from_secs(600),
+            write_timeout: Duration::from_secs(30),
+            ..RelayLimits::default()
+        };
+        let (stop, stop_rx) = watch::channel(false);
+        let (result, took) =
+            trickle_req(limits, 200, Some(stop), stop_rx, Duration::from_millis(300)).await;
+        assert!(result.is_err(), "the replay did not finish");
+        assert!(
+            took < Duration::from_secs(5),
+            "ended for shutdown: {took:?}"
+        );
     }
 
     /// An `EVENT` whose signature does not match is answered

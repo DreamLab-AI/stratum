@@ -106,7 +106,10 @@ fn spec_limits(spec: &ContainerSpec) -> RunLimits {
 /// What differs between a running worker and the spec ensure would create
 /// now, beyond the bind mounts: the image, the resource limits, the tmpfs
 /// mounts (their sizes) and the open-file limit.
-fn config_differences(found: &NormalisedProfile, spec: &ContainerSpec) -> Vec<&'static str> {
+pub(crate) fn config_differences(
+    found: &NormalisedProfile,
+    spec: &ContainerSpec,
+) -> Vec<&'static str> {
     let mut out = Vec::new();
     if found.image != spec.image.as_str() {
         out.push("image");

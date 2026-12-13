@@ -148,6 +148,156 @@ fn e3b_13_docker_inspect_normalises_to_the_expected_profile() {
     );
 }
 
+/// A workspace spec made as the runner makes it, with the given sizing.
+fn workspace_spec_with(sizing: &crate::profile::WorkspaceSizing) -> crate::backend::ContainerSpec {
+    use crate::profile::{workspace_spec, WorkspaceSockets};
+    use crate::validate::Ceilings;
+    workspace_spec(
+        &node(),
+        &super::did(2),
+        1,
+        "slot0",
+        "/srv/ws/slot0",
+        &super::image(0xcd),
+        &Ceilings::DEFAULT,
+        &WorkspaceSockets::default(),
+        sizing,
+    )
+}
+
+/// An inspect document shaped as a real daemon returns it for a container
+/// created from `created`'s create body: `HostConfig` echoed as sent, `null`
+/// for a `Ulimits` that was not sent, and `daemon_ulimits` appended as a
+/// daemon with `default-ulimits` would.
+fn inspect_as_docker_returns_it(
+    created: &crate::backend::ContainerSpec,
+    daemon_ulimits: &[serde_json::Value],
+) -> serde_json::Value {
+    let body = serde_json::to_value(crate::docker::create_body(created)).expect("serialises");
+    let mut host = body["HostConfig"].clone();
+    let mut ulimits = host["Ulimits"].as_array().cloned().unwrap_or_default();
+    ulimits.extend_from_slice(daemon_ulimits);
+    host["Ulimits"] = if ulimits.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Array(ulimits)
+    };
+    serde_json::json!({
+        "Image": created.image.as_str(),
+        "Config": {"Image": created.image.as_str(), "Env": []},
+        "HostConfig": host,
+    })
+}
+
+/// The safety property of finding 8, through the real path: a worker made
+/// from today's spec, read back as a daemon reports it, is not a difference;
+/// each of `/tmp` size, home size and `nofile` changed alone is.
+#[test]
+fn a_worker_as_docker_reports_it_is_kept_and_each_changed_size_is_not() {
+    use crate::profile::{normalise, WorkspaceSizing};
+    use crate::workspaces::config_differences;
+    let base = WorkspaceSizing::default();
+    let with_nofile = WorkspaceSizing {
+        nofile: Some(4096),
+        ..base
+    };
+    let daemon_default =
+        serde_json::json!({"Name": "nofile", "Soft": 1_048_576, "Hard": 1_048_576});
+    let daemon_other = serde_json::json!({"Name": "nproc", "Soft": 64000, "Hard": 64000});
+
+    for (what, sizing, extra) in [
+        ("no nofile, none reported", base, vec![]),
+        (
+            "no nofile, daemon default nofile",
+            base,
+            vec![daemon_default],
+        ),
+        (
+            "no nofile, daemon default nproc",
+            base,
+            vec![daemon_other.clone()],
+        ),
+        ("nofile set, echoed", with_nofile, vec![]),
+        (
+            "nofile set, other daemon default",
+            with_nofile,
+            vec![daemon_other],
+        ),
+    ] {
+        let spec = workspace_spec_with(&sizing);
+        let found = normalise(&inspect_as_docker_returns_it(&spec, &extra)).expect("normalises");
+        assert_eq!(
+            config_differences(&found, &spec),
+            Vec::<&str>::new(),
+            "{what}"
+        );
+    }
+
+    // Created with `base`, the configuration now asks for something else.
+    let created = workspace_spec_with(&base);
+    let found = normalise(&inspect_as_docker_returns_it(&created, &[])).expect("normalises");
+    for (what, sizing, member) in [
+        (
+            "tmp size",
+            WorkspaceSizing {
+                tmp_bytes: base.tmp_bytes / 2,
+                ..base
+            },
+            "tmpfs",
+        ),
+        (
+            "home size",
+            WorkspaceSizing {
+                home_bytes: base.home_bytes / 2,
+                ..base
+            },
+            "tmpfs",
+        ),
+        ("nofile set", with_nofile, "nofile"),
+    ] {
+        let now = workspace_spec_with(&sizing);
+        assert_eq!(config_differences(&found, &now), vec![member], "{what}");
+    }
+    // Created with a nofile, now another.
+    let created = workspace_spec_with(&with_nofile);
+    let found = normalise(&inspect_as_docker_returns_it(&created, &[])).expect("normalises");
+    let now = workspace_spec_with(&WorkspaceSizing {
+        nofile: Some(2048),
+        ..base
+    });
+    assert_eq!(
+        config_differences(&found, &now),
+        vec!["nofile"],
+        "nofile changed"
+    );
+}
+
+/// The tmpfs option strings `0.1.0-alpha.22` sent for a workspace worker,
+/// verbatim. Reuse compares what a live worker reports with what the spec
+/// asks for now, so editing any of these strings makes every existing worker
+/// look changed: every member's tmux session is recreated at the next
+/// ensure. If this test fails, that is what the edit does.
+#[test]
+fn the_workspace_tmpfs_strings_of_alpha_22_are_unchanged() {
+    use crate::profile::WorkspaceSizing;
+    let spec = workspace_spec_with(&WorkspaceSizing::default());
+    let expected = std::collections::BTreeMap::from([
+        (
+            "/tmp".to_owned(),
+            "size=536870912,nosuid,nodev,uid=65532,gid=65532,mode=0700".to_owned(),
+        ),
+        (
+            "/run/tmux".to_owned(),
+            "size=16777216,noexec,nosuid,nodev,uid=65532,gid=65532,mode=0700".to_owned(),
+        ),
+        (
+            "/home/stratum".to_owned(),
+            "size=134217728,nosuid,nodev,uid=65532,gid=65532,mode=0700".to_owned(),
+        ),
+    ]);
+    assert_eq!(spec.tmpfs, expected);
+}
+
 /// `HostConfig.Ulimits` as the daemon reports it: the `nofile` entry is read
 /// whatever else is listed, and its absence reads as none.
 #[test]

@@ -233,7 +233,7 @@ fn bind_options(options: BindOptions) -> Option<MountBindOptions> {
 
 /// Translates a spec into the Engine API's create body. Every member comes
 /// from the spec; nothing else is set.
-fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
+pub(crate) fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
     let mounts = spec
         .mounts
         .iter()
