@@ -903,6 +903,7 @@ located_check() {
         source "$1"
         PATH=$SAVED_PATH
         define_stubs
+        # shellcheck disable=SC2034
         TU=990 RELAY_BIN=$RELAYBIN
         check_relay; rc=$?; echo "$R_MSG"; exit "$rc"
     ) >"$T/out" 2>&1 || RC=$?
