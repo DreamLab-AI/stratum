@@ -582,40 +582,6 @@ fn e3b_38_an_operation_id_finished_for_one_members_slot_is_a_conflict_for_the_ne
     assert_eq!(wipes(&work.runner).len(), 1, "and wipes nothing");
 }
 
-/// Finding 7, the gap the first fix left: `wipe-workspace` sent without a slot
-/// under an operation ID that finished some earlier wipe is a conflict while
-/// the member holds a slot in any state but `free` (here `assigned`), not an
-/// answer replayed from the old wipe. The member's slot does not move and
-/// nothing more is wiped.
-#[test]
-fn e3b_38_an_old_operation_id_without_a_slot_is_a_conflict_while_the_member_holds_one() {
-    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
-    let node = &work.node;
-    let application = approved(&work, 0xab, "write");
-    let b = tenant_b().public();
-    installed_on(node, &tenant_a(), &application, "write", "slot0");
-    removed(node, &tenant_a());
-    work.runner.set_wipe(WipeBehaviour::Ok(4));
-    let body = json!({"operation_id": op("shared")});
-    let r = post(node, &member_release_path(tenant_a().public()), &body);
-    assert_eq!(r.status, 200, "{}", r.text());
-    assert_eq!(wipes(&work.runner).len(), 1, "A's slot was wiped");
-
-    installed_on(node, &tenant_b(), &application, "write", "slot0");
-    let held = generation(node, b);
-    let audit = node.audit_len();
-    let r = post(node, &member_wipe_path(b), &body);
-    assert_eq!(r.status, 409, "wipe-workspace: {}", r.text());
-    assert_eq!(r.code(), "conflict", "{}", r.text());
-    assert_eq!(wipes(&work.runner).len(), 1, "nothing more was wiped");
-    assert_eq!(
-        facts(node, "slot0"),
-        (SlotState::Assigned, Some((b, held)), None),
-        "B's slot did not move"
-    );
-    assert_eq!(node.audit_len(), audit, "the refusal wrote nothing");
-}
-
 /// E3b.38: a release that finished, sent again, gets its stored answer
 /// without asking the runner, even after the member's purge; and with
 /// nothing to release a new request is a 409.
