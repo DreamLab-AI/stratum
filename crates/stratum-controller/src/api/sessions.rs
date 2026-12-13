@@ -570,7 +570,7 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         generation,
         slot: slot.clone(),
     };
-    runner
+    let ensured = runner
         .blocking()
         .ensure_workspace(&ensure_req)
         .map_err(|err| map_ensure_error(&err))?;
@@ -611,6 +611,7 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
             slot,
             session: request.session,
             expires_at,
+            reused: Some(ensured.reused),
         },
     ))
 }

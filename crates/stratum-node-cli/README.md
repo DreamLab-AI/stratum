@@ -787,6 +787,14 @@ stratum attach
 - **`attach` says when its stream was cut.** It exits 0 only after the
   node's WebSocket Close frame or a clean TLS close; a dropped connection or
   a truncated stream exits 2. Opening the stream has one 30-second deadline.
+- **`attach` says whether it reused your workspace worker.** From
+  `0.1.0-alpha.24`, when the node tells it, `attach` writes one line to
+  standard error before the stream opens, in every output format:
+  `workspace worker: reused`, or `workspace worker: new (started or replaced
+  for this attach)`. A node before alpha.24 does not say, so nothing is
+  printed (unknown is not "new"). Standard output stays the terminal's, so
+  `--json` adds no JSON line to it. Library users read
+  `AttachTicketResponse::reused`, an `Option<bool>`.
 
 Administrator commands (`--url`) stay on loopback plain HTTP: the
 administrative API is not served through the public origin.

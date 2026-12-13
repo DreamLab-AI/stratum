@@ -207,6 +207,27 @@ fn sessions_attach_then_stream_upgrades_and_a_ticket_is_single_use_and_bound_to_
     );
 }
 
+/// The `reused` clause of PM31 (alpha.24): the attach answer carries the runner's `reused`. The
+/// first attach starts the worker (`false`), the next finds it running
+/// (`true`), and one after the runner replaced the worker (a drift in its
+/// mounts, image or limits) is `false` again and then `true` once more.
+#[test]
+fn sessions_attach_answers_reused_false_then_true_and_false_again_after_a_replacement() {
+    let work = attachable();
+    let node = &work.node;
+    let reused = |session: &str| {
+        let mut answer = send(node, &attach_request(node, &tenant_a(), session));
+        assert_eq!(answer.status, 200, "attach: {}", answer.head);
+        answer.body_json()["reused"].clone()
+    };
+
+    assert_eq!(reused("main"), json!(false), "the first attach starts it");
+    assert_eq!(reused("main"), json!(true), "the next finds it running");
+    work.runner.replace_workspace_workers();
+    assert_eq!(reused("main"), json!(false), "a replaced worker is new");
+    assert_eq!(reused("main"), json!(true), "and then reused again");
+}
+
 /// Finding 14: a captured attach request is refused when sent again, and
 /// so is a captured stream request, whatever ticket header it carries; the
 /// refused stream request does not consume the ticket.

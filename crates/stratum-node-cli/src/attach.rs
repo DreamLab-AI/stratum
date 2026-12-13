@@ -707,8 +707,19 @@ impl Session {
         let (ticket, _raw): (AttachTicketResponse, serde_json::Value) = gate
             .fetch_when_node_starts(&request, &key, MAX_RESPONSE_BYTES, *self.output())?
             .into_json(Route::Admission)?;
+        let reused = ticket.reused;
         let ticket = Ticket::parse(ticket.ticket)?;
         redact::register_text_secret(ticket.as_str());
+        // Standard output is the terminal's from here on, in every format,
+        // so what the node said about the worker goes to standard error. A
+        // node that did not say (alpha.23 or earlier) gets no line.
+        if let Some(reused) = reused {
+            self.output().note(if reused {
+                "workspace worker: reused"
+            } else {
+                "workspace worker: new (started or replaced for this attach)"
+            })?;
+        }
 
         let stream_auth = gate.sign(&key, &Request::new("GET", STREAM_PATH, "*/*"))?;
         let deadline = Instant::now() + STREAM_SETUP_DEADLINE;

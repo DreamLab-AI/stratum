@@ -134,6 +134,16 @@ pub struct AttachTicketResponse {
     pub slot: String,
     /// Private tmux session name that the stream attaches to.
     pub session: String,
+    /// Whether this attach found the member's workspace worker already
+    /// running and kept it (`Some(true)`), or started or replaced it
+    /// (`Some(false)`: a replaced worker ends the member's `tmux` sessions).
+    ///
+    /// `None` means the node did not say: an alpha.23 or earlier node leaves
+    /// the key out, and a client must read that as unknown, never as
+    /// `false`. A node from alpha.24 always says. The key is left out of the
+    /// JSON when `None`, so an older client sees the answer it always saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<bool>,
 }
 
 /// JSON control messages sent as WebSocket text frames on
@@ -395,7 +405,48 @@ mod tests {
     use super::ws::{
         accept_key, decode_frame, encode_frame, is_valid_client_key, FrameError, Opcode, Role,
     };
-    use super::{clamp_term_size, is_valid_session_name, AttachControl, AttachRequest};
+    use super::{
+        clamp_term_size, is_valid_session_name, AttachControl, AttachRequest, AttachTicketResponse,
+    };
+
+    const TICKET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn answer(reused: &str) -> String {
+        format!(
+            r#"{{"ticket":"{TICKET}","expires_at":1800000000,"slot":"slot0","session":"main"{reused}}}"#
+        )
+    }
+
+    /// An answer from an alpha.23 node has no `reused` key: it reads as
+    /// unknown, not as `false`.
+    #[test]
+    fn an_attach_answer_without_reused_reads_as_unknown() {
+        let read: AttachTicketResponse = serde_json::from_str(&answer("")).expect("parses");
+        assert_eq!(read.reused, None);
+    }
+
+    #[test]
+    fn an_attach_answer_carries_reused_true_and_false() {
+        for (text, want) in [(r#","reused":true"#, true), (r#","reused":false"#, false)] {
+            let read: AttachTicketResponse = serde_json::from_str(&answer(text)).expect("parses");
+            assert_eq!(read.reused, Some(want), "{text}");
+            let back = serde_json::to_value(&read).expect("serialises");
+            assert_eq!(back["reused"], want, "{text}");
+        }
+    }
+
+    /// The key is left out when unknown, so a serialised answer from this
+    /// type is byte for byte what an older node sent, and an older client
+    /// (this type before the field) ignores the key when it is there.
+    #[test]
+    fn an_unknown_reused_is_left_out_of_the_json() {
+        let read: AttachTicketResponse = serde_json::from_str(&answer("")).expect("parses");
+        let value = serde_json::to_value(&read).expect("serialises");
+        assert!(value.get("reused").is_none(), "{value}");
+        let with_null: AttachTicketResponse =
+            serde_json::from_str(&answer(r#","reused":null"#)).expect("null is unknown too");
+        assert_eq!(with_null.reused, None);
+    }
 
     #[test]
     fn rfc6455_accept_key_vector() {

@@ -69,6 +69,10 @@ The verifier is stricter than NIP-98:
 - **It does not record a key suite.** A principal is a secp256k1 key with no suite label; any future migration to another signature scheme is not prepared for in this type.
 - **Zeroising is best effort.** Temporary copies made while parsing a key are not all reachable, and memory dumps and swap are outside what it can promise.
 
+## Attach answer, `reused` (0.1.0-alpha.24)
+
+`AttachTicketResponse`, the body of `POST /api/v1/sessions/attach`, gains `reused: Option<bool>`: `Some(true)` when the member's workspace worker was found running and kept, `Some(false)` when that attach started or replaced it, and `None` when the node did not say. The field is `#[serde(default, skip_serializing_if = "Option::is_none")]`, so an answer from an alpha.23 node (no key) reads as `None`, never `false`, and an answer from this type with `None` is the bytes it was. The struct has no `deny_unknown_fields`, so an older client ignores the key. The struct is not `#[non_exhaustive]`: code that builds one with a struct literal must add the field.
+
 ## Step 3b-2 additions
 
 Step 3b-2 shipped in alpha.4. The [two-daemon trial](../evidence/step-3/step-3b2-host-trial.md) records the host checks.

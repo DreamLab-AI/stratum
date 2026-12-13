@@ -920,6 +920,9 @@ struct Script {
     /// The error code of those refusals (`busy` for a node that has just
     /// started).
     fence_code: &'static str,
+    /// The `reused` key of the attach answer: `None` leaves it out, as an
+    /// alpha.23 node does.
+    reused: Option<bool>,
 }
 
 impl Default for Script {
@@ -930,6 +933,7 @@ impl Default for Script {
             end: End::Close,
             fenced: Arc::default(),
             fence_code: "busy",
+            reused: None,
         }
     }
 }
@@ -1128,13 +1132,16 @@ fn session_connection(
             );
         }
         ("POST", "/api/v1/sessions/attach") => {
-            let reply = serde_json::json!({
+            let mut reply = serde_json::json!({
                 "ticket": script.ticket,
                 "expires_at": now.as_secs() + 60,
                 "slot": "default",
                 "session": "main",
-            })
-            .to_string();
+            });
+            if let Some(reused) = script.reused {
+                reply["reused"] = reused.into();
+            }
+            let reply = reply.to_string();
             let _ = write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -1262,6 +1269,51 @@ fn attach_streams_a_terminal_over_tls() {
         [HYBRID, HYBRID],
         "the ticket request and the stream each used the hybrid group"
     );
+}
+
+/// The `reused` clause of PM31 (alpha.24): the attach answer says whether the member's worker was
+/// reused, and `attach` says so once on standard error, in either format,
+/// before the stream; standard output stays the terminal's. An answer
+/// without the key (an alpha.23 node) says nothing: unknown is not "new".
+#[test]
+fn attach_says_on_standard_error_whether_the_worker_was_reused() {
+    let Some(certs) = certs() else { return };
+    let fx = Fixture::new();
+    let ca = certs.text("ca.pem");
+    for (reused, line) in [
+        (Some(true), "workspace worker: reused"),
+        (Some(false), "workspace worker: new"),
+        (None, "workspace worker:"),
+    ] {
+        for json in [false, true] {
+            let s = tls_sessions(
+                certs,
+                Script {
+                    reused,
+                    ..Script::default()
+                },
+                TlsClose::Sent,
+            );
+            let url = s.origin.url();
+            let mut args = vec!["--origin", &url, "--ca-file", &ca];
+            if json {
+                args.insert(0, "--json");
+            }
+            let run = attach(&fx, &args);
+            assert_eq!(run.code, Some(0), "{reused:?} json={json}: {}", run.stderr);
+            assert_eq!(
+                run.stderr.contains(line),
+                reused.is_some(),
+                "{reused:?} json={json}: stderr: {}",
+                run.stderr
+            );
+            assert!(
+                !run.stdout.contains("workspace worker"),
+                "{reused:?} json={json}: the terminal stream is untouched: {}",
+                run.stdout
+            );
+        }
+    }
 }
 
 // ----- PO28: the ticket ---------------------------------------------------

@@ -190,7 +190,7 @@ mod tests {
             "wildcard requires dot boundary"
         );
         assert!(!list.allows_host("example.com"), "unlisted blocked");
-        assert!(!list.allows_host("10.10.10.1"), "ip literal blocked");
+        assert!(!list.allows_host("192.0.2.1"), "ip literal blocked");
         assert!(list.allows_port(443), "443 allowed");
         assert!(!list.allows_port(80), "80 blocked");
     }
@@ -199,16 +199,16 @@ mod tests {
     fn anti_ssrf_blocks_private_and_metadata_ips() {
         for blocked in [
             "127.0.0.1",
-            "10.10.10.1",
+            "10.0.0.1",
             "172.16.0.1",
-            "192.168.2.1",
+            "192.168.0.1",
             "169.254.169.254",
-            "100.89.121.85",
+            "100.64.0.1",
             "0.0.0.0",
             "::1",
             "fc00::1",
             "fe80::1",
-            "::ffff:10.10.10.1",
+            "::ffff:10.0.0.1",
             "::ffff:127.0.0.1",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
