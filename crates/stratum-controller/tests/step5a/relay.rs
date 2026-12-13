@@ -205,6 +205,10 @@ fn fr1_fr3_a_held_node_dials_no_relay_and_a_released_one_does() {
     let peer = PeerSigner::start();
     trust(&s.node, peer.did, &relay.url());
     let s = s.restart_restored(Restore::Step5);
+    // The node that was running before the restart (not held, with the peer
+    // already trusted) may have dialled the relay; only what the held node
+    // does is counted.
+    relay.reset();
     assert!(restored(&s.node));
     std::thread::sleep(POLL * 3);
     assert_eq!(relay.connections(), 0, "no connection while held");
