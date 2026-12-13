@@ -1325,7 +1325,9 @@ async fn pump_upgraded(
         // The client holds output it will not read. A graceful close would
         // queue its FIN behind that output and leave the connection open
         // for as long as the client likes; a reset ends it now.
-        let _ = conn.stream.set_zero_linger();
+        if conn.stream.set_zero_linger().is_ok() {
+            conn.abandon();
+        }
     }
 }
 

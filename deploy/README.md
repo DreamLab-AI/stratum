@@ -1081,7 +1081,7 @@ STRATUM_PURGE_MEMBER=did:nostr:<member> \
 docker compose -f deploy/compose.yml up -d
 ```
 
-Purge prints the archive reference or the waiver first, then every name it deletes. It refuses while the node holds the state lock, for a member who is not removed or cancelled, and before the grace has passed. The grace is never shorter than 120 seconds: with `membership.removal_grace_days` at 0 a purge still waits until about two minutes after the removal (on a node with the grace at 0, `stratumd purge` was refused until about 130 seconds after the removal, with the message that purge is not allowed before the stored time). If it is interrupted, run it again: it finishes the job. It deletes the live copy only; backups and archives still hold the data until you delete them.
+Purge prints the archive reference or the waiver first, then every name it deletes. It refuses while the node holds the state lock, for a member who is not removed or cancelled, and before the grace has passed. The grace is never shorter than 120 seconds: with `membership.removal_grace_days` at 0 a purge still waits until two minutes after the removal, and `stratumd purge` before then is refused with the message that purge is not allowed before the stored time. If it is interrupted, run it again: it finishes the job. It deletes the live copy only; backups and archives still hold the data until you delete them.
 
 A key whose data has been purged can be invited again, and joins with an empty pod. If the member had a workspace slot it must be wiped first: see [Wiping a workspace](#wiping-a-workspace).
 

@@ -806,7 +806,7 @@ async fn stream_handshake(
             },
         )
         .await;
-        tracing::info!(member = %owner, slot = %slot, session = %session, reason = reason.as_str(), "workspace session stream closed");
+        log_stream_closed(&owner, &slot, &session, reason);
     });
 
     let accept = ws::accept_key(&ws_key);
@@ -910,6 +910,12 @@ async fn write_pty_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> st
         stream.write_all(payload).await?;
     }
     stream.flush().await
+}
+
+/// The one line logged when a stream ends: who, which slot and session, and
+/// why.
+fn log_stream_closed(owner: &DidNostr, slot: &str, session: &str, reason: EndReason) {
+    tracing::info!(member = %owner, slot = %slot, session = %session, reason = reason.as_str(), "workspace session stream closed");
 }
 
 /// Why a workspace session stream ended, logged as the closing line's
@@ -1994,6 +2000,33 @@ mod tests {
         let path = dir.join(CEILING_FILE_NAME);
         std::fs::write(&path, content).expect("write");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+
+    /// The closing line names the reason, and carries nothing a ticket or a
+    /// key could be read from.
+    #[test]
+    fn the_closing_line_carries_the_reason() {
+        let log = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            super::log_stream_closed(
+                &test_did(3),
+                "slot0",
+                "main",
+                super::EndReason::ClientWriteTimeout,
+            );
+        });
+        let text = String::from_utf8(log.0.lock().expect("log").clone()).expect("utf-8");
+        assert!(text.contains("workspace session stream closed"), "{text}");
+        assert!(text.contains("reason=\"client_write_timeout\""), "{text}");
+        assert!(
+            text.contains("slot=slot0") && text.contains("session=main"),
+            "{text}"
+        );
+        assert!(!text.to_lowercase().contains("ticket"), "{text}");
     }
 
     fn refusal_text(err: &ApiError) -> String {

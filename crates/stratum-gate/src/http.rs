@@ -378,6 +378,9 @@ pub enum HeadError {
 pub struct Conn<S> {
     pub(crate) stream: S,
     buf: Vec<u8>,
+    /// Set when the socket is to be reset, not closed politely: its
+    /// [`shutdown`](Self::shutdown) then does nothing.
+    aborted: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
@@ -386,7 +389,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         Self {
             stream,
             buf: Vec::new(),
+            aborted: false,
         }
+    }
+
+    /// Marks the connection as abandoned: the caller has set the socket to
+    /// reset on close, so [`shutdown`](Self::shutdown) skips its polite
+    /// close and its read of what the peer still sends.
+    pub(crate) fn abandon(&mut self) {
+        self.aborted = true;
     }
 
     /// Takes any unread bytes already buffered after the request head.
@@ -653,6 +664,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// a 413 or 400 sent before the body it refers to was read). The gate
     /// lingers 500 ms.
     pub async fn shutdown(&mut self, linger: Duration) {
+        if self.aborted {
+            return;
+        }
         let _ = self.stream.flush().await;
         let _ = self.stream.shutdown().await;
         let drain = async {

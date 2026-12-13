@@ -15,11 +15,17 @@
 //!   sits there without closing is dropped.
 //!
 //! The controller applies the same 10 seconds to its own writes to a client
-//! that does not read. At the gate the bound counts from the moment the
-//! client's TCP window fills, which is earlier than the moment the
-//! controller's own write blocks (the buffer between them fills first), so a
-//! client that stalls is now cut a little sooner than the controller alone
-//! would cut it. A client that makes progress, however slowly, is not cut.
+//! that does not read, but the gate's bound is a change in behaviour, not
+//! only a backstop: it counts from the moment the client's TCP window is full
+//! and the gate cannot write, which is earlier than the moment the
+//! controller's own write blocks (the socket buffer between the two fills
+//! first). For a session writing steadily the difference is a few seconds.
+//! For a session writing a trickle (`top`, `tail -f`) and a client whose
+//! network is down for 10 seconds or more, the gate now cuts the client where
+//! the controller's buffering would have held the stream for much longer
+//! (about 200 KiB of output before the controller's own write blocked). The
+//! member reattaches and tmux keeps the session. A client that makes
+//! progress, however slowly, is not cut.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
