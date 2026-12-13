@@ -865,7 +865,7 @@ fake_relay 'if [ "$1" = --version ]; then echo "stratum-relay 0.1.0-alpha.24"; e
 relay_check 0.1.0-alpha.24
 expect "relay_matching_version_passes" "$(rc_is 0)" "$(has 'reports 0.1.0-alpha.24, the release')"
 relay_check ''
-expect "relay_without_a_release_version_reports_and_does_not_compare" "$(rc_is 0)" "$(has 'not compared')"
+expect "relay_without_a_release_version_is_not_a_pass" "$(rc_is 3)" "$(has 'not compared with the release')"
 relay_check 0.1.0-alpha.25
 expect "relay_older_than_the_release_fails_and_says_rebuild" "$(rc_is 1)" "$(has 'is version 0.1.0-alpha.24, the release is 0.1.0-alpha.25')" "$(has 'rebuild the relay')"
 
@@ -882,8 +882,9 @@ relay_check 0.1.0-alpha.24
 expect "relay_output_is_data_never_executed" "$(rc_is 1)" "$(gone "$CASE/pwned")"
 
 fake_relay 'sleep 30'
-relay_check 0.1.0-alpha.24 'start=$SECONDS'
-expect "relay_that_hangs_is_cut_off_and_fails" "$(rc_is 1)" "$(has 'did not answer --version')"
+t0=$SECONDS
+relay_check 0.1.0-alpha.24
+expect "relay_that_hangs_is_cut_off_and_fails" "$(rc_is 1)" "$(has 'did not answer --version')" "$(t test $((SECONDS - t0)) -lt 15)"
 
 rm -rf -- "$RELAYDIR"
 relay_check 0.1.0-alpha.24
@@ -912,6 +913,12 @@ host_run check --tenant-user t --node-user n --bridge-parent "$PARENT" --project
 expect "a_malformed_release_version_is_refused" "$(rc_is 2)" "$(has 'invalid --release-version')"
 host_run check --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --relay-bin relative/stratum-relay
 expect "a_relative_relay_path_is_refused" "$(rc_is 2)" "$(has 'invalid --relay-bin')"
+host_run prepare --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --release-version 0.1.0-alpha.24
+expect "release_version_applies_only_to_check" "$(rc_is 2)" "$(has 'apply only to check')"
+mkdir -p -- "$CASE/realdir"; ln -sfn "$CASE/realdir" "$CASE/linkdir"
+printf '#!/bin/sh\necho "stratum-relay 0.1.0-alpha.24"\n' >"$CASE/realdir/stratum-relay"; chmod 0755 "$CASE/realdir/stratum-relay"
+host_eval 'TU=990; RELAY_BIN='"$CASE"'/linkdir/stratum-relay; RELEASE_VERSION=0.1.0-alpha.24; check_relay; rc=$?; echo "$R_MSG"; exit "$rc"'
+expect "relay_through_a_symlinked_directory_fails_and_is_not_run" "$(rc_is 1)" "$(has 'passes through a symbolic link')"
 
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 ((FAILED == 0))

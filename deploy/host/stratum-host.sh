@@ -244,7 +244,10 @@ validate_common() {
     for v in "${IMAGES[@]}"; do valid_abs "$v" || die "invalid image path '$v'"; done
     if [[ -n $EXTRAS_SHA ]]; then valid_sha "$EXTRAS_SHA" || die "invalid --rootless-extras-sha256"; fi
     if [[ -n $SLIRP_SHA ]]; then valid_sha "$SLIRP_SHA" || die "invalid --slirp4netns-sha256"; fi
-    if [[ $RELAY_BIN != /* || $RELAY_BIN == *[[:space:]]* || $RELAY_BIN == *..* ]]; then die "invalid --relay-bin: must be an absolute path with no spaces or '..'"; fi
+    [[ $RELAY_BIN =~ ^/[A-Za-z0-9._/@+-]*$ && $RELAY_BIN != */ ]] && valid_abs "$RELAY_BIN" || die "invalid --relay-bin: must be an absolute path to a file"
+    if [[ $CMD != check ]] && [[ -n ${STRATUM_RELAY_BIN:-} || -n $RELEASE_VERSION || $RELAY_BIN != /usr/local/bin/stratum-relay ]]; then
+        die "--relay-bin and --release-version apply only to check"
+    fi
     if [[ -n $RELEASE_VERSION ]] && [[ ! $RELEASE_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
         die "invalid --release-version: expected a version such as 0.1.0-alpha.24"
     fi
@@ -1191,7 +1194,8 @@ do_host_addresses() {
 # alpha.24 nothing named it, so a node kept an old build through every upgrade
 # and ran none of the relay limits added since. This only reads: it never
 # starts or stops the relay. A node without federation has no relay (the item
-# is then not applicable). Return 0 pass, 1 fail, 2 not applicable; R_MSG says why.
+# is then not applicable). Return 0 pass, 1 fail, 2 not applicable, 3 version
+# reported but not compared (no release version given: never a pass); R_MSG says why.
 
 R_MSG=''
 check_relay() {
@@ -1203,6 +1207,8 @@ check_relay() {
     # by root (as root_owned requires of every installed binary) and not
     # writable by group or others, so no other account can swap it between this
     # check and a restart.
+    # The directory holding it must be canonical too (no symlink in the path).
+    if [[ $(realpath -m -- "${p%/*}") != "${p%/*}" ]]; then R_MSG="the directory of $p is or passes through a symbolic link; use the canonical path"; return 1; fi
     if [[ -L $p ]]; then R_MSG="$p is a symbolic link; install the binary itself, not a link"; return 1; fi
     if [[ ! -f $p ]]; then R_MSG="$p is not a regular file"; return 1; fi
     facts=$(stat -c '%u %a' -- "$p") || { R_MSG="cannot stat $p"; return 1; }
@@ -1225,7 +1231,7 @@ check_relay() {
         return 1
     fi
     first=${BASH_REMATCH[1]}
-    if [[ -z $RELEASE_VERSION ]]; then R_MSG="$p reports $first (no --release-version given, not compared)"; return 0; fi
+    if [[ -z $RELEASE_VERSION ]]; then R_MSG="$p reports $first; not compared with the release (give --release-version)"; return 3; fi
     if [[ $first != "$RELEASE_VERSION" ]]; then
         R_MSG="$p is version $first, the release is $RELEASE_VERSION: rebuild the relay from the release, replace the binary and restart stratum-relay.service"
         return 1
@@ -1335,6 +1341,7 @@ do_check() {
     case $rrc in
         0) pass 10 "federation relay" "$R_MSG" ;;
         2) out "SKIP  item 10 federation relay: $R_MSG" ;;
+        3) out "INFO  item 10 federation relay: $R_MSG" ;;
         *) fail 10 "federation relay" "$R_MSG" ;;
     esac
 

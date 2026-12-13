@@ -27,7 +27,6 @@
 Description=Stratum federation relay
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=/etc/stratum/relay.env
 
 [Service]
 User=stratum-relay
