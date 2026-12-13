@@ -628,6 +628,37 @@ then `systemctl restart stratum-egress-proxy@<instance>`. The allowlist file is
 named only through that variable because a missing file stops the proxy. After
 `install`, recreate the tenant runner so it mounts the socket.
 
+### One instance per socket: lock files and exit status 75
+
+`stratum-memory`, `stratum-egress-proxy` and `stratum-sidecar-relay` take an
+exclusive advisory lock (`flock`) on a lock file before they touch any socket
+path, and remove a socket only while they hold it. An operator will now see:
+
+| Service | Lock file | Notes |
+|---|---|---|
+| `stratum-memory` | `<memory dir>/<member hex>/memory.sock.lock`, and `<grant socket>.lock` with `--grant-socket` | Beside each socket; taken before the database is opened |
+| `stratum-egress-proxy@<instance>` | `/var/lib/stratum-egress-<instance>/egress.sock.lock` | Beside the socket |
+| `stratum-sidecar-relay` | `<socket_dir>/.sidecar-relay.lock` (`/var/lib/stratum-sidecars/` in the shipped unit) | One lock for every sidecar socket |
+
+Each file is empty, mode `0600`, owned by the user the service runs as, and is
+never removed. If a second instance is started against a served socket (a
+mistyped command, a duplicated unit), it prints
+`refusing to start: <lock file> is held: the service is already served by another process`
+and exits **75** (`EX_TEMPFAIL`); the first keeps its socket and keeps
+answering. Every other start-up failure exits 1, so a unit can tell a
+duplicate from a fault; add `RestartPreventExitStatus=75` to a unit that
+should not retry it. `stratum-gateway` takes its own lock files with the same
+code but still exits 1.
+
+A file left behind by a killed process has no holder and does not block the
+next start, so `systemctl restart` is unaffected. A binary from before this
+release takes no lock: during the restart that installs this release, stop
+the old process before the new one starts (systemd does). A service running as
+root in a directory owned by an unprivileged account creates the file as root
+(0600), so the directory's owner cannot hold or read it; a service without
+`CAP_DAC_OVERRIDE` that does not own the directory cannot create it, and fails
+naming the file.
+
 ### Adopting a node that predates the wrapper
 
 A node set up by hand before this wrapper may not fit the instance file's

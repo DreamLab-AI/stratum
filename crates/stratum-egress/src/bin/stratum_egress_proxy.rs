@@ -57,5 +57,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let allowlist = Arc::new(Allowlist::new(patterns, args.allow_ports));
-    serve_unix(&args.socket, mode, allowlist).await
+    if let Err(error) = serve_unix(&args.socket, mode, allowlist).await {
+        // Another instance serves this socket: nothing was touched.
+        if let Some(lock @ stratum_instance_lock::LockError::AlreadyServed(_)) =
+            error.downcast_ref::<stratum_instance_lock::LockError>()
+        {
+            stratum_instance_lock::exit_already_served(lock);
+        }
+        return Err(error);
+    }
+    Ok(())
 }

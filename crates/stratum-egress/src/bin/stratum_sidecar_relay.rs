@@ -61,6 +61,8 @@ const MAX_CONNECTIONS: usize = 512;
 /// Connects into a container's network namespace in flight at once. Each is
 /// a blocking-pool task that starts a thread of its own.
 const MAX_NETNS_CONNECTS: usize = 64;
+/// The lock file in the socket directory: one relay per directory.
+const INSTANCE_LOCK: &str = ".sidecar-relay.lock";
 /// The default for `idle_timeout_secs`.
 const DEFAULT_IDLE_SECS: u64 = 3600;
 /// Pause after a failed `accept`, so a descriptor shortage is waited out
@@ -243,6 +245,12 @@ async fn main() -> Result<()> {
     let mut stop = stratum_egress::StopSignals::install()?;
     fs::create_dir_all(&config.socket_dir)
         .with_context(|| format!("create {}", config.socket_dir.display()))?;
+    // Before any socket path is touched, one lock for the whole directory:
+    // a second relay must not unlink the sockets a running one serves. Held
+    // past the removal of the sockets at the end of `main`.
+    let _lock = stratum_instance_lock::InstanceLock::acquire_or_exit(
+        &config.socket_dir.join(INSTANCE_LOCK),
+    )?;
     fs::set_permissions(&config.socket_dir, fs::Permissions::from_mode(0o755))?;
     let mode = u32::from_str_radix(config.socket_mode.trim_start_matches("0o"), 8)
         .with_context(|| format!("socket_mode {:?} is not octal", config.socket_mode))?;

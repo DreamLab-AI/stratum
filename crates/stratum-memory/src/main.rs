@@ -240,6 +240,10 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    // First, before the database is opened and before any socket path is
+    // touched: a second instance must not unlink the sockets a running one
+    // serves. Held to the end of `main`, past the removal of the sockets.
+    let _locks = lock_sockets(&args)?;
     let password = std::fs::read_to_string(&args.pg_password_file)?
         .trim()
         .to_owned();
@@ -360,6 +364,21 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::remove_file(path);
     }
     Ok(())
+}
+
+/// Takes `<socket>.lock` for the member socket, and for the grant socket when
+/// there is one (it lives in another directory). A lock held by another
+/// process ends the process with the documented exit status.
+fn lock_sockets(args: &Args) -> anyhow::Result<Vec<stratum_instance_lock::InstanceLock>> {
+    use stratum_instance_lock::{lock_path_for, InstanceLock};
+    let mut locks = Vec::new();
+    for socket in std::iter::once(&args.socket).chain(args.grant_socket.as_ref()) {
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        locks.push(InstanceLock::acquire_or_exit(&lock_path_for(socket))?);
+    }
+    Ok(locks)
 }
 
 /// `path` made absolute and resolved as the kernel would: component by
