@@ -960,11 +960,13 @@ async fn drain_runner_frames(
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
-    use stratum_node_core::{DidNostr, EventId, NostrSecretKey, UnixTime};
+    use stratum_node_core::{DidNostr, ErrorCode, EventId, NostrSecretKey, UnixTime};
+
+    use super::ApiError;
 
     use super::{
         map_ensure_error, Admit, AttachTicket, ReplaySet, TakeTicket, TicketStore, MAX_REPLAY_IDS,
-        MAX_TICKETS_PER_OWNER, REPLAY_RETENTION_SECS,
+        MAX_TICKETS, MAX_TICKETS_PER_OWNER, REPLAY_RETENTION_SECS,
     };
 
     /// G41: a member the node's gateway does not list is told so, not that
@@ -1149,6 +1151,64 @@ mod tests {
             .expect_err("full set refuses");
         assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(set.admit(event(0), now), Admit::Replayed);
+    }
+
+    /// A table full of other members' tickets refuses a new member with the
+    /// `rate_limited` code (HTTP 429) that the attach route answers, and the
+    /// refusal changes nothing: every held ticket is still good. A member at
+    /// their own cap still gets in, because their eviction frees the slot, and
+    /// an expired ticket frees room at the next insert.
+    #[test]
+    fn a_full_ticket_table_refuses_a_new_member_with_429() {
+        let store = TicketStore::default();
+        let now = UnixTime::from_secs(1000);
+        let owners = MAX_TICKETS / MAX_TICKETS_PER_OWNER;
+        assert_eq!(owners * MAX_TICKETS_PER_OWNER, MAX_TICKETS);
+        let owner = |n: usize| test_did(u8::try_from(n + 1).expect("few owners"));
+        for member in 0..owners {
+            for n in 0..MAX_TICKETS_PER_OWNER {
+                // The first member's tickets expire soonest.
+                let expires = if member == 0 { 1010 } else { 1040 };
+                assert!(
+                    store.insert(
+                        format!("m{member}t{n}"),
+                        make_ticket(owner(member), expires),
+                        now
+                    ),
+                    "ticket {n} of member {member} fits while the table has room"
+                );
+            }
+        }
+        let late = test_did(0xEE);
+        assert!(
+            !store.insert("late".to_owned(), make_ticket(late, 1040), now),
+            "the {MAX_TICKETS}-ticket table refuses a member holding none"
+        );
+        let refusal = ApiError::coded(
+            ErrorCode::RATE_LIMITED,
+            "too many pending attach tickets; try again",
+        );
+        assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            matches!(store.take("late", late, now), TakeTicket::MissingOrExpired),
+            "a refused ticket was not stored"
+        );
+        assert!(
+            matches!(store.take("m1t0", owner(1), now), TakeTicket::Valid(_)),
+            "a refusal evicts nobody"
+        );
+        // Member 2 is at their cap: the eviction of their oldest frees one place.
+        assert!(store.insert("m2new".to_owned(), make_ticket(owner(2), 1040), now));
+        assert!(
+            matches!(
+                store.take("m2t0", owner(2), now),
+                TakeTicket::MissingOrExpired
+            ),
+            "their oldest ticket made room"
+        );
+        // Member 0's tickets expire; the next insert sweeps them and the new member fits.
+        let later = UnixTime::from_secs(1020);
+        assert!(store.insert("late".to_owned(), make_ticket(late, 1060), later));
     }
 
     #[test]
