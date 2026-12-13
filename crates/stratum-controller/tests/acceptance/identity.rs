@@ -189,8 +189,8 @@ fn e1_11_concurrent_start_agrees_on_one_key() {
         let names = without_sidecars(listing(&volume.state));
         assert_eq!(
             names,
-            ["bootstrap-token", "stratum.db"],
-            "round {round}: one token, one db, no node-key in state"
+            ["bootstrap-token", "session-ceiling", "stratum.db"],
+            "round {round}: one token, one db, the session ceiling, no node-key in state"
         );
         assert_eq!(read_token(&volume.state).len(), 64, "round {round}: token");
         let did = winner.node_did;

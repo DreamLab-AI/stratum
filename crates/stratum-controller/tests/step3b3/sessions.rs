@@ -16,9 +16,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use stratum_node_core::{ExpectedRequest, NostrSecretKey, UnixTime};
 
-use crate::common::{tenant_a, tenant_b, Node, ORIGIN};
+use stratum_controller::ManualClock;
+
+use crate::common::{tenant_a, tenant_b, Node, Start, ORIGIN};
 use crate::slots::{approved, installed_on, member_action, slot, slot_node};
-use crate::support::WorkNode;
+use crate::support::{pods_with_work, WorkNode};
 
 const ATTACH: &str = "/api/v1/sessions/attach";
 const STREAM: &str = "/api/v1/sessions/stream";
@@ -255,11 +257,11 @@ fn sessions_a_replayed_attach_or_stream_request_is_refused_and_costs_no_ticket()
     );
 }
 
-/// Finding 1 of the alpha.22 external review: the replay set is memory only,
-/// so a restart fences every session request signed no later than the start
-/// plus the verifier's clock skew (60 s). A request signed inside the fence is
-/// refused with 429 and a `Retry-After` on both routes; the same member
-/// signing afresh one second past the fence is admitted.
+/// Finding 1 of the alpha.22 external review, first start: with no ceiling
+/// stored yet, the controller fences every session request signed no later
+/// than its start plus the verifier's clock skew (60 s). A request inside the
+/// fence is refused with 503 `busy` and a `Retry-After` on both routes; the
+/// same member signing afresh one second past the fence is admitted.
 #[test]
 fn sessions_a_request_signed_inside_the_restart_fence_is_refused_with_retry_after() {
     let work = attachable();
@@ -269,8 +271,8 @@ fn sessions_a_request_signed_inside_the_restart_fence_is_refused_with_retry_afte
 
     node.clock.set(fence);
     let mut attach = send(node, &attach_request(node, &key, "main"));
-    assert_eq!(attach.status, 429, "attach at the fence: {}", attach.head);
-    assert_eq!(error_code(&mut attach), "rate_limited");
+    assert_eq!(attach.status, 503, "attach at the fence: {}", attach.head);
+    assert_eq!(error_code(&mut attach), "busy");
     assert!(
         attach
             .head
@@ -280,11 +282,171 @@ fn sessions_a_request_signed_inside_the_restart_fence_is_refused_with_retry_afte
         attach.head
     );
     let stream = send(node, &stream_request(node, &key, &"ab".repeat(32)));
-    assert_eq!(stream.status, 429, "stream at the fence: {}", stream.head);
+    assert_eq!(stream.status, 503, "stream at the fence: {}", stream.head);
 
     node.clock.set(fence + 1);
     let accepted = send(node, &attach_request(node, &key, "main"));
     assert_eq!(accepted.status, 200, "signed afresh: {}", accepted.head);
+}
+
+/// Stops `work`'s node, lets `tamper` change the state directory, and starts
+/// it again on the same volume with its clock at `at`.
+fn restarted_at(work: WorkNode, at: u64, tamper: impl FnOnce(&std::path::Path)) -> WorkNode {
+    let WorkNode {
+        node,
+        runner,
+        pod,
+        volume,
+    } = work;
+    node.stop();
+    tamper(&volume.state);
+    let pods = pods_with_work(&volume, pod.upstream());
+    let mut start = Start::new(&volume, &pod);
+    start.clock = ManualClock::new(at);
+    let node = start.tune(move |options| options.with_pods(pods)).run();
+    WorkNode {
+        node,
+        runner,
+        pod,
+        volume,
+    }
+}
+
+/// Finding 1, review round 2: the fence is the highest `created_at` the
+/// controller ever accepted, stored before the answer, not the start time. A
+/// captured attach and stream pair is refused after a restart even when the
+/// host clock restarts well BEHIND where it was, and comes back to the
+/// captured request's second.
+#[test]
+fn sessions_an_accepted_request_is_refused_after_a_restart_even_if_the_clock_stepped_back() {
+    let work = attachable();
+    let key = tenant_a();
+    let signed = crate::common::T0 + 1000;
+    work.node.clock.set(signed);
+    let attach = attach_request(&work.node, &key, "main");
+    let mut accepted = send(&work.node, &attach);
+    assert_eq!(accepted.status, 200, "{}", accepted.head);
+    let token = accepted.body_json()["ticket"]
+        .as_str()
+        .expect("a ticket")
+        .to_owned();
+    let stream = stream_request(&work.node, &key, &token);
+    let open = send(&work.node, &stream);
+    assert_eq!(open.status, 101, "{}", open.head);
+    drop(open);
+
+    // The restart finds the clock 300 s behind; it then catches up.
+    let work = restarted_at(work, crate::common::T0 - 300, |_| {});
+    let node = &work.node;
+    node.clock.set(signed);
+    let mut replay = send(node, &attach);
+    assert_eq!(replay.status, 503, "the captured attach: {}", replay.head);
+    assert_eq!(error_code(&mut replay), "busy");
+    let replay = send(node, &stream);
+    assert_eq!(replay.status, 503, "the captured stream: {}", replay.head);
+
+    // A request signed afresh at the same second is inside the ceiling too;
+    // one second later is admitted at once.
+    let again = send(node, &attach_request(node, &key, "main"));
+    assert_eq!(again.status, 503, "{}", again.head);
+    node.clock.set(signed + 1);
+    let fresh = send(node, &attach_request(node, &key, "main"));
+    assert_eq!(fresh.status, 200, "{}", fresh.head);
+}
+
+/// A request newer than the stored ceiling is accepted at once after a
+/// restart: there is no blanket wait of a minute.
+#[test]
+fn sessions_a_request_newer_than_the_stored_ceiling_is_accepted_at_once_after_a_restart() {
+    let work = attachable();
+    let key = tenant_a();
+    work.node.clock.set(crate::common::T0 + 1000);
+    let first = send(&work.node, &attach_request(&work.node, &key, "main"));
+    assert_eq!(first.status, 200, "{}", first.head);
+
+    let work = restarted_at(work, crate::common::T0 + 5000, |_| {});
+    let fresh = send(&work.node, &attach_request(&work.node, &key, "main"));
+    assert_eq!(fresh.status, 200, "no wait: {}", fresh.head);
+}
+
+/// A ceiling file that is missing, malformed, too open or a symbolic link
+/// never means "no fence": the controller fences on its start time for that
+/// start and writes the file afresh.
+#[test]
+fn sessions_an_unusable_ceiling_file_fences_on_the_start_time_and_is_rewritten() {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    type Tamper = fn(&std::path::Path);
+    let cases: [(&str, Tamper); 4] = [
+        ("missing", |dir| {
+            std::fs::remove_file(dir.join("session-ceiling")).expect("remove");
+        }),
+        ("malformed", |dir| {
+            std::fs::write(dir.join("session-ceiling"), b"not a number").expect("write");
+        }),
+        ("too open", |dir| {
+            std::fs::set_permissions(
+                dir.join("session-ceiling"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .expect("mode");
+        }),
+        ("a symbolic link", |dir| {
+            let real = dir.join("elsewhere");
+            std::fs::rename(dir.join("session-ceiling"), &real).expect("move");
+            symlink(&real, dir.join("session-ceiling")).expect("link");
+        }),
+    ];
+    let key = tenant_a();
+    let mut work = attachable();
+    for (round, (name, tamper)) in cases.into_iter().enumerate() {
+        let start = crate::common::T0 + 10_000 * (u64::try_from(round).expect("small") + 1);
+        work = restarted_at(work, start, tamper);
+        let node = &work.node;
+        node.clock.set(start + 60);
+        let refused = send(node, &attach_request(node, &key, "main"));
+        assert_eq!(refused.status, 503, "{name}: {}", refused.head);
+        node.clock.set(start + 61);
+        let accepted = send(node, &attach_request(node, &key, "main"));
+        assert_eq!(accepted.status, 200, "{name}: {}", accepted.head);
+        let path = work.volume.state.join("session-ceiling");
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .expect("the file exists again")
+                .file_type()
+                .is_symlink(),
+            "{name}: rewritten as a plain file"
+        );
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(
+            text,
+            format!("{}\n", (start + 61).div_ceil(10) * 10),
+            "{name}"
+        );
+    }
+}
+
+/// A request is refused, not accepted, when the ceiling cannot be made
+/// durable, and is accepted once it can.
+#[test]
+fn sessions_a_request_is_refused_when_the_ceiling_cannot_be_written() {
+    let key = tenant_a();
+    let start = crate::common::T0 + 500;
+    let work = restarted_at(attachable(), start, |dir| {
+        // A directory where the file belongs: the replacement fails even for
+        // the superuser.
+        std::fs::remove_file(dir.join("session-ceiling")).expect("remove");
+        std::fs::create_dir(dir.join("session-ceiling")).expect("block");
+    });
+    let node = &work.node;
+    node.clock.set(start + 61);
+    let refused = send(node, &attach_request(node, &key, "main"));
+    assert_eq!(refused.status, 500, "{}", refused.head);
+    let stream = send(node, &stream_request(node, &key, &"ab".repeat(32)));
+    assert_eq!(stream.status, 500, "{}", stream.head);
+
+    std::fs::remove_dir(work.volume.state.join("session-ceiling")).expect("unblock");
+    let accepted = send(node, &attach_request(node, &key, "main"));
+    assert_eq!(accepted.status, 200, "{}", accepted.head);
 }
 
 /// Finding 14: one member's attaches leave at most four live tickets, the

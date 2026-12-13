@@ -1028,6 +1028,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     // Read after the state directory's lock is held: a controller still
     // draining under the lock cannot accept a session request after this.
     let started = options.clock.now();
+    let attach_replays = crate::api::sessions::ReplaySet::open(&options.state_dir, started);
     let pod_setup = setup_pods(&options, &booted).await?;
     let max_body =
         usize::try_from(booted.runtime.running.config().max_body_bytes()).unwrap_or(usize::MAX);
@@ -1081,7 +1082,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         enforce_state: Arc::new(EnforceState::failing_scans(options.enforce_scan_failures)),
         slot_state: SlotShared::default(),
         attach_tickets: crate::api::sessions::TicketStore::default(),
-        attach_replays: crate::api::sessions::ReplaySet::started_at(started),
+        attach_replays,
         federation_rejections: crate::memory::tally::SenderTally::default(),
         session_revocations: broadcast::channel(64).0,
         federation_tls,

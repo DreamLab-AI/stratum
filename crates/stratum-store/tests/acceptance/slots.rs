@@ -3851,3 +3851,79 @@ fn e3b_29_an_operation_id_finished_in_an_earlier_generation_is_a_conflict_for_th
         "the old exact event is answered from the store"
     );
 }
+
+/// Finding 7, the gap the first fix left: while the member's later generation
+/// holds its slot as `assigned` (not yet departed, so no wipe waits on it), a
+/// `wipe-workspace` resent under the earlier generation's finished operation
+/// ID, from a fresh event, is a conflict. It is not answered with the old
+/// "wiped", and its event is not recorded against that answer, so a later
+/// resend of that event cannot skip the later generation's wipe.
+#[test]
+fn e3b_29_an_old_operation_id_is_a_conflict_while_the_members_new_slot_is_assigned() {
+    use WorkspaceEvidence::Absent;
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.remove(a, "a");
+    node.release(a, "again", None).expect("release A");
+    let begin = node.admin_about("again", WipeFrom::WipePending { owner: a });
+    node.world
+        .store
+        .begin_wipe(&begin, "slot0", WipeFrom::WipePending { owner: a })
+        .expect("begin wipe");
+    let finish = node.admin_about("again", WipeFrom::WipePending { owner: a });
+    fresh(
+        node.world
+            .store
+            .finish_wipe(&finish, "slot0", 7, ok)
+            .expect("finish wipe"),
+    );
+    let invited = node.issue(a, Absent).expect("issue once wiped");
+    node.redeem_with(a, invited, PodData::Absent, Absent)
+        .expect("admitted again");
+    let now = node.tick();
+    let admission = crate::common::op(&format!("admission-{invited}"));
+    node.world
+        .store
+        .mark_provisioned(a, &admission, now)
+        .expect("provisioned");
+    let now = node.tick();
+    let confirm = node.world.mutation(a, "confirm-again", "ok", now);
+    node.world
+        .store
+        .confirm_member(&confirm, &admission, ok)
+        .expect("confirmed");
+    let a = node.assigned(20, 5, "slot0");
+    assert_eq!(node.generation(a), 2, "admitted again");
+    assert_eq!(node.slot("slot0").state(), SlotState::Assigned);
+
+    let before = node.snapshot();
+    let resent = node.admin("again").within_member(a);
+    assert_eq!(
+        node.world
+            .store
+            .begin_wipe(&resent, "slot0", WipeFrom::WipePending { owner: a }),
+        Err(SlotError::OperationConflict(
+            stratum_store::OperationConflictError
+        )),
+        "the ID finished generation 1's wipe; generation 2 holds the slot"
+    );
+    node.unchanged(
+        &before,
+        "a wipe under an earlier generation's ID while the slot is assigned",
+    );
+    assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "not moved");
+
+    // Once generation 2 is removed and its slot waits, the same event is
+    // still a conflict: nothing was recorded for it, so it cannot be
+    // answered from the old wipe.
+    node.remove(a, "a2");
+    assert_eq!(
+        node.world
+            .store
+            .begin_wipe(&resent, "slot0", WipeFrom::WipePending { owner: a }),
+        Err(SlotError::OperationConflict(
+            stratum_store::OperationConflictError
+        )),
+        "the refused event was not recorded against the old answer"
+    );
+}

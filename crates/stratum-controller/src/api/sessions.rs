@@ -13,6 +13,7 @@
 //! attachments immediately.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -41,6 +42,7 @@ use tokio::sync::{broadcast, watch};
 use super::context::RequestCtx;
 use super::error::{json, ApiError};
 use super::{blocking, parse_body};
+use crate::fsutil;
 use crate::runner_client::RunnerHandle;
 use crate::server::App;
 use crate::work::slots::{self, Finished, MissingSlotDir};
@@ -117,20 +119,95 @@ enum TakeTicket {
 /// cover, so without this a captured attach and stream pair could be
 /// replayed within the signing window.
 ///
-/// The set is memory only, so it starts empty after a restart. A restart
-/// fence stands in for the forgotten IDs: the controller records when it
-/// started and refuses any session request whose signed `created_at` is not
-/// later than that instant plus the clock skew the verifier accepts. A
-/// request accepted before the restart was accepted at some time not after
-/// the start, so its `created_at` was at most one skew ahead of the start;
-/// the fence therefore refuses every request the lost set could have held,
-/// whatever the request's age. It lapses by itself two skews after the start,
-/// because every `created_at` the verifier still accepts is then past it.
+/// The set is memory only, so it starts empty after a restart. A durable
+/// ceiling stands in for the forgotten IDs. The controller keeps, in a small
+/// file in its state directory, a number `C` that is at least the signed
+/// `created_at` of every session request it has accepted, written before the
+/// request is answered. After a restart it refuses every session request whose
+/// `created_at` is not later than the stored `C`, so nothing the lost set could
+/// have held is accepted again, and it does not matter what the host clock
+/// reads at the restart (a clock stepped back cannot reopen the window). A
+/// request newer than `C` is accepted at once.
+///
+/// `C` is rounded up to [`CEILING_STEP_SECS`] and written only when a request
+/// exceeds it, so a busy node writes at most once per step of signed time. A
+/// request dated up to the verifier's skew in the future raises `C` with it,
+/// so after a restart members can wait that long (plus the step). With no
+/// usable file (first start, or a file that is missing, unreadable or
+/// malformed) the fence is the start time plus the verifier's skew for that
+/// one start, which is exact while the clock does not step back, and the file
+/// is written afresh.
 #[derive(Debug, Default)]
 pub(crate) struct ReplaySet {
     inner: Mutex<HashMap<EventId, UnixTime>>,
     /// Requests signed at or before this second are refused (0: no fence).
+    /// Fixed for the life of the process.
     fence_secs: u64,
+    ceiling: Ceiling,
+}
+
+/// The durable ceiling: a number in `<state dir>/session-ceiling` that never
+/// falls and is at least the `created_at` of every accepted request.
+#[derive(Debug, Default)]
+struct Ceiling {
+    /// Where the number is kept; `None` keeps it in memory only (tests).
+    dir: Option<PathBuf>,
+    /// The value last written (or, with no directory, held). Held across the
+    /// write so two accepts cannot store a lower value after a higher one.
+    stored: Mutex<u64>,
+}
+
+/// Name of the ceiling file in the state directory.
+pub(crate) const CEILING_FILE_NAME: &str = "session-ceiling";
+/// The ceiling is stored rounded up to a multiple of this many seconds.
+const CEILING_STEP_SECS: u64 = 10;
+
+/// Why the ceiling file could not be used.
+enum Unusable {
+    /// There is no file (a first start).
+    Missing,
+    /// There is one, and it is not acceptable.
+    Bad(String),
+}
+
+impl Ceiling {
+    /// Reads the file strictly: a regular file owned by the controller with
+    /// mode `0600`, holding decimal digits and one newline, a value above 0.
+    fn read(dir: &Path) -> Result<u64, Unusable> {
+        let rules = fsutil::ReadRules {
+            owner_only: true,
+            max_len: 32,
+        };
+        let bytes = match fsutil::read_regular(&dir.join(CEILING_FILE_NAME), rules) {
+            Ok(bytes) => bytes,
+            Err(fsutil::ReadFileError::Missing) => return Err(Unusable::Missing),
+            Err(err) => return Err(Unusable::Bad(err.to_string())),
+        };
+        let digits = bytes
+            .strip_suffix(b"\n")
+            .filter(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .filter(|value| *value > 0);
+        digits.ok_or_else(|| Unusable::Bad("not a decimal number above zero".to_owned()))
+    }
+
+    /// Makes the stored ceiling at least `created_at`, durably, and returns
+    /// only once it is. Nothing changes on failure.
+    fn raise(&self, created_at: u64) -> std::io::Result<()> {
+        let mut stored = self.stored.lock().unwrap_or_else(PoisonError::into_inner);
+        if created_at <= *stored {
+            return Ok(());
+        }
+        let target = created_at
+            .div_ceil(CEILING_STEP_SECS)
+            .saturating_mul(CEILING_STEP_SECS);
+        if let Some(dir) = &self.dir {
+            fsutil::write_atomic(dir, CEILING_FILE_NAME, format!("{target}\n").as_bytes())?;
+        }
+        *stored = target;
+        Ok(())
+    }
 }
 
 /// Outcome of presenting an event ID to the [`ReplaySet`].
@@ -145,15 +222,49 @@ enum Admit {
 }
 
 impl ReplaySet {
-    /// A set for a controller that started at `start`: requests signed at or
-    /// before `start` plus the verifier's clock skew are refused.
-    pub(crate) fn started_at(start: UnixTime) -> Self {
-        Self {
+    /// A set for a controller that started at `start`, with its ceiling in
+    /// `state_dir`. The fence is the stored ceiling; without a usable file it
+    /// is `start` plus the verifier's clock skew, and the file is written.
+    pub(crate) fn open(state_dir: &Path, start: UnixTime) -> Self {
+        let (fence_secs, stored) = match Ceiling::read(state_dir) {
+            Ok(found) => (found, found),
+            Err(unusable) => {
+                if let Unusable::Bad(reason) = unusable {
+                    tracing::warn!(
+                        reason = %reason,
+                        "the session ceiling file is unusable; fencing on the start time instead"
+                    );
+                }
+                let fence = start
+                    .as_secs()
+                    .saturating_add(RequestPolicy::DEFAULT_MAX_CLOCK_SKEW.as_secs());
+                (fence, 0)
+            }
+        };
+        let set = Self {
             inner: Mutex::default(),
-            fence_secs: start
-                .as_secs()
-                .saturating_add(RequestPolicy::DEFAULT_MAX_CLOCK_SKEW.as_secs()),
+            fence_secs,
+            ceiling: Ceiling {
+                dir: Some(state_dir.to_path_buf()),
+                stored: Mutex::new(stored),
+            },
+        };
+        if stored == 0 {
+            if let Err(err) = set.ceiling.raise(fence_secs) {
+                tracing::error!(error = %err, "the session ceiling file could not be written; session requests are refused until it can be");
+            }
         }
+        set
+    }
+
+    /// Records, durably, that a request signed at `created_at` is accepted.
+    /// Call it after [`require_fresh`](Self::require_fresh) and before
+    /// anything is answered; an error means the request must be refused.
+    pub(crate) fn make_durable(&self, created_at: UnixTime) -> Result<(), ApiError> {
+        self.ceiling.raise(created_at.as_secs()).map_err(|err| {
+            tracing::error!(error = %err, "the session ceiling file could not be written");
+            ApiError::internal(&err)
+        })
     }
 
     /// Checks and records `id` in one step, after pruning IDs older than
@@ -175,8 +286,8 @@ impl ReplaySet {
     /// Admits `id` or returns the refusal for the route: 401 for a replay,
     /// 429 `rate_limited` when the set is full.
     ///
-    /// A request signed at or before the restart fence is refused with 429
-    /// and a `Retry-After`, before it takes a slot in the set: the client
+    /// A request signed at or before the restart fence is refused with 503
+    /// `busy` and a `Retry-After`, before it takes a slot in the set: the client
     /// signs afresh and succeeds once its timestamp clears the fence. The
     /// wait is how far the request's own timestamp is from clearing it, so a
     /// client whose clock runs slow is told to wait longer, not left to guess.
@@ -188,8 +299,8 @@ impl ReplaySet {
     ) -> Result<(), ApiError> {
         if created_at.as_secs() <= self.fence_secs {
             return Err(ApiError::coded(
-                ErrorCode::RATE_LIMITED,
-                "the controller has only just started; sign the request again in a moment",
+                ErrorCode::BUSY,
+                "the node has only just started; sign the request again in a moment",
             )
             .with_retry_after(
                 self.fence_secs
@@ -425,6 +536,7 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
     let verified = ctx.authenticate(now)?;
     app.attach_replays
         .require_fresh(verified.event_id(), verified.created_at(), now)?;
+    app.attach_replays.make_durable(verified.created_at())?;
     let signer = verified.signer();
     let (generation, _) = {
         let core = app.core();
@@ -580,6 +692,11 @@ async fn stream_handshake(
     let verified = ctx.authenticate(now)?;
     app.attach_replays
         .require_fresh(verified.event_id(), verified.created_at(), now)?;
+    let created_at = verified.created_at();
+    let durable = app.clone();
+    tokio::task::spawn_blocking(move || durable.attach_replays.make_durable(created_at))
+        .await
+        .map_err(|err| ApiError::internal(&err))??;
     let signer = verified.signer();
 
     let upgrade = single_header_str(request.headers(), &header::UPGRADE)?.unwrap_or_default();
@@ -1044,8 +1161,8 @@ async fn drain_runner_frames(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::header;
     use axum::http::StatusCode;
-    use axum::http::{header, HeaderValue};
     use axum::response::IntoResponse;
     use stratum_node_core::{
         DidNostr, ErrorCode, EventId, NostrSecretKey, RequestPolicy, UnixTime,
@@ -1054,8 +1171,9 @@ mod tests {
     use super::ApiError;
 
     use super::{
-        map_ensure_error, Admit, AttachTicket, ReplaySet, TakeTicket, TicketStore, MAX_REPLAY_IDS,
-        MAX_TICKETS, MAX_TICKETS_PER_OWNER, REPLAY_RETENTION_SECS,
+        map_ensure_error, Admit, AttachTicket, ReplaySet, TakeTicket, TicketStore,
+        CEILING_FILE_NAME, MAX_REPLAY_IDS, MAX_TICKETS, MAX_TICKETS_PER_OWNER,
+        REPLAY_RETENTION_SECS,
     };
 
     /// G41: a member the node's gateway does not list is told so, not that
@@ -1242,61 +1360,154 @@ mod tests {
         assert_eq!(set.admit(event(0), now), Admit::Replayed);
     }
 
+    fn retry_after(err: ApiError) -> Option<String> {
+        err.into_response()
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    fn ceiling_file(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join(CEILING_FILE_NAME)).expect("the ceiling file")
+    }
+
     #[test]
-    fn a_restart_fence_refuses_everything_the_lost_replay_set_could_have_held() {
+    fn a_first_start_fences_on_the_start_time_and_stores_the_ceiling() {
         let skew = RequestPolicy::DEFAULT_MAX_CLOCK_SKEW.as_secs();
+        let dir = tempfile::tempdir().expect("dir");
         let start = 10_000;
-        let set = ReplaySet::started_at(UnixTime::from_secs(start));
-        // A request used just before the restart, signed at the furthest
-        // the verifier then allowed: `start + skew`.
-        let captured = UnixTime::from_secs(start + skew);
+        let set = ReplaySet::open(dir.path(), UnixTime::from_secs(start));
+        assert_eq!(ceiling_file(dir.path()), format!("{}\n", start + skew));
         let at = UnixTime::from_secs(start + 5);
+        // A request signed at the furthest the verifier then allowed.
         let err = set
-            .require_fresh(event(1), captured, at)
+            .require_fresh(event(1), UnixTime::from_secs(start + skew), at)
             .expect_err("a request signed at the fence is refused");
-        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
-        let response = err.into_response();
-        assert_eq!(
-            response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .map(HeaderValue::as_bytes),
-            Some(b"1".as_slice()),
-            "signed at the fence: one more second of the client's own clock"
-        );
-        // A client whose clock runs 30 s slow is told to wait that much
-        // longer, whatever the controller's clock says.
-        let slow = UnixTime::from_secs(start + 20);
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after(err).as_deref(), Some("1"));
+        // A client whose clock runs slow is told to wait that much longer.
         let err = set
-            .require_fresh(event(3), slow, at)
+            .require_fresh(event(3), UnixTime::from_secs(start + 20), at)
             .expect_err("a slow client's request is inside the fence");
         assert_eq!(
-            err.into_response()
-                .headers()
-                .get(header::RETRY_AFTER)
-                .map(HeaderValue::as_bytes),
-            Some(format!("{}", skew + 1 - 20).as_bytes()),
+            retry_after(err),
+            Some(format!("{}", skew + 1 - 20)),
+            "the wait is measured from the request's own timestamp"
         );
-        // Refused requests take no slot, and one second later is accepted.
+        // Refused requests take no slot; one second later is accepted.
         assert!(set.inner.lock().expect("lock").is_empty());
         let later = UnixTime::from_secs(start + skew + 1);
-        set.require_fresh(event(2), later, later)
-            .expect("signed past the fence");
-        // The same ID again is a replay, as before.
+        set.require_fresh(event(2), later, later).expect("past it");
+        set.make_durable(later).expect("durable");
+        assert_eq!(ceiling_file(dir.path()), "10070\n", "rounded up to 10 s");
         assert_eq!(set.admit(event(2), later), Admit::Replayed);
     }
 
     #[test]
-    fn the_restart_fence_lapses_once_the_verifier_would_refuse_anyway() {
+    fn a_stored_ceiling_fences_a_restart_whatever_the_clock_then_says() {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = ReplaySet::open(dir.path(), UnixTime::from_secs(10_000));
+        let accepted = UnixTime::from_secs(10_063);
+        first
+            .require_fresh(event(1), accepted, accepted)
+            .expect("accepted");
+        first.make_durable(accepted).expect("durable");
+        assert_eq!(ceiling_file(dir.path()), "10070\n");
+        drop(first);
+
+        // The clock stepped back by 1000 s, then by none, then forward: the
+        // accepted request, and anything signed up to the ceiling, is
+        // refused each time; one second past it is accepted at once.
+        for start in [9_000, 10_100, 90_000] {
+            let set = ReplaySet::open(dir.path(), UnixTime::from_secs(start));
+            for created in [10_000, 10_063, 10_070] {
+                let err = set
+                    .require_fresh(
+                        event(1),
+                        UnixTime::from_secs(created),
+                        UnixTime::from_secs(created),
+                    )
+                    .expect_err("refused by the stored ceiling");
+                assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE, "{start}");
+                assert_eq!(retry_after(err), Some(format!("{}", 10_070 + 1 - created)));
+            }
+            let fresh = UnixTime::from_secs(10_071);
+            set.require_fresh(event(9), fresh, fresh)
+                .expect("newer than the ceiling: no blanket wait");
+        }
+    }
+
+    #[test]
+    fn the_ceiling_only_rises_and_a_failed_write_refuses_the_request() {
+        let dir = tempfile::tempdir().expect("dir");
+        let set = ReplaySet::open(dir.path(), UnixTime::from_secs(1_000));
+        set.make_durable(UnixTime::from_secs(5_001)).expect("raise");
+        assert_eq!(ceiling_file(dir.path()), "5010\n");
+        set.make_durable(UnixTime::from_secs(2_000))
+            .expect("lower is already covered");
+        assert_eq!(ceiling_file(dir.path()), "5010\n", "never written down");
+        set.make_durable(UnixTime::from_secs(5_010)).expect("equal");
+        assert_eq!(ceiling_file(dir.path()), "5010\n");
+
+        // A directory where the file belongs makes the replacement fail,
+        // even for the superuser.
+        std::fs::remove_file(dir.path().join(CEILING_FILE_NAME)).expect("remove");
+        std::fs::create_dir(dir.path().join(CEILING_FILE_NAME)).expect("block");
+        let err = set
+            .make_durable(UnixTime::from_secs(5_011))
+            .expect_err("not durable, so refused");
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        std::fs::remove_dir(dir.path().join(CEILING_FILE_NAME)).expect("unblock");
+        set.make_durable(UnixTime::from_secs(5_011))
+            .expect("the failed write left the stored value unchanged, so it is tried again");
+        assert_eq!(ceiling_file(dir.path()), "5020\n");
+    }
+
+    #[test]
+    fn an_unusable_ceiling_file_falls_back_to_the_start_time_and_is_rewritten() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let skew = RequestPolicy::DEFAULT_MAX_CLOCK_SKEW.as_secs();
-        let start = 10_000;
-        let set = ReplaySet::started_at(UnixTime::from_secs(start));
-        // From `start + 2 * skew + 1` on, any created_at within `skew` of now
-        // is already past the fence.
-        let now = start + 2 * skew + 1;
-        let oldest_accepted = UnixTime::from_secs(now - skew);
-        set.require_fresh(event(1), oldest_accepted, UnixTime::from_secs(now))
-            .expect("past the fence");
+        let start = 20_000;
+        let cases: [(&str, &[u8]); 7] = [
+            ("empty", b""),
+            ("no newline", b"99999"),
+            ("not a number", b"abc\n"),
+            ("zero", b"0\n"),
+            ("padded", b" 99999\n"),
+            ("two lines", b"99999\n\n"),
+            ("overflow", b"99999999999999999999999999\n"),
+        ];
+        for (name, content) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            std::fs::write(dir.path().join(CEILING_FILE_NAME), content).expect("write");
+            std::fs::set_permissions(
+                dir.path().join(CEILING_FILE_NAME),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("mode");
+            let set = ReplaySet::open(dir.path(), UnixTime::from_secs(start));
+            assert_eq!(set.fence_secs, start + skew, "{name}: never no fence");
+            assert_eq!(
+                ceiling_file(dir.path()),
+                format!("{}\n", start + skew),
+                "{name}"
+            );
+        }
+        // Too open, and a symbolic link, are not trusted either.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(CEILING_FILE_NAME);
+        std::fs::write(&path, b"99999\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        let set = ReplaySet::open(dir.path(), UnixTime::from_secs(start));
+        assert_eq!(set.fence_secs, start + skew, "mode 0644");
+        let dir = tempfile::tempdir().expect("dir");
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, b"99999\n").expect("write");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        symlink(&target, dir.path().join(CEILING_FILE_NAME)).expect("link");
+        let set = ReplaySet::open(dir.path(), UnixTime::from_secs(start));
+        assert_eq!(set.fence_secs, start + skew, "symbolic link");
     }
 
     /// A table full of other members' tickets refuses a new member with the

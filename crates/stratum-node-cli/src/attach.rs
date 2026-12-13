@@ -705,7 +705,7 @@ impl Session {
         let body = to_body(&attach_req)?;
         let request = Request::new("POST", ATTACH_PATH, JSON).with_body(&body, JSON);
         let (ticket, _raw): (AttachTicketResponse, serde_json::Value) = gate
-            .fetch(&request, Some(&key), MAX_RESPONSE_BYTES)?
+            .fetch_when_node_starts(&request, &key, MAX_RESPONSE_BYTES, *self.output())?
             .into_json(Route::Admission)?;
         let ticket = Ticket::parse(ticket.ticket)?;
         redact::register_text_secret(ticket.as_str());

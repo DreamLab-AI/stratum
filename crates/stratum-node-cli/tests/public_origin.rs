@@ -914,9 +914,12 @@ struct Script {
     /// Terminal output sent in the same write as the upgrade answer.
     greeting: Vec<u8>,
     end: End,
-    /// How many attach requests are refused with 429 and `Retry-After: 1`
+    /// How many attach requests are refused with 503 and `Retry-After: 1`
     /// first, as a controller that has only just restarted refuses them.
     fenced: Arc<AtomicU32>,
+    /// The error code of those refusals (`busy` for a node that has just
+    /// started).
+    fence_code: &'static str,
 }
 
 impl Default for Script {
@@ -926,6 +929,7 @@ impl Default for Script {
             greeting: b"worker ready\r\n".to_vec(),
             end: End::Close,
             fenced: Arc::default(),
+            fence_code: "busy",
         }
     }
 }
@@ -1112,10 +1116,13 @@ fn session_connection(
             if script.fenced.load(Ordering::SeqCst) > 0
                 && script.fenced.fetch_sub(1, Ordering::SeqCst) > 0 =>
         {
-            let reply = r#"{"error":{"code":"rate_limited","message":"the controller has only just started"}}"#;
+            let reply = format!(
+                r#"{{"error":{{"code":"{}","message":"refused for now"}}}}"#,
+                script.fence_code
+            );
             let _ = write!(
                 socket,
-                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
                  Retry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
@@ -1315,10 +1322,11 @@ fn a_ticket_that_is_not_64_lowercase_hex_digits_is_never_sent() {
 }
 
 /// A controller that has only just restarted refuses a session request
-/// signed inside its restart fence with 429 and `Retry-After`; the client
-/// signs the attach afresh and goes on, with no action from the member.
+/// signed inside its restart fence with 503 `busy` and `Retry-After`; the
+/// client says once on standard error that it is waiting, signs the attach
+/// afresh and goes on, with no action from the member.
 #[test]
-fn attach_is_signed_afresh_and_retried_when_the_controller_has_only_just_restarted() {
+fn attach_waits_and_is_signed_afresh_when_the_node_has_only_just_started() {
     let fx = Fixture::new();
     let script = Script {
         fenced: Arc::new(AtomicU32::new(2)),
@@ -1329,6 +1337,12 @@ fn attach_is_signed_afresh_and_retried_when_the_controller_has_only_just_restart
     let run = attach(&fx, &["--origin", LOOPBACK_ORIGIN, "--connect", &connect]);
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
     assert!(run.stdout.contains("echo: uname"), "stdout: {}", run.stdout);
+    assert_eq!(
+        run.stderr.matches("waiting for it").count(),
+        1,
+        "one line, not one per wait: {}",
+        run.stderr
+    );
     let log = log.lock().expect("lock");
     assert_eq!(log.problems, Vec::<String>::new());
     assert_eq!(
@@ -1341,6 +1355,26 @@ fn attach_is_signed_afresh_and_retried_when_the_controller_has_only_just_restart
         ],
         "two refusals, then a third signing that was accepted"
     );
+}
+
+/// Only the node's start refusal is waited out: another 503 from the attach
+/// route (here `runner_unavailable`, which also carries `Retry-After`) is the
+/// answer, sent once.
+#[test]
+fn attach_does_not_wait_for_a_503_that_is_not_the_nodes_start() {
+    let fx = Fixture::new();
+    let script = Script {
+        fenced: Arc::new(AtomicU32::new(5)),
+        fence_code: "runner_unavailable",
+        ..Script::default()
+    };
+    let (port, log) = sessions(LOOPBACK_ORIGIN, script);
+    let connect = format!("127.0.0.1:{port}");
+    let run = attach(&fx, &["--origin", LOOPBACK_ORIGIN, "--connect", &connect]);
+    assert_ne!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert!(!run.stderr.contains("waiting for it"), "{}", run.stderr);
+    let log = log.lock().expect("lock");
+    assert_eq!(log.verified, ["POST /api/v1/sessions/attach"], "sent once");
 }
 
 // ----- PO31: how the stream ends -----------------------------------------

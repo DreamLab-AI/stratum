@@ -523,9 +523,12 @@ fn refused_wipe(
 }
 
 /// Answers a finished wipe sent again without its slot, when the member
-/// no longer has a slot waiting: the store binds the operation to the
-/// slot, so each row is asked. Nothing can start here, because no row
-/// waits for this member's wipe.
+/// holds no slot at all: the store binds the operation to the slot, so each
+/// row is asked. Nothing can start here, because no row waits for this
+/// member's wipe. A member who holds a slot again (a later membership, in
+/// any state but `free`) is refused: an operation ID that finished in an
+/// earlier membership is not this request's retry. The exact request still
+/// gets its stored answer before this is reached.
 fn replay_without_slot(
     app: &App,
     mutation: &Mutation,
@@ -533,13 +536,15 @@ fn replay_without_slot(
 ) -> Result<Option<StoredResponse>, Refusal> {
     let _slot = app.slot_lock().blocking_lock();
     let mut core = app.core();
-    let rows = core.store.workspace_slots()?;
-    if rows
+    if core
+        .store
+        .workspace_slots_naming(pk)?
         .iter()
-        .any(|row| row.state() == SlotState::WipePending && row.owner() == Some(pk))
+        .any(|row| row.state() != SlotState::Free)
     {
         return Ok(None);
     }
+    let rows = core.store.workspace_slots()?;
     for row in &rows {
         if let Ok(WipeStart::Replayed(stored)) =
             core.store
