@@ -35,7 +35,7 @@ use stratum_store::{SlotError, SlotState};
 use stratum_work_wire::runner::{
     attach_headers, pty_frame, ClientError, WorkspaceEnsureRequest, RUNNER_PTY_UPGRADE,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, watch};
 
@@ -161,6 +161,15 @@ struct Ceiling {
 pub(crate) const CEILING_FILE_NAME: &str = "session-ceiling";
 /// The ceiling is stored rounded up to a multiple of this many seconds.
 const CEILING_STEP_SECS: u64 = 10;
+/// How far ahead of the clock a stored ceiling may be before the start warns
+/// of it and a refusal says so. A ceiling is at most the verifier's clock
+/// skew (60 seconds) plus the rounding step (10) ahead of the clock it was
+/// written by, and the documented wait after a restart is about a minute and
+/// a half, so up to 90 seconds ahead is ordinary. 180 seconds is twice that
+/// and is also as long as `stratum attach` waits for a restart's fence to
+/// clear: past it, a member's client gives up, and the number cannot be the
+/// ordinary result of a clock within its tolerance.
+const CEILING_FAR_AHEAD_SECS: u64 = 180;
 
 /// Why the ceiling file could not be used.
 enum Unusable {
@@ -183,13 +192,21 @@ impl Ceiling {
             Err(fsutil::ReadFileError::Missing) => return Err(Unusable::Missing),
             Err(err) => return Err(Unusable::Bad(err.to_string())),
         };
-        let digits = bytes
-            .strip_suffix(b"\n")
-            .filter(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
-            .and_then(|digits| std::str::from_utf8(digits).ok())
+        let bad = |reason: &str| Err(Unusable::Bad(reason.to_owned()));
+        let Some(digits) = bytes.strip_suffix(b"\n") else {
+            return bad("the file does not end with a newline");
+        };
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return bad("not decimal digits followed by one newline");
+        }
+        match std::str::from_utf8(digits)
+            .ok()
             .and_then(|digits| digits.parse::<u64>().ok())
-            .filter(|value| *value > 0);
-        digits.ok_or_else(|| Unusable::Bad("not a decimal number above zero".to_owned()))
+        {
+            None => bad("the number is too large"),
+            Some(0) => bad("the number is zero"),
+            Some(value) => Ok(value),
+        }
     }
 
     /// Makes the stored ceiling at least `created_at`, durably, and returns
@@ -227,7 +244,17 @@ impl ReplaySet {
     /// is `start` plus the verifier's clock skew, and the file is written.
     pub(crate) fn open(state_dir: &Path, start: UnixTime) -> Self {
         let (fence_secs, stored) = match Ceiling::read(state_dir) {
-            Ok(found) => (found, found),
+            Ok(found) => {
+                let ahead = found.saturating_sub(start.as_secs());
+                if ahead > CEILING_FAR_AHEAD_SECS {
+                    tracing::warn!(
+                        file = %state_dir.join(CEILING_FILE_NAME).display(),
+                        ahead_secs = ahead,
+                        "the session ceiling is far ahead of the clock, so session requests are refused until the clock reaches it (normally at most about 90 seconds ahead); a host clock that ran ahead and was corrected leaves it so; to clear it, stop the controller, delete the file, and start the controller again"
+                    );
+                }
+                (found, found)
+            }
             Err(unusable) => {
                 if let Unusable::Bad(reason) = unusable {
                     tracing::warn!(
@@ -298,11 +325,15 @@ impl ReplaySet {
         now: UnixTime,
     ) -> Result<(), ApiError> {
         if created_at.as_secs() <= self.fence_secs {
-            return Err(ApiError::coded(
-                ErrorCode::BUSY,
-                "the node has only just started; sign the request again in a moment",
-            )
-            .with_retry_after(
+            let message = if self.fence_secs > now.as_secs().saturating_add(CEILING_FAR_AHEAD_SECS)
+            {
+                "the node's session ceiling is ahead of the clock, so session requests are \
+                 refused until the clock reaches it; the operator can clear it by stopping the \
+                 controller, deleting its session-ceiling file and starting it"
+            } else {
+                "the node has only just started; sign the request again in a moment"
+            };
+            return Err(ApiError::coded(ErrorCode::BUSY, message).with_retry_after(
                 self.fence_secs
                     .saturating_add(1)
                     .saturating_sub(created_at.as_secs()),
@@ -764,7 +795,7 @@ async fn stream_handshake(
     let slot = ticket.slot;
     let session = ticket.session;
     tokio::spawn(async move {
-        bridge_session(
+        let reason = bridge_session(
             on_upgrade,
             runner_stream,
             runner_buf,
@@ -775,7 +806,7 @@ async fn stream_handshake(
             },
         )
         .await;
-        tracing::info!(member = %owner, slot = %slot, session = %session, "workspace session stream closed");
+        tracing::info!(member = %owner, slot = %slot, session = %session, reason = reason.as_str(), "workspace session stream closed");
     });
 
     let accept = ws::accept_key(&ws_key);
@@ -881,6 +912,52 @@ async fn write_pty_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> st
     stream.flush().await
 }
 
+/// Why a workspace session stream ended, logged as the closing line's
+/// `reason`. It names a cause only: no ticket, key or payload is ever part of
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndReason {
+    /// The client closed the connection, sent a close frame, or a write to it
+    /// failed because it was gone.
+    ClientClosed,
+    /// The runner ended the stream: its PTY ended (an `EOF` frame), its socket
+    /// closed, or a write to it failed because it was gone.
+    RunnerEnded,
+    /// A write to the client did not finish within [`CLIENT_WRITE_TIMEOUT`].
+    ClientWriteTimeout,
+    /// A write to the runner did not finish within [`RUNNER_WRITE_TIMEOUT`].
+    RunnerWriteTimeout,
+    /// The owner was suspended, removed or cancelled.
+    OwnerRevoked,
+    /// The revocation feed lagged or closed, so the owner's state is unknown
+    /// and the stream is ended to be safe.
+    RevocationsLost,
+    /// The controller is shutting down.
+    Shutdown,
+    /// The client or the runner sent something the bridge does not accept
+    /// (an oversized or malformed frame, an unsupported opcode).
+    ProtocolError,
+    /// The client connection did not complete its upgrade in time.
+    UpgradeFailed,
+}
+
+impl EndReason {
+    /// The value logged as `reason`.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientClosed => "client_closed",
+            Self::RunnerEnded => "runner_ended",
+            Self::ClientWriteTimeout => "client_write_timeout",
+            Self::RunnerWriteTimeout => "runner_write_timeout",
+            Self::OwnerRevoked => "owner_revoked",
+            Self::RevocationsLost => "revocations_lost",
+            Self::Shutdown => "shutdown",
+            Self::ProtocolError => "protocol_error",
+            Self::UpgradeFailed => "upgrade_failed",
+        }
+    }
+}
+
 /// What ends a bridge from outside: the owner's revocation or the server's
 /// shutdown.
 struct Ends {
@@ -891,22 +968,22 @@ struct Ends {
 
 impl Ends {
     /// Resolves once the owner is revoked (or the revocation channel lagged
-    /// or closed) or the server is shutting down.
-    async fn ended(&mut self) {
+    /// or closed) or the server is shutting down, and says which.
+    async fn ended(&mut self) -> EndReason {
         loop {
             tokio::select! {
                 biased;
                 revoked = self.revocations.recv() => match revoked {
                     Ok(did) if did != self.owner => {}
-                    Ok(_)
-                    | Err(
+                    Ok(_) => return EndReason::OwnerRevoked,
+                    Err(
                         broadcast::error::RecvError::Lagged(_)
                         | broadcast::error::RecvError::Closed,
-                    ) => return,
+                    ) => return EndReason::RevocationsLost,
                 },
                 changed = self.shutdown.changed() => {
                     if changed.is_err() || *self.shutdown.borrow() {
-                        return;
+                        return EndReason::Shutdown;
                     }
                 }
             }
@@ -914,27 +991,36 @@ impl Ends {
     }
 }
 
-type Client = TokioIo<hyper::upgrade::Upgraded>;
+/// The client end of a bridge: the upgraded connection, or any duplex stream
+/// in a test.
+trait ClientIo: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> ClientIo for T {}
 
 /// Writes `bytes` to the client and flushes, within [`CLIENT_WRITE_TIMEOUT`].
-async fn write_timed(client: &mut Client, bytes: &[u8]) -> bool {
+/// The error says why not: a timeout, or a client that is gone.
+async fn write_timed<C: ClientIo>(client: &mut C, bytes: &[u8]) -> Result<(), EndReason> {
     let write = async {
         client.write_all(bytes).await?;
         client.flush().await
     };
-    matches!(
-        tokio::time::timeout(CLIENT_WRITE_TIMEOUT, write).await,
-        Ok(Ok(()))
-    )
+    match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, write).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(EndReason::ClientClosed),
+        Err(_) => Err(EndReason::ClientWriteTimeout),
+    }
 }
 
 /// As [`write_timed`], and given up at once when the bridge is ended from
 /// outside, so that a client that does not read cannot hold a revocation or
 /// a shutdown behind its write.
-async fn write_client(client: &mut Client, bytes: &[u8], ends: &mut Ends) -> bool {
+async fn write_client<C: ClientIo>(
+    client: &mut C,
+    bytes: &[u8],
+    ends: &mut Ends,
+) -> Result<(), EndReason> {
     tokio::select! {
         biased;
-        () = ends.ended() => false,
+        reason = ends.ended() => Err(reason),
         written = write_timed(client, bytes) => written,
     }
 }
@@ -944,12 +1030,21 @@ async fn write_client(client: &mut Client, bytes: &[u8], ends: &mut Ends) -> boo
 /// runner whose PTY takes no input cannot hold a revocation or a shutdown
 /// behind a pending write. A write that did not finish may have sent part of
 /// a frame: the caller then drops the runner socket without a further frame.
-async fn write_runner(runner: &mut UnixStream, tag: u8, payload: &[u8], ends: &mut Ends) -> bool {
+async fn write_runner(
+    runner: &mut UnixStream,
+    tag: u8,
+    payload: &[u8],
+    ends: &mut Ends,
+) -> Result<(), EndReason> {
     tokio::select! {
         biased;
-        () = ends.ended() => false,
+        reason = ends.ended() => Err(reason),
         written = tokio::time::timeout(RUNNER_WRITE_TIMEOUT, write_pty_frame(runner, tag, payload)) => {
-            matches!(written, Ok(Ok(())))
+            match written {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(EndReason::RunnerEnded),
+                Err(_) => Err(EndReason::RunnerWriteTimeout),
+            }
         }
     }
 }
@@ -966,7 +1061,7 @@ async fn send_eof(runner: &mut UnixStream) {
 }
 
 /// Best-effort WebSocket close to the client, within [`CLIENT_WRITE_TIMEOUT`].
-async fn close_client(client: &mut Client) {
+async fn close_client<C: ClientIo>(client: &mut C) {
     let close = ws::encode_frame(ws::Opcode::Close, &[], None);
     let _ = write_timed(client, &close).await;
 }
@@ -975,58 +1070,69 @@ async fn close_client(client: &mut Client) {
 /// `stratum-pty` stream, closing immediately when `owner` is revoked or the
 /// server shuts down. Every write to the client is bounded by
 /// [`CLIENT_WRITE_TIMEOUT`] and given up when the bridge is ended from
-/// outside; on any end the runner is sent EOF.
+/// outside; on any end the runner is sent EOF. Returns why it ended.
 async fn bridge_session(
     on_upgrade: OnUpgrade,
     mut runner: UnixStream,
-    mut runner_buf: Vec<u8>,
-    mut ends: Ends,
-) {
+    runner_buf: Vec<u8>,
+    ends: Ends,
+) -> EndReason {
     let Ok(Ok(upgraded)) = tokio::time::timeout(UPGRADE_TIMEOUT, on_upgrade).await else {
         send_eof(&mut runner).await;
-        return;
+        return EndReason::UpgradeFailed;
     };
-    let mut client = TokioIo::new(upgraded);
+    bridge_streams(TokioIo::new(upgraded), runner, runner_buf, ends).await
+}
+
+/// The bridge itself, once the client connection is upgraded.
+async fn bridge_streams<C: ClientIo>(
+    mut client: C,
+    mut runner: UnixStream,
+    mut runner_buf: Vec<u8>,
+    mut ends: Ends,
+) -> EndReason {
     let mut ws_buf: Vec<u8> = Vec::with_capacity(READ_BUF_LEN);
     let mut client_tmp = vec![0u8; READ_BUF_LEN];
     let mut runner_tmp = vec![0u8; READ_BUF_LEN];
 
     // Drain any initial PTY frames that arrived right behind the runner's 101.
-    if drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await != Flow::Continue {
+    if let Flow::Close(reason) | Flow::Abandon(reason) =
+        drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await
+    {
         send_eof(&mut runner).await;
-        return;
+        return reason;
     }
 
     loop {
         tokio::select! {
             biased;
-            () = ends.ended() => {
+            reason = ends.ended() => {
                 // Both are bounded and independent, so a runner that will not
                 // take the EOF does not delay closing the client.
                 tokio::join!(send_eof(&mut runner), close_client(&mut client));
-                break;
+                return reason;
             }
             read = client.read(&mut client_tmp) => {
                 match read {
                     Ok(0) | Err(_) => {
                         send_eof(&mut runner).await;
-                        break;
+                        return EndReason::ClientClosed;
                     }
                     Ok(n) => {
                         if ws_buf.len().saturating_add(n) > MAX_WS_BUF {
                             send_eof(&mut runner).await;
-                            break;
+                            return EndReason::ProtocolError;
                         }
                         ws_buf.extend_from_slice(&client_tmp[..n]);
                         match drain_client_frames(&mut ws_buf, &mut client, &mut runner, &mut ends).await {
                             Flow::Continue => {}
-                            Flow::Close => {
+                            Flow::Close(reason) => {
                                 send_eof(&mut runner).await;
-                                break;
+                                return reason;
                             }
                             // A write to the runner did not finish: its
                             // framing is broken, so the socket is dropped.
-                            Flow::Abandon => break,
+                            Flow::Abandon(reason) => return reason,
                         }
                     }
                 }
@@ -1035,17 +1141,19 @@ async fn bridge_session(
                 match read {
                     Ok(0) | Err(_) => {
                         close_client(&mut client).await;
-                        break;
+                        return EndReason::RunnerEnded;
                     }
                     Ok(n) => {
                         if runner_buf.len().saturating_add(n) > MAX_RUNNER_BUF {
                             close_client(&mut client).await;
-                            break;
+                            return EndReason::ProtocolError;
                         }
                         runner_buf.extend_from_slice(&runner_tmp[..n]);
-                        if drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await != Flow::Continue {
+                        if let Flow::Close(reason) | Flow::Abandon(reason) =
+                            drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await
+                        {
                             send_eof(&mut runner).await;
-                            break;
+                            return reason;
                         }
                     }
                 }
@@ -1057,15 +1165,16 @@ async fn bridge_session(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
     Continue,
-    Close,
+    /// Close, for the reason given.
+    Close(EndReason),
     /// Close, and send the runner nothing more: a write to it did not
     /// finish, so another frame would follow a partial one.
-    Abandon,
+    Abandon(EndReason),
 }
 
-async fn drain_client_frames(
+async fn drain_client_frames<C: ClientIo>(
     ws_buf: &mut Vec<u8>,
-    client: &mut Client,
+    client: &mut C,
     runner: &mut UnixStream,
     ends: &mut Ends,
 ) -> Flow {
@@ -1076,8 +1185,10 @@ async fn drain_client_frames(
                 match frame.opcode {
                     ws::Opcode::Binary => {
                         for chunk in frame.payload.chunks(pty_frame::MAX_LEN) {
-                            if !write_runner(runner, pty_frame::DATA, chunk, ends).await {
-                                return Flow::Abandon;
+                            if let Err(reason) =
+                                write_runner(runner, pty_frame::DATA, chunk, ends).await
+                            {
+                                return Flow::Abandon(reason);
                             }
                         }
                     }
@@ -1089,38 +1200,40 @@ async fn drain_client_frames(
                             let mut body = [0u8; 4];
                             body[0..2].copy_from_slice(&cols.to_be_bytes());
                             body[2..4].copy_from_slice(&rows.to_be_bytes());
-                            if !write_runner(runner, pty_frame::RESIZE, &body, ends).await {
-                                return Flow::Abandon;
+                            if let Err(reason) =
+                                write_runner(runner, pty_frame::RESIZE, &body, ends).await
+                            {
+                                return Flow::Abandon(reason);
                             }
                         }
                     }
                     ws::Opcode::Ping => {
                         let pong = ws::encode_frame(ws::Opcode::Pong, &frame.payload, None);
-                        if !write_client(client, &pong, ends).await {
-                            return Flow::Close;
+                        if let Err(reason) = write_client(client, &pong, ends).await {
+                            return Flow::Close(reason);
                         }
                     }
                     ws::Opcode::Pong => {}
                     ws::Opcode::Close => {
                         send_eof(runner).await;
                         close_client(client).await;
-                        return Flow::Close;
+                        return Flow::Close(EndReason::ClientClosed);
                     }
-                    _ => return Flow::Close,
+                    _ => return Flow::Close(EndReason::ProtocolError),
                 }
             }
             Ok(None) => return Flow::Continue,
             Err(_) => {
                 send_eof(runner).await;
-                return Flow::Close;
+                return Flow::Close(EndReason::ProtocolError);
             }
         }
     }
 }
 
-async fn drain_runner_frames(
+async fn drain_runner_frames<C: ClientIo>(
     runner_buf: &mut Vec<u8>,
-    client: &mut Client,
+    client: &mut C,
     ends: &mut Ends,
 ) -> Flow {
     loop {
@@ -1134,10 +1247,10 @@ async fn drain_runner_frames(
             runner_buf[3],
             runner_buf[4],
         ])) else {
-            return Flow::Close;
+            return Flow::Close(EndReason::ProtocolError);
         };
         if len > pty_frame::MAX_LEN {
-            return Flow::Close;
+            return Flow::Close(EndReason::ProtocolError);
         }
         if runner_buf.len() < 5 + len {
             return Flow::Continue;
@@ -1147,15 +1260,15 @@ async fn drain_runner_frames(
         match tag {
             pty_frame::DATA => {
                 let frame = ws::encode_frame(ws::Opcode::Binary, &payload, None);
-                if !write_client(client, &frame, ends).await {
-                    return Flow::Close;
+                if let Err(reason) = write_client(client, &frame, ends).await {
+                    return Flow::Close(reason);
                 }
             }
             pty_frame::EOF => {
                 close_client(client).await;
-                return Flow::Close;
+                return Flow::Close(EndReason::RunnerEnded);
             }
-            _ => return Flow::Close,
+            _ => return Flow::Close(EndReason::ProtocolError),
         }
     }
 }
@@ -1627,5 +1740,344 @@ mod tests {
             assert!(store.insert(format!("a{n}"), make_ticket(alice, 1030), now));
         }
         assert!(store.insert("b".to_owned(), make_ticket(bob, 1030), now));
+    }
+
+    /// Why a stream ended is told apart: each way a bridge can end returns
+    /// its own reason, which the closing log line carries.
+    mod end_reasons {
+        use std::time::Duration;
+
+        use stratum_node_core::{ws, DidNostr};
+        use stratum_work_wire::runner::pty_frame;
+        use tokio::io::{duplex, AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+        use tokio::net::UnixStream;
+        use tokio::sync::{broadcast, watch};
+
+        use super::super::{
+            bridge_streams, EndReason, Ends, CLIENT_WRITE_TIMEOUT, RUNNER_WRITE_TIMEOUT,
+        };
+
+        struct Rig {
+            /// The test's end of the client connection.
+            client: DuplexStream,
+            /// The test's end of `runner.sock`.
+            runner: UnixStream,
+            revoke: broadcast::Sender<DidNostr>,
+            shutdown: watch::Sender<bool>,
+            owner: DidNostr,
+            task: tokio::task::JoinHandle<EndReason>,
+        }
+
+        fn rig(client_buffer: usize) -> Rig {
+            let (client_ours, client_theirs) = duplex(client_buffer);
+            let (runner_ours, runner_theirs) = UnixStream::pair().expect("socket pair");
+            let (revoke, revocations) = broadcast::channel(8);
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let owner = super::test_did(7);
+            let ends = Ends {
+                owner,
+                revocations,
+                shutdown: shutdown_rx,
+            };
+            let task = tokio::spawn(bridge_streams(
+                client_theirs,
+                runner_theirs,
+                Vec::new(),
+                ends,
+            ));
+            Rig {
+                client: client_ours,
+                runner: runner_ours,
+                revoke,
+                shutdown,
+                owner,
+                task,
+            }
+        }
+
+        async fn reason(rig: Rig) -> EndReason {
+            tokio::time::timeout(Duration::from_secs(60), rig.task)
+                .await
+                .expect("the bridge ended")
+                .expect("the bridge did not panic")
+        }
+
+        fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(&u32::try_from(payload.len()).expect("small").to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_client_closing_is_client_closed() {
+            let rig = rig(64 * 1024);
+            let Rig {
+                client,
+                runner,
+                task,
+                ..
+            } = rig;
+            drop(client);
+            let reason = task.await.expect("joined");
+            drop(runner);
+            assert_eq!(reason, EndReason::ClientClosed);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_client_close_frame_is_client_closed() {
+            let mut rig = rig(64 * 1024);
+            let close = ws::encode_frame(ws::Opcode::Close, &[], Some([1, 2, 3, 4]));
+            rig.client.write_all(&close).await.expect("sent");
+            assert_eq!(reason(rig).await, EndReason::ClientClosed);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_runner_ending_its_pty_or_its_socket_is_runner_ended() {
+            let mut rig_eof = rig(64 * 1024);
+            rig_eof
+                .runner
+                .write_all(&frame(pty_frame::EOF, &[]))
+                .await
+                .expect("sent");
+            assert_eq!(reason(rig_eof).await, EndReason::RunnerEnded);
+
+            let rig_gone = rig(64 * 1024);
+            let Rig {
+                client,
+                runner,
+                task,
+                ..
+            } = rig_gone;
+            drop(runner);
+            let reason = task.await.expect("joined");
+            drop(client);
+            assert_eq!(reason, EndReason::RunnerEnded);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_revocation_is_owner_revoked_and_a_shutdown_is_shutdown() {
+            let rig_revoked = rig(64 * 1024);
+            rig_revoked
+                .revoke
+                .send(rig_revoked.owner)
+                .expect("subscribed");
+            assert_eq!(reason(rig_revoked).await, EndReason::OwnerRevoked);
+
+            let rig_down = rig(64 * 1024);
+            rig_down.shutdown.send(true).expect("subscribed");
+            assert_eq!(reason(rig_down).await, EndReason::Shutdown);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn another_members_revocation_does_not_end_the_stream() {
+            let mut rig = rig(64 * 1024);
+            rig.revoke.send(super::test_did(8)).expect("subscribed");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!rig.task.is_finished());
+            rig.client.shutdown().await.expect("closed");
+            assert_eq!(reason(rig).await, EndReason::ClientClosed);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_malformed_runner_frame_is_a_protocol_error() {
+            let mut rig = rig(64 * 1024);
+            rig.runner
+                .write_all(&frame(0x7f, &[1, 2, 3]))
+                .await
+                .expect("sent");
+            assert_eq!(reason(rig).await, EndReason::ProtocolError);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_client_that_does_not_read_is_a_client_write_timeout() {
+            // A tiny client buffer that nobody reads: the first output
+            // frames fill it and the next write blocks for the bound.
+            let mut rig = rig(64);
+            for _ in 0..4 {
+                rig.runner
+                    .write_all(&frame(pty_frame::DATA, &[b'x'; 200]))
+                    .await
+                    .expect("sent");
+            }
+            tokio::time::sleep(CLIENT_WRITE_TIMEOUT + Duration::from_secs(1)).await;
+            assert_eq!(reason(rig).await, EndReason::ClientWriteTimeout);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_runner_that_takes_no_input_is_a_runner_write_timeout() {
+            // The runner end is never read, so its socket buffer fills.
+            let mut rig = rig(1024 * 1024);
+            let chunk = vec![b'k'; 32 * 1024];
+            let data = ws::encode_frame(ws::Opcode::Binary, &chunk, Some([9, 9, 9, 9]));
+            let writer = async {
+                loop {
+                    if rig.client.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = writer => {}
+                () = tokio::time::sleep(RUNNER_WRITE_TIMEOUT + Duration::from_secs(60)) => {}
+            }
+            let Rig {
+                task,
+                client,
+                runner,
+                ..
+            } = rig;
+            let reason = tokio::time::timeout(Duration::from_secs(60), task)
+                .await
+                .expect("ended")
+                .expect("joined");
+            drop((client, runner));
+            assert_eq!(reason, EndReason::RunnerWriteTimeout);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_quiet_stream_stays_open_and_data_flows_both_ways() {
+            // Sanity for the rig: data flows both ways and the stream stays
+            // open while quiet.
+            let mut rig = rig(64 * 1024);
+            rig.runner
+                .write_all(&frame(pty_frame::DATA, b"hello"))
+                .await
+                .expect("sent");
+            let mut got = vec![0u8; 7];
+            rig.client.read_exact(&mut got).await.expect("a frame");
+            assert_eq!(&got[2..], b"hello");
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert!(!rig.task.is_finished());
+            rig.client.shutdown().await.expect("closed");
+            assert_eq!(reason(rig).await, EndReason::ClientClosed);
+        }
+    }
+
+    /// A log line buffer for the warnings a start gives.
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogBuffer;
+        fn make_writer(&'a self) -> LogBuffer {
+            self.clone()
+        }
+    }
+
+    /// Opens a set over `dir` and returns it with what it logged.
+    fn open_logged(dir: &std::path::Path, start: u64) -> (ReplaySet, String) {
+        let log = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        let set = tracing::subscriber::with_default(subscriber, || {
+            ReplaySet::open(dir, UnixTime::from_secs(start))
+        });
+        let text = String::from_utf8(log.0.lock().expect("log").clone()).expect("utf-8");
+        (set, text)
+    }
+
+    fn write_ceiling(dir: &std::path::Path, content: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(CEILING_FILE_NAME);
+        std::fs::write(&path, content).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+
+    fn refusal_text(err: &ApiError) -> String {
+        String::from_utf8(err.body()).expect("utf-8")
+    }
+
+    /// A stored ceiling far ahead of the clock is trusted (the start time does
+    /// not matter, so a clock stepped back cannot reopen the window), but it
+    /// is no longer silent: the start warns, naming the file, how far ahead it
+    /// is and the remedy, and the refusal says the ceiling is ahead of the
+    /// clock instead of that the node has only just started.
+    #[test]
+    fn a_ceiling_far_ahead_of_the_clock_is_warned_about_and_explained() {
+        let dir = tempfile::tempdir().expect("dir");
+        let start = 1_000_000;
+        let year = 31_536_000;
+        write_ceiling(dir.path(), format!("{}\n", start + year).as_bytes());
+        let (set, log) = open_logged(dir.path(), start);
+        assert_eq!(set.fence_secs, start + year, "still trusted as it is");
+        assert!(log.contains("WARN"), "a warning: {log}");
+        assert!(log.contains(CEILING_FILE_NAME), "names the file: {log}");
+        assert!(
+            log.contains(&format!("ahead_secs={year}")),
+            "how far: {log}"
+        );
+        assert!(
+            log.contains("stop the controller") && log.contains("delete"),
+            "the remedy: {log}"
+        );
+        let now = UnixTime::from_secs(start + 5);
+        let err = set
+            .require_fresh(event(1), now, now)
+            .expect_err("fenced by the stored ceiling");
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let text = refusal_text(&err);
+        assert!(text.contains("ahead of the clock"), "{text}");
+        assert!(!text.contains("only just started"), "{text}");
+    }
+
+    /// The ordinary ceiling, up to the documented minute and a half ahead,
+    /// logs nothing and keeps the ordinary answer.
+    #[test]
+    fn an_ordinary_ceiling_stays_quiet_and_keeps_the_ordinary_answer() {
+        let dir = tempfile::tempdir().expect("dir");
+        let start = 1_000_000;
+        write_ceiling(dir.path(), format!("{}\n", start + 90).as_bytes());
+        let (set, log) = open_logged(dir.path(), start);
+        assert!(!log.contains("WARN"), "no warning: {log}");
+        let err = set
+            .require_fresh(
+                event(1),
+                UnixTime::from_secs(start),
+                UnixTime::from_secs(start),
+            )
+            .expect_err("fenced");
+        let text = refusal_text(&err);
+        assert!(text.contains("only just started"), "{text}");
+    }
+
+    /// The reason a ceiling file is unusable says what is wrong with it. A
+    /// number missing only its newline is not "not a number".
+    #[test]
+    fn the_reason_a_ceiling_file_is_unusable_is_accurate() {
+        let cases: [(&[u8], &str); 5] = [
+            (b"179719", "newline"),
+            (b"abc\n", "digits"),
+            (b"0\n", "zero"),
+            (b"99999999999999999999999999\n", "too large"),
+            (b"99999\n\n", "digits"),
+        ];
+        for (content, expect) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            write_ceiling(dir.path(), content);
+            let (_, log) = open_logged(dir.path(), 1_000);
+            assert!(log.contains(expect), "{content:?}: {log}");
+            assert!(
+                !log.contains("not a decimal number above zero"),
+                "{content:?}: {log}"
+            );
+        }
+        // The missing newline is named for what it is, not as a bad number.
+        let dir = tempfile::tempdir().expect("dir");
+        write_ceiling(dir.path(), b"179719");
+        let (_, log) = open_logged(dir.path(), 1_000);
+        assert!(!log.contains("not a number"), "{log}");
     }
 }

@@ -767,7 +767,8 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        relay_frames(&self.backend, stream, pty, PTY_WRITE_TIMEOUT).await;
+        let reason = relay_frames(&self.backend, stream, pty, PTY_WRITE_TIMEOUT).await;
+        tracing::info!(reason = reason.as_str(), "workspace session relay closed");
     }
 }
 
@@ -783,10 +784,64 @@ where
     matches!(tokio::time::timeout(limit, write).await, Ok(Ok(())))
 }
 
+/// Why a PTY relay ended, logged as the closing line's `reason`. It names a
+/// cause only: no payload, ticket or key is part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayEnd {
+    /// The PTY's output ended (the exec exited or detached) and the controller
+    /// was sent the closing `EOF` frame.
+    PtyEnded,
+    /// The controller sent `EOF` or closed its socket.
+    ControllerClosed,
+    /// A write to the controller did not finish within the bound.
+    ControllerWriteTimeout,
+    /// A write to the controller failed: it was gone.
+    ControllerWriteFailed,
+    /// A write of input to the PTY did not finish within the bound.
+    PtyWriteTimeout,
+    /// A write of input to the PTY failed: it was gone.
+    PtyWriteFailed,
+    /// The controller sent a frame the relay does not accept (oversized or an
+    /// unknown tag).
+    ProtocolError,
+}
+
+impl RelayEnd {
+    /// The value logged as `reason`.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PtyEnded => "pty_ended",
+            Self::ControllerClosed => "controller_closed",
+            Self::ControllerWriteTimeout => "controller_write_timeout",
+            Self::ControllerWriteFailed => "controller_write_failed",
+            Self::PtyWriteTimeout => "pty_write_timeout",
+            Self::PtyWriteFailed => "pty_write_failed",
+            Self::ProtocolError => "protocol_error",
+        }
+    }
+}
+
+/// Runs one write within `limit`, saying which of the two failures it was.
+async fn within_or<F>(
+    limit: Duration,
+    write: F,
+    timed_out: RelayEnd,
+    failed: RelayEnd,
+) -> Result<(), RelayEnd>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    match tokio::time::timeout(limit, write).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(failed),
+        Err(_) => Err(timed_out),
+    }
+}
+
 /// The relay itself: two pumps under one `select!`, each a long-lived loop
 /// that is cancelled only when the relay is over, so no read is ever
 /// abandoned half-way (a frame header split across reads stays whole).
-async fn relay_frames<B, S>(backend: &B, stream: S, pty: PtySession, limit: Duration)
+async fn relay_frames<B, S>(backend: &B, stream: S, pty: PtySession, limit: Duration) -> RelayEnd
 where
     B: RuntimeBackend,
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -797,20 +852,21 @@ where
         mut output,
         mut input,
     } = pty;
-    {
+    let reason = {
         let out = pump_output(&mut output, &mut sock_write, limit);
         let inp = pump_input(backend, &exec_id, &mut sock_read, &mut input, limit);
         tokio::pin!(out, inp);
         tokio::select! {
-            () = &mut out => {}
-            () = &mut inp => {}
+            reason = &mut out => reason,
+            reason = &mut inp => reason,
         }
-    }
+    };
     let _ = tokio::time::timeout(limit, sock_write.shutdown()).await;
+    reason
 }
 
 /// PTY output to `DATA` frames; ends with an `EOF` frame when the PTY does.
-async fn pump_output<O, W>(output: &mut O, sock_write: &mut W, limit: Duration)
+async fn pump_output<O, W>(output: &mut O, sock_write: &mut W, limit: Duration) -> RelayEnd
 where
     O: futures_util::Stream<Item = Result<Vec<u8>, BackendError>> + Unpin,
     W: AsyncWrite + Unpin,
@@ -818,14 +874,21 @@ where
     loop {
         match output.next().await {
             Some(Ok(bytes)) if !bytes.is_empty() => {
-                if !within(limit, write_pty_frame(sock_write, pty_frame::DATA, &bytes)).await {
-                    return;
+                if let Err(reason) = within_or(
+                    limit,
+                    write_pty_frame(sock_write, pty_frame::DATA, &bytes),
+                    RelayEnd::ControllerWriteTimeout,
+                    RelayEnd::ControllerWriteFailed,
+                )
+                .await
+                {
+                    return reason;
                 }
             }
             Some(Ok(_)) => {}
             Some(Err(_)) | None => {
                 let _ = within(limit, write_pty_frame(sock_write, pty_frame::EOF, &[])).await;
-                return;
+                return RelayEnd::PtyEnded;
             }
         }
     }
@@ -838,14 +901,15 @@ async fn pump_input<B, R>(
     sock_read: &mut R,
     input: &mut std::pin::Pin<Box<dyn AsyncWrite + Send>>,
     limit: Duration,
-) where
+) -> RelayEnd
+where
     B: RuntimeBackend,
     R: AsyncRead + Unpin,
 {
     let mut header = [0u8; 5];
     loop {
         if sock_read.read_exact(&mut header).await.is_err() {
-            return;
+            return RelayEnd::ControllerClosed;
         }
         let tag = header[0];
         let len = usize::try_from(u32::from_be_bytes([
@@ -853,11 +917,11 @@ async fn pump_input<B, R>(
         ]))
         .unwrap_or(usize::MAX);
         if len > pty_frame::MAX_LEN {
-            return;
+            return RelayEnd::ProtocolError;
         }
         let mut payload = vec![0u8; len];
         if len > 0 && sock_read.read_exact(&mut payload).await.is_err() {
-            return;
+            return RelayEnd::ControllerClosed;
         }
         match tag {
             pty_frame::DATA => {
@@ -866,8 +930,15 @@ async fn pump_input<B, R>(
                     let _ = input.flush().await;
                     Ok(())
                 };
-                if !within(limit, write).await {
-                    return;
+                if let Err(reason) = within_or(
+                    limit,
+                    write,
+                    RelayEnd::PtyWriteTimeout,
+                    RelayEnd::PtyWriteFailed,
+                )
+                .await
+                {
+                    return reason;
                 }
             }
             pty_frame::RESIZE if payload.len() == 4 => {
@@ -876,8 +947,9 @@ async fn pump_input<B, R>(
                 let (cols, rows) = clamp_term_size(cols, rows);
                 let _ = tokio::time::timeout(limit, backend.resize_exec(exec_id, cols, rows)).await;
             }
-            // EOF or any unknown frame tag closes the relay.
-            _ => return,
+            // EOF closes the relay; any other tag is a protocol error.
+            pty_frame::EOF => return RelayEnd::ControllerClosed,
+            _ => return RelayEnd::ProtocolError,
         }
     }
 }
@@ -1029,5 +1101,116 @@ mod tests {
             .await
             .expect("the relay ends once the write limit passes")
             .unwrap();
+    }
+
+    /// A closing line says why: each way a relay ends has its own reason.
+    mod relay_end {
+        use super::*;
+        use crate::fake::FakeBackend;
+
+        type Output = tokio::sync::mpsc::UnboundedSender<Vec<u8>>;
+
+        fn session(input_room: usize) -> (PtySession, Output, tokio::io::DuplexStream) {
+            let (pty_in_write, pty_in_read) = tokio::io::duplex(input_room);
+            let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let output = futures_util::stream::unfold(out_rx, |mut rx| async move {
+                rx.recv().await.map(|bytes| (Ok(bytes), rx))
+            });
+            let pty = PtySession {
+                exec_id: "x".to_owned(),
+                output: Box::pin(output),
+                input: Box::pin(pty_in_write),
+            };
+            (pty, out_tx, pty_in_read)
+        }
+
+        fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        async fn run(
+            relay_side: tokio::io::DuplexStream,
+            pty: PtySession,
+            limit: Duration,
+        ) -> RelayEnd {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                relay_frames(&FakeBackend::new(), relay_side, pty, limit),
+            )
+            .await
+            .expect("the relay ended")
+        }
+
+        #[tokio::test]
+        async fn the_pty_ending_is_pty_ended() {
+            let (client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, out_tx, _input) = session(1 << 16);
+            drop(out_tx);
+            assert_eq!(
+                run(relay_side, pty, Duration::from_secs(5)).await,
+                RelayEnd::PtyEnded
+            );
+            drop(client);
+        }
+
+        #[tokio::test]
+        async fn the_controller_closing_or_sending_eof_is_controller_closed() {
+            let (client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, _out, _input) = session(1 << 16);
+            drop(client);
+            assert_eq!(
+                run(relay_side, pty, Duration::from_secs(5)).await,
+                RelayEnd::ControllerClosed
+            );
+
+            let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, _out, _input) = session(1 << 16);
+            client.write_all(&frame(pty_frame::EOF, &[])).await.unwrap();
+            assert_eq!(
+                run(relay_side, pty, Duration::from_secs(5)).await,
+                RelayEnd::ControllerClosed
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unknown_frame_is_a_protocol_error() {
+            let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, _out, _input) = session(1 << 16);
+            client.write_all(&frame(0x7f, &[1])).await.unwrap();
+            assert_eq!(
+                run(relay_side, pty, Duration::from_secs(5)).await,
+                RelayEnd::ProtocolError
+            );
+        }
+
+        #[tokio::test]
+        async fn a_pty_that_takes_no_input_is_a_pty_write_timeout() {
+            let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, _out, _input) = session(16);
+            client
+                .write_all(&frame(pty_frame::DATA, &[b'z'; 4096]))
+                .await
+                .unwrap();
+            assert_eq!(
+                run(relay_side, pty, Duration::from_millis(200)).await,
+                RelayEnd::PtyWriteTimeout
+            );
+        }
+
+        #[tokio::test]
+        async fn a_controller_that_does_not_read_output_is_a_controller_write_timeout() {
+            // Room for a few bytes that nobody reads.
+            let (client, relay_side) = tokio::io::duplex(8);
+            let (pty, out_tx, _input) = session(1 << 16);
+            out_tx.send(vec![b'o'; 4096]).unwrap();
+            assert_eq!(
+                run(relay_side, pty, Duration::from_millis(200)).await,
+                RelayEnd::ControllerWriteTimeout
+            );
+            drop(client);
+        }
     }
 }

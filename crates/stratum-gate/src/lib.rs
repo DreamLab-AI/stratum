@@ -339,6 +339,7 @@ mod log;
 mod poller;
 mod ratelimit;
 mod replay;
+mod stream_pump;
 mod upstream;
 mod web;
 pub mod wire;

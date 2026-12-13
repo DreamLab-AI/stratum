@@ -25,6 +25,7 @@ use crate::http::{
 use crate::log::{Entry, RouteClass};
 use crate::ratelimit::{AdmissionRoute, StewardEvent};
 use crate::replay::{ReserveError, MUTATION_FUTURE_ALLOWANCE_SECS, REPLAY_RETENTION_SECS};
+use crate::stream_pump::{pump_session_stream, SESSION_STREAM_STALL};
 use crate::upstream::{exchange, read_limited, relay_with, Outgoing, Target, UpstreamError};
 use crate::web::{self, WebSurface, WebTarget};
 use crate::{len_u64, Shared, WEB_RESPONSE_DEADLINE};
@@ -1288,15 +1289,44 @@ async fn relay_session_stream(
     }
 
     entry.decision = "session_stream_upgraded";
-    if !leftover_upstream.is_empty() {
-        let _ = conn.stream.write_all(leftover_upstream).await;
-    }
-    let leftover_client = conn.take_buffered();
-    if !leftover_client.is_empty() {
-        let _ = upstream.write_all(&leftover_client).await;
-    }
-    let _ = tokio::io::copy_bidirectional(&mut conn.stream, &mut upstream).await;
+    pump_upgraded(conn, &mut upstream, entry, leftover_upstream).await;
     Ok(ConnectionEnd::Close)
+}
+
+/// Pumps an upgraded session stream until it ends, then records how: the
+/// bytes each way and the decision. `leftover_upstream` is what the controller
+/// sent behind its `101`. A client that was cut for not reading is reset
+/// instead of closed politely.
+async fn pump_upgraded(
+    conn: &mut Conn<TcpStream>,
+    upstream: &mut UnixStream,
+    entry: &mut Entry,
+    leftover_upstream: &[u8],
+) {
+    let leftover_client = conn.take_buffered();
+    let end = {
+        let (mut client_read, mut client_write) = conn.stream.split();
+        let (mut upstream_read, mut upstream_write) = upstream.split();
+        pump_session_stream(
+            &mut client_read,
+            &mut client_write,
+            &mut upstream_read,
+            &mut upstream_write,
+            leftover_upstream,
+            &leftover_client,
+            SESSION_STREAM_STALL,
+        )
+        .await
+    };
+    entry.bytes_in += end.to_upstream;
+    entry.bytes_out += end.to_client;
+    entry.decision = end.outcome.decision();
+    if end.outcome.abort() {
+        // The client holds output it will not read. A graceful close would
+        // queue its FIN behind that output and leave the connection open
+        // for as long as the client likes; a reset ends it now.
+        let _ = conn.stream.set_zero_linger();
+    }
 }
 
 #[expect(
