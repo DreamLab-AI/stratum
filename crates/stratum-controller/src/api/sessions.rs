@@ -1156,8 +1156,9 @@ mod tests {
     /// A table full of other members' tickets refuses a new member with the
     /// `rate_limited` code (HTTP 429) that the attach route answers, and the
     /// refusal changes nothing: every held ticket is still good. A member at
-    /// their own cap still gets in, because their eviction frees the slot, and
-    /// an expired ticket frees room at the next insert.
+    /// their own cap still gets in while the table is full, because the
+    /// eviction of their oldest ticket frees the place, and expired tickets
+    /// free room at the next insert.
     #[test]
     fn a_full_ticket_table_refuses_a_new_member_with_429() {
         let store = TicketStore::default();
@@ -1193,11 +1194,8 @@ mod tests {
             matches!(store.take("late", late, now), TakeTicket::MissingOrExpired),
             "a refused ticket was not stored"
         );
-        assert!(
-            matches!(store.take("m1t0", owner(1), now), TakeTicket::Valid(_)),
-            "a refusal evicts nobody"
-        );
-        // Member 2 is at their cap: the eviction of their oldest frees one place.
+        // Still full: member 2 is at their own cap, and the eviction of their
+        // oldest ticket is what frees the place their new one takes.
         assert!(store.insert("m2new".to_owned(), make_ticket(owner(2), 1040), now));
         assert!(
             matches!(
@@ -1206,9 +1204,29 @@ mod tests {
             ),
             "their oldest ticket made room"
         );
-        // Member 0's tickets expire; the next insert sweeps them and the new member fits.
+        // Still full. Member 0's tickets expire at 1010, and the next insert
+        // sweeps them, so the member who was refused now fits.
         let later = UnixTime::from_secs(1020);
         assert!(store.insert("late".to_owned(), make_ticket(late, 1060), later));
+        assert!(
+            matches!(
+                store.take("m0t1", owner(0), later),
+                TakeTicket::MissingOrExpired
+            ),
+            "member 0's tickets expired"
+        );
+        // The refusal, the eviction and the sweep touched nobody else's tickets.
+        for member in [1, owners - 1] {
+            for n in 0..MAX_TICKETS_PER_OWNER {
+                assert!(
+                    matches!(
+                        store.take(&format!("m{member}t{n}"), owner(member), later),
+                        TakeTicket::Valid(_)
+                    ),
+                    "ticket {n} of member {member} is intact"
+                );
+            }
+        }
     }
 
     #[test]
