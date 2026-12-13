@@ -9,6 +9,7 @@ use stratum_federation::{server_config, RelayServer};
 #[derive(Debug, Parser)]
 #[command(
     name = "stratum-relay",
+    version,
     about = "Minimal TLS 1.3 Nostr relay for Stratum LAN federation"
 )]
 struct Args {

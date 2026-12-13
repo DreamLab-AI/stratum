@@ -1,0 +1,64 @@
+# Stratum federation relay: the minimal TLS 1.3 Nostr relay that nodes on a
+# trusted LAN share for federation (docs/crates/stratum-federation.md). Install
+# it only on a node that federates and has no other relay. The relay is a
+# separate host binary built from stratum-federation; build it with
+#   cargo build --release --target x86_64-unknown-linux-musl -p stratum-federation --bin stratum-relay
+# and install it as /usr/local/bin/stratum-relay (root-owned, mode 0755).
+# `stratum-host.sh check` reports that binary's version against the release.
+#
+# The listen address, certificate chain and private key come from
+# /etc/stratum/relay.env (example: deploy/examples/relay.example.env), root
+# owned, mode 0644 (it holds paths, no secret):
+#   STRATUM_RELAY_LISTEN=192.0.2.10:7469
+#   STRATUM_RELAY_CERT=/etc/stratum/relay/cert.pem
+#   STRATUM_RELAY_KEY=/etc/stratum/relay/key.pem
+# Make a dedicated account first (`useradd --system --no-create-home --shell
+# /usr/sbin/nologin stratum-relay`) and give it the key: root-owned, group
+# stratum-relay, mode 0640. The unit has no capability, so the port must be
+# 1024 or above. Never bind a wildcard address on a public host: the relay has
+# no accounts and no rate limits, and is for a trusted LAN.
+#
+# What it needs, and so what the unit keeps: TCP sockets (AF_INET, AF_INET6)
+# and, for the runtime's own signal handling, AF_UNIX. It reads its two
+# files and writes none; the log goes to the journal. It holds events in
+# memory only (at most 4,096) and at most 256 connections, two descriptors
+# at most each, so the limits below sit well above its worst case.
+[Unit]
+Description=Stratum federation relay
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/stratum/relay.env
+
+[Service]
+User=stratum-relay
+EnvironmentFile=/etc/stratum/relay.env
+ExecStart=/usr/local/bin/stratum-relay --listen ${STRATUM_RELAY_LISTEN} --cert ${STRATUM_RELAY_CERT} --key ${STRATUM_RELAY_KEY}
+Restart=on-failure
+RestartSec=2
+# SIGTERM is a graceful shutdown; give it time, then kill.
+TimeoutStopSec=30
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+LimitNOFILE=2048
+TasksMax=512
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

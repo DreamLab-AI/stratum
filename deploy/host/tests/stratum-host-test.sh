@@ -842,5 +842,76 @@ expect "host_addresses_with_none_is_an_error" "$(rc_is 2)" "$(has 'no global-sco
 host_run host-addresses --dry-run
 expect "host_addresses_takes_no_dry_run" "$(rc_is 2)" "$(has '--dry-run does not apply to host-addresses')"
 
+# ---------------------------------------------------------------------------
+# Item 10: the installed federation relay (check_relay).
+
+RELAYDIR=$CASE/relay
+RELAYBIN=$RELAYDIR/stratum-relay
+# fake_relay BODY: a relay stand-in that runs BODY; 0755, like an install.
+fake_relay() {
+    rm -rf -- "$RELAYDIR"
+    mkdir -p -- "$RELAYDIR"
+    printf '#!/bin/sh\n%s\n' "$1" >"$RELAYBIN"
+    chmod 0755 "$RELAYBIN"
+}
+# relay_check VERSION [SETUP]: run check_relay as the script would; RC is its status.
+relay_check() {
+    host_eval 'TU=990; RELAY_BIN='"$RELAYBIN"'; RELEASE_VERSION='"$1"'; '"${2:-}"'
+        check_relay; rc=$?; echo "$R_MSG"; exit "$rc"'
+}
+
+new_case
+fake_relay 'if [ "$1" = --version ]; then echo "stratum-relay 0.1.0-alpha.24"; exit 0; fi; exit 2'
+relay_check 0.1.0-alpha.24
+expect "relay_matching_version_passes" "$(rc_is 0)" "$(has 'reports 0.1.0-alpha.24, the release')"
+relay_check ''
+expect "relay_without_a_release_version_reports_and_does_not_compare" "$(rc_is 0)" "$(has 'not compared')"
+relay_check 0.1.0-alpha.25
+expect "relay_older_than_the_release_fails_and_says_rebuild" "$(rc_is 1)" "$(has 'is version 0.1.0-alpha.24, the release is 0.1.0-alpha.25')" "$(has 'rebuild the relay')"
+
+fake_relay 'echo "error: unexpected argument --version found" >&2; exit 2'
+relay_check 0.1.0-alpha.24
+expect "relay_that_rejects_version_fails_and_says_rebuild" "$(rc_is 1)" "$(has 'did not answer --version')" "$(has 'rebuild it from the release')"
+
+fake_relay 'echo "some other program 1.0"; exit 0'
+relay_check 0.1.0-alpha.24
+expect "relay_with_unexpected_output_fails" "$(rc_is 1)" "$(has "did not answer --version with 'stratum-relay <version>'")"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24; touch '"$CASE"'/pwned"; exit 0'
+relay_check 0.1.0-alpha.24
+expect "relay_output_is_data_never_executed" "$(rc_is 1)" "$(gone "$CASE/pwned")"
+
+fake_relay 'sleep 30'
+relay_check 0.1.0-alpha.24 'start=$SECONDS'
+expect "relay_that_hangs_is_cut_off_and_fails" "$(rc_is 1)" "$(has 'did not answer --version')"
+
+rm -rf -- "$RELAYDIR"
+relay_check 0.1.0-alpha.24
+expect "no_relay_installed_is_not_applicable_not_a_failure" "$(rc_is 2)" "$(has 'no relay installed')" "$(has 'without federation')"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+mv -- "$RELAYBIN" "$RELAYDIR/real"
+ln -s "$RELAYDIR/real" "$RELAYBIN"
+relay_check 0.1.0-alpha.24
+expect "relay_that_is_a_symlink_fails_and_is_not_run" "$(rc_is 1)" "$(has 'symbolic link')"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+relay_check 0.1.0-alpha.24 'root_owned() { return 1; }'
+expect "relay_not_owned_by_root_fails_and_is_not_run" "$(rc_is 1)" "$(has 'not root')"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+chmod 0775 "$RELAYBIN"
+relay_check 0.1.0-alpha.24
+expect "relay_writable_by_group_fails" "$(rc_is 1)" "$(has 'writable by group or others')"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+host_eval 'TU=; RELAY_BIN='"$RELAYBIN"'; check_relay; rc=$?; echo "$R_MSG"; exit "$rc"'
+expect "relay_is_not_run_as_root_when_no_unprivileged_user_exists" "$(rc_is 1)" "$(has 'tenant user')"
+
+host_run check --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --release-version v1
+expect "a_malformed_release_version_is_refused" "$(rc_is 2)" "$(has 'invalid --release-version')"
+host_run check --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --relay-bin relative/stratum-relay
+expect "a_relative_relay_path_is_refused" "$(rc_is 2)" "$(has 'invalid --relay-bin')"
+
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 ((FAILED == 0))

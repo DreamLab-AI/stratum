@@ -239,6 +239,14 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
 
+## Notes for 0.1.0-alpha.24 (unreleased)
+
+*These notes are folded into an "Upgrading from `0.1.0-alpha.23`" section when the release is cut.*
+
+- **Install the federation relay unit.** `deploy/host/stratum-relay.service` is new: until now no unit for `stratum-relay` was shipped, and a node ran whatever build an operator had once copied. On a node that federates, build the relay from the tag (`cargo build --release --target x86_64-unknown-linux-musl -p stratum-federation --bin stratum-relay`), install it as `/usr/local/bin/stratum-relay` (root-owned, mode 0755), and follow [Federation relay](#federation-relay) to install the unit. A relay you already run by hand or under your own unit can move to the shipped unit in the same maintenance: stop the old one, start the new one, and peers reconnect by themselves. Nodes without federation need nothing.
+- **`stratum-relay --version` now works**, printing `stratum-relay <version>`. A build from before alpha.24 rejects the flag.
+- **`stratum-host.sh check` reports the relay (item 10).** It runs `/usr/local/bin/stratum-relay --version` (override with `--relay-bin` or `STRATUM_RELAY_BIN`) as the tenant user, with a timeout, and compares the answer with `--release-version` (or `STRATUM_RELEASE_VERSION`), for example `--release-version 0.1.0-alpha.24`. A different version, a build too old to know `--version`, a symbolic link, a binary not owned by root or writable by group or others all **fail** the item, and the message says to rebuild and replace the binary. No relay at the path is reported as `SKIP` and does not fail. Without `--release-version` the item reports the installed version and compares nothing. The check never starts or stops anything.
+
 ## Upgrading from `0.1.0-alpha.22`
 
 `0.1.0-alpha.23` is a hardening release that follows a third outside review of alpha.22 (see [the record](../docs/review/2026-12-external-review.md#third-review-gpt-63-astra)). It changes no feature and adds no command. It makes the single-use rule for attach and stream requests survive a controller restart, bounds the controller's and the runner's writes on the terminal relay, retries a failed enforcement scan, binds wipe and release operation ids to the membership generation, makes worker reuse compare tmpfs sizes and the open-file limit, bounds the federation relay and its client, adds `CAP_KILL` to the hub unit, and makes the host scripts refuse unsafe slot directories and read their installer inputs once. Most of it is checked by tests and by reading the code, not on a host: see [What has not been run on a host](#what-has-not-been-run-on-a-host-alpha23) at the end of this section.
@@ -917,6 +925,16 @@ Three things to know before turning it on. Nothing limits the store's size: it i
 ### Growing a slot
 
 A slot's filesystem size is recorded in its marker, and the runner refuses a slot whose size changed (it reads that as a different filesystem). To grow one on purpose, as root, with the slot mounted: grow the image file, refresh the loop device and grow the filesystem online (`truncate -s <size> <image>`, `losetup -c <loop>`, `resize2fs <loop>`), then set the marker's `total_bytes` to the new filesystem size and add the same increase to its `usable_bytes`, and apply `limits.workspace_bytes_per_tenant` to match. The filesystem's identity does not change.
+
+## Federation relay
+
+A node that federates through a LAN relay of its own runs `stratum-relay`, a host binary built from `stratum-federation`. It is not in a container and not in the `check` of the images, so install and replace it by hand, and let `stratum-host.sh check` tell you when it is stale.
+
+1. Build it: `cargo build --release --target x86_64-unknown-linux-musl -p stratum-federation --bin stratum-relay`. Install it as `/usr/local/bin/stratum-relay`, the same place as the other host binaries, owned by root, mode 0755 (`install -o root -g root -m 0755`). Confirm with `/usr/local/bin/stratum-relay --version`.
+2. Make its account and give it the key: `useradd --system --no-create-home --shell /usr/sbin/nologin stratum-relay`; the certificate chain and key in `/etc/stratum/relay/`, the key root-owned with group `stratum-relay`, mode 0640.
+3. Write `/etc/stratum/relay.env` from `deploy/examples/relay.example.env`: the listen address (a port of 1024 or above; never a wildcard on a public host), the certificate path and the key path.
+4. Install `deploy/host/stratum-relay.service` in `/etc/systemd/system`, run `systemd-analyze verify /etc/systemd/system/stratum-relay.service`, then `systemctl enable --now stratum-relay`. The unit has no capability, restricts the address families to Unix and IP sockets and keeps the filesystem read-only; see [the host README](host/README.md#unit-hardening).
+5. On every upgrade, rebuild the relay from the release and replace the binary, then restart the unit. Run `stratum-host.sh check ... --release-version <release>` and read item 10.
 
 ## Federated telemetry
 

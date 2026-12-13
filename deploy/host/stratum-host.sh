@@ -57,6 +57,11 @@ SKILLS_ROOT=${STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT:-}
 MEMORY_DIR=${STRATUM_WORKSPACE_MEMORY_DIR:-}
 MEMORY_USER=${STRATUM_MEMORY_USER:-}
 GATEWAY_DIR=${STRATUM_WORKSPACE_GATEWAY_DIR:-}
+# The federation relay binary (check, item 10) and the release version it must
+# report. The version is read from the release, never guessed: without it the
+# check reports the installed version and compares nothing.
+RELAY_BIN=${STRATUM_RELAY_BIN:-/usr/local/bin/stratum-relay}
+RELEASE_VERSION=${STRATUM_RELEASE_VERSION:-}
 # The node daemon's socket (undo --with-bridges); default /run/user/<uid>/docker.sock.
 NODE_SOCKET=${STRATUM_NODE_DOCKER_SOCKET:-}
 MEMBERS=()
@@ -107,6 +112,8 @@ Options (environment variable in brackets):
   --member HEX              member key (64 hex digits): member-dirs, check (repeatable)
   --slot NAME               remove-slots: a slot to remove, such as slot3 (repeatable)
   --node-socket PATH        the node daemon's socket, undo --with-bridges [STRATUM_NODE_DOCKER_SOCKET]
+  --relay-bin PATH          check: the installed federation relay (default /usr/local/bin/stratum-relay) [STRATUM_RELAY_BIN]
+  --release-version VER     check: the release's version, e.g. 0.1.0-alpha.24, that the relay must report [STRATUM_RELEASE_VERSION]
   --dry-run                 prepare, add-slots, remove-slots, member-dirs, undo: print what would be done
   --host                    undo: also reverse host-wide items (8, 5, 4, 3, 2, the bridge parent)
   --with-bridges            undo: also remove the lease and runner bridge directories, unless a container mounts them
@@ -156,6 +163,8 @@ parse_args() {
             --member) need_val "$@"; MEMBERS+=("$2"); shift 2 ;;
             --slot) need_val "$@"; SLOT_NAMES+=("$2"); shift 2 ;;
             --node-socket) need_val "$@"; NODE_SOCKET=$2; shift 2 ;;
+            --relay-bin) need_val "$@"; RELAY_BIN=$2; shift 2 ;;
+            --release-version) need_val "$@"; RELEASE_VERSION=$2; shift 2 ;;
             --dry-run) DRY_RUN=1; shift ;;
             --host) UNDO_HOST=1; shift ;;
             --with-bridges) WITH_BRIDGES=1; shift ;;
@@ -235,6 +244,10 @@ validate_common() {
     for v in "${IMAGES[@]}"; do valid_abs "$v" || die "invalid image path '$v'"; done
     if [[ -n $EXTRAS_SHA ]]; then valid_sha "$EXTRAS_SHA" || die "invalid --rootless-extras-sha256"; fi
     if [[ -n $SLIRP_SHA ]]; then valid_sha "$SLIRP_SHA" || die "invalid --slirp4netns-sha256"; fi
+    if [[ $RELAY_BIN != /* || $RELAY_BIN == *[[:space:]]* || $RELAY_BIN == *..* ]]; then die "invalid --relay-bin: must be an absolute path with no spaces or '..'"; fi
+    if [[ -n $RELEASE_VERSION ]] && [[ ! $RELEASE_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+        die "invalid --release-version: expected a version such as 0.1.0-alpha.24"
+    fi
     if [[ -n $EXTRAS && -z $EXTRAS_SHA ]] || [[ -z $EXTRAS && -n $EXTRAS_SHA ]]; then
         die "--rootless-extras and --rootless-extras-sha256 go together"
     fi
@@ -1172,12 +1185,62 @@ do_host_addresses() {
 }
 
 # ---------------------------------------------------------------------------
+# Item 10: the federation relay binary.
+#
+# `stratum-relay` is a host binary with no package of its own, and until
+# alpha.24 nothing named it, so a node kept an old build through every upgrade
+# and ran none of the relay limits added since. This only reads: it never
+# starts or stops the relay. A node without federation has no relay (the item
+# is then not applicable). Return 0 pass, 1 fail, 2 not applicable; R_MSG says why.
+
+R_MSG=''
+check_relay() {
+    local p=$RELAY_BIN facts mode owner raw first
+    R_MSG=''
+    if [[ ! -e $p && ! -L $p ]]; then R_MSG="no relay installed at $p (a node without federation has none)"; return 2; fi
+    # Same rule as the other items that act on a path the script did not make:
+    # no symlink (the target could change under the check), a regular file, owned
+    # by root (as root_owned requires of every installed binary) and not
+    # writable by group or others, so no other account can swap it between this
+    # check and a restart.
+    if [[ -L $p ]]; then R_MSG="$p is a symbolic link; install the binary itself, not a link"; return 1; fi
+    if [[ ! -f $p ]]; then R_MSG="$p is not a regular file"; return 1; fi
+    facts=$(stat -c '%u %a' -- "$p") || { R_MSG="cannot stat $p"; return 1; }
+    owner=${facts%% *}
+    mode=${facts##* }
+    if ! root_owned "$p"; then R_MSG="$p is owned by uid $owner, not root; reinstall it as root (install -o root -g root -m 0755)"; return 1; fi
+    if (( (8#$mode & 8#022) != 0 )); then R_MSG="$p has mode $mode, writable by group or others; chmod 0755 it"; return 1; fi
+    if [[ ! -x $p ]]; then R_MSG="$p is not executable"; return 1; fi
+    if [[ -z $TU ]]; then R_MSG="$p exists but is not run: the tenant user, whose account runs it, is missing"; return 1; fi
+    # Run it as the unprivileged tenant user, by absolute path, with a clean
+    # environment, no input and a time limit. Its output is data: one line,
+    # cut at 200 bytes, and only an exact `stratum-relay <version>` is believed.
+    if ! raw=$(as_tenant /usr/bin/timeout -k 1 5 "$p" --version </dev/null 2>/dev/null | head -c 200); then
+        R_MSG="$p did not answer --version (an old build, before the relay reported its version, or a hang): rebuild it from the release and replace it"
+        return 1
+    fi
+    first=$(printf '%s\n' "$raw" | sed -n 1p)
+    if [[ ! $first =~ ^stratum-relay\ ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$ ]]; then
+        R_MSG="$p did not answer --version with 'stratum-relay <version>': an old build or not the relay; rebuild it from the release and replace it"
+        return 1
+    fi
+    first=${BASH_REMATCH[1]}
+    if [[ -z $RELEASE_VERSION ]]; then R_MSG="$p reports $first (no --release-version given, not compared)"; return 0; fi
+    if [[ $first != "$RELEASE_VERSION" ]]; then
+        R_MSG="$p is version $first, the release is $RELEASE_VERSION: rebuild the relay from the release, replace the binary and restart stratum-relay.service"
+        return 1
+    fi
+    R_MSG="$p reports $first, the release's version"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # check
 
 do_check() {
     local fails=0 s ev
     [[ $EUID -eq 0 ]] || out "WARNING: not running as root; checks that need runuser, shadow or the state directory will fail."
-    need_cmds getent awk sed stat findmnt runuser systemctl getfacl lsattr losetup sha256sum tar systemd-escape realpath
+    need_cmds getent awk sed stat findmnt runuser systemctl getfacl lsattr losetup sha256sum tar systemd-escape realpath timeout
     req --tenant-user "$TENANT_USER"; req --node-user "$NODE_USER"
     req --bridge-parent "$BRIDGE_PARENT"; req --project "$PROJECT"
     DOCKER_CLI=$(command -v docker || true)
@@ -1265,6 +1328,15 @@ do_check() {
     elif [[ -n $MEMORY_DIR ]]; then
         out "SKIP  item 9 member directories: no --member given (the script cannot list members; name them)"
     fi
+
+    # 10
+    local rrc=0
+    check_relay || rrc=$?
+    case $rrc in
+        0) pass 10 "federation relay" "$R_MSG" ;;
+        2) out "SKIP  item 10 federation relay: $R_MSG" ;;
+        *) fail 10 "federation relay" "$R_MSG" ;;
+    esac
 
     # 8
     if [[ -n $TU ]] && tdocker info >/dev/null 2>&1; then
