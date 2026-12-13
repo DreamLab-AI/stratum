@@ -785,7 +785,7 @@ printf 'ROOT ONLY SECRET\n' >"$CASE/secret"
 EX_SHA=$(sha256sum "$CASE/in/docker-rootless-extras-27.0.0.tgz" | awk '{print $1}')
 SL_SHA=$(sha256sum "$CASE/in/slirp4netns" | awk '{print $1}')
 inputs='load_tenant; DRY_RUN=0; EXTRAS=$CASE/in/docker-rootless-extras-27.0.0.tgz SLIRP=$CASE/in/slirp4netns EXTRAS_SHA='$EX_SHA' SLIRP_SHA='$SL_SHA'
-    engine_version() { echo 27.0.0; }; stop() { printf "stopped: %s\n" "$*"; exit 1; }'
+    engine_version() { echo 27.0.0; }; state_add() { :; }; stop() { printf "stopped: %s\n" "$*"; exit 1; }'
 host_eval "$inputs"'
     verify_inputs || { echo "U5: $U5_MSG"; exit 1; }
     [[ $STAGE_DIR == */* && $(stat -c %a -- "$STAGE_DIR") == 700 ]] || { echo "bad stage dir"; exit 1; }
