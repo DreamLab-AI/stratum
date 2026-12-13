@@ -52,12 +52,17 @@ impl Default for Limits {
     }
 }
 
-/// Binds `socket_path` (removing any stale socket first, setting `socket_mode`)
-/// and serves allowlisted HTTP `CONNECT` tunnels until Ctrl-C / SIGTERM.
+/// Takes the lock `<socket_path>.lock`, then binds `socket_path` (removing any
+/// stale socket first, setting `socket_mode`) and serves allowlisted HTTP
+/// `CONNECT` tunnels until Ctrl-C / SIGTERM. The socket is removed on the way
+/// out while the lock is still held.
 ///
 /// # Errors
 ///
-/// Returns an error if binding or setting socket permissions fails.
+/// Returns an error if binding or setting socket permissions fails. When
+/// another process holds the lock the error is a
+/// [`stratum_instance_lock::LockError::AlreadyServed`] (found with
+/// `downcast_ref`) and nothing has been created, replaced or removed.
 pub async fn serve_unix(
     socket_path: &Path,
     socket_mode: u32,
@@ -69,6 +74,11 @@ pub async fn serve_unix(
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Before any socket path is touched, and held to the end of the function:
+    // a second instance must not unlink the socket a running one serves.
+    let _lock = stratum_instance_lock::InstanceLock::acquire(
+        &stratum_instance_lock::lock_path_for(socket_path),
+    )?;
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }

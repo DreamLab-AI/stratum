@@ -23,6 +23,7 @@ stratum-node-config = { version = "=0.1.0-alpha.23", path = "crates/stratum-node
 stratum-store = { version = "=0.1.0-alpha.23", path = "crates/stratum-store" }
 stratum-signer = { version = "=0.1.0-alpha.23", path = "crates/stratum-signer" }
 stratum-gate = { version = "=0.1.0-alpha.23", path = "crates/stratum-gate" }
+stratum-instance-lock = { version = "=0.1.0-alpha.23", path = "crates/stratum-instance-lock" }
 stratum-work-wire = { version = "=0.1.0-alpha.23", path = "crates/stratum-work-wire" }
 stratum-node-sdk = { version = "=0.1.0-alpha.23", path = "crates/stratum-node-sdk" }
 stratum-federation = { version = "=0.1.0-alpha.23", path = "crates/stratum-federation" }

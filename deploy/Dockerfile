@@ -105,6 +105,7 @@ COPY crates/stratum-controller crates/stratum-controller
 COPY crates/stratum-gate crates/stratum-gate
 COPY crates/stratum-pod-launch crates/stratum-pod-launch
 COPY crates/stratum-work-wire crates/stratum-work-wire
+COPY crates/stratum-instance-lock crates/stratum-instance-lock
 COPY crates/stratum-pod-proxy crates/stratum-pod-proxy
 COPY crates/stratum-runner crates/stratum-runner
 COPY crates/stratum-node-sdk crates/stratum-node-sdk

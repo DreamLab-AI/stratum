@@ -101,6 +101,7 @@ Every connection setting has a flag and a variable; a flag given on the command 
 |---|---|---|---|
 | `--socket` | none | required | The Unix socket to bind. |
 | `--mode` | none | `666` | Octal mode of that socket (the directory is owner-scoped). |
+| (lock files) | none | `<socket>.lock`, `<grant socket>.lock` | One `stratum-memory` per socket. The lock (mode 0600, left in place) is taken before the database is opened and before either socket path is touched. A second instance on a served socket exits **75** with nothing removed, and the first keeps its socket. The sockets are removed only on a clean stop, with the locks held. [stratum-instance-lock](stratum-instance-lock.md). |
 | `--grant-socket`, `--grant-socket-mode` | none | none, `600` | The second socket the controller uses for federated reads (`memory_search` and `memory_retrieve` only). Never mount it into a workspace. |
 | `--pg-host` | `STRATUM_MEMORY_PG_HOST` | `ruvector-postgres` | Postgres host on the internal memory network. |
 | `--pg-port` | `STRATUM_MEMORY_PG_PORT` | `5432` | Postgres port. |

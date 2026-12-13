@@ -1,0 +1,21 @@
+[package]
+name = "stratum-instance-lock"
+description = "Internal: the advisory lock that keeps one host service per socket, and the exit code a refused start returns"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+rustix.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

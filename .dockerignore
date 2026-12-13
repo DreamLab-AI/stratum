@@ -16,6 +16,7 @@
 !crates/stratum-gate
 !crates/stratum-pod-launch
 !crates/stratum-work-wire
+!crates/stratum-instance-lock
 !crates/stratum-pod-proxy
 !crates/stratum-runner
 !crates/stratum-node-sdk

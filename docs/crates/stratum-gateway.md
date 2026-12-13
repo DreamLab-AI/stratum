@@ -4,6 +4,8 @@ The host daemon that holds a node's model API keys and gives each member a Unix 
 
 **Built and tested against stand-in upstreams in the test process, and run on a host in part.** On a host it ran against a stand-in upstream (G33, G34 and G36 at alpha.17, G35 not claimed then; G40 and G41 at alpha.18, [record](../evidence/step-4f/alpha18-host-run.md)), and at alpha.20 against a self-hosted model on a private network the node was allowed to reach (plaintext HTTP) with `opencode` as the harness (G33 and G35, [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)). In the harness turn the meter grew and nothing was estimated, but its token counts were not compared with the upstream's per-request figures; only the direct stream matched exactly. No request has gone to a model provider, and no other harness has been pointed at it. The default profile's OpenCode feature (below) is built and tested but not yet run on a host. The [contract](../expectations/step-4c-gateway.md) lists what is tested (G1 to G32) and what needs a node (G33 to G36).
 
+The single-instance locks (`.gateway.lock`, `gateway.lock`) are taken by [stratum-instance-lock](stratum-instance-lock.md), shared with the memory server, the egress proxy and the sidecar relay. The gateway's behaviour is unchanged: a held lock still ends the start with status 1.
+
 ## What it is for
 
 A workspace container has no network interface. A harness in it reaches a model in one of two ways (decision D09):

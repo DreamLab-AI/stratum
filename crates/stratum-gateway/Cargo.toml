@@ -33,6 +33,7 @@ hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
+stratum-instance-lock.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

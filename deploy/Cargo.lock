@@ -2461,6 +2461,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "stratum-instance-lock",
  "stratum-node-core",
  "stratum-work-wire",
  "tempfile",
@@ -2512,6 +2513,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-instance-lock"
+version = "0.1.0-alpha.23"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "stratum-memory"
 version = "0.1.0-alpha.23"
 dependencies = [
@@ -2519,6 +2529,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "stratum-instance-lock",
  "tempfile",
  "tokio",
  "tokio-postgres",
