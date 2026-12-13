@@ -132,6 +132,29 @@ where
         self.send_frame(Opcode::Ping, &[]).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn server_over(stream: S) -> Self {
+        Self {
+            stream,
+            role: Role::Server,
+            buf: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_over(stream: S) -> Self {
+        Self {
+            stream,
+            role: Role::Client,
+            buf: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn send_ping_with(&mut self, payload: &[u8]) -> Result<(), WsIoError> {
+        self.send_frame(Opcode::Ping, payload).await
+    }
+
     pub(crate) async fn send_pong(&mut self, payload: &[u8]) -> Result<(), WsIoError> {
         self.send_frame(Opcode::Pong, payload).await
     }

@@ -12,9 +12,11 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-# Ship what builds the library, the binary and the README doctests; the
-# integration tests and their shell fixtures stay in the repository.
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE"]
+# Ship what builds the library, the binary and the README doctests, and the
+# one shell fixture that the unit tests in `src/resident.rs` run (through
+# `/bin/sh`, so its mode does not matter); the integration tests and their
+# other fixtures stay in the repository.
+include = ["src/**", "tests/fixtures/fake_mcp.sh", "Cargo.toml", "README.md", "LICENSE"]
 
 [lib]
 name = "stratum_hub"

@@ -11,6 +11,7 @@
 //! inside that container and relays framed PTY I/O + terminal resize messages.
 
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use stratum_node_core::{clamp_term_size, is_valid_session_name, DidNostr, ErrorCode, ImageId};
@@ -26,8 +27,9 @@ use crate::backend::{
 };
 use crate::cgroup::{CgroupLimits, CgroupReader};
 use crate::profile::{
-    bind_mount_differences, project_bind_changes, workspace_container_name, workspace_spec,
-    NormalisedProfile, ProjectBindChanges, WorkspaceSockets, JOB_USER,
+    bind_mount_differences, nofile_differs, project_bind_changes, tmpfs_differs,
+    workspace_container_name, workspace_spec, NormalisedProfile, ProjectBindChanges,
+    WorkspaceSockets, JOB_USER,
 };
 use crate::refusal::Refusal;
 use crate::service::{HeldWorker, Runner, StartError};
@@ -102,8 +104,12 @@ fn spec_limits(spec: &ContainerSpec) -> RunLimits {
 }
 
 /// What differs between a running worker and the spec ensure would create
-/// now, beyond the mounts: the image and the resource limits.
-fn config_differences(found: &NormalisedProfile, spec: &ContainerSpec) -> Vec<&'static str> {
+/// now, beyond the bind mounts: the image, the resource limits, the tmpfs
+/// mounts (their sizes) and the open-file limit.
+pub(crate) fn config_differences(
+    found: &NormalisedProfile,
+    spec: &ContainerSpec,
+) -> Vec<&'static str> {
     let mut out = Vec::new();
     if found.image != spec.image.as_str() {
         out.push("image");
@@ -114,6 +120,12 @@ fn config_differences(found: &NormalisedProfile, spec: &ContainerSpec) -> Vec<&'
         || found.nano_cpus != spec.nano_cpus
     {
         out.push("limits");
+    }
+    if tmpfs_differs(&found.tmpfs, &spec.tmpfs) {
+        out.push("tmpfs");
+    }
+    if nofile_differs(found, spec) {
+        out.push("nofile");
     }
     out
 }
@@ -744,69 +756,129 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
 
     /// Relays framed `stratum-pty` messages over `stream` to and from `pty`
     /// until either side closes.
+    ///
+    /// The two directions are pumped independently, so one that is blocked
+    /// (a process that stops reading its terminal, a controller that stops
+    /// reading the output) never stops the other from draining, and every
+    /// write is bounded by `PTY_WRITE_TIMEOUT` (10 seconds): a direction that is still
+    /// blocked then ends the relay, which detaches the exec and leaves the
+    /// member's tmux session running.
     pub async fn relay_pty<S>(&self, stream: S, pty: PtySession)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let (mut sock_read, mut sock_write) = tokio::io::split(stream);
-        let PtySession {
-            exec_id,
-            mut output,
-            mut input,
-        } = pty;
+        relay_frames(&self.backend, stream, pty, PTY_WRITE_TIMEOUT).await;
+    }
+}
 
-        let mut header = [0u8; 5];
-        loop {
-            tokio::select! {
-                out_chunk = output.next() => {
-                    match out_chunk {
-                        Some(Ok(bytes)) if !bytes.is_empty() => {
-                            if write_pty_frame(&mut sock_write, pty_frame::DATA, &bytes).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) | None => {
-                            let _ = write_pty_frame(&mut sock_write, pty_frame::EOF, &[]).await;
-                            break;
-                        }
-                    }
-                }
-                read_hdr = sock_read.read_exact(&mut header) => {
-                    if read_hdr.is_err() {
-                        break;
-                    }
-                    let tag = header[0];
-                    let len = usize::try_from(u32::from_be_bytes([
-                        header[1], header[2], header[3], header[4],
-                    ])).unwrap_or(usize::MAX);
-                    if len > pty_frame::MAX_LEN {
-                        break;
-                    }
-                    let mut payload = vec![0u8; len];
-                    if len > 0 && sock_read.read_exact(&mut payload).await.is_err() {
-                        break;
-                    }
-                    match tag {
-                        pty_frame::DATA => {
-                            if input.write_all(&payload).await.is_err() {
-                                break;
-                            }
-                            let _ = input.flush().await;
-                        }
-                        pty_frame::RESIZE if payload.len() == 4 => {
-                            let cols = u16::from_be_bytes([payload[0], payload[1]]);
-                            let rows = u16::from_be_bytes([payload[2], payload[3]]);
-                            let (cols, rows) = clamp_term_size(cols, rows);
-                            let _ = self.backend.resize_exec(&exec_id, cols, rows).await;
-                        }
-                        // EOF or any unknown frame tag closes the relay.
-                        _ => break,
-                    }
+/// Most time one write may take in the PTY relay, towards the controller or
+/// into the PTY. A peer that holds a write longer ends the relay.
+const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs one write within `limit`; `false` when it failed or timed out.
+async fn within<F>(limit: Duration, write: F) -> bool
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    matches!(tokio::time::timeout(limit, write).await, Ok(Ok(())))
+}
+
+/// The relay itself: two pumps under one `select!`, each a long-lived loop
+/// that is cancelled only when the relay is over, so no read is ever
+/// abandoned half-way (a frame header split across reads stays whole).
+async fn relay_frames<B, S>(backend: &B, stream: S, pty: PtySession, limit: Duration)
+where
+    B: RuntimeBackend,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (mut sock_read, mut sock_write) = tokio::io::split(stream);
+    let PtySession {
+        exec_id,
+        mut output,
+        mut input,
+    } = pty;
+    {
+        let out = pump_output(&mut output, &mut sock_write, limit);
+        let inp = pump_input(backend, &exec_id, &mut sock_read, &mut input, limit);
+        tokio::pin!(out, inp);
+        tokio::select! {
+            () = &mut out => {}
+            () = &mut inp => {}
+        }
+    }
+    let _ = tokio::time::timeout(limit, sock_write.shutdown()).await;
+}
+
+/// PTY output to `DATA` frames; ends with an `EOF` frame when the PTY does.
+async fn pump_output<O, W>(output: &mut O, sock_write: &mut W, limit: Duration)
+where
+    O: futures_util::Stream<Item = Result<Vec<u8>, BackendError>> + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        match output.next().await {
+            Some(Ok(bytes)) if !bytes.is_empty() => {
+                if !within(limit, write_pty_frame(sock_write, pty_frame::DATA, &bytes)).await {
+                    return;
                 }
             }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => {
+                let _ = within(limit, write_pty_frame(sock_write, pty_frame::EOF, &[])).await;
+                return;
+            }
         }
-        let _ = sock_write.shutdown().await;
+    }
+}
+
+/// Frames from the controller to PTY input and resizes.
+async fn pump_input<B, R>(
+    backend: &B,
+    exec_id: &str,
+    sock_read: &mut R,
+    input: &mut std::pin::Pin<Box<dyn AsyncWrite + Send>>,
+    limit: Duration,
+) where
+    B: RuntimeBackend,
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; 5];
+    loop {
+        if sock_read.read_exact(&mut header).await.is_err() {
+            return;
+        }
+        let tag = header[0];
+        let len = usize::try_from(u32::from_be_bytes([
+            header[1], header[2], header[3], header[4],
+        ]))
+        .unwrap_or(usize::MAX);
+        if len > pty_frame::MAX_LEN {
+            return;
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 && sock_read.read_exact(&mut payload).await.is_err() {
+            return;
+        }
+        match tag {
+            pty_frame::DATA => {
+                let write = async {
+                    input.write_all(&payload).await?;
+                    let _ = input.flush().await;
+                    Ok(())
+                };
+                if !within(limit, write).await {
+                    return;
+                }
+            }
+            pty_frame::RESIZE if payload.len() == 4 => {
+                let cols = u16::from_be_bytes([payload[0], payload[1]]);
+                let rows = u16::from_be_bytes([payload[2], payload[3]]);
+                let (cols, rows) = clamp_term_size(cols, rows);
+                let _ = tokio::time::timeout(limit, backend.resize_exec(exec_id, cols, rows)).await;
+            }
+            // EOF or any unknown frame tag closes the relay.
+            _ => return,
+        }
     }
 }
 
@@ -860,5 +932,102 @@ mod tests {
             owner_socket("/d", &other, "gateway.sock"),
             "two owners never share a socket"
         );
+    }
+
+    /// Finding 10: a frame header delivered in pieces, with PTY output ready
+    /// between them, still arrives whole.
+    #[tokio::test]
+    async fn a_frame_header_split_across_reads_survives_ready_output() {
+        use crate::fake::FakeBackend;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+        let (pty_in_write, mut pty_in_read) = tokio::io::duplex(1 << 16);
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let output = futures_util::stream::unfold(out_rx, |mut rx| async move {
+            rx.recv().await.map(|bytes| (Ok(bytes), rx))
+        });
+        let pty = PtySession {
+            exec_id: "x".to_owned(),
+            output: Box::pin(output),
+            input: Box::pin(pty_in_write),
+        };
+        let relay = tokio::spawn(async move {
+            relay_frames(&FakeBackend::new(), relay_side, pty, Duration::from_secs(5)).await;
+        });
+
+        // Three of the five header bytes, then output becomes ready.
+        client.write_all(&[pty_frame::DATA, 0, 0]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        out_tx.send(b"hello".to_vec()).unwrap();
+        let mut frame = [0u8; 10];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut frame))
+            .await
+            .expect("the output frame arrives")
+            .unwrap();
+        assert_eq!(frame[0], pty_frame::DATA);
+        assert_eq!(&frame[5..], b"hello");
+
+        // The rest of the header and the payload.
+        client.write_all(&[0, 3]).await.unwrap();
+        client.write_all(b"abc").await.unwrap();
+        let mut got = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(2), pty_in_read.read_exact(&mut got))
+            .await
+            .expect("the input reaches the PTY")
+            .unwrap();
+        assert_eq!(&got, b"abc");
+        drop(client);
+        relay.await.unwrap();
+    }
+
+    /// Finding 9: a PTY that stops reading its input does not stop its
+    /// output being drained, and the stuck write ends the relay at its limit.
+    #[tokio::test]
+    async fn a_pty_that_stops_reading_input_does_not_stop_output_and_ends_at_the_limit() {
+        use crate::fake::FakeBackend;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+        // A PTY input with room for 16 bytes that nobody drains.
+        let (pty_in_write, _never_read) = tokio::io::duplex(16);
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let output = futures_util::stream::unfold(out_rx, |mut rx| async move {
+            rx.recv().await.map(|bytes| (Ok(bytes), rx))
+        });
+        let pty = PtySession {
+            exec_id: "x".to_owned(),
+            output: Box::pin(output),
+            input: Box::pin(pty_in_write),
+        };
+        let relay = tokio::spawn(async move {
+            relay_frames(
+                &FakeBackend::new(),
+                relay_side,
+                pty,
+                Duration::from_millis(600),
+            )
+            .await;
+        });
+
+        let big = vec![b'z'; 4096];
+        let mut frame = vec![pty_frame::DATA];
+        frame.extend_from_slice(&u32::try_from(big.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&big);
+        client.write_all(&frame).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The write into the PTY is stuck; output still flows.
+        out_tx.send(b"still draining".to_vec()).unwrap();
+        let mut head = [0u8; 5];
+        tokio::time::timeout(Duration::from_millis(400), client.read_exact(&mut head))
+            .await
+            .expect("output is drained while input is blocked")
+            .unwrap();
+        assert_eq!(head[0], pty_frame::DATA);
+
+        // The stuck write is given up at the limit and the relay ends.
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("the relay ends once the write limit passes")
+            .unwrap();
     }
 }

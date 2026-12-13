@@ -283,7 +283,9 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 | Sidecar relay | concurrent network-namespace connects, Docker answer | 64; 10 s and 1 MiB | no |
 | Hub | `per_connection` idle | 3600 s when unset | `idle_timeout_secs` per server |
 | `stratum-ws-bridge stdio` | server closes the socket, or a write fails | exits 1 with one line on stderr (it was a dead pipe until the next call) | no |
-| Federation relay | handshake, idle, connections, subscriptions per connection, queue | 10 s, 300 s (a ping every quarter), 256, 16 (`CLOSED` beyond), 256 events (the connection closes) | `RelayLimits` in the library API |
+| Federation relay | handshake, idle, connections, subscriptions per connection, queue, one frame write | 10 s, 300 s (a ping every quarter), 256, 16 (`CLOSED` beyond), 256 events (the connection closes), 10 s (the connection closes; a `CLOSE` is given 1 s) | `RelayLimits` in the library API |
+| Federation relay | a `REQ`'s history replay | the idle limit for the whole replay, and it stops for shutdown | `idle_timeout` |
+| Federation subscription (client) | one write, silence from the relay | 10 s, 360 s (the owner reconnects) | no |
 | Memory service | embedding call, request line, connections | 10 s connect and 30 s total with a 1 MiB answer cap; 8 MiB; 32 per surface | no |
 | `stratum pod put` | body size | 50 MiB (it was 1 GiB) | no |
 

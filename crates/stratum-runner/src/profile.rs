@@ -715,8 +715,9 @@ pub struct RuntimeMount {
 /// A container's profile in one comparable shape, version `job/1`.
 ///
 /// It holds the members E3b.13 lists. `runtime_mounts` is listed
-/// separately and is not part of the comparison; every other member is. It
-/// has no member for the environment.
+/// separately and is not part of [`NormalisedProfile::differences`], and
+/// nor is `nofile`, which only the workspace reuse check reads; every other
+/// member is compared. It has no member for the environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalisedProfile {
     /// The profile version, `job/1`.
@@ -770,11 +771,21 @@ pub struct NormalisedProfile {
     pub restart_policy: String,
     /// The runtime's own mounts, listed and not compared.
     pub runtime_mounts: Vec<RuntimeMount>,
+    /// `HostConfig.Ulimits` entry named `nofile`, as `(soft, hard)`; `None`
+    /// when the container was made without one.
+    ///
+    /// It is read for the workspace reuse check
+    /// ([`nofile_differs`]) and is deliberately not a member of
+    /// [`NormalisedProfile::differences`]: a job profile sends no limit, and
+    /// a daemon's own default limits must not make a job's identity check
+    /// fail.
+    #[serde(default)]
+    pub nofile: Option<(i64, i64)>,
 }
 
 impl NormalisedProfile {
     /// The names of the members that differ from `other`, ignoring
-    /// `runtime_mounts`. Empty when the profiles match.
+    /// `runtime_mounts` and `nofile`. Empty when the profiles match.
     ///
     /// # Examples
     ///
@@ -962,7 +973,66 @@ pub fn expected(spec: &ContainerSpec) -> NormalisedProfile {
         log_driver: spec.log_driver.clone(),
         restart_policy: restart_name(&spec.restart_policy),
         runtime_mounts: standard_runtime_mounts(),
+        nofile: spec.nofile.map(|n| (n, n)),
     }
+}
+
+/// Whether a worker's `HostConfig.Tmpfs` (`found`) differs from the tmpfs
+/// mounts a spec asks for (`wanted`): another target, or another option at
+/// a target. Options are compared as a set, so their order never matters,
+/// and `size=` as bytes, so `size=1m` and `size=1048576` are the same size.
+/// A worker made by the same configuration compares equal whatever order
+/// the daemon reports the options in.
+pub fn tmpfs_differs(found: &BTreeMap<String, String>, wanted: &BTreeMap<String, String>) -> bool {
+    fn normal(
+        map: &BTreeMap<String, String>,
+    ) -> BTreeMap<&str, std::collections::BTreeSet<String>> {
+        map.iter()
+            .map(|(target, options)| {
+                let set = options
+                    .split(',')
+                    .filter(|option| !option.is_empty())
+                    .map(|option| match option.split_once('=') {
+                        Some(("size", value)) => {
+                            format!(
+                                "size={}",
+                                size_bytes(value).unwrap_or_else(|| value.to_owned())
+                            )
+                        }
+                        _ => option.to_owned(),
+                    })
+                    .collect();
+                (target.as_str(), set)
+            })
+            .collect()
+    }
+    normal(found) != normal(wanted)
+}
+
+/// A tmpfs `size=` value in bytes: a number with an optional `k`, `m`,
+/// `g` or `t` (case-insensitive, powers of 1024) suffix. A value with a
+/// `%` or anything else unparsed is `None`.
+fn size_bytes(value: &str) -> Option<String> {
+    let (digits, shift) = match value.chars().last()?.to_ascii_lowercase() {
+        'k' => (&value[..value.len() - 1], 10),
+        'm' => (&value[..value.len() - 1], 20),
+        'g' => (&value[..value.len() - 1], 30),
+        't' => (&value[..value.len() - 1], 40),
+        _ => (value, 0),
+    };
+    let number: u64 = digits.parse().ok()?;
+    number
+        .checked_mul(1u64 << shift)
+        .map(|bytes| bytes.to_string())
+}
+
+/// Whether a worker's `nofile` limit differs from the one a spec asks for.
+/// A spec that asks for none (`None`) leaves the daemon's own limit, which
+/// is not compared: a worker made before the operator set one is not
+/// recreated by an unchanged configuration.
+pub fn nofile_differs(found: &NormalisedProfile, spec: &ContainerSpec) -> bool {
+    spec.nofile
+        .is_some_and(|wanted| found.nofile != Some((wanted, wanted)))
 }
 
 /// The targets of the bind mounts that differ between a container's
@@ -1113,6 +1183,7 @@ pub fn normalise(inspect: &Value) -> Result<NormalisedProfile, NormaliseError> {
         log_driver: text(&host["LogConfig"]["Type"]),
         restart_policy: restart_name(&text(&host["RestartPolicy"]["Name"])),
         runtime_mounts,
+        nofile: nofile_of(&host["Ulimits"]),
     })
 }
 
@@ -1168,6 +1239,15 @@ fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
 
 fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
+}
+
+/// The `nofile` entry of `HostConfig.Ulimits` (`[{"Name","Soft","Hard"}]`),
+/// as `(soft, hard)`.
+fn nofile_of(ulimits: &Value) -> Option<(i64, i64)> {
+    array(ulimits)
+        .iter()
+        .find(|entry| text(&entry["Name"]).eq_ignore_ascii_case("nofile"))
+        .map(|entry| (number(&entry["Soft"]), number(&entry["Hard"])))
 }
 
 fn flag(value: &Value) -> bool {
