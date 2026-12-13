@@ -888,6 +888,50 @@ ln -sf "$CASE/rv" "$CASE/rvlink"
 relay_check '' 'VERSION_FILE='"$CASE"'/rvlink'
 expect "a_symlinked_version_file_gives_info" "$(rc_is 3)" "$(has 'not a regular file')"
 
+# The real location logic: VERSION_FILE is NOT set; the script finds its own
+# directory (realpath of BASH_SOURCE) and reads RELEASE_VERSION beside it. The
+# script is copied with a RELEASE_VERSION into a layout like a host's, and run
+# from another working directory, once by absolute and once by relative path.
+# The seam for root ownership is the same as everywhere here: define_stubs
+# makes root_owned succeed (an unprivileged CI user cannot own a file as root).
+# located_check SOURCE-PATH [CWD]: source SOURCE-PATH, stub, call check_relay.
+located_check() {
+    RC=0
+    (
+        cd -- "${2:-$CASE}" || exit 99
+        # shellcheck source=/dev/null
+        source "$1"
+        PATH=$SAVED_PATH
+        define_stubs
+        TU=990 RELAY_BIN=$RELAYBIN
+        check_relay; rc=$?; echo "$R_MSG"; exit "$rc"
+    ) >"$T/out" 2>&1 || RC=$?
+    OUT=$(cat -- "$T/out")
+}
+if command -v realpath >/dev/null 2>&1 && command -v dirname >/dev/null 2>&1; then
+    HOSTDIR=$CASE/hostdir
+    mkdir -p -- "$HOSTDIR" "$CASE/elsewhere"
+    cp -- "$SCRIPT" "$HOSTDIR/stratum-host.sh"
+    fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+    printf '0.1.0-alpha.24\n' >"$HOSTDIR/RELEASE_VERSION"; chmod 0644 "$HOSTDIR/RELEASE_VERSION"
+    located_check "$HOSTDIR/stratum-host.sh" "$CASE/elsewhere"
+    expect "located_release_version_file_matches_by_absolute_path" "$(rc_is 0)" "$(has 'the release')"
+    located_check ../hostdir/stratum-host.sh "$CASE/elsewhere"
+    expect "located_release_version_file_matches_by_relative_path" "$(rc_is 0)" "$(has 'the release')"
+    printf '0.1.0-alpha.25\n' >"$HOSTDIR/RELEASE_VERSION"
+    located_check ../hostdir/stratum-host.sh "$CASE/elsewhere"
+    expect "located_release_version_file_mismatch_fails" "$(rc_is 1)" "$(has 'the release is 0.1.0-alpha.25')"
+    rm -f -- "$HOSTDIR/RELEASE_VERSION"
+    located_check "$HOSTDIR/stratum-host.sh" "$CASE/elsewhere"
+    expect "located_absent_release_version_file_gives_info" "$(rc_is 3)" "$(has "$HOSTDIR/RELEASE_VERSION")"
+    # The file shipped in this tree, through the real script.
+    fake_relay "echo \"stratum-relay $(cat -- "$HERE/../RELEASE_VERSION")\""
+    located_check "$SCRIPT" "$CASE/elsewhere"
+    expect "located_shipped_release_version_file_is_read" "$(rc_is 0)" "$(has 'the release')"
+else
+    printf 'skip  located_release_version_file (no realpath or dirname here)\n'
+fi
+
 # CI guard: the shipped file equals the workspace version (run from a checkout).
 ROOT_TOML=$(cd -- "$HERE/../../.." && pwd)/Cargo.toml
 if [[ -f $ROOT_TOML ]]; then
@@ -895,6 +939,7 @@ if [[ -f $ROOT_TOML ]]; then
     FILE_VERSION=$(cat -- "$HERE/../RELEASE_VERSION")
     expect "release_version_file_equals_the_workspace_version" "$(t test -n "$WS_VERSION")" "$(t eq "$FILE_VERSION" "$WS_VERSION")"
 fi
+fake_relay 'if [ "$1" = --version ]; then echo "stratum-relay 0.1.0-alpha.24"; exit 0; fi; exit 2'
 relay_check 0.1.0-alpha.25
 expect "relay_older_than_the_release_fails_and_says_rebuild" "$(rc_is 1)" "$(has 'is version 0.1.0-alpha.24, the release is 0.1.0-alpha.25')" "$(has 'rebuild the relay')"
 
