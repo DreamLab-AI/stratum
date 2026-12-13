@@ -490,6 +490,21 @@ enum FederationCommand {
     },
     /// List outbound and inbound federation messages.
     Messages,
+    /// Release a restored node from its hold (administrator).
+    ///
+    /// A node restored from a backup opens no relay connection, answers no
+    /// federated request and takes no inbound wrap until this command
+    /// succeeds; a configuration apply does not end the hold. Run it only
+    /// once the original node is gone: it signs as the same identity, and
+    /// two running nodes with one identity cannot be told apart by a peer.
+    ReleaseHold {
+        /// Operation ID to reuse when retrying; random when omitted.
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+        /// Proceed without asking.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2020,6 +2035,14 @@ fn run_federation(session: &Session, command: FederationCommand) -> Result<u8, C
             },
         }),
         FederationCommand::Messages => session.federation_messages(),
+        FederationCommand::ReleaseHold { operation_id, yes } => session.federation_release_hold(
+            operation_id.as_deref(),
+            if yes {
+                Confirmation::Assumed
+            } else {
+                Confirmation::Prompt
+            },
+        ),
     }
 }
 

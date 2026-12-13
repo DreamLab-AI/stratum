@@ -207,6 +207,9 @@ pub(crate) enum Held<T> {
     NotForThisWrap(SignerBridgeError),
     /// It fell outside the replay window while held.
     OutsideWindow,
+    /// The node was held after a restore while the wrap waited for the
+    /// signer: it is dropped without another try.
+    NotAllowed,
     /// The node began shutting down while it was held.
     ShuttingDown,
     /// The blocking task that called the signer was lost.
@@ -219,7 +222,9 @@ pub(crate) enum Held<T> {
 /// `unwrap` makes one try (`None` if the task making it was lost); `probe`
 /// asks the signer something that does not involve the wrap and says
 /// whether it answered; `in_window` says whether the wrap is still inside
-/// the replay window, checked before each try.
+/// the replay window and `allowed` whether the node may still take it
+/// (it is not held after a restore), both checked before each try, so no
+/// try is made once either fails.
 ///
 /// The invariant: while the signer is down (its probes fail) the wrap is
 /// held, with no limit but the replay window and shutdown, and never
@@ -233,6 +238,7 @@ pub(crate) async fn unwrap_holding<T, U, UF, P, PF>(
     mut unwrap: U,
     mut probe: P,
     in_window: impl Fn() -> bool,
+    allowed: impl Fn() -> bool,
     shutdown: watch::Receiver<bool>,
 ) -> Held<T>
 where
@@ -245,6 +251,9 @@ where
     let mut failures = 0u32;
     let mut answered = 0u32;
     loop {
+        if !allowed() {
+            return Held::NotAllowed;
+        }
         if !in_window() {
             return Held::OutsideWindow;
         }
@@ -441,8 +450,7 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
     let now = app.clock.now();
     let due = {
         let core = app.core();
-        let egress =
-            !core.runtime.restored && core.runtime.running.config().federation_egress_enabled();
+        let egress = core.runtime.federation_allowed();
         if !egress {
             return;
         }
@@ -456,6 +464,10 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
     };
 
     for (entry, relay_url) in due {
+        // The batch was read under the lock; egress may have gone off since.
+        if !app.core().runtime.federation_allowed() {
+            return;
+        }
         let wrap: SignedEvent = match serde_json::from_str(&entry.wrap_json) {
             Ok(ev) => ev,
             Err(err) => {
@@ -547,9 +559,16 @@ async fn run_subscriptions(app: App, tls: Arc<ClientConfig>, in_tx: mpsc::Sender
         if *shutdown.borrow() {
             break;
         }
+        // A relay subscription is an outbound connection: none is open
+        // while the node is held after a restore or federation egress is
+        // off, and the ones that were open are stopped below.
         let desired: HashSet<String> = {
             let core = app.core();
-            subscribed_relays(&core.store.federation_peers().unwrap_or_default())
+            if core.runtime.federation_allowed() {
+                subscribed_relays(&core.store.federation_peers().unwrap_or_default())
+            } else {
+                HashSet::new()
+            }
         };
 
         // Stop subscribers for relays no longer configured.
@@ -662,6 +681,17 @@ async fn run_inbox_processor(app: App, mut in_rx: mpsc::Receiver<SignedEvent>) {
 /// answers its probes is dropped after a bounded number of tries.
 pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork> {
     let id = wrap.id().to_string();
+    let allowed = || !app.core().runtime.restored;
+    // While the node is held after a restore, a wrap that reaches it by any
+    // path is dropped here: the signer is not asked to unwrap it and no
+    // inbox, deduplication or audit row is written. The relay replays it
+    // after the release. (With federation egress off but the node not
+    // held, a wrap that arrives is still taken: egress gates what the node
+    // sends and which relays it dials, not what it has been handed.)
+    if !allowed() {
+        tracing::debug!(wrap = %id, "dropped inbound federation wrap: the node is held after a restore");
+        return None;
+    }
     let held = unwrap_holding(
         &id,
         || {
@@ -682,6 +712,7 @@ pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork>
             }
         },
         || !outside_replay_window(wrap.created_at(), app.clock.now()),
+        allowed,
         app.shutdown.subscribe(),
     )
     .await;
@@ -710,7 +741,7 @@ pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork>
             );
             None
         }
-        Held::ShuttingDown | Held::Lost => None,
+        Held::NotAllowed | Held::ShuttingDown | Held::Lost => None,
     }
 }
 
@@ -1103,6 +1134,7 @@ mod signer_tests {
                 async move { next }
             },
             || try_count.load(Ordering::SeqCst) < window,
+            || true,
             shutdown,
         )
         .await;
@@ -1162,5 +1194,27 @@ mod signer_tests {
             script(vec![Err(refused(400, codes::BAD_REQUEST))], vec![true], 9).await;
         assert!(matches!(held, Held::Rejected(_)), "{held:?}");
         assert_eq!((tried, probed), (1, 0));
+    }
+
+    /// 5a: a wrap held while the signer is down is dropped, without another
+    /// try, once the node is held after a restore.
+    #[tokio::test]
+    async fn a_wrap_held_for_the_signer_is_dropped_once_the_node_is_held() {
+        let (_stop, shutdown) = watch::channel(false);
+        let tries = AtomicUsize::new(0);
+        let held = unwrap_holding(
+            "test",
+            || {
+                tries.fetch_add(1, Ordering::SeqCst);
+                async { Some(Err::<u8, _>(io())) }
+            },
+            || async { false },
+            || true,
+            || tries.load(Ordering::SeqCst) < 2,
+            shutdown,
+        )
+        .await;
+        assert!(matches!(held, Held::NotAllowed), "{held:?}");
+        assert_eq!(tries.load(Ordering::SeqCst), 2, "no try after the hold");
     }
 }

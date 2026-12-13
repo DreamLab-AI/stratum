@@ -21,6 +21,9 @@
 //! | 14 | the read through the grantor's grant socket, at most 2 at once per grantor and 4 on the node | `unavailable` |
 //! | 15 | the grant and the grantor checked again as the answer is queued | `refused`, the read discarded |
 //!
+//! A node held after a restore never reaches this table: from Step 5 the wrap
+//! is dropped before the signer opens it (`federation::receive`).
+//!
 //! Steps 9, 11 and 12 give the same bytes, so an asker cannot tell an
 //! unknown member, a missing grant and an ungranted namespace apart.
 //!
@@ -119,8 +122,7 @@ pub(crate) fn admit(
         return None;
     }
     let mut core = app.core();
-    let egress =
-        !core.runtime.restored && core.runtime.running.config().federation_egress_enabled();
+    let egress = core.runtime.federation_allowed();
     let reason = if egress {
         match core.store.federation_peer(sender) {
             Ok(Some(peer))

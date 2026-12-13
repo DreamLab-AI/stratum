@@ -28,7 +28,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 |---|---|---|---|
 | `key generate --out <file>` | Creates a new key in a new `0600` file and prints its DID and `npub`. Never overwrites. | no | no |
 | `key show` | Prints the DID and `npub` of `--key-file`. | yes | no |
-| `status` | Reads `/readyz`. Exit 0 ready, 3 unconfigured, 4 degraded, 2 unreachable. | no | yes |
+| `status` | Reads `/readyz`. Exit 0 ready, 3 unconfigured, 4 degraded, 2 unreachable. On a node held after a restore it adds a line, `restore hold: ON`, saying that federation and memory answers are held and how the hold ends. A node that does not report the hold, or is not held, prints nothing of it. | no | yes |
 | `config schema` | Prints every field's path, type, default, apply class and description. | no | yes |
 | `config show` | Prints the effective configuration, head and active revisions and the public-config hash. | yes | yes |
 | `config preview --set PATH=VALUE … [--base-revision N]` | Shows the diff, the change list with apply classes and the strictest class, without changing anything. Signed when a key file is given. | after binding | yes |
@@ -40,6 +40,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `sign-challenge --claim-body-file FILE --expect-node DID` | Signs a claim body offline and prints the `Authorization` header value. | yes | no |
 | `audit checkpoint` | Prints the audit checkpoint `<seq>:<hex>` and the node DID. | yes | yes |
 | `backup [--operation-id ID] [--expect-node DID]` | Asks the node for a backup and verifies the signed manifest before printing anything. Waits up to 15 minutes, since a node with pods may first wait for its gate to drain. | yes | yes |
+| `federation release-hold [--operation-id ID] [-y]` | Administrator (Step 5, 5a). Releases a node restored from a backup from its hold: it asks first, then sends one signed `POST /api/v1/restore/release` naming the node `/readyz` reports and the operation ID, and prints the audit record. Run it only once the original node is gone. A node that is not held answers 409. A resend of the same `--operation-id` returns the stored answer. | yes | yes |
 | `invite create <did> [--expires-in D] [--connect H:P] [--operation-id ID] [--expect-node DID]` | Issues an invitation for one `did:nostr` and prints the `stratum join` line the invitee runs. | yes | yes |
 | `invite list`, `invite revoke <invitation> [--operation-id ID]` | Lists invitations with their state; revokes one that is still `issued`. | yes | yes |
 | `member list`, `member repair <did>`, `member cancel <did>` | Lists members, capacity and last provisioning errors; runs provisioning again; cancels a `reserved` member. Repair and cancel ask first. | yes | yes |

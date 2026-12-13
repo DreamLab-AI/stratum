@@ -337,7 +337,7 @@ pub use error::{
 };
 pub use federation::{
     FederationPeer, InboxCommit, InboxEntry, NewInboxMessage, NewOutboxMessage, NewPeer,
-    OutboxEntry,
+    OutboxEntry, RestoreHold, RESTORE_HOLD_KEY, RESTORE_HOLD_UNTIL_RELEASE,
 };
 pub use lifecycle::{
     ArchiveClaim, ArchivePolicy, Measurement, NewArchive, PodData, PurgeBasis, PurgeProgress,

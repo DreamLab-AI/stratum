@@ -239,6 +239,20 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
 
+## Notes for 0.1.0-alpha.25 (unreleased)
+
+*These notes are folded into an "Upgrading from `0.1.0-alpha.24`" section when the release is cut.*
+
+- **Two behaviour changes. Read both before you upgrade a node that federates.**
+  - **Relay subscriptions now respect `federation.egress_enabled`.** A node with it `false`, a `--federation-ca-file` and a trusted peer that may send to it used to dial that peer's relay and take inbound messages anyway, although the setting is documented as whether the node may open outbound federation connections. It no longer does: with egress off the controller opens no relay connection of any kind, and turning egress on starts the subscriptions within about two seconds. **A node that relied on receiving with egress off stops receiving.** Check each node's setting before upgrading (`stratum config show`, `federation.egress_enabled`); a node that should receive needs it `true`. The nodes checked before this release all have it `true`, so nothing changes for them.
+  - **A configuration apply no longer releases the restore hold.** A restore from this release on holds the node until the administrator runs `stratum federation release-hold` (below). Any apply used to end the hold, so a routine change during recovery re-armed federation without saying so. A node restored before this release, with no apply since, stays held and is ended by an apply or by the release as before; a node already released by an apply is not held again by the upgrade.
+- **The restore hold now covers inbound federation.** A held node used to refuse to send and to answer, but it still dialled each trusted peer's relay and committed what it was sent, so a restored node and the live one could take the same wraps. While held, the controller opens no relay connection (no publish, no subscription), drops an inbound wrap before the signer is asked to open it (no inbox, deduplication or audit row), queues no federated message and answers no memory request. A peer asking a held node for memory is no longer counted as `memory_grant.refused` with reason `egress`: the wrap is dropped unread, so nothing is written (MG18 in [the Step 4e contract](../docs/expectations/step-4e.md), as amended there).
+- **New command: `stratum federation release-hold`** and its route `POST /api/v1/restore/release` (administrator-signed, with an `operation_id`, one `node.restore_released` audit record, a resend answered from the store, 409 on a node that is not held). `stratum status` prints `restore hold: ON` on a held node. The procedure, what the hold stops and what the release cannot check are in [Restore](#restore). **The release cannot tell whether the original node is still running; stopping it first is your duty.**
+- **No schema change.** The store stays at schema 10. The hold is read from the audit chain as before; a `node.restored` record written by this release carries one more detail field (`hold = until_release`). A rollback to alpha.24 reads that record as an ordinary restore, which an apply ends.
+- **Wire and client.** One new route and two new body types (`ReleaseHoldRequest`, `ReleaseHoldResponse`) in `stratum-node-core`; `RestoreHold` and `Store::release_restore_hold` in `stratum-store`; `node.restore_released` is a reserved audit action. An older client does not print the hold line and has no release command; an older node answers the release 404.
+
+**Not run on a host (alpha.25).** The hold, the subscriptions and the release are checked by tests, among them one with two nodes and an in-process relay across a backup, a stop and a restore ([`docs/expectations/step-5.md`](../docs/expectations/step-5.md), FR6). None has been run on a host, and a restore with the federation overlay loaded has not been run on one (FR18 to FR19).
+
 ## Upgrading from `0.1.0-alpha.23`
 
 `0.1.0-alpha.24` follows the alpha.23 host run ([record](../docs/evidence/step-4f/alpha23-host-run.md)) and issues #89, #90 and #93. It adds no command. It makes the three host services that bind a socket refuse a second instance, says in the gate and controller logs why a session stream ended, resets a client that stops reading a session stream, tells an operator when the session ceiling is far ahead of the clock, lets a member read whether the workspace worker was reused, ships a unit and a version check for the federation relay, and makes a client retry a start hold only on an explicit marker. Most of it is checked by tests and by reading the code, not on a host: see [What has not been run on a host](#what-has-not-been-run-on-a-host-alpha24) at the end of this section.
@@ -1236,6 +1250,23 @@ docker compose -f deploy/compose.yml up -d gate proxy
 sudo rm -rf restore-input
 #    (rootless: docker run --rm -v "$PWD":/w alpine:3 rm -rf /w/restore-input)
 ```
+
+**The restore hold.** A restored node is *held* until the administrator releases it. `/readyz` reports `restored: true` and `stratum status` prints `restore hold: ON`, saying that federation and memory answers are held. While held, the node:
+
+- opens no relay connection of any kind: it publishes nothing and subscribes to no peer's relay;
+- drops an inbound gift wrap before its signer is asked to open it, and writes no inbox, deduplication or audit row for it (a peer's relay keeps what it was sent, up to its 4,096 events, and replays it when the node subscribes after the release; a wrap older than six days is refused then);
+- queues no federated message, answers no federated memory request and sends no memory request of its own (403).
+
+The hold exists because a restored node has the original's identity. Two running nodes with one identity both read the same wraps and both send as the same sender; a peer cannot tell them apart. **Stop the original, and be sure it is stopped, before you release.** The node cannot see another node using its identity: neither the signer nor the relay shows who else holds a subscription (a gift wrap's outer key is a fresh one each time), so the release does not check, and no command can. That is your decision, and the release records that you made it (`node.restore_released`, signed by the administrator).
+
+The hold survives a restart. **A configuration apply does not end it.** (Before `0.1.0-alpha.25` any apply did, so a routine change during recovery could re-arm federation unannounced.) Release it when the original is gone and `verify-restore` has passed:
+
+```sh
+stratum --key-file ./operator.nsec status                       # restore hold: ON
+stratum --key-file ./operator.nsec federation release-hold      # asks first; -y skips it
+```
+
+The release is one signed request with an operation ID (`--operation-id` to retry safely: a resend returns the stored answer and writes nothing). A node that is not held answers 409. The subscriptions start within two seconds (usually at once), and delivery of any queued outbound message resumes, both only if `federation.egress_enabled` is on. Messages queued before the backup that had not been delivered are sent then; a peer that already received one drops it as a duplicate while its inbox still holds the row (retention is longer than the six-day window in which a wrap is accepted). A restore recorded before `0.1.0-alpha.25` has no marker for this and keeps its earlier rule: the next configuration apply, or the release, ends its hold.
 
 Every restored application key that was not already destroyed is installed disabled with reason `restore` (a destroyed key stays destroyed and keeps the reason it had) and is omitted from the gate's `app_keys` until resumed. `verify-restore` challenges the node key and every application key and prints each installation with its owner, state and disable reasons.
 

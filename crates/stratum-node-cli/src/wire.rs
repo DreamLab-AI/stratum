@@ -53,6 +53,10 @@ pub(crate) struct Readyz {
     pub(crate) public_config_hash: Option<String>,
     pub(crate) node_did: DidNostr,
     pub(crate) api_version: u64,
+    /// Whether the node is held after a restore (absent from a node that
+    /// does not report it).
+    #[serde(default)]
+    pub(crate) restored: bool,
 }
 
 /// One entry of a preview's structured change list.

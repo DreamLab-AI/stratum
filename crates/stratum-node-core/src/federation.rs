@@ -269,6 +269,29 @@ pub struct AddPeerRequest {
     pub operation_id: OperationId,
 }
 
+/// Request body of `POST /api/v1/restore/release`: the administrator's
+/// signed decision to release a restored node from its hold, binding this
+/// node's identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseHoldRequest {
+    /// This node's DID.
+    pub node: DidNostr,
+    /// Idempotency operation ID.
+    pub operation_id: OperationId,
+}
+
+/// Answer to `POST /api/v1/restore/release`, stored against the operation
+/// ID: a resend of the request returns it unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseHoldResponse {
+    /// Always `true`: the hold is released.
+    pub released: bool,
+    /// The sequence number of the `node.restore_released` audit record.
+    pub audit_sequence: u64,
+}
+
 /// Request body of `POST /api/v1/federation/peers/{peer}/withdraw`:
 /// administrator-signed peer withdrawal binding both node identities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

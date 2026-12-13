@@ -919,6 +919,10 @@ pub enum FederationError {
     /// only (Step 4e).
     #[error("this path does not queue a message of that kind")]
     KindNotAllowed,
+    /// The node is not held after a restore, so there is nothing to
+    /// release.
+    #[error("the node is not held after a restore")]
+    RestoreNotHeld,
     /// The operation ID was already used by a different request.
     #[error(transparent)]
     OperationConflict(#[from] OperationConflictError),

@@ -220,6 +220,15 @@ pub mod action {
     /// reason, count.
     pub const EGRESS_REFUSED: &str = "egress.refused";
 
+    /// A node was restored from a backup (written by `stratumd restore`).
+    /// A record that carries `hold = until_release` keeps the node held
+    /// until [`NODE_RESTORE_RELEASED`]; one without it (a restore before
+    /// Step 5) is released by the next configuration apply instead.
+    pub const NODE_RESTORED: &str = "node.restored";
+    /// The administrator released the restore hold: the node may open
+    /// relay connections and answer federated requests again.
+    pub const NODE_RESTORE_RELEASED: &str = "node.restore_released";
+
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
     pub(crate) const MEMBERSHIP: [&str; 14] = [
@@ -240,9 +249,10 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 77] = [
+    pub(crate) const RESERVED: [&str; 78] = [
         GENESIS,
         NODE_DID_RECORDED,
+        NODE_RESTORE_RELEASED,
         BOOTSTRAP_TOKEN_INSTALLED,
         ADMINISTRATOR_BOUND,
         CONFIG_APPLIED,

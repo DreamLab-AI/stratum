@@ -393,10 +393,11 @@ fn mg18_with_egress_off_nothing_is_read_or_answered() {
     assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
 }
 
-/// MG18: on a restored node, a request is neither read nor answered and
-/// is counted as `egress`; once the administrator applies a configuration
-/// again, the node answers. Positive control: the same node answers before
-/// it is restored.
+/// MG18: on a restored node, a request is neither read nor answered: since
+/// Step 5 (5a) the wrap is dropped before the signer opens it, so nothing is
+/// counted or audited either; once the hold ends (here a restore recorded
+/// before Step 5, which an apply also ends), the node answers. Positive
+/// control: the same node answers before it is restored.
 #[test]
 fn mg18_on_a_restored_node_nothing_is_read_or_answered() {
     let s = Granting::start(Behaviour::Body(rows(&[("notes", "plan")])));
@@ -423,13 +424,16 @@ fn mg18_on_a_restored_node_nothing_is_read_or_answered() {
         grant,
     };
     s.node().clock.advance(5);
+    let before = s.memory_audit().len();
     let content = Signed::new(&grantee(), &s.search("notes"), s.node().now()).content();
     let (new, _) = s.send(content);
     assert_eq!(new.len(), 0, "no answer on a restored node");
     assert_eq!(s.socket.calls().len(), 1, "no read after the restore");
-    let last = s.memory_audit().pop().expect("an audit record");
-    assert_eq!(last.0, "memory_grant.refused");
-    assert_eq!(last.1["reason"], "egress");
+    assert_eq!(
+        s.memory_audit().len(),
+        before,
+        "the wrap is dropped unread: nothing is counted or audited"
+    );
 
     crate::support::apply(
         s.node(),

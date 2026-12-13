@@ -192,8 +192,9 @@ pub use federation::{
     federation_content_encoded_len, federation_content_fits, is_valid_relay_url, AddPeerRequest,
     FederationDirection, FederationMessageList, FederationPeerView, FederationRumor,
     InboxMessageView, OutboxMessageView, OutboxState, ParseDirectionError, PeerList, PeerState,
-    SendFederationMessageRequest, WithdrawPeerRequest, DEFAULT_FEDERATION_KIND,
-    MAX_FEDERATION_CONTENT_BYTES, MAX_PEER_ALLOWED_KINDS, NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
+    ReleaseHoldRequest, ReleaseHoldResponse, SendFederationMessageRequest, WithdrawPeerRequest,
+    DEFAULT_FEDERATION_KIND, MAX_FEDERATION_CONTENT_BYTES, MAX_PEER_ALLOWED_KINDS,
+    NIP59_GIFT_WRAP_KIND, NIP59_SEAL_KIND,
 };
 pub use grant::{render_container, render_offered, OfferedContainer, OfferedGrant};
 pub use id::{

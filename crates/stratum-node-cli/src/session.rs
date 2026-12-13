@@ -204,6 +204,14 @@ impl Session {
             "revision: head {}, active {}",
             readyz.head_revision, readyz.active_revision
         ))?;
+        if readyz.restored {
+            self.output.line(
+                "restore hold: ON. Federation and memory answers are held: no relay \
+                 connection is opened, no inbound wrap is taken and no federated request \
+                 is answered. Release it with `stratum federation release-hold` once \
+                 the original node is gone.",
+            )?;
+        }
         self.output.line(&format!(
             "public config hash: {}",
             readyz
