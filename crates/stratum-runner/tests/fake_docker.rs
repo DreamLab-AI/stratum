@@ -103,6 +103,11 @@ struct Fake {
 
 impl Fake {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    /// As [`Fake::start`], with `extra` more `--image` specs.
+    fn start_with(extra: &[String]) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let socket = dir.path().join("docker.sock");
         let state = dir.path().join("state");
@@ -124,6 +129,7 @@ impl Fake {
             .arg("--cgroup-root")
             .arg(&cgroup)
             .args(["--image", &job, "--image", &with_volume])
+            .args(extra.iter().flat_map(|spec| ["--image", spec.as_str()]))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -611,6 +617,242 @@ async fn pm16_project_binds_round_trip_through_bollard_and_the_fake_engine() {
         ["/srv/projects/example"],
         "a changed mode reads as changed"
     );
+}
+
+/// The `reused` clause of PM31 (alpha.24), as the controller reads it. The real runner
+/// serves `runner.sock` over bollard and `stratum-fake-docker`, with fixed
+/// slot facts, and the controller's own `RunnerClient` asks to
+/// ensure a member's workspace three times: the first starts the worker
+/// (`reused: false`), the second finds it running (`reused: true`, the same
+/// container), and the third, after the runner was restarted with a member
+/// cache directory the worker was not made with (a drift the runner must not
+/// reuse), replaces it
+/// (`reused: false`, a new container).
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario, step by step: the slot, the engine, two runners and four ensures"
+)]
+async fn ensure_answers_reused_false_true_and_false_after_a_drift_on_the_fake_engine() {
+    use stratum_runner::service::WorkspaceExtras;
+    use stratum_runner::slots::marker::{Marker, MARKER_VERSION};
+    use stratum_runner::slots::{
+        SlotFacts, SlotProbe, SlotProbeError, SlotStore, SlotTimings, SlotsConfig, EXT4_MAGIC,
+        SLOT_OWNER_UID,
+    };
+    use stratum_runner::wipe::{CheckReport, Report, REPORT_VERSION};
+    use stratum_work_wire::runner::WorkspaceEnsureRequest;
+
+    /// A slot whose facts are one healthy set, as the e2e runner's facts
+    /// files give: the fake engine mounts nothing, so nothing is probed.
+    struct Healthy(SlotFacts);
+
+    impl SlotProbe for Healthy {
+        fn inspect(&self, _slot: &str) -> Result<SlotFacts, SlotProbeError> {
+            Ok(self.0.clone())
+        }
+
+        fn daemon_view_agrees(&self, _facts: &SlotFacts, _report: &CheckReport) -> bool {
+            true
+        }
+
+        fn wipe_view_agrees(
+            &self,
+            _facts: &SlotFacts,
+            _report: &stratum_runner::wipe::WipeReport,
+        ) -> bool {
+            true
+        }
+    }
+
+    const TOTAL: u64 = 1_182_793_728;
+    const AVAIL: u64 = 1_077_936_128;
+    const FSID: &str = "0123456789abcdef";
+
+    // The slot check the runner makes before it starts a worker runs as a
+    // one-off container of the wipe image. Here that image is a shell
+    // script that writes the report of a healthy slot to the file named
+    // after `--report` (the runner gives the container `check-slot` as its
+    // command, then the fake engine adds the mounts as flags), as `check-slot` would; the fake engine gives it
+    // the arguments of the real one, and the container has no `PATH`, so
+    // the script uses shell built-ins only.
+    let scratch = tempfile::tempdir().expect("a temporary directory");
+    let report = scratch.path().join("check.json");
+    std::fs::write(
+        &report,
+        Report::Check(CheckReport {
+            version: REPORT_VERSION,
+            entries: Some(0),
+            root_uid: SLOT_OWNER_UID,
+            root_mode: 0o700,
+            f_type: EXT4_MAGIC,
+            total_bytes: TOTAL,
+            avail_bytes: AVAIL,
+            fsid: Some(FSID.to_owned()),
+            root_attributes: Some(0),
+            root_flags: Some(0),
+            directories: Vec::new(),
+        })
+        .to_json(),
+    )
+    .expect("the report");
+    let script = scratch.path().join("check-slot.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nread -r line < {}\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --report ]; then printf %s \"$line\" > \"$2\"; fi\n  shift\ndone\n",
+            report.display()
+        ),
+    )
+    .expect("the script");
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("executable");
+    let checker = format!("{}={}", image(3), script.display());
+    // The workspace worker: whatever command the runner gives it, it stays
+    // up until the engine stops it.
+    let worker = scratch.path().join("worker.sh");
+    std::fs::write(&worker, format!("#!/bin/sh\nexec {} 30\n", sleep_binary()))
+        .expect("the worker script");
+    std::fs::set_permissions(&worker, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("executable");
+    let workspace = format!("{}={}", image(4), worker.display());
+    let fake = Fake::start_with(&[checker, workspace]);
+    let root = fake.dir.path().join("ws");
+    std::fs::create_dir_all(root.join("markers")).expect("markers");
+    std::fs::set_permissions(
+        root.join("markers"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("mode");
+    std::fs::create_dir(root.join("slot0")).expect("the slot");
+    let healthy = SlotFacts {
+        mount_point: true,
+        ext4: true,
+        root_uid: SLOT_OWNER_UID,
+        total_bytes: TOTAL,
+        avail_bytes: AVAIL,
+        fsid: Some(FSID.to_owned()),
+        mount_id: Some(41),
+    };
+    let member = did(2);
+    let marker = Marker {
+        version: MARKER_VERSION,
+        node: did(1),
+        slot: "slot0".to_owned(),
+        owner: Some(member),
+        generation: Some(1),
+        total_bytes: TOTAL,
+        usable_bytes: AVAIL,
+        assigned_at: 1_800_000_000,
+        wipe_begun_at: None,
+        fsid: Some(FSID.to_owned()),
+    };
+    std::fs::write(
+        root.join("markers").join("slot0"),
+        serde_json::to_vec(&marker).expect("json"),
+    )
+    .expect("the marker");
+
+    // One runner, serving `runner.sock`, whose workspace workers start from
+    // `workspace_image`; stopped by dropping the returned sender.
+    let start = |name: &str, cache_root: Option<String>| {
+        let fake = &fake;
+        let root = root.clone();
+        let healthy = healthy.clone();
+        let name = name.to_owned();
+        async move {
+            let slots = SlotsConfig::from_flags(
+                "slot0",
+                &root,
+                Some(root.to_str().expect("a UTF-8 path")),
+                Some(image(3)),
+            )
+            .expect("valid flags");
+            let store = SlotStore::open(slots, Box::new(Healthy(healthy)), image(3))
+                .expect("the workspace root passes the start checks")
+                .with_timings(SlotTimings {
+                    poll: Duration::from_millis(5),
+                    check_wait: Duration::from_millis(300),
+                    wipe_wait: Duration::from_millis(300),
+                });
+            let backend = DockerBackend::connect(&fake.socket).expect("the socket exists");
+            let config = RunnerConfig {
+                node: did(1),
+                lease_bridge: fake.bridge().display().to_string(),
+                ceilings: Ceilings::DEFAULT,
+            };
+            let runner = Runner::start_with_slots(
+                config,
+                backend,
+                FsCgroupReader::new(fake.cgroup()),
+                store,
+            )
+            .await
+            .expect("the runner starts")
+            .with_workspace_image(Some(image(4)))
+            .with_workspace_extras(WorkspaceExtras {
+                cache_root,
+                ..WorkspaceExtras::default()
+            });
+            let socket = fake.dir.path().join(name);
+            let listener = bind_socket(&socket).expect("binds");
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let served = tokio::spawn(serve(listener, Arc::new(runner), async {
+                let _ = stopped.await;
+            }));
+            (socket, stop, served)
+        }
+    };
+    let ensure = |socket: PathBuf| {
+        tokio::task::spawn_blocking(move || {
+            RunnerClient::new(&socket)
+                .with_timeout(Duration::from_secs(30))
+                .ensure_workspace(&WorkspaceEnsureRequest {
+                    owner: member,
+                    generation: 1,
+                    slot: "slot0".to_owned(),
+                })
+        })
+    };
+    let (socket, stop, served) = start("runner-a.sock", None).await;
+    let first = ensure(socket.clone())
+        .await
+        .expect("ran")
+        .expect("the first ensure");
+    let second = ensure(socket)
+        .await
+        .expect("ran")
+        .expect("the second ensure");
+    assert!(
+        !first.reused,
+        "the first ensure starts the worker: {first:?}"
+    );
+    assert!(second.reused, "the second finds it running: {second:?}");
+    assert_eq!(second.container_id, first.container_id, "the same worker");
+    let _ = stop.send(());
+    let _ = served.await;
+
+    // The operator adds a member cache directory: the worker's mounts now
+    // differ from what it was made with.
+    let cache = fake.dir.path().join("cache");
+    std::fs::create_dir_all(cache.join("slot0")).expect("the cache directory");
+    let (socket, stop, served) = start("runner-b.sock", Some(cache.display().to_string())).await;
+    let third = ensure(socket.clone())
+        .await
+        .expect("ran")
+        .expect("the third ensure");
+    assert!(
+        !third.reused,
+        "a worker made with other mounts is never reused: {third:?}"
+    );
+    assert_ne!(third.container_id, first.container_id, "a new worker");
+    let fourth = ensure(socket)
+        .await
+        .expect("ran")
+        .expect("the fourth ensure");
+    assert!(fourth.reused, "and the new one is then reused: {fourth:?}");
+    let _ = stop.send(());
+    let _ = served.await;
 }
 
 /// PM33 and PM32 through bollard: `list_workspaces` asks the daemon with

@@ -219,6 +219,10 @@ struct RunnerState {
     owner_stops_fail: bool,
     owner_stops_keeping_workspaces: u32,
     workspaces: Vec<WorkspaceEntry>,
+    /// The `(owner, generation, slot)` each ensure has answered for since
+    /// the worker was last replaced: the next ensure for one of them
+    /// answers `reused: true`.
+    ensured: Vec<(DidNostr, u64, String)>,
     pty_flood: usize,
     pty_eofs: usize,
     pty_input: PtyInput,
@@ -304,6 +308,7 @@ impl ScriptedRunner {
             owner_stops_fail: false,
             owner_stops_keeping_workspaces: 0,
             workspaces: Vec::new(),
+            ensured: Vec::new(),
             pty_flood: 0,
             pty_eofs: 0,
             pty_input: PtyInput::Read,
@@ -374,6 +379,8 @@ impl ScriptedRunner {
     pub fn restart_daemon(&self) {
         self.restart();
         let mut state = lock(&self.state);
+        // Every worker exited with the daemon: the next ensure starts one.
+        state.ensured.clear();
         for model in state.containers.values_mut() {
             if model.entry.state.may_run() {
                 model.entry.state = ContainerState::Exited;
@@ -533,6 +540,14 @@ impl ScriptedRunner {
             state: ContainerState::Running,
             slot: Some(slot.to_owned()),
         });
+    }
+
+    /// Makes the next `POST /v1/workspaces/ensure` of each member answer
+    /// `reused: false`, as the real runner does when it finds the worker's
+    /// identity, mounts, image or limits changed and replaces it. A second
+    /// ensure after that answers `reused: true` again.
+    pub fn replace_workspace_workers(&self) {
+        lock(&self.state).ensured.clear();
     }
 
     /// The workspace workers the double holds.
@@ -805,11 +820,23 @@ fn ensure_workspace(request: &Request, state: &Mutex<RunnerState>) -> Answer {
         },
     );
     match serde_json::from_slice::<crate::runner::WorkspaceEnsureRequest>(&request.body) {
-        Ok(ensure) => ok(&crate::runner::WorkspaceEnsured {
-            container_id: "0".repeat(64),
-            slot: ensure.slot,
-            reused: false,
-        }),
+        Ok(ensure) => {
+            // The double models only the answer: the first ensure for an
+            // owner, generation and slot starts a worker, the next one
+            // finds it running.
+            let key = (ensure.owner, ensure.generation, ensure.slot.clone());
+            let mut s = lock(state);
+            let reused = s.ensured.contains(&key);
+            if !reused {
+                s.ensured.push(key);
+            }
+            drop(s);
+            ok(&crate::runner::WorkspaceEnsured {
+                container_id: "0".repeat(64),
+                slot: ensure.slot,
+                reused,
+            })
+        }
         Err(_) => refuse(400, codes::BAD_REQUEST, "malformed ensure request", None),
     }
 }
@@ -1171,6 +1198,8 @@ fn stop_owner(pk: &str, state: &Mutex<RunnerState>) -> Answer {
     } else {
         s.workspaces.retain(|w| w.owner != owner);
     }
+    // A stopped owner's worker is gone: the next ensure starts one.
+    s.ensured.retain(|(who, _, _)| *who != owner);
     let mut remaining = Vec::new();
     for model in s.containers.values_mut() {
         if model.entry.owner == owner {

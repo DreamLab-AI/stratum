@@ -390,15 +390,15 @@ mod tests {
 
     #[test]
     fn relay_url_requires_wss() {
-        assert!(is_valid_relay_url("wss://10.10.10.1:7469"), "wss IP:port");
+        assert!(is_valid_relay_url("wss://192.0.2.1:7469"), "wss IP:port");
         assert!(is_valid_relay_url("wss://relay.lan:7469/nostr"), "wss path");
-        assert!(!is_valid_relay_url("ws://10.10.10.1:7469"), "ws refused");
+        assert!(!is_valid_relay_url("ws://192.0.2.1:7469"), "ws refused");
         assert!(
-            !is_valid_relay_url("https://10.10.10.1:7469"),
+            !is_valid_relay_url("https://192.0.2.1:7469"),
             "https refused"
         );
         assert!(
-            !is_valid_relay_url("wss://user@10.10.10.1:7469"),
+            !is_valid_relay_url("wss://user@192.0.2.1:7469"),
             "userinfo refused"
         );
     }

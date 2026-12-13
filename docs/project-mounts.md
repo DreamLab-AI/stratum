@@ -2,7 +2,7 @@
 
 A host operator can bind existing project checkouts on the host into their own interactive workspace (or another named member's), at the path they have on the host, read-only by default and read-write per entry. `/workspace` stays the Stratum slot. Project directories are not part of the slot: a slot's wipe or reassignment never touches them.
 
-Decision D17 in the [decision record](design/ADR.md). [Contract](expectations/project-mounts.md) (PM1 to PM36). Run on a host in part at `0.1.0-alpha.20` ([record](evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)): PM22 to PM24 and the refusals and accepts of PM31 passed on one rootless host. Not run there: the host check `check-project-mounts` (PM20), the control that a second member gets none of the entries (PM14), and the API answer `reused: true` (PM31, which was inferred from an unchanged worker).
+Decision D17 in the [decision record](design/ADR.md). [Contract](expectations/project-mounts.md) (PM1 to PM36). Run on a host in part at `0.1.0-alpha.20` ([record](evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)): PM22 to PM24 and the refusals and accepts of PM31 passed on one rootless host. Not run there: the host check `check-project-mounts` (PM20), the control that a second member gets none of the entries (PM14), and the API answer `reused: true` (PM31, which was inferred from an unchanged worker). The field is exposed from `0.1.0-alpha.24` in the attach answer and as a line on standard error from `stratum attach`; PM31 awaits a host run that reads it.
 
 ## What it is, and what it is not
 
@@ -75,7 +75,7 @@ When the runner starts with a changed file (an entry added, removed, its mode or
 - **This step refuses the start in two cases, file or no file:**
   - the daemon will not report its data root, which the runner needs to keep sources clear of it;
   - the daemon will not list the workspace workers at all, so the runner cannot tell whether any holds access you revoked. One listed container whose ID does not parse also fails the list (a known follow-up, FU3 in the contract).
-- **At the next ensure** (the next attach from the web terminal or `stratum attach`), a worker whose bind mounts differ in any other way is replaced, never reused. This covers every mount, so changing any of the runner's workspace mount flags now recreates each workspace at its next attach. The start compares only project binds, because the fixed mounts depend on the slot, which a start does not check.
+- **At the next ensure** (the next attach from the web terminal or `stratum attach`), a worker whose bind mounts differ in any other way is replaced, never reused (the attach answer then carries `reused: false`, from alpha.24). This covers every mount, so changing any of the runner's workspace mount flags now recreates each workspace at its next attach. The start compares only project binds, because the fixed mounts depend on the slot, which a start does not check.
 - **An attach** that reaches a running workspace with other mounts, without an ensure first, is refused (409 `workspace_unavailable`, field `mounts`), and the worker is force-removed (held as above if that fails). An ensure that replaces a worker removes it the same way, and holds its member if that fails.
 
 Removing a worker ends its tmux sessions and its processes and empties `/tmp` and the home directory. `/workspace`, `/cache` and the project directories keep their contents.
