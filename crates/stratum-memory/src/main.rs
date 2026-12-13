@@ -240,7 +240,11 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    // First, before the database is opened and before any socket path is
+    // The checks that need only the paths come first: a refused start leaves
+    // no lock file behind, and a grant path that is the member path (one
+    // inode, one lock) is told so rather than reported as a served socket.
+    check_grant_path(&args)?;
+    // Before the database is opened and before any socket path is
     // touched: a second instance must not unlink the sockets a running one
     // serves. Held to the end of `main`, past the removal of the sockets.
     let _locks = lock_sockets(&args)?;
@@ -287,18 +291,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Decided before either socket exists, so a refused start leaves nothing
     // listening.
-    if let Some(grant_socket) = &args.grant_socket {
+    if args.grant_socket.is_some() {
         grant_socket_permitted(state.schema_mode, state.shared_writes)
             .map_err(anyhow::Error::msg)?;
-        if same_path(grant_socket, &args.socket)? {
-            anyhow::bail!("--grant-socket must not be the path given to --socket");
-        }
-        if inside_socket_dir(grant_socket, &args.socket)? {
-            anyhow::bail!(
-                "--grant-socket must not be in the directory of --socket, or below it: the \
-                 runner mounts that directory into the member's workspace"
-            );
-        }
     }
     let mode = parse_mode(&args.mode)?;
     let grant_mode = parse_mode(&args.grant_socket_mode)?;
@@ -362,6 +357,24 @@ async fn main() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&args.socket);
     if let Some(path) = &args.grant_socket {
         let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+/// Refuses a `--grant-socket` that is the member socket, or in its directory
+/// or below it: the runner mounts that directory into the member's workspace.
+fn check_grant_path(args: &Args) -> anyhow::Result<()> {
+    let Some(grant_socket) = &args.grant_socket else {
+        return Ok(());
+    };
+    if same_path(grant_socket, &args.socket)? {
+        anyhow::bail!("--grant-socket must not be the path given to --socket");
+    }
+    if inside_socket_dir(grant_socket, &args.socket)? {
+        anyhow::bail!(
+            "--grant-socket must not be in the directory of --socket, or below it: the \
+             runner mounts that directory into the member's workspace"
+        );
     }
     Ok(())
 }

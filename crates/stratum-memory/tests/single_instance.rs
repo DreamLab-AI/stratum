@@ -100,3 +100,33 @@ fn a_stale_lock_file_and_socket_do_not_block_a_restart() {
         "{restart:?}"
     );
 }
+
+#[test]
+fn a_grant_path_that_is_refused_leaves_no_lock_file_behind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("memory.sock");
+    let same = socket.to_str().expect("utf8").to_owned();
+    let inside = dir.path().join("grant.sock");
+    let through_dots = dir.path().join(".").join("memory.sock");
+
+    for (grant, message) in [
+        (same.as_str(), "must not be the path given to --socket"),
+        (
+            through_dots.to_str().expect("utf8"),
+            "must not be the path given to --socket",
+        ),
+        (
+            inside.to_str().expect("utf8"),
+            "must not be in the directory of --socket",
+        ),
+    ] {
+        let refused = run(&socket, &["--grant-socket", grant]);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(message),
+            "{refused:?}"
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path()).expect("dir").collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+    }
+}
