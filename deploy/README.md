@@ -278,7 +278,7 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 **A hold on a write is marked.** The gate sets `Stratum-Hold: start` on the 503 it returns for a write inside its start hold, and on no other response. A pod server's own copy of the field is dropped by the pod relay. The client's retry now matches a 503 with `Retry-After` and that field, and nothing else, so a pod server's own 503 (which may follow an applied write) is no longer retried by mistake. See step 2 above for the upgrade order.
 
-**Hygiene, no action.** Test addresses in `crates/` no longer use the `10.10.10.x`, `192.168.2.x` or `100.89.x` patterns, and a provenance note sits beside the NIP-44 test vectors.
+**Hygiene, no action.** Test addresses in `crates/` now use only documentation and loopback-style ranges, and a provenance note sits beside the NIP-44 test vectors.
 
 ### What has not been run on a host (alpha.24)
 
