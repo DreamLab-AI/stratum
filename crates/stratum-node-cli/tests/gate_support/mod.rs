@@ -135,6 +135,9 @@ pub struct GateState {
     /// Refuse this many more signed pod requests with 503 `gate_unavailable`
     /// and `Retry-After: 0`, as a paused gate does.
     pub busy_next: u32,
+    /// A field the 503s of `busy_next` also carry (`Stratum-Hold: start`, as
+    /// a gate that has just started sends).
+    pub busy_field: Option<(String, String)>,
     pub rate_limited_next: u32,
     pub rate_limit_retry_after: u64,
     /// Owners whose pods are over quota: `PUT` is 507 before the body.
@@ -379,6 +382,7 @@ impl StandInGate {
             echo_authorization: false,
             corrupt_probe: false,
             busy_next: 0,
+            busy_field: None,
             rate_limited_next: 0,
             rate_limit_retry_after: 0,
             over_quota: BTreeSet::new(),
@@ -851,6 +855,9 @@ fn respond(req: &GateRequest, st: &mut GateState) -> Option<Reply> {
         reply
             .headers
             .push(("Retry-After".to_owned(), "0".to_owned()));
+        if let Some(field) = st.busy_field.clone() {
+            reply.headers.push(field);
+        }
         return Some(reply);
     }
     if req.method == "PUT" {

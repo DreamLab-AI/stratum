@@ -45,7 +45,7 @@ impl Response {
 
 /// The one path every signed pod write in the suite takes that can follow a
 /// gate start. Sends a request as a correct client does to a gate that has
-/// only just started: a pod write answered 503 "has just started" (the start hold) is
+/// only just started: a pod write answered 503 with `Stratum-Hold: start` (the start hold) is
 /// signed afresh by `send` after the answer's `Retry-After`, bounded to ten
 /// seconds a wait, until the hold has ended. Any other answer, including a
 /// 503 for a pause, is returned as it is.
@@ -53,7 +53,7 @@ pub(crate) fn through_start_hold(mut send: impl FnMut() -> Response) -> Response
     let deadline = std::time::Instant::now() + Duration::from_secs(90);
     loop {
         let response = send();
-        if response.status != 503 || !response.text().contains("has just started") {
+        if response.status != 503 || response.header("stratum-hold") != Some("start") {
             return response;
         }
         assert!(

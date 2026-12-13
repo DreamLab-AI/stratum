@@ -1717,7 +1717,8 @@ fn start_guard(
                 "this gate has just started; resend the request shortly",
                 "start_hold",
             )
-            .with_header("Retry-After", wait.to_string()),
+            .with_header("Retry-After", wait.to_string())
+            .with_header("Stratum-Hold", "start"),
         ));
     }
     if hold_only {
