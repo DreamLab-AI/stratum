@@ -842,5 +842,158 @@ expect "host_addresses_with_none_is_an_error" "$(rc_is 2)" "$(has 'no global-sco
 host_run host-addresses --dry-run
 expect "host_addresses_takes_no_dry_run" "$(rc_is 2)" "$(has '--dry-run does not apply to host-addresses')"
 
+# ---------------------------------------------------------------------------
+# Item 10: the installed federation relay (check_relay).
+
+RELAYDIR=$CASE/relay
+RELAYBIN=$RELAYDIR/stratum-relay
+# fake_relay BODY: a relay stand-in that runs BODY; 0755, like an install.
+fake_relay() {
+    rm -rf -- "$RELAYDIR"
+    mkdir -p -- "$RELAYDIR"
+    printf '#!/bin/sh\n%s\n' "$1" >"$RELAYBIN"
+    chmod 0755 "$RELAYBIN"
+}
+# relay_check VERSION [SETUP]: run check_relay as the script would; RC is its status.
+relay_check() {
+    host_eval 'TU=990; RELAY_BIN='"$RELAYBIN"'; RELEASE_VERSION='"$1"'; VERSION_FILE='"$CASE"'/none; '"${2:-}"'
+        check_relay; rc=$?; echo "$R_MSG"; exit "$rc"'
+}
+
+new_case
+fake_relay 'if [ "$1" = --version ]; then echo "stratum-relay 0.1.0-alpha.24"; exit 0; fi; exit 2'
+relay_check 0.1.0-alpha.24
+expect "relay_matching_version_passes" "$(rc_is 0)" "$(has 'reports 0.1.0-alpha.24, the release')"
+relay_check ''
+expect "relay_without_a_release_version_is_not_a_pass" "$(rc_is 3)" "$(has 'not compared with the release')" "$(has 'beside the script')"
+# The default comes from the RELEASE_VERSION file beside the script.
+printf '0.1.0-alpha.24\n' >"$CASE/rv"; chmod 0644 "$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv'
+expect "bare_check_uses_the_release_version_file_and_passes_on_a_match" "$(rc_is 0)" "$(has 'the release')"
+printf '0.1.0-alpha.25\n' >"$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv'
+expect "bare_check_fails_a_relay_older_than_the_version_file" "$(rc_is 1)" "$(has 'the release is 0.1.0-alpha.25')"
+relay_check 0.1.0-alpha.24 'VERSION_FILE='"$CASE"'/rv'
+expect "release_version_flag_overrides_the_file" "$(rc_is 0)"
+printf 'not a version; touch %s/pwned2\n' "$CASE" >"$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv'
+expect "a_malformed_version_file_gives_info_and_is_data" "$(rc_is 3)" "$(has 'does not hold a version')" "$(gone "$CASE/pwned2")"
+printf '0.1.0-alpha.24\n' >"$CASE/rv"; chmod 0666 "$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv'
+expect "a_world_writable_version_file_gives_info" "$(rc_is 3)" "$(has 'writable by group or others')"
+chmod 0644 "$CASE/rv"
+relay_check '' 'VERSION_FILE='"$CASE"'/rv; root_owned() { [[ $1 != '"$CASE"'/rv ]]; }'
+expect "a_version_file_not_owned_by_root_gives_info" "$(rc_is 3)" "$(has 'not root-owned')"
+ln -sf "$CASE/rv" "$CASE/rvlink"
+relay_check '' 'VERSION_FILE='"$CASE"'/rvlink'
+expect "a_symlinked_version_file_gives_info" "$(rc_is 3)" "$(has 'not a regular file')"
+
+# The real location logic: VERSION_FILE is NOT set; the script finds its own
+# directory (realpath of BASH_SOURCE) and reads RELEASE_VERSION beside it. The
+# script is copied with a RELEASE_VERSION into a layout like a host's, and run
+# from another working directory, once by absolute and once by relative path.
+# The seam for root ownership is the same as everywhere here: define_stubs
+# makes root_owned succeed (an unprivileged CI user cannot own a file as root).
+# located_check SOURCE-PATH [CWD]: source SOURCE-PATH, stub, call check_relay.
+located_check() {
+    RC=0
+    (
+        cd -- "${2:-$CASE}" || exit 99
+        # shellcheck source=/dev/null
+        source "$1"
+        PATH=$SAVED_PATH
+        define_stubs
+        # shellcheck disable=SC2034
+        TU=990 RELAY_BIN=$RELAYBIN
+        check_relay; rc=$?; echo "$R_MSG"; exit "$rc"
+    ) >"$T/out" 2>&1 || RC=$?
+    OUT=$(cat -- "$T/out")
+}
+if command -v realpath >/dev/null 2>&1 && command -v dirname >/dev/null 2>&1; then
+    HOSTDIR=$CASE/hostdir
+    mkdir -p -- "$HOSTDIR" "$CASE/elsewhere"
+    cp -- "$SCRIPT" "$HOSTDIR/stratum-host.sh"
+    fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+    printf '0.1.0-alpha.24\n' >"$HOSTDIR/RELEASE_VERSION"; chmod 0644 "$HOSTDIR/RELEASE_VERSION"
+    located_check "$HOSTDIR/stratum-host.sh" "$CASE/elsewhere"
+    expect "located_release_version_file_matches_by_absolute_path" "$(rc_is 0)" "$(has 'the release')"
+    located_check ../hostdir/stratum-host.sh "$CASE/elsewhere"
+    expect "located_release_version_file_matches_by_relative_path" "$(rc_is 0)" "$(has 'the release')"
+    printf '0.1.0-alpha.25\n' >"$HOSTDIR/RELEASE_VERSION"
+    located_check ../hostdir/stratum-host.sh "$CASE/elsewhere"
+    expect "located_release_version_file_mismatch_fails" "$(rc_is 1)" "$(has 'the release is 0.1.0-alpha.25')"
+    rm -f -- "$HOSTDIR/RELEASE_VERSION"
+    located_check "$HOSTDIR/stratum-host.sh" "$CASE/elsewhere"
+    expect "located_absent_release_version_file_gives_info" "$(rc_is 3)" "$(has "$HOSTDIR/RELEASE_VERSION")"
+    # The file shipped in this tree, through the real script.
+    fake_relay "echo \"stratum-relay $(cat -- "$HERE/../RELEASE_VERSION")\""
+    located_check "$SCRIPT" "$CASE/elsewhere"
+    expect "located_shipped_release_version_file_is_read" "$(rc_is 0)" "$(has 'the release')"
+else
+    printf 'skip  located_release_version_file (no realpath or dirname here)\n'
+fi
+
+# CI guard: the shipped file equals the workspace version (run from a checkout).
+ROOT_TOML=$(cd -- "$HERE/../../.." && pwd)/Cargo.toml
+if [[ -f $ROOT_TOML ]]; then
+    WS_VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\(.*\)"$/\1/p}' "$ROOT_TOML" | sed -n 1p)
+    FILE_VERSION=$(cat -- "$HERE/../RELEASE_VERSION")
+    expect "release_version_file_equals_the_workspace_version" "$(t test -n "$WS_VERSION")" "$(t eq "$FILE_VERSION" "$WS_VERSION")"
+fi
+fake_relay 'if [ "$1" = --version ]; then echo "stratum-relay 0.1.0-alpha.24"; exit 0; fi; exit 2'
+relay_check 0.1.0-alpha.25
+expect "relay_older_than_the_release_fails_and_says_rebuild" "$(rc_is 1)" "$(has 'is version 0.1.0-alpha.24, the release is 0.1.0-alpha.25')" "$(has 'rebuild the relay')"
+
+fake_relay 'echo "error: unexpected argument --version found" >&2; exit 2'
+relay_check 0.1.0-alpha.24
+expect "relay_that_rejects_version_fails_and_says_rebuild" "$(rc_is 1)" "$(has 'did not answer --version')" "$(has 'rebuild it from the release')"
+
+fake_relay 'echo "some other program 1.0"; exit 0'
+relay_check 0.1.0-alpha.24
+expect "relay_with_unexpected_output_fails" "$(rc_is 1)" "$(has "did not answer --version with 'stratum-relay <version>'")"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24; touch '"$CASE"'/pwned"; exit 0'
+relay_check 0.1.0-alpha.24
+expect "relay_output_is_data_never_executed" "$(rc_is 1)" "$(gone "$CASE/pwned")"
+
+fake_relay 'sleep 30'
+t0=$SECONDS
+relay_check 0.1.0-alpha.24
+expect "relay_that_hangs_is_cut_off_and_fails" "$(rc_is 1)" "$(has 'did not answer --version')" "$(t test $((SECONDS - t0)) -lt 15)"
+
+rm -rf -- "$RELAYDIR"
+relay_check 0.1.0-alpha.24
+expect "no_relay_installed_is_not_applicable_not_a_failure" "$(rc_is 2)" "$(has 'no relay installed')" "$(has 'without federation')"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+mv -- "$RELAYBIN" "$RELAYDIR/real"
+ln -s "$RELAYDIR/real" "$RELAYBIN"
+relay_check 0.1.0-alpha.24
+expect "relay_that_is_a_symlink_fails_and_is_not_run" "$(rc_is 1)" "$(has 'symbolic link')"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+relay_check 0.1.0-alpha.24 'root_owned() { return 1; }'
+expect "relay_not_owned_by_root_fails_and_is_not_run" "$(rc_is 1)" "$(has 'not root')"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+chmod 0775 "$RELAYBIN"
+relay_check 0.1.0-alpha.24
+expect "relay_writable_by_group_fails" "$(rc_is 1)" "$(has 'writable by group or others')"
+
+fake_relay 'echo "stratum-relay 0.1.0-alpha.24"'
+host_eval 'TU=; RELAY_BIN='"$RELAYBIN"'; check_relay; rc=$?; echo "$R_MSG"; exit "$rc"'
+expect "relay_is_not_run_as_root_when_no_unprivileged_user_exists" "$(rc_is 1)" "$(has 'tenant user')"
+
+host_run check --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --release-version v1
+expect "a_malformed_release_version_is_refused" "$(rc_is 2)" "$(has 'invalid --release-version')"
+host_run check --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --relay-bin relative/stratum-relay
+expect "a_relative_relay_path_is_refused" "$(rc_is 2)" "$(has 'invalid --relay-bin')"
+host_run prepare --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --release-version 0.1.0-alpha.24
+expect "release_version_applies_only_to_check" "$(rc_is 2)" "$(has 'apply only to check')"
+mkdir -p -- "$CASE/realdir"; ln -sfn "$CASE/realdir" "$CASE/linkdir"
+printf '#!/bin/sh\necho "stratum-relay 0.1.0-alpha.24"\n' >"$CASE/realdir/stratum-relay"; chmod 0755 "$CASE/realdir/stratum-relay"
+host_eval 'TU=990; RELAY_BIN='"$CASE"'/linkdir/stratum-relay; RELEASE_VERSION=0.1.0-alpha.24; check_relay; rc=$?; echo "$R_MSG"; exit "$rc"'
+expect "relay_through_a_symlinked_directory_fails_and_is_not_run" "$(rc_is 1)" "$(has 'passes through a symbolic link')"
+
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 ((FAILED == 0))
