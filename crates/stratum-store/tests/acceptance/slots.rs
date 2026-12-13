@@ -1595,6 +1595,47 @@ fn e3b_28_reinstate_needs_the_matching_marker_and_a_membership_in_that_generatio
     node.unchanged(&before, "a reinstate after a wipe began");
 }
 
+/// A request that names no member (the quarantined-slot wipe route) is held
+/// to no generation: a finished wipe sent again with a fresh signature for a
+/// slot that was quarantined again is still answered from the store, as the
+/// operation ID's idempotence has always promised.
+#[test]
+fn e3b_29_a_finished_quarantine_wipe_resent_after_a_new_quarantine_is_answered_from_the_store() {
+    let mut node = Node::new(&["slot0"]);
+    let a = node.assigned(20, 2, "slot0");
+    node.quarantine(
+        "slot0",
+        Quarantine {
+            cause: QuarantineCause::SizeChanged,
+            marker: Some(marker(a, 1)),
+        },
+        OwnerRecord::Keep,
+    )
+    .expect("quarantine");
+    node.wipe("slot0", WipeFrom::Quarantined, "wipe-q");
+    assert_eq!(node.slot("slot0").state(), SlotState::Free, "wiped");
+    node.quarantine(
+        "slot0",
+        Quarantine {
+            cause: QuarantineCause::SizeChanged,
+            marker: Some(marker(a, 1)),
+        },
+        OwnerRecord::Clear,
+    )
+    .expect("quarantined again");
+    assert_eq!(node.slot("slot0").state(), SlotState::Quarantined);
+    let resend = node.admin("wipe-q");
+    assert!(
+        matches!(
+            node.world
+                .store
+                .begin_wipe(&resend, "slot0", WipeFrom::Quarantined),
+            Ok(WipeStart::Replayed(_))
+        ),
+        "the finished operation is answered, as before"
+    );
+}
+
 /// E3b.28: a pending job whose owner has no slot to mount is failed once,
 /// visibly, with its own outcome, and takes no lease.
 #[test]

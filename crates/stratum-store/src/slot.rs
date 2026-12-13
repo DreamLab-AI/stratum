@@ -588,14 +588,18 @@ fn insert_quarantine(detail: &mut AuditDetail, quarantine: &Quarantine) {
 }
 
 /// Whether `row` waits for the wipe `mutation` asks for: it is `wipe_pending`
-/// or `quarantined`, and, when the request names a member, that member's
-/// (as owner or as the quarantine's marker names them). A finished
+/// or `quarantined`, and the request names a member (the member-scoped
+/// routes) and the row is that member's
+/// (as owner, or as the quarantine's marker names them). A request that
+/// names no member (the quarantined-slot route) is never held to this: a
+/// finished wipe resent for a slot quarantined again is answered from the
+/// store, as it always was. A finished
 /// operation found only by its ID is then an earlier membership's, not this
 /// request's retry. Another member's wait on the slot is not this request's
 /// work, so the retry of a finished operation is still answered.
 fn wipe_waits_for(row: &WorkspaceSlot, mutation: &Mutation) -> bool {
     matches!(row.state, SlotState::WipePending | SlotState::Quarantined)
-        && mutation.member().is_none_or(|member| {
+        && mutation.member().is_some_and(|member| {
             row.owner == Some(member)
                 || row
                     .quarantine
@@ -1348,7 +1352,11 @@ impl Store {
     /// `workspace.wipe.done` and the slot, so a finished operation returns
     /// [`WipeStart::Replayed`] with the response
     /// [`finish_wipe`](Self::finish_wipe) stored, whatever the slot holds
-    /// now. Then the signer must be the bound administrator, and the slot
+    /// now. The exception is a request that names a member
+    /// ([`Mutation::within_member`]) whose slot now waits for that member's
+    /// wipe: an operation ID that finished an earlier generation's wipe is
+    /// then [`SlotError::OperationConflict`], and only the request's own
+    /// event ID is answered from the store. Then the signer must be the bound administrator, and the slot
     /// `wipe_pending` for the owner named ([`WipeFrom::WipePending`]) or
     /// `quarantined` ([`WipeFrom::Quarantined`]). The time is recorded as
     /// the wipe's start if none is, and `workspace.wipe.begun` appended;
