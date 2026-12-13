@@ -1,6 +1,6 @@
-# `0.1.0-alpha.22` host run: the upgrade of four nodes and the checks (12 December 2026)
+# `0.1.0-alpha.22` host run: the upgrade of four nodes and the checks (12 and 13 December 2026)
 
-One run on 12 December 2026, UTC, by one person with scripts written for the day. It upgraded four nodes in place from `0.1.0-alpha.21` to `0.1.0-alpha.22`, moved the host services that were already installed where the lead allowed it, and ran the checks of the release's changes that the nodes allowed. This file is the record behind the host-status lines for the alpha.22 changes in the [README](../../../README.md#maturity) and the [roadmap](../../design/roadmap.md).
+One run on 12 December 2026, UTC (the last check, the repeat of the attach replay, ran just after midnight on 13 December), by one person with scripts written for the day. It upgraded four nodes in place from `0.1.0-alpha.21` to `0.1.0-alpha.22`, moved the host services that were already installed where the operator allowed it, and ran the checks of the release's changes that the nodes allowed. This file is the record behind the host-status lines for the alpha.22 changes in the [README](../../../README.md#maturity) and the [roadmap](../../design/roadmap.md).
 
 The values below are counts, modes, status codes and refusal reasons. As in the [alpha.21 record](alpha21-host-run.md), the record leaves out host names, user names, addresses, numeric user IDs, host paths, member names and keys, installation, lease, job, operation and container identifiers, backup names and every hash. No secret was printed. The four nodes are named by role, as at alpha.21: the **forum node**, the **public node** (the other node on the forum node's host), the **multi-user node** and the **acceptance node**.
 
