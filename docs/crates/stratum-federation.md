@@ -23,7 +23,9 @@ Two Stratum nodes that trust each other (`stratum federation peer add`) exchange
 
 ## Command
 
-`stratum-relay --listen <addr:port> --cert <chain.pem> --key <key.pem>` binds one TLS listener and serves until SIGTERM or SIGINT, then shuts down gracefully. Do not bind a wildcard address on a public host: this relay has no accounts and no rate limits, and is for a trusted LAN.
+`stratum-relay --listen <addr:port> --cert <chain.pem> --key <key.pem>` binds one TLS listener and serves until SIGTERM or SIGINT, then shuts down gracefully.
+
+**It is a host binary that an operator must rebuild and replace on upgrade, and no unit file for it is shipped.** Build it with `cargo build --release --target x86_64-unknown-linux-musl -p stratum-federation --bin stratum-relay`, replace the installed binary and restart your own unit; peers reconnect by themselves. Its limits changed in `0.1.0-alpha.22` and `0.1.0-alpha.23`, so a node that kept an older build runs none of them, and an alpha.23 controller subscribed to a relay older than alpha.22 reconnects every 360 s while no federation traffic flows (see [the upgrade guide](../../deploy/README.md#upgrading-from-010-alpha22)). Do not bind a wildcard address on a public host: this relay has no accounts and no rate limits, and is for a trusted LAN.
 
 ## What it deliberately does not do
 
