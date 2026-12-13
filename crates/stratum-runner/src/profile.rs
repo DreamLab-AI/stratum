@@ -715,8 +715,9 @@ pub struct RuntimeMount {
 /// A container's profile in one comparable shape, version `job/1`.
 ///
 /// It holds the members E3b.13 lists. `runtime_mounts` is listed
-/// separately and is not part of the comparison; every other member is. It
-/// has no member for the environment.
+/// separately and is not part of [`NormalisedProfile::differences`], and
+/// nor is `nofile`, which only the workspace reuse check reads; every other
+/// member is compared. It has no member for the environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalisedProfile {
     /// The profile version, `job/1`.
@@ -784,7 +785,7 @@ pub struct NormalisedProfile {
 
 impl NormalisedProfile {
     /// The names of the members that differ from `other`, ignoring
-    /// `runtime_mounts`. Empty when the profiles match.
+    /// `runtime_mounts` and `nofile`. Empty when the profiles match.
     ///
     /// # Examples
     ///
