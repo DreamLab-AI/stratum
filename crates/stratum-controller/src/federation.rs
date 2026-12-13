@@ -12,6 +12,24 @@
 //!   retention) is refused before it is unwrapped: a pruned message can never
 //!   come back as new. The cost is that a node offline for longer than the
 //!   window loses what was sent to it in that time.
+//! - The signer (issue #90). The subscriptions start once the signer has
+//!   answered, waiting at most [`SIGNER_WAIT`]. An unwrap that fails because
+//!   the signer is unavailable (its socket cannot be reached, or it answers
+//!   503 `busy` or 408) is not a rejection: the wrap is held and the unwrap
+//!   retried while the signer is down, so it is committed once, as if it
+//!   had arrived then. Only the signer's own answer about the wrap rejects
+//!   it. The hold is bounded for a wrap the signer fails on while it
+//!   answers everything else ([`unwrap_holding`]): after the second failed
+//!   try each further failure is followed by a probe that does not involve
+//!   the wrap (`GET /v1/keys`), and two answered probes with the wrap still
+//!   failing drop it. So one wrap delays the ones behind it by at most
+//!   [`UNWRAP_TRIES_WHILE_ANSWERING`] unwraps and
+//!   [`UNWRAP_TRIES_WHILE_ANSWERING`] − 1 probes, each within the signer
+//!   client's 10 s timeout, plus 0.3 s of pauses, while the signer is
+//!   otherwise answering. While a wrap is held the inbox processor takes
+//!   no other, so the subscription stops reading once its channel is full;
+//!   a relay that then drops the connection replays its history on the
+//!   reconnect, and the stored rows deduplicate it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +39,8 @@ use rustls::ClientConfig;
 use stratum_node_core::{
     DidNostr, PeerState, SignedEvent, UnixTime, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND,
 };
-use stratum_signer::wire::FederationUnwrapResponse;
+use stratum_signer::client::ClientError;
+use stratum_signer::wire::{codes, FederationUnwrapResponse};
 use stratum_store::{InboxCommit, NewInboxMessage};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -30,6 +49,7 @@ use crate::memory::answer::{self, RequestWork};
 use crate::memory::remote;
 use crate::memory::tally::DueSender;
 use crate::server::{note_store_error, until_shutdown, App};
+use crate::signer_client::SignerBridgeError;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,6 +68,29 @@ pub(crate) const MEMORY_SEEN_SECS: u64 = 60 * 60;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Rows deleted per table in one short write transaction.
 const PRUNE_BATCH: usize = 500;
+/// How long the subscriptions wait at start for the signer to answer
+/// before they start anyway: 60 s. A wrap that arrives while it is still
+/// unavailable is held, not rejected, so the bound only limits how long
+/// the node stays off the relay.
+pub(crate) const SIGNER_WAIT: Duration = Duration::from_secs(60);
+/// How often that wait checks the signer.
+const SIGNER_WAIT_TICK: Duration = Duration::from_millis(250);
+/// The first pause before an unwrap the unavailable signer could not make
+/// is tried again; it doubles up to [`UNWRAP_RETRY_MAX`].
+const UNWRAP_RETRY_FIRST: Duration = Duration::from_millis(100);
+/// The longest pause between two tries of one held unwrap.
+const UNWRAP_RETRY_MAX: Duration = Duration::from_secs(2);
+/// How many tries of one wrap fail before the signer is probed: from the
+/// second failed try on, each failure is followed by a probe.
+const UNWRAP_PROBE_AFTER: u32 = 2;
+/// How many answered probes, each after a further failure of the same wrap,
+/// show the wrap and not the signer is the cause. Two, so a signer that
+/// flaps once does not cost a good wrap.
+const UNWRAP_ANSWERED_PROBES: u32 = 2;
+/// How many tries one wrap gets while the signer answers its probes: the
+/// bound on how long one wrap holds the ones behind it.
+pub(crate) const UNWRAP_TRIES_WHILE_ANSWERING: u32 =
+    UNWRAP_PROBE_AFTER + UNWRAP_ANSWERED_PROBES - 1;
 
 /// Runs the federation outbox delivery and inbound subscription workers until
 /// shutdown. Returns immediately when `--federation-ca-file` was not passed.
@@ -63,10 +106,186 @@ pub(crate) async fn run(app: App) {
 
     let outbox_task = tokio::spawn(run_outbox(outbox_app, outbox_tls));
     let inbox_task = tokio::spawn(run_inbox_processor(inbound_app, in_rx));
-    let sub_task = tokio::spawn(run_subscriptions(sub_app, tls, in_tx));
+    let sub_task = tokio::spawn(async move {
+        let probe = sub_app.clone();
+        let waited = wait_until(
+            move || probe.signer.has_answered(),
+            SIGNER_WAIT,
+            SIGNER_WAIT_TICK,
+            sub_app.shutdown.subscribe(),
+        )
+        .await;
+        if waited == Waited::ShuttingDown {
+            return;
+        }
+        run_subscriptions(sub_app, tls, in_tx).await;
+    });
     let prune_task = tokio::spawn(run_prune(app.clone()));
 
     let _ = tokio::join!(outbox_task, inbox_task, sub_task, prune_task);
+}
+
+/// How a wait for the signer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waited {
+    /// The signer answered.
+    Ready,
+    /// The bound passed first.
+    TimedOut,
+    /// The node began shutting down first.
+    ShuttingDown,
+}
+
+/// Waits until `ready` holds, checking every `tick`, for at most `limit`
+/// (issue #90). Logs when it has to wait and how the wait ended.
+pub(crate) async fn wait_until(
+    ready: impl Fn() -> bool,
+    limit: Duration,
+    tick: Duration,
+    shutdown: watch::Receiver<bool>,
+) -> Waited {
+    if ready() {
+        return Waited::Ready;
+    }
+    tracing::info!(
+        limit_secs = limit.as_secs(),
+        "federation subscriptions wait for the signer to answer before they start"
+    );
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if *shutdown.borrow() {
+            return Waited::ShuttingDown;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            tracing::warn!(
+                limit_secs = limit.as_secs(),
+                "the signer has not answered; starting federation subscriptions anyway (a wrap \
+                 that cannot be unwrapped while it is unavailable is held until it answers)"
+            );
+            return Waited::TimedOut;
+        }
+        tokio::select! {
+            () = until_shutdown(shutdown.clone()) => return Waited::ShuttingDown,
+            () = tokio::time::sleep(tick.min(deadline - now)) => {}
+        }
+        if ready() {
+            tracing::info!("the signer answered; starting federation subscriptions");
+            return Waited::Ready;
+        }
+    }
+}
+
+/// Whether an unwrap failed because the signer is unavailable, so the wrap
+/// must be held and the unwrap tried again, rather than because of the
+/// wrap (issue #90). Unavailable: the socket could not be reached or the
+/// exchange failed, 503 `busy` (the socket is at its connection limit) and
+/// 408 `request_timeout` (the request did not reach it in time). Every
+/// other failure is the signer's answer about this wrap or one it would
+/// give again (400 `bad_request` for a wrap that does not verify, 413 for
+/// one too large, a malformed answer), and rejects the wrap.
+pub(crate) fn signer_unavailable(err: &SignerBridgeError) -> bool {
+    match err {
+        SignerBridgeError::Client(ClientError::Io(_)) => true,
+        SignerBridgeError::Client(ClientError::Refused { status, code, .. }) => {
+            (*status == 503 && code == codes::BUSY)
+                || (*status == 408 && code == codes::REQUEST_TIMEOUT)
+        }
+        _ => false,
+    }
+}
+
+/// How a held unwrap ended ([`unwrap_holding`]).
+#[derive(Debug)]
+pub(crate) enum Held<T> {
+    /// The signer unwrapped it.
+    Unwrapped(T),
+    /// The signer refused it, or failed in a way it would again.
+    Rejected(SignerBridgeError),
+    /// The signer answers its probes but keeps failing on this wrap as if
+    /// unavailable: the wrap is the cause, and it is dropped.
+    NotForThisWrap(SignerBridgeError),
+    /// It fell outside the replay window while held.
+    OutsideWindow,
+    /// The node began shutting down while it was held.
+    ShuttingDown,
+    /// The blocking task that called the signer was lost.
+    Lost,
+}
+
+/// Unwraps one inbound wrap, holding it while the signer is unavailable
+/// (issue #90).
+///
+/// `unwrap` makes one try (`None` if the task making it was lost); `probe`
+/// asks the signer something that does not involve the wrap and says
+/// whether it answered; `in_window` says whether the wrap is still inside
+/// the replay window, checked before each try.
+///
+/// The invariant: while the signer is down (its probes fail) the wrap is
+/// held, with no limit but the replay window and shutdown, and never
+/// dropped; while the signer answers its probes, the wrap gets at most
+/// [`UNWRAP_TRIES_WHILE_ANSWERING`] tries before it is dropped as
+/// [`Held::NotForThisWrap`]. A failed probe resets the count, so only
+/// answered probes in a row, each after a further failure of this wrap,
+/// drop it.
+pub(crate) async fn unwrap_holding<T, U, UF, P, PF>(
+    wrap: &str,
+    mut unwrap: U,
+    mut probe: P,
+    in_window: impl Fn() -> bool,
+    shutdown: watch::Receiver<bool>,
+) -> Held<T>
+where
+    U: FnMut() -> UF,
+    UF: std::future::Future<Output = Option<Result<T, SignerBridgeError>>>,
+    P: FnMut() -> PF,
+    PF: std::future::Future<Output = bool>,
+{
+    let mut pause = UNWRAP_RETRY_FIRST;
+    let mut failures = 0u32;
+    let mut answered = 0u32;
+    loop {
+        if !in_window() {
+            return Held::OutsideWindow;
+        }
+        let err = match unwrap().await {
+            None => return Held::Lost,
+            Some(Ok(unwrapped)) => {
+                if failures > 0 {
+                    tracing::info!(
+                        wrap,
+                        "the signer answered; unwrapped the held inbound federation gift wrap"
+                    );
+                }
+                return Held::Unwrapped(unwrapped);
+            }
+            Some(Err(err)) if signer_unavailable(&err) => err,
+            Some(Err(err)) => return Held::Rejected(err),
+        };
+        failures = failures.saturating_add(1);
+        if failures == 1 {
+            tracing::warn!(
+                wrap,
+                error = %err,
+                "signer unavailable; holding inbound federation gift wrap until it answers"
+            );
+        }
+        if failures >= UNWRAP_PROBE_AFTER {
+            if probe().await {
+                answered += 1;
+                if answered >= UNWRAP_ANSWERED_PROBES {
+                    return Held::NotForThisWrap(err);
+                }
+            } else {
+                answered = 0;
+            }
+        }
+        tokio::select! {
+            () = until_shutdown(shutdown.clone()) => return Held::ShuttingDown,
+            () = tokio::time::sleep(pause) => {}
+        }
+        pause = (pause * 2).min(UNWRAP_RETRY_MAX);
+    }
 }
 
 /// How far ahead of the node's clock an inbound wrap may be dated: ten
@@ -434,29 +653,65 @@ async fn run_inbox_processor(app: App, mut in_rx: mpsc::Receiver<SignedEvent>) {
 /// it past the replay window, unwraps it in the signer, commits it to the
 /// inbox and, for a memory request (Step 4e) that passes the node's own
 /// checks, returns the work of answering it.
+///
+/// While the signer is unavailable ([`signer_unavailable`]) the wrap is
+/// held and the unwrap tried again ([`unwrap_holding`]), until the signer
+/// answers, the wrap leaves the replay window or the node shuts down; a
+/// wrap abandoned at shutdown was never committed, so the relay's next
+/// replay brings it back (issue #90). A wrap the signer fails on while it
+/// answers its probes is dropped after a bounded number of tries.
 pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork> {
-    if outside_replay_window(wrap.created_at(), app.clock.now()) {
-        // Warn, not debug: a wrap dated ahead is a sender whose clock is
-        // wrong, which its operator should be able to see.
-        tracing::warn!(
-            created_at = wrap.created_at().as_secs(),
-            now = app.clock.now().as_secs(),
-            "ignored inbound federation wrap outside the replay window (too old, or dated ahead)"
-        );
-        return None;
-    }
-    let app_clone = app.clone();
-    let unwrap_res =
-        tokio::task::spawn_blocking(move || app_clone.signer.unwrap_federation(&wrap)).await;
-    let unwrapped = match unwrap_res {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(err)) => {
+    let id = wrap.id().to_string();
+    let held = unwrap_holding(
+        &id,
+        || {
+            let app = app.clone();
+            let attempt = wrap.clone();
+            async move {
+                tokio::task::spawn_blocking(move || app.signer.unwrap_federation(&attempt))
+                    .await
+                    .ok()
+            }
+        },
+        || {
+            let app = app.clone();
+            async move {
+                tokio::task::spawn_blocking(move || app.signer.list_keys().is_ok())
+                    .await
+                    .unwrap_or(false)
+            }
+        },
+        || !outside_replay_window(wrap.created_at(), app.clock.now()),
+        app.shutdown.subscribe(),
+    )
+    .await;
+    match held {
+        Held::Unwrapped(resp) => accept(app, resp),
+        Held::Rejected(err) => {
             tracing::warn!(error = %err, "rejected unverifiable inbound federation gift wrap");
-            return None;
+            None
         }
-        Err(_) => return None,
-    };
-    accept(app, unwrapped)
+        Held::NotForThisWrap(err) => {
+            tracing::warn!(
+                wrap = %id,
+                error = %err,
+                tries = UNWRAP_TRIES_WHILE_ANSWERING,
+                "the signer answers but not for this wrap; dropped inbound federation gift wrap"
+            );
+            None
+        }
+        Held::OutsideWindow => {
+            // Warn, not debug: a wrap dated ahead is a sender whose clock is
+            // wrong, which its operator should be able to see.
+            tracing::warn!(
+                created_at = wrap.created_at().as_secs(),
+                now = app.clock.now().as_secs(),
+                "ignored inbound federation wrap outside the replay window (too old, or dated ahead)"
+            );
+            None
+        }
+        Held::ShuttingDown | Held::Lost => None,
+    }
 }
 
 /// Commits one verified rumor and dispatches on its kind: a memory
@@ -701,5 +956,211 @@ mod subscription_tests {
             ])
         );
         assert!(subscribed_relays(&peers[2..4]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod signer_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use stratum_signer::client::ClientError;
+    use stratum_signer::wire::codes;
+    use tokio::sync::watch;
+
+    use super::{
+        signer_unavailable, unwrap_holding, wait_until, Held, Waited, UNWRAP_TRIES_WHILE_ANSWERING,
+    };
+    use crate::signer_client::SignerBridgeError;
+
+    fn refused(status: u16, code: &str) -> SignerBridgeError {
+        SignerBridgeError::Client(ClientError::Refused {
+            status,
+            code: code.to_owned(),
+            message: String::new(),
+            current: None,
+        })
+    }
+
+    /// Issue #90: only a signer that cannot answer holds a wrap; the
+    /// signer's own refusal of the wrap, and anything it would answer
+    /// again, rejects it.
+    #[test]
+    fn issue_90_only_an_unavailable_signer_holds_a_wrap() {
+        let io = SignerBridgeError::Client(ClientError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )));
+        assert!(signer_unavailable(&io), "socket unreachable");
+        assert!(signer_unavailable(&refused(503, codes::BUSY)));
+        assert!(signer_unavailable(&refused(408, codes::REQUEST_TIMEOUT)));
+        assert!(
+            !signer_unavailable(&refused(400, codes::BAD_REQUEST)),
+            "a wrap that does not verify is rejected"
+        );
+        assert!(
+            !signer_unavailable(&refused(413, codes::PAYLOAD_TOO_LARGE)),
+            "a wrap too large is rejected, never retried"
+        );
+        assert!(!signer_unavailable(&refused(500, codes::INTERNAL)));
+        assert!(!signer_unavailable(&refused(503, codes::INTERNAL)));
+        assert!(!signer_unavailable(&SignerBridgeError::Client(
+            ClientError::Protocol
+        )));
+    }
+
+    /// Issue #90: the subscriptions' start waits for the signer, at most
+    /// the bound, and not past shutdown.
+    #[tokio::test]
+    async fn issue_90_the_start_waits_for_the_signer_within_a_bound() {
+        let (_stop, shutdown) = watch::channel(false);
+        let tick = Duration::from_millis(5);
+
+        let checks = AtomicUsize::new(0);
+        let ready_on_third = || checks.fetch_add(1, Ordering::SeqCst) >= 2;
+        assert_eq!(
+            wait_until(
+                ready_on_third,
+                Duration::from_secs(5),
+                tick,
+                shutdown.clone()
+            )
+            .await,
+            Waited::Ready
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 3, "checked until ready");
+
+        assert_eq!(
+            wait_until(|| true, Duration::ZERO, tick, shutdown.clone()).await,
+            Waited::Ready,
+            "a signer that already answered costs no wait"
+        );
+
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            wait_until(|| false, Duration::from_millis(60), tick, shutdown.clone()).await,
+            Waited::TimedOut
+        );
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded");
+
+        let (stop, stopping) = watch::channel(false);
+        let waiting = tokio::spawn(wait_until(
+            || false,
+            Duration::from_secs(60),
+            tick,
+            stopping,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stop.send_replace(true);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("ends at shutdown")
+                .expect("joined"),
+            Waited::ShuttingDown
+        );
+    }
+
+    fn io() -> SignerBridgeError {
+        SignerBridgeError::Client(ClientError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )))
+    }
+
+    /// Runs [`unwrap_holding`] against scripted tries and probes: `tries`
+    /// answers try `n` (`None` once the script runs out means the signer
+    /// keeps failing as unavailable), `probes` answers probe `n` (`false`
+    /// once it runs out), and the wrap leaves the replay window after
+    /// `window` tries. Returns the outcome, the tries and the probes made.
+    async fn script(
+        tries: Vec<Result<u8, SignerBridgeError>>,
+        probes: Vec<bool>,
+        window: usize,
+    ) -> (Held<u8>, usize, usize) {
+        let (_stop, shutdown) = watch::channel(false);
+        let try_answers = std::sync::Mutex::new(tries.into_iter());
+        let probe_answers = std::sync::Mutex::new(probes.into_iter());
+        let try_count = AtomicUsize::new(0);
+        let probe_count = AtomicUsize::new(0);
+        let held = unwrap_holding(
+            "test",
+            || {
+                try_count.fetch_add(1, Ordering::SeqCst);
+                let next = try_answers
+                    .lock()
+                    .expect("tries")
+                    .next()
+                    .unwrap_or_else(|| Err(io()));
+                async move { Some(next) }
+            },
+            || {
+                probe_count.fetch_add(1, Ordering::SeqCst);
+                let next = probe_answers
+                    .lock()
+                    .expect("probes")
+                    .next()
+                    .unwrap_or(false);
+                async move { next }
+            },
+            || try_count.load(Ordering::SeqCst) < window,
+            shutdown,
+        )
+        .await;
+        (
+            held,
+            try_count.load(Ordering::SeqCst),
+            probe_count.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Issue #90, the bound: while the signer answers its probes, one wrap
+    /// it fails on as if unavailable gets [`UNWRAP_TRIES_WHILE_ANSWERING`]
+    /// tries and is then dropped, within 0.3 s of pauses.
+    #[tokio::test]
+    async fn issue_90_a_wrap_the_answering_signer_keeps_failing_on_is_dropped() {
+        let started = tokio::time::Instant::now();
+        let (held, tried, probed) = script(Vec::new(), vec![true; 10], usize::MAX).await;
+        assert!(matches!(held, Held::NotForThisWrap(_)), "{held:?}");
+        assert_eq!(tried, 3);
+        assert_eq!(UNWRAP_TRIES_WHILE_ANSWERING, 3);
+        assert_eq!(probed, 2, "a probe after the second and third failure");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Issue #90: while the signer is down (its probes fail) the wrap is
+    /// held and never dropped; here it ends only by leaving the window.
+    #[tokio::test]
+    async fn issue_90_a_signer_that_is_down_holds_the_wrap_without_a_limit() {
+        let (held, tried, probed) = script(Vec::new(), Vec::new(), 6).await;
+        assert!(matches!(held, Held::OutsideWindow), "{held:?}");
+        assert_eq!(tried, 6, "six tries and still held");
+        assert_eq!(probed, 5);
+    }
+
+    /// Issue #90: a failed probe resets the count, so a signer that flaps
+    /// needs two answered probes in a row, each after a further failure.
+    #[tokio::test]
+    async fn issue_90_a_flapping_signer_needs_two_answered_probes_in_a_row() {
+        let (held, tried, probed) =
+            script(Vec::new(), vec![true, false, true, true], usize::MAX).await;
+        assert!(matches!(held, Held::NotForThisWrap(_)), "{held:?}");
+        assert_eq!((tried, probed), (5, 4));
+    }
+
+    /// Issue #90: a held wrap is unwrapped once the signer answers it, and
+    /// the signer's own refusal rejects at once, with no probe.
+    #[tokio::test]
+    async fn issue_90_a_held_wrap_is_unwrapped_and_a_refusal_rejects_at_once() {
+        let (held, tried, _) = script(vec![Err(io()), Err(io()), Ok(7)], Vec::new(), 9).await;
+        assert!(matches!(held, Held::Unwrapped(7)), "{held:?}");
+        assert_eq!(tried, 3);
+        let (held, tried, probed) =
+            script(vec![Err(refused(400, codes::BAD_REQUEST))], vec![true], 9).await;
+        assert!(matches!(held, Held::Rejected(_)), "{held:?}");
+        assert_eq!((tried, probed), (1, 0));
     }
 }

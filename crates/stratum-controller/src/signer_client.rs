@@ -351,6 +351,15 @@ impl SignerBridge {
         guard.reconciled_boot.is_some() && guard.reconciled_boot == guard.last_boot
     }
 
+    /// Whether the signer has answered this controller at least once: at
+    /// boot, or on any later call that carried its boot identifier. The
+    /// federation subscriptions wait for this before they start (issue
+    /// #90); unlike [`is_reconciled`](Self::is_reconciled) it does not wait
+    /// for the key reconcile, which an unwrap does not need.
+    pub(crate) fn has_answered(&self) -> bool {
+        self.lock().last_boot.is_some()
+    }
+
     /// Queries `GET /v1/keys` and records the boot identifier it carries.
     pub(crate) fn list_keys(&self) -> Result<KeyListResponse, SignerBridgeError> {
         let list = self.client.list_keys()?;

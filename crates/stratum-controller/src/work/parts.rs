@@ -792,4 +792,161 @@ mod tests {
             5
         );
     }
+
+    /// One answered gate poll holding `applied` in this epoch.
+    fn gate_poll(
+        directory: &crate::directory::Directory,
+        applied: Option<u64>,
+        now: std::time::Duration,
+    ) {
+        directory
+            .visit(gate_report(applied), now)
+            .expect("admitted")
+            .answered(now)
+            .expect("answered");
+    }
+
+    fn gate_report(applied: Option<u64>) -> crate::directory::ReportedState {
+        crate::directory::ReportedState {
+            gate: "ab".repeat(16),
+            applied,
+            drained: false,
+            tainted: false,
+        }
+    }
+
+    /// One answered proxy poll holding `applied` in this epoch.
+    fn proxy_poll(
+        view: &crate::proxyview::ProxyView,
+        applied: Option<u64>,
+        now: std::time::Duration,
+    ) {
+        view.visit(
+            crate::proxyview::ProxyReport {
+                boot: stratum_work_wire::BootId::from_bytes([7; 16]),
+                applied,
+                pod_auth_refused: 0,
+            },
+            now,
+        )
+        .expect("admitted")
+        .answered(now)
+        .expect("answered");
+    }
+
+    /// A controller started at 1000 s with a suspension already in the
+    /// store (the directory listed it at revision 1), and the proxy's floor
+    /// for it.
+    fn restarted() -> (
+        crate::directory::Directory,
+        crate::proxyview::ProxyView,
+        crate::directory::SuspensionId,
+        u64,
+    ) {
+        let start = std::time::Duration::from_secs(1_000);
+        let directory = crate::directory::Directory::new(start).expect("directory");
+        let view =
+            crate::proxyview::ProxyView::new(stratum_work_wire::Epoch::from_bytes([9; 16]), start);
+        let old = crate::directory::SuspensionId {
+            did: owner(3),
+            generation: 1,
+            suspension: 2,
+        };
+        let floor = view.suspension_floor(old.did, old.generation, old.suspension);
+        (directory, view, old, floor)
+    }
+
+    /// Issue #89: a suspension's `authorisation` part after a controller
+    /// restart, composed as [`super::member_authorisation`] composes it.
+    ///
+    /// The invariant: `authorisation` is `enforced` only once the gate has
+    /// polled in this epoch holding the revision that lists the suspension
+    /// (or its fallback has passed with no answer pending) **and** the
+    /// proxy's part is enforced, which after a restart is never before
+    /// 310 s from the start (E3b.12). The gate confirming at once does not
+    /// make it `enforced`.
+    #[test]
+    fn issue_89_after_a_restart_authorisation_waits_for_the_proxy_window() {
+        use std::time::Duration;
+
+        use stratum_node_core::Enforcement;
+
+        let at = Duration::from_secs;
+        let (directory, view, old, floor) = restarted();
+        gate_poll(&directory, None, at(1_001));
+        gate_poll(&directory, Some(1), at(1_002));
+        proxy_poll(&view, None, at(1_001));
+        proxy_poll(&view, Some(floor), at(1_002));
+        let authorisation = |now: Duration| {
+            super::both(
+                directory.enforcement(old, now),
+                view.enforcement(floor, now),
+            )
+        };
+        assert_eq!(
+            directory.enforcement(old, at(1_002)),
+            Enforcement::Enforced,
+            "the gate's part is enforced on its first poll in the new epoch"
+        );
+        assert_eq!(
+            authorisation(at(1_002)),
+            Enforcement::Enforcing,
+            "the proxy's window after the start holds authorisation back"
+        );
+        proxy_poll(&view, Some(floor), at(1_309));
+        gate_poll(&directory, Some(1), at(1_309));
+        assert_eq!(authorisation(at(1_309)), Enforcement::Enforcing, "309 s");
+        proxy_poll(&view, Some(floor), at(1_310));
+        assert_eq!(
+            authorisation(at(1_310)),
+            Enforcement::Enforced,
+            "310 s after the start, with both confirmed"
+        );
+    }
+
+    /// Issue #89, the other half of the invariant: after a restart, a gate
+    /// that has NOT fetched the new state keeps `authorisation` `enforcing`
+    /// once the proxy's window has passed and the proxy has confirmed. The
+    /// gate reconnects late; its first poll names the old epoch and is
+    /// answered, which is not an acknowledgement. Only its next poll
+    /// holding the new revision (or its own fallback, 310 s after that
+    /// answer with none pending) makes it `enforced`.
+    #[test]
+    fn issue_89_after_a_restart_a_gate_without_the_new_state_keeps_it_enforcing() {
+        use std::time::Duration;
+
+        use stratum_node_core::Enforcement;
+
+        let at = Duration::from_secs;
+        let (directory, view, old, floor) = restarted();
+        gate_poll(&directory, None, at(1_305));
+        proxy_poll(&view, Some(floor), at(1_311));
+        let authorisation = |now: Duration| {
+            super::both(
+                directory.enforcement(old, now),
+                view.enforcement(floor, now),
+            )
+        };
+        assert_eq!(view.enforcement(floor, at(1_312)), Enforcement::Enforced);
+        assert_eq!(
+            authorisation(at(1_312)),
+            Enforcement::Enforcing,
+            "the gate has not confirmed the new state"
+        );
+        let pending = directory
+            .visit(gate_report(None), at(1_400))
+            .expect("admitted");
+        assert_eq!(
+            authorisation(at(1_700)),
+            Enforcement::Enforcing,
+            "an answer being built for the gate holds its fallback off"
+        );
+        drop(pending);
+        gate_poll(&directory, Some(1), at(1_701));
+        assert_eq!(
+            authorisation(at(1_701)),
+            Enforcement::Enforced,
+            "the gate now holds the revision"
+        );
+    }
 }

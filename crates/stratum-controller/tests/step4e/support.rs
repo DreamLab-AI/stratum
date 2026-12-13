@@ -50,7 +50,8 @@ pub(crate) struct GrantNode {
     pub(crate) grant_dir: PathBuf,
     _grant_tmp: tempfile::TempDir,
     _pod: PodStandIn,
-    _volume: Volume,
+    /// The node's volume, whose signer a test may stop and start again.
+    pub(crate) volume: Volume,
 }
 
 impl GrantNode {
@@ -99,7 +100,7 @@ impl GrantNode {
             grant_dir,
             _grant_tmp: grant_tmp,
             _pod: pod,
-            _volume: volume,
+            volume,
         }
     }
 
@@ -113,7 +114,7 @@ impl GrantNode {
             grant_dir,
             _grant_tmp: grant_tmp,
             _pod: pod,
-            _volume: volume,
+            volume,
         } = self;
         node.stop();
         let dir = grant_dir.clone();
@@ -132,7 +133,7 @@ impl GrantNode {
             grant_dir,
             _grant_tmp: grant_tmp,
             _pod: pod,
-            _volume: volume,
+            volume,
         }
     }
 }

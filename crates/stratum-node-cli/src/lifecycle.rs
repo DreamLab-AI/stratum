@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as Json};
 use stratum_node_core::{
-    ArchiveResponse, DidNostr, Enforcement, MemberActionRequest, MemberState, MemberView,
+    ArchiveResponse, DidNostr, Enforcement, KeysPart, MemberActionRequest, MemberState, MemberView,
     NostrSecretKey, OperationId, RemovalArchive, RemoveRequest, RemoveResponse, ResumeResponse,
-    SuspendResponse, UnixTime,
+    SuspendResponse, UnixTime, WorkPart,
 };
 
 use crate::client::{Client, REQUEST_TIMEOUT};
@@ -608,11 +608,13 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let deadline = Instant::now() + limit;
-        let still_enforcing = || {
+        let mut last: Option<MemberView> = None;
+        let still_enforcing = |last: Option<&MemberView>| {
             CliError::TimedOut(format!(
-                "suspension {suspension} of {member} is still enforcing after {} s: the gate has \
-                 not yet confirmed it; `stratum member show {member}` reports when it is enforced",
-                limit.as_secs()
+                "suspension {suspension} of {member} is still enforcing after {} s: {}; \
+                 `stratum member show {member}` reports when it is enforced",
+                limit.as_secs(),
+                pending_parts(last)
             ))
         };
         loop {
@@ -624,7 +626,7 @@ impl Session {
                 // The read was cut off by the wait's own limit: the wait ran
                 // out, which is not the node being unreachable.
                 Err(CliError::Unreachable { .. }) if Instant::now() >= deadline => {
-                    return Err(still_enforcing())
+                    return Err(still_enforcing(last.as_ref()))
                 }
                 Err(err) => return Err(err),
             };
@@ -644,13 +646,51 @@ impl Session {
                     )))
                 }
             }
+            last = Some(view);
             let now = Instant::now();
             if now >= deadline {
-                return Err(still_enforcing());
+                return Err(still_enforcing(last.as_ref()));
             }
             thread::sleep(ENFORCEMENT_POLL_INTERVAL.min(deadline - now));
         }
     }
+}
+
+/// What a suspension still waits for, from the last view read: the parts
+/// a node with work reports, or the gate alone on a node without work
+/// (its view carries no parts). Issue #89: on a node with work the
+/// `authorisation` part also waits for the pod proxy, whose confirmation
+/// counts only from 310 s after a controller start (E3b.12), so after a
+/// restart it can read `enforcing` for that long although the gate
+/// already refuses the member.
+fn pending_parts(view: Option<&MemberView>) -> String {
+    let Some(view) = view else {
+        return "the node did not answer in time".to_owned();
+    };
+    let (Some(authorisation), Some(keys), Some(work)) = (view.authorisation, view.keys, view.work)
+    else {
+        return "the gate has not yet confirmed it".to_owned();
+    };
+    let mut pending = Vec::new();
+    if authorisation != Enforcement::Enforced {
+        pending.push(
+            "the gate and the pod proxy have not both confirmed it (after a controller restart \
+             the proxy's confirmation counts only from 310 s after the start, so this can take \
+             up to about 310 s after a restart even when the gate already refuses the member)",
+        );
+    }
+    if keys != KeysPart::Disabled {
+        pending.push("the signer has not yet confirmed the member's keys disabled");
+    }
+    if work != WorkPart::Stopped {
+        pending.push("the member's work has not yet been confirmed stopped");
+    }
+    if pending.is_empty() {
+        // Every part was done at the last read; the next would have said
+        // `enforced`.
+        return "the node had not yet reported it enforced".to_owned();
+    }
+    pending.join("; ")
 }
 
 /// Serialises the body of `action`: core's request types, so the client
@@ -786,6 +826,59 @@ fn describe_view(view: &MemberView) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A suspended member's view with the given parts.
+    fn suspended(parts: Option<(&str, &str, &str)>) -> MemberView {
+        let mut view = json!({
+            "did": node().to_string(),
+            "state": "suspended",
+            "generation": 1,
+            "suspension": 1,
+            "reserved_at": 1,
+            "enforcement": "enforcing",
+            "over_quota": false,
+        });
+        if let Some((authorisation, keys, work)) = parts {
+            view["authorisation"] = json!(authorisation);
+            view["keys"] = json!(keys);
+            view["work"] = json!(work);
+        }
+        serde_json::from_value(view).expect("a member view")
+    }
+
+    /// Issue #89: the timeout names what is still pending. A node without
+    /// work reports no parts and has only the gate; on a node with work an
+    /// `authorisation` still enforcing says the proxy's restart window may
+    /// be why, and the other parts are named only when they are pending.
+    #[test]
+    fn issue_89_the_timeout_names_the_pending_parts() {
+        assert_eq!(
+            pending_parts(Some(&suspended(None))),
+            "the gate has not yet confirmed it"
+        );
+        let proxy = pending_parts(Some(&suspended(Some(("enforcing", "disabled", "stopped")))));
+        assert!(proxy.contains("the gate and the pod proxy"), "{proxy}");
+        assert!(proxy.contains("310 s after the start"), "{proxy}");
+        assert!(
+            !proxy.contains("signer") && !proxy.contains("work"),
+            "{proxy}"
+        );
+        let rest = pending_parts(Some(&suspended(Some((
+            "enforced",
+            "disabling",
+            "stopping",
+        )))));
+        assert_eq!(
+            rest,
+            "the signer has not yet confirmed the member's keys disabled; the member's work has \
+             not yet been confirmed stopped"
+        );
+        assert_eq!(
+            pending_parts(Some(&suspended(Some(("enforced", "disabled", "stopped"))))),
+            "the node had not yet reported it enforced"
+        );
+        assert_eq!(pending_parts(None), "the node did not answer in time");
+    }
 
     fn node() -> DidNostr {
         DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
