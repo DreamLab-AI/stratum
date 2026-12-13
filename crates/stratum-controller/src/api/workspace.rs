@@ -116,7 +116,10 @@ fn slot_error(err: SlotError) -> Refusal {
             ApiError::bad_request("reason must be one to 200 characters with no control or invisible formatting character")
         }
         SlotError::OperationConflict(_) => {
-            ApiError::conflict("operation id was used for a different request")
+            ApiError::conflict(
+                "operation id was already used for a different request, by another member, \
+                 or in an earlier membership",
+            )
         }
         other => ApiError::internal(&other),
     })

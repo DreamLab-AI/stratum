@@ -52,6 +52,7 @@ sha2.workspace = true
 stratum-gate.workspace = true
 stratum-work-wire = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true

@@ -541,6 +541,18 @@ fn e3b_38_an_operation_id_finished_for_one_members_slot_is_a_conflict_for_the_ne
     let r = post(node, &member_release_path(b), &body);
     assert_eq!(r.status, 409, "release: {}", r.text());
     assert_eq!(r.code(), "conflict", "{}", r.text());
+    // The request is byte for byte the first member's: the message must not
+    // call it a different request.
+    assert!(
+        !r.text().contains("for a different request") || r.text().contains("another member"),
+        "the refusal names the true difference, the member or membership: {}",
+        r.text()
+    );
+    assert!(
+        r.text().contains("another member") && r.text().contains("earlier membership"),
+        "the refusal names the member and the membership: {}",
+        r.text()
+    );
     assert_eq!(
         facts(node, "slot0"),
         (SlotState::Assigned, Some((b, held)), None),
