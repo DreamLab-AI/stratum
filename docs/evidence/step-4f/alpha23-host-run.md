@@ -1,6 +1,6 @@
 # `0.1.0-alpha.23` host run: one node upgraded and the checks (13 December 2026)
 
-One run on 13 December 2026, UTC, by one person. **Only one of the four nodes was upgraded: the multi-user node.** The other three were not touched and nothing was run on them: their host shell was not reachable in this session, and one of them also needs a read-only inspect of a long-lived workspace worker's open-file limit (`HostConfig.Ulimits`) before it may be upgraded, which has not been done. So every result below is about one node, one rootless Moby setup and one set of throwaway members, and says nothing about the other three. This file is the record behind the host-status lines for the alpha.23 changes in the [README](../../../README.md#maturity), the [roadmap](../../design/roadmap.md) and the [upgrade guide](../../../deploy/README.md#what-has-not-been-run-on-a-host-alpha23).
+Two runs on 13 December 2026, UTC, by one person. **The first upgraded one node, the multi-user node, and ran the five checks below on it. A later run the same day upgraded the other three, so all four nodes now run `0.1.0-alpha.23`** (the [addendum](#alpha23-addendum) records it). The first-start fence, the replay check, the relay check and the host-script check were run on the multi-user node only; reuse of a worker at an attach was run on that node only. The other three were upgraded and read, not exercised with session requests. The first run left them alone because their host shell was not reachable in that session. This file is the record behind the host-status lines for the alpha.23 changes in the [README](../../../README.md#maturity), the [roadmap](../../design/roadmap.md) and the [upgrade guide](../../../deploy/README.md#what-has-not-been-run-on-a-host-alpha23).
 
 As in the [alpha.22 record](alpha22-host-run.md), the values below are counts, modes, durations, status codes and refusal reasons. The record leaves out host names, user names, addresses, numeric user IDs, host paths, member names and keys, container and operation identifiers, backup names and every hash. No secret was printed. Paths inside the node's volumes are written as `<state volume>/...`.
 
@@ -100,13 +100,46 @@ The test used throwaway relay instances on loopback with a throwaway certificate
 <a id="alpha23-did-not-verify"></a>
 ## What this run did not verify
 
-- **The other three nodes**, which were not upgraded, and **a rootful host**. The Podman compatibility API was not run either, so the worker reuse comparison's assumption about it stands unchecked.
-- **Worker reuse through a member's attach** (`reused: true`, and a worker recreated for a tmpfs or open-file difference). No member with a running worker attached in this run.
-- **The runner's terminal relay and the controller's write bounds with a real container** (findings 9 and 10), for the same reason.
+- **Within the first run alone** (the addendum below ran some of these later): worker reuse through a member's attach and the runner's terminal relay with a real container, because no member with a running worker attached in that run.
+- **A rootful host** and **the Podman compatibility API**, so the worker reuse comparison's assumption about it stands unchecked.
 - **The enforcement rescan against a store that fails** (finding 4).
 - **The generation binding of operation ids** (finding 7), described under check 3. Only the identical-body replay of a finished release was run.
 - **The 500 on an unwritable state volume, a damaged or deleted ceiling file, a clock step and a restore**, and **a real stream replay** (finding 1).
 - **The federation replay in steps, eviction during replay, the client's write bounds and the new relay's connection cap** (findings 5 and 6). What was run is the non-reading peer, one connection at a time.
 - **The staged installer inputs, a real ACL case and the ancestor refusal on a real layout** (findings 2 and 3). The race against a live attacker was not run.
-- **Whether the gate's pass-through of `Retry-After` holds on any other node**, and the alpha.23 client's wait through a gate with a different clock offset: it ran once, on one node, with a correctly clocked client.
+- **Whether the gate's pass-through of `Retry-After` holds on any other node**, and the alpha.23 client's wait through a gate with a different clock offset: it ran once, on the multi-user node, with a correctly clocked client.
 - **The causes of the two observations above** (issues #89 and #90): both were seen once, and neither was traced in the code.
+
+<a id="alpha23-addendum"></a>
+## Addendum: the other three nodes, later on 13 December 2026
+
+The host shell for the main node returned, and the three nodes still on `0.1.0-alpha.22` were upgraded, so **all four nodes run `0.1.0-alpha.23`.** They are called here the **main node** (two assigned slots, one running operator worker and one exited worker), the **forum node** and the **edge node** (these two share one host, and neither has a workspace worker). Nothing here changes what the five checks above show.
+
+**Before any change (a read-only inspect).** Both alpha.22 workers on the main node showed `HostConfig.Ulimits` `nofile` soft and hard 1048576 and the three tmpfs strings as sent, with `/tmp` at `size=17179869184` under a runner started with `--max-tmp-bytes 17179869184` and with no `--workspace-tmp-bytes` or `--workspace-nofile` argument, so the open-file limit is not compared there. The edge and forum runners carry `--max-tmp-bytes 1073741824`. The compose files differ from alpha.22 only in the image tags, and `stratum-instance` is byte-identical in alpha.22 and alpha.23.
+
+**Builds on two more hosts.** The images were built from the tag's tarball (checksum compared), so through the digest-pinned Dockerfile frontend, with `docker build`. On the main node's host six targets (node, gate, signer, pod proxy, pod and runner) were built in 2 min 37 s in the node user's rootless daemon, each exit 0, and the runner image was copied to the tenant daemon. On the host the forum and edge nodes share, the same six targets each exited 0 in about 5 minutes. The builds succeeded with the tag's `# syntax=` line in place; **the pull of the frontend image itself was not separately observed on these two hosts.** With the multi-user node's host, the tag has been built on three hosts.
+
+**The three upgrades.** On each, the runner was recreated first and the node project second, with the state and keys volumes copied aside while the node and signer were stopped.
+
+| Node | Runner recreate | Node stop, signer stop | `up -d` | After |
+|---|---|---|---|---|
+| Forum | 0.8 s | 0.6 s, 0.1 s (both exit 0) | 3.0 s | `/readyz` 200 at alpha.23; the runner's `node_matches` and `reachable` true; schema 10; members by state and both slots identical before and after; audit 75 rows with the same tail hash and 0 continuity breaks; `stratum-instance check` passed with the installed wrapper kept |
+| Edge | 0.6 s | 0.6 s, 0.1 s | 2.6 s | `/readyz` 200 at alpha.23; schema 10; audit 1,059 rows, the same tail hash before and after, 0 breaks |
+| Main | 0.9 s | 0.4 s, 0.1 s | 2.5 s | `/readyz` 200 at alpha.23; schema 10; slot table identical; audit 1,635 rows, the same tail hash, 0 breaks |
+
+**On the main node the running alpha.22 worker kept its container identifier and start time (it had started four days earlier) through both recreations, and the exited worker was left exited.** No member attached on that node afterwards (its two members are real), so reuse at an attach was not exercised there. A signed `status` from the alpha.23 client then read `status ready`, with `version` and `build.version` of `0.1.0-alpha.23` and the pod, proxy, runner and signer reachable, on all four nodes.
+
+**Worker reuse at an attach, on the multi-user node** (the item the first run could not do). A long-standing test member whose worker had been made under alpha.22 two days earlier attached with the alpha.23 client through the gate. The attach was accepted and the shell prompt carried the existing container's identifier as its host name. Before and after, the container identifier, `Created` and `StartedAt` were the same, and the alpha.23 runner logged no "workspace worker started" line and no difference warning in the window (0 matching lines). **The `reused` field itself was not read:** it is on the runner's socket only (controller to runner) and is in no API answer, CLI output or log. The evidence is the unchanged container plus the absent start line. The other member's worker on that node was also unchanged.
+
+**The terminal relay with a real container at alpha.23, the ordinary path only.** In a second attach by the same member, typed input reached the shell and its echo came back through the controller and the runner's relay (the typed marker was seen in the output). The session was idle for over three minutes in the first attach without being dropped. **Not run:** a stalled pseudo-terminal, a split frame header, and a revocation during a blocked write. A note for whoever tries: inside the worker the attach runs `tmux attach`, and a tmux client always reads its terminal, so a program that ignores its input does not stall the exec's pseudo-terminal. The stall would have to be produced another way.
+
+**Still not run on any host after this addendum:**
+
+- worker recreation on a real drift (a tmpfs or open-file difference);
+- the stalled-terminal and blocked-write bounds;
+- the enforcement rescan;
+- operation ids across a membership generation;
+- the 500 on an unwritable state volume, and a damaged `session-ceiling` file;
+- the first-start fence and the replay check on the three later nodes (no session request was made on them: no throwaway member was created there);
+- the hub unit installed from the tag on a host other than the multi-user node;
+- `stratum-host.sh check` item 7 against the three later nodes' slot layouts.
