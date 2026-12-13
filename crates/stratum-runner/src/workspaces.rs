@@ -757,7 +757,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// The two directions are pumped independently, so one that is blocked
     /// (a process that stops reading its terminal, a controller that stops
     /// reading the output) never stops the other from draining, and every
-    /// write is bounded by [`PTY_WRITE_TIMEOUT`]: a direction that is still
+    /// write is bounded by `PTY_WRITE_TIMEOUT` (10 seconds): a direction that is still
     /// blocked then ends the relay, which detaches the exec and leaves the
     /// member's tmux session running.
     pub async fn relay_pty<S>(&self, stream: S, pty: PtySession)
