@@ -17,7 +17,8 @@ Two Stratum nodes that trust each other (`stratum federation peer add`) exchange
 | Item | Behaviour |
 |---|---|
 | Messages | `EVENT` (stored if it parses as a `SignedEvent`, which verifies the event ID and the signature on deserialising; answered `["OK", id, true, ""]`, or `false` with a reason), `REQ` with `kinds` and `#p` filters (stored events replayed, then `EOSE`, then new matches live) and `CLOSE`. |
-| Storage | In memory, at most 4,096 events, replayed on `REQ`. Nothing is written to disk. |
+| Storage | In memory, at most 4,096 events, replayed on `REQ`. Nothing is written to disk. Stored events are shared, not copied: a replay takes them in steps of at most 32 and sends each as it goes, so a client that stops reading holds one step, not the history. |
+| Writes | Every frame written to a client (an event, `EOSE`, `OK`, a ping, a pong) is bounded by `RelayLimits::write_timeout` (default 10 s); a client that does not read is dropped when it passes. A `CLOSE` to a client is best effort for at most one second, after which the transport is dropped. |
 | Handshake | An HTTP upgrade head over 8,192 bytes is refused. |
 
 ## Command

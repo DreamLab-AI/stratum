@@ -148,6 +148,52 @@ fn e3b_13_docker_inspect_normalises_to_the_expected_profile() {
     );
 }
 
+/// `HostConfig.Ulimits` as the daemon reports it: the `nofile` entry is read
+/// whatever else is listed, and its absence reads as none.
+#[test]
+fn normalise_reads_the_nofile_ulimit_from_host_config() {
+    let with = |ulimits: serde_json::Value| {
+        normalise(&serde_json::json!({"HostConfig": {"Ulimits": ulimits}}))
+            .expect("normalises")
+            .nofile
+    };
+    assert_eq!(
+        with(serde_json::json!([{"Name": "nofile", "Soft": 4096, "Hard": 4096}])),
+        Some((4096, 4096))
+    );
+    assert_eq!(
+        with(serde_json::json!([
+            {"Name": "nproc", "Soft": 7, "Hard": 7},
+            {"Name": "nofile", "Soft": 1024, "Hard": 2048}
+        ])),
+        Some((1024, 2048)),
+        "another limit alongside it is ignored"
+    );
+    assert_eq!(with(serde_json::Value::Null), None);
+    assert_eq!(with(serde_json::json!([])), None);
+}
+
+/// Tmpfs options compare as a set and sizes as bytes: a daemon that
+/// reorders options or writes `1m` for 1048576 does not make a worker look
+/// changed; another size does.
+#[test]
+fn tmpfs_comparison_ignores_option_order_and_size_spelling_only() {
+    use crate::profile::tmpfs_differs;
+    use std::collections::BTreeMap;
+    let map = |s: &str| BTreeMap::from([("/tmp".to_owned(), s.to_owned())]);
+    let wanted = map("size=1048576,nosuid,nodev,uid=65532,gid=65532,mode=0700");
+    assert!(!tmpfs_differs(&wanted, &wanted));
+    assert!(!tmpfs_differs(
+        &map("mode=0700,gid=65532,uid=65532,nodev,nosuid,size=1m"),
+        &wanted
+    ));
+    assert!(tmpfs_differs(
+        &map("size=524288,nosuid,nodev,uid=65532,gid=65532,mode=0700"),
+        &wanted
+    ));
+    assert!(tmpfs_differs(&BTreeMap::new(), &wanted));
+}
+
 #[test]
 fn e3b_13_normalise_never_includes_the_environment() {
     let found = normalise(&docker_inspect()).expect("normalises");

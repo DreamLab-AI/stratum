@@ -24,9 +24,15 @@ const MAX_STORED_EVENTS: usize = 4096;
 /// rather than spun on.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-/// Most time one write to a client may take. A client that stops reading
-/// holds a write only this long.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most events of stored history one replay step takes from the store. A
+/// replay is sent in steps of at most this many, each step taking the lock
+/// afresh, so a client that is not reading pins at most one step of shared
+/// event pointers and one serialised frame, never the whole history.
+const REPLAY_BATCH: usize = 32;
+
+/// Most time the relay waits on a best-effort `CLOSE` to a client before it
+/// drops the transport instead.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What bounds one relay's use of the host.
 ///
@@ -50,6 +56,10 @@ pub struct RelayLimits {
     /// Events queued for one connection that is not reading before the
     /// connection is closed. Default 256.
     pub queue_depth: usize,
+    /// Most time any one frame write to a client may take (an event, a ping,
+    /// a pong). A client that stops reading holds a write only this long and
+    /// is then dropped. Default 10 s.
+    pub write_timeout: Duration,
 }
 
 impl Default for RelayLimits {
@@ -60,6 +70,7 @@ impl Default for RelayLimits {
             idle_timeout: Duration::from_secs(300),
             max_subscriptions: 16,
             queue_depth: 256,
+            write_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -108,14 +119,20 @@ impl Filter {
 
 struct Subscription {
     filters: Vec<Filter>,
-    tx: mpsc::Sender<(String, SignedEvent)>,
+    tx: mpsc::Sender<(String, Arc<SignedEvent>)>,
     /// Told when `tx` is full, so the connection is closed rather than
     /// queueing for a client that is not reading.
     overflow: Arc<Notify>,
 }
 
 struct RelayState {
-    events: VecDeque<SignedEvent>,
+    /// Stored history, oldest first. Events are shared, never copied per
+    /// subscriber or per replay.
+    events: VecDeque<Arc<SignedEvent>>,
+    /// Sequence number of `events[0]`; the next stored event gets
+    /// `first_seq + events.len()`. A replay cursor is a sequence number, so
+    /// it stays meaningful while the oldest events are evicted.
+    first_seq: u64,
     seen_ids: HashSet<String>,
     next_conn_id: u64,
     subs: HashMap<(u64, String), Subscription>,
@@ -125,26 +142,61 @@ impl RelayState {
     fn new() -> Self {
         Self {
             events: VecDeque::new(),
+            first_seq: 0,
             seen_ids: HashSet::new(),
             next_conn_id: 1,
             subs: HashMap::new(),
         }
     }
 
+    /// Sequence number the next stored event will take.
+    fn end_seq(&self) -> u64 {
+        self.first_seq + u64::try_from(self.events.len()).unwrap_or(u64::MAX)
+    }
+
+    /// The next step of a history replay: up to [`REPLAY_BATCH`] stored
+    /// events matching `filters` from sequence `cursor` (events already
+    /// evicted are skipped) to before `end`, and the cursor to resume from.
+    /// The events are shared with the store, not copied.
+    fn replay_batch(
+        &self,
+        filters: &[Filter],
+        cursor: u64,
+        end: u64,
+    ) -> (Vec<Arc<SignedEvent>>, u64) {
+        let mut cursor = cursor.max(self.first_seq);
+        let mut batch = Vec::new();
+        while cursor < end && batch.len() < REPLAY_BATCH {
+            let Some(ev) = usize::try_from(cursor - self.first_seq)
+                .ok()
+                .and_then(|i| self.events.get(i))
+            else {
+                break;
+            };
+            cursor += 1;
+            if filters.is_empty() || filters.iter().any(|f| f.matches(ev)) {
+                batch.push(Arc::clone(ev));
+            }
+        }
+        (batch, cursor)
+    }
+
     fn store_and_fanout(&mut self, ev: &SignedEvent) {
+        let shared = Arc::new(ev.clone());
         let id = ev.id().to_hex();
         if !self.seen_ids.contains(&id) {
             if self.events.len() >= MAX_STORED_EVENTS {
                 if let Some(old) = self.events.pop_front() {
+                    self.first_seq += 1;
                     self.seen_ids.remove(&old.id().to_hex());
                 }
             }
             self.seen_ids.insert(id);
-            self.events.push_back(ev.clone());
+            self.events.push_back(Arc::clone(&shared));
         }
         self.subs.retain(|(_, sub_id), sub| {
             if sub.filters.iter().any(|f| f.matches(ev)) {
-                match sub.tx.try_send((sub_id.clone(), ev.clone())) {
+                match sub.tx.try_send((sub_id.clone(), Arc::clone(&shared))) {
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         sub.overflow.notify_one();
@@ -262,15 +314,48 @@ impl RelayServer {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// One write to the client, bounded by [`WRITE_TIMEOUT`].
-async fn send_text<S>(ws: &mut WsStream<S>, text: &str) -> Result<(), BoxError>
+/// Runs one frame write within `limit`. The write is cancelled when the
+/// limit passes, so the transport is left part-written: the caller must end
+/// the connection on any error.
+async fn bounded<F>(limit: Duration, write: F) -> Result<(), BoxError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: std::future::Future<Output = Result<(), crate::ws_io::WsIoError>>,
 {
-    timeout(WRITE_TIMEOUT, ws.send_text(text))
+    timeout(limit, write)
         .await
         .map_err(|_| BoxError::from("write to the client timed out"))??;
     Ok(())
+}
+
+/// One text frame to the client, within `limit`.
+async fn send_text<S>(ws: &mut WsStream<S>, limit: Duration, text: &str) -> Result<(), BoxError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    bounded(limit, ws.send_text(text)).await
+}
+
+/// One pong to the client, within `limit`.
+async fn send_pong<S>(ws: &mut WsStream<S>, limit: Duration, payload: &[u8]) -> Result<(), BoxError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    bounded(limit, ws.send_pong(payload)).await
+}
+
+/// Best-effort `CLOSE`: given up after [`CLOSE_TIMEOUT`] (or the write limit
+/// if shorter), after which the caller drops the transport.
+async fn send_close<S>(ws: &mut WsStream<S>, limit: Duration)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let _ = bounded(limit.min(CLOSE_TIMEOUT), ws.send_close()).await;
+}
+
+/// The `["EVENT", sub, event]` message, serialised straight from the shared
+/// event.
+fn event_message(sub_id: &str, ev: &SignedEvent) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&("EVENT", sub_id, ev))
 }
 
 async fn handle_connection(
@@ -304,7 +389,8 @@ async fn handle_connection(
         id
     };
 
-    let (out_tx, mut out_rx) = mpsc::channel::<(String, SignedEvent)>(limits.queue_depth.max(1));
+    let (out_tx, mut out_rx) =
+        mpsc::channel::<(String, Arc<SignedEvent>)>(limits.queue_depth.max(1));
     let overflow = Arc::new(Notify::new());
     let ping_every = (limits.idle_timeout / 4).max(Duration::from_millis(1));
     let mut pings = interval_at(Instant::now() + ping_every, ping_every);
@@ -314,7 +400,7 @@ async fn handle_connection(
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    let _ = ws.send_close().await;
+                    send_close(&mut ws, limits.write_timeout).await;
                     break Ok(());
                 }
             }
@@ -325,17 +411,14 @@ async fn handle_connection(
                 if last_frame.elapsed() >= limits.idle_timeout {
                     break Err("idle".into());
                 }
-                if let Err(err) = timeout(WRITE_TIMEOUT, ws.send_ping()).await
-                    .map_err(|_| BoxError::from("write to the client timed out"))
-                    .and_then(|r| r.map_err(BoxError::from))
-                {
+                if let Err(err) = bounded(limits.write_timeout, ws.send_ping()).await {
                     break Err(err);
                 }
             }
             maybe_out = out_rx.recv() => {
                 if let Some((sub_id, ev)) = maybe_out {
-                    let msg = serde_json::to_string(&serde_json::json!(["EVENT", sub_id, ev]))?;
-                    if let Err(err) = send_text(&mut ws, &msg).await {
+                    let msg = event_message(&sub_id, &ev)?;
+                    if let Err(err) = send_text(&mut ws, limits.write_timeout, &msg).await {
                         break Err(err);
                     }
                 }
@@ -356,12 +439,12 @@ async fn handle_connection(
                         }
                     }
                     Opcode::Ping => {
-                        if let Err(err) = ws.send_pong(&frame.payload).await {
-                            break Err(err.into());
+                        if let Err(err) = send_pong(&mut ws, limits.write_timeout, &frame.payload).await {
+                            break Err(err);
                         }
                     }
                     Opcode::Close => {
-                        let _ = ws.send_close().await;
+                        send_close(&mut ws, limits.write_timeout).await;
                         break Ok(());
                     }
                     Opcode::Binary | Opcode::Pong | _ => {}
@@ -381,7 +464,7 @@ async fn handle_client_text<S>(
     ws: &mut WsStream<S>,
     state: &Arc<RwLock<RelayState>>,
     conn_id: u64,
-    out_tx: &mpsc::Sender<(String, SignedEvent)>,
+    out_tx: &mpsc::Sender<(String, Arc<SignedEvent>)>,
     overflow: &Arc<Notify>,
     limits: &RelayLimits,
     payload: &[u8],
@@ -400,7 +483,7 @@ where
                         let id = ev.id().to_hex();
                         state.write().await.store_and_fanout(&ev);
                         let ok = serde_json::to_string(&serde_json::json!(["OK", id, true, ""]))?;
-                        send_text(ws, &ok).await?;
+                        send_text(ws, limits.write_timeout, &ok).await?;
                     }
                     Err(err) => {
                         let id = ev_val
@@ -414,63 +497,12 @@ where
                             false,
                             format!("invalid: {err}")
                         ]))?;
-                        send_text(ws, &ok).await?;
+                        send_text(ws, limits.write_timeout, &ok).await?;
                     }
                 }
             }
         }
-        Some("REQ") => {
-            let Some(sub_id) = arr.get(1).and_then(Value::as_str) else {
-                return Ok(());
-            };
-            let filters: Vec<Filter> = arr.iter().skip(2).map(Filter::from_value).collect();
-            {
-                let guard = state.read().await;
-                let held = guard.subs.keys().filter(|(cid, _)| *cid == conn_id).count();
-                let replaces = guard.subs.contains_key(&(conn_id, sub_id.to_owned()));
-                if held >= limits.max_subscriptions && !replaces {
-                    drop(guard);
-                    let closed = serde_json::to_string(&serde_json::json!([
-                        "CLOSED",
-                        sub_id,
-                        "error: too many subscriptions on this connection"
-                    ]))?;
-                    send_text(ws, &closed).await?;
-                    return Ok(());
-                }
-            }
-            let matching: Vec<SignedEvent> = {
-                let mut guard = state.write().await;
-                let existing: Vec<SignedEvent> = guard
-                    .events
-                    .iter()
-                    .filter(|ev| filters.is_empty() || filters.iter().any(|f| f.matches(ev)))
-                    .cloned()
-                    .collect();
-                guard.subs.insert(
-                    (conn_id, sub_id.to_owned()),
-                    Subscription {
-                        filters: if filters.is_empty() {
-                            vec![Filter {
-                                kinds: None,
-                                p_tags: None,
-                            }]
-                        } else {
-                            filters
-                        },
-                        tx: out_tx.clone(),
-                        overflow: Arc::clone(overflow),
-                    },
-                );
-                existing
-            };
-            for ev in matching {
-                let msg = serde_json::to_string(&serde_json::json!(["EVENT", sub_id, ev]))?;
-                send_text(ws, &msg).await?;
-            }
-            let eose = serde_json::to_string(&serde_json::json!(["EOSE", sub_id]))?;
-            send_text(ws, &eose).await?;
-        }
+        Some("REQ") => handle_req(ws, state, conn_id, out_tx, overflow, limits, &arr).await?,
         Some("CLOSE") => {
             if let Some(sub_id) = arr.get(1).and_then(Value::as_str) {
                 state
@@ -482,6 +514,85 @@ where
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// A `REQ`: registers the subscription, replays stored history in bounded
+/// steps, then sends `EOSE`.
+async fn handle_req<S>(
+    ws: &mut WsStream<S>,
+    state: &Arc<RwLock<RelayState>>,
+    conn_id: u64,
+    out_tx: &mpsc::Sender<(String, Arc<SignedEvent>)>,
+    overflow: &Arc<Notify>,
+    limits: &RelayLimits,
+    arr: &[Value],
+) -> Result<(), BoxError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Some(sub_id) = arr.get(1).and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let filters: Vec<Filter> = arr.iter().skip(2).map(Filter::from_value).collect();
+    {
+        let guard = state.read().await;
+        let held = guard.subs.keys().filter(|(cid, _)| *cid == conn_id).count();
+        let replaces = guard.subs.contains_key(&(conn_id, sub_id.to_owned()));
+        if held >= limits.max_subscriptions && !replaces {
+            drop(guard);
+            let closed = serde_json::to_string(&serde_json::json!([
+                "CLOSED",
+                sub_id,
+                "error: too many subscriptions on this connection"
+            ]))?;
+            send_text(ws, limits.write_timeout, &closed).await?;
+            return Ok(());
+        }
+    }
+    // Register and fix the end of the history to replay in one step,
+    // so an event is either replayed or delivered live, never both.
+    let (replay_filters, mut cursor, end) = {
+        let mut guard = state.write().await;
+        let end = guard.end_seq();
+        let first = guard.first_seq;
+        let replay_filters = filters.clone();
+        guard.subs.insert(
+            (conn_id, sub_id.to_owned()),
+            Subscription {
+                filters: if filters.is_empty() {
+                    vec![Filter {
+                        kinds: None,
+                        p_tags: None,
+                    }]
+                } else {
+                    filters
+                },
+                tx: out_tx.clone(),
+                overflow: Arc::clone(overflow),
+            },
+        );
+        (replay_filters, first, end)
+    };
+    // History goes out in bounded steps, each taking the lock afresh
+    // and sharing the stored events, so a client that is not reading
+    // pins one step, not the store.
+    loop {
+        let (batch, next) = state
+            .read()
+            .await
+            .replay_batch(&replay_filters, cursor, end);
+        cursor = next;
+        for ev in &batch {
+            let msg = event_message(sub_id, ev)?;
+            send_text(ws, limits.write_timeout, &msg).await?;
+        }
+        if cursor >= end {
+            break;
+        }
+    }
+    let eose = serde_json::to_string(&serde_json::json!(["EOSE", sub_id]))?;
+    send_text(ws, limits.write_timeout, &eose).await?;
     Ok(())
 }
 
@@ -831,6 +942,146 @@ mod tests {
         assert!(silent_closed, "a client that never answers is closed");
         assert!(!lively_closed, "a client that answers pings is kept");
         rig.handle.shutdown().await;
+    }
+
+    /// A replay takes the store in steps of at most `REPLAY_BATCH` events
+    /// that are the stored ones themselves, not copies, so a client that is
+    /// not reading cannot pin the history.
+    #[test]
+    fn a_replay_step_is_bounded_and_shares_the_stored_events() {
+        let recipient = NostrSecretKey::from_hex(&"44".repeat(32)).unwrap().public();
+        let mut state = RelayState::new();
+        let total = REPLAY_BATCH * 3 + 5;
+        for n in 0..total {
+            state.store_and_fanout(&signed_wrap(&recipient, u8::try_from(n).unwrap()));
+        }
+        let end = state.end_seq();
+        let mut cursor = 0;
+        let mut seen = Vec::new();
+        loop {
+            let (batch, next) = state.replay_batch(&[], cursor, end);
+            assert!(batch.len() <= REPLAY_BATCH, "a step is bounded");
+            for ev in &batch {
+                let stored = state
+                    .events
+                    .iter()
+                    .find(|s| s.id() == ev.id())
+                    .expect("stored");
+                assert!(Arc::ptr_eq(stored, ev), "the stored event is shared");
+                seen.push(ev.id().to_hex());
+            }
+            cursor = next;
+            if cursor >= end {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), total, "every stored event is replayed once");
+        // Eviction while a replay is paused skips what is gone, never panics.
+        state.first_seq = 10;
+        for _ in 0..10 {
+            state.events.pop_front();
+        }
+        let (batch, _) = state.replay_batch(&[], 0, end);
+        assert!(batch.len() <= REPLAY_BATCH);
+    }
+
+    /// More history than one step is replayed whole, in order, then `EOSE`.
+    #[tokio::test]
+    async fn history_longer_than_one_step_is_replayed_in_full_and_in_order() {
+        let rig = rig(RelayLimits::default()).await;
+        let recipient = NostrSecretKey::from_hex(&"44".repeat(32)).unwrap().public();
+        let total = REPLAY_BATCH * 2 + 7;
+        let mut publisher = rig.client().await;
+        let mut ids = Vec::new();
+        for n in 0..total {
+            let ev = signed_wrap(&recipient, u8::try_from(n).unwrap());
+            ids.push(ev.id().to_hex());
+            let msg = serde_json::to_string(&serde_json::json!(["EVENT", ev])).unwrap();
+            publisher.send_text(&msg).await.expect("publish");
+            let ok = publisher.recv().await.expect("recv").expect("frame");
+            assert!(String::from_utf8(ok.payload).unwrap().contains("true"));
+        }
+        let mut reader = rig.client().await;
+        reader
+            .send_text(r#"["REQ","h",{"kinds":[1059]}]"#)
+            .await
+            .expect("req");
+        let mut got = Vec::new();
+        loop {
+            let frame = reader.recv().await.expect("recv").expect("frame");
+            let v: Value = serde_json::from_slice(&frame.payload).expect("json");
+            match v[0].as_str() {
+                Some("EVENT") => got.push(v[2]["id"].as_str().unwrap().to_owned()),
+                Some("EOSE") => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(got, ids);
+        rig.handle.shutdown().await;
+    }
+
+    /// A client that floods pings and never reads the pongs blocks the
+    /// relay's pong writes; the write limit frees the connection permit
+    /// instead of holding it until the (much longer) idle limit.
+    #[tokio::test]
+    async fn a_client_that_floods_pings_and_never_reads_loses_its_connection() {
+        let rig = rig(RelayLimits {
+            max_connections: 1,
+            write_timeout: Duration::from_millis(400),
+            ..RelayLimits::default()
+        })
+        .await;
+        let mut flooder = rig.client().await;
+        let flood = tokio::spawn(async move {
+            let payload = [0u8; 125];
+            // Ends when the relay drops the connection; never reads.
+            while flooder.send_ping_with(&payload).await.is_ok() {}
+        });
+        // The only permit is the flooder's: a second client gets in only once
+        // the relay has dropped it. The idle limit (300 s) is not what frees it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut served = false;
+        while tokio::time::Instant::now() < deadline {
+            let cfg = client_config(&rig.ca_pem).expect("client tls");
+            let endpoint = crate::client::RelayEndpoint::parse(&rig.url()).expect("url");
+            if let Ok(Ok((mut ws, _))) = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::client::connect_ws(&endpoint, cfg),
+            )
+            .await
+            {
+                if ws
+                    .send_text(r#"["REQ","x",{"kinds":[1059]}]"#)
+                    .await
+                    .is_ok()
+                {
+                    if let Ok(Ok(Some(f))) =
+                        tokio::time::timeout(Duration::from_secs(2), ws.recv()).await
+                    {
+                        served = String::from_utf8_lossy(&f.payload).contains("EOSE");
+                    }
+                }
+                if served {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(served, "the permit came back after the write limit");
+        flood.abort();
+        rig.handle.shutdown().await;
+    }
+
+    /// A write to a peer that never reads gives up at its limit, for any
+    /// frame kind.
+    #[tokio::test]
+    async fn a_pong_to_a_peer_that_never_reads_times_out() {
+        let (relay_side, _peer_side) = tokio::io::duplex(64);
+        let mut ws = WsStream::server_over(relay_side);
+        let started = tokio::time::Instant::now();
+        let result = send_pong(&mut ws, Duration::from_millis(200), &[7u8; 125]).await;
+        assert!(result.is_err(), "the pong write is bounded");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// An `EVENT` whose signature does not match is answered

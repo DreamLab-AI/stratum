@@ -4843,6 +4843,57 @@ async fn a_workspace_worker_of_another_image_or_other_limits_is_replaced() {
     assert_eq!(site.backend.container_count(), 1, "one worker left");
 }
 
+/// Finding 8 (alpha.23): a worker is reused only while its `/tmp` size, its
+/// home size and its open-file limit are the ones the configuration gives
+/// now. Each is changed alone; an unchanged configuration still reuses it.
+#[tokio::test]
+async fn a_workspace_worker_is_replaced_when_only_its_tmp_home_or_nofile_changed() {
+    type Change = fn(&mut WorkspaceExtras);
+    let variants: [(&str, Change); 4] = [
+        ("tmp size", |e| e.sizing.tmp_bytes /= 2),
+        ("home size", |e| e.sizing.home_bytes /= 2),
+        ("nofile lowered", |e| e.sizing.nofile = Some(2048)),
+        ("nofile set from none", |e| e.sizing.nofile = Some(2048)),
+    ];
+    for (what, change) in variants {
+        let site = Site::new();
+        site.plant_marker(&marker_for("slot0", did(2), 1));
+        site.backend.add_image(&image(2), &[]);
+        let mut base = WorkspaceExtras::default();
+        if what == "nofile lowered" {
+            base.sizing.nofile = Some(4096);
+        }
+        let old = site.workspace_runner(base.clone()).await;
+        let first = old
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("starts");
+        // The same configuration, new runner: kept, not recreated.
+        let unchanged = site.workspace_runner(base.clone()).await;
+        let kept = unchanged
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("kept");
+        assert!(kept.reused, "{what}: unchanged configuration is reused");
+        assert_eq!(kept.container_id, first.container_id, "{what}");
+
+        let mut altered = base;
+        change(&mut altered);
+        let new = site.workspace_runner(altered).await;
+        let second = new
+            .ensure_workspace(&ensure_for(did(2), "slot0"))
+            .await
+            .expect("replaced");
+        assert!(!second.reused, "{what}: never reused");
+        assert_ne!(second.container_id, first.container_id, "{what}");
+        assert!(
+            force_removed(&site, &first.container_id),
+            "{what}: the old one went"
+        );
+        assert_eq!(site.backend.container_count(), 1, "{what}: one left");
+    }
+}
+
 /// PM18: attaching to a workspace whose mounts differ from the current list
 /// is refused, 409 `workspace_unavailable`, field `mounts`, and no exec is
 /// made.

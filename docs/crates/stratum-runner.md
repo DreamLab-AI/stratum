@@ -42,6 +42,8 @@ What it does not do:
 - **No mount options.** The Engine's bind mounts take no `nosuid`, `nodev` or `noexec`, so none is set. The worker's hardening is unchanged and covers the first two: with `no-new-privileges` a set-user-ID file gains nothing, and user 65532 with every capability dropped cannot make a device node. `noexec` would be wrong here, because a skill may carry scripts that a harness runs from the store.
 - **No wipe on its own.** The store is emptied when its slot is wiped ([below](#member-directories-and-a-wipe)), and at no other time: a member who leaves keeps it until the administrator wipes the slot.
 
+Ensure reuses a running worker only while its image, its memory, swap, process and CPU limits, its tmpfs mounts (so the `/tmp` and home sizes) and, when `--workspace-nofile` is set, its open-file limit are what the configuration gives now, as well as its mounts; any difference recreates it at the next ensure. The comparison reads what the daemon's inspect reports: `HostConfig.Tmpfs` (option strings compared as sets, and `size=` as bytes, so ordering and `1m` against `1048576` never count as a change) and the `nofile` entry of `HostConfig.Ulimits` (soft and hard both equal to the flag). A worker made by the same configuration as today's compares equal and is kept. With `--workspace-nofile` unset (0) the open-file limit is the daemon's own and is not compared, so removing the flag does not recreate a worker that was made with it.
+
 A running worker keeps its environment until it is recreated; since D17, a worker whose bind mounts no longer match the runner's flags is recreated by the next ensure ([below](#project-mounts)). This has not had a host run.
 
 ## Project mounts
@@ -68,21 +70,26 @@ What an operator needs to know:
 - **The runner mounts none of these.** It names their host paths to the tenant daemon, as it does for the worker, and has no view of its own to compare with: unlike the slot, it cannot check that the daemon bound the filesystem it expected. What holds is that the path given to the wipe is formed by the code that forms the worker's (`WorkspaceExtras::member_dirs`), so the directories emptied are the directories the worker mounted. No mount is added to the runner's own container.
 - **No background wipe.** Nothing empties these directories except an authorised wipe of their slot.
 
-This has not had a host run: it is covered by the runner's tests on temporary directories and the in-process stand-in daemon, not yet against a real tenant daemon.
+The success path has had a host run. At `0.1.0-alpha.20` the case D17-wipe emptied a member's slot and its credential, cache and member-skills directories on a real tenant daemon (3, 12, 10 and 5 entries before, none after) and kept the three directories at mode 700, and a slot handed on afterwards held nothing of the previous member's ([record](../evidence/step-4f/alpha20-host-run.md)). What that run does not show is the refusal paths (a directory that is missing, owned by another user or blocked by an entry), and its receiver-side search for a leftover sentinel was broken, so the handed-on result rests on the wipe's own counts and the new member's listing. Those paths are covered by the runner's tests on temporary directories and the in-process stand-in daemon.
 
 ## Routes on `runner.sock`
 
 | Route | Answer | Refusals |
 |---|---|---|
-| `GET /v1/info` | boot, node, daemon facts, image IDs, `slots` (always empty) | 503 `daemon_unavailable`, 502 `daemon_error` |
+| `GET /v1/info` | boot, node, daemon facts, image IDs, `slots` (one entry per configured slot: size, usable size, marker, whether a wipe is begun or running, and what is wrong with it; empty only for a runner started without slots) | 503 `daemon_unavailable`, 502 `daemon_error` |
 | `GET /v1/images/{image_id}` | `image_id`, `volumes` | 400 on a malformed ID; 404 `image_absent` |
 | `POST /v1/containers` | name, ID, state, `limits_verified` | 400 naming the member; 409 `create_expired`, `image_absent`, `image_has_volumes`, `container_identity_conflict`; 503, 502 |
 | `GET /v1/containers[?owner=<hex>]` | every container carrying this node's label, or one owner's, as `containers` (jobs); the workspace workers apart, as `workspaces` (owner, generation, state, slot; omitted when there are none, and absent from an older runner's answer), so that a controller proving an owner's work stopped sees them | 400 on any other query |
+| `POST /v1/egress/{lease}` | `{}`: makes the lease's directory under the egress bridge for the egress service to bind its socket in (idempotent) | 400 on a malformed lease; 409 `conflict` when the runner has no egress bridge or the entry is not as required |
 | `POST /v1/containers/{lease}/stop` | state and exit code | 404 for an unknown lease; 503, 502 |
 | `DELETE /v1/containers/{lease}` | `{}` (also when already gone) | 409 for a running container |
 | `POST /v1/owners/{pk}/stop` | the owner's containers left afterwards | any failed stop fails the call |
+| `POST /v1/slots/{slot}/reserve` | `slot`, `total_bytes`, `usable_bytes`: the slot now carries the owner's marker | 400 on a malformed body or an unconfigured slot; 409 `conflict` while another reserve or check runs, `slot_too_small`, `workspace_mismatch` (including `not_empty` for a slot or member directory that holds files) |
+| `POST /v1/slots/{slot}/wipe` | `slot`, `entries_removed` | 400 on a malformed body; 409 `workspace_mismatch` for a marker the request does not name, `workspace_wipe_incomplete` with the blocked entries; 500 `wipe_failed` |
 | `POST /v1/workspaces/ensure` | ensures a member's workspace worker container for an assigned slot is running | 400 on a malformed slot name or body; the runner's own refusals by code |
 | `GET /v1/workspaces/attach` with `Upgrade: stratum-pty` | upgrades the connection to the pseudo-terminal stream of a member's workspace session (the controller's `GET /api/v1/sessions/stream` bridges to it) | 400 `upgrade` without the header, 400 naming a missing or malformed attach header |
+
+The attach stream's two directions are pumped independently and every write in either, towards the controller or into the pseudo-terminal, is bounded at 10 seconds: a pseudo-terminal that stops reading its input no longer stops its output being drained, and a direction still blocked at the limit ends the relay (the exec detaches; the member's tmux session keeps running). A frame header that arrives in pieces is read whole.
 
 Any other path is 404; a wrong method on a known path is 405 with the code `bad_request`. Every refusal is the Step 1 error shape built from static strings.
 
