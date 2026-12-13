@@ -27,8 +27,8 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use stratum_node_core::{
     clamp_term_size, is_valid_session_name, ws, AttachControl, AttachRequest, AttachTicketResponse,
-    DidNostr, ErrorCode, EventId, MemberState, UnixTime, ASK_THE_OPERATOR, ATTACH_TICKET_HEADER,
-    MAX_WS_PAYLOAD_BYTES,
+    DidNostr, ErrorCode, EventId, MemberState, RequestPolicy, UnixTime, ASK_THE_OPERATOR,
+    ATTACH_TICKET_HEADER, MAX_WS_PAYLOAD_BYTES,
 };
 use stratum_store::{SlotError, SlotState};
 use stratum_work_wire::runner::{
@@ -74,6 +74,14 @@ const READ_BUF_LEN: usize = 8 * 1024;
 /// Longest a write to the client may take. A client that does not read for
 /// this long is disconnected; tmux keeps the session.
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a write of input or a resize to the runner may take. A runner
+/// whose PTY stops taking input ends the stream after this; tmux keeps the
+/// session.
+const RUNNER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest the closing EOF to the runner may take. It is a courtesy: the
+/// runner also sees the socket drop, so a runner that will not read it does
+/// not hold the stream's end.
+const RUNNER_EOF_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Ctx = Extension<Arc<RequestCtx>>;
 
@@ -108,9 +116,21 @@ enum TakeTicket {
 /// routes. The attach ticket travels in a header the signature does not
 /// cover, so without this a captured attach and stream pair could be
 /// replayed within the signing window.
+///
+/// The set is memory only, so it starts empty after a restart. A restart
+/// fence stands in for the forgotten IDs: the controller records when it
+/// started and refuses any session request whose signed `created_at` is not
+/// later than that instant plus the clock skew the verifier accepts. A
+/// request accepted before the restart was accepted at some time not after
+/// the start, so its `created_at` was at most one skew ahead of the start;
+/// the fence therefore refuses every request the lost set could have held,
+/// whatever the request's age. It lapses by itself two skews after the start,
+/// because every `created_at` the verifier still accepts is then past it.
 #[derive(Debug, Default)]
 pub(crate) struct ReplaySet {
     inner: Mutex<HashMap<EventId, UnixTime>>,
+    /// Requests signed at or before this second are refused (0: no fence).
+    fence_secs: u64,
 }
 
 /// Outcome of presenting an event ID to the [`ReplaySet`].
@@ -125,6 +145,17 @@ enum Admit {
 }
 
 impl ReplaySet {
+    /// A set for a controller that started at `start`: requests signed at or
+    /// before `start` plus the verifier's clock skew are refused.
+    pub(crate) fn started_at(start: UnixTime) -> Self {
+        Self {
+            inner: Mutex::default(),
+            fence_secs: start
+                .as_secs()
+                .saturating_add(RequestPolicy::DEFAULT_MAX_CLOCK_SKEW.as_secs()),
+        }
+    }
+
     /// Checks and records `id` in one step, after pruning IDs older than
     /// [`REPLAY_RETENTION_SECS`].
     fn admit(&self, id: EventId, now: UnixTime) -> Admit {
@@ -143,7 +174,29 @@ impl ReplaySet {
 
     /// Admits `id` or returns the refusal for the route: 401 for a replay,
     /// 429 `rate_limited` when the set is full.
-    fn require_fresh(&self, id: EventId, now: UnixTime) -> Result<(), ApiError> {
+    ///
+    /// A request signed at or before the restart fence is refused with 429
+    /// and a `Retry-After`, before it takes a slot in the set: the client
+    /// signs afresh and succeeds once its timestamp clears the fence. The
+    /// wait is how far the request's own timestamp is from clearing it, so a
+    /// client whose clock runs slow is told to wait longer, not left to guess.
+    fn require_fresh(
+        &self,
+        id: EventId,
+        created_at: UnixTime,
+        now: UnixTime,
+    ) -> Result<(), ApiError> {
+        if created_at.as_secs() <= self.fence_secs {
+            return Err(ApiError::coded(
+                ErrorCode::RATE_LIMITED,
+                "the controller has only just started; sign the request again in a moment",
+            )
+            .with_retry_after(
+                self.fence_secs
+                    .saturating_add(1)
+                    .saturating_sub(created_at.as_secs()),
+            ));
+        }
         match self.admit(id, now) {
             Admit::Fresh => Ok(()),
             Admit::Replayed => Err(ApiError::unauthorized(
@@ -370,7 +423,8 @@ fn ensure_assigned_slot(
 /// returns a single-use attach ticket.
 fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let verified = ctx.authenticate(now)?;
-    app.attach_replays.require_fresh(verified.event_id(), now)?;
+    app.attach_replays
+        .require_fresh(verified.event_id(), verified.created_at(), now)?;
     let signer = verified.signer();
     let (generation, _) = {
         let core = app.core();
@@ -379,7 +433,7 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
     let request: AttachRequest = parse_body(ctx)?;
     if !is_valid_session_name(&request.session) {
         return Err(ApiError::bad_request(
-            "session name must be 1..=32 ASCII letters, digits, '-' or '_'",
+            "session name must be 1..=32 characters: lowercase letters, digits, '-' or '_', starting with a lowercase letter or digit",
         ));
     }
     let (cols, rows) = clamp_term_size(request.cols, request.rows);
@@ -524,7 +578,8 @@ async fn stream_handshake(
 ) -> Result<Response, ApiError> {
     let now = app.clock.now();
     let verified = ctx.authenticate(now)?;
-    app.attach_replays.require_fresh(verified.event_id(), now)?;
+    app.attach_replays
+        .require_fresh(verified.event_id(), verified.created_at(), now)?;
     let signer = verified.signer();
 
     let upgrade = single_header_str(request.headers(), &header::UPGRADE)?.unwrap_or_default();
@@ -766,6 +821,32 @@ async fn write_client(client: &mut Client, bytes: &[u8], ends: &mut Ends) -> boo
     }
 }
 
+/// Writes one PTY frame to the runner within [`RUNNER_WRITE_TIMEOUT`], and
+/// gives it up at once when the bridge is ended from outside, so that a
+/// runner whose PTY takes no input cannot hold a revocation or a shutdown
+/// behind a pending write. A write that did not finish may have sent part of
+/// a frame: the caller then drops the runner socket without a further frame.
+async fn write_runner(runner: &mut UnixStream, tag: u8, payload: &[u8], ends: &mut Ends) -> bool {
+    tokio::select! {
+        biased;
+        () = ends.ended() => false,
+        written = tokio::time::timeout(RUNNER_WRITE_TIMEOUT, write_pty_frame(runner, tag, payload)) => {
+            matches!(written, Ok(Ok(())))
+        }
+    }
+}
+
+/// Best-effort EOF to the runner, within [`RUNNER_EOF_TIMEOUT`]. Only after
+/// a frame boundary: a runner socket whose last write did not finish is
+/// dropped instead.
+async fn send_eof(runner: &mut UnixStream) {
+    let _ = tokio::time::timeout(
+        RUNNER_EOF_TIMEOUT,
+        write_pty_frame(runner, pty_frame::EOF, &[]),
+    )
+    .await;
+}
+
 /// Best-effort WebSocket close to the client, within [`CLIENT_WRITE_TIMEOUT`].
 async fn close_client(client: &mut Client) {
     let close = ws::encode_frame(ws::Opcode::Close, &[], None);
@@ -784,7 +865,7 @@ async fn bridge_session(
     mut ends: Ends,
 ) {
     let Ok(Ok(upgraded)) = tokio::time::timeout(UPGRADE_TIMEOUT, on_upgrade).await else {
-        let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+        send_eof(&mut runner).await;
         return;
     };
     let mut client = TokioIo::new(upgraded);
@@ -794,7 +875,7 @@ async fn bridge_session(
 
     // Drain any initial PTY frames that arrived right behind the runner's 101.
     if drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await != Flow::Continue {
-        let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+        send_eof(&mut runner).await;
         return;
     }
 
@@ -802,25 +883,32 @@ async fn bridge_session(
         tokio::select! {
             biased;
             () = ends.ended() => {
-                let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
-                close_client(&mut client).await;
+                // Both are bounded and independent, so a runner that will not
+                // take the EOF does not delay closing the client.
+                tokio::join!(send_eof(&mut runner), close_client(&mut client));
                 break;
             }
             read = client.read(&mut client_tmp) => {
                 match read {
                     Ok(0) | Err(_) => {
-                        let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                        send_eof(&mut runner).await;
                         break;
                     }
                     Ok(n) => {
                         if ws_buf.len().saturating_add(n) > MAX_WS_BUF {
-                            let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                            send_eof(&mut runner).await;
                             break;
                         }
                         ws_buf.extend_from_slice(&client_tmp[..n]);
-                        if drain_client_frames(&mut ws_buf, &mut client, &mut runner, &mut ends).await != Flow::Continue {
-                            let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
-                            break;
+                        match drain_client_frames(&mut ws_buf, &mut client, &mut runner, &mut ends).await {
+                            Flow::Continue => {}
+                            Flow::Close => {
+                                send_eof(&mut runner).await;
+                                break;
+                            }
+                            // A write to the runner did not finish: its
+                            // framing is broken, so the socket is dropped.
+                            Flow::Abandon => break,
                         }
                     }
                 }
@@ -838,7 +926,7 @@ async fn bridge_session(
                         }
                         runner_buf.extend_from_slice(&runner_tmp[..n]);
                         if drain_runner_frames(&mut runner_buf, &mut client, &mut ends).await != Flow::Continue {
-                            let _ = write_pty_frame(&mut runner, pty_frame::EOF, &[]).await;
+                            send_eof(&mut runner).await;
                             break;
                         }
                     }
@@ -852,6 +940,9 @@ async fn bridge_session(
 enum Flow {
     Continue,
     Close,
+    /// Close, and send the runner nothing more: a write to it did not
+    /// finish, so another frame would follow a partial one.
+    Abandon,
 }
 
 async fn drain_client_frames(
@@ -867,11 +958,8 @@ async fn drain_client_frames(
                 match frame.opcode {
                     ws::Opcode::Binary => {
                         for chunk in frame.payload.chunks(pty_frame::MAX_LEN) {
-                            if write_pty_frame(runner, pty_frame::DATA, chunk)
-                                .await
-                                .is_err()
-                            {
-                                return Flow::Close;
+                            if !write_runner(runner, pty_frame::DATA, chunk, ends).await {
+                                return Flow::Abandon;
                             }
                         }
                     }
@@ -883,11 +971,8 @@ async fn drain_client_frames(
                             let mut body = [0u8; 4];
                             body[0..2].copy_from_slice(&cols.to_be_bytes());
                             body[2..4].copy_from_slice(&rows.to_be_bytes());
-                            if write_pty_frame(runner, pty_frame::RESIZE, &body)
-                                .await
-                                .is_err()
-                            {
-                                return Flow::Close;
+                            if !write_runner(runner, pty_frame::RESIZE, &body, ends).await {
+                                return Flow::Abandon;
                             }
                         }
                     }
@@ -899,7 +984,7 @@ async fn drain_client_frames(
                     }
                     ws::Opcode::Pong => {}
                     ws::Opcode::Close => {
-                        let _ = write_pty_frame(runner, pty_frame::EOF, &[]).await;
+                        send_eof(runner).await;
                         close_client(client).await;
                         return Flow::Close;
                     }
@@ -908,7 +993,7 @@ async fn drain_client_frames(
             }
             Ok(None) => return Flow::Continue,
             Err(_) => {
-                let _ = write_pty_frame(runner, pty_frame::EOF, &[]).await;
+                send_eof(runner).await;
                 return Flow::Close;
             }
         }
@@ -960,7 +1045,11 @@ async fn drain_runner_frames(
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
-    use stratum_node_core::{DidNostr, ErrorCode, EventId, NostrSecretKey, UnixTime};
+    use axum::http::{header, HeaderValue};
+    use axum::response::IntoResponse;
+    use stratum_node_core::{
+        DidNostr, ErrorCode, EventId, NostrSecretKey, RequestPolicy, UnixTime,
+    };
 
     use super::ApiError;
 
@@ -1147,10 +1236,67 @@ mod tests {
             assert_eq!(set.admit(event(n), now), Admit::Fresh);
         }
         let err = set
-            .require_fresh(event(u32::MAX), now)
+            .require_fresh(event(u32::MAX), now, now)
             .expect_err("full set refuses");
         assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(set.admit(event(0), now), Admit::Replayed);
+    }
+
+    #[test]
+    fn a_restart_fence_refuses_everything_the_lost_replay_set_could_have_held() {
+        let skew = RequestPolicy::DEFAULT_MAX_CLOCK_SKEW.as_secs();
+        let start = 10_000;
+        let set = ReplaySet::started_at(UnixTime::from_secs(start));
+        // A request used just before the restart, signed at the furthest
+        // the verifier then allowed: `start + skew`.
+        let captured = UnixTime::from_secs(start + skew);
+        let at = UnixTime::from_secs(start + 5);
+        let err = set
+            .require_fresh(event(1), captured, at)
+            .expect_err("a request signed at the fence is refused");
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        let response = err.into_response();
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(HeaderValue::as_bytes),
+            Some(b"1".as_slice()),
+            "signed at the fence: one more second of the client's own clock"
+        );
+        // A client whose clock runs 30 s slow is told to wait that much
+        // longer, whatever the controller's clock says.
+        let slow = UnixTime::from_secs(start + 20);
+        let err = set
+            .require_fresh(event(3), slow, at)
+            .expect_err("a slow client's request is inside the fence");
+        assert_eq!(
+            err.into_response()
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(HeaderValue::as_bytes),
+            Some(format!("{}", skew + 1 - 20).as_bytes()),
+        );
+        // Refused requests take no slot, and one second later is accepted.
+        assert!(set.inner.lock().expect("lock").is_empty());
+        let later = UnixTime::from_secs(start + skew + 1);
+        set.require_fresh(event(2), later, later)
+            .expect("signed past the fence");
+        // The same ID again is a replay, as before.
+        assert_eq!(set.admit(event(2), later), Admit::Replayed);
+    }
+
+    #[test]
+    fn the_restart_fence_lapses_once_the_verifier_would_refuse_anyway() {
+        let skew = RequestPolicy::DEFAULT_MAX_CLOCK_SKEW.as_secs();
+        let start = 10_000;
+        let set = ReplaySet::started_at(UnixTime::from_secs(start));
+        // From `start + 2 * skew + 1` on, any created_at within `skew` of now
+        // is already past the fence.
+        let now = start + 2 * skew + 1;
+        let oldest_accepted = UnixTime::from_secs(now - skew);
+        set.require_fresh(event(1), oldest_accepted, UnixTime::from_secs(now))
+            .expect("past the fence");
     }
 
     /// A table full of other members' tickets refuses a new member with the

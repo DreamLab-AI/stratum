@@ -129,6 +129,11 @@ impl Mutation {
         self
     }
 
+    /// The member the mutation names in its route path, if any.
+    pub(crate) fn member(&self) -> Option<DidNostr> {
+        self.member
+    }
+
     /// Returns the verified event ID.
     pub fn event_id(&self) -> EventId {
         self.event_id
@@ -343,6 +348,55 @@ pub(crate) fn check(
         }
         None => Ok(ReplayCheck::Fresh),
     }
+}
+
+/// Whether the object a request names holds work of the kind the operation
+/// would do now (a wipe still to run), for [`check_pending`] and
+/// [`peek_pending`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// It does not: a finished operation found by ID is a retry.
+    None,
+    /// It does: a finished operation found by ID is another one's.
+    Waiting,
+}
+
+/// As [`check`], for a request that has work to do now: `work` says the
+/// object it names (a slot) holds work of the kind the operation would do
+/// (a wipe still to run). The request's own event ID still gets its stored
+/// answer, but a finished operation found only by operation ID cannot be
+/// this request's retry, because the work it finished is not the work now
+/// waiting (a later membership generation reused the ID): that is a
+/// conflict, so the stored answer is not returned in place of the work.
+pub(crate) fn check_pending(
+    conn: &Connection,
+    mutation: &Mutation,
+    action: &str,
+    work: Work,
+) -> Result<ReplayCheck, ReplayCheckError> {
+    if work == Work::Waiting && stored_response(conn, mutation.event_id)?.is_none() {
+        if lookup_operation(conn, mutation, action)?.is_some() {
+            return Err(ReplayCheckError::Conflict);
+        }
+        return Ok(ReplayCheck::Fresh);
+    }
+    check(conn, mutation, action)
+}
+
+/// As [`peek`], with the `work` rule of [`check_pending`].
+pub(crate) fn peek_pending(
+    conn: &Connection,
+    mutation: &Mutation,
+    action: &str,
+    work: Work,
+) -> Result<Option<StoredResponse>, ReplayCheckError> {
+    if work == Work::Waiting && stored_response(conn, mutation.event_id)?.is_none() {
+        if lookup_operation(conn, mutation, action)?.is_some() {
+            return Err(ReplayCheckError::Conflict);
+        }
+        return Ok(None);
+    }
+    peek(conn, mutation, action)
 }
 
 /// Looks the request up by event ID, then by operation ID, as [`check`]

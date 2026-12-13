@@ -677,7 +677,7 @@ impl Session {
     pub fn attach(&self, target: &GateTarget, options: &AttachOptions) -> Result<u8, CliError> {
         if !is_valid_session_name(&options.session) {
             return Err(CliError::Usage(
-                "session name must be 1..=32 ASCII letters, digits, '-' or '_'".to_owned(),
+                "session name must be 1..=32 characters: lowercase letters, digits, '-' or '_', starting with a lowercase letter or digit".to_owned(),
             ));
         }
         let key = self.key()?;

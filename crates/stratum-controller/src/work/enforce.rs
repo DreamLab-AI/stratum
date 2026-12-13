@@ -198,13 +198,22 @@ pub(crate) async fn run(app: App) {
         return;
     }
     let worker = Worker::new(app.clone(), &runner);
-    let mut queue = worker.full_pass().await;
+    let mut queue = Vec::new();
+    // Whether a full scan of the store is still owed: true at start, set by
+    // an overflow, cleared only by a scan that read the whole store. A failed
+    // scan leaves it set and the loop retries it with backoff, whether or not
+    // any work is queued, so the work it would have found is not lost.
+    let mut scan_owed = true;
     let mut backoff: Option<Duration> = None;
     loop {
         let taken = app.work().enforce.take();
-        if taken.overflowed {
-            for work in worker.full_pass().await {
-                enqueue(&mut queue, work);
+        scan_owed |= taken.overflowed;
+        if scan_owed {
+            if let Some(found) = worker.full_pass().await {
+                for work in found {
+                    enqueue(&mut queue, work);
+                }
+                scan_owed = false;
             }
         }
         for cause in &taken.causes {
@@ -217,7 +226,7 @@ pub(crate) async fn run(app: App) {
             retry = worker.round(round) => queue = retry,
             _ = shutdown.wait_for(|stopping| *stopping) => break,
         }
-        let pending = !queue.is_empty();
+        let pending = !queue.is_empty() || scan_owed;
         backoff = pending.then(|| next_retry_delay(backoff));
         let wait = backoff.unwrap_or(RETRY_INTERVAL);
         tokio::select! {
@@ -317,8 +326,13 @@ impl Worker {
         (began, list)
     }
 
-    /// Every piece of work a start or an overflow implies.
-    async fn full_pass(&self) -> Vec<Work> {
+    /// Every piece of work a start or an overflow implies, or `None` when the
+    /// store could not be read: the caller keeps the scan owed and retries.
+    async fn full_pass(&self) -> Option<Vec<Work>> {
+        if self.state.take_scan_failure() {
+            tracing::warn!("enforcement full pass failed by injection; retrying");
+            return None;
+        }
         let read = self
             .read(|store, now| {
                 let mut work = Vec::new();
@@ -359,13 +373,10 @@ impl Worker {
             })
             .await;
         match read {
-            Ok(work) => work,
+            Ok(work) => Some(work),
             Err(err) => {
                 tracing::warn!(error = %err, "enforcement full pass could not read the store; retrying");
-                // An empty queue would wait for a wake; queue nothing and
-                // let the next overflow or cause retry. A store that cannot
-                // be read fails every request too.
-                Vec::new()
+                None
             }
         }
     }

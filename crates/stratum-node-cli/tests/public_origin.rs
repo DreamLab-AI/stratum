@@ -13,6 +13,7 @@ use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -913,6 +914,9 @@ struct Script {
     /// Terminal output sent in the same write as the upgrade answer.
     greeting: Vec<u8>,
     end: End,
+    /// How many attach requests are refused with 429 and `Retry-After: 1`
+    /// first, as a controller that has only just restarted refuses them.
+    fenced: Arc<AtomicU32>,
 }
 
 impl Default for Script {
@@ -921,6 +925,7 @@ impl Default for Script {
             ticket: TICKET.to_owned(),
             greeting: b"worker ready\r\n".to_vec(),
             end: End::Close,
+            fenced: Arc::default(),
         }
     }
 }
@@ -1103,6 +1108,18 @@ fn session_connection(
         return;
     }
     match (method, target) {
+        ("POST", "/api/v1/sessions/attach")
+            if script.fenced.load(Ordering::SeqCst) > 0
+                && script.fenced.fetch_sub(1, Ordering::SeqCst) > 0 =>
+        {
+            let reply = r#"{"error":{"code":"rate_limited","message":"the controller has only just started"}}"#;
+            let _ = write!(
+                socket,
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\
+                 Retry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
         ("POST", "/api/v1/sessions/attach") => {
             let reply = serde_json::json!({
                 "ticket": script.ticket,
@@ -1295,6 +1312,35 @@ fn a_ticket_that_is_not_64_lowercase_hex_digits_is_never_sent() {
             assert_eq!(log.connections, 1, "{ticket:?}: no second connection");
         }
     }
+}
+
+/// A controller that has only just restarted refuses a session request
+/// signed inside its restart fence with 429 and `Retry-After`; the client
+/// signs the attach afresh and goes on, with no action from the member.
+#[test]
+fn attach_is_signed_afresh_and_retried_when_the_controller_has_only_just_restarted() {
+    let fx = Fixture::new();
+    let script = Script {
+        fenced: Arc::new(AtomicU32::new(2)),
+        ..Script::default()
+    };
+    let (port, log) = sessions(LOOPBACK_ORIGIN, script);
+    let connect = format!("127.0.0.1:{port}");
+    let run = attach(&fx, &["--origin", LOOPBACK_ORIGIN, "--connect", &connect]);
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("echo: uname"), "stdout: {}", run.stdout);
+    let log = log.lock().expect("lock");
+    assert_eq!(log.problems, Vec::<String>::new());
+    assert_eq!(
+        log.verified,
+        [
+            "POST /api/v1/sessions/attach",
+            "POST /api/v1/sessions/attach",
+            "POST /api/v1/sessions/attach",
+            "GET /api/v1/sessions/stream"
+        ],
+        "two refusals, then a third signing that was accepted"
+    );
 }
 
 // ----- PO31: how the stream ends -----------------------------------------

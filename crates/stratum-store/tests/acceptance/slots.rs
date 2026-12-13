@@ -3694,18 +3694,34 @@ fn e3b_29_an_operation_id_finished_for_one_members_slot_is_a_conflict_for_the_ne
     );
 }
 
-/// Finding 7: a release whose operation ID already finished a wipe of this
-/// member's slot (the member admitted again under the same key and given the
-/// same slot) is a replay: the stored answer comes back and the slot does
-/// not move.
+/// Finding 7 (alpha.22 external review): an operation ID that finished a wipe
+/// of a member's slot in one membership generation is a conflict, not a
+/// replay, for a freshly signed request of the same member in a later
+/// generation that names the same slot, on `release-workspace` and on
+/// `wipe-workspace`: the later generation's data must not be left in place
+/// behind the old answer. The old exact event, and a retry once the member
+/// holds no slot to move, still get the stored answer.
 #[test]
-fn e3b_29_a_release_that_finished_for_this_members_slot_is_answered_from_the_store() {
+fn e3b_29_an_operation_id_finished_in_an_earlier_generation_is_a_conflict_for_the_same_member() {
     use WorkspaceEvidence::Absent;
     let mut node = Node::new(&["slot0"]);
     let a = node.assigned(20, 2, "slot0");
     node.remove(a, "a");
     node.release(a, "again", None).expect("release A");
-    node.wipe("slot0", WipeFrom::WipePending { owner: a }, "again");
+    // The wipe that finishes under "again", kept so its exact event can be
+    // sent again later.
+    let begin = node.admin_about("again", WipeFrom::WipePending { owner: a });
+    node.world
+        .store
+        .begin_wipe(&begin, "slot0", WipeFrom::WipePending { owner: a })
+        .expect("begin wipe");
+    let finish = node.admin_about("again", WipeFrom::WipePending { owner: a });
+    fresh(
+        node.world
+            .store
+            .finish_wipe(&finish, "slot0", 7, ok)
+            .expect("finish wipe"),
+    );
     let invited = node.issue(a, Absent).expect("issue once wiped");
     node.redeem_with(a, invited, PodData::Absent, Absent)
         .expect("admitted again");
@@ -3722,14 +3738,75 @@ fn e3b_29_a_release_that_finished_for_this_members_slot_is_answered_from_the_sto
         .confirm_member(&confirm, &admission, ok)
         .expect("confirmed");
     assert_eq!(node.state(a), MemberState::Active, "admitted again");
+
+    // Generation 1's retry, once the member is back and active: the release
+    // refuses (nothing to move), and the route then asks the wipe, whose slot
+    // is free: the stored answer is returned.
+    let retry = node.admin("again").within_member(a);
+    assert_eq!(
+        node.world.store.release_workspace(&retry, a, None),
+        Err(SlotError::MemberNotDeparted),
+        "an active member has nothing to release"
+    );
+    assert!(
+        matches!(
+            node.world
+                .store
+                .begin_wipe(&retry, "slot0", WipeFrom::WipePending { owner: a }),
+            Ok(WipeStart::Replayed(_))
+        ),
+        "a finished operation is answered while no wipe waits on the slot"
+    );
+
     let a = node.assigned(20, 5, "slot0");
     assert_eq!(node.generation(a), 2, "admitted again");
     node.remove(a, "a2");
     let before = node.snapshot();
-    let retry = node.admin("again").within_member(a);
-    let Ok(Released::Replayed(_)) = node.world.store.release_workspace(&retry, a, None) else {
-        panic!("the finished operation is answered, not run again");
-    };
-    node.unchanged(&before, "a release replayed from the store");
+    let reuse = node.admin("again").within_member(a);
+    assert_eq!(
+        node.world.store.release_workspace(&reuse, a, None),
+        Err(SlotError::OperationConflict(
+            stratum_store::OperationConflictError
+        )),
+        "release: the ID finished generation 1's wipe"
+    );
+    node.unchanged(
+        &before,
+        "a release under an earlier generation's operation ID",
+    );
     assert_eq!(node.slot("slot0").state(), SlotState::Assigned, "not moved");
+
+    // Under a new ID the release goes through, and the old ID is a conflict
+    // for the wipe as well: generation 2's data is not left behind.
+    node.release(a, "release-a2", None)
+        .expect("release A, new ID");
+    let before = node.snapshot();
+    let wipe = node.admin("again").within_member(a);
+    assert_eq!(
+        node.world
+            .store
+            .begin_wipe(&wipe, "slot0", WipeFrom::WipePending { owner: a }),
+        Err(SlotError::OperationConflict(
+            stratum_store::OperationConflictError
+        )),
+        "wipe-workspace: the ID finished generation 1's wipe"
+    );
+    node.unchanged(&before, "a wipe under an earlier generation's operation ID");
+    assert_eq!(
+        node.slot("slot0").state(),
+        SlotState::WipePending,
+        "generation 2's data still waits for its wipe"
+    );
+
+    // The exact event that finished generation 1's wipe still gets its
+    // stored answer, whatever the slot holds now.
+    assert!(
+        matches!(
+            node.world
+                .store
+                .begin_wipe(&finish, "slot0", WipeFrom::WipePending { owner: a }),
+            Ok(WipeStart::Replayed(_))
+        ),
+        "the old exact event is answered from the store"
+    );
 }

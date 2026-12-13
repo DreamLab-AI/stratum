@@ -248,6 +248,7 @@ pub struct ServeOptions {
     measure_interval: Duration,
     signer_retry_base: Duration,
     app_key_fault: Option<AppKeyFault>,
+    enforce_scan_failures: u32,
     federation_ca_file: Option<PathBuf>,
     memory_grant_dir: Option<PathBuf>,
     memory_read_timeout: Duration,
@@ -279,6 +280,7 @@ impl ServeOptions {
             measure_interval: MEASURE_INTERVAL,
             signer_retry_base: SIGNER_RETRY_BASE,
             app_key_fault: None,
+            enforce_scan_failures: 0,
             federation_ca_file: None,
             memory_grant_dir: None,
             memory_read_timeout: crate::memory::MEMORY_READ_TIMEOUT,
@@ -356,6 +358,16 @@ impl ServeOptions {
     #[must_use]
     pub fn with_app_key_fault(mut self, fault: AppKeyFault) -> Self {
         self.app_key_fault = Some(fault);
+        self
+    }
+
+    /// Makes the enforcement worker's first `count` full scans of the store
+    /// fail as a store read error would. For the retry test of the lost
+    /// rescan only.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_enforce_scan_failures(mut self, count: u32) -> Self {
+        self.enforce_scan_failures = count;
         self
     }
 
@@ -1013,6 +1025,9 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     })
     .await
     .map_err(|_| BootError::Interrupted)??;
+    // Read after the state directory's lock is held: a controller still
+    // draining under the lock cannot accept a session request after this.
+    let started = options.clock.now();
     let pod_setup = setup_pods(&options, &booted).await?;
     let max_body =
         usize::try_from(booted.runtime.running.config().max_body_bytes()).unwrap_or(usize::MAX);
@@ -1063,10 +1078,10 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         host_addresses: options.host_addresses.clone(),
         work: WorkHandles::default(),
         work_state: Arc::default(),
-        enforce_state: Arc::default(),
+        enforce_state: Arc::new(EnforceState::failing_scans(options.enforce_scan_failures)),
         slot_state: SlotShared::default(),
         attach_tickets: crate::api::sessions::TicketStore::default(),
-        attach_replays: crate::api::sessions::ReplaySet::default(),
+        attach_replays: crate::api::sessions::ReplaySet::started_at(started),
         federation_rejections: crate::memory::tally::SenderTally::default(),
         session_revocations: broadcast::channel(64).0,
         federation_tls,

@@ -255,6 +255,38 @@ fn sessions_a_replayed_attach_or_stream_request_is_refused_and_costs_no_ticket()
     );
 }
 
+/// Finding 1 of the alpha.22 external review: the replay set is memory only,
+/// so a restart fences every session request signed no later than the start
+/// plus the verifier's clock skew (60 s). A request signed inside the fence is
+/// refused with 429 and a `Retry-After` on both routes; the same member
+/// signing afresh one second past the fence is admitted.
+#[test]
+fn sessions_a_request_signed_inside_the_restart_fence_is_refused_with_retry_after() {
+    let work = attachable();
+    let node = &work.node;
+    let key = tenant_a();
+    let fence = crate::common::T0 + 60;
+
+    node.clock.set(fence);
+    let mut attach = send(node, &attach_request(node, &key, "main"));
+    assert_eq!(attach.status, 429, "attach at the fence: {}", attach.head);
+    assert_eq!(error_code(&mut attach), "rate_limited");
+    assert!(
+        attach
+            .head
+            .to_ascii_lowercase()
+            .contains("retry-after: 1\r\n"),
+        "a Retry-After of the one second left: {}",
+        attach.head
+    );
+    let stream = send(node, &stream_request(node, &key, &"ab".repeat(32)));
+    assert_eq!(stream.status, 429, "stream at the fence: {}", stream.head);
+
+    node.clock.set(fence + 1);
+    let accepted = send(node, &attach_request(node, &key, "main"));
+    assert_eq!(accepted.status, 200, "signed afresh: {}", accepted.head);
+}
+
 /// Finding 14: one member's attaches leave at most four live tickets, the
 /// oldest evicted, and another member is unaffected.
 #[test]
@@ -358,4 +390,72 @@ fn sessions_a_revocation_is_not_held_behind_a_client_that_does_not_read() {
         "the revocation reached the bridge while its write was blocked"
     );
     drop(open);
+}
+
+/// Starts a thread that writes masked WebSocket binary frames to `stream`
+/// until the write fails, as a terminal pasting without end would. The
+/// controller stops reading once its write to the runner blocks, so the
+/// thread blocks too, and ends when the controller drops the connection.
+fn type_without_end(stream: &UnixStream) -> std::thread::JoinHandle<()> {
+    let mut writer = stream.try_clone().expect("clone the stream");
+    std::thread::spawn(move || {
+        let frame = stratum_node_core::ws::encode_frame(
+            stratum_node_core::ws::Opcode::Binary,
+            &[b'x'; 16 * 1024],
+            Some([1, 2, 3, 4]),
+        );
+        while writer.write_all(&frame).is_ok() {}
+    })
+}
+
+/// Finding 9 (alpha.22 external review): a runner whose PTY takes no input
+/// leaves the controller's write to it pending. A suspension cancels that
+/// write at once, and the client is closed promptly although the closing EOF
+/// can never be delivered (the runner does not read).
+#[test]
+fn sessions_a_revocation_cancels_a_blocked_write_to_the_runner_and_closes_the_client() {
+    let work = attachable();
+    let node = &work.node;
+    work.runner.stall_pty_input();
+    let token = ticket(node, &tenant_a(), "main");
+    let mut open = send(node, &stream_request(node, &tenant_a(), &token));
+    assert_eq!(open.status, 101, "{}", open.head);
+    let typing = type_without_end(&open.stream);
+    // Long enough for the socket to the runner to fill and the write to block.
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let r = member_action(node, &tenant_a(), "suspend");
+    assert_eq!(r.status, 200, "suspend: {}", r.text());
+    assert!(
+        closes_within(&mut open, Duration::from_secs(6)),
+        "the revocation reached the bridge while its write to the runner was blocked"
+    );
+    typing
+        .join()
+        .expect("the typing thread ends with the connection");
+}
+
+/// Finding 9: with no revocation at all, a runner that takes no input does
+/// not hold the stream for ever: the blocked write times out after 10 s and
+/// the client is closed.
+#[test]
+fn sessions_a_runner_that_takes_no_input_ends_the_stream_when_the_write_times_out() {
+    let work = attachable();
+    let node = &work.node;
+    work.runner.stall_pty_input();
+    let token = ticket(node, &tenant_a(), "main");
+    let mut open = send(node, &stream_request(node, &tenant_a(), &token));
+    assert_eq!(open.status, 101, "{}", open.head);
+    let typing = type_without_end(&open.stream);
+    assert!(
+        !closes_within(&mut open, Duration::from_secs(5)),
+        "the bridge waits for the runner before its write times out"
+    );
+    assert!(
+        closes_within(&mut open, Duration::from_secs(20)),
+        "the blocked write to the runner timed out and the stream ended"
+    );
+    typing
+        .join()
+        .expect("the typing thread ends with the connection");
 }

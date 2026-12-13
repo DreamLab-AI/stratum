@@ -299,6 +299,10 @@ pub(crate) const BUSY_RETRIES: u32 = 3;
 /// sent again with a fresh signature and nonce (E3b.11a).
 pub(crate) const RATE_LIMIT_RETRIES: u32 = 5;
 
+/// The attach route, whose 429 with `Retry-After` (a controller that has only
+/// just restarted) is retried, signed afresh, like a pod write.
+const ATTACH_RETRY_PATH: &str = "/api/v1/sessions/attach";
+
 /// The longest wait honoured from a `Retry-After`.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
@@ -427,7 +431,10 @@ impl GateClient {
         hold: &mut (u32, Duration),
     ) -> Result<Option<Duration>, CliError> {
         let (head, body) = answer;
-        if key.is_some() && head.status == 429 && request.path.starts_with("/pods/") {
+        if key.is_some()
+            && head.status == 429
+            && (request.path.starts_with("/pods/") || request.path == ATTACH_RETRY_PATH)
+        {
             if *rate_attempt >= RATE_LIMIT_RETRIES {
                 return Ok(None);
             }
