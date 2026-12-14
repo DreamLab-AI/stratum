@@ -1,0 +1,5 @@
+exit: 0
+--- stdout ---
+capacity: 0 of 8 used
+--- stderr ---
+

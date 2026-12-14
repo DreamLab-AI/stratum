@@ -1,0 +1,5 @@
+exit: 64
+--- stdout ---
+--- stderr ---
+error: this command needs the operator key: pass --key-file or set STRATUM_KEY_FILE
+

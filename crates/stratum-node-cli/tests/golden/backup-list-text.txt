@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+backup-1700000000-deadbeef  created=1700000000  format=3  checkpoint=7:abababababababababababababababababababababababababababababababab  size=12345 bytes  manifest=verifies
+backup-1600000000-cafe\u{1b}[1mbabe  created=1600000000  format=unknown  checkpoint=unknown  size=unreadable  manifest=DOES NOT VERIFY
+--- stderr ---
+

@@ -1,0 +1,22 @@
+exit: 0
+--- stdout ---
+{
+  "invitations": [
+    {
+      "expires_at": 1700086400,
+      "invitation": "0102030405060708090a0b0c0d0e0f10",
+      "issued_at": 1700000000,
+      "state": "issued",
+      "subject": "did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+    },
+    {
+      "expires_at": 2,
+      "invitation": "1102030405060708090a0b0c0d0e0f10",
+      "issued_at": 1,
+      "state": "us\u001b[0med",
+      "subject": "did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+    }
+  ]
+}
+--- stderr ---
+

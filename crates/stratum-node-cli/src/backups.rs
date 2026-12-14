@@ -1,14 +1,15 @@
 //! `stratum backup list` and `stratum backup delete` (Step 5, slice 5a):
 //! the administrator's view of the backups the node holds.
 
-use stratum_node_core::{BackupList, DeleteBackupRequest, DeleteBackupResponse};
+use stratum_node_core::{DeleteBackupRequest, DeleteBackupResponse};
 
 use crate::error::CliError;
 use crate::exit;
 use crate::output::sanitize;
+use crate::questions::backup_delete_question;
 use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
+use crate::views::backup_list_lines;
 
-const BACKUPS: &str = "/api/v1/backups";
 const DELETE: &str = "/api/v1/backups/delete";
 
 impl Session {
@@ -21,36 +22,8 @@ impl Session {
     /// Returns [`CliError`] if the node is unreachable, the key is missing,
     /// or the node refuses the request.
     pub fn backup_list(&self) -> Result<u8, CliError> {
-        let key = self.key()?;
-        let client = self.client()?;
-        let (list, raw): (BackupList, serde_json::Value) =
-            client.get(BACKUPS, Some(&key))?.into_json()?;
-        self.output().json(&raw)?;
-        if list.backups.is_empty() {
-            self.output().line("no backups held")?;
-        }
-        for backup in &list.backups {
-            self.output().line(&format!(
-                "{}  created={}  format={}  checkpoint={}  size={}  manifest={}",
-                sanitize(&backup.name),
-                backup.created_at.as_secs(),
-                backup
-                    .format_version
-                    .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
-                backup
-                    .audit_checkpoint
-                    .as_deref()
-                    .map_or_else(|| "unknown".to_owned(), sanitize),
-                backup
-                    .size_bytes
-                    .map_or_else(|| "unreadable".to_owned(), |n| format!("{n} bytes")),
-                if backup.manifest_verifies {
-                    "verifies"
-                } else {
-                    "DOES NOT VERIFY"
-                },
-            ))?;
-        }
+        let view = self.backup_list_view()?;
+        self.emit(&view.raw, &backup_list_lines(&view.value))?;
         Ok(exit::OK)
     }
 
@@ -74,11 +47,7 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
-        let question = format!(
-            "delete backup {} on node {}? This is permanent: keep a copy off the node first.",
-            sanitize(name),
-            ready.node_did
-        );
+        let question = backup_delete_question(name, &ready.node_did);
         if !self.confirmed(&question, confirmation)? {
             return Err(CliError::NotConfirmed);
         }

@@ -1,0 +1,5 @@
+exit: 5
+--- stdout ---
+--- stderr ---
+error: unexpected response from the node: readyz answered HTTP 200 with status "booting"
+

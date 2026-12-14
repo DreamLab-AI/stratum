@@ -166,8 +166,8 @@ Open. Each row gives the recommendation the design makes.
 
 | # | Expectation | Checked by |
 |---|---|---|
-| TU6 | Every view and operation in the TUI calls the same library function as the matching CLI command. The confirmation text comes from that function, so both show the same words | tests (cli): a list mapping each TUI action to its library function, checked for completeness |
-| TU7 | After the library split, the output of every existing CLI command, in text and in JSON, is byte-identical to before for the same node responses | tests (cli): the existing suite, unchanged |
+| TU6 | Every view and operation in the TUI calls the same library function as the matching CLI command. The confirmation text comes from that function, so both show the same words | tests (cli): a list mapping each TUI action to its library function, checked for completeness (G1: `tui_map` unit tests in `stratum-node-cli`: `tu6_every_view_calls_its_data_function_and_passes_its_line_builder_to_emit`, `tu6_every_confirmation_text_is_made_inside_its_operation`, `tu6_the_notices_an_operation_prints_come_from_the_shared_functions`, `tu6_every_entry_names_a_command_that_exists`, `tu6_the_operations_are_the_contracts_in_both_directions`. Covered: the eight read-only views; the confirmation text of every operation that asks one; the waiver, grants and quarantine notices; and, in both directions, the operations TU40 and TU41 list against the map (the two rows are held to a literal sentence). Not covered: the execution of an operation is still inside its CLI command and is not yet a function a TUI can call; the test checks by source text that a command calls the shared function, not by running a TUI) |
+| TU7 | After the library split, the output of every existing CLI command, in text and in JSON, is byte-identical to before for the same node responses | tests (cli): the existing suite, unchanged (G1: the whole existing suite, unchanged, plus `render_golden` for the eight read-only views in text and JSON, with outputs recorded before the split. Covered: status in each state, members, member show, invitations, backups, peers, workspace slots, audit checkpoint. Also covered: a 401, a server error, a garbled body, a contract failure, a missing key and hostile text in `member show`, recorded before the split. Not covered by an exact-bytes test: the operations; they are covered only by the existing `contains` assertions, and only their confirmation text moved) |
 
 ### Connection and custody
 
@@ -202,7 +202,7 @@ Open. Each row gives the recommendation the design makes.
 
 | # | Expectation | Checked by |
 |---|---|---|
-| TU40 | Resume, repair, invitation create and revoke, backup make and workspace reinstate ask yes or no | tests (cli) |
+| TU40 | Resume, repair, invitation create and revoke, backup make and workspace reinstate ask yes or no in the TUI. The CLI asks a plain yes or no for resume, repair and workspace reinstate, and nothing for invitation create, invitation revoke and backup make; whether the CLI should ask for those three too is a decision for G6, not changed in G1 | tests (cli) |
 | TU41 | Suspend, archive, remove, the remove waiver, backup delete, the restore-hold release, peer withdrawal and workspace wipe or release need the operator to type the target's name or the last 8 characters of its DID. Anything else cancels, and nothing is sent | tests (cli): a wrong entry sends no request |
 | TU42 | Before sending, each operation shows its operation ID and the same warnings as the CLI. After a lost answer, retrying in the TUI reuses that ID and shows the stored answer | e2e |
 | TU43 | Refusals from the node (conflict, not held, in use, no capacity) are shown with the CLI's message for the same exit code. The view is refreshed, and no operation is retried on its own | tests (cli) |

@@ -3,16 +3,20 @@
 
 use stratum_node_core::{
     AddPeerRequest, DidNostr, FederationDirection, FederationMessageList, FederationPeerView,
-    OutboxMessageView, PeerList, ReleaseHoldRequest, ReleaseHoldResponse,
-    SendFederationMessageRequest, WithdrawPeerRequest,
+    OutboxMessageView, ReleaseHoldRequest, ReleaseHoldResponse, SendFederationMessageRequest,
+    WithdrawPeerRequest,
 };
 
 use crate::error::CliError;
 use crate::exit;
 use crate::output::sanitize;
+use crate::questions::{
+    add_peer_question, release_hold_question, send_question, withdraw_peer_question,
+};
 use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
+use crate::views::peer_list_lines;
 
-const PEERS: &str = "/api/v1/federation/peers";
+pub(crate) const PEERS: &str = "/api/v1/federation/peers";
 const MESSAGES: &str = "/api/v1/federation/messages";
 const RELEASE: &str = "/api/v1/restore/release";
 
@@ -63,12 +67,7 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
-        let question = format!(
-            "trust federation peer {} via {} ({})?",
-            options.peer,
-            sanitize(&options.relay_url),
-            options.directions.as_str()
-        );
+        let question = add_peer_question(&options.peer, &options.relay_url, options.directions);
         if !self.confirmed(&question, options.confirmation)? {
             return Err(CliError::NotConfirmed);
         }
@@ -100,33 +99,8 @@ impl Session {
     /// Returns [`CliError`] if the node is unreachable, the key is missing, or
     /// the request is refused.
     pub fn federation_peer_list(&self) -> Result<u8, CliError> {
-        let key = self.key()?;
-        let client = self.client()?;
-        let (list, raw): (PeerList, serde_json::Value) =
-            client.get(PEERS, Some(&key))?.into_json()?;
-        self.output().json(&raw)?;
-        self.output().line(&format!(
-            "federation egress: {}",
-            if list.egress_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        ))?;
-        if list.peers.is_empty() {
-            self.output().line("no federation peers configured")?;
-            return Ok(exit::OK);
-        }
-        for peer in &list.peers {
-            self.output().line(&format!(
-                "{}  {}  {}  {}  kinds={:?}",
-                peer.peer,
-                peer.state.as_str(),
-                peer.directions.as_str(),
-                sanitize(&peer.relay_url),
-                peer.allowed_kinds
-            ))?;
-        }
+        let view = self.peer_list_view()?;
+        self.emit(&view.raw, &peer_list_lines(&view.value))?;
         Ok(exit::OK)
     }
 
@@ -147,7 +121,7 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
-        let question = format!("withdraw trust from federation peer {peer}?");
+        let question = withdraw_peer_question(&peer);
         if !self.confirmed(&question, confirmation)? {
             return Err(CliError::NotConfirmed);
         }
@@ -183,10 +157,7 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
-        let question = format!(
-            "release the restore hold on node {}? Only once the original node is gone.",
-            ready.node_did
-        );
+        let question = release_hold_question(&ready.node_did);
         if !self.confirmed(&question, confirmation)? {
             return Err(CliError::NotConfirmed);
         }
@@ -216,10 +187,7 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
-        let question = format!(
-            "send kind {} federation message to {}?",
-            options.kind, options.peer
-        );
+        let question = send_question(options.kind, &options.peer);
         if !self.confirmed(&question, options.confirmation)? {
             return Err(CliError::NotConfirmed);
         }

@@ -1,0 +1,10 @@
+exit: 0
+--- stdout ---
+capacity: 2 of 8 used
+did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa  suspended  https://stratum.test/\u{1b}]8;;x\u{7}pods/
+    operation op-4f355bdc, reserved 1700000000, activated 1700000020
+    last error: pod\u{1b}[2Jserver said no\u{202e}
+did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa  reserved  https://stratum.test/pods/4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa/
+    operation op-4f355bdc, reserved 1700000000, activated never
+--- stderr ---
+

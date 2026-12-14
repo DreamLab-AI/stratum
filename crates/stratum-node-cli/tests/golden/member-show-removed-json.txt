@@ -1,0 +1,23 @@
+exit: 0
+--- stdout ---
+{
+  "activated_at": 1700000020,
+  "archive": null,
+  "cancelled_at": null,
+  "did": "did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+  "enforcement": null,
+  "generation": 2,
+  "measured_at": 1700000600,
+  "measurement_ms": 12,
+  "over_quota": true,
+  "pod_bytes": 4096,
+  "provisioned_at": 1700000010,
+  "purge_not_before": 1700900000,
+  "removed_at": 1700001000,
+  "reserved_at": 1700000000,
+  "state": "removed",
+  "suspended_at": 1700000900,
+  "suspension": 1
+}
+--- stderr ---
+

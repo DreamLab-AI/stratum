@@ -1,0 +1,8 @@
+exit: 0
+--- stdout ---
+{
+  "egress_enabled": false,
+  "peers": []
+}
+--- stderr ---
+

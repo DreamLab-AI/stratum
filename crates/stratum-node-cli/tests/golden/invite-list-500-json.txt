@@ -1,0 +1,5 @@
+exit: 20
+--- stdout ---
+--- stderr ---
+{"error":{"code":"internal","details":[],"hint":null,"message":"internal: boom\\u{1b}[31m"},"exit_code":20}
+

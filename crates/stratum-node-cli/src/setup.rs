@@ -320,12 +320,12 @@ impl Session {
 
 /// The revision an unconfigured node reports: none committed, so its text
 /// is the seed configuration.
-const SEED_REVISION: u64 = 0;
+pub(crate) const SEED_REVISION: u64 = 0;
 
 /// Derives the initial configuration locally: the seed text of
 /// `stratum-node-config` with `changes` applied, in the preview wire shape
 /// (and as JSON for `--json` output).
-fn derive_initial(changes: &[Change]) -> Result<(PreviewResponse, Json), CliError> {
+pub(crate) fn derive_initial(changes: &[Change]) -> Result<(PreviewResponse, Json), CliError> {
     let preview = stratum_node_config::preview(&schema().seed_text(), changes)
         .map_err(|err| CliError::Usage(format!("the initial configuration: {err}")))?;
     let mut value = serde_json::to_value(&preview)

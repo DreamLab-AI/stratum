@@ -60,7 +60,7 @@ pub(crate) struct Readyz {
 }
 
 /// One entry of a preview's structured change list.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ChangeEntry {
     pub(crate) path: String,
     pub(crate) apply_class: String,
@@ -70,7 +70,7 @@ pub(crate) struct ChangeEntry {
 }
 
 /// One validation error, in a preview or an `invalid` error body.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ValidationEntry {
     #[serde(default)]
     pub(crate) path: Option<String>,
@@ -78,7 +78,7 @@ pub(crate) struct ValidationEntry {
 }
 
 /// `POST /api/v1/config/preview` response.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct PreviewResponse {
     pub(crate) base_revision: u64,
     pub(crate) text: String,

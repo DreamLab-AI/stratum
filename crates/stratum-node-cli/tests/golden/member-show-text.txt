@@ -1,0 +1,20 @@
+exit: 0
+--- stdout ---
+member: did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa
+state: suspended
+generation: 2
+suspension: 1
+enforcement: enforced
+over quota: yes
+pod size: 4096 bytes, measured at 1700000600 (unix time) in 12 ms
+reserved at: 1700000000
+provisioned at: 1700000010
+activated at: 1700000020
+suspended at: 1700000900
+cancelled at: -
+removed at: -
+purge not before: -
+archive: -
+workspace: -
+--- stderr ---
+

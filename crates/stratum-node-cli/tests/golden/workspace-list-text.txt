@@ -1,0 +1,7 @@
+exit: 0
+--- stdout ---
+slot0  assigned  owner did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa  generation 3  usable 1000000 bytes  runner marker 4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa generation 3  problem -  wiping
+slot2  quarantined  owner -  generation -  usable -  quarantined: marker\u{1b}[0m_on_free_slot (marker then: 4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa generation 2)  runner marker -  problem not_mounted
+slot3  wipe_pending  owner did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa  generation 1  usable -  runner: not read since the node started  wipe begun
+--- stderr ---
+
