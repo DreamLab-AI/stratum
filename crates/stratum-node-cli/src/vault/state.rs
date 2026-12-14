@@ -27,6 +27,17 @@ const FILE: &str = "state.json";
 /// The most bytes read from a state file.
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Flushes a folder's entries to disk, so a rename in it survives a crash.
+///
+/// # Errors
+///
+/// [`CliError::Local`] when the folder cannot be opened or flushed.
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), CliError> {
+    File::open(dir)
+        .and_then(|handle| handle.sync_all())
+        .map_err(|err| CliError::Local(format!("flushing {} failed: {err}", dir.display())))
+}
+
 /// A file as last synced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Base {
@@ -53,8 +64,9 @@ pub(crate) struct State {
     pub(crate) manifest_etag: Option<String>,
     /// Every file as last synced.
     pub(crate) files: BTreeMap<String, Base>,
-    /// Paths whose pod copy a pull could not apply, and so a push leaves alone.
-    pub(crate) held: BTreeSet<String>,
+    /// Paths whose pod copy a pull could not apply, and so a push leaves
+    /// alone, each with the reason.
+    pub(crate) held: BTreeMap<String, String>,
     /// Blobs a push has still to delete (lower-case hex).
     pub(crate) pending_deletes: BTreeSet<String>,
     /// Blobs a push relied on as already in the pod (digest, a path that held
@@ -75,7 +87,7 @@ impl State {
             revision: 0,
             manifest_etag: None,
             files: BTreeMap::new(),
-            held: BTreeSet::new(),
+            held: BTreeMap::new(),
             pending_deletes: BTreeSet::new(),
             relied: BTreeMap::new(),
         }
@@ -149,7 +161,8 @@ impl State {
             .and_then(|()| file.sync_all())
             .map_err(|err| fail("writing", err))?;
         drop(file);
-        fs::rename(&temp, dir.join(FILE)).map_err(|err| fail("replacing the state with", err))
+        fs::rename(&temp, dir.join(FILE)).map_err(|err| fail("replacing the state with", err))?;
+        sync_dir(&dir)
     }
 
     /// Checks that this state belongs to the member, origin and vault asked
@@ -191,6 +204,51 @@ impl State {
             ));
         }
         Ok(())
+    }
+}
+
+/// The file a running vault command holds a lock on.
+const LOCK_FILE: &str = "lock";
+
+/// An exclusive advisory lock on `<dir>/.stratum-vault/lock`, held until it
+/// is dropped (or the process ends: the system releases it, so a crash
+/// leaves no stale lock to clean up).
+#[derive(Debug)]
+pub(crate) struct Lock {
+    _file: File,
+}
+
+impl Lock {
+    /// Takes the lock without waiting.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Refused`] when another vault command holds it;
+    /// [`CliError::Local`] when the lock file cannot be made or locked.
+    pub(crate) fn acquire(root: &Path) -> Result<Self, CliError> {
+        let dir = State::dir(root);
+        ensure_private_dir(&dir)?;
+        let path = dir.join(LOCK_FILE);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|err| CliError::Local(format!("opening {} failed: {err}", path.display())))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(CliError::Refused(format!(
+                "another vault command is running on this folder (it holds {}); wait for it to \
+                 finish, then run this again. Nothing was changed",
+                path.display()
+            ))),
+            Err(fs::TryLockError::Error(err)) => Err(CliError::Local(format!(
+                "locking {} failed: {err}",
+                path.display()
+            ))),
+        }
     }
 }
 
@@ -246,5 +304,29 @@ mod tests {
         }
         fs::write(&path, b"not json").expect("damage");
         assert!(State::load(dir.path()).is_err());
+    }
+
+    /// VS31: a second lock is refused while the first is held, and a lock
+    /// is free again once the holder is gone.
+    #[test]
+    fn vs31_the_lock_is_exclusive_and_released_on_drop() {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = Lock::acquire(dir.path()).expect("first");
+        let err = Lock::acquire(dir.path()).expect_err("second");
+        assert!(matches!(err, CliError::Refused(_)), "{err}");
+        assert!(
+            err.to_string().contains("another vault command is running"),
+            "{err}"
+        );
+        drop(first);
+        Lock::acquire(dir.path()).expect("free again");
+    }
+
+    /// VS36: a folder's entries can be flushed; a missing folder is an error.
+    #[test]
+    fn vs36_a_folder_is_flushed_after_a_rename_into_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        sync_dir(dir.path()).expect("flushed");
+        assert!(sync_dir(&dir.path().join("missing")).is_err());
     }
 }

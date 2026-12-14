@@ -129,7 +129,9 @@ impl Manifest {
     /// a plain vault-relative path, a duplicate or case-folded duplicate, a
     /// file that is also a directory, a pod name that is not the SHA-256, a
     /// size over [`MAX_FILE_BYTES`], or a path under a never-synced folder.
-    pub(crate) fn parse(bytes: &[u8], vault: &str, config: Config) -> Result<Self, ManifestError> {
+    /// Entries under `.obsidian/` are accepted whatever the folder's own
+    /// setting: see [`in_editor_config`].
+    pub(crate) fn parse(bytes: &[u8], vault: &str) -> Result<Self, ManifestError> {
         if len_u64(bytes.len()) > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge);
         }
@@ -146,11 +148,11 @@ impl Manifest {
                 expected: vault.to_owned(),
             });
         }
-        manifest.check(config)?;
+        manifest.check()?;
         Ok(manifest)
     }
 
-    fn check(&self, config: Config) -> Result<(), ManifestError> {
+    fn check(&self) -> Result<(), ManifestError> {
         let refuse = |message: String| Err(ManifestError::Entry(message));
         if self.revision == 0 {
             return refuse("the manifest revision is 0".to_owned());
@@ -159,7 +161,9 @@ impl Manifest {
         let mut folded = BTreeSet::new();
         let mut dirs = BTreeSet::new();
         for entry in &self.files {
-            if let Err(why) = check_path(&entry.path, config) {
+            // `.obsidian/` entries are always acceptable here: a device that
+            // does not sync that folder ignores them and carries them forward.
+            if let Err(why) = check_path(&entry.path, Config::Synced) {
                 return refuse(format!(
                     "the path {:?} is refused: {why}",
                     crate::output::sanitize(&entry.path)
@@ -197,6 +201,18 @@ impl Manifest {
         }
         Ok(())
     }
+}
+
+/// Whether `path` is under the editor configuration folder (`.obsidian/`,
+/// at the top level, any case).
+///
+/// A device that does not sync that folder ignores such entries when it
+/// pulls and carries them forward unchanged when it pushes, so two devices
+/// with different settings never refuse each other's manifests.
+pub(crate) fn in_editor_config(path: &str) -> bool {
+    path.split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(OBSIDIAN_DIR))
 }
 
 /// Returns `true` for 64 lower-case hex digits.
@@ -269,7 +285,7 @@ mod tests {
 
     fn parse(files: Vec<Entry>) -> Result<Manifest, ManifestError> {
         let bytes = Manifest::new("main", 1, files).to_bytes();
-        Manifest::parse(&bytes, "main", Config::Left)
+        Manifest::parse(&bytes, "main")
     }
 
     /// VS3: awkward names are carried verbatim and come back unchanged.
@@ -314,7 +330,6 @@ mod tests {
             ".STRATUM-VAULT/state.json",
             ".git/config",
             ".trash/x.md",
-            ".obsidian/app.json",
             "",
             "a/",
         ];
@@ -347,35 +362,36 @@ mod tests {
         let mut m = Manifest::new("main", 1, vec![entry("a.md")]);
         m.format = "stratum-vault-manifest/2".to_owned();
         assert!(matches!(
-            Manifest::parse(&m.to_bytes(), "main", Config::Left),
+            Manifest::parse(&m.to_bytes(), "main"),
             Err(ManifestError::Format(_))
         ));
         let m = Manifest::new("other", 1, vec![entry("a.md")]);
         assert!(matches!(
-            Manifest::parse(&m.to_bytes(), "main", Config::Left),
+            Manifest::parse(&m.to_bytes(), "main"),
             Err(ManifestError::Vault { .. })
         ));
-        assert!(Manifest::parse(b"{\"nope\":1}", "main", Config::Left).is_err());
-        assert!(Manifest::parse(b"not json", "main", Config::Left).is_err());
+        assert!(Manifest::parse(b"{\"nope\":1}", "main").is_err());
+        assert!(Manifest::parse(b"not json", "main").is_err());
         let zero = Manifest::new("main", 0, vec![entry("a.md")]);
-        assert!(Manifest::parse(&zero.to_bytes(), "main", Config::Left).is_err());
+        assert!(Manifest::parse(&zero.to_bytes(), "main").is_err());
     }
 
-    /// The configuration folder is acceptable only when asked for.
+    /// The configuration folder is a manifest path whatever a device's own
+    /// setting is; only a device that syncs it acts on those entries.
     #[test]
-    fn the_obsidian_folder_is_a_manifest_path_only_when_included() {
+    fn the_obsidian_folder_is_always_a_manifest_path() {
         let bytes = Manifest::new("main", 1, vec![entry(".obsidian/app.json")]).to_bytes();
-        assert!(Manifest::parse(&bytes, "main", Config::Left).is_err());
-        assert!(Manifest::parse(&bytes, "main", Config::Synced).is_ok());
+        assert!(Manifest::parse(&bytes, "main").is_ok());
+        assert!(in_editor_config(".obsidian/app.json"));
+        assert!(in_editor_config(".OBSIDIAN/x"));
+        assert!(!in_editor_config("sub/.obsidian/x"));
+        assert!(!in_editor_config("obsidian/x"));
     }
 
     /// VS17: the manifest limit is stated and enforced on read.
     #[test]
     fn an_oversized_manifest_is_refused_on_read() {
         let big = vec![b' '; usize::try_from(MAX_MANIFEST_BYTES).expect("fits") + 1];
-        assert_eq!(
-            Manifest::parse(&big, "main", Config::Left),
-            Err(ManifestError::TooLarge)
-        );
+        assert_eq!(Manifest::parse(&big, "main"), Err(ManifestError::TooLarge));
     }
 }

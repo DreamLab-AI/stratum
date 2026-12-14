@@ -4,7 +4,7 @@
 //! The command is member-side only: it signs every request with the
 //! member's own key file through the gate, and needs no change to the node,
 //! the gate or the pod path grammar. See the step 5 contract
-//! (`docs/expectations/step-5.md`, rows VS1 to VS23) and the guide for the
+//! (`docs/expectations/step-5.md`, rows VS1 to VS36) and the guide for the
 //! layout, the manifest format, the conflict rule and the limits.
 //!
 //! # Layout in the pod
@@ -28,11 +28,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use self::manifest::{len_u64, Config, Entry, Manifest, MAX_FILE_BYTES, MAX_MANIFEST_BYTES};
+use self::manifest::{
+    in_editor_config, len_u64, Config, Entry, Manifest, MAX_FILE_BYTES, MAX_MANIFEST_BYTES,
+};
 use self::merge::{apply_changes, conflict_path, plan_pull, plan_push, Change, PullAction};
 use self::remote::{BlobPut, GatePod, ManifestCondition, Pod, WriteFailure};
-use self::scan::{hash_file, read_all, scan, sha256_hex, Scan, Skipped};
-use self::state::{ensure_private_dir, Base, State};
+use self::scan::{hash_file, is_covered, read_all, scan, sha256_hex, Scan, Skipped};
+use self::state::{ensure_private_dir, Base, Lock, State};
 use crate::error::CliError;
 use crate::exit;
 use crate::gate::GateClient;
@@ -204,6 +206,21 @@ enum StageError {
     Other(CliError),
 }
 
+/// The most one write may carry on a node that keeps the default
+/// `limits.max_pod_body_bytes` (16 MiB). The client cannot read the node's
+/// setting, so this is only used to word a reset connection.
+const DEFAULT_NODE_BODY_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// How a manifest write did not publish.
+enum Unpublished {
+    /// The pod refused it (412, 413): nothing was published.
+    Refused(CliError),
+    /// The answer is not known, or the pod holds something else now: what
+    /// was recorded in the state stays, because every delete re-reads the
+    /// manifest and drops what it names.
+    Unknown(CliError),
+}
+
 /// Runs the sync against `pod`.
 pub(crate) struct Engine<'a> {
     pub(crate) pod: &'a dyn Pod,
@@ -232,8 +249,7 @@ impl Engine<'_> {
         Config::from(self.include_obsidian_config)
     }
 
-    /// Checks the folder and loads (or starts) its state.
-    pub(crate) fn open_state(&self) -> Result<State, CliError> {
+    fn check_folder(&self) -> Result<(), CliError> {
         let meta = fs::symlink_metadata(self.root)
             .map_err(|err| io_err("reading the folder", self.root, &err))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -242,6 +258,23 @@ impl Engine<'_> {
                 self.root.display()
             )));
         }
+        Ok(())
+    }
+
+    /// Takes the exclusive lock every command that changes the folder, the
+    /// state or the pod holds while it runs. `status` does not take it.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Refused`] (exit 7) when another vault command holds it.
+    pub(crate) fn lock(&self) -> Result<Lock, CliError> {
+        self.check_folder()?;
+        Lock::acquire(self.root)
+    }
+
+    /// Checks the folder and loads (or starts) its state.
+    pub(crate) fn open_state(&self) -> Result<State, CliError> {
+        self.check_folder()?;
         match State::load(self.root)? {
             Some(state) => {
                 state.check_owner(&self.member, &self.origin, &self.name, self.config())?;
@@ -256,17 +289,31 @@ impl Engine<'_> {
         }
     }
 
-    fn read_manifest(&self, state: &State) -> Result<Option<(Manifest, Option<String>)>, CliError> {
+    fn read_manifest(&self) -> Result<Option<(Manifest, Option<String>)>, CliError> {
         let Some(fetched) = self.pod.get_manifest()? else {
             return Ok(None);
         };
-        let manifest = Manifest::parse(
-            &fetched.bytes,
-            &self.name,
-            Config::from(state.include_obsidian_config),
-        )
-        .map_err(|err| CliError::Refused(format!("the pod's manifest is refused: {err}")))?;
+        let manifest = Manifest::parse(&fetched.bytes, &self.name)
+            .map_err(|err| CliError::Refused(format!("the pod's manifest is refused: {err}")))?;
         Ok(Some((manifest, fetched.etag)))
+    }
+
+    /// Releases every hold whose reason is gone: the pod's copy is back to
+    /// what was last synced, so a local edit is no longer in the way of a
+    /// pull and the next push sends it. Returns whether any was released.
+    fn release_held(state: &mut State, remote: &Manifest) -> bool {
+        let remote_by_path: BTreeMap<&str, &str> = remote
+            .files
+            .iter()
+            .map(|e| (e.path.as_str(), e.sha256.as_str()))
+            .collect();
+        let files = &state.files;
+        let before = state.held.len();
+        state.held.retain(|path, _| {
+            remote_by_path.get(path.as_str()).copied()
+                != files.get(path).map(|base| base.sha256.as_str())
+        });
+        state.held.len() != before
     }
 
     /// Refuses a manifest that is older than, or different from at the same
@@ -306,7 +353,7 @@ impl Engine<'_> {
         let state_dir = State::dir(self.root);
         let mut attempt = 0;
         let (manifest, etag, plan, staging) = loop {
-            let Some((manifest, etag)) = self.read_manifest(&state)? else {
+            let Some((manifest, etag)) = self.read_manifest()? else {
                 if state.revision > 0 {
                     return Err(CliError::Refused(format!(
                         "the pod holds no manifest, but this folder last synced revision {}; \
@@ -320,6 +367,7 @@ impl Engine<'_> {
                 return Ok(());
             };
             self.check_revision(&state, &manifest, etag.as_ref())?;
+            Self::release_held(&mut state, &manifest);
             if etag.is_none() {
                 return Err(CliError::Protocol(
                     "the pod answered no entity tag for the manifest, so the vault cannot be \
@@ -331,7 +379,13 @@ impl Engine<'_> {
                 .map_err(|err| io_err("reading the folder", self.root, &err))?;
             report.skipped.clone_from(&found.skipped);
             let skipped = found.skipped_paths();
-            let plan = plan_pull(&state.files, &found.files, &skipped, &manifest);
+            let plan = plan_pull(
+                &state.files,
+                &found.files,
+                &skipped,
+                &manifest,
+                Config::from(state.include_obsidian_config),
+            );
             match self.stage(&plan, &state_dir) {
                 Ok(staging) => break (manifest, etag, plan, staging),
                 Err(StageError::Incomplete(why)) => {
@@ -482,7 +536,7 @@ impl Engine<'_> {
                 PullAction::Hold(reason) => Err(reason.clone()),
             };
             if let Err(reason) = outcome {
-                state.held.insert(path.clone());
+                state.held.insert(path.clone(), reason.clone());
                 report.held.push((path.clone(), reason));
             }
         }
@@ -566,7 +620,7 @@ impl Engine<'_> {
         if Self::current(&target)?.as_deref() != expect {
             return Err("it changed while the sync ran".to_owned());
         }
-        fs::copy(staged, temp).map_err(|err| format!("cannot write it: {err}"))?;
+        copy_durable(staged, temp).map_err(|err| format!("cannot write it: {err}"))?;
         fs::rename(temp, &target).map_err(|err| {
             let _gone = fs::remove_file(temp);
             format!("cannot write it: {err}")
@@ -623,7 +677,7 @@ impl Engine<'_> {
                 ))
             }
             None => {
-                fs::copy(&original, temp)
+                copy_durable(&original, temp)
                     .map_err(|err| format!("cannot save your version: {err}"))?;
                 if Self::current(temp)?.as_deref() != Some(local_sha256) {
                     let _gone = fs::remove_file(temp);
@@ -655,7 +709,7 @@ impl Engine<'_> {
             .map_err(|err| io_err("reading the folder", self.root, &err))?;
         report.skipped.clone_from(&found.skipped);
 
-        let (remote, etag) = if let Some((manifest, etag)) = self.read_manifest(&state)? {
+        let (remote, etag) = if let Some((manifest, etag)) = self.read_manifest()? {
             self.check_revision(&state, &manifest, etag.as_ref())?;
             if manifest.revision != state.revision || etag != state.manifest_etag {
                 return Err(precondition(
@@ -675,6 +729,9 @@ impl Engine<'_> {
             (Manifest::new(&self.name, 0, Vec::new()), None)
         };
 
+        if Self::release_held(&mut state, &remote) {
+            state.save(self.root)?;
+        }
         let skipped = found.skipped_paths();
         let named_now: BTreeSet<String> = remote.files.iter().map(|e| e.pod.clone()).collect();
         self.verify_relied(&mut state, &named_now, &found, report)?;
@@ -743,6 +800,13 @@ impl Engine<'_> {
         plan.renames
             .retain(|(from, to)| plan.changes.contains_key(from) && plan.changes.contains_key(to));
         if plan.changes.is_empty() {
+            // Every upload failed: nothing is published, and the report
+            // says so rather than naming a revision that was not made.
+            report.revision = remote.revision;
+            report.notes.push(format!(
+                "nothing was published: no file could be sent, so the vault stays at revision {}",
+                remote.revision
+            ));
             return Ok(());
         }
         files = apply_changes(&remote, &plan);
@@ -767,38 +831,31 @@ impl Engine<'_> {
             Some(tag) => ManifestCondition::IfMatch(tag),
             None => ManifestCondition::Create,
         };
-        let new_etag = match self.pod.put_manifest(&bytes, condition) {
+        let new_etag = match self.publish(&bytes, condition, report) {
             Ok(tag) => tag,
-            Err(failure) => {
+            Err(Unpublished::Refused(err)) => {
                 // Nothing was published: the old revision stands, so nothing
                 // is deleted.
                 (state.pending_deletes, state.relied) = before;
                 state.save(self.root)?;
-                return Err(match failure {
-                    WriteFailure::Precondition => precondition(
-                        "another device pushed first, so nothing was published: run \
-                         `stratum vault pull`, then push again",
-                    ),
-                    WriteFailure::TooLarge => CliError::Usage(format!(
-                        "the node refused the manifest ({} bytes) as too large for one resource; \
-                         nothing was published",
-                        bytes.len()
-                    )),
-                    WriteFailure::Failed(err) => err,
-                });
+                return Err(err);
             }
-        };
-        let Some(new_etag) = new_etag else {
-            return Err(CliError::Protocol(
-                "the pod answered no entity tag for the manifest".to_owned(),
-            ));
+            // Whether it landed is not known: the saved lists stay, and
+            // the next run deletes and checks only what the manifest then
+            // in the pod does not name.
+            Err(Unpublished::Unknown(err)) => return Err(err),
         };
 
         // Base: the new manifest, except where a path is held or skipped.
         let mut files: BTreeMap<String, Base> = BTreeMap::new();
         for entry in &next.files {
+            // The editor configuration folder is not this folder's business
+            // unless it syncs it: the entries stay in the manifest only.
+            if self.config() == Config::Left && in_editor_config(&entry.path) {
+                continue;
+            }
             let keep_old =
-                state.held.contains(&entry.path) || skipped.contains(entry.path.as_str());
+                state.held.contains_key(&entry.path) || is_covered(&skipped, &entry.path);
             if keep_old {
                 if let Some(old) = state.files.get(&entry.path) {
                     files.insert(entry.path.clone(), old.clone());
@@ -832,6 +889,94 @@ impl Engine<'_> {
         let named_next: BTreeSet<String> = next.files.iter().map(|e| e.pod.clone()).collect();
         self.verify_relied(&mut state, &named_next, &found, report)?;
         self.finish_pending_deletes(&mut state, report)
+    }
+
+    /// Writes the manifest. A write whose outcome is not known (an error
+    /// after the body was sent, a relayed 503, an answer with no tag) is
+    /// settled by reading the manifest back: the pod's bytes are compared
+    /// with what was sent, never assumed.
+    fn publish(
+        &self,
+        bytes: &[u8],
+        condition: ManifestCondition<'_>,
+        report: &mut Report,
+    ) -> Result<String, Unpublished> {
+        let failure = match self.pod.put_manifest(bytes, condition) {
+            Ok(Some(tag)) => return Ok(tag),
+            Ok(None) => None,
+            Err(WriteFailure::Precondition) => {
+                return Err(Unpublished::Refused(precondition(
+                    "another device pushed first, so nothing was published: run \
+                     `stratum vault pull`, then push again",
+                )))
+            }
+            Err(WriteFailure::TooLarge) => {
+                return Err(Unpublished::Refused(CliError::Usage(format!(
+                    "the node refused the manifest ({} bytes) as too large for one resource; \
+                     nothing was published",
+                    bytes.len()
+                ))))
+            }
+            Err(WriteFailure::Failed(err)) => Some(err),
+        };
+        let unknown = |failure: Option<CliError>, why: &str| {
+            Unpublished::Unknown(failure.unwrap_or_else(|| CliError::Protocol(why.to_owned())))
+        };
+        match self.pod.get_manifest() {
+            Ok(Some(back)) if back.bytes == bytes => match back.etag {
+                Some(tag) => {
+                    if failure.is_some() {
+                        report.notes.push(
+                            "the manifest write was answered with an error, but the pod holds \
+                             exactly the manifest that was sent: it is published"
+                                .to_owned(),
+                        );
+                    }
+                    Ok(tag)
+                }
+                None => Err(Unpublished::Unknown(CliError::Protocol(
+                    "the pod answered no entity tag for the manifest, so the vault cannot be \
+                     written conditionally"
+                        .to_owned(),
+                ))),
+            },
+            Ok(Some(back)) => {
+                let unchanged = matches!(
+                    condition,
+                    ManifestCondition::IfMatch(tag) if back.etag.as_deref() == Some(tag)
+                );
+                if unchanged {
+                    // The manifest is the one this push was based on: the
+                    // write never arrived, and nothing was published.
+                    report.notes.push(
+                        "the manifest write did not arrive: the pod still holds the previous \
+                         revision. Run the command again"
+                            .to_owned(),
+                    );
+                    Err(unknown(
+                        failure,
+                        "the manifest write was not applied and the pod gave no reason",
+                    ))
+                } else {
+                    Err(Unpublished::Unknown(precondition(
+                        "the pod holds a different manifest now (another device pushed): run \
+                         `stratum vault pull`, then push again",
+                    )))
+                }
+            }
+            Ok(None) | Err(_) => {
+                report.notes.push(
+                    "the manifest write ended without a clear answer and the pod could not be \
+                     read back: whether it was published is not known. Run `stratum vault sync` \
+                     again to settle it; nothing is deleted until the manifest has been read"
+                        .to_owned(),
+                );
+                Err(unknown(
+                    failure,
+                    "the pod answered no entity tag and holds no manifest",
+                ))
+            }
+        }
     }
 
     /// Makes sure `sha` is in the pod, writing it again from the folder if it
@@ -907,8 +1052,8 @@ impl Engine<'_> {
     /// missing from the pod, from the files of this folder that have the same
     /// digest. Changes neither the folder, the manifest nor the state.
     pub(crate) fn repair(&self, report: &mut Report) -> Result<(), CliError> {
-        let state = self.open_state()?;
-        let Some((manifest, _)) = self.read_manifest(&state)? else {
+        self.open_state()?;
+        let Some((manifest, _)) = self.read_manifest()? else {
             report.notes.push("the pod holds no vault yet".to_owned());
             report.up_to_date = true;
             return Ok(());
@@ -919,6 +1064,10 @@ impl Engine<'_> {
         report.skipped.clone_from(&found.skipped);
         let mut seen = BTreeSet::new();
         for entry in &manifest.files {
+            // Entries this folder does not sync are another device's to repair.
+            if self.config() == Config::Left && in_editor_config(&entry.path) {
+                continue;
+            }
             if !seen.insert(entry.pod.as_str()) {
                 continue;
             }
@@ -952,16 +1101,55 @@ impl Engine<'_> {
                 Ok(())
             }
             Err(WriteFailure::TooLarge) => Err(format!(
-                "the node refuses a body of {} bytes: its limit on a write is lower",
+                "the node refuses a body of {} bytes: it is over the node's limit on one write \
+                 (limits.max_pod_body_bytes, 16 MiB unless the operator changed it)",
                 entry.size
             )),
+            Err(WriteFailure::Failed(err @ CliError::Unreachable { .. }))
+                if entry.size > DEFAULT_NODE_BODY_LIMIT =>
+            {
+                Err(format!(
+                    "the connection was reset while sending {} bytes, which is probably over the \
+                     node's limit on one write (limits.max_pod_body_bytes, 16 MiB unless the \
+                     operator changed it): {}",
+                    entry.size,
+                    sanitize(&err.to_string())
+                ))
+            }
             Err(WriteFailure::Precondition) => Err("the pod refused the write".to_owned()),
             Err(WriteFailure::Failed(err)) => Err(sanitize(&err.to_string())),
         }
     }
 
-    /// Deletes the blobs recorded as superseded, after re-reading the
-    /// manifest and dropping every blob it names.
+    /// The entity tag and the pod names of the manifest the pod holds now
+    /// (none when there is no manifest).
+    fn named_now(&self) -> Result<(Option<String>, BTreeSet<String>), CliError> {
+        match self.pod.get_manifest()? {
+            Some(fetched) => {
+                let manifest = Manifest::parse(&fetched.bytes, &self.name).map_err(|err| {
+                    CliError::Refused(format!(
+                        "the pod's manifest is refused, so no blob is deleted: {err}"
+                    ))
+                })?;
+                Ok((
+                    fetched.etag,
+                    manifest.files.into_iter().map(|e| e.pod).collect(),
+                ))
+            }
+            None => Ok((None, BTreeSet::new())),
+        }
+    }
+
+    /// Deletes the blobs recorded as superseded, dropping every blob the
+    /// pod's manifest names.
+    ///
+    /// A delete cannot be taken back, and another device may push a
+    /// manifest that names a blob (the same bytes under a new name) at any
+    /// moment. So the manifest is read again before EACH delete, and the
+    /// list is cut down again whenever its entity tag has changed. What is
+    /// left is the time between that read and the blob's own `HEAD` and
+    /// `DELETE`, two request gaps; `stratum vault repair` writes a blob lost
+    /// in that window back from any folder that holds its bytes.
     fn finish_pending_deletes(
         &self,
         state: &mut State,
@@ -970,29 +1158,27 @@ impl Engine<'_> {
         if state.pending_deletes.is_empty() {
             return Ok(());
         }
-        let referenced: BTreeSet<String> = match self.pod.get_manifest()? {
-            Some(fetched) => Manifest::parse(
-                &fetched.bytes,
-                &self.name,
-                Config::from(state.include_obsidian_config),
-            )
-            .map_err(|err| {
-                CliError::Refused(format!(
-                    "the pod's manifest is refused, so no blob is deleted: {err}"
-                ))
-            })?
-            .files
-            .into_iter()
-            .map(|e| e.pod)
-            .collect(),
-            None => BTreeSet::new(),
-        };
-        state
-            .pending_deletes
-            .retain(|sha| !referenced.contains(sha));
+        let (mut tag, named) = self.named_now()?;
+        state.pending_deletes.retain(|sha| !named.contains(sha));
         let todo: Vec<String> = state.pending_deletes.iter().cloned().collect();
         let mut result = Ok(());
         for sha in todo {
+            let (now_tag, named) = match self.named_now() {
+                Ok(read) => read,
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            };
+            if now_tag.is_none() || now_tag != tag {
+                tag = now_tag;
+                state
+                    .pending_deletes
+                    .retain(|pending| !named.contains(pending));
+            }
+            if !state.pending_deletes.contains(&sha) {
+                continue;
+            }
             match self.pod.delete_blob(&sha) {
                 Ok(()) => {
                     state.pending_deletes.remove(&sha);
@@ -1018,7 +1204,7 @@ impl Engine<'_> {
             .map_err(|err| io_err("reading the folder", self.root, &err))?;
         report.skipped.clone_from(&found.skipped);
         let skipped = found.skipped_paths();
-        let Some((remote, etag)) = self.read_manifest(&state)? else {
+        let Some((remote, etag)) = self.read_manifest()? else {
             report.notes.push(if state.revision > 0 {
                 format!(
                     "the pod holds no manifest, but this folder last synced revision {}",
@@ -1034,12 +1220,25 @@ impl Engine<'_> {
                 &state.held,
                 &Manifest::new(&self.name, 0, Vec::new()),
             );
+            report.held = state
+                .held
+                .iter()
+                .map(|(path, reason)| (path.clone(), reason.clone()))
+                .collect();
             report.pushed = plan.changes.keys().cloned().collect();
             return Ok(());
         };
         self.check_revision(&state, &remote, etag.as_ref())?;
         report.revision = remote.revision;
-        let pull = plan_pull(&state.files, &found.files, &skipped, &remote);
+        let mut held_now = state.clone();
+        Self::release_held(&mut held_now, &remote);
+        let pull = plan_pull(
+            &state.files,
+            &found.files,
+            &skipped,
+            &remote,
+            Config::from(state.include_obsidian_config),
+        );
         for (path, action) in &pull {
             match action {
                 PullAction::Converge(_) | PullAction::KeepLocal => {}
@@ -1055,8 +1254,19 @@ impl Engine<'_> {
                 PullAction::Hold(reason) => report.held.push((path.clone(), reason.clone())),
             }
         }
+        for (path, reason) in &held_now.held {
+            if !report.held.iter().any(|(held, _)| held == path) {
+                report.held.push((path.clone(), reason.clone()));
+            }
+        }
         if remote.revision == state.revision && etag == state.manifest_etag {
-            let plan = plan_push(&state.files, &found.files, &skipped, &state.held, &remote);
+            let plan = plan_push(
+                &state.files,
+                &found.files,
+                &skipped,
+                &held_now.held,
+                &remote,
+            );
             for (path, change) in &plan.changes {
                 match change {
                     Change::Add(_) | Change::Modify(_) => report.pushed.push(path.clone()),
@@ -1082,6 +1292,13 @@ impl Engine<'_> {
         }
         Ok(())
     }
+}
+
+/// Copies `from` to `to` and flushes `to` to disk, so a rename of it into the
+/// folder never leaves a name pointing at bytes that were not written.
+fn copy_durable(from: &Path, to: &Path) -> Result<(), std::io::Error> {
+    fs::copy(from, to)?;
+    fs::File::open(to)?.sync_all()
 }
 
 /// Reads `rel` under `root` without following a link, checking its digest.
@@ -1112,7 +1329,9 @@ impl Session {
         let key = self.key()?;
         let member = key.public().to_hex();
         let gate = GateClient::new(target.clone())?.with_busy_retries(*self.output());
-        let pod = GatePod::new(gate, key, &options.name)?;
+        // Writes get a client that never sends a write again after a 503.
+        let writer = GateClient::new(target.clone())?;
+        let pod = GatePod::new(gate, writer, key, &options.name)?;
         let engine = Engine {
             pod: &pod,
             root: &options.dir,
@@ -1120,6 +1339,14 @@ impl Session {
             origin: target.origin().as_str(),
             name: options.name.clone(),
             include_obsidian_config: options.include_obsidian_config,
+        };
+        // Every command that changes the folder, the state or the pod holds
+        // the lock for the whole command (a sync holds it across its pull
+        // and its push); `status` reads only and takes none.
+        let _lock = if command == "status" {
+            None
+        } else {
+            Some(engine.lock()?)
         };
         let mut report = Report::default();
         let result = match command {
@@ -1142,6 +1369,9 @@ impl Session {
                 "vault {} is up to date (revision {})",
                 options.name, report.revision
             ))?;
+        } else if report.revision == 0 {
+            self.output()
+                .line(&format!("vault {} holds no revision yet", options.name))?;
         } else {
             self.output().line(&format!(
                 "vault {} at revision {}",

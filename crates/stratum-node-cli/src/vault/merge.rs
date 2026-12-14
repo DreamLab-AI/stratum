@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::manifest::{check_path, Config, Entry, Manifest};
-use super::scan::Local;
+use super::manifest::{check_path, in_editor_config, Config, Entry, Manifest};
+use super::scan::{is_covered, Local};
 use super::state::Base;
 
 /// What a pull does with one path.
@@ -39,17 +39,23 @@ pub(crate) enum PullAction {
 /// Decides what a pull does with every path that needs a decision.
 ///
 /// `skipped` holds the paths present in the folder that the scan could not
-/// sync (a link, an unreadable file): their state is unknown, so the pod's
-/// copy is neither applied over them nor treated as deleted.
+/// sync (a link, an unreadable file or folder): their state, and that of
+/// everything under them, is unknown, so the pod's copy is neither applied
+/// over them nor treated as deleted. Pod entries under `.obsidian/` are
+/// ignored unless `config` syncs it.
 pub(crate) fn plan_pull(
     base: &BTreeMap<String, Base>,
     local: &BTreeMap<String, Local>,
     skipped: &BTreeSet<&str>,
     remote: &Manifest,
+    config: Config,
 ) -> BTreeMap<String, PullAction> {
+    // A device that does not sync `.obsidian/` leaves the pod's entries
+    // there alone.
     let remote_by_path: BTreeMap<&str, &Entry> = remote
         .files
         .iter()
+        .filter(|entry| config == Config::Synced || !in_editor_config(&entry.path))
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
     let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -59,8 +65,12 @@ pub(crate) fn plan_pull(
     let mut plan = BTreeMap::new();
     for path in paths {
         let remote_entry = remote_by_path.get(path).copied();
-        if skipped.contains(path) {
-            if remote_entry.is_some() {
+        if is_covered(skipped, path) {
+            // Nothing to hold back when the pod's copy is what was last
+            // synced: there is nothing to apply.
+            let pod_changed = remote_entry.map(|e| e.sha256.as_str())
+                != base.get(path).map(|f| f.sha256.as_str());
+            if remote_entry.is_some() && pod_changed {
                 plan.insert(
                     path.to_owned(),
                     PullAction::Hold(
@@ -125,12 +135,14 @@ pub(crate) struct PushPlan {
 /// the revision this folder last synced (the caller checks).
 ///
 /// Paths in `held` (a pull could not apply them) and in `skipped` (the scan
-/// could not read them) are left exactly as the pod has them.
+/// could not read them, or a folder above them) are left exactly as the pod
+/// has them. Entries the folder never holds (such as `.obsidian/` on a device
+/// that does not sync it) are carried forward unchanged.
 pub(crate) fn plan_push(
     base: &BTreeMap<String, Base>,
     local: &BTreeMap<String, Local>,
     skipped: &BTreeSet<&str>,
-    held: &BTreeSet<String>,
+    held: &BTreeMap<String, String>,
     remote: &Manifest,
 ) -> PushPlan {
     let remote_by_path: BTreeMap<&str, &Entry> = remote
@@ -140,7 +152,7 @@ pub(crate) fn plan_push(
         .collect();
     let mut plan = PushPlan::default();
     for (path, file) in local {
-        if held.contains(path) || skipped.contains(path.as_str()) {
+        if held.contains_key(path) || is_covered(skipped, path) {
             continue;
         }
         let entry = Entry {
@@ -161,8 +173,8 @@ pub(crate) fn plan_push(
     }
     for path in base.keys() {
         if local.contains_key(path)
-            || held.contains(path)
-            || skipped.contains(path.as_str())
+            || held.contains_key(path)
+            || is_covered(skipped, path)
             || !remote_by_path.contains_key(path.as_str())
         {
             continue;
@@ -296,7 +308,13 @@ mod tests {
         l: &[(&str, char)],
         r: &[(&str, char)],
     ) -> BTreeMap<String, PullAction> {
-        plan_pull(&base(b), &local(l), &BTreeSet::new(), &remote(r))
+        plan_pull(
+            &base(b),
+            &local(l),
+            &BTreeSet::new(),
+            &remote(r),
+            Config::Left,
+        )
     }
 
     /// VS9, VS10: every case of the three-way comparison.
@@ -366,6 +384,7 @@ mod tests {
             &BTreeMap::new(),
             &skipped,
             &remote(&[("a", '2')]),
+            Config::Left,
         );
         assert!(matches!(plan["a"], PullAction::Hold(_)));
         let plan = plan_pull(
@@ -373,8 +392,76 @@ mod tests {
             &BTreeMap::new(),
             &skipped,
             &remote(&[]),
+            Config::Left,
         );
         assert!(plan.is_empty(), "no deletion either: {plan:?}");
+    }
+
+    /// VS24: a folder the scan skipped hides its files: they are neither
+    /// deleted from the pod nor overwritten from it.
+    #[test]
+    fn vs29_a_skipped_folder_protects_every_file_under_it() {
+        let skipped: BTreeSet<&str> = ["Attachments"].into();
+        let b = base(&[
+            ("Attachments/x.png", '1'),
+            ("Attachments/d/y.png", '2'),
+            ("n.md", '3'),
+        ]);
+        let r = remote(&[
+            ("Attachments/x.png", '1'),
+            ("Attachments/d/y.png", '2'),
+            ("n.md", '3'),
+        ]);
+        // The folder is a link now, so none of its files are in the scan.
+        let l = local(&[("n.md", '3')]);
+        let plan = plan_push(&b, &l, &skipped, &BTreeMap::new(), &r);
+        assert!(plan.changes.is_empty(), "nothing is deleted: {plan:?}");
+        // Without the skip the same state is a pair of deletions.
+        let plan = plan_push(&b, &l, &BTreeSet::new(), &BTreeMap::new(), &r);
+        assert_eq!(plan.changes.len(), 2);
+        // A pull holds a changed pod entry under the folder, and does not
+        // treat a missing one as a deletion.
+        let changed = remote(&[("Attachments/x.png", '9'), ("n.md", '3')]);
+        let pulled = plan_pull(&b, &l, &skipped, &changed, Config::Left);
+        assert!(matches!(pulled["Attachments/x.png"], PullAction::Hold(_)));
+        assert!(!pulled.contains_key("Attachments/d/y.png"), "{pulled:?}");
+    }
+
+    /// VS32: pod entries under `.obsidian/` are not this device's business
+    /// unless it syncs that folder, and a push carries them forward.
+    #[test]
+    fn vs32_editor_config_entries_are_ignored_and_carried_forward() {
+        let r = remote(&[(".obsidian/app.json", '7'), ("n.md", '1')]);
+        let pulled = plan_pull(
+            &base(&[]),
+            &local(&[("n.md", '1')]),
+            &BTreeSet::new(),
+            &r,
+            Config::Left,
+        );
+        assert!(
+            !pulled.keys().any(|p| p.starts_with(".obsidian")),
+            "ignored: {pulled:?}"
+        );
+        let pulled = plan_pull(
+            &base(&[]),
+            &local(&[("n.md", '1')]),
+            &BTreeSet::new(),
+            &r,
+            Config::Synced,
+        );
+        assert!(pulled.contains_key(".obsidian/app.json"));
+        // A push from a device that does not hold the folder keeps the entry.
+        let plan = plan_push(
+            &base(&[("n.md", '1')]),
+            &local(&[("n.md", '2')]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &r,
+        );
+        let files = apply_changes(&r, &plan);
+        let paths: Vec<_> = files.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, [".obsidian/app.json", "n.md"]);
     }
 
     /// VS10, VS11: a delete is a change only when the file was synced; a
@@ -386,7 +473,7 @@ mod tests {
             &base(&[("a", '1'), ("b", '2'), ("c", '3')]),
             &local(&[("a2", '1'), ("b", '9'), ("c", '3'), ("d", '4')]),
             &BTreeSet::new(),
-            &BTreeSet::new(),
+            &BTreeMap::new(),
             &r,
         );
         assert_eq!(plan.changes["a"], Change::Delete);
@@ -404,13 +491,13 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeSet::new(),
-            &BTreeSet::new(),
+            &BTreeMap::new(),
             &r,
         );
         assert!(plan.changes.is_empty());
 
         // Held and skipped paths are left as the pod has them.
-        let held: BTreeSet<String> = ["a".to_owned()].into();
+        let held: BTreeMap<String, String> = [("a".to_owned(), "why".to_owned())].into();
         let skipped: BTreeSet<&str> = ["b"].into();
         let plan = plan_push(
             &base(&[("a", '1'), ("b", '2')]),

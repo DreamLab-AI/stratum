@@ -41,15 +41,48 @@ impl Scan {
     }
 }
 
+/// Whether `path`, or any folder above it, is in `skipped`.
+///
+/// A folder the scan could not read, or that was replaced by a link, hides
+/// everything under it: those files are not gone, they are unknown, so no
+/// plan may treat them as deleted.
+pub(crate) fn is_covered(skipped: &BTreeSet<&str>, path: &str) -> bool {
+    if skipped.contains(path) {
+        return true;
+    }
+    let mut end = 0;
+    while let Some(at) = path[end..].find('/') {
+        end += at;
+        if skipped.contains(&path[..end]) {
+            return true;
+        }
+        end += 1;
+    }
+    false
+}
+
 /// Hashes `bytes` as the lower-case hex SHA-256.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// How the walk looks at a path without following a link.
+type Stat<'a> = &'a dyn Fn(&Path) -> Result<fs::Metadata, std::io::Error>;
+
 /// Walks `root`.
 pub(crate) fn scan(root: &Path, config: Config) -> Result<Scan, std::io::Error> {
+    scan_with(root, config, &|path| fs::symlink_metadata(path))
+}
+
+/// Walks `root`, looking at every path with `stat` (so a test can make a
+/// file vanish between the listing and the look).
+pub(crate) fn scan_with(
+    root: &Path,
+    config: Config,
+    stat: Stat<'_>,
+) -> Result<Scan, std::io::Error> {
     let mut found = Scan::default();
-    walk(root, "", config, &mut found)?;
+    walk(root, "", config, stat, &mut found)?;
     // Two names that differ only by ASCII case cannot both be in a manifest:
     // the later one in path order is skipped.
     let mut folded: BTreeMap<String, String> = BTreeMap::new();
@@ -73,10 +106,28 @@ pub(crate) fn scan(root: &Path, config: Config) -> Result<Scan, std::io::Error> 
     Ok(found)
 }
 
-fn walk(dir: &Path, prefix: &str, config: Config, found: &mut Scan) -> Result<(), std::io::Error> {
-    let mut names: Vec<_> = fs::read_dir(dir)?
-        .map(|entry| entry.map(|e| e.file_name()))
-        .collect::<Result<_, _>>()?;
+fn walk(
+    dir: &Path,
+    prefix: &str,
+    config: Config,
+    stat: Stat<'_>,
+    found: &mut Scan,
+) -> Result<(), std::io::Error> {
+    let listing: Result<Vec<_>, std::io::Error> = fs::read_dir(dir)
+        .and_then(|entries| entries.map(|entry| entry.map(|e| e.file_name())).collect());
+    let mut names = match listing {
+        Ok(names) => names,
+        // The folder itself must be readable; a subfolder that is not is
+        // skipped, and so is everything under it.
+        Err(err) if !prefix.is_empty() => {
+            found.skipped.push(Skipped {
+                path: prefix.trim_end_matches('/').to_owned(),
+                reason: format!("the folder cannot be read: {err}"),
+            });
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     names.sort();
     for name in names {
         let shown = name.to_string_lossy().into_owned();
@@ -97,7 +148,20 @@ fn walk(dir: &Path, prefix: &str, config: Config, found: &mut Scan) -> Result<()
             }
         }
         let path = dir.join(&name);
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = match stat(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                found.skipped.push(Skipped {
+                    path: relative,
+                    reason: if err.kind() == std::io::ErrorKind::NotFound {
+                        "it vanished while the folder was read".to_owned()
+                    } else {
+                        format!("it cannot be examined: {err}")
+                    },
+                });
+                continue;
+            }
+        };
         let kind = meta.file_type();
         if kind.is_symlink() {
             found.skipped.push(Skipped {
@@ -112,7 +176,7 @@ fn walk(dir: &Path, prefix: &str, config: Config, found: &mut Scan) -> Result<()
                 });
                 continue;
             }
-            walk(&path, &format!("{relative}/"), config, found)?;
+            walk(&path, &format!("{relative}/"), config, stat, found)?;
         } else if kind.is_file() {
             if let Err(why) = check_path(&relative, config) {
                 found.skipped.push(Skipped {
@@ -207,6 +271,70 @@ mod tests {
         let skipped: Vec<_> = found.skipped.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(skipped, ["link.md", "outdir", "sub/rel.md", "subdir"]);
         assert!(found.skipped.iter().all(|s| s.reason.contains("symbolic")));
+    }
+
+    /// VS29: a path under a skipped folder is covered by it.
+    #[test]
+    fn a_skipped_folder_covers_everything_under_it() {
+        let skipped: BTreeSet<&str> = ["Attachments", "a/b"].into();
+        for covered in [
+            "Attachments",
+            "Attachments/x.png",
+            "Attachments/d/e.md",
+            "a/b/c.md",
+        ] {
+            assert!(is_covered(&skipped, covered), "{covered}");
+        }
+        for open in [
+            "Attach",
+            "Attachments2/x",
+            "a",
+            "a/c.md",
+            "other/Attachments",
+        ] {
+            assert!(!is_covered(&skipped, open), "{open}");
+        }
+    }
+
+    /// VS33: a folder that cannot be read, and a file that vanishes between
+    /// the listing and the look, are skipped; the walk goes on.
+    #[test]
+    fn vs33_an_unreadable_folder_or_a_vanished_file_is_skipped_not_fatal() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let p = dir.path();
+        fs::write(p.join("ok.md"), b"ok").expect("ok");
+        fs::write(p.join("gone.md"), b"gone").expect("gone");
+        fs::create_dir(p.join("locked")).expect("locked");
+        fs::write(p.join("locked/inside.md"), b"in").expect("inside");
+        fs::set_permissions(p.join("locked"), fs::Permissions::from_mode(0o000)).expect("chmod");
+        let readable = fs::read_dir(p.join("locked")).is_ok();
+        let found = scan_with(p, Config::Left, &|path| {
+            if path.ends_with("gone.md") {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            } else {
+                fs::symlink_metadata(path)
+            }
+        });
+        fs::set_permissions(p.join("locked"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        let found = found.expect("the walk does not abort");
+        let files: Vec<_> = found.files.keys().map(String::as_str).collect();
+        let skipped: BTreeMap<_, _> = found
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason.as_str()))
+            .collect();
+        assert!(skipped["gone.md"].contains("vanished"), "{skipped:?}");
+        if readable {
+            // Running as a user the mode does not bind (root): only the
+            // vanished file can be checked.
+            assert_eq!(files, ["locked/inside.md", "ok.md"]);
+        } else {
+            assert_eq!(files, ["ok.md"]);
+            assert!(skipped["locked"].contains("cannot be read"), "{skipped:?}");
+        }
+        // The folder named by the caller must still be readable.
+        assert!(scan(&p.join("missing"), Config::Left).is_err());
     }
 
     /// VS18 and VS19: the state folder, editor folders, odd names, case

@@ -1,6 +1,6 @@
 # Vault sync: an Obsidian folder in your own pod
 
-`stratum vault` mirrors a folder that a note editor such as Obsidian edits into your own pod, and back. It is a command you run on your own computer with your own key file. Nothing about your key, your notes or your pod passes through anyone else: every request is signed by you, through the node's gate, to your pod only. The contract is [rows VS1 to VS28](expectations/step-5.md#5b-vault-sync); the client reference is [stratum-node-cli](crates/stratum-node-cli.md#step-5b-additions-vault-sync).
+`stratum vault` mirrors a folder that a note editor such as Obsidian edits into your own pod, and back. It is a command you run on your own computer with your own key file. Nothing about your key, your notes or your pod passes through anyone else: every request is signed by you, through the node's gate, to your pod only. The contract is [rows VS1 to VS36](expectations/step-5.md#5b-vault-sync); the client reference is [stratum-node-cli](crates/stratum-node-cli.md#step-5b-additions-vault-sync).
 
 ## What you get
 
@@ -41,14 +41,19 @@
 
 Synced: every regular file in the folder, in any depth, with any name Linux, macOS or Windows allows except those below. Not synced, and listed when seen:
 
-- **Symbolic links**, to a file or a folder, inside or outside the folder. They are never followed.
+- **Symbolic links**, to a file or a folder, inside or outside the folder. They are never followed. If you replace a synced folder with a link, or a folder cannot be read, everything under it is left exactly as the pod has it: nothing is removed from the pod and your other computers keep their copies. The folder is listed as skipped.
+- **A file that disappears while the folder is being read**, or a subfolder you cannot read, is listed as skipped; the rest syncs.
 - **Files over 50 MiB**, and files your node's limit refuses (its default is 16 MiB). The message names the file.
 - **Names that are not valid UTF-8**, names with control characters or a backslash, and a name that differs from another only by upper or lower case (the later one is skipped).
-- **At the top of the folder:** `.stratum-vault/`, `.trash/` and `.git/` never; `.obsidian/` (Obsidian's settings, plugins and themes) not unless you pass `--include-obsidian-config` the first time you sync the folder. Syncing editor settings between computers can break a plugin that holds a path or a token.
+- **At the top of the folder:** `.stratum-vault/`, `.trash/` and `.git/` never; `.obsidian/` (Obsidian's settings, plugins and themes) not unless you pass `--include-obsidian-config` the first time you sync the folder. Syncing editor settings between computers can break a plugin that holds a path or a token. Two computers may disagree about this: one that does not sync `.obsidian/` ignores those files when it pulls and leaves them in the pod untouched when it pushes, so it never deletes another computer's settings and neither refuses the other's revision.
 
 Empty folders are not synced; a folder exists in a revision only because a file is in it.
 
-When anything is skipped, or a conflict is kept, the command finishes the rest, prints what needs your attention and exits with status 69.
+When anything is skipped, or a conflict is kept, the command finishes the rest, prints what needs your attention and exits with status 69. That includes a push where no file could be sent: it says nothing was published and names the revision that is still current.
+
+A note a pull could not write (for example because a link sits at its name) is held: `vault status` lists it with the reason, and a push leaves it alone. Once the pod's copy of the note is back to what you last synced, the hold ends by itself and your edit is pushed.
+
+Only one command that changes things runs on a folder at a time. A second `push`, `pull`, `sync` or `repair` on the same folder exits with status 7 ("another vault command is running") and changes nothing; `vault status` never waits and never changes anything.
 
 ## Conflicts
 
@@ -76,6 +81,7 @@ A rename is a delete and a create that moves no data: the new revision names the
 
 ## Safety, in short
 
-- Every write to the pod is conditional (create-only, or on the entity tag you last read), so a stale computer cannot overwrite a newer revision.
+- Every write to the pod is conditional (create-only, or on the entity tag you last read), so a stale computer cannot overwrite a newer revision. A write that is cut off or answered with an error is never simply sent again: the client reads the manifest back to see whether it landed, and until it knows it deletes nothing.
+- Before it deletes an old blob the client reads the manifest again, every time, and keeps any blob a newer manifest names. A very short window remains (about a quarter of a second) in which another computer could name a blob that is being deleted; the result is an incomplete revision that `pull` reports and `vault repair` fixes.
 - A manifest read from the pod is checked before anything is written: it cannot name a path outside the folder, a link, or a file under `.stratum-vault/`.
 - Nothing is hand-rolled cryptography: SHA-256 from the workspace's `sha2` crate names and checks the bytes, and every request is signed by the existing NIP-98 path of the other member commands.

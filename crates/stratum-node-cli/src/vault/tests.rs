@@ -36,10 +36,27 @@ impl Op {
 
 type Hook = Box<dyn FnMut(&MemPod, &Op)>;
 
+/// Runs between a delete's `HEAD` and its conditional `DELETE`.
+type AfterHead = Box<dyn FnMut(&MemPod, &str)>;
+
+/// How the next manifest write goes wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The pod applies the write, then the client sees an error (the cut
+    /// came after the body, or a relayed 503): the write landed.
+    AppliedThenError,
+    /// The client sees an error and the pod never saw the write.
+    ErrorBeforeApply,
+}
+
 #[derive(Default)]
 struct Store {
     manifest: Option<(Vec<u8>, u64)>,
     blobs: BTreeMap<String, Vec<u8>>,
+    /// The entity tag generation of each blob created through the pod; a
+    /// blob put straight into `blobs` has generation 0.
+    blob_gen: BTreeMap<String, u64>,
+    next_gen: u64,
     version: u64,
     log: Vec<Op>,
 }
@@ -53,6 +70,14 @@ struct MemPod {
     budget: Cell<Option<usize>>,
     /// The node's write limit for one body.
     max_body: Cell<Option<usize>>,
+    /// The next manifest write fails this way, once.
+    fault: Cell<Option<Fault>>,
+    /// A manifest write answers no entity tag.
+    omit_put_etag: Cell<bool>,
+    /// A blob write over this many bytes fails with a reset connection.
+    reset_over: Cell<Option<usize>>,
+    /// Runs after a delete's `HEAD`, before its `DELETE`.
+    after_head: RefCell<Option<AfterHead>>,
 }
 
 impl MemPod {
@@ -89,9 +114,8 @@ impl MemPod {
     }
 
     fn manifest(&self) -> Option<Manifest> {
-        self.manifest_bytes().map(|b| {
-            Manifest::parse(&b, "main", Config::Left).expect("the pod's manifest is valid")
-        })
+        self.manifest_bytes()
+            .map(|b| Manifest::parse(&b, "main").expect("the pod's manifest is valid"))
     }
 
     fn writes(&self) -> Vec<Op> {
@@ -106,6 +130,16 @@ impl MemPod {
 
     fn clear_log(&self) {
         self.store.borrow_mut().log.clear();
+    }
+
+    /// Puts a blob in as another device would: a new generation, so a
+    /// delete conditional on the old one no longer matches.
+    fn readd_blob(&self, sha256: &str, bytes: &[u8]) {
+        let mut store = self.store.borrow_mut();
+        store.next_gen += 1;
+        let generation = store.next_gen;
+        store.blobs.insert(sha256.to_owned(), bytes.to_vec());
+        store.blob_gen.insert(sha256.to_owned(), generation);
     }
 
     /// Replaces the manifest as another device would.
@@ -144,6 +178,12 @@ impl Pod for MemPod {
         if let Err(err) = self.begin(op) {
             return Err(err.into());
         }
+        let fault = self.fault.take();
+        if fault == Some(Fault::ErrorBeforeApply) {
+            return Err(WriteFailure::Failed(CliError::Local(
+                "the connection was cut before the write".to_owned(),
+            )));
+        }
         let mut store = self.store.borrow_mut();
         let ok = match (&store.manifest, condition) {
             (None, ManifestCondition::Create) => true,
@@ -156,6 +196,15 @@ impl Pod for MemPod {
         store.version += 1;
         let version = store.version;
         store.manifest = Some((bytes.to_vec(), version));
+        drop(store);
+        if fault == Some(Fault::AppliedThenError) {
+            return Err(WriteFailure::Failed(CliError::Local(
+                "the connection was cut after the write".to_owned(),
+            )));
+        }
+        if self.omit_put_etag.get() {
+            return Ok(None);
+        }
         Ok(Some(Self::etag(version)))
     }
 
@@ -166,11 +215,16 @@ impl Pod for MemPod {
         if self.max_body.get().is_some_and(|max| bytes.len() > max) {
             return Err(WriteFailure::TooLarge);
         }
-        let mut store = self.store.borrow_mut();
-        if store.blobs.contains_key(sha256) {
+        if self.reset_over.get().is_some_and(|max| bytes.len() > max) {
+            return Err(WriteFailure::Failed(CliError::Unreachable {
+                url: "https://stratum.example/".to_owned(),
+                message: "connection reset by peer".to_owned(),
+            }));
+        }
+        if self.store.borrow().blobs.contains_key(sha256) {
             return Ok(BlobPut::Existed);
         }
-        store.blobs.insert(sha256.to_owned(), bytes.to_vec());
+        self.readd_blob(sha256, bytes);
         Ok(BlobPut::Created)
     }
 
@@ -186,7 +240,29 @@ impl Pod for MemPod {
 
     fn delete_blob(&self, sha256: &str) -> Result<(), CliError> {
         self.begin(Op::DeleteBlob(sha256.to_owned()))?;
-        self.store.borrow_mut().blobs.remove(sha256);
+        // HEAD: the blob's tag, or nothing to delete.
+        let tag = {
+            let store = self.store.borrow();
+            if !store.blobs.contains_key(sha256) {
+                return Ok(());
+            }
+            store.blob_gen.get(sha256).copied().unwrap_or(0)
+        };
+        let hook = self.after_head.borrow_mut().take();
+        if let Some(mut hook) = hook {
+            hook(self, sha256);
+            let mut slot = self.after_head.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        }
+        // DELETE If-Match: a blob that changed or went meanwhile is left.
+        let mut store = self.store.borrow_mut();
+        let now = store.blob_gen.get(sha256).copied().unwrap_or(0);
+        if store.blobs.contains_key(sha256) && now == tag {
+            store.blobs.remove(sha256);
+            store.blob_gen.remove(sha256);
+        }
         Ok(())
     }
 }
@@ -202,6 +278,19 @@ fn engine<'a>(pod: &'a MemPod, dir: &'a Path) -> Engine<'a> {
         name: "main".to_owned(),
         include_obsidian_config: false,
     }
+}
+
+fn engine_with<'a>(pod: &'a MemPod, dir: &'a Path, config: Config) -> Engine<'a> {
+    Engine {
+        include_obsidian_config: config == Config::Synced,
+        ..engine(pod, dir)
+    }
+}
+
+/// A pull then a push, as `vault sync` does; the push's report.
+fn sync(pod: &MemPod, dir: &Path) -> Result<Report, CliError> {
+    pull(pod, dir)?;
+    push(pod, dir)
 }
 
 fn push(pod: &MemPod, dir: &Path) -> Result<Report, CliError> {
@@ -806,7 +895,7 @@ fn vs17_an_oversized_file_is_skipped_and_the_node_limit_is_named() {
         .collect();
     assert!(skipped["huge.bin"].contains("larger than"), "{skipped:?}");
     assert!(
-        skipped["medium.bin"].contains("limit on a write"),
+        skipped["medium.bin"].contains("limit on one write"),
         "{skipped:?}"
     );
     let paths: Vec<_> = pod
@@ -1281,4 +1370,489 @@ fn repair_finds_the_bytes_under_another_name_in_the_folder() {
     let report = repair(&pod, d.path()).expect("repair");
     assert_eq!(report.repaired, [sha(b"the bytes")]);
     assert_eq!(report.unrepaired, Vec::<String>::new());
+}
+
+// ------------------------------------------ review fixes (rows VS29 on)
+
+/// Puts a manifest naming `blobs` in the pod as another device would, at
+/// `revision`.
+fn other_device_names(pod: &MemPod, revision: u64, blobs: &[(&str, &[u8])]) {
+    let files = blobs
+        .iter()
+        .map(|(path, bytes)| Entry {
+            path: (*path).to_owned(),
+            pod: sha(bytes),
+            size: len_u64(bytes.len()),
+            sha256: sha(bytes),
+        })
+        .collect();
+    pod.put_as_other_device(&Manifest::new("main", revision, files));
+}
+
+/// VS29: a folder replaced by a link hides its files; nothing under it is
+/// removed from the manifest, the blobs or a second device.
+#[test]
+fn vs29_a_folder_replaced_by_a_link_deletes_nothing_anywhere() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    let outside = dir();
+    write(a.path(), "Attachments/x.png", b"picture");
+    write(a.path(), "Attachments/deep/y.png", b"deeper");
+    write(a.path(), "note.md", b"note");
+    push(&pod, a.path()).expect("r1");
+    pull(&pod, b.path()).expect("B pulls r1");
+    // The folder becomes a link; the note is edited so a revision is due.
+    fs::remove_dir_all(a.path().join("Attachments")).expect("rm");
+    symlink(outside.path(), a.path().join("Attachments")).expect("link");
+    write(a.path(), "note.md", b"note edited");
+    pod.clear_log();
+    let report = push(&pod, a.path()).expect("r2");
+    assert!(report.needs_attention());
+    assert!(report.skipped.iter().any(|s| s.path == "Attachments"));
+    let paths: Vec<_> = pod
+        .manifest()
+        .expect("m")
+        .files
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(
+        paths,
+        ["Attachments/deep/y.png", "Attachments/x.png", "note.md"],
+        "the manifest keeps every file under the folder"
+    );
+    let log = pod.store.borrow().log.clone();
+    assert!(
+        !log.contains(&Op::DeleteBlob(sha(b"picture"))),
+        "no blob under the folder is deleted: {log:?}"
+    );
+    assert!(pod.store.borrow().blobs.contains_key(&sha(b"picture")));
+    assert!(pod.store.borrow().blobs.contains_key(&sha(b"deeper")));
+    assert!(state(a.path()).files.contains_key("Attachments/x.png"));
+    // The second device keeps its copies.
+    let report = pull(&pod, b.path()).expect("B pulls r2");
+    assert!(report.deleted_locally.is_empty(), "{report:?}");
+    assert_eq!(read(b.path(), "Attachments/x.png"), b"picture");
+    assert_eq!(read(b.path(), "Attachments/deep/y.png"), b"deeper");
+    assert_eq!(read(b.path(), "note.md"), b"note edited");
+}
+
+/// VS29: the same for a folder the scan cannot read.
+#[test]
+fn vs29_an_unreadable_folder_deletes_nothing_anywhere() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (pod, a) = (MemPod::default(), dir());
+    write(a.path(), "Attachments/x.png", b"picture");
+    write(a.path(), "note.md", b"note");
+    push(&pod, a.path()).expect("r1");
+    let folder = a.path().join("Attachments");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).expect("chmod");
+    let unreadable = fs::read_dir(&folder).is_err();
+    write(a.path(), "note.md", b"note edited");
+    let result = push(&pod, a.path());
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let report = result.expect("a folder that cannot be read does not stop the push");
+    if unreadable {
+        assert!(report.skipped.iter().any(|s| s.path == "Attachments"));
+    }
+    let manifest = pod.manifest().expect("m");
+    assert!(manifest.files.iter().any(|e| e.path == "Attachments/x.png"));
+    assert!(pod.store.borrow().blobs.contains_key(&sha(b"picture")));
+}
+
+/// VS22: a manifest write answered with an error after it was applied is
+/// settled by reading the manifest back, not sent again.
+#[test]
+fn vs22b_a_write_that_landed_before_the_error_is_found_by_reading_back() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "a.md", b"v1");
+    push(&pod, d.path()).expect("r1");
+    write(d.path(), "a.md", b"v2");
+    pod.fault.set(Some(Fault::AppliedThenError));
+    pod.clear_log();
+    let report = push(&pod, d.path()).expect("the push is settled by the read-back");
+    assert_eq!(report.revision, 2);
+    assert!(
+        report.notes.iter().any(|n| n.contains("it is published")),
+        "{:?}",
+        report.notes
+    );
+    let puts = pod
+        .store
+        .borrow()
+        .log
+        .iter()
+        .filter(|op| matches!(op, Op::PutManifest(_)))
+        .count();
+    assert_eq!(puts, 1, "the write is not sent again");
+    assert_eq!(state(d.path()).revision, 2);
+    assert!(!pod.store.borrow().blobs.contains_key(&sha(b"v1")));
+    assert_eq!(report.deleted_blobs, 1);
+}
+
+/// VS22: when the read-back fails too, the lists stay in the state and the
+/// next run deletes the superseded blobs and checks the relied ones.
+#[test]
+fn vs22c_an_unknown_outcome_keeps_the_deletes_and_checks_for_the_next_run() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "a.md", b"v1");
+    push(&pod, d.path()).expect("r1");
+    // A blob an earlier unfinished push left in the pod: the next push relies on it.
+    pod.readd_blob(&sha(b"shared"), b"shared");
+    write(d.path(), "a.md", b"v2");
+    write(d.path(), "c.md", b"shared");
+    pod.fault.set(Some(Fault::AppliedThenError));
+    let after_put = std::rc::Rc::new(Cell::new(false));
+    let flag = std::rc::Rc::clone(&after_put);
+    *pod.hook.borrow_mut() = Some(Box::new(move |pod, op| match op {
+        Op::PutManifest(_) => flag.set(true),
+        Op::GetManifest if flag.get() => pod.budget.set(Some(0)),
+        _ => {}
+    }));
+    let err = push(&pod, d.path()).expect_err("outcome unknown");
+    assert!(err.to_string().contains("cut"), "{err}");
+    *pod.hook.borrow_mut() = None;
+    pod.budget.set(None);
+    assert_eq!(pod.manifest().expect("m").revision, 2, "it did land");
+    let kept = state(d.path());
+    assert_eq!(kept.revision, 1, "the state does not claim it");
+    assert!(kept.pending_deletes.contains(&sha(b"v1")), "{kept:?}");
+    assert!(kept.relied.contains_key(&sha(b"shared")), "{kept:?}");
+    pod.clear_log();
+    let report = sync(&pod, d.path()).expect("the next run");
+    let log = pod.store.borrow().log.clone();
+    assert!(log.contains(&Op::DeleteBlob(sha(b"v1"))), "{log:?}");
+    assert!(log.contains(&Op::HasBlob(sha(b"shared"))), "{log:?}");
+    assert_eq!(report.deleted_blobs, 1);
+    assert!(!pod.store.borrow().blobs.contains_key(&sha(b"v1")));
+    assert!(state(d.path()).pending_deletes.is_empty());
+    assert!(state(d.path()).relied.is_empty());
+    assert_eq!(state(d.path()).revision, 2);
+}
+
+/// VS22: an error before the pod saw the write, with another device's
+/// manifest in place, is a precondition failure; with nothing in place it
+/// is just the error, and a later push works.
+#[test]
+fn vs22d_the_read_back_tells_another_device_from_a_write_that_never_arrived() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    write(a.path(), "a.md", b"v1");
+    push(&pod, a.path()).expect("r1");
+    pull(&pod, b.path()).expect("B pulls r1");
+    // The write never arrives, and nothing else changed.
+    write(a.path(), "a.md", b"v2");
+    pod.fault.set(Some(Fault::ErrorBeforeApply));
+    let err = push(&pod, a.path()).expect_err("the write did not arrive");
+    assert!(err.to_string().contains("cut"), "{err}");
+    assert_eq!(pod.manifest().expect("m").revision, 1);
+    push(&pod, a.path()).expect("a later push works");
+    assert_eq!(pod.manifest().expect("m").revision, 2);
+    // Now another device pushes first and A's write is lost to an error.
+    pull(&pod, b.path()).expect("B pulls r2");
+    write(b.path(), "b.md", b"theirs");
+    push(&pod, b.path()).expect("B pushes r3");
+    write(a.path(), "a.md", b"v3");
+    pod.fault.set(Some(Fault::ErrorBeforeApply));
+    let err = push(&pod, a.path()).expect_err("behind");
+    assert_eq!(err.exit_code(), crate::exit::PRECONDITION_FAILED, "{err}");
+}
+
+/// A manifest write answered with no entity tag is read back for it.
+#[test]
+fn vs22e_a_write_answered_without_a_tag_is_read_back() {
+    let (pod, d) = (MemPod::default(), dir());
+    pod.omit_put_etag.set(true);
+    write(d.path(), "a.md", b"v1");
+    let report = push(&pod, d.path()).expect("push");
+    assert_eq!(report.revision, 1);
+    let kept = state(d.path());
+    assert_eq!(kept.manifest_etag.as_deref(), Some("\"m1\""));
+    write(d.path(), "a.md", b"v2");
+    assert_eq!(push(&pod, d.path()).expect("second").revision, 2);
+}
+
+/// VS24: the manifest is read again before every delete; a blob another
+/// device names meanwhile is not deleted, even with the shared empty file.
+#[test]
+fn vs24b_the_manifest_is_read_again_before_each_delete() {
+    let (pod, a) = (MemPod::default(), dir());
+    write(a.path(), "a.md", b"v1 of a");
+    write(a.path(), "b.md", b"");
+    write(a.path(), "c.md", b"v1 of c");
+    push(&pod, a.path()).expect("r1");
+    write(a.path(), "a.md", b"v2 of a");
+    write(a.path(), "c.md", b"v2 of c");
+    fs::remove_file(a.path().join("b.md")).expect("rm");
+    // Cut at the first delete: three superseded blobs are pending.
+    *pod.hook.borrow_mut() = Some(Box::new(|pod, op| {
+        if matches!(op, Op::DeleteBlob(_)) {
+            pod.budget.set(Some(0));
+        }
+    }));
+    push(&pod, a.path()).expect_err("cut at the first delete");
+    *pod.hook.borrow_mut() = None;
+    pod.budget.set(None);
+    let pending = state(a.path()).pending_deletes;
+    assert_eq!(pending.len(), 3, "{pending:?}");
+    let mut order: Vec<String> = pending.into_iter().collect();
+    order.sort();
+    // On the run that finishes them, another device pushes a manifest that
+    // names the SECOND blob in line, right before it would be deleted.
+    let second = order[1].clone();
+    let bytes_of = |sha: &String| pod.store.borrow().blobs[sha].clone();
+    let second_bytes = bytes_of(&second);
+    let reads = std::rc::Rc::new(Cell::new(0u32));
+    let count = std::rc::Rc::clone(&reads);
+    let name = second_bytes;
+    *pod.hook.borrow_mut() = Some(Box::new(move |pod, op| {
+        if *op == Op::GetManifest {
+            count.set(count.get() + 1);
+            // Read 1 is the list; reads 2, 3 and 4 come before each delete.
+            if count.get() == 3 {
+                other_device_names(pod, 3, &[("again.md", &name)]);
+            }
+        }
+    }));
+    pod.clear_log();
+    let err = push(&pod, a.path()).expect_err("A is behind by then");
+    assert_eq!(err.exit_code(), crate::exit::PRECONDITION_FAILED, "{err}");
+    let deleted: Vec<String> = pod
+        .store
+        .borrow()
+        .log
+        .iter()
+        .filter_map(|op| match op {
+            Op::DeleteBlob(sha) => Some(sha.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        [order[0].clone(), order[2].clone()],
+        "the second, named by the manifest that appeared, was kept back"
+    );
+    assert!(pod.store.borrow().blobs.contains_key(&second));
+    assert!(
+        !state(a.path()).pending_deletes.contains(&second),
+        "a blob the manifest names is dropped from the list"
+    );
+}
+
+/// VS24: a blob put back between a delete's HEAD and its conditional DELETE
+/// is left alone.
+#[test]
+fn vs24c_a_blob_put_back_after_the_head_is_not_deleted() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "a.md", b"v1");
+    push(&pod, d.path()).expect("r1");
+    write(d.path(), "a.md", b"v2");
+    *pod.after_head.borrow_mut() = Some(Box::new(|pod, sha| {
+        pod.readd_blob(sha, b"v1");
+    }));
+    push(&pod, d.path()).expect("r2");
+    assert!(
+        pod.store.borrow().blobs.contains_key(&sha(b"v1")),
+        "the conditional delete saw a new tag and did nothing"
+    );
+}
+
+/// VS31: a second command that changes things is refused while one runs;
+/// `status` is not.
+#[test]
+fn vs31_a_second_mutating_command_is_refused_and_status_is_not() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "a.md", b"v1");
+    push(&pod, d.path()).expect("r1");
+    let held = engine(&pod, d.path())
+        .lock()
+        .expect("the first command's lock");
+    let err = engine(&pod, d.path()).lock().expect_err("the second");
+    assert_eq!(err.exit_code(), crate::exit::REFUSED, "{err}");
+    assert!(
+        err.to_string().contains("another vault command is running"),
+        "{err}"
+    );
+    status(&pod, d.path()).expect("status takes no lock");
+    drop(held);
+    drop(engine(&pod, d.path()).lock().expect("free again"));
+}
+
+/// VS32: a device that does not sync `.obsidian/` ignores those entries on
+/// a pull and carries them forward on a push, and a device that does sync
+/// it keeps its copies.
+#[test]
+fn vs32_devices_that_disagree_about_obsidian_do_not_refuse_each_other() {
+    let (pod, s, l) = (MemPod::default(), dir(), dir());
+    write(s.path(), ".obsidian/app.json", b"{\"theme\":1}");
+    write(s.path(), "n.md", b"note");
+    let mut report = Report::default();
+    engine_with(&pod, s.path(), Config::Synced)
+        .push(&mut report)
+        .expect("S pushes r1 with the editor folder");
+    // The device that does not sync it pulls: no error, no `.obsidian`.
+    let report = pull(&pod, l.path()).expect("L pulls");
+    assert!(!report.needs_attention(), "{report:?}");
+    assert!(!exists(l.path(), ".obsidian"));
+    assert_eq!(read(l.path(), "n.md"), b"note");
+    assert!(state(l.path())
+        .files
+        .keys()
+        .all(|p| !p.starts_with(".obsidian")));
+    // It edits and pushes: the entry is carried forward unchanged.
+    write(l.path(), "n.md", b"note edited");
+    let report = push(&pod, l.path()).expect("L pushes r2");
+    assert!(!report.needs_attention(), "{report:?}");
+    let manifest = pod.manifest().expect("m");
+    let kept: Vec<_> = manifest
+        .files
+        .iter()
+        .map(|e| (e.path.as_str(), e.sha256.clone()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (".obsidian/app.json", sha(b"{\"theme\":1}")),
+            ("n.md", sha(b"note edited"))
+        ]
+    );
+    assert!(state(l.path())
+        .files
+        .keys()
+        .all(|p| !p.starts_with(".obsidian")));
+    // The device that syncs it pulls: its copy is intact, the note arrives.
+    let mut report = Report::default();
+    engine_with(&pod, s.path(), Config::Synced)
+        .pull(&mut report)
+        .expect("S pulls r2");
+    assert!(report.deleted_locally.is_empty(), "{report:?}");
+    assert_eq!(read(s.path(), ".obsidian/app.json"), b"{\"theme\":1}");
+    assert_eq!(read(s.path(), "n.md"), b"note edited");
+    // A later change to the editor folder is ignored by L, and L's `status`
+    // and `repair` say nothing about it.
+    write(s.path(), ".obsidian/app.json", b"{\"theme\":2}");
+    let mut report = Report::default();
+    engine_with(&pod, s.path(), Config::Synced)
+        .push(&mut report)
+        .expect("S pushes r3");
+    let report = pull(&pod, l.path()).expect("L pulls r3");
+    assert!(
+        !report.needs_attention() && report.pulled.is_empty(),
+        "{report:?}"
+    );
+    let report = status(&pod, l.path()).expect("status");
+    assert!(report.up_to_date, "{report:?}");
+    assert!(!repair(&pod, l.path()).expect("repair").needs_attention());
+    // Never-synced folders and the state folder are still refused.
+    let mut bad = pod.manifest().expect("m");
+    bad.revision += 1;
+    bad.files.push(Entry {
+        path: ".git/config".to_owned(),
+        pod: sha(b"x"),
+        size: 1,
+        sha256: sha(b"x"),
+    });
+    pod.put_as_other_device(&bad);
+    assert!(pull(&pod, l.path()).is_err());
+}
+
+/// VS34: `status` lists a held path with its reason, and a hold ends when
+/// the pod's copy is back to what was synced, so the local edit is pushed.
+#[test]
+fn vs34_status_lists_held_paths_and_a_returned_pod_copy_releases_the_hold() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    let elsewhere = dir();
+    write(a.path(), "a.md", b"v1");
+    push(&pod, a.path()).expect("r1");
+    pull(&pod, b.path()).expect("B pulls r1");
+    // A changes the note; on B a link sits at its name, so the pull holds it.
+    write(a.path(), "a.md", b"v2");
+    push(&pod, a.path()).expect("r2");
+    fs::remove_file(b.path().join("a.md")).expect("rm");
+    symlink(elsewhere.path(), b.path().join("a.md")).expect("link");
+    let report = pull(&pod, b.path()).expect("B pulls r2");
+    assert_eq!(report.held.len(), 1, "{report:?}");
+    assert!(state(b.path()).held.contains_key("a.md"));
+    // `status` names it, once, with the reason.
+    let seen = status(&pod, b.path()).expect("status");
+    assert_eq!(seen.held.len(), 1, "{seen:?}");
+    assert_eq!(seen.held[0].0, "a.md");
+    assert!(seen.held[0].1.contains("cannot be synced"), "{seen:?}");
+    // A puts the old bytes back: the pod's copy is what B last synced.
+    write(a.path(), "a.md", b"v1");
+    push(&pod, a.path()).expect("r3");
+    let seen = status(&pod, b.path()).expect("status");
+    assert!(seen.held.is_empty(), "the hold is moot: {seen:?}");
+    // B puts a real file back with an edit: pull releases, push sends it.
+    fs::remove_file(b.path().join("a.md")).expect("rm link");
+    write(b.path(), "a.md", b"b's edit");
+    let report = sync(&pod, b.path()).expect("B syncs");
+    assert!(report.pushed.contains(&"a.md".to_owned()), "{report:?}");
+    assert!(state(b.path()).held.is_empty());
+    let entry = pod
+        .manifest()
+        .expect("m")
+        .files
+        .into_iter()
+        .find(|e| e.path == "a.md")
+        .expect("a.md");
+    assert_eq!(entry.sha256, sha(b"b's edit"));
+}
+
+/// VS35: a push where no upload succeeds says so and names the revision
+/// that is still current.
+#[test]
+fn vs35_a_push_with_every_upload_dropped_reports_the_unchanged_revision() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "a.md", b"v1");
+    push(&pod, d.path()).expect("r1");
+    write(d.path(), "new.md", b"new bytes");
+    pod.max_body.set(Some(0));
+    let report = push(&pod, d.path()).expect("the push ends");
+    assert_eq!(report.revision, 1, "{report:?}");
+    assert!(!report.up_to_date);
+    assert!(report.needs_attention(), "exit 69: {report:?}");
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("nothing was published")),
+        "{report:?}"
+    );
+    assert!(report.skipped.iter().any(|s| s.path == "new.md"));
+    assert_eq!(pod.manifest().expect("m").revision, 1);
+}
+
+/// VS17: a reset connection while sending a body over the default node
+/// limit is worded as probably over the limit, with the size; a small file
+/// gets the plain error.
+#[test]
+fn vs17_a_reset_while_sending_an_over_limit_blob_names_the_limit_and_size() {
+    let (pod, d) = (MemPod::default(), dir());
+    let big = vec![1u8; 17 * 1024 * 1024];
+    write(d.path(), "big.bin", &big);
+    write(d.path(), "small.md", b"small");
+    pod.reset_over.set(Some(1000));
+    let report = push(&pod, d.path()).expect("push");
+    let by_path: BTreeMap<_, _> = report
+        .skipped
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason.as_str()))
+        .collect();
+    let reason = by_path["big.bin"];
+    assert!(
+        reason.contains("probably over the node's limit"),
+        "{reason}"
+    );
+    assert!(reason.contains(&big.len().to_string()), "{reason}");
+    assert!(reason.contains("limits.max_pod_body_bytes"), "{reason}");
+    // The small file is under 1000 bytes here, so it went through.
+    assert!(!by_path.contains_key("small.md"));
+    write(d.path(), "medium.md", &vec![2u8; 5000]);
+    let report = push(&pod, d.path()).expect("push");
+    let reason = report
+        .skipped
+        .iter()
+        .find(|s| s.path == "medium.md")
+        .map(|s| s.reason.clone())
+        .expect("medium is skipped");
+    assert!(!reason.contains("probably"), "{reason}");
 }

@@ -4,6 +4,12 @@
 //! Every write is conditional: a blob is created with `If-None-Match: *`,
 //! the manifest with `If-None-Match: *` the first time and `If-Match: <tag>`
 //! after, a blob is deleted with `If-Match: <tag>`.
+//!
+//! Reads go through a client that waits out a busy gate and asks again. A
+//! write never does: a relayed 503 may follow a write the pod applied, and
+//! sending it again would turn a success into a 412 or a 404. A write whose
+//! outcome is unknown is reported as such, and the caller reads the pod to
+//! find out (see the manifest write in `push`).
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -74,7 +80,8 @@ pub(crate) trait Pod {
     fn get_manifest(&self) -> Result<Option<Fetched>, CliError>;
 
     /// Writes the manifest under `condition`; returns the new entity tag
-    /// when the pod answered one.
+    /// when the pod answered one. `WriteFailure::Failed` means the outcome
+    /// is not known: the write may have been applied.
     fn put_manifest(
         &self,
         bytes: &[u8],
@@ -91,7 +98,8 @@ pub(crate) trait Pod {
     fn get_blob(&self, sha256: &str, limit: u64) -> Result<Option<Vec<u8>>, CliError>;
 
     /// Deletes a blob with `If-Match` of the tag a `HEAD` just returned. A
-    /// blob that is gone, or whose tag changed, is left alone.
+    /// blob that is gone (404, which after a request that may have been
+    /// applied also means done), or whose tag changed, is left alone.
     fn delete_blob(&self, sha256: &str) -> Result<(), CliError>;
 }
 
@@ -145,7 +153,11 @@ pub(crate) fn vault_root(
 
 /// A pod reached through the gate.
 pub(crate) struct GatePod {
+    /// For reads: retries a busy gate.
     gate: GateClient,
+    /// For writes: never sends a write again after an answer that may
+    /// follow an applied one.
+    writer: GateClient,
     key: NostrSecretKey,
     root: PodPath,
     pacer: RefCell<Pacer>,
@@ -153,10 +165,16 @@ pub(crate) struct GatePod {
 
 impl GatePod {
     /// A pod client for vault `name` in the pod of `key`'s owner.
-    pub(crate) fn new(gate: GateClient, key: NostrSecretKey, name: &str) -> Result<Self, CliError> {
+    pub(crate) fn new(
+        gate: GateClient,
+        writer: GateClient,
+        key: NostrSecretKey,
+        name: &str,
+    ) -> Result<Self, CliError> {
         let root = vault_root(&key.public(), name)?;
         Ok(Self {
             gate,
+            writer,
             key,
             root,
             pacer: RefCell::new(Pacer::new(REQUEST_GAP)),
@@ -179,6 +197,16 @@ impl GatePod {
     fn send(&self, request: &Request<'_>, limit: u64) -> Result<crate::gate::Buffered, CliError> {
         self.pace();
         self.gate.fetch(request, Some(&self.key), limit)
+    }
+
+    /// Sends a write: no resend after a 503 the pod may have followed.
+    fn send_write(
+        &self,
+        request: &Request<'_>,
+        limit: u64,
+    ) -> Result<crate::gate::Buffered, CliError> {
+        self.pace();
+        self.writer.fetch(request, Some(&self.key), limit)
     }
 }
 
@@ -214,7 +242,7 @@ impl Pod for GatePod {
         let request = Request::new("PUT", path.as_str(), ANY)
             .with_body(bytes, JSON)
             .with_precondition(precondition);
-        let response = self.send(&request, MAX_RESPONSE_BYTES)?;
+        let response = self.send_write(&request, MAX_RESPONSE_BYTES)?;
         match response.head.status {
             412 => return Err(WriteFailure::Precondition),
             413 => return Err(WriteFailure::TooLarge),
@@ -223,15 +251,8 @@ impl Pod for GatePod {
         if !response.head.is_success() {
             return Err(response.into_error(Route::Pod).into());
         }
-        if response.head.etag.is_some() {
-            return Ok(response.head.etag);
-        }
-        // The pod did not answer a tag: read the manifest back, which must be
-        // the bytes just written.
-        match self.get_manifest()? {
-            Some(back) if back.bytes == bytes => Ok(back.etag),
-            _ => Err(WriteFailure::Precondition),
-        }
+        // No tag answered: the caller reads the manifest back.
+        Ok(response.head.etag)
     }
 
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> Result<BlobPut, WriteFailure> {
@@ -239,7 +260,7 @@ impl Pod for GatePod {
         let request = Request::new("PUT", path.as_str(), ANY)
             .with_body(bytes, OCTET_STREAM)
             .with_precondition(Precondition::CreateOnly);
-        let response = self.send(&request, MAX_RESPONSE_BYTES)?;
+        let response = self.send_write(&request, MAX_RESPONSE_BYTES)?;
         match response.head.status {
             412 => Ok(BlobPut::Existed),
             413 => Err(WriteFailure::TooLarge),
@@ -291,7 +312,7 @@ impl Pod for GatePod {
         };
         let request = Request::new("DELETE", path.as_str(), ANY)
             .with_precondition(Precondition::IfMatch(&tag));
-        let response = self.send(&request, MAX_RESPONSE_BYTES)?;
+        let response = self.send_write(&request, MAX_RESPONSE_BYTES)?;
         match response.head.status {
             404 | 412 => Ok(()),
             _ if response.head.is_success() => Ok(()),
