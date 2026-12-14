@@ -1,0 +1,590 @@
+//! Everything the flow reads from the host, behind one trait. Preflight and
+//! the stage checks see the host only through [`Facts`], so tests inject
+//! facts and no test needs root or touches the real host.
+
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use sha2::{Digest, Sha256};
+
+/// A listening TCP socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listener {
+    /// The local address without brackets: `127.0.0.1`, `::1`, `0.0.0.0`, `*`.
+    pub addr: String,
+    /// The local port.
+    pub port: u16,
+}
+
+impl Listener {
+    /// `true` when the address is the loopback address of either family.
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        self.addr == "::1" || self.addr.starts_with("127.")
+    }
+}
+
+/// How the file system holding a path is mounted, as far as `nosuid` goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MountSuid {
+    /// Mounted without `nosuid`.
+    Suid,
+    /// Mounted `nosuid`.
+    NoSuid,
+    /// The flags could not be read, so nothing can be assumed.
+    Unknown,
+}
+
+/// What the flow reads about one existing account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// The numeric user ID.
+    pub uid: u32,
+    /// The login shell field of the password database.
+    pub shell: String,
+    /// The second field of the shadow entry; `None` when it could not be read.
+    pub password_field: Option<String>,
+    /// `true` when `authorized_keys` exists in the account's `.ssh` directory.
+    pub has_authorized_keys: bool,
+    /// Other accounts in the account's primary group, by the group's member
+    /// list and by primary group ID.
+    pub group_members: Vec<String>,
+    /// The mode of `/run/user/<uid>`, or `None` when there is none.
+    pub runtime_dir_mode: Option<u32>,
+    /// The name of the account's primary group.
+    pub primary_group: String,
+    /// The groups other than the primary one that list the account as a
+    /// member (`docker`, `sudo` and `wheel` give root's power).
+    pub supplementary_groups: Vec<String>,
+}
+
+/// Reads of the host. Every method is read-only.
+pub trait Facts {
+    /// The effective user ID.
+    fn euid(&self) -> u32;
+    /// `true` inside a container.
+    fn in_container(&self) -> bool;
+    /// `true` on Linux with systemd as process 1.
+    fn is_linux_systemd(&self) -> bool;
+    /// `true` when the unified cgroup v2 hierarchy is mounted.
+    fn cgroup_v2(&self) -> bool;
+    /// The CPU architecture, as Rust names it (`x86_64`, `aarch64`).
+    fn arch(&self) -> String;
+    /// Total memory in bytes.
+    fn mem_total_bytes(&self) -> Option<u64>;
+    /// Free bytes on the file system holding `path`, or the nearest ancestor that exists.
+    fn disk_free_bytes(&self, path: &Path) -> Option<u64>;
+    /// The installed `dockerd` version, such as `29.9.2`; `None` when it is not installed.
+    fn engine_version(&self) -> Option<String>;
+    /// The SHA-256 of a regular file as lower-case hex; `Ok(None)` when it does not exist.
+    ///
+    /// # Errors
+    /// When the file exists and cannot be read.
+    fn file_sha256(&self, path: &Path) -> io::Result<Option<String>>;
+    /// The ELF `e_machine` of a file (62 is x86-64, 183 is aarch64).
+    fn elf_machine(&self, path: &Path) -> Option<u16>;
+    /// The ELF `e_machine` of `rootlesskit` inside a rootless extras archive.
+    fn archive_elf_machine(&self, archive: &Path) -> Option<u16>;
+    /// Every listening TCP socket; `None` when they cannot be listed, which
+    /// the flow treats as a failure, never as "nothing listens".
+    fn listeners(&self) -> Option<Vec<Listener>>;
+    /// Why root must not read or run `path`, or `None` when it is safe: the
+    /// first component from `/` down to `path` itself that is a symbolic link,
+    /// is not owned by root, or is writable by its group or by others. Anyone
+    /// who owns or can write such a component can change what root reads or
+    /// runs there.
+    fn untrusted_component(&self, path: &Path) -> Option<String>;
+    /// `true` when anything at all exists at `path`, a dangling link included.
+    fn exists_in_any_form(&self, path: &Path) -> bool;
+    /// `true` when `path` is a directory, or a link to one.
+    fn is_directory(&self, path: &Path) -> bool;
+    /// Whether the file system holding `path` is mounted `nosuid`, as
+    /// removable media and FUSE mounts usually are. Such a file system can
+    /// report an owner and a mode that are not the truth, so the ownership
+    /// walk cannot be believed there. When the answer cannot be had the
+    /// result is [`MountSuid::Unknown`], and callers must refuse.
+    fn mount_suid(&self, path: &Path) -> MountSuid;
+    /// `true` when the account has exactly one UID range and exactly one GID
+    /// range of at least 65536, in `/etc/subuid` and `/etc/subgid`, which is
+    /// what item 3 of `stratum-host.sh` requires of the node account.
+    fn has_subid_ranges(&self, name: &str, uid: u32) -> bool;
+    /// `true` when the clock is synchronised.
+    fn clock_synchronised(&self) -> bool;
+    /// An account by name, or `None` when it does not exist.
+    fn account(&self, name: &str) -> Option<Account>;
+    /// A small text file that root may trust: opened without following a
+    /// link, and a regular file owned by root that no one else can write.
+    ///
+    /// # Errors
+    /// When the file is missing, is a link, is owned by another user or
+    /// writable by others, is unreadable or is larger than 64 KiB.
+    fn read_trusted(&self, path: &Path) -> io::Result<String>;
+    /// Seconds since the epoch.
+    fn now_unix(&self) -> u64;
+}
+
+/// Parses the output of `ss -H -ltn` into listeners.
+#[must_use]
+pub fn parse_ss(output: &str) -> Vec<Listener> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let local = line.split_whitespace().nth(3)?;
+            let (addr, port) = local.rsplit_once(':')?;
+            Some(Listener {
+                addr: addr.trim_matches(|c| c == '[' || c == ']').to_owned(),
+                port: port.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Parses `Docker version 29.9.2, build abc` into `29.9.2`.
+#[must_use]
+pub fn parse_engine_version(output: &str) -> Option<String> {
+    let rest = output.trim().strip_prefix("Docker version ")?;
+    let version = rest.split(',').next()?.trim();
+    (!version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+    .then(|| version.to_owned())
+}
+
+/// Reads `e_machine` from the first bytes of an ELF file.
+#[must_use]
+pub fn elf_machine_of(header: &[u8]) -> Option<u16> {
+    if header.len() < 20 || header[..4] != [0x7f, b'E', b'L', b'F'] {
+        return None;
+    }
+    let bytes = [header[18], header[19]];
+    match header[5] {
+        1 => Some(u16::from_le_bytes(bytes)),
+        2 => Some(u16::from_be_bytes(bytes)),
+        _ => None,
+    }
+}
+
+/// `true` when `text` (the contents of `/etc/subuid` or `/etc/subgid`) has
+/// exactly one entry naming the account, by name or by numeric ID, whose
+/// count is at least 65536.
+#[must_use]
+pub fn single_subid_range(text: &str, name: &str, uid: u32) -> bool {
+    let uid_text = uid.to_string();
+    text.lines()
+        .filter(|line| {
+            let mut f = line.split(':');
+            let (Some(who), Some(_start), Some(count)) = (f.next(), f.next(), f.next()) else {
+                return false;
+            };
+            (who == name || who == uid_text) && count.parse::<u64>().is_ok_and(|c| c >= 65536)
+        })
+        .count()
+        == 1
+}
+
+/// The first component of `path` at or below `start` that root must not
+/// trust, with the reason; see [`Facts::untrusted_component`]. `owner` is the
+/// user that may own a component (0, root, outside tests).
+#[must_use]
+pub fn untrusted_below(path: &Path, start: &Path, owner: u32) -> Option<String> {
+    let mut here = PathBuf::new();
+    for part in path.components() {
+        here.push(part);
+        if !here.starts_with(start) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&here) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+            Err(err) => return Some(format!("{} cannot be inspected: {err}", here.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Some(format!("{} is a symbolic link", here.display()));
+        }
+        if meta.uid() != owner {
+            return Some(format!(
+                "{} is owned by user {}, not by root",
+                here.display(),
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Some(format!(
+                "{} can be written by its group or by others",
+                here.display()
+            ));
+        }
+    }
+    None
+}
+
+/// The real host. Written for Linux; not exercised by any test, because a
+/// test must not read this machine's accounts or sockets.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HostFacts;
+
+fn capture(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .env("PATH", crate::exec::DEFAULT_PATH)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+impl Facts for HostFacts {
+    fn euid(&self) -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+
+    fn in_container(&self) -> bool {
+        if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
+            return true;
+        }
+        fs::read("/proc/1/environ").is_ok_and(|env| {
+            env.split(|b| *b == 0)
+                .any(|entry| entry.starts_with(b"container="))
+        })
+    }
+
+    fn is_linux_systemd(&self) -> bool {
+        cfg!(target_os = "linux")
+            && fs::read_to_string("/proc/1/comm").is_ok_and(|c| c.trim() == "systemd")
+    }
+
+    fn cgroup_v2(&self) -> bool {
+        Path::new("/sys/fs/cgroup/cgroup.controllers").is_file()
+    }
+
+    fn arch(&self) -> String {
+        std::env::consts::ARCH.to_owned()
+    }
+
+    fn mem_total_bytes(&self) -> Option<u64> {
+        let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+        let kib: u64 = meminfo
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()?;
+        kib.checked_mul(1024)
+    }
+
+    fn disk_free_bytes(&self, path: &Path) -> Option<u64> {
+        let mut here = path;
+        while !here.exists() {
+            here = here.parent()?;
+        }
+        let stat = rustix::fs::statvfs(here).ok()?;
+        stat.f_bavail.checked_mul(stat.f_frsize)
+    }
+
+    fn engine_version(&self) -> Option<String> {
+        parse_engine_version(&capture("dockerd", &["--version"])?)
+    }
+
+    fn file_sha256(&self, path: &Path) -> io::Result<Option<String>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let mut file = fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0_u8; 64 * 1024].into_boxed_slice();
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(Some(hex::encode(hasher.finalize())))
+    }
+
+    fn elf_machine(&self, path: &Path) -> Option<u16> {
+        let mut header = [0_u8; 20];
+        fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+        elf_machine_of(&header)
+    }
+
+    fn archive_elf_machine(&self, archive: &Path) -> Option<u16> {
+        let mut child = std::process::Command::new("tar")
+            .arg("-xzOf")
+            .arg(archive)
+            .arg("docker-rootless-extras/rootlesskit")
+            .env_clear()
+            .env("PATH", crate::exec::DEFAULT_PATH)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut header = [0_u8; 20];
+        let read = child.stdout.take()?.read_exact(&mut header);
+        let _ignored = child.kill();
+        let _reaped = child.wait();
+        read.ok()?;
+        elf_machine_of(&header)
+    }
+
+    fn listeners(&self) -> Option<Vec<Listener>> {
+        capture("ss", &["-H", "-ltn"]).map(|out| parse_ss(&out))
+    }
+
+    fn untrusted_component(&self, path: &Path) -> Option<String> {
+        untrusted_below(path, Path::new("/"), 0)
+    }
+
+    fn exists_in_any_form(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    fn is_directory(&self, path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|m| m.is_dir())
+    }
+
+    fn mount_suid(&self, path: &Path) -> MountSuid {
+        let mut here = path;
+        while !here.exists() {
+            match here.parent() {
+                Some(parent) => here = parent,
+                None => return MountSuid::Unknown,
+            }
+        }
+        match rustix::fs::statvfs(here) {
+            Ok(s) if s.f_flag.contains(rustix::fs::StatVfsMountFlags::NOSUID) => MountSuid::NoSuid,
+            Ok(_) => MountSuid::Suid,
+            Err(_) => MountSuid::Unknown,
+        }
+    }
+
+    fn has_subid_ranges(&self, name: &str, uid: u32) -> bool {
+        ["/etc/subuid", "/etc/subgid"].iter().all(|file| {
+            fs::read_to_string(file).is_ok_and(|text| single_subid_range(&text, name, uid))
+        })
+    }
+
+    fn clock_synchronised(&self) -> bool {
+        capture("timedatectl", &["show", "-p", "NTPSynchronized", "--value"])
+            .is_some_and(|out| out.trim() == "yes")
+    }
+
+    fn account(&self, name: &str) -> Option<Account> {
+        let passwd = fs::read_to_string("/etc/passwd").ok()?;
+        let fields: Vec<&str> = passwd
+            .lines()
+            .map(|l| l.split(':').collect::<Vec<_>>())
+            .find(|f| f.first() == Some(&name))?;
+        let uid: u32 = fields.get(2)?.parse().ok()?;
+        let gid: u32 = fields.get(3)?.parse().ok()?;
+        let home = Path::new(fields.get(5)?);
+        let shell = (*fields.get(6)?).to_owned();
+        let password_field = fs::read_to_string("/etc/shadow").ok().and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix(&format!("{name}:"))
+                    .map(|r| r.split(':').next().unwrap_or("").to_owned())
+            })
+        });
+        let mut members: Vec<String> = fs::read_to_string("/etc/group")
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split(':').collect::<Vec<_>>())
+            .filter(|f| f.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(gid))
+            .flat_map(|f| {
+                f.get(3)
+                    .map(|m| m.split(',').map(str::to_owned).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            })
+            .collect();
+        members.extend(
+            passwd
+                .lines()
+                .map(|l| l.split(':').collect::<Vec<_>>())
+                .filter(|f| f.get(3).and_then(|g| g.parse::<u32>().ok()) == Some(gid))
+                .filter_map(|f| f.first().map(|n| (*n).to_owned())),
+        );
+        let supplementary_groups: Vec<String> = fs::read_to_string("/etc/group")
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split(':').collect::<Vec<_>>())
+            .filter(|f| {
+                f.get(2).and_then(|g| g.parse::<u32>().ok()) != Some(gid)
+                    && f.get(3).is_some_and(|m| m.split(',').any(|x| x == name))
+            })
+            .filter_map(|f| f.first().map(|g| (*g).to_owned()))
+            .collect();
+        members.retain(|m| !m.is_empty() && m != name);
+        members.sort();
+        members.dedup();
+        let ssh = home.join(".ssh");
+        Some(Account {
+            uid,
+            shell,
+            password_field,
+            has_authorized_keys: ssh.join("authorized_keys").exists()
+                || ssh.join("authorized_keys2").exists(),
+            group_members: members,
+            runtime_dir_mode: fs::metadata(format!("/run/user/{uid}"))
+                .ok()
+                .map(|m| m.mode() & 0o777),
+            primary_group: fs::read_to_string("/etc/group")
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.split(':').collect::<Vec<_>>())
+                .find(|f| f.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(gid))
+                .and_then(|f| f.first().map(|g| (*g).to_owned()))
+                .unwrap_or_default(),
+            supplementary_groups,
+        })
+    }
+
+    fn read_trusted(&self, path: &Path) -> io::Result<String> {
+        let nofollow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
+            .map_err(|_| io::Error::other("O_NOFOLLOW does not fit"))?;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow)
+            .open(path)?;
+        let meta = file.metadata()?;
+        let refuse = |why: &str| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} {why}", path.display()),
+            ))
+        };
+        if !meta.is_file() {
+            return refuse("is not a regular file");
+        }
+        if meta.uid() != 0 {
+            return refuse("is not owned by root");
+        }
+        if meta.mode() & 0o022 != 0 {
+            return refuse("can be written by its group or by others");
+        }
+        if meta.len() > 64 * 1024 {
+            return refuse("is larger than 64 KiB");
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    fn now_unix(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ss_output_is_parsed_for_both_families() {
+        let out = "LISTEN 0 4096 127.0.0.1:7470 0.0.0.0:*\nLISTEN 0 4096 [::1]:7471 [::]:*\nLISTEN 0 128 *:22 *:*\nLISTEN 0 1 0.0.0.0:80 0.0.0.0:*\n";
+        let l = parse_ss(out);
+        assert_eq!(l.len(), 4);
+        assert!(
+            l[0].is_loopback() && l[1].is_loopback() && !l[2].is_loopback() && !l[3].is_loopback()
+        );
+        assert_eq!((l[1].addr.as_str(), l[1].port), ("::1", 7471));
+    }
+
+    #[test]
+    fn a_subid_range_must_be_single_and_at_least_65536() {
+        let one = "stratum-node:100000:65536\nother:200000:65536\n";
+        assert!(single_subid_range(one, "stratum-node", 900));
+        assert!(single_subid_range(
+            "900:100000:65536\n",
+            "stratum-node",
+            900
+        ));
+        assert!(!single_subid_range("other:1:65536\n", "stratum-node", 900));
+        assert!(!single_subid_range(
+            "stratum-node:1:1000\n",
+            "stratum-node",
+            900
+        ));
+        let two = "stratum-node:100000:65536\nstratum-node:300000:65536\n";
+        assert!(!single_subid_range(two, "stratum-node", 900));
+    }
+
+    #[test]
+    fn untrusted_below_names_a_link_a_foreign_owner_and_a_writable_component() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let me = rustix::process::geteuid().as_raw();
+        let deep = root.join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        for d in [root.join("a"), deep.clone()] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let file = deep.join("f");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(untrusted_below(&file, &root.join("a"), me), None);
+        let why = untrusted_below(&file, &root.join("a"), me + 1).unwrap();
+        assert!(
+            why.contains("is owned by user") && why.contains("/a"),
+            "{why}"
+        );
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o775)).unwrap();
+        let why = untrusted_below(&file, &root.join("a"), me).unwrap();
+        assert!(
+            why.contains("a/b") && why.contains("written by its group"),
+            "{why}"
+        );
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&deep, root.join("a/link")).unwrap();
+        let why = untrusted_below(&root.join("a/link/f"), &root.join("a"), me).unwrap();
+        assert!(why.contains("a/link is a symbolic link"), "{why}");
+        symlink(&file, deep.join("l")).unwrap();
+        let why = untrusted_below(&deep.join("l"), &root.join("a"), me).unwrap();
+        assert!(why.contains("b/l is a symbolic link"), "{why}");
+    }
+
+    #[test]
+    fn engine_version_is_read_from_the_banner() {
+        assert_eq!(
+            parse_engine_version("Docker version 29.9.2, build abc123\n").as_deref(),
+            Some("29.9.2")
+        );
+        assert_eq!(parse_engine_version("not docker"), None);
+    }
+
+    #[test]
+    fn elf_machine_reads_either_byte_order_and_refuses_other_files() {
+        let mut h = [0_u8; 20];
+        h[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        h[5] = 1;
+        h[18] = 183;
+        assert_eq!(elf_machine_of(&h), Some(183));
+        h[5] = 2;
+        h[18] = 0;
+        h[19] = 62;
+        assert_eq!(elf_machine_of(&h), Some(62));
+        assert_eq!(elf_machine_of(&[0; 20]), None);
+    }
+}
