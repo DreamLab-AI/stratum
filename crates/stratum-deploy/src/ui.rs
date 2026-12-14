@@ -66,7 +66,8 @@ impl<'a> Ui<'a> {
     }
 
     /// Answers plain yes/no questions with yes (`--yes`). Typed
-    /// confirmations and questions about drift stay unanswered.
+    /// confirmations, questions about drift and the public-key confirmations
+    /// (which use [`Ui::strict_yes_no`]) stay unanswered.
     #[must_use]
     pub fn assuming_yes(mut self) -> Self {
         self.assume_yes = true;

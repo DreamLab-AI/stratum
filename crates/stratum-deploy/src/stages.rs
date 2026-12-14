@@ -265,51 +265,7 @@ impl Stage {
     /// When the check itself cannot run.
     pub fn check(self, env: &mut Env<'_, '_>) -> Result<Check, DeployError> {
         match self {
-            Self::Inputs => {
-                if let Some(recorded) = env.rec.input("instance") {
-                    if recorded != env.inst.name {
-                        return Err(DeployError::refused(format!(
-                            "the state file in {} was written for the instance `{recorded}`, and this run is for `{}`. The recorded public key and recipient belong to the other instance and are not adopted. Use a state directory of its own for each instance, or move the state file aside",
-                            env.inst.state_dir.display(),
-                            env.inst.name
-                        )));
-                    }
-                } else if env.rec.input("operator_did").is_some() {
-                    return Ok(Check::Pending(
-                        "the state file holds a key but not the instance it was for, so it is not adopted"
-                            .into(),
-                    ));
-                }
-                let given =
-                    |opt: &Option<String>, key: &str, f: &dyn Fn(&str) -> Option<String>| -> bool {
-                        match (opt, env.rec.input(key)) {
-                            (_, None) => false,
-                            (Some(v), Some(rec)) => f(v).as_deref() == Some(rec),
-                            (None, Some(_)) => true,
-                        }
-                    };
-                let key_ok = given(&env.opts.operator, "operator_did", &|v| {
-                    OperatorKey::parse(v).ok().map(|k| k.did())
-                });
-                let age_ok = given(&env.opts.age_recipient, "age_recipient", &|v| {
-                    AgeRecipient::parse(v).ok().map(|a| a.as_str().to_owned())
-                });
-                if key_ok && age_ok {
-                    if let (Some(did), Some(age)) = (
-                        env.rec.input("operator_did"),
-                        env.rec.input("age_recipient"),
-                    ) {
-                        let npub =
-                            OperatorKey::parse(did).map_or_else(|_| "?".to_owned(), |k| k.npub());
-                        env.ui.line(&format!("  recorded operator DID:  {did}"))?;
-                        env.ui.line(&format!("  recorded operator npub: {npub}"))?;
-                        env.ui.line(&format!("  recorded age recipient: {age}"))?;
-                    }
-                    Ok(Check::Done)
-                } else {
-                    Ok(Check::Pending("the operator key and age recipient are not recorded, or differ from the ones given now".into()))
-                }
-            }
+            Self::Inputs => check_inputs(env),
             Self::Accounts => {
                 let name = &env.inst.node_user;
                 if env.facts.account(name).is_none() {
@@ -360,7 +316,9 @@ impl Stage {
                     .map_err(|f| DeployError::failed(format!("{}: {}", f.what, f.output)))?;
                 Ok(match owned_items_ok(out.code, &out.stdout) {
                     Ok(()) => Check::Done,
-                    Err(why) => Check::Pending(format!("stratum-host.sh check: {why}")),
+                    Err(why) => {
+                        Check::Pending(format!("stratum-host.sh check: {}", last_line(&why)))
+                    }
                 })
             }
         }
@@ -606,6 +564,52 @@ fn download_all(env: &mut Env<'_, '_>) -> Result<(), Failure> {
             output: f.found.clone(),
         }),
         None => Ok(()),
+    }
+}
+
+/// The inputs stage's check: the recorded public values belong to this
+/// instance and match what was given now.
+fn check_inputs(env: &mut Env<'_, '_>) -> Result<Check, DeployError> {
+    if let Some(recorded) = env.rec.input("instance") {
+        if recorded != env.inst.name {
+            return Err(DeployError::refused(format!(
+                    "the state file in {} was written for the instance `{recorded}`, and this run is for `{}`. The recorded public key and recipient belong to the other instance and are not adopted. Use a state directory of its own for each instance, or move the state file aside",
+                    env.inst.state_dir.display(),
+                    env.inst.name
+                )));
+        }
+    } else if env.rec.input("operator_did").is_some() {
+        return Ok(Check::Pending(
+            "the state file holds a key but not the instance it was for, so it is not adopted"
+                .into(),
+        ));
+    }
+    let given = |opt: &Option<String>, key: &str, f: &dyn Fn(&str) -> Option<String>| -> bool {
+        match (opt, env.rec.input(key)) {
+            (_, None) => false,
+            (Some(v), Some(rec)) => f(v).as_deref() == Some(rec),
+            (None, Some(_)) => true,
+        }
+    };
+    let key_ok = given(&env.opts.operator, "operator_did", &|v| {
+        OperatorKey::parse(v).ok().map(|k| k.did())
+    });
+    let age_ok = given(&env.opts.age_recipient, "age_recipient", &|v| {
+        AgeRecipient::parse(v).ok().map(|a| a.as_str().to_owned())
+    });
+    if key_ok && age_ok {
+        if let (Some(did), Some(age)) = (
+            env.rec.input("operator_did"),
+            env.rec.input("age_recipient"),
+        ) {
+            let npub = OperatorKey::parse(did).map_or_else(|_| "?".to_owned(), |k| k.npub());
+            env.ui.line(&format!("  recorded operator DID:  {did}"))?;
+            env.ui.line(&format!("  recorded operator npub: {npub}"))?;
+            env.ui.line(&format!("  recorded age recipient: {age}"))?;
+        }
+        Ok(Check::Done)
+    } else {
+        Ok(Check::Pending("the operator key and age recipient are not recorded, or differ from the ones given now".into()))
     }
 }
 

@@ -471,7 +471,7 @@ fn gd15_a_dry_run_shows_every_command_and_changes_nothing() {
 }
 
 #[test]
-fn gd16_preflight_alone_writes_nothing_and_runs_no_command() {
+fn gd16_preflight_alone_writes_nothing_and_runs_only_the_read_only_instance_check() {
     let tmp = tempfile::tempdir().unwrap();
     let h = host(tmp.path());
     let mut opts = options();
@@ -489,7 +489,7 @@ fn gd16_preflight_alone_writes_nothing_and_runs_no_command() {
 }
 
 #[test]
-fn gd16_a_failing_preflight_prints_what_why_and_remedy_and_runs_nothing() {
+fn gd16_a_failing_preflight_prints_what_why_and_remedy_and_changes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let h = host(tmp.path());
     h.with(|w| w.cgroup_v2 = false);
@@ -1121,7 +1121,7 @@ fn b2_an_account_that_useradd_leaves_without_ranges_stops_the_stage_with_command
 }
 
 #[test]
-fn b2_prepare_without_a_tenant_home_stops_at_item_2_and_the_flow_invents_none() {
+fn b2_a_missing_tenant_home_fails_preflight_and_the_flow_invents_none() {
     let tmp = tempfile::tempdir().unwrap();
     let h = host(tmp.path());
     h.with(|w| {
@@ -1134,15 +1134,14 @@ fn b2_prepare_without_a_tenant_home_stops_at_item_2_and_the_flow_invents_none() 
             .insert("/etc/stratum/instances/forum.env".into(), text);
     });
     let run = run_agreeing(&h, tmp.path(), &options());
-    let err = run.result.unwrap_err();
-    assert_eq!(err.exit_code(), 1);
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    // Preflight says so, with the key to add, before anything changes.
     assert!(
-        err.message().contains("dry run of prepare failed")
-            && err.message().contains("--tenant-home"),
+        run.out.contains("FAIL tenant-home-unset") && run.out.contains("STRATUM_TENANT_HOME="),
         "{}",
-        err.message()
+        run.out
     );
-    assert!(!h.0.borrow().prepared);
+    assert_eq!(h.mutations(), Vec::new());
     assert!(
         h.log()
             .iter()

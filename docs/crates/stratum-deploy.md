@@ -6,7 +6,7 @@ The guided host deployment: a root-only command that takes a fresh host towards 
 
 `stratum-deploy` orchestrates the scripts that already exist: `deploy/host/stratum-instance` and, through it, `deploy/host/stratum-host.sh`. It does not reimplement an item of either. For each stage it prints what the stage does and why, prints every command with its arguments and environment, and runs them only after you answer. A second run checks every stage again and trusts nothing it recorded.
 
-It never opens a port, edits a firewall or a cloud security list, starts a tunnel or a reverse proxy, switches on federation egress, job egress, the LAN class or actuation, or takes a secret key. The flow's own commands are `useradd`, `curl`, `mv`, `rm` and `mkdir`, by bare name on a fixed path, and the one `stratum-instance` script, by its full path; the real executor refuses any other program, and any other path whatever its file name, before it spawns. **`stratum-instance` then runs what `stratum-host.sh` runs** (`useradd`, `usermod`, `loginctl`, `setfacl`, `systemctl`, `runuser`): the allow-list limits the flow's argv, not what the scripts do. Under `--dry-run` the executor also refuses any command marked as changing the host.
+It never opens a port, edits a firewall or a cloud security list, starts a tunnel or a reverse proxy, switches on federation egress, job egress, the LAN class or actuation, or takes a secret key. The flow's own commands are the four programs `useradd`, `curl`, `mv` and `rm`, plus `mkdir`, by bare name on a fixed path, and the one `stratum-instance` script, by its full path; the real executor refuses any other program, and any other path whatever its file name, before it spawns. **`stratum-instance` then runs what `stratum-host.sh` runs** (`useradd`, `usermod`, `loginctl`, `setfacl`, `systemctl`, `runuser`): the allow-list limits the flow's argv, not what the scripts do. Under `--dry-run` the executor also refuses any command marked as changing the host.
 
 ## What root trusts
 
@@ -34,7 +34,7 @@ The instance file `/etc/stratum/instances/<instance>.env` (see `deploy/examples/
 | `--rootless-extras-url`, `--slirp4netns-url` | Download a file, after showing its URL and the digest you gave and asking. An https URL only |
 | `--operator`, `--age-recipient` | Your public key (a `did:nostr:` DID or an `npub1…`) and your public `age1…` recipient. Asked for when absent. A secret key is refused |
 | `--dry-run` | Run every check, print every command, change nothing, the state file included |
-| `--yes` | Answer plain yes or no questions with yes. It never answers a typed confirmation, a question about drift, or a request for a public key |
+| `--yes` | Answer plain yes or no questions with yes. It never answers a typed confirmation, a question about drift, a request for a public key, or the two questions that confirm one. So a first run, which must record the key and recipient, needs a terminal even with `--yes`; only a rerun with the inputs already recorded can run without one |
 | `--preflight-only` | Stop after preflight |
 
 Exit status: 0 done, 1 a check or command failed, 2 refused (no root, a container, a bad or secret-shaped input), 3 stopped because nobody could answer (no terminal and no `--yes`, a typed confirmation with no terminal, or an answer of no).
@@ -68,6 +68,7 @@ Each failure prints **what was found**, **why Stratum needs it** and **a remedy 
 | `port-in-use` | something listens on a loopback port of the instance |
 | `public-listener` | something listens on a non-loopback address at one of the instance's ports |
 | `clock` | the clock is not synchronised |
+| `tenant-home-unset`, `tenant-home-exists` | the tenant account is to be created and `STRATUM_TENANT_HOME` is not set (`prepare` stops at item 2 asking for `--tenant-home`, which the flow cannot pass), or the path already exists |
 | `account-root` | the existing node account is user ID 0, or another name for root |
 | `account-subids` | the existing node account has not exactly one UID range and one GID range of 65536 or more (remedy as commands; the flow never runs `usermod`) |
 | `listeners-unknown` | `ss` cannot list the listening sockets (the two listener checks then could not be trusted) |

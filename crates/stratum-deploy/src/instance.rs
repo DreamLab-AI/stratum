@@ -28,6 +28,9 @@ pub struct Instance {
     pub state_dir: PathBuf,
     /// The unpacked release holding `deploy/`.
     pub release_dir: PathBuf,
+    /// The home `prepare` gives the tenant account when it creates it
+    /// (`STRATUM_TENANT_HOME`); `None` when the file does not set it.
+    pub tenant_home: Option<PathBuf>,
 }
 
 /// Refuses a key set twice, as `stratum-instance` does: which line wins is
@@ -133,6 +136,10 @@ impl Instance {
             gate_port: port("STRATUM_GATE_PORT")?,
             state_dir: path("STRATUM_STATE_DIR")?,
             release_dir: path("STRATUM_RELEASE_DIR")?,
+            tenant_home: match get("STRATUM_TENANT_HOME") {
+                None => None,
+                Some(_) => Some(path("STRATUM_TENANT_HOME")?),
+            },
         };
         if need("STRATUM_INSTANCE")? != name {
             return Err(DeployError::failed(

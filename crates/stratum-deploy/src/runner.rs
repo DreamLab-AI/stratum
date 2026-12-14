@@ -134,6 +134,8 @@ fn report_preflight(
         gate_port: inst.gate_port,
         state_dir: &inst.state_dir,
         node_user: &inst.node_user,
+        tenant_user: &inst.tenant_user,
+        tenant_home: inst.tenant_home.as_deref(),
         extras: opts.extras.as_ref(),
         slirp: opts.slirp.as_ref(),
         extras_download: opts.extras_url.is_some(),

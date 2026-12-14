@@ -34,6 +34,8 @@ fn findings(host: &FakeHost, profile: Profile, images: ImageSource) -> Vec<Findi
             gate_port: 7471,
             state_dir: Path::new("/var/lib/stratum-host-state/forum"),
             node_user: "stratum-node",
+            tenant_user: "stratum-jobs",
+            tenant_home: Some(Path::new("/home/stratum-jobs")),
             extras: Some(&extras),
             slirp: Some(&slirp),
             extras_download: false,
@@ -391,4 +393,42 @@ fn gd19_the_authorized_keys_warning_says_a_custom_file_is_not_inspected() {
         w.accounts.insert("stratum-node".into(), a);
     });
     assert!(warned(&h, "account-authorized-keys").remedy[0].contains("AuthorizedKeysFile"));
+}
+
+#[test]
+fn gd17_a_tenant_account_to_create_needs_a_home_that_does_not_exist_yet() {
+    let h = FakeHost::healthy();
+    let (extras, slirp) = artifacts();
+    let run = |home: Option<&Path>| {
+        preflight::run(
+            &h,
+            &Input {
+                profile: Profile::Full,
+                images: ImageSource::Build,
+                node_port: 7470,
+                gate_port: 7471,
+                state_dir: Path::new("/var/lib/stratum-host-state/forum"),
+                node_user: "stratum-node",
+                tenant_user: "stratum-jobs",
+                tenant_home: home,
+                extras: Some(&extras),
+                slirp: Some(&slirp),
+                extras_download: false,
+                slirp_download: false,
+            },
+        )
+    };
+    fails(&run(None), "tenant-home-unset");
+    h.with(|w| {
+        w.dirs.push("/home/stratum-jobs".into());
+    });
+    fails(
+        &run(Some(Path::new("/home/stratum-jobs"))),
+        "tenant-home-exists",
+    );
+    // An existing tenant account needs neither.
+    h.with(|w| {
+        w.accounts.insert("stratum-jobs".into(), clean_account(950));
+    });
+    assert_eq!(run(None), Vec::new());
 }

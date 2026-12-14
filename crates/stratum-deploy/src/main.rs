@@ -74,7 +74,8 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
     /// Answer plain yes/no questions with yes. Never answers a typed
-    /// confirmation or a question about drift.
+    /// confirmation, a question about drift, a request for a public key or the
+    /// two questions that confirm one.
     #[arg(long)]
     yes: bool,
     /// Stop after preflight.

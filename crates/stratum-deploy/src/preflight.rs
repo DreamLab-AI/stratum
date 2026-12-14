@@ -70,6 +70,10 @@ pub struct Input<'a> {
     pub state_dir: &'a Path,
     /// The node daemon account's name.
     pub node_user: &'a str,
+    /// The tenant daemon account's name.
+    pub tenant_user: &'a str,
+    /// `STRATUM_TENANT_HOME` from the instance file, if set.
+    pub tenant_home: Option<&'a Path>,
     /// The rootless extras archive.
     pub extras: Option<&'a Artifact>,
     /// The `slirp4netns` binary.
@@ -175,10 +179,35 @@ pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
             &["timedatectl set-ntp true", "timedatectl show -p NTPSynchronized"],
         ));
     }
+    tenant_home(facts, input, &mut out);
     out.extend(account_failures(facts, input.node_user));
     out.extend(account_warnings(facts, input.node_user));
     out.sort_by_key(|f| f.severity == Severity::Warn);
     out
+}
+
+/// `prepare` makes the tenant account itself and needs a home for it: with none
+/// set it stops at item 2 asking for `--tenant-home`, which this flow cannot
+/// pass, so the instance file must name one, at a path that does not exist yet.
+fn tenant_home(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
+    if facts.account(input.tenant_user).is_some() {
+        return;
+    }
+    match input.tenant_home {
+        None => out.push(fail(
+            "tenant-home-unset",
+            format!("the tenant account {} does not exist and the instance file sets no STRATUM_TENANT_HOME", input.tenant_user),
+            "stratum-host.sh prepare creates the tenant account and stops at item 2 without a home to give it; the flow cannot pass --tenant-home",
+            &["add a line to the instance file, for example: STRATUM_TENANT_HOME=/var/lib/stratum-jobs-<instance>", "the directory must not exist yet and its parent must"],
+        )),
+        Some(home) if facts.exists_in_any_form(home) => out.push(fail(
+            "tenant-home-exists",
+            format!("STRATUM_TENANT_HOME {} already exists", home.display()),
+            "stratum-host.sh prepare refuses to adopt an existing directory as the new tenant account's home",
+            &["name a path that does not exist in STRATUM_TENANT_HOME, or move the directory aside"],
+        )),
+        Some(_) => {}
+    }
 }
 
 fn platform(facts: &dyn Facts, out: &mut Vec<Finding>) {
