@@ -1191,14 +1191,10 @@ fn finish_staged_store(
         "backup_checkpoint".to_owned(),
         backup_checkpoint.to_string(),
     );
-    // The hold lasts until the administrator releases it (Step 5, 5a): a
-    // configuration apply no longer ends it.
-    detail.insert(
-        stratum_store::RESTORE_HOLD_KEY.to_owned(),
-        stratum_store::RESTORE_HOLD_UNTIL_RELEASE.to_owned(),
-    );
+    // The store adds the hold marker: the hold lasts until the administrator
+    // releases it (Step 5, 5a), and a configuration apply no longer ends it.
     let checkpoint = store
-        .append_audit(now, Actor::Operator, RESTORED_ACTION, &detail)
+        .record_restore(now, Actor::Operator, &detail)
         .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
     let members =
         member_summaries(&store).map_err(|err| RestoreError::StagedStore(err.to_string()))?;

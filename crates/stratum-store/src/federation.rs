@@ -7,7 +7,7 @@ use stratum_node_core::{
     UnixTime, MEMORY_ANSWER_KIND,
 };
 
-use crate::audit::{self, action, Actor, AuditDetail};
+use crate::audit::{self, action, Actor, AppendAuditError, AuditDetail, Checkpoint};
 use crate::db::{
     did_from_sql, from_sql_int, time_from_sql, time_to_sql, to_sql_int, DatabaseError,
 };
@@ -1118,6 +1118,58 @@ impl Store {
         restore_hold_in(&self.conn).map(|(hold, _)| hold)
     }
 
+    /// Records that this node was restored from a backup, with the
+    /// `hold = until_release` marker: from now on only
+    /// [`release_restore_hold`](Self::release_restore_hold) ends the hold,
+    /// not a configuration apply. `detail` carries the restore's own fields;
+    /// the marker is added here, so no caller can write a restore record
+    /// without it (`node.restored` is a reserved action).
+    ///
+    /// # Errors
+    ///
+    /// [`AppendAuditError::Database`] for storage failures.
+    pub fn record_restore(
+        &mut self,
+        now: UnixTime,
+        actor: Actor,
+        detail: &AuditDetail,
+    ) -> Result<Checkpoint, AppendAuditError> {
+        let mut detail = detail.clone();
+        detail.insert(
+            RESTORE_HOLD_KEY.to_owned(),
+            RESTORE_HOLD_UNTIL_RELEASE.to_owned(),
+        );
+        self.append_restore_record(now, actor, &detail)
+    }
+
+    /// Plants a restore record as a build before Step 5 wrote it (no `hold`
+    /// marker), so a test can prove the upgrade rule. Not part of a normal
+    /// build.
+    ///
+    /// # Errors
+    ///
+    /// [`AppendAuditError::Database`] for storage failures.
+    #[cfg(feature = "test-support")]
+    pub fn record_restore_before_step_5(
+        &mut self,
+        now: UnixTime,
+        actor: Actor,
+    ) -> Result<Checkpoint, AppendAuditError> {
+        self.append_restore_record(now, actor, &AuditDetail::new())
+    }
+
+    fn append_restore_record(
+        &mut self,
+        now: UnixTime,
+        actor: Actor,
+        detail: &AuditDetail,
+    ) -> Result<Checkpoint, AppendAuditError> {
+        let tx = self.write()?;
+        let checkpoint = audit::append(&tx, now, actor, action::NODE_RESTORED, detail)?;
+        tx.commit().map_err(DatabaseError::from)?;
+        Ok(checkpoint)
+    }
+
     /// Releases the restore hold: the administrator's signed decision that
     /// the original node is gone and this one may federate as its
     /// identity. One `node.restore_released` record, naming the restore it
@@ -1604,5 +1656,25 @@ mod tests {
                 &AuditDetail::new(),
             )
             .is_err());
+    }
+
+    #[test]
+    fn a_caller_cannot_forge_a_restore_record_and_the_real_one_carries_the_hold() {
+        let (_dir, mut store, ..) = bound_store();
+        // A legacy-style record, without the marker, is refused.
+        assert!(store
+            .append_audit(
+                UnixTime::from_secs(1),
+                Actor::Operator,
+                action::NODE_RESTORED,
+                &AuditDetail::new(),
+            )
+            .is_err());
+        assert_eq!(store.restore_hold().unwrap(), RestoreHold::None);
+        // The dedicated function adds the marker whatever the detail holds.
+        store
+            .record_restore(UnixTime::from_secs(2), Actor::Operator, &AuditDetail::new())
+            .unwrap();
+        assert_eq!(store.restore_hold().unwrap(), RestoreHold::UntilRelease);
     }
 }

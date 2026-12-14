@@ -19,6 +19,11 @@ stratum-node-core.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 
+[features]
+# Lets another crate's tests plant a restore record as a build before Step 5
+# wrote it. Never enabled by a normal build.
+test-support = []
+
 [dev-dependencies]
 hex.workspace = true
 stratum-node-config.workspace = true

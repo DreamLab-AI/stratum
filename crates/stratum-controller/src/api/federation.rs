@@ -32,13 +32,14 @@ use stratum_node_core::{
 use stratum_signer::wire::FederationWrapRequest;
 use stratum_store::{
     FederationError, FederationPeer, InboxEntry, Mutation, NewOutboxMessage, NewPeer, OutboxEntry,
+    StoredResponse,
 };
 
 use super::context::{require_admin, Mutating, RequestCtx};
 use super::error::{from_stored, json, stored_json, ApiError};
 use super::lifecycle::check_node;
 use super::{blocking, parse_body, Ctx};
-use crate::server::App;
+use crate::server::{App, Core};
 
 pub(super) fn router() -> Router<App> {
     Router::new()
@@ -246,7 +247,7 @@ async fn release_hold(State(app): State<App>, Extension(ctx): Ctx) -> Response {
 fn handle_release_hold(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let mut core = app.core();
     let verified = match ctx.authenticate_mutation(&core.store, now, require_admin)? {
-        Mutating::Stored(response) => return Ok(from_stored(response)),
+        Mutating::Stored(response) => return stored_release(&core, response),
         Mutating::Fresh(verified) => verified,
     };
     let req: ReleaseHoldRequest = parse_body(ctx)?;
@@ -265,7 +266,7 @@ fn handle_release_hold(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
         })
         .map_err(fed_error)?;
     if outcome.is_replayed() {
-        return Ok(from_stored(outcome.response().clone()));
+        return stored_release(&core, outcome.response().clone());
     }
     core.runtime.restored = false;
     core.runtime.restored_until_apply = false;
@@ -274,6 +275,26 @@ fn handle_release_hold(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
     // end of their poll interval.
     app.federation_wake.notify_waiters();
     Ok(from_stored(outcome.response().clone()))
+}
+
+/// The answer to a resend of a release: the stored response, unless the node
+/// is held now. The stored response is looked up by event ID before the
+/// release's binding to a restore is checked, so after a second restore it
+/// would say `released: true` for a node that is held. That release was for
+/// an earlier restore.
+fn stored_release(core: &Core, stored: StoredResponse) -> Result<Response, ApiError> {
+    if core
+        .store
+        .restore_hold()
+        .map_err(|e| ApiError::internal(&e))?
+        .is_held()
+    {
+        return Err(ApiError::conflict(
+            "this release was for an earlier restore; the node has been restored since and is \
+             held again, so it needs a new release",
+        ));
+    }
+    Ok(from_stored(stored))
 }
 
 async fn send_message(State(app): State<App>, Extension(ctx): Ctx) -> Response {

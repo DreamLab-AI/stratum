@@ -144,10 +144,12 @@ impl Runtime {
 
     /// Whether the node may open a relay connection or answer a federated
     /// request now: it is not held after a restore and the running
-    /// configuration has `federation.egress_enabled` on. The one place the
-    /// four paths (outbox delivery, relay subscriptions, the inbound wrap
-    /// and the memory answer and request routes) read it from, so they
-    /// cannot drift.
+    /// configuration has `federation.egress_enabled` on. The one place three
+    /// paths (outbox delivery, relay subscriptions, and the memory answer
+    /// and request routes) read it from, so they cannot drift. The inbound
+    /// wrap (`federation::receive`) does not use it: it checks the hold
+    /// only, because with egress off and no hold a node still takes a wrap
+    /// handed to it.
     pub(crate) fn federation_allowed(&self) -> bool {
         !self.restored && self.running.config().federation_egress_enabled()
     }

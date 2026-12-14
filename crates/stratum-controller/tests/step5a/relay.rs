@@ -204,11 +204,11 @@ fn fr1_fr3_a_held_node_dials_no_relay_and_a_released_one_does() {
     let s = Held::start(Egress::On, Some(ca_only(certs.path())));
     let peer = PeerSigner::start();
     trust(&s.node, peer.did, &relay.url());
-    let s = s.restart_restored(Restore::Step5);
     // The node that was running before the restart (not held, with the peer
-    // already trusted) may have dialled the relay; only what the held node
-    // does is counted.
-    relay.reset();
+    // already trusted) may have dialled the relay. The count is zeroed once
+    // it is stopped and before the held node boots, so a dial the held node
+    // makes at start-up is counted.
+    let s = s.restart_restored_then(Restore::Step5, || relay.reset());
     assert!(restored(&s.node));
     std::thread::sleep(POLL * 3);
     assert_eq!(relay.connections(), 0, "no connection while held");
@@ -438,8 +438,10 @@ fn fr6_a_restored_node_stays_off_the_relay_until_released() {
     let a_did = a.node.did;
     let Held { node, .. } = a;
     node.stop();
-    let (_target, _pod, a2) = restore_and_start(&dir, &identity, a_did, &ca);
+    // Zeroed after the original has stopped and before the restored node
+    // boots, so a dial the held node makes at start-up is counted.
     a_path.reset();
+    let (_target, _pod, a2) = restore_and_start(&dir, &identity, a_did, &ca);
     assert_eq!(a2.did, a_did, "the restored node is the same identity");
     assert!(restored(&a2), "held after the restore");
 

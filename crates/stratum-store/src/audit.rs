@@ -220,7 +220,9 @@ pub mod action {
     /// reason, count.
     pub const EGRESS_REFUSED: &str = "egress.refused";
 
-    /// A node was restored from a backup (written by `stratumd restore`).
+    /// A node was restored from a backup. Reserved: only
+    /// [`Store::record_restore`](crate::Store::record_restore) writes it, so
+    /// the `hold` marker cannot be left off.
     /// A record that carries `hold = until_release` keeps the node held
     /// until [`NODE_RESTORE_RELEASED`]; one without it (a restore before
     /// Step 5) is released by the next configuration apply instead.
@@ -249,9 +251,10 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 78] = [
+    pub(crate) const RESERVED: [&str; 79] = [
         GENESIS,
         NODE_DID_RECORDED,
+        NODE_RESTORED,
         NODE_RESTORE_RELEASED,
         BOOTSTRAP_TOKEN_INSTALLED,
         ADMINISTRATOR_BOUND,

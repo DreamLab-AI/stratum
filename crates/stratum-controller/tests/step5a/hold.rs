@@ -93,6 +93,18 @@ impl Held {
     /// Stops the node, appends the record `stratumd restore` writes, and
     /// starts it again: the node as a restore leaves it.
     pub(crate) fn restart_restored(self, restore: Restore) -> Self {
+        self.restart_restored_then(restore, || ())
+    }
+
+    /// As [`restart_restored`](Self::restart_restored), running `before_boot`
+    /// once the old node is stopped and the restore recorded, and before the
+    /// restored node boots: a test that counts relay dials zeroes its counter
+    /// there, so a dial made at start-up is counted.
+    pub(crate) fn restart_restored_then(
+        self,
+        restore: Restore,
+        before_boot: impl FnOnce(),
+    ) -> Self {
         let Self {
             node,
             volume,
@@ -101,20 +113,14 @@ impl Held {
         } = self;
         node.stop();
         let mut store = stratum_store::Store::open(volume.state.join("stratum.db")).expect("store");
-        let mut detail = AuditDetail::new();
-        if restore == Restore::Step5 {
-            // The literal key and value, as a restore writes them.
-            detail.insert("hold".to_owned(), "until_release".to_owned());
+        let now = stratum_node_core::UnixTime::from_secs(real_now());
+        match restore {
+            Restore::Step5 => store.record_restore(now, Actor::Operator, &AuditDetail::new()),
+            Restore::Earlier => store.record_restore_before_step_5(now, Actor::Operator),
         }
-        store
-            .append_audit(
-                stratum_node_core::UnixTime::from_secs(real_now()),
-                Actor::Operator,
-                RESTORED_ACTION,
-                &detail,
-            )
-            .expect("a restore record");
+        .expect("a restore record");
         drop(store);
+        before_boot();
         let node = boot(&volume, &pod, ca.as_ref());
         Self {
             node,
@@ -295,6 +301,58 @@ fn fr4_the_release_is_signed_audited_replayable_and_lasting() {
 
     let s = s.restart();
     assert!(!restored(&s.node), "released after a restart");
+}
+
+/// FR4: the signed release event itself, resent after a second restore, is
+/// not answered with the stored 200. The stored answer is found by event ID
+/// before the release's binding to a restore is checked, so the handler
+/// must refuse it while the node is held again.
+#[test]
+fn fr4_a_release_resent_after_a_second_restore_is_refused_not_replayed() {
+    let s = Held::start(Egress::On, None).restart_restored(Restore::Step5);
+    let body = json!({"node": s.node.did.to_string(), "operation_id": op("release")}).to_string();
+    let req = s
+        .node
+        .admin_post_req(&admin(), "/api/v1/restore/release", body.as_bytes());
+    let first = s.node.admin(req.clone());
+    assert_eq!(first.status, 200, "release: {}", first.text());
+    assert!(!restored(&s.node));
+    let again = s.node.admin(req.clone());
+    assert_eq!(
+        again.status, 200,
+        "a resend while released is the stored answer"
+    );
+    assert_eq!(again.body, first.body);
+
+    // Backed up after the release and restored again: held once more. A real
+    // restore is offline and the node restarts on a new address, which a
+    // signed request's URL would not match, so the record is written to the
+    // running node's store; the handler reads the hold from the audit chain.
+    s.node
+        .store()
+        .record_restore(
+            stratum_node_core::UnixTime::from_secs(real_now()),
+            Actor::Operator,
+            &AuditDetail::new(),
+        )
+        .expect("a second restore record");
+    assert!(s.node.store().restore_hold().expect("hold").is_held());
+    let resent = s.node.admin(req);
+    assert_eq!(resent.status, 409, "the old event: {}", resent.text());
+    assert!(
+        resent.text().contains("earlier restore"),
+        "it says why: {}",
+        resent.text()
+    );
+    assert!(s.node.store().restore_hold().expect("hold").is_held());
+    assert_eq!(
+        audited(&s.node, "node.restore_released").len(),
+        1,
+        "nothing new written"
+    );
+    let fresh = release(&s.node, &op("release"));
+    assert_eq!(fresh.status, 200, "a new release works: {}", fresh.text());
+    assert!(!s.node.store().restore_hold().expect("hold").is_held());
 }
 
 /// A restore recorded before Step 5 (no `hold` key) keeps its old rule: the

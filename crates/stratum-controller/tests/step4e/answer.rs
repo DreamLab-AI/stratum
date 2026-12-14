@@ -404,11 +404,9 @@ fn mg18_on_a_restored_node_nothing_is_read_or_answered() {
     assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
     s.node()
         .store()
-        .append_audit(
+        .record_restore_before_step_5(
             UnixTime::from_secs(s.node().now()),
             stratum_store::Actor::Operator,
-            stratum_controller::RESTORED_ACTION,
-            &stratum_store::AuditDetail::new(),
         )
         .expect("a restore record");
     let Granting {
