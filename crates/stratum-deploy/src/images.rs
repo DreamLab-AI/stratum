@@ -14,7 +14,7 @@
 //!   not under the `docker compose build` client this flow starts. A
 //!   `systemd-run --scope` around the client would cap the client only, so the
 //!   flow does not pretend: preflight refuses a host below
-//!   [`BUILD_MIN_MEMORY`](crate::preflight::BUILD_MIN_MEMORY) and the stage
+//!   [`BUILD_MIN_MEMORY`] and the stage
 //!   says that nothing limits the build.
 //! * **No read of which images exist.** `stratum-instance` offers no read-only
 //!   way to list the images a daemon holds, so the stage is offered on every
