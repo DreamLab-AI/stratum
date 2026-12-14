@@ -55,6 +55,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | `member release-workspace <did> [--reason TEXT] [--operation-id ID] [-y]` | Frees a removed or cancelled member's workspace slot now, before the grace ends, and wipes it. Cannot be undone: workspaces are in no backup. Pod data, the member's record and `purge_not_before` are not touched. Exit 48 while a container of the member or one mounting the slot exists; `--reason` is 1 to 200 characters, kept in the audit trail. | yes | yes |
 | `join --invitation ID --node DID --origin … [--connect …] [--wait-secs N] [-y]` | Tenant. Checks the admission notice, redeems the invitation, waits for the pod, writes, reads and deletes a probe, writes the profile card and its ACL, then confirms. A suspended key stops before the notice is shown. | tenant key | gate |
 | `pod ls`, `pod get`, `pod put`, `pod rm`, `pod acl get`, `pod acl put` | Tenant. Reads and writes resources and ACLs through the gate; `rm` never deletes the root ACL. `pod get` and `pod acl get` take `-o`/`--output FILE`, which writes the bytes to a new file (mode `0600`) instead of standard output. | tenant key | gate |
+| `vault push <dir>`, `vault pull <dir>`, `vault sync <dir>`, `vault status <dir>` with `[--name NAME] [--include-obsidian-config]` | Tenant (Step 5, 5b). Mirrors a folder a note editor edits into the caller's own pod under `vault/<name>/`. `push` writes blobs then the manifest, all conditional, and refuses (exit 31) when the pod is ahead; `pull` applies the pod's revision whole and keeps both versions of anything changed on both sides, never writing to the pod; `sync` is a pull then a push; `status` writes nothing. Exit 69 when the sync completed but a conflict was kept or a file skipped. See [Step 5b additions](#step-5b-additions-vault-sync) and the [member guide](../vault-sync.md). | tenant key | gate |
 | `profile init [--replace]` | Tenant. Writes the public profile card `/pods/<key>/profile/card.jsonld` and its ACL, reading first and creating only what is missing. A card that names the owner is left alone. A card that does not is reported and left alone, exit 7, unless `--replace`. An existing ACL is kept as it is. | tenant key | gate |
 | `profile show <did>` | Reads any member's profile with an unsigned request and prints it. Needs no key. Exit 13 when there is none. | no | gate |
 | `attach [SESSION] [--cols N] [--rows N]` | Tenant. Attaches the terminal to the member's persistent interactive workspace (`tmux` in `/workspace`) through the gate. `SESSION` is 1 to 32 characters: lowercase letters, digits, `-` or `_`, starting with a lowercase letter or digit; `--cols` and `--rows` give the terminal size explicitly and are read from the terminal when omitted. A 503 `busy` with `Retry-After` on the attach request (a node that has only just started refuses session requests for a short while) is waited out, signed afresh each time, for at most three minutes in all; the first wait prints one line to standard error. From `0.1.0-alpha.24`, when the node says whether the worker was reused, `attach` prints one line to standard error before the stream opens, in every output format: `workspace worker: reused`, or `workspace worker: new (started or replaced for this attach)`. A node before alpha.24 does not say, and nothing is printed. Standard output stays the terminal stream, so `--json` adds no JSON to it. Only that answer is waited out: the gate's own 429 and any other 503 on the attach request are reported at once. | tenant key | gate |
@@ -111,6 +112,7 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 66 | `app secret list`: a secret the application requires has no value; the list was printed |
 | 67 | `terms_changed`, or the client's own check of the egress terms found them not to be the ones shown; nothing was consented |
 | 68 | `app egress`: the member consented to destinations and none is in force now; the list was printed |
+| 69 | `vault push`, `vault pull`, `vault sync`: the sync completed, but a conflict was kept (both versions are in the folder and the pod), a file was skipped (a link, a file over the limit, an unreadable file, a name that cannot be synced) or a path could not be applied; the report says which |
 
 `app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`, `pod_unavailable`, `insufficient_storage`, `app_forbidden` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).
 
@@ -222,3 +224,34 @@ Contract: [Step 4f, slice 2](../expectations/step-4f.md#step-4f-slice-2-secrets-
 
 - `stratum app secret list <installation>`, `set <installation> <name> --node <DID> [--file PATH]` (standard input without it), `delete <installation> <name>`. The value is read from a file or standard input exactly as it is (1 to 4,096 bytes), **never from an argument**, encrypted on this machine with `age` (`age::pq`, the one new dependency, the workspace's pin) to the recipient the node states, **after** the node key's signature over that recipient verifies against the node DID the member names with `--node <DID>` (environment `STRATUM_NODE`, **required** for `set`, as `join --node` is; nothing is saved) and is within 300 seconds of the client's clock, and after the node answering has reported that DID in its notice; a failure is exit 65 and nothing is sent. `set` prints `SECRET_STATEMENT` (the operator can read every secret; an application can send it anywhere) on standard error and asks unless `--yes`. A retry is a new request, because `age` makes a different file each time.
 - Exit codes 65 (`secret_refused`: the local checks and `secret_undeclared`, `secret_invalid`, `secret_stale`) and 66 (`app secret list` when a required secret has no value). The design had 60 and 61; the forum tier took 60 to 63.
+
+## Step 5b additions: vault sync
+
+`stratum vault push|pull|sync|status <dir>` ([contract](../expectations/step-5.md#5b-vault-sync), VS1 to VS27; [member guide](../vault-sync.md)). Client only: signed with the member's own key file through the gate, with no change to the node, the gate or `stratum-node-core`. Public items: `VaultOptions`, `DEFAULT_VAULT_NAME`, `Session::vault_push`, `vault_pull`, `vault_sync`, `vault_status`, and the exit code `exit::VAULT_ATTENTION` (69).
+
+**Layout.** `/pods/<pk>/vault/<name>/manifest.json` (mutable) and `/pods/<pk>/vault/<name>/blobs/<sha256 hex>` (immutable, created with `If-None-Match: *`). A real file name never becomes a pod name; it is carried in the manifest. Blob names are the SHA-256 of the content, so the pod copy is not browsable by note name without the manifest, and anyone allowed to list the container can confirm that a known file is present. Sharing one note by ACL is not designed.
+
+**The manifest format** (`format` `stratum-vault-manifest/1`; 5c reads it). One JSON object, serialised compactly with files in path order, at most 8 MiB:
+
+```json
+{
+  "format": "stratum-vault-manifest/1",
+  "vault": "main",
+  "revision": 7,
+  "files": [
+    {"path": "Daily/2026-12-14 Café.md", "pod": "<64 hex>", "size": 812, "sha256": "<64 hex>"}
+  ]
+}
+```
+
+`revision` counts from 1 and goes up by one for each push that changes anything. `path` is vault-relative, `/`-separated UTF-8, with no empty, `.` or `..` segment, no backslash, no control character, no drive letter and no leading `/`, and not under `.stratum-vault/`, `.git/`, `.trash/` or (unless the vault was started with `--include-obsidian-config`) `.obsidian/`. `pod` must equal `sha256`, 64 lower-case hex digits. No two paths are equal or differ only by ASCII case, and no path is also a folder of another. Unknown fields and unknown `format` values are refused. A reader refuses the whole document if any entry fails.
+
+**Order and conditions.** A push writes each missing blob with `If-None-Match: *` (a 412 means it is there), then the manifest with `If-None-Match: *` (first revision) or `If-Match: <tag read>`; then deletes, each with `If-Match` of a tag just read by `HEAD`, the blobs the previous manifest named and the new one does not. The deletes are recorded in the state file before the manifest write, and before any delete (fresh or resumed) the manifest is read again and every blob it names is dropped from the list. After the manifest write, every blob the push relied on as already present is checked with `HEAD` and written again if missing.
+
+**Three-way comparison.** For each path: the base (the digest in `state.json`), the folder's digest, and the manifest's. Equal folder and manifest: nothing to do. Manifest equal to base: a push's business. Folder equal to base: the pod's change is applied (written or deleted). Otherwise both changed: two files, the pod's copy keeps the name and the folder's bytes go to `<stem>.conflict-<8 hex>.<ext>` (hard-linked into place, so an existing file is never replaced); an edit against a delete keeps the edit.
+
+**State file** `<dir>/.stratum-vault/state.json` (`stratum-vault-state/1`, mode 0600, replaced by rename): the member's public key, the origin, the vault name, whether `.obsidian/` is synced, the revision and entity tag last synced, the base digest and size of each file, the paths held back, and the blobs still to delete. A folder whose state names another key, origin or vault is refused.
+
+**What it never does.** It never follows a symbolic link (the walk uses `symlink_metadata`; a pull refuses a link on the path it would write), never writes a pod resource unconditionally, never writes outside the folder, never uploads the state folder, and never reads a file over 50 MiB. It sends at most 8 requests a second.
+
+**Limits.** An 8 MiB manifest (about 38,000 files with 45-byte paths; an entry costs about 175 bytes plus the path); a file over 50 MiB, or over the node's own write limit (default 16 MiB), is skipped and named. Unicode normalisation is not handled (two normal forms of one name are two files); case folding is ASCII only.

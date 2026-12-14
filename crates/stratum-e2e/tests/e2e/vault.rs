@@ -239,7 +239,7 @@ fn vs3_awkward_names_reach_a_second_folder_unchanged() {
     stack.admit(&a);
     let (d1, d2) = (device(&stack, "d1"), device(&stack, "d2"));
     let long = format!("{}.md", "n".repeat(250));
-    let deep = format!("{}/leaf.md", vec!["deep"; 12].join("/"));
+    let deep = format!("{}/leaf.md", ["deep"; 12].join("/"));
     let names = [
         "Daily/2026-12-14 Café.md",
         "100% done #1.md",

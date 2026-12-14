@@ -111,21 +111,35 @@ impl Report {
         out.extend(count("sent to the pod", &self.pushed));
         out.extend(count("removed from the vault", &self.removed));
         for (from, to) in &self.renamed {
-            out.push(format!("renamed (no data moved): {from} -> {to}"));
+            out.push(format!(
+                "renamed (no data moved): {} -> {}",
+                sanitize(from),
+                sanitize(to)
+            ));
         }
         for (path, file) in &self.conflicts {
             out.push(format!(
-                "CONFLICT {path}: the pod's copy keeps the name; your version is saved as {file}"
+                "CONFLICT {}: the pod's copy keeps the name; your version is saved as {}",
+                sanitize(path),
+                sanitize(file)
             ));
         }
         for (path, reason) in &self.held {
-            out.push(format!("NOT APPLIED {path}: {reason}"));
+            out.push(format!(
+                "NOT APPLIED {}: {}",
+                sanitize(path),
+                sanitize(reason)
+            ));
         }
         for skipped in &self.skipped {
-            out.push(format!("SKIPPED {}: {}", skipped.path, skipped.reason));
+            out.push(format!(
+                "SKIPPED {}: {}",
+                sanitize(&skipped.path),
+                sanitize(&skipped.reason)
+            ));
         }
         for note in &self.notes {
-            out.push(format!("note: {note}"));
+            out.push(format!("note: {}", sanitize(note)));
         }
         if !self.repaired.is_empty() {
             out.push(format!(

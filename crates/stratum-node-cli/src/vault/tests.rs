@@ -1140,3 +1140,17 @@ fn the_conflict_state_is_resolved_when_the_owner_merges() {
     assert!(!exists(a.path(), &saved));
     assert_eq!(tree(a.path()), tree(b.path()));
 }
+
+#[test]
+fn names_are_escaped_before_they_reach_a_terminal() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "ok.md", b"fine");
+    // A right-to-left override can make a name read as something else; a
+    // link is skipped and named in the report.
+    let tricky = "evil\u{202e}gpj.md";
+    symlink("ok.md", d.path().join(tricky)).expect("link");
+    let report = push(&pod, d.path()).expect("push");
+    let text = report.lines().join("\n");
+    assert!(text.contains("SKIPPED"), "{text}");
+    assert!(!text.contains('\u{202e}'), "{text:?}");
+}
