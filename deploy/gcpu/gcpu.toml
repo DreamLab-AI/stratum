@@ -1,0 +1,14 @@
+# Set this to the one trusted operator's uid before installation.
+socket_dir = "/run/stratum-gcpu"
+socket_owner = 1000
+socket_mode = "600"
+
+[[server]]
+name = "gcpu"
+kind = "per_connection"
+command = "/usr/bin/python3"
+args = ["-B", "-I", "/opt/stratum-gcpu/sandbox/py/gcpu_mcp_server.py", "--local-gpu", "0", "--encrypted"]
+working_dir = "/opt/stratum-gcpu"
+user = "stratum-gcpu"
+max_connections = 1
+idle_timeout_secs = 300
