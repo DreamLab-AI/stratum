@@ -45,7 +45,7 @@ without pre-generated bindings, CMake).
 | `--key-file <FILE>` | `STRATUM_KEY_FILE` | none | The signing key: one `nsec1…` line in a regular file with no access for group or others (`0600`). Symbolic links are refused. The operator's key for administrator commands; the tenant's own key for `join`, `pod` and `export`. |
 | `--json` | | off | Machine-readable output: one JSON value on standard output; run-time errors as one JSON object on standard error. Command-line usage errors are plain text with exit status 64. |
 
-Tenant commands (`join`, `pod …`, `export`, `profile …`, `app …`, `attach`) take four more options:
+Tenant commands (`join`, `pod …`, `vault …`, `export`, `profile …`, `app …`, `attach`) take four more options:
 
 | Option | Environment | Meaning |
 |---|---|---|
@@ -136,6 +136,7 @@ Nothing waits for the clock.
 | `stratum pod get <path> [-o <file>]` | Reads a resource. With `-o`, writes the bytes to a new file (mode `0600`; an existing file is never overwritten); otherwise to standard output, unchanged into a pipe and with control characters escaped on a terminal. `--json` needs `-o`. |
 | `stratum pod put <path> <file> [--content-type …] [--if-match <etag> \| --create-only]` | Writes a file (at most 1 GiB; the node refuses a body over its `limits.max_pod_body_bytes`, 16 MiB by default) to a resource. The content type is guessed from the file name unless given. `--if-match` writes only over that entity tag; `--create-only` only where nothing is (`If-None-Match: *`). |
 | `stratum pod rm <path> [--yes]` | Deletes a resource or an empty container. Asks first. The root ACL is never deleted: that would lock everyone out, the owner included. |
+| `stratum vault push\|pull\|sync\|status\|repair <dir> [--name NAME] [--include-obsidian-config]` | Mirrors a folder that a note editor such as Obsidian edits into your own pod under `vault/<name>/`, signed with your own key. Every write is conditional; a revision is a manifest written last, so a reader sees only complete revisions; a conflict keeps both versions (`<name>.conflict-<8 hex>.<ext>`); a rename moves no data. `push` refuses (exit 31) when the pod holds a newer revision; `pull` never writes to the pod; `status` writes nothing; `repair` writes again a blob the pod has lost, from the files of this folder. Exit 69: finished, but a conflict was kept or a file skipped. The pod copy is a manifest and content-named blobs, so it cannot be browsed by note name. See the [member guide](https://github.com/DreamLab-AI/stratum/blob/main/docs/vault-sync.md). |
 | `stratum pod acl get [<path>] [-o <file>]` | Reads the ACL beside a resource or container: `x.txt.acl` for `x.txt`, `docs.acl` for `docs/`, and the root ACL `/pods/<pk>.acl` for the pod root. |
 | `stratum pod acl put <path> <file> [--content-type …] [--if-match … \| --create-only]` | Writes the ACL beside a resource or container (`text/turtle` unless given; `""` is the pod root). |
 | `stratum export -o <archive.tar.zst> [--force]` | Exports your own pod; see below. |

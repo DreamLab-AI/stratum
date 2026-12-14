@@ -486,7 +486,7 @@ fn vs7_a_pull_applies_a_revision_whole_or_not_at_all() {
     let report = repair(&pod, b.path()).expect("repair runs");
     assert!(report.needs_attention(), "{report:?}");
     assert_eq!(report.unrepaired.len(), 1);
-    assert!(report.repaired.is_empty());
+    assert_eq!(report.repaired, Vec::<String>::new());
     // A device that holds the bytes repairs it with `vault repair`, and a
     // reader then gets the revision.
     let report = repair(&pod, a.path()).expect("repair");
@@ -935,6 +935,12 @@ fn vs20_status_writes_nothing() {
     pod.clear_log();
     let report = status(&pod, b.path()).expect("status");
     assert_eq!(report.pulled, ["c.md"]);
+    let said = report.lines().join("\n");
+    assert!(
+        said.contains("a pull would write to the folder: 1"),
+        "{said}"
+    );
+    assert!(!said.contains("written to the folder"), "{said}");
     assert!(
         report.notes.iter().any(|n| n.contains("newer revision")),
         "{report:?}"
@@ -1262,4 +1268,17 @@ fn a_refusal_after_a_restore_says_how_to_recover() {
     let report = pull(&pod, d.path()).expect("afresh");
     assert_eq!(report.conflicts.len(), 1, "{report:?}");
     assert_eq!(read(d.path(), "kept.md"), b"theirs");
+}
+
+#[test]
+fn repair_finds_the_bytes_under_another_name_in_the_folder() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "old name.md", b"the bytes");
+    push(&pod, d.path()).expect("r1");
+    // The note was renamed here and not yet pushed; the pod loses the blob.
+    fs::rename(d.path().join("old name.md"), d.path().join("new name.md")).expect("mv");
+    pod.store.borrow_mut().blobs.clear();
+    let report = repair(&pod, d.path()).expect("repair");
+    assert_eq!(report.repaired, [sha(b"the bytes")]);
+    assert_eq!(report.unrepaired, Vec::<String>::new());
 }

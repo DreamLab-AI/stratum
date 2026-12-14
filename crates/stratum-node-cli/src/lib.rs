@@ -34,7 +34,9 @@
 //!   [`ApplicationAction`]; `application egress` sets an application's
 //!   egress approvals) and `installations`. The forum-tier and
 //!   federation commands are `steward` (`invite`), `attach`, `federation`
-//!   (`peer`, `send`, `messages`) and `memory` (`grant`, `remote`).
+//!   (`peer`, `send`, `messages`) and `memory` (`grant`, `remote`). A member's
+//!   folder of notes is mirrored into their own pod by `vault` (`push`,
+//!   `pull`, `sync`, `status`, `repair`); see [`VaultOptions`].
 //!   Every authenticated request is signed with
 //!   [`NostrSecretKey::sign_request_with_nonce`](stratum_node_core::NostrSecretKey::sign_request_with_nonce)
 //!   over the exact URL, method and body bytes sent, with a fresh random
@@ -55,7 +57,7 @@
 //!   whose node has moved on ([`CliError::PlanStale`]). The client starts
 //!   no model and makes no request but to the node.
 //! - **Tenant commands.** `join`, `pod` (`ls`, `get`, `put`, `rm`, `acl get`,
-//!   `acl put`), `export`, `profile init` and `profile show` take a
+//!   `acl put`), `vault`, `export`, `profile init` and `profile show` take a
 //!   [`GateTarget`]: the node's
 //!   [`CanonicalOrigin`], which every request is signed for and named in
 //!   `Host`, and either a loopback [`ConnectAddress`] the request is sent

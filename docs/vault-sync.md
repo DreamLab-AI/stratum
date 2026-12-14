@@ -1,6 +1,6 @@
 # Vault sync: an Obsidian folder in your own pod
 
-`stratum vault` mirrors a folder that a note editor such as Obsidian edits into your own pod, and back. It is a command you run on your own computer with your own key file. Nothing about your key, your notes or your pod passes through anyone else: every request is signed by you, through the node's gate, to your pod only. The contract is [rows VS1 to VS27](expectations/step-5.md#5b-vault-sync); the client reference is [stratum-node-cli](crates/stratum-node-cli.md#step-5b-additions-vault-sync).
+`stratum vault` mirrors a folder that a note editor such as Obsidian edits into your own pod, and back. It is a command you run on your own computer with your own key file. Nothing about your key, your notes or your pod passes through anyone else: every request is signed by you, through the node's gate, to your pod only. The contract is [rows VS1 to VS28](expectations/step-5.md#5b-vault-sync); the client reference is [stratum-node-cli](crates/stratum-node-cli.md#step-5b-additions-vault-sync).
 
 ## What you get
 
@@ -33,7 +33,7 @@
    stratum --key-file ~/.stratum/me.nsec vault pull ~/Notes --origin https://stratum.example
    ```
 
-5. From then on, `vault sync` does a pull and then a push. Run it when you start and finish editing, or from a scheduler. `vault status` shows what a pull and a push would do and changes nothing.
+5. From then on, `vault sync` does a pull and then a push. Run it when you start and finish editing, or from a scheduler. `vault status` shows what a pull and a push would do and changes nothing. `vault repair <folder>` is for the rare case below.
 
 `--name` chooses the vault (`a-z 0-9 -`, default `main`), so one pod can hold more than one. A folder remembers its vault, key and node in `<folder>/.stratum-vault/state.json`; that file is private to you, is never synced and is not for editing. Delete the `.stratum-vault` folder to start the folder afresh: the next sync treats every file as new on both sides, and a file that differs from the pod's becomes a conflict, so nothing is lost.
 
@@ -70,8 +70,9 @@ A rename is a delete and a create that moves no data: the new revision names the
 - **A manifest may have at most 8 MiB**, about 38,000 notes with typical paths. A vault that would exceed it is refused before anything is sent.
 - **Pace.** The client sends at most about 8 requests a second, under the gate's default of 10 for one member, so a first push of 2,000 notes takes about four minutes. A push you stop can be started again.
 - **Names are compared as they are.** Unicode normalisation is not handled: the same name typed as precomposed and as combining characters is two files. A computer that normalises names can then see a clash the pod does not have. Case is folded for ASCII only.
+- **After the node is restored from a backup.** If the pod went back to an older revision than a computer last synced, that computer refuses to sync (it would otherwise trust a pod that is behind it). Move its `.stratum-vault` folder away and run `vault sync`: the folder is then synced afresh, files that differ from the pod's come back as conflicts that keep both versions, and nothing is lost.
 - **One writer at a time per revision.** Two computers pushing at the same moment are ordered by the pod: the second is refused and pulls.
-- **A rare repair.** If the pod's own cleanup and a second computer's push cross, a revision can name a bytes file that is gone. `pull` then reports the revision as incomplete and applies nothing; a computer that holds the notes repairs it by pushing.
+- **A rare repair.** If the pod's own cleanup and a second computer's push cross, a revision can name a bytes file that is gone. `pull` then reports the revision as incomplete and applies nothing; run `stratum vault repair <folder>` on a computer that holds the notes: it writes the missing bytes back from that folder's own files, and reports any it cannot.
 
 ## Safety, in short
 
