@@ -36,17 +36,28 @@ PW="$(cat "$PW_FILE")"
 # statement log (log_min_error_statement defaults to ERROR), the duration logs
 # (log_min_duration_statement and log_min_duration_sample, which print the text
 # of a slow statement), and the QUERY and CONTEXT lines of an error message
-# (log_error_verbosity). All are superuser-settable per session. ON_ERROR_STOP
-# makes a refused SET end the session before the next line is sent, so the
-# password statement is never sent with logging on. -X skips any psqlrc, and the
-# explicit ECHO none keeps psql from echoing what it sends.
+# (log_error_verbosity), the sampled-transaction log (log_transaction_sample_rate),
+# the statistics views (pg_stat_statements keeps utility text, and
+# pg_stat_activity shows the running statement to superusers). All are
+# superuser-settable per session; pg_stat_statements.track is accepted as a
+# placeholder when that module is not loaded. ON_ERROR_STOP makes a refused SET
+# end the session before the next line is sent to the server, so the password
+# statement is never sent with logging on. -X skips any psqlrc; ECHO none keeps
+# psql from echoing what it sends, and VERBOSITY terse with SHOW_CONTEXT never
+# keep the server's CONTEXT line (which quotes a failed EXECUTE) off psql's own
+# standard error.
 docker exec -i "$PG_CONTAINER" psql -X -U stratum_admin -d postgres -v ON_ERROR_STOP=1 << SQL
 \set ECHO none
+\set VERBOSITY terse
+\set SHOW_CONTEXT never
 SET log_statement = 'none';
 SET log_min_error_statement = 'panic';
 SET log_min_duration_statement = -1;
 SET log_min_duration_sample = -1;
 SET log_error_verbosity = 'terse';
+SET log_transaction_sample_rate = 0;
+SET pg_stat_statements.track = 'none';
+SET track_activities = off;
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ROLE}') THEN
