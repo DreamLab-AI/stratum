@@ -102,19 +102,26 @@ cmd_restore() {
   # file: reused if it is already in the secrets directory, made if not.
   "${HERE}/stratum-memory-provision.sh" "$pg" "$owner" "$secrets"
 
+  # A member's memory server creates the table when it starts, so a table that
+  # exists means a server ran here, and the archive's CREATE TABLE would fail.
   existing="$(rows_in "$pg" "$db")" || die "could not read ${db}"
-  if [ "$existing" != "unavailable" ] && [ "$existing" != "0" ]; then
-    die "${db} already holds ${existing} rows; restore only onto a fresh memory volume"
-  fi
+  [ "$existing" = "unavailable" ] \
+    || die "${db} already has a memory_entries table (${existing} rows); restore only onto a fresh memory volume, before any member's memory server starts"
 
-  # `-i` keeps the container's standard input open for the pipe. --clean with
-  # --if-exists replaces the extension the provisioning step already created
-  # (the archive carries its own CREATE EXTENSION); --single-transaction makes
-  # the load all or nothing. pg_restore reads a pipe only when it is not asked
-  # for parallel jobs, so --jobs is not used.
+  # age releases data in authenticated chunks and notices a file cut off at the
+  # end only when it reaches the end. Decrypt the whole file once, to nowhere,
+  # so a truncated or wrong-identity file is refused before pg_restore commits.
+  age --decrypt --identity "$identity" "$dump" >/dev/null \
+    || die "could not decrypt ${dump} with the identity given; nothing was restored"
+
+  # `-i` keeps the container's standard input open for the pipe.
+  # --single-transaction makes the load all or nothing, and implies
+  # --exit-on-error. The archive's CREATE EXTENSION is IF NOT EXISTS, so the
+  # extension provisioning made stays. pg_restore reads a pipe only when it is
+  # not asked for parallel jobs, so --jobs is not used.
   if ! age --decrypt --identity "$identity" "$dump" \
     | docker exec -i "$pg" pg_restore -U "$ADMIN_ROLE" -w --dbname="$db" \
-      --clean --if-exists --single-transaction; then
+      --single-transaction; then
     die "restore of ${db} failed; the transaction was rolled back, so ${db} is as provisioned"
   fi
   echo "restored db=${db} rows=$(rows_in "$pg" "$db")"

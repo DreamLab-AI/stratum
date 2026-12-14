@@ -101,9 +101,9 @@ else fail "an_empty_recipients_file_is_refused_before_any_dump" "rc=$RC err=$ERR
 # Restore.
 printf 'PLAINTEXT-MARKER' | base64 >"$T/one.dump.age"
 mkdir -p "$T/secrets"
-STUB_ROWS=0 run restore pgbox "$T/identity" "$T/secrets" "$HEX_A" "$T/one.dump.age"
+STUB_ROWS=unavailable run restore pgbox "$T/identity" "$T/secrets" "$HEX_A" "$T/one.dump.age"
 if [[ $RC == 0 && $(cat "$T/restored") == PLAINTEXT-MARKER ]] \
-    && grep -q -- '--clean --if-exists --single-transaction' "$T/calls.log" \
+    && grep -q -- '--dbname=stratum_t_aaaaaaaaaaaaaaaa --single-transaction' "$T/calls.log" \
     && grep -q 'REVOKE ALL' "$T/calls.log" \
     && grep -q -- '--identity' "$T/calls.log" \
     && [[ $(stat -c '%a' "$T/secrets/${HEX_A}.pgpass") == 600 ]]; then
@@ -120,11 +120,17 @@ run restore pgbox "$T/identity-open" "$T/secrets" "$HEX_A" "$T/one.dump.age"
 if [[ $RC != 0 && $ERR == *"mode 0600 or 0400"* ]] && ! grep -q pg_restore "$T/calls.log"; then pass "an_identity_readable_by_others_is_refused"
 else fail "an_identity_readable_by_others_is_refused" "rc=$RC err=$ERR"; fi
 
-STUB_ROWS=3 run restore pgbox "$T/identity" "$T/secrets" "$HEX_A" "$T/one.dump.age"
-if [[ $RC != 0 && $ERR == *"fresh memory volume"* ]] && ! grep -q pg_restore "$T/calls.log"; then pass "a_database_that_already_holds_rows_is_not_overwritten"
-else fail "a_database_that_already_holds_rows_is_not_overwritten" "rc=$RC err=$ERR"; fi
+for rows in 0 3; do
+    STUB_ROWS=$rows run restore pgbox "$T/identity" "$T/secrets" "$HEX_A" "$T/one.dump.age"
+    if [[ $RC != 0 && $ERR == *"fresh memory volume"* ]] && ! grep -q pg_restore "$T/calls.log"; then pass "a_database_with_a_table_of_${rows}_rows_is_not_restored_into"
+    else fail "a_database_with_a_table_of_${rows}_rows_is_not_restored_into" "rc=$RC err=$ERR"; fi
+done
 
-STUB_ROWS=0 STUB_FAIL_ON='pg_restore' run restore pgbox "$T/identity" "$T/secrets" "$HEX_A" "$T/one.dump.age"
+STUB_ROWS=unavailable STUB_AGE_FAIL=1 run restore pgbox "$T/identity" "$T/secrets" "$HEX_A" "$T/one.dump.age"
+if [[ $RC != 0 && $ERR == *"could not decrypt"* ]] && ! grep -q pg_restore "$T/calls.log"; then pass "a_file_that_does_not_decrypt_is_refused_before_pg_restore_runs"
+else fail "a_file_that_does_not_decrypt_is_refused_before_pg_restore_runs" "rc=$RC err=$ERR"; fi
+
+STUB_ROWS=unavailable STUB_FAIL_ON='pg_restore' run restore pgbox "$T/identity" "$T/secrets" "$HEX_A" "$T/one.dump.age"
 if [[ $RC != 0 && $OUT != *restored* ]]; then pass "a_failed_pg_restore_is_not_reported_as_restored"
 else fail "a_failed_pg_restore_is_not_reported_as_restored" "rc=$RC out=$OUT"; fi
 
