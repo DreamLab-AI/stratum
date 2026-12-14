@@ -248,6 +248,7 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
   - **A configuration apply no longer releases the restore hold.** A restore from this release on holds the node until the administrator runs `stratum federation release-hold` (below). Any apply used to end the hold, so a routine change during recovery re-armed federation without saying so. A node restored before this release, with no apply since, stays held and is ended by an apply or by the release as before; a node already released by an apply is not held again by the upgrade.
 - **The restore hold now covers inbound federation.** A held node used to refuse to send and to answer, but it still dialled each trusted peer's relay and committed what it was sent, so a restored node and the live one could take the same wraps. While held, the controller opens no relay connection (no publish, no subscription), drops an inbound wrap before the signer is asked to open it (no inbox, deduplication or audit row), queues no federated message and answers no memory request. A peer asking a held node for memory is no longer counted as `memory_grant.refused` with reason `egress`: the wrap is dropped unread, so nothing is written (MG18 in [the Step 4e contract](../docs/expectations/step-4e.md), as amended there).
 - **New command: `stratum federation release-hold`** and its route `POST /api/v1/restore/release` (administrator-signed, with an `operation_id`, one `node.restore_released` audit record, a resend answered from the store, 409 on a node that is not held). `stratum status` prints `restore hold: ON` on a held node. The procedure, what the hold stops and what the release cannot check are in [Restore](#restore). **The release cannot tell whether the original node is still running; stopping it first is your duty.**
+- **Memory databases and host files in the restore guide.** New: `deploy/stratum-memory-backup.sh` (`dump`, `restore`, `count`; shellchecked, with a CI test using a fake `docker` and `age`), and the sections [Back up the members' memory databases](#back-up-the-members-memory-databases), [Restore the members' memory databases](#restore-the-members-memory-databases) and [Host files a full restore needs that no backup holds](#host-files-a-full-restore-needs-that-no-backup-holds). `stratum backup` still does not read the memory Postgres; a node that wants its members' memory in a restore must run the dump after each backup. Nothing changes for a node that does not. **Not run on a host.**
 - **No schema change.** The store stays at schema 10. The hold is read from the audit chain as before; a `node.restored` record written by this release carries one more detail field (`hold = until_release`). A rollback to alpha.24 reads that record as an ordinary restore, which an apply ends.
 - **Wire and client.** One new route and two new body types (`ReleaseHoldRequest`, `ReleaseHoldResponse`) in `stratum-node-core`; `RestoreHold` and `Store::release_restore_hold` in `stratum-store`; `node.restore_released` is a reserved audit action. An older client does not print the hold line and has no release command; an older node answers the release 404.
 
@@ -1191,6 +1192,34 @@ docker compose -f deploy/compose.yml cp node:/var/lib/stratum/backups/<backup di
 
 The first command streams every backup through `tar` just to print the directory names. If you can read the state volume's data directory on the host, listing its `backups/` directory is cheaper; the host run in [the restore record](../docs/evidence/step-5/alpha19-restore-host-run.md) listed it that way.
 
+### Back up the members' memory databases
+
+`stratum backup` does not read the memory Postgres. A member's memory database is the node's to back up (decision Q1 in [the Step 5 contract](../docs/expectations/step-5.md#decision-record)); the RVF export stays the member's own copy, taken by the member. The node's copy is one encrypted `pg_dump` per member database, made by `deploy/stratum-memory-backup.sh`:
+
+```sh
+# The same recipients as backup.age_recipients, one per line, in a file.
+age-keygen -y age-identity.txt > recipients.txt
+PG=$(docker compose -f deploy/compose.memory.yml ps -q ruvector-postgres)
+mkdir -m 0700 ./<backup directory>.memory
+deploy/stratum-memory-backup.sh dump "$PG" ./recipients.txt ./<backup directory>.memory | tee ./<backup directory>.memory/dump.log
+```
+
+It writes `memory-stratum_t_<16 hex>.dump.age` for each member database, mode 0600, and prints one line per database with a row count taken after the dump. Keep the directory beside the node backup it belongs with (a sibling of the backup directory, not inside it: the restore input takes a backup directory as it is) and copy both off the host together. `dump.log` holds counts and names only.
+
+- **Which role, and why it can read every database.** Every command runs inside the memory container as `stratum_admin`, the container's `POSTGRES_USER` and so a superuser, over the container's local Unix socket. That is the arrangement `deploy/stratum-memory-provision.sh` already uses, and a superuser reads each member's database. A member's own role could dump only its own database and would need its password, so the procedure does not use member roles. No password is read, passed or exported anywhere; the script gives `psql`, `pg_dump` and `pg_restore` the flag `-w` (never prompt), so a server that did ask for one makes the command fail instead of waiting. Whether the pinned image trusts its local socket is not checked here; provisioning already depends on it.
+- **No plaintext on disk.** `pg_dump --format=custom` writes to standard output inside the container and the stream goes straight into `age --encrypt --recipients-file`. The recipients are read from a file, so no key is an argument. The encrypted file is written as `<name>.partial` under `umask 077` and renamed only when the whole pipeline succeeded; a failed dump leaves no file. `docker exec` is run without `-t`, which would corrupt the binary stream.
+- **Dumps do not stop the node.** `pg_dump` takes a consistent snapshot of one database without blocking readers or writers. The databases are dumped one after another, each at its own time.
+
+Commands used, and the pages they were checked against (PostgreSQL 16 pages; read the server's own version with `docker exec "$PG" pg_dump --version`, and note that the image `ruvnet/ruvector-postgres:2.0.5`, pinned by digest in `deploy/compose.memory.yml`, is the one that decides it):
+
+| Command and flags | Checked against |
+|---|---|
+| `pg_dump -U stratum_admin -w --format=custom --dbname=<db>` (custom format, standard output when no `--file`; `--username`, `--no-password`) | [pg_dump](https://www.postgresql.org/docs/16/app-pgdump.html) |
+| `psql -U stratum_admin -w -d <db> -v ON_ERROR_STOP=1 -tAc <sql>` (the listing and the row count) | [psql](https://www.postgresql.org/docs/16/app-psql.html) |
+| `age --encrypt --recipients-file <file>`, output by redirection | [age(1)](https://github.com/FiloSottile/age/blob/main/doc/age.1.ronn), `-R`, `-o`, `-d`, `-i`; post-quantum recipients need `age` 1.3 or later ([README](https://github.com/FiloSottile/age#post-quantum-keys)) |
+
+**Not run on a host.** The script and its tests (`deploy/host/tests/stratum-memory-backup-test.sh`, run by CI with a fake `docker` and a fake `age`) check the order of the steps, the modes, the refusals and that no key, password or plaintext reaches an argument or a file. Nothing here has been run against Postgres or the real `age`. Read [what a memory dump covers](#what-a-memory-dump-covers-and-what-it-leaves-out) before relying on it.
+
 ## Restore
 
 Restore is offline. The `restore` service runs `stratumd restore` once with no network, writing into the `state`, `keys` and `pods` volumes. All three must be fresh (empty), and `node`, `signer`, `gate` and `pod` must be stopped. The service reads its input from a host directory with this layout:
@@ -1300,6 +1329,83 @@ To restore into a separate project instead (for example, to test a backup withou
 - Start only the signer in the scratch project. Do not start its node beside the live one: it has the same identity.
 
 The restore, `verify-restore` and an offline comparison of the restored store and pods with a live node were run this way on one host at `0.1.0-alpha.19`. A later run started the restored node, the pod server, the gate and the proxy in a separate project with no route out, and read its members and application keys, and, through its gate, one resume and one member's pod file ([record](../docs/evidence/step-5/alpha19-restore-host-run.md)). That run did not show the tenant side (workspace slots, the runner, a job running), federation as the restored identity, or a restore into the live node's own volumes, and it did not try the `sudo chown` form or the `nsenter` form above. Each of its backups was left in the live node's `backups/` directory: no command here deletes one.
+
+### Restore the members' memory databases
+
+Do this on a fresh memory volume, after the node restore and before any member's `stratum-memory` server starts and before you release the hold (a held node answers no federated memory request anyway). The node restore prints one `member did:nostr:<64 hex> <state> generation <n>` line per member; the 64 hex characters are the `<owner hex>` below, and the first 16 of them are the number in a dump's file name. `age-identity.txt` is the identity of a `backup.age_recipients` recipient, mode 0600.
+
+```sh
+# 1. A fresh memory Postgres. STRATUM_MEMORY_ADMIN_PASSWORD comes from your env file
+#    (--env-file), never from the command line. Wait until it is healthy.
+docker compose -f deploy/compose.memory.yml --env-file <your env file> up -d
+PG=$(docker compose -f deploy/compose.memory.yml ps -q ruvector-postgres)
+docker inspect --format '{{.State.Health.Status}}' "$PG"     # healthy
+
+# 2. For each member: provision (role, database, isolation, extension, password file),
+#    then load the dump in one transaction. Repeat for every dump file you kept.
+deploy/stratum-memory-backup.sh restore "$PG" ./age-identity.txt <secrets dir> <owner hex> \
+  ./<backup directory>.memory/memory-stratum_t_<16 hex>.dump.age
+
+# 3. The check: a row count per member, no values. Compare it with rows_after_dump in dump.log.
+deploy/stratum-memory-backup.sh count "$PG" <owner hex>
+```
+
+- **The password files.** `<secrets dir>` is the directory that holds each member's `<owner hex>.pgpass`. The name is historical: the file is not in libpq's `.pgpass` format. It holds the bare password and is read by `stratum-memory --pg-password-file`. If you restored your host's copies of those files, provisioning reuses each one and sets the new role's password to it, so the member's memory server needs no change. If a file is gone, provisioning makes a new one (mode 0600) and the new role takes that password; the member's `stratum-memory` must be pointed at it and restarted. The password never appears on a command line: provisioning passes it to `psql` on standard input.
+- **The identity.** `age` reads it from the file named with `--identity`. The script refuses a file with any group or other permission, and the identity is never an argument value or in the environment.
+- **What the restore does.** `pg_restore --dbname=<db> --clean --if-exists --single-transaction`, reading the decrypted stream on standard input. Ownership comes back as dumped, which is why provisioning runs first: the member's role must exist to own its table. `--clean --if-exists` is there because provisioning has already created the `ruvector` extension and the archive creates it again; a failure rolls the whole database back, so it is left as provisioned. `--jobs` is not used: `pg_restore` can read a pipe only when it runs one job. The script refuses a database that already holds rows, so it never overwrites a member.
+- **If the extension step fails.** That `--clean` reconciles the extension was reasoned from the `pg_restore` page and not run. If a host run shows it does not, the symptom is a rolled-back restore naming `ruvector`; report it, because the fix belongs in the script.
+
+Commands used, and the pages they were checked against:
+
+| Command and flags | Checked against |
+|---|---|
+| `pg_restore -U stratum_admin -w --dbname=<db> --clean --if-exists --single-transaction`, archive on standard input | [pg_restore](https://www.postgresql.org/docs/16/app-pgrestore.html) (`-c`, `--if-exists`, `-1` which implies `--exit-on-error`, `-j` needing a seekable file) |
+| `age --decrypt --identity <file> <dump file>` | [age(1)](https://github.com/FiloSottile/age/blob/main/doc/age.1.ronn) |
+| provisioning (`CREATE ROLE`, `CREATE DATABASE`, `REVOKE ALL ... FROM PUBLIC`, `CREATE EXTENSION`) | `deploy/stratum-memory-provision.sh`, unchanged |
+
+**Not run on a host.** FR13's host check (a federated read under a restored grant returns a restored entry after the release) has not been run. The restore, the extension step and the row counts have not been run against Postgres.
+
+### What a memory dump covers, and what it leaves out
+
+- **Covered.** Each member's database `stratum_t_<16 hex>`: the `memory_entries` rows (namespace, key, value, tags, timestamps) and the table's definition.
+- **Embeddings and indexes.** In the node's own `stratum` layout the table has no vector column, so there is nothing to embed. If a member's database carries the `agentbox` layout (a vector column, `ruvector(384)`), the embedding values are table data and are in the dump; the dump holds an index's definition, not its pages, so `pg_restore` rebuilds each index after loading the rows. Whether the `ruvector` index type rebuilds and gives the same search results through a dump and a restore has not been tested.
+- **Not covered: the shared `agentbox` schema.** A corpus another server governs is read-only here (decision D16, [`stratum-memory`](../docs/crates/stratum-memory.md)) and is not the node's to restore. The script finds only databases named `stratum_t_` and 16 hex digits, so a shared database is never dumped or restored by it.
+- **Not covered: roles and grants.** `pg_dump` takes no roles. Provisioning re-creates each role. A memory grant lives in the node's store and comes back with the node backup, not with this dump.
+- **Not atomic with the node backup.** The node backup and each memory dump are separate snapshots taken at separate moments. A restored grant can therefore name a namespace whose entries are newer than the backup (a member wrote after the grant was recorded, or after the node backup but before the dump) or older (a member wrote after the dump). A read under the grant returns what the restored database holds, not what the grant's author saw. For the closest pair, take the dump straight after `stratum backup` while members are idle; the row count printed after the dump can differ from the dump itself by a write made in between.
+- **Postgres version.** A custom-format archive loads into the same or a newer major version, and `pg_restore` must be at least as new as `pg_dump`. Both run from the one pinned image, so the pairing holds while the pin does.
+
+### Host files a full restore needs that no backup holds
+
+A node backup holds the store, the configuration, the pod archive and the keystore. Everything the node's host needs around them is outside it. A restore onto a new host starts from this table; copy each file off the host in advance, by your own means, and keep the secret ones where only you can read them. Paths are the defaults the repository names. Where it names none, the entry says "set by the operator", and the file is wherever you put it.
+
+| File | Default location | Secret | If it is missing after a restore |
+|---|---|---|---|
+| Host units | `/etc/systemd/system/` (`stratum-relay.service`, `stratum-hub.service`, `stratum-gateway.service`, `stratum-sidecar-relay.service`, `stratum-telemetry.service`, `stratum-egress-proxy@.service`, from `deploy/host/`) | no | The service does not exist. Install the units of the release you run; never an older copy, because the hardening differs between releases. |
+| Host preparation state file | `<state dir>/stratum-host.state`, the directory set by the operator (`--state-dir`) | no | `stratum-host.sh undo` cannot reverse what it did on the old host. A new host needs `prepare` run again; see [the state file](host/README.md#the-state-file). |
+| Environment files read by units | `/etc/stratum/relay.env`, `/etc/stratum/telemetry.env`, optional `/etc/stratum/egress-<instance>.env` and its allowlist `/etc/stratum/egress-<instance>.allow` | no (paths, addresses and public DIDs; the examples say so) | `stratum-relay.service` and `stratum-telemetry.service` read theirs without the optional `-` and do not start. The egress proxy ignores a missing file and keeps its built-in allowlist. |
+| Node, tenant and host env files | set by the operator; examples `deploy/examples/node.env.example`, `tenant.env.example`, `host.env.example` | no (paths, ports and users) | `docker compose` refuses the project: the bridge directories are required variables (`:?` in `compose.yml`). |
+| Per-instance files | `/etc/stratum/instances/<instance>.env` | no (`stratum-instance` refuses a key that looks like a secret) | `stratum-instance <instance> ...` cannot find the node. |
+| Memory database administrator password | `STRATUM_MEMORY_ADMIN_PASSWORD`, set by the operator (required by `deploy/compose.memory.yml`) | **yes** | A fresh memory volume cannot be made. Any value works for a fresh volume, because the restore does not use it. |
+| Per-member memory password files | `<owner hex>.pgpass` in the secrets directory set by the operator (the third argument of `deploy/stratum-memory-provision.sh`), mode 0600 | **yes** | Provisioning makes a new one and resets the role's password to it; the member's memory server must be pointed at it and restarted. See [Restore the members' memory databases](#restore-the-members-memory-databases). |
+| Model gateway configuration | `/etc/stratum/gateway.toml` (the default of `stratum-gateway serve --config`) and `/etc/stratum/gateway-consent.toml` | no (it names key files, never a key) | Without `gateway.toml` the gateway does not start. Without the consent file every remote route is refused (`consent_unavailable`, 503). |
+| Provider key files | the path in each route's `key_file`; the example is `/etc/stratum/gateway/provider.key` | **yes** | The gateway has no key for that route. Run `stratum-gateway check --config /etc/stratum/gateway.toml` before starting it; a key is read at start. |
+| Gateway usage database | `<state_dir>/usage.sqlite`, mode 0600 (the unit's `state_dir` is `/var/lib/stratum-gateway-state`) | no (names and counters) | The gateway makes a new one and counts from zero, so a budget used before the restore is forgotten. |
+| Hub configuration | `/etc/stratum/hub.toml`, and each `env_file` it names (the example is `/etc/stratum/hub/web-researcher.env`) | the env files **yes**; `hub.toml` no | The hub does not start, or a server it runs has no credentials; a workspace feature that needs it is left out. |
+| Sidecars file | `/etc/stratum/sidecars.toml` | no | `stratum-sidecar-relay` does not start; no workspace reaches a sidecar. |
+| Project mounts file | set by the operator (`STRATUM_PROJECT_MOUNTS_FILE`; the guide's example is `/srv/stratum/project-mounts.toml`) | no | The runner refuses to start when it is told to read it ([project mounts](../docs/project-mounts.md)). |
+| Relay TLS certificate and key, relay env | `/etc/stratum/relay/cert.pem`, `/etc/stratum/relay/key.pem` (the key is secret), `/etc/stratum/relay.env` | the key **yes**; the certificate no | The relay does not start. A new key needs a certificate the peers accept; that is the peers' trust to renew, not covered here. |
+| Federation CA file | set by the operator (`STRATUM_FEDERATION_CA_FILE`; keep it under `/var/lib`, not `/etc` or `/run`) | no | With the federation overlay (`deploy/compose.federation.yml`) the node does not start: the bind source must exist (`create_host_path: false`). Without the overlay the node is started with no federation CA file. |
+| The signer's `age` identity, and the backup identity | the operator's own files (the examples call it `age-identity.txt`), kept off the host | **yes** | The backup cannot be opened. A restore needs both the backup identity and the signer identity ([Restore](#restore)); losing them loses the backup. |
+| Operator key file | the operator's own file (the examples call it `operator.nsec`) | **yes** | The administrator cannot sign: no configuration change, no `member suspend`, and no release of the restore hold. |
+
+### What a restore leaves out on purpose
+
+No file above is made again by the restore. These three parts of a node are left out of a backup by design, and a restored node deals with each as the linked text says:
+
+- **Workspace slots.** Workspaces are scratch storage and are not backed up. A restored node keeps a slot whose marker matches the restored assignment and quarantines any other, which is never mounted until wiped. See [A quarantined slot](#a-quarantined-slot).
+- **The `secrets` volume.** Secret values are never in a backup. A restored node marks the secret of each live installation that the signer no longer holds as `missing` and writes `secret.lost`; the member sets it again. See the paragraph on the `secrets` volume in [Restore](#restore).
+- **The pod admin key** in the `control` volume. It is never backed up; the node keeps the one it has or makes a new one. See the list under [Restore](#restore).
+- **The session ceiling** (`session-ceiling` in the state directory). It is not part of a backup; a restored node fences session replays on its start time for its first start. See [the controller's state directory](../docs/crates/stratum-controller.md).
 
 ## Upgrading a Step 3b-1 deployment
 
