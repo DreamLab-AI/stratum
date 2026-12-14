@@ -149,7 +149,10 @@ fn meta_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Meta> {
                 dev: stat.st_dev,
                 ino: stat.st_ino,
                 size: u64::try_from(stat.st_size).unwrap_or(0),
-                nlink: stat.st_nlink,
+                // `st_nlink` is u64 on x86-64 and u32 on aarch64; the cast is
+                // needed on one and a no-op on the other.
+                #[allow(clippy::unnecessary_cast)]
+                nlink: stat.st_nlink as u64,
             }
         }
         Err(err) => return Err(err.into()),
