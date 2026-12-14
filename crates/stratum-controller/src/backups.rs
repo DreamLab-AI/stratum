@@ -42,7 +42,7 @@ use crate::restore::parse_manifest;
 /// before its audit record was written leaves an intact backup here; the
 /// next deletion of that name records and removes it, and the boot sweep
 /// puts it back as a backup if nothing recorded its deletion (see
-/// [`recover_tombstones`]).
+/// `recover_tombstones`).
 pub const DELETING_PREFIX: &str = ".deleting-";
 
 /// The largest `manifest.json` read (a signed manifest is about 1 KiB).
@@ -720,7 +720,7 @@ mod tests {
         std::fs::write(backup.join("top"), b"x").expect("file");
         // Deeper than the removal's open window and the size walk's limit.
         deep_tree(&backup, OPEN_WINDOW * 3 + 7);
-        assert!(OPEN_WINDOW * 3 + 7 > MAX_SIZE_DEPTH);
+        const { assert!(OPEN_WINDOW * 3 + 7 > MAX_SIZE_DEPTH) };
         let listed = list(&backups, &node()).expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].size_bytes, None, "too deep to size, still listed");
@@ -765,7 +765,7 @@ mod tests {
         std::fs::create_dir(backups.join(NAME)).expect("backup");
         std::fs::write(backups.join(NAME).join("file"), b"x").expect("file");
         take_out_of_service(&backups, NAME, &node()).expect("out");
-        assert!(list(&backups, &node()).expect("list").is_empty());
+        assert_eq!(list(&backups, &node()).expect("list").len(), 0);
         put_back(&backups, NAME).expect("put back");
         assert_eq!(list(&backups, &node()).expect("list").len(), 1);
         assert!(backups.join(NAME).join("file").is_file());

@@ -25,6 +25,13 @@ fn steward() -> stratum_node_core::NostrSecretKey {
 const LIST: &str = "/api/v1/backups";
 const DELETE: &str = "/api/v1/backups/delete";
 
+/// Whether a rig's node runs with pods.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pods {
+    With,
+    Without,
+}
+
 /// A node (with pods unless it says otherwise), a backup recipient and a
 /// backup directory.
 struct Rig {
@@ -42,7 +49,7 @@ impl Rig {
     fn start_with(
         tune: impl FnOnce(stratum_controller::ServeOptions) -> stratum_controller::ServeOptions,
     ) -> Self {
-        Self::start_node(true, tune)
+        Self::start_node(Pods::With, tune)
     }
 
     /// A node with no pods: no gate to drain, and a backup holds the core
@@ -50,7 +57,7 @@ impl Rig {
     fn start_without_pods(
         tune: impl FnOnce(stratum_controller::ServeOptions) -> stratum_controller::ServeOptions,
     ) -> Self {
-        Self::start_node(false, tune)
+        Self::start_node(Pods::Without, tune)
     }
 
     /// Stops the node and starts it again on the same volume.
@@ -76,13 +83,15 @@ impl Rig {
     }
 
     fn start_node(
-        pods: bool,
+        pods: Pods,
         tune: impl FnOnce(stratum_controller::ServeOptions) -> stratum_controller::ServeOptions,
     ) -> Self {
         let volume = Volume::new();
         let pod = PodStandIn::start(volume.pods.clone());
-        let start = Start::new(&volume, &pod).tune(tune);
-        let node = if pods { start } else { start.without_pods() }.run();
+        let with_pods = pods == Pods::With;
+        let mut start = Start::new(&volume, &pod).tune(tune);
+        start.with_pods = with_pods;
+        let node = start.run();
         let (_identity, recipient) = pq_identity();
         volume.set_signer_recipients(std::slice::from_ref(&recipient));
         bind(
@@ -95,7 +104,7 @@ impl Rig {
         );
         // A backup on a node with pods waits for the gate to report itself
         // drained.
-        let gate = pods.then(|| {
+        let gate = with_pods.then(|| {
             let gate = GateSim::start(
                 node.gate.clone(),
                 GateMode::Drains {
@@ -529,7 +538,11 @@ fn fr29_a_link_inside_a_backup_is_removed_and_not_followed() {
     );
     assert_eq!(std::fs::read(&canary_file).expect("canary"), b"keep me");
     assert!(outside.is_dir(), "the directory they point at survives");
-    assert_eq!(listing(&rig.volume.backups), Vec::<String>::new());
+    assert_eq!(
+        listing(&rig.volume.backups),
+        Vec::<String>::new(),
+        "nothing is left"
+    );
 }
 
 /// FR30: a backup being written is not listed and cannot be deleted, and a
@@ -622,7 +635,11 @@ fn fr31_a_stop_before_the_record_is_completed_by_a_resend() {
     let records = deleted_records(&rig.node);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].1.get("checkpoint"), Some(&checkpoint));
-    assert_eq!(listing(&rig.volume.backups), Vec::<String>::new());
+    assert_eq!(
+        listing(&rig.volume.backups),
+        Vec::<String>::new(),
+        "nothing is left"
+    );
 }
 
 /// FR31: a stop after the audit record and before the files are removed
@@ -651,7 +668,11 @@ fn fr31_a_stop_after_the_record_is_completed_by_a_resend() {
     assert_eq!(done.status, 200, "resend: {}", done.text());
     assert_eq!(done.json()["name"], json!(name));
     assert_eq!(deleted_records(&rig.node).len(), 1, "nothing more recorded");
-    assert_eq!(listing(&rig.volume.backups), Vec::<String>::new());
+    assert_eq!(
+        listing(&rig.volume.backups),
+        Vec::<String>::new(),
+        "nothing is left"
+    );
 }
 
 /// FR31: a deletion half done on disk, a tombstone with some files gone, is
@@ -751,7 +772,11 @@ fn two_deletes_of_one_name(rig: &Rig, reached: &mpsc::Receiver<()>, go: &mpsc::S
         assert_eq!(first.status, 200, "{}", first.text());
     });
     assert_eq!(deleted_records(&rig.node).len(), 1, "still one record");
-    assert_eq!(listing(&rig.volume.backups), Vec::<String>::new());
+    assert_eq!(
+        listing(&rig.volume.backups),
+        Vec::<String>::new(),
+        "nothing is left"
+    );
 }
 
 fn pausing_at_the_record() -> (
@@ -830,14 +855,14 @@ fn fr27_a_deeply_nested_backup_is_deleted_whole() {
     let operation = op("delete");
     let done = delete(&rig.node, &name, &operation);
     assert_eq!(done.status, 200, "{}", done.text());
-    assert_eq!(listing(&rig.volume.backups), Vec::<String>::new());
+    assert_eq!(
+        listing(&rig.volume.backups),
+        Vec::<String>::new(),
+        "nothing is left"
+    );
     assert_eq!(deleted_records(&rig.node).len(), 1);
     rig.node.clock.advance(1);
-    assert_eq!(
-        delete(&rig.node, &name, &operation).status,
-        200,
-        "resend"
-    );
+    assert_eq!(delete(&rig.node, &name, &operation).status, 200, "resend");
 }
 
 /// FR31: a failure that is not a crash (here, the transaction failing after
@@ -882,7 +907,7 @@ fn fr31_a_start_puts_back_an_unrecorded_tombstone_and_finishes_a_recorded_one() 
     assert_eq!(delete(&rig.node, &deleted, &op("delete")).status, 500);
     let deleted_tomb = rig.dir(&format!("{BACKUP_DELETING_PREFIX}{deleted}"));
     assert!(deleted_tomb.is_dir());
-    assert!(rig.names().is_empty());
+    assert_eq!(rig.names().len(), 0, "nothing is listed");
 
     let rig = rig.restart();
     assert!(!kept_tomb.exists(), "put back");
@@ -911,7 +936,7 @@ fn fr31_a_backup_beside_its_own_tombstone_is_refused_with_a_way_out() {
     );
     assert!(rig.dir(&name).join("manifest.json").is_file());
     assert!(tomb.is_dir());
-    assert!(deleted_records(&rig.node).is_empty());
+    assert_eq!(deleted_records(&rig.node).len(), 0, "nothing recorded");
     std::fs::remove_dir(&tomb).expect("the operator removes it");
     rig.node.clock.advance(1);
     assert_eq!(delete(&rig.node, &name, &op("delete")).status, 200);

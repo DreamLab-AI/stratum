@@ -1054,6 +1054,10 @@ pub(crate) async fn until_shutdown(mut shutdown: watch::Receiver<bool>) {
 /// # Errors
 ///
 /// A [`BootError`] naming the step that refused.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one boot sequence, ending in the application assembled in place"
+)]
 pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     let now = options.clock.now();
     let state_dir = options.state_dir.clone();

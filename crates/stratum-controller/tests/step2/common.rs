@@ -641,13 +641,6 @@ impl<'v> Start<'v> {
         }
     }
 
-    /// Runs the node without pods.
-    #[must_use]
-    pub(crate) fn without_pods(mut self) -> Self {
-        self.with_pods = false;
-        self
-    }
-
     /// Talks to the signer through `socket` instead of the volume's own
     /// administration socket.
     #[must_use]
