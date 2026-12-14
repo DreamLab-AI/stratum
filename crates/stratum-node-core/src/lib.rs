@@ -132,6 +132,7 @@
 mod admission;
 mod app_egress;
 mod app_secrets;
+mod backups;
 mod calendar;
 mod claim;
 mod did;
@@ -177,6 +178,9 @@ pub use app_secrets::{
     SetSecretRequest, MAX_MANIFEST_SECRETS, MAX_SECRET_DESCRIPTION_CHARS, MAX_SECRET_NAME_LEN,
     MAX_SECRET_VALUE_BYTES, MIN_SECRET_VALUE_BYTES, SECRET_RECIPIENT_DOMAIN,
     SECRET_RECIPIENT_FRESH_SECS, SECRET_RECIPIENT_KIND,
+};
+pub use backups::{
+    BackupEntryView, BackupList, DeleteBackupRequest, DeleteBackupResponse, MAX_BACKUP_NAME_LEN,
 };
 pub use calendar::{
     calendar_time_text, CalendarError, CalendarField, CalendarRule, CalendarSchedule, MinGap,

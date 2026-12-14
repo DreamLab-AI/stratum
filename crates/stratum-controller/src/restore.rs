@@ -622,7 +622,7 @@ fn max_len_for(name: &str) -> u64 {
 
 /// Parses `manifest.json` bytes, checks the signature is by `expected` and
 /// returns the manifest and the event.
-fn parse_manifest(
+pub(crate) fn parse_manifest(
     bytes: &[u8],
     expected: &DidNostr,
 ) -> Result<(Manifest, SignedEvent), RestoreError> {

@@ -250,6 +250,7 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 - **New command: `stratum federation release-hold`** and its route `POST /api/v1/restore/release` (administrator-signed, with an `operation_id`, one `node.restore_released` audit record, a resend answered from the store, 409 on a node that is not held). `stratum status` prints `restore hold: ON` on a held node. The procedure, what the hold stops and what the release cannot check are in [Restore](#restore). **The release cannot tell whether the original node is still running; stopping it first is your duty.**
 - **Memory databases and host files in the restore guide.** New: `deploy/stratum-memory-backup.sh` (`dump`, `restore`, `count`; shellchecked, with a CI test using a fake `docker` and `age`), and the sections [Back up the members' memory databases](#back-up-the-members-memory-databases), [Restore the members' memory databases](#restore-the-members-memory-databases) and [Host files a full restore needs that no backup holds](#host-files-a-full-restore-needs-that-no-backup-holds). `stratum backup` still does not read the memory Postgres; a node that wants its members' memory in a restore must run the dump after each backup. Nothing changes for a node that does not. **Not run on a host.**
 - **Provisioning no longer lets the server log a member's memory password.** `deploy/stratum-memory-provision.sh` turns off statement, failing-statement, duration, sampled-transaction and error-detail logging, statement statistics and activity display, and `psql`'s own echo and error context, in the same `psql` session before the password line, and stops if a setting is refused (issue #110). Tested with a fake `docker`; **not run on a host**. See [Back up the members' memory databases](#back-up-the-members-memory-databases).
+- **New commands: `stratum backup list` and `stratum backup delete <name>`**, and their routes `GET /api/v1/backups` and `POST /api/v1/backups/delete` (administrator-signed; the delete has an `operation_id`, asks first, writes one `backup.deleted` audit record, answers a resend from the store, is 404 for an unknown name and 409 while a backup runs). Backups used to pile up in the state volume with no way to remove them from the client. Deleting is permanent: copy a backup off the node first. A bare `stratum backup` still makes a backup. Details are under [Back up](#list-and-delete-backups). No schema change; `backup.deleted` is a new reserved audit action, and an older node answers both routes 404.
 - **No schema change.** The store stays at schema 10. The hold is read from the audit chain as before; a `node.restored` record written by this release carries one more detail field (`hold = until_release`). A rollback to alpha.24 reads that record as an ordinary restore, which an apply ends.
 - **Wire and client.** One new route and two new body types (`ReleaseHoldRequest`, `ReleaseHoldResponse`) in `stratum-node-core`; `RestoreHold` and `Store::release_restore_hold` in `stratum-store`; `node.restore_released` is a reserved audit action. An older client does not print the hold line and has no release command; an older node answers the release 404.
 
@@ -1192,6 +1193,21 @@ docker compose -f deploy/compose.yml cp node:/var/lib/stratum/backups/<backup di
 ```
 
 The first command streams every backup through `tar` just to print the directory names. If you can read the state volume's data directory on the host, listing its `backups/` directory is cheaper; the host run in [the restore record](../docs/evidence/step-5/alpha19-restore-host-run.md) listed it that way.
+
+### List and delete backups
+
+The node lists the backups it holds and deletes one on the administrator's signed request:
+
+```sh
+stratum --key-file ./operator.nsec backup list
+stratum --key-file ./operator.nsec backup delete backup-1764720000-0123abcd     # asks first; -y skips it
+```
+
+`backup list` prints one line per backup, newest first: the name, the creation time (Unix seconds), the format, the audit checkpoint, the size in bytes and whether its signed manifest verifies for this node. A line that says `manifest=DOES NOT VERIFY` is a backup whose manifest is missing, altered or signed by another key; `stratumd restore` will refuse it. The list does not check the other files' hashes (a pod archive can be very large); `stratumd restore` does. It shows no key and no recipient.
+
+`backup delete` is permanent, and it is yours alone to take back: a copy kept off the node, which the section above asks you to make, is the only other copy. The node writes one `backup.deleted` audit record naming the backup and its checkpoint. Send the same `--operation-id` again after a lost answer and you get the stored answer; nothing more is deleted. The name must be one `backup list` printed (`backup-<time>-<8 hex>`); anything else is refused before the node looks at its disk, and a backup directory that is a link, or a file, is refused rather than followed. A delete while a backup or an archive is running is refused with a conflict: try again when it has finished. A node held after a restore lists and deletes as usual.
+
+If a delete is cut short, the backup is renamed `.deleting-<name>` and no longer listed. Send the same command with the same `--operation-id` and it finishes. A `.deleting-` directory the node never finishes (the node stopped before the audit record was written) is left in place on purpose, because it may hold the only copy of a backup: remove it from the host yourself once you are sure you do not want it.
 
 ### Back up the members' memory databases
 

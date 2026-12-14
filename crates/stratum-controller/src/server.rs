@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::backup::BackupStage;
+use crate::backups::BackupDeleteStage;
 use crate::boot::{self, BootError, OverrideScope, Runtime};
 use crate::clock::{Clock, SystemClock};
 use crate::control;
@@ -207,6 +208,7 @@ impl PodOptions {
 pub(crate) struct BackupTesting {
     pub(crate) fault: Option<BackupStage>,
     pub(crate) hook: Option<BackupHook>,
+    pub(crate) delete_fault: crate::backups::DeleteFault,
 }
 
 impl BackupTesting {
@@ -481,6 +483,16 @@ impl ServeOptions {
     #[must_use]
     pub fn with_backup_fault(mut self, stage: BackupStage) -> Self {
         self.backup_testing.fault = Some(stage);
+        self
+    }
+
+    /// Makes the next backup deletion stop at `stage`, once, as a crash
+    /// would. For tests of the deletion's crash behaviour only.
+    #[must_use]
+    pub fn with_backup_delete_fault(self, stage: BackupDeleteStage) -> Self {
+        if let Ok(mut armed) = self.backup_testing.delete_fault.lock() {
+            *armed = Some(stage);
+        }
         self
     }
 

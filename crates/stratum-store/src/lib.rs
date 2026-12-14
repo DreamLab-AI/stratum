@@ -276,6 +276,7 @@
 mod app_key;
 mod application;
 mod audit;
+mod backup_record;
 mod db;
 mod egress;
 mod error;
@@ -331,9 +332,9 @@ pub use egress::{
     SECS_PER_DAY,
 };
 pub use error::{
-    ActivateError, ApplicationError, ApplyError, ChallengeError, ClaimError, FederationError,
-    InstallationError, InvitationError, JobError, MemberError, MemoryGrantError, OpenError,
-    OperationError, PurgeError, RedeemError, SlotError, SnapshotError, TokenError,
+    ActivateError, ApplicationError, ApplyError, BackupDeleteError, ChallengeError, ClaimError,
+    FederationError, InstallationError, InvitationError, JobError, MemberError, MemoryGrantError,
+    OpenError, OperationError, PurgeError, RedeemError, SlotError, SnapshotError, TokenError,
 };
 pub use federation::{
     FederationPeer, InboxCommit, InboxEntry, NewInboxMessage, NewOutboxMessage, NewPeer,

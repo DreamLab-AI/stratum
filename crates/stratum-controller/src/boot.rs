@@ -569,15 +569,7 @@ pub(crate) fn is_backup_staging_name(name: &str) -> bool {
     }) else {
         return false;
     };
-    let Some((time, suffix)) = rest.split_once('-') else {
-        return false;
-    };
-    (1..=20).contains(&time.len())
-        && time.bytes().all(|b| b.is_ascii_digit())
-        && suffix.len() == 8
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::backup::is_stamp(rest)
 }
 
 /// Removes staging directories left in the backup directory by an

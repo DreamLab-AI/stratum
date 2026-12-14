@@ -230,6 +230,14 @@ pub mod action {
     /// The administrator released the restore hold: the node may open
     /// relay connections and answer federated requests again.
     pub const NODE_RESTORE_RELEASED: &str = "node.restore_released";
+    /// The administrator deleted a backup the node held (Step 5, slice 5a):
+    /// `directory` (the backup's directory name) and `checkpoint` (the audit
+    /// checkpoint the backup held, or `unknown` when its manifest could not
+    /// be read). Reserved: only
+    /// [`Store::record_backup_deleted`](crate::Store::record_backup_deleted)
+    /// writes it, so the record and the removal from service are one
+    /// transaction.
+    pub const BACKUP_DELETED: &str = "backup.deleted";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -251,8 +259,9 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 79] = [
+    pub(crate) const RESERVED: [&str; 80] = [
         GENESIS,
+        BACKUP_DELETED,
         NODE_DID_RECORDED,
         NODE_RESTORED,
         NODE_RESTORE_RELEASED,
