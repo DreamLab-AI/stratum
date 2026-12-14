@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 
 use crate::facts::{Account, Facts};
 
-/// Which parts of a node the host will run. Only the minimums differ in this
-/// slice; the pods-only compose overlay is a later slice.
+/// Which parts of a node the host will run. The pods-only profile also
+/// changes what the flow does: it names the Compose overlay
+/// [`PODS_ONLY_OVERLAY`] in the instance file, skips host preparation (which
+/// makes the tenant account, its daemon and the bridges) and builds four
+/// images, not five plus the runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Profile {
@@ -23,11 +26,20 @@ pub enum Profile {
 pub enum ImageSource {
     /// Built on the host from the checksummed sources (the default).
     Build,
-    /// Pulled by digest. Needs the open decision D1 and is not built.
+    /// Pulled by digest. No images are published (decision D1), so this is
+    /// refused before anything is fetched.
     Pull,
-    /// Loaded from archives. Not built.
+    /// Loaded from archives. The archives' digests are checked; loading them
+    /// into the node account's daemon needs a script entry that does not exist.
     Archive,
 }
+
+/// The pods-only Compose overlay, as the instance file names it in
+/// `STRATUM_NODE_OVERRIDES` (relative to the release's `deploy/` directory).
+pub const PODS_ONLY_OVERLAY: &str = "compose.pods-only.yml";
+/// The first Docker Compose release that reads the `!override` tag the
+/// overlay uses (2, 24, 4), from Docker's documentation; not run on a host.
+pub const OVERLAY_MIN_COMPOSE: (u32, u32, u32) = (2, 24, 4);
 
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Placeholder: reasoned, not measured (design, section 3.9). Memory the full profile needs.
@@ -66,6 +78,10 @@ pub struct Input<'a> {
     pub node_port: u16,
     /// The instance's loopback gate port.
     pub gate_port: u16,
+    /// The unpacked release, whose `deploy/` directory holds the overlay.
+    pub release_dir: &'a Path,
+    /// The instance file's `STRATUM_NODE_OVERRIDES`, split on `:`.
+    pub node_overrides: &'a [String],
     /// The state directory, whose file system must have room.
     pub state_dir: &'a Path,
     /// The node daemon account's name.
@@ -171,6 +187,7 @@ pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
         );
     }
     network(facts, input, &mut out);
+    profile_files(facts, input, &mut out);
     if !facts.clock_synchronised() {
         out.push(fail(
             "clock",
@@ -179,7 +196,9 @@ pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
             &["timedatectl set-ntp true", "timedatectl show -p NTPSynchronized"],
         ));
     }
-    tenant_home(facts, input, &mut out);
+    if input.profile == Profile::Full {
+        tenant_home(facts, input, &mut out);
+    }
     out.extend(account_failures(facts, input.node_user));
     out.extend(account_warnings(facts, input.node_user));
     out.sort_by_key(|f| f.severity == Severity::Warn);
@@ -254,6 +273,19 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
     };
     let mem = facts.mem_total_bytes();
     if mem.is_none_or(|m| m < min_mem) {
+        // GD24: below the full profile's minimum, only the pods-only profile
+        // is offered, and the finding says why.
+        let pods_fits = input.profile == Profile::Full && mem.is_some_and(|m| m >= PODS_MIN_MEMORY);
+        let remedy: &[&str] = if pods_fits {
+            &[
+                "this host is below the full profile's minimum but meets the pods-only profile's, so only pods-only is offered: node, signer, gate and pod, with no jobs, applications, sessions or workspaces",
+                "run again with --profile pods-only, and name compose.pods-only.yml in STRATUM_NODE_OVERRIDES in the instance file",
+            ]
+        } else if input.profile == Profile::Full {
+            &["no profile fits this host: use a larger host"]
+        } else {
+            &["use a larger host"]
+        };
         out.push(fail(
             "memory",
             format!(
@@ -262,10 +294,7 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
                 gib(min_mem)
             ),
             "the daemons, the node's services and a job's memory ceiling must fit",
-            &[
-                "use a larger host",
-                "or choose the pods-only profile (--profile pods-only), which needs less",
-            ],
+            remedy,
         ));
     }
     if input.images == ImageSource::Build && mem.is_none_or(|m| m < BUILD_MIN_MEMORY) {
@@ -278,8 +307,8 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
             ),
             "the Rust build's link step exceeds a small host's memory",
             &[
-                "use a host with more memory, or build the images elsewhere",
-                "the pods-only profile with pulled images (--images pull) would suit a small host, but pulled images are not built yet (decision D1) and the pods-only profile has no stages in this release",
+                "use a host with more memory, or build the images on another machine",
+                "no images are published (decision D1), so --images pull is refused, and loading image archives into the node account's daemon needs a script entry that does not exist yet: a small host cannot be deployed by this flow today",
             ],
         ));
     }
@@ -295,6 +324,60 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
             "images, pod data, backups and workspace slots are kept on this disk",
             &["add disk or free space", "df -h"],
         ));
+    }
+}
+
+/// The profile and the instance file must agree, and the pods-only overlay
+/// must be readable and the Compose plugin new enough to apply it. The flow
+/// never edits the instance file: it says which line to change.
+fn profile_files(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
+    let overlay_path = input.release_dir.join("deploy").join(PODS_ONLY_OVERLAY);
+    let absolute = overlay_path.to_string_lossy();
+    let names_overlay = input
+        .node_overrides
+        .iter()
+        .any(|o| o == PODS_ONLY_OVERLAY || *o == *absolute);
+    match (input.profile, names_overlay) {
+        (Profile::PodsOnly, false) => out.push(fail(
+            "overlay-missing",
+            format!("the profile is pods-only but STRATUM_NODE_OVERRIDES does not name {PODS_ONLY_OVERLAY}"),
+            "without the overlay the node project starts the proxy and the node expects a runner and a bridge directory that a pods-only host does not have",
+            &["set this line in the instance file: STRATUM_NODE_OVERRIDES=compose.pods-only.yml (colon-separate it from any other overlay)", "stratum-instance check"],
+        )),
+        (Profile::Full, true) => out.push(fail(
+            "overlay-unexpected",
+            format!("the profile is full but STRATUM_NODE_OVERRIDES names {PODS_ONLY_OVERLAY}"),
+            "the pods-only overlay removes the work plane, so a full node started with it would have no proxy and no runner",
+            &["remove compose.pods-only.yml from STRATUM_NODE_OVERRIDES, or run with --profile pods-only", "stratum-instance check"],
+        )),
+        _ => {}
+    }
+    if input.profile != Profile::PodsOnly {
+        return;
+    }
+    if let Err(err) = facts.read_trusted(&overlay_path) {
+        out.push(fail(
+            "overlay-unreadable",
+            format!("{} cannot be read as a file root can trust: {err}", overlay_path.display()),
+            "root reads the overlay's text before the node project is built from it, so it must be a regular file owned by root that no one else can write",
+            &["use a release that ships deploy/compose.pods-only.yml, owned by root and closed to group and others"],
+        ));
+    }
+    let (major, minor, patch) = OVERLAY_MIN_COMPOSE;
+    match facts.compose_version() {
+        None => out.push(fail(
+            "compose-missing",
+            "`docker compose version` does not answer",
+            "the node project is started and built with Docker Compose, and the pods-only overlay needs a release that reads its tags",
+            &["install the Docker Compose plugin (docker-compose-plugin) at 2.24.4 or later", "docker compose version"],
+        )),
+        Some(v) if !crate::facts::version_at_least(&v, major, minor, patch) => out.push(fail(
+            "compose-old",
+            format!("Docker Compose is {v}; the pods-only overlay needs {major}.{minor}.{patch} or later"),
+            "the overlay uses the `!override` tag, which older Compose releases do not read: they would merge the lists and leave the work plane in",
+            &["upgrade the Docker Compose plugin (docker-compose-plugin) to 2.24.4 or later", "docker compose version"],
+        )),
+        Some(_) => {}
     }
 }
 

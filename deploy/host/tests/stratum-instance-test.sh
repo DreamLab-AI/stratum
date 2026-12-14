@@ -842,6 +842,18 @@ if [[ ${STRATUM_INSTANCE_TEST_COMPOSE:-0} == 1 ]]; then
     if expect_rc "FT54 an override publishing on every address is refused (real Compose)" 1 && ! log_has " up -d"; then
         pass "FT54 an override publishing on every address is refused (real Compose)"
     fi
+    # The pods-only overlay (GD20), resolved by the real Compose, which also
+    # proves the installed version understands its `!override` tags: the
+    # project has node, signer, gate and pod and nothing of the work plane.
+    reset
+    pods=(docker compose -p stratum-forum -f "$DEPLOY/compose.yml" -f "$DEPLOY/compose.pods-only.yml" --env-file "$INST/forum.env")
+    if "${pods[@]}" config --services >"$T/c.out" 2>"$T/c.err" && [[ $(sort "$T/c.out" | paste -sd ' ' -) == "gate node pod signer" ]]; then
+        pass "GD20 the pods-only overlay leaves node, signer, gate and pod and no proxy"
+    else fail "GD20 the pods-only overlay leaves node, signer, gate and pod and no proxy" "$(cat "$T/c.out" "$T/c.err")"; fi
+    if "${pods[@]}" config >"$T/c.out" 2>"$T/c.err" &&
+        ! grep -qE -- '--runner-socket|--proxy-socket-dir|--proxy-listen|/run/runner|/run/proxy|gate-proxy-listener' "$T/c.out"; then
+        pass "GD20 the resolved pods-only project has no work flag, work mount or proxy network"
+    else fail "GD20 the resolved pods-only project has no work flag, work mount or proxy network" "$(cat "$T/c.err"; grep -nE -- '--runner-socket|--proxy-socket-dir|--proxy-listen|/run/runner|/run/proxy|gate-proxy-listener' "$T/c.out")"; fi
 else
     printf 'skip  FT47 docker compose config (set STRATUM_INSTANCE_TEST_COMPOSE=1)\n'
 fi

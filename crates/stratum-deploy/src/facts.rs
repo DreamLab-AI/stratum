@@ -81,6 +81,9 @@ pub trait Facts {
     fn disk_free_bytes(&self, path: &Path) -> Option<u64>;
     /// The installed `dockerd` version, such as `29.9.2`; `None` when it is not installed.
     fn engine_version(&self) -> Option<String>;
+    /// The installed Docker Compose plugin's version, such as `2.29.1`;
+    /// `None` when `docker compose version` does not answer.
+    fn compose_version(&self) -> Option<String>;
     /// The SHA-256 of a regular file as lower-case hex; `Ok(None)` when it does not exist.
     ///
     /// # Errors
@@ -154,6 +157,35 @@ pub fn parse_engine_version(output: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
     .then(|| version.to_owned())
+}
+
+/// Parses the output of `docker compose version --short` (`2.29.1`, or
+/// `v2.29.1`, possibly with a suffix such as `-desktop.1`) into its text.
+#[must_use]
+pub fn parse_compose_version(output: &str) -> Option<String> {
+    let version = output.trim().trim_start_matches('v');
+    (!version.is_empty()
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')))
+    .then(|| version.to_owned())
+}
+
+/// `true` when `version` (`2.24.4`, `2.24.4-desktop.1`) is at least
+/// `major.minor.patch`. A version that does not parse is never enough.
+#[must_use]
+pub fn version_at_least(version: &str, major: u32, minor: u32, patch: u32) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+    match (
+        parts.next().flatten(),
+        parts.next().flatten(),
+        parts.next().flatten(),
+    ) {
+        (Some(a), Some(b), Some(c)) => (a, b, c) >= (major, minor, patch),
+        _ => false,
+    }
 }
 
 /// Reads `e_machine` from the first bytes of an ELF file.
@@ -295,6 +327,10 @@ impl Facts for HostFacts {
 
     fn engine_version(&self) -> Option<String> {
         parse_engine_version(&capture("dockerd", &["--version"])?)
+    }
+
+    fn compose_version(&self) -> Option<String> {
+        parse_compose_version(&capture("docker", &["compose", "version", "--short"])?)
     }
 
     fn file_sha256(&self, path: &Path) -> io::Result<Option<String>> {
@@ -563,6 +599,28 @@ mod tests {
         symlink(&file, deep.join("l")).unwrap();
         let why = untrusted_below(&deep.join("l"), &root.join("a"), me).unwrap();
         assert!(why.contains("b/l is a symbolic link"), "{why}");
+    }
+
+    #[test]
+    fn compose_versions_are_parsed_and_compared_numerically() {
+        assert_eq!(
+            parse_compose_version("v2.29.1\n").as_deref(),
+            Some("2.29.1")
+        );
+        assert_eq!(
+            parse_compose_version("2.24.4-desktop.1").as_deref(),
+            Some("2.24.4-desktop.1")
+        );
+        assert_eq!(parse_compose_version("not a version"), None);
+        assert_eq!(parse_compose_version(""), None);
+        assert!(version_at_least("2.24.4", 2, 24, 4));
+        assert!(version_at_least("2.30.0", 2, 24, 4));
+        assert!(version_at_least("3.0.0", 2, 24, 4));
+        assert!(version_at_least("2.24.4-desktop.1", 2, 24, 4));
+        assert!(!version_at_least("2.24.3", 2, 24, 4));
+        assert!(!version_at_least("2.9.9", 2, 24, 4), "numeric, not textual");
+        assert!(!version_at_least("2.24", 2, 24, 4));
+        assert!(!version_at_least("garbage", 2, 24, 4));
     }
 
     #[test]

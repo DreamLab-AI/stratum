@@ -23,6 +23,13 @@ fn artifacts() -> (Artifact, Artifact) {
     )
 }
 
+fn overrides_for(profile: Profile) -> Vec<String> {
+    match profile {
+        Profile::PodsOnly => vec!["compose.pods-only.yml".to_owned()],
+        _ => Vec::new(),
+    }
+}
+
 fn findings(host: &FakeHost, profile: Profile, images: ImageSource) -> Vec<Finding> {
     let (extras, slirp) = artifacts();
     preflight::run(
@@ -32,6 +39,8 @@ fn findings(host: &FakeHost, profile: Profile, images: ImageSource) -> Vec<Findi
             images,
             node_port: 7470,
             gate_port: 7471,
+            release_dir: Path::new("/opt/stratum-release"),
+            node_overrides: &overrides_for(profile),
             state_dir: Path::new("/var/lib/stratum-host-state/forum"),
             node_user: "stratum-node",
             tenant_user: "stratum-jobs",
@@ -99,10 +108,149 @@ fn gd17_memory_below_the_profile_minimum() {
     h.with(|w| w.memory = 2 * 1024 * 1024 * 1024);
     fails(&full(&h), "memory");
     // The same host is enough for the pods-only profile (a build still is not: GD18).
+    h.with(|w| {
+        w.texts.insert(
+            "/opt/stratum-release/deploy/compose.pods-only.yml".into(),
+            "services: {}\n".into(),
+        );
+    });
     assert_eq!(
         findings(&h, Profile::PodsOnly, ImageSource::Pull),
         Vec::new()
     );
+}
+
+#[test]
+fn gd24_below_the_full_minimum_only_pods_only_is_offered_and_why() {
+    let h = FakeHost::healthy();
+    h.with(|w| w.memory = 2 * 1024 * 1024 * 1024);
+    let f = fails(&full(&h), "memory");
+    let remedy = f.remedy.join(" ");
+    assert!(
+        remedy.contains("only pods-only is offered")
+            && remedy.contains("--profile pods-only")
+            && remedy.contains("no jobs, applications, sessions or workspaces")
+            && remedy.contains("STRATUM_NODE_OVERRIDES"),
+        "{remedy}"
+    );
+    // Below the pods-only minimum too, nothing is offered, and it says so.
+    h.with(|w| w.memory = 512 * 1024 * 1024);
+    let none = fails(&full(&h), "memory");
+    assert!(
+        none.remedy.join(" ").contains("no profile fits"),
+        "{none:?}"
+    );
+    // The pods-only profile on a host that meets it does not fail on memory.
+    h.with(|w| w.memory = 2 * 1024 * 1024 * 1024);
+    assert!(findings(&h, Profile::PodsOnly, ImageSource::Archive)
+        .iter()
+        .all(|f| f.id != "memory"));
+}
+
+#[test]
+fn gd20_the_pods_only_profile_needs_the_overlay_named_and_the_full_profile_must_not_name_it() {
+    let h = FakeHost::healthy();
+    h.with(|w| {
+        w.texts.insert(
+            "/opt/stratum-release/deploy/compose.pods-only.yml".into(),
+            "services: {}\n".into(),
+        );
+    });
+    let run = |profile: Profile, overrides: &[&str]| {
+        let (extras, slirp) = artifacts();
+        let overrides: Vec<String> = overrides.iter().map(|o| (*o).to_owned()).collect();
+        preflight::run(
+            &h,
+            &Input {
+                profile,
+                images: ImageSource::Build,
+                node_port: 7470,
+                gate_port: 7471,
+                release_dir: Path::new("/opt/stratum-release"),
+                node_overrides: &overrides,
+                state_dir: Path::new("/var/lib/stratum-host-state/forum"),
+                node_user: "stratum-node",
+                tenant_user: "stratum-jobs",
+                tenant_home: None,
+                extras: Some(&extras),
+                slirp: Some(&slirp),
+                extras_download: false,
+                slirp_download: false,
+            },
+        )
+    };
+    // Both directions of the mismatch.
+    let missing = fails(&run(Profile::PodsOnly, &[]), "overlay-missing");
+    assert!(missing.remedy[0].contains("STRATUM_NODE_OVERRIDES=compose.pods-only.yml"));
+    assert!(
+        fails(&run(Profile::PodsOnly, &["other.yml"]), "overlay-missing")
+            .found
+            .contains("compose.pods-only.yml")
+    );
+    let unexpected = fails(
+        &run(Profile::Full, &["compose.pods-only.yml"]),
+        "overlay-unexpected",
+    );
+    assert!(unexpected.remedy[0].contains("--profile pods-only"));
+    // Agreement passes, by relative name or by the absolute path in the release.
+    assert_eq!(
+        run(Profile::PodsOnly, &["compose.pods-only.yml"]),
+        Vec::new()
+    );
+    assert_eq!(
+        run(
+            Profile::PodsOnly,
+            &["/opt/stratum-release/deploy/compose.pods-only.yml"]
+        ),
+        Vec::new()
+    );
+    assert!(run(Profile::Full, &["compose.egress.yml"])
+        .iter()
+        .all(|f| !f.id.starts_with("overlay")));
+    // The pods-only profile creates no tenant account, so it needs no tenant
+    // home; the full profile asks for one (tenant_home is None here).
+    assert!(run(Profile::PodsOnly, &["compose.pods-only.yml"])
+        .iter()
+        .all(|f| !f.id.starts_with("tenant-home")));
+    fails(&run(Profile::Full, &[]), "tenant-home-unset");
+    // The overlay must be a file root can read.
+    h.with(|w| {
+        w.texts.remove(Path::new(
+            "/opt/stratum-release/deploy/compose.pods-only.yml",
+        ));
+    });
+    fails(
+        &run(Profile::PodsOnly, &["compose.pods-only.yml"]),
+        "overlay-unreadable",
+    );
+}
+
+#[test]
+fn gd20_the_overlay_needs_a_compose_that_reads_its_tags() {
+    let h = FakeHost::healthy();
+    h.with(|w| {
+        w.texts.insert(
+            "/opt/stratum-release/deploy/compose.pods-only.yml".into(),
+            "services: {}\n".into(),
+        );
+    });
+    let pods = |h: &FakeHost| findings(h, Profile::PodsOnly, ImageSource::Build);
+    assert_eq!(pods(&h), Vec::new(), "2.40.1 is enough");
+    for (version, id) in [
+        (Some("2.24.3"), "compose-old"),
+        (Some("2.9.9"), "compose-old"),
+        (Some("1.29.2"), "compose-old"),
+        (None, "compose-missing"),
+    ] {
+        h.with(|w| w.compose = version.map(str::to_owned));
+        let f = fails(&pods(&h), id);
+        assert!(f.remedy.join(" ").contains("2.24.4"), "{f:?}");
+    }
+    h.with(|w| w.compose = Some("2.24.4".into()));
+    assert_eq!(pods(&h), Vec::new(), "2.24.4 is the minimum");
+    // The full profile does not use the overlay and does not check the plugin.
+    h.with(|w| w.compose = None);
+    assert_eq!(full(&h), Vec::new());
 }
 
 #[test]
@@ -228,13 +376,19 @@ fn gd17_failures_come_before_warnings() {
 fn gd18_a_source_build_is_refused_below_the_build_minimum_and_the_remedy_is_honest() {
     let h = FakeHost::healthy();
     h.with(|w| w.memory = 2 * 1024 * 1024 * 1024);
+    h.with(|w| {
+        w.texts.insert(
+            "/opt/stratum-release/deploy/compose.pods-only.yml".into(),
+            "services: {}\n".into(),
+        );
+    });
     let found = findings(&h, Profile::PodsOnly, ImageSource::Build);
     let f = fails(&found, "build-memory");
     let remedy = f.remedy.join(" ");
     assert!(
-        remedy.contains("pods-only")
-            && remedy.contains("--images pull")
-            && remedy.contains("not built yet"),
+        remedy.contains("no images are published")
+            && remedy.contains("--images pull is refused")
+            && remedy.contains("another machine"),
         "{remedy}"
     );
     assert!(
@@ -407,6 +561,8 @@ fn gd17_a_tenant_account_to_create_needs_a_home_that_does_not_exist_yet() {
                 images: ImageSource::Build,
                 node_port: 7470,
                 gate_port: 7471,
+                release_dir: Path::new("/opt/stratum-release"),
+                node_overrides: &[],
                 state_dir: Path::new("/var/lib/stratum-host-state/forum"),
                 node_user: "stratum-node",
                 tenant_user: "stratum-jobs",

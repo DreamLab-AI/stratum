@@ -40,12 +40,22 @@ struct Cli {
     /// The directory of instance files.
     #[arg(long, default_value = "/etc/stratum/instances")]
     instance_dir: PathBuf,
-    /// The profile. Only the minimums differ in this release.
+    /// The profile: `full`, or `pods-only` (node, signer, gate and pod, with
+    /// no tenant account, runner or workspaces). `pods-only` needs
+    /// `compose.pods-only.yml` named in `STRATUM_NODE_OVERRIDES`.
     #[arg(long, value_enum, default_value = "full")]
     profile: ProfileArg,
-    /// Where the images come from. Only `build` has stages.
+    /// Where the images come from. `build` is the default. `pull` is refused
+    /// (no image is published) and `archive` only checks digests.
     #[arg(long, value_enum, default_value = "build")]
     images: ImagesArg,
+    /// An image archive (`docker save` output) to check, repeatable; each
+    /// needs an `--image-archive-sha256` in the same order.
+    #[arg(long, value_name = "FILE")]
+    image_archive: Vec<String>,
+    /// The SHA-256 of the archive given at the same position.
+    #[arg(long, value_name = "HEX")]
+    image_archive_sha256: Vec<String>,
     /// Docker's `docker-rootless-extras-<engine version>.tgz`.
     #[arg(long, value_name = "FILE")]
     rootless_extras: Option<String>,
@@ -107,6 +117,23 @@ fn artifact(
     }
 }
 
+/// Pairs each `--image-archive` with the `--image-archive-sha256` at the same position.
+fn archives(paths: Vec<String>, shas: Vec<String>) -> Result<Vec<Artifact>, DeployError> {
+    if paths.len() != shas.len() {
+        return Err(DeployError::refused(
+            "give each --image-archive with its --image-archive-sha256, in the same order",
+        ));
+    }
+    paths
+        .into_iter()
+        .zip(shas)
+        .map(|(path, sha)| {
+            artifact(Some(path), Some(sha), "an image archive")?
+                .ok_or_else(|| DeployError::refused("an image archive needs a path"))
+        })
+        .collect()
+}
+
 fn url(
     value: Option<String>,
     art: Option<&Artifact>,
@@ -131,6 +158,7 @@ fn build(cli: Cli) -> Result<Options, DeployError> {
         "the rootless extras archive",
     )?;
     let slirp = artifact(cli.slirp4netns, cli.slirp4netns_sha256, "slirp4netns")?;
+    let archives = archives(cli.image_archive, cli.image_archive_sha256)?;
     Ok(Options {
         instance: cli.instance,
         instance_dir: cli.instance_dir,
@@ -153,6 +181,7 @@ fn build(cli: Cli) -> Result<Options, DeployError> {
         slirp,
         operator: cli.operator,
         age_recipient: cli.age_recipient,
+        archives,
         dry_run: cli.dry_run,
         preflight_only: cli.preflight_only,
     })
@@ -208,5 +237,35 @@ fn main() -> ExitCode {
             let _flushed = stdout.flush();
             ExitCode::from(err.exit_code())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::archives;
+
+    #[test]
+    fn each_archive_needs_its_own_digest_in_the_same_order() {
+        let sha = "ab".repeat(32);
+        assert_eq!(
+            archives(vec!["/srv/in/a.tar".into()], vec![sha.clone()])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(archives(Vec::new(), Vec::new()).unwrap(), Vec::new());
+        for (paths, shas) in [
+            (vec!["/srv/in/a.tar".to_owned()], Vec::new()),
+            (Vec::new(), vec![sha.clone()]),
+            (
+                vec!["/srv/in/a.tar".into(), "/srv/in/b.tar".into()],
+                vec![sha.clone()],
+            ),
+        ] {
+            assert_eq!(archives(paths, shas).unwrap_err().exit_code(), 2);
+        }
+        // A relative path or a malformed digest is refused too.
+        assert!(archives(vec!["a.tar".into()], vec![sha]).is_err());
+        assert!(archives(vec!["/srv/in/a.tar".into()], vec!["xyz".into()]).is_err());
     }
 }

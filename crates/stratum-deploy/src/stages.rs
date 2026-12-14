@@ -7,6 +7,7 @@
 use crate::error::DeployError;
 use crate::exec::{Command, Executor, Outcome};
 use crate::facts::Facts;
+use crate::images;
 use crate::instance::Instance;
 use crate::names::{valid_sha256, AgeRecipient, OperatorKey};
 use crate::preflight::{self, account_warnings, Artifact, ImageSource, Profile, Severity};
@@ -37,6 +38,8 @@ pub struct Options {
     pub operator: Option<String>,
     /// The operator's public `age` recipient as given.
     pub age_recipient: Option<String>,
+    /// Image archives given with `--image-archive`, each with its digest.
+    pub archives: Vec<Artifact>,
     /// Check and print, change nothing.
     pub dry_run: bool,
     /// Stop after preflight.
@@ -51,6 +54,9 @@ pub enum Check {
     Done,
     /// It does not; the text says which fact failed.
     Pending(String),
+    /// The goal cannot be read through the release's scripts, so it is offered
+    /// on every run, with no claim of drift. The text says why.
+    Unknown(String),
 }
 
 /// A stage that failed: what to show the operator.
@@ -74,18 +80,40 @@ pub enum Stage {
     Download,
     /// S4: `stratum-host.sh prepare`, through `stratum-instance`.
     HostPrepare,
+    /// S5: the images, built on the host.
+    Images,
 }
 
-/// Every implemented stage, in order.
-pub const BUILT: [Stage; 4] = [
+/// Every implemented stage of the full profile, in order.
+pub const BUILT: [Stage; 5] = [
     Stage::Inputs,
     Stage::Accounts,
     Stage::Download,
     Stage::HostPrepare,
+    Stage::Images,
 ];
 
+/// The stages of the pods-only profile: no host preparation, because
+/// `stratum-host.sh prepare` makes the tenant account, its daemon and the
+/// bridge directories, none of which a node without a work plane has.
+pub const BUILT_PODS_ONLY: [Stage; 4] = [
+    Stage::Inputs,
+    Stage::Accounts,
+    Stage::Download,
+    Stage::Images,
+];
+
+/// The stages that run for `profile`, in order.
+#[must_use]
+pub fn stages_for(profile: Profile) -> &'static [Stage] {
+    match profile {
+        Profile::PodsOnly => &BUILT_PODS_ONLY,
+        _ => &BUILT,
+    }
+}
+
 /// The stages of the design that are not built yet, named in the closing text.
-pub const NOT_BUILT: &str = "S3 rootless Docker for the node account (needs a new host script item), S5 images, S6 node start, S7 work plane, S8 claim, S9 restart for the origin, S10 signer recipients, S11 and S12 on the operator's machine, S13 public name; the profiles and the pods-only overlay";
+pub const NOT_BUILT: &str = "S3 rootless Docker for the node account (needs a new host script item: make that daemon by hand until then), loading image archives into it (the same missing entry), S6 node start, S7 work plane, S8 claim, S9 restart for the origin, S10 signer recipients, S11 and S12 on the operator's machine, S13 public name; the small-host profile's settings";
 
 /// The items of `stratum-host.sh` that `prepare` owns and `check` reports as
 /// PASS or FAIL: 0 (the node account it reads) and 1 to 6. Item 8 is
@@ -170,12 +198,12 @@ impl std::fmt::Debug for Env<'_, '_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Effect {
+pub(crate) enum Effect {
     Reads,
     Changes,
 }
 
-fn wrapper(env: &Env<'_, '_>, args: &[&str], effect: Effect) -> Command {
+pub(crate) fn wrapper(env: &Env<'_, '_>, args: &[&str], effect: Effect) -> Command {
     let mut all: Vec<&str> = vec![&env.inst.name];
     all.extend_from_slice(args);
     let cmd = if effect == Effect::Changes {
@@ -206,14 +234,14 @@ fn host_command(env: &Env<'_, '_>, sub: &str, extra: &[&str], effect: Effect) ->
     wrapper(env, &refs, effect)
 }
 
-fn run(env: &mut Env<'_, '_>, cmd: &Command) -> Result<Outcome, Failure> {
+pub(crate) fn run(env: &mut Env<'_, '_>, cmd: &Command) -> Result<Outcome, Failure> {
     env.exec.run(cmd).map_err(|err| Failure {
         what: cmd.display(),
         output: err.to_string(),
     })
 }
 
-fn run_ok(env: &mut Env<'_, '_>, cmd: &Command) -> Result<Outcome, Failure> {
+pub(crate) fn run_ok(env: &mut Env<'_, '_>, cmd: &Command) -> Result<Outcome, Failure> {
     let out = run(env, cmd)?;
     if out.success() {
         Ok(out)
@@ -234,6 +262,7 @@ impl Stage {
             Self::Accounts => "accounts",
             Self::Download => "download",
             Self::HostPrepare => "host_prepare",
+            Self::Images => "images",
         }
     }
 
@@ -245,6 +274,7 @@ impl Stage {
             Self::Accounts => "S2 accounts: the node daemon account",
             Self::Download => "Downloads: the rootless extras archive and slirp4netns",
             Self::HostPrepare => "S4 host preparation: stratum-host.sh prepare",
+            Self::Images => "S5 images: build them on this host",
         }
     }
 
@@ -256,6 +286,7 @@ impl Stage {
             Self::Accounts => "Creates the node daemon account if it does not exist, as an ordinary account (so that it gets subordinate ID ranges, which `prepare` needs and never adds) with no login shell, a locked password and no authorized_keys, because until the node is claimed this account can read the bootstrap token. An account that already exists is never changed: it is checked, and any exposure is shown for you to acknowledge.",
             Self::Download => "Downloads the files you named with --rootless-extras-url or --slirp4netns-url, after showing each URL and the SHA-256 you gave and asking. A file whose digest differs is deleted and the stage stops.",
             Self::HostPrepare => "Runs `stratum-host.sh prepare` through `stratum-instance`: the tenant daemon account, subordinate ID ranges, lingering, the rootless daemon files, the bridge directories and the state directory. It creates only what is missing, and `undo` reverses what it records.",
+            Self::Images => "Builds the images from the release's checksummed sources, by `stratum-instance <instance> node build` (and `tenant build` for the full profile's runner), as the node and tenant accounts. First it asks Compose which images the node project resolves to and refuses a set that is not the chosen profile's, which is what shows that the pods-only overlay took effect. The build downloads pinned inputs, listed first, and takes a long time. Nothing caps its memory.",
         }
     }
 
@@ -311,6 +342,7 @@ impl Stage {
                 }
                 Ok(Check::Done)
             }
+            Self::Images => images::check(env).map(Check::Unknown),
             Self::HostPrepare => {
                 let out = run(env, &host_command(env, "check", &[], Effect::Reads))
                     .map_err(|f| DeployError::failed(format!("{}: {}", f.what, f.output)))?;
@@ -334,6 +366,12 @@ impl Stage {
                 Some(_) => vec!["(no command: an existing account is never changed; you acknowledge what is shown)".to_owned()],
             },
             Self::Download => downloads(env).iter().flat_map(|d| [format!("mkdir -m 0700 -- {}   (if it does not exist)", d.staging), d.fetch().display(), format!("(verify SHA-256 {}; on a mismatch delete {})", d.sha, d.part), format!("mv -T -- {} {}", d.part, d.dest)]).collect(),
+            Self::Images => {
+                let mut lines = images::briefing(env);
+                lines.push("commands:".to_owned());
+                lines.extend(images::commands(env).iter().map(Command::display));
+                lines
+            }
             Self::HostPrepare => vec![
                 host_command(env, "prepare", &["--dry-run"], Effect::Reads).display(),
                 host_command(env, "prepare", &[], Effect::Changes).display(),
@@ -383,6 +421,10 @@ impl Stage {
                     }
                 }
                 Ok(true)
+            }
+            Self::Images => {
+                env.ui.line("This build runs for a long time, fetches the inputs listed above, and nothing limits its memory.")?;
+                env.ui.yes_no("Fetch those inputs and build?")
             }
             Self::HostPrepare => {
                 let tenant = env.inst.tenant_user.clone();
@@ -485,6 +527,7 @@ impl Stage {
                 Ok(())
             }
             Self::Download => download_all(env),
+            Self::Images => images::execute(env),
             Self::HostPrepare => {
                 let dry = run_ok(
                     env,

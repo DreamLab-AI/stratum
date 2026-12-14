@@ -19,6 +19,7 @@ sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+yaml-rust2 = { version = "=0.13.2", default-features = false }
 
 [lints]
 workspace = true

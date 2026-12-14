@@ -15,6 +15,7 @@
 pub mod error;
 pub mod exec;
 pub mod facts;
+pub mod images;
 pub mod instance;
 pub mod names;
 pub mod preflight;

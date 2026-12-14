@@ -2747,6 +2747,7 @@ dependencies = [
  "rustix",
  "sha2",
  "tempfile",
+ "yaml-rust2",
 ]
 
 [[package]]

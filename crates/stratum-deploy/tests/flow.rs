@@ -232,6 +232,7 @@ impl stratum_deploy::exec::Executor for RealThenFake {
 #[test]
 fn gd26_the_real_executor_never_starts_a_firewall_tool_even_with_one_on_its_path() {
     use std::os::unix::fs::PermissionsExt;
+    let _serial = common::one_flow_at_a_time();
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     fs::create_dir(&bin).unwrap();
@@ -258,7 +259,7 @@ fn gd26_the_real_executor_never_starts_a_firewall_tool_even_with_one_on_its_path
     stub(
         &release,
         "stratum-instance",
-        &format!("case \"$*\" in\n *\"host prepare\"*\"--dry-run\"*) exit 0;;\n *\"host prepare\"*) : > {m}; exit 0;;\n *\"host check\"*) if [ -f {m} ]; then echo 'PASS  item 0 a: b'; echo 'PASS  item 1 a: b'; echo 'PASS  item 2 a: b'; echo 'PASS  item 3 a: b'; echo 'PASS  item 4 a: b'; echo 'PASS  item 5 a: b'; echo 'PASS  item 6 a: b'; echo 'FAIL  item 7 a: b'; exit 1; fi; echo 'FAIL  item 2 a: b'; exit 1;;\nesac\nexit 0", m = mark.display()),
+        &format!("case \"$*\" in\n *\"host prepare\"*\"--dry-run\"*) exit 0;;\n *\"host prepare\"*) : > {m}; exit 0;;\n *\"host check\"*) if [ -f {m} ]; then echo 'PASS  item 0 a: b'; echo 'PASS  item 1 a: b'; echo 'PASS  item 2 a: b'; echo 'PASS  item 3 a: b'; echo 'PASS  item 4 a: b'; echo 'PASS  item 5 a: b'; echo 'PASS  item 6 a: b'; echo 'FAIL  item 7 a: b'; exit 1; fi; echo 'FAIL  item 2 a: b'; exit 1;;\n*\"node config --images\"*) printf 'stratum-node:1\\nstratum-signer:1\\nstratum-gate:1\\nstratum-pod-proxy:1\\nstratum-pod:1\\n'; exit 0;;\n *\"tenant config --images\"*) echo 'stratum-runner:1'; exit 0;;\nesac\nexit 0", m = mark.display()),
     );
     let h = host(tmp.path());
     let opts = options();
@@ -287,7 +288,9 @@ fn gd26_the_real_executor_never_starts_a_firewall_tool_even_with_one_on_its_path
     }
     assert!(
         log.contains("useradd -U -m -s /usr/sbin/nologin stratum-node")
-            && log.contains("host prepare"),
+            && log.contains("host prepare")
+            && log.contains("forum node build")
+            && log.contains("forum tenant build"),
         "{log}"
     );
     // And a direct request to start one is refused before it spawns.
@@ -342,14 +345,26 @@ fn gd12_a_second_run_repeats_nothing_and_says_so() {
     let after_first = h.mutations().len();
     let second = run_agreeing(&h, tmp.path(), &options());
     second.result.unwrap();
+    // The one stage that cannot be checked read-only is the image build: a
+    // second run offers it again, and it is a cached rebuild. Nothing else
+    // is repeated.
+    let repeated: Vec<String> = h.mutations()[after_first..]
+        .iter()
+        .map(|c| c.args[1..3].join(" "))
+        .collect();
     assert_eq!(
-        h.mutations().len(),
-        after_first,
-        "a second run changes nothing"
+        repeated,
+        ["node build", "tenant build"],
+        "a second run repeats only the cached image build"
     );
     assert!(
         second.out.matches("already done").count() >= 4,
         "{}",
+        second.out
+    );
+    assert!(
+        second.out.contains("cannot be checked") && !second.out.contains("DRIFT"),
+        "the image stage says it cannot be checked and does not claim drift: {}",
         second.out
     );
 }
@@ -697,6 +712,8 @@ fn gd29_the_public_key_is_shown_back_in_both_forms_for_confirmation_and_the_seat
         "stratum-node",
         "yes",
         "stratum-jobs",
+        "yes",
+        "yes",
     ];
     let run = run_with(&h, tmp.path(), &opts, ScriptedPrompter::terminal(&answers));
     run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));

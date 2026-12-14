@@ -40,6 +40,7 @@ pub(crate) fn options() -> Options {
         slirp_url: None,
         operator: Some(DID.into()),
         age_recipient: Some(recipient()),
+        archives: Vec::new(),
         dry_run: false,
         preflight_only: false,
     }
@@ -64,6 +65,19 @@ pub(crate) struct Run {
     pub(crate) out: String,
 }
 
+/// Flows run one at a time. A flow holds a `flock` on its state directory's
+/// lock file, and a test that starts real processes forks the whole test
+/// process: until the child execs, it holds a copy of every open descriptor,
+/// including another test's lock, so that test's next run could find the lock
+/// still held. Taking this mutex around every flow keeps the two apart.
+pub(crate) static ONE_FLOW_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn one_flow_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    ONE_FLOW_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Assume {
     Nothing,
@@ -71,6 +85,7 @@ enum Assume {
 }
 
 fn go(host: &FakeHost, opts: &Options, mut prompter: ScriptedPrompter, assume: Assume) -> Run {
+    let _serial = one_flow_at_a_time();
     let inst =
         Instance::load(host, &opts.instance_dir, &opts.instance).expect("the instance file loads");
     let store = Store::new(&inst.state_dir, me());

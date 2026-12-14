@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use crate::exec::{Command, Executor, Outcome};
 use crate::facts::{Account, Facts, Listener, MountSuid};
+use crate::preflight::Profile;
 use crate::ui::Prompter;
 
 /// The world a [`FakeHost`] stands for.
@@ -37,6 +38,19 @@ pub struct World {
     pub disk: u64,
     /// The engine version, or `None` when not installed.
     pub engine: Option<String>,
+    /// The Compose plugin version, or `None` when `docker compose` does not answer.
+    pub compose: Option<String>,
+    /// The node account runs a rootless Docker daemon (made by hand: the flow
+    /// has no stage for it yet). Without one, `node build` cannot reach a daemon.
+    pub node_daemon: bool,
+    /// Compose does not apply the pods-only overlay (an old plugin that
+    /// merges the lists instead of replacing them, or a typo): `config` then
+    /// resolves the full project's images.
+    pub compose_ignores_overlay: bool,
+    /// `node build` has built the node project's images.
+    pub node_images_built: bool,
+    /// `tenant build` has built the tenant project's runner image.
+    pub tenant_images_built: bool,
     /// Files by path: SHA-256 and ELF machine.
     pub files: BTreeMap<PathBuf, (String, Option<u16>)>,
     /// Text files (the instance file).
@@ -126,6 +140,15 @@ pub fn instance_text_in(state_dir: &str, release_dir: &str) -> String {
     format!("# example\nSTRATUM_INSTANCE=forum\nSTRATUM_PROJECT=stratum-forum\nSTRATUM_NODE_PORT=7470\nSTRATUM_GATE_PORT=7471\nSTRATUM_RELEASE_DIR={release_dir}\nSTRATUM_NODE_USER=stratum-node\nSTRATUM_TENANT_USER=stratum-jobs\nSTRATUM_TENANT_HOME=/home/stratum-jobs\nSTRATUM_STATE_DIR={state_dir}\n")
 }
 
+/// The instance file of a pods-only node: the same, with the overlay named.
+#[must_use]
+pub fn pods_only_instance_text_in(state_dir: &str, release_dir: &str) -> String {
+    format!(
+        "{}STRATUM_NODE_OVERRIDES=compose.pods-only.yml\n",
+        instance_text_in(state_dir, release_dir)
+    )
+}
+
 impl FakeHost {
     /// A healthy x86-64 host with 16 GiB, 100 GiB free, Docker 29.9.2, a
     /// synchronised clock, the `forum` instance file, and the extras archive
@@ -157,6 +180,11 @@ impl FakeHost {
             memory: 16 * gib,
             disk: 100 * gib,
             engine: Some("29.9.2".into()),
+            compose: Some("2.40.1".into()),
+            node_daemon: true,
+            compose_ignores_overlay: false,
+            node_images_built: false,
+            tenant_images_built: false,
             files,
             texts,
             listeners: vec![Listener {
@@ -245,6 +273,9 @@ impl Facts for FakeHost {
     fn engine_version(&self) -> Option<String> {
         self.0.borrow().engine.clone()
     }
+    fn compose_version(&self) -> Option<String> {
+        self.0.borrow().compose.clone()
+    }
     fn file_sha256(&self, path: &Path) -> io::Result<Option<String>> {
         Ok(self.0.borrow().files.get(path).map(|f| f.0.clone()))
     }
@@ -313,6 +344,10 @@ impl Facts for FakeHost {
 }
 
 impl Executor for FakeHost {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per command the fake host answers"
+    )]
     fn run(&mut self, cmd: &Command) -> io::Result<Outcome> {
         let mut w = self.0.borrow_mut();
         if w.kill_at.is_some_and(|k| w.log.len() >= k) {
@@ -362,6 +397,47 @@ impl Executor for FakeHost {
                 };
                 prepare(&mut w, mode)
             }
+            ("stratum-instance", [_, "node", "config", "--images"]) => {
+                // Modelled from reading deploy/compose.yml and the overlay (the
+                // `overlay` test checks these lists against both files): the
+                // services with no profile, and the overlay puts `proxy` behind one.
+                let pods = !w.compose_ignores_overlay
+                    && instance_value(&w, "STRATUM_NODE_OVERRIDES")
+                        .is_some_and(|v| v.split(':').any(|o| o.ends_with("compose.pods-only.yml")));
+                Outcome::ok(&node_config_images(if pods {
+                    Profile::PodsOnly
+                } else {
+                    Profile::Full
+                }))
+            }
+            ("stratum-instance", [_, "tenant", "config", "--images"]) => {
+                Outcome::ok("stratum-runner:0.1.0-alpha.25\n")
+            }
+            ("stratum-instance", [_, "node", "build"]) => {
+                // `docker compose build` talks to the daemon of the node account;
+                // the real client's message when there is none (read, not run).
+                if !w.node_daemon {
+                    return Ok(Outcome {
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: "Cannot connect to the Docker daemon at unix:///run/user/900/docker.sock. Is the docker daemon running?\n".into(),
+                    });
+                }
+                w.node_images_built = true;
+                Outcome::ok("#12 DONE\n")
+            }
+            ("stratum-instance", [_, "tenant", "build"]) => {
+                // The tenant daemon is made by `prepare` (item 5).
+                if !w.prepared {
+                    return Ok(Outcome {
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: "Cannot connect to the Docker daemon of the tenant account. Is the docker daemon running?\n".into(),
+                    });
+                }
+                w.tenant_images_built = true;
+                Outcome::ok("#9 DONE\n")
+            }
             ("mkdir", ["-m", "0700", "--", dir]) => {
                 w.dirs.push(PathBuf::from(*dir));
                 Outcome::ok("")
@@ -403,6 +479,26 @@ impl Executor for FakeHost {
             },
         })
     }
+}
+
+/// `docker compose config --images` for the node project, as read from
+/// `deploy/compose.yml` (every service without a profile) and, for the
+/// pods-only profile, the overlay, which removes the proxy and nothing else.
+fn node_config_images(profile: Profile) -> String {
+    let mut text = String::new();
+    for name in [
+        "stratum-node",
+        "stratum-signer",
+        "stratum-gate",
+        "stratum-pod-proxy",
+        "stratum-pod",
+    ] {
+        if profile == Profile::PodsOnly && name == "stratum-pod-proxy" {
+            continue;
+        }
+        let _ = writeln!(text, "{name}:0.1.0-alpha.25");
+    }
+    text
 }
 
 /// The value of `key` in the instance file the fake holds.

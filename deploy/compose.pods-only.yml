@@ -1,0 +1,75 @@
+# Stratum, the pods-only profile: an overlay on deploy/compose.yml that leaves
+# out the work plane. Node, signer, gate and pod run; the proxy does not, and
+# the node starts without --runner-socket and --proxy-socket-dir, so it has no
+# runner to reach and no workspace or job side at all (the controller answers
+# exactly as it did before the work flags existed: deploy/README.md,
+# "Pods-only profile"). It is not a complete Compose file: it only works
+# layered on compose.yml, and is named in the instance file:
+#
+#   STRATUM_NODE_OVERRIDES=compose.pods-only.yml
+#
+# Nothing here adds a port, a network, a volume or a service. It removes what
+# only the work plane used:
+#
+#   node   the two work flags, the runner bridge bind (`/run/runner`) and the
+#          `proxy-run` volume (`/run/proxy`)
+#   gate   the proxy listener and the `proxy-gate` network that carried it
+#   proxy  kept out of the project by a profile no one starts
+#
+# `!override` replaces a list or mapping instead of merging it, and needs
+# Docker Compose 2.24.4 or later: `stratum-deploy` checks the version. The
+# instance file's bridge variables are still read by compose.yml, so the
+# instance file keeps its tenant and bridge lines, but nothing is mounted from
+# them and nothing creates them.
+#
+# Keep this file and compose.yml in step: the node `command` below is the one
+# in compose.yml without its last four words, and the `volumes` the same
+# without the two work mounts. `cargo test -p stratum-deploy --test overlay`
+# fails when the two drift.
+
+services:
+  node:
+    command: !override
+      - serve
+      - --state-dir
+      - /var/lib/stratum/state
+      - --signer-admin-socket
+      - /run/signer-admin/signer-admin.sock
+      - --listen
+      - 0.0.0.0:7460
+      - --bind-private-network
+      - --run-dir
+      - /var/lib/stratum-run
+      - --control-dir
+      - /var/lib/stratum-control
+      - --pod-upstream
+      - pod:3000
+      - --pod-data-dir
+      - /var/lib/stratum-pods
+    volumes: !override
+      - state:/var/lib/stratum
+      - run:/var/lib/stratum-run
+      - control:/var/lib/stratum-control
+      - signer-admin:/run/signer-admin:ro
+      - pods:/var/lib/stratum-pods:ro
+
+  gate:
+    command: !override
+      - --listen
+      - gate-member-listener:7461
+      - --bind-private-network
+      - --upstream
+      - pod:3000
+      - --run-dir
+      - /var/lib/stratum-run
+    networks: !override
+      gate-pod: {}
+      gate-edge:
+        aliases:
+          - gate-member-listener
+
+  # No overlay can delete a service, so the proxy is put behind a profile that
+  # nothing activates: `up`, `build` and `config` leave it out.
+  proxy:
+    profiles:
+      - pods-only-excluded

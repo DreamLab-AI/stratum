@@ -8,7 +8,7 @@ use crate::facts::{Facts, MountSuid};
 use crate::instance::Instance;
 use crate::names::{AgeRecipient, OperatorKey};
 use crate::preflight::{self, ImageSource, Profile, Severity};
-use crate::stages::{Check, Env, Options, Stage, BUILT, NOT_BUILT};
+use crate::stages::{stages_for, Check, Env, Options, Stage, NOT_BUILT};
 use crate::state::{Record, Status, Store};
 use crate::ui::Ui;
 
@@ -67,11 +67,10 @@ pub fn run(
     if opts.preflight_only {
         return Ok(());
     }
-    if opts.profile == Profile::PodsOnly || opts.images != ImageSource::Build {
-        ui.line("Preflight is the only part built for this choice: the pods-only profile and pulled or archived images have no stages yet (rows GD20 to GD24 and GD30 to GD33). Nothing was changed.")?;
-        return Err(DeployError::stopped(
-            "no stages are built for the chosen profile or image source",
-        ));
+    match opts.images {
+        ImageSource::Build => {}
+        ImageSource::Pull => return refuse_pull(ui),
+        ImageSource::Archive => return check_archives(facts, ui, opts),
     }
     // One run at a time on a state directory; a dry run writes nothing and takes no lock.
     let _lock = if opts.dry_run {
@@ -80,11 +79,14 @@ pub fn run(
         Some(store.lock()?)
     };
     let mut rec = store.load()?;
-    for stage in BUILT {
+    for stage in stages_for(opts.profile).iter().copied() {
         run_stage(stage, facts, exec, ui, store, opts, inst, &mut rec)?;
     }
     ui.line("")?;
     ui.line("Every stage built so far is done. Not built yet, so not done: ")?;
+    if opts.profile == Profile::PodsOnly {
+        ui.line("  (the pods-only profile skips host preparation on purpose: it has no tenant account, no tenant daemon and no bridge directories)")?;
+    }
     ui.block(2, NOT_BUILT)?;
     Ok(())
 }
@@ -166,6 +168,8 @@ fn report_preflight(
         images: opts.images,
         node_port: inst.node_port,
         gate_port: inst.gate_port,
+        release_dir: &inst.release_dir,
+        node_overrides: &inst.node_overrides,
         state_dir: &inst.state_dir,
         node_user: &inst.node_user,
         tenant_user: &inst.tenant_user,
@@ -241,6 +245,13 @@ fn run_stage(
                 store.save(env.rec)?;
             }
             return Ok(());
+        }
+        Check::Unknown(reason) => {
+            ui_line(&mut env, &format!("  cannot be checked: {reason}"))?;
+            show_plan(stage, &mut env)?;
+            if opts.dry_run {
+                return Ok(());
+            }
         }
         Check::Pending(reason) => {
             if recorded == Some(Status::Done) {
@@ -337,5 +348,41 @@ fn remedy(stage: Stage) -> &'static str {
         Stage::Accounts => "read the error above (for example the account name is taken by a different kind of entry, or the new account has no subordinate ID ranges and the commands to add them are shown), fix it by hand and run the flow again",
         Stage::Download => "check the URL and the digest against the publisher's page, then run the flow again",
         Stage::HostPrepare => "read the item the script stopped at (deploy/host/README.md explains each), fix it, and run the flow again: it resumes at this stage",
+        Stage::Images => "read the build's output above. A refusal at the daemon's socket means the node account has no running rootless Docker daemon, which this flow does not make yet (deploy/host/README.md); a resolved image set that is not the profile's means the instance file's STRATUM_NODE_OVERRIDES and the profile disagree. Then run the flow again: a cached rebuild is quick",
     }
+}
+
+/// `--images pull`: refused before anything is fetched. No image is
+/// published (decision D1), the Compose files name images by an unqualified
+/// tag, and `docker compose pull` on such a name would ask the default public
+/// registry for a name Stratum does not own.
+fn refuse_pull(ui: &mut Ui<'_>) -> Result<(), DeployError> {
+    ui.line("--images pull is refused. No Stratum image is published anywhere (decision D1), and the release carries no list of image digests to pull by. The Compose files name images by an unqualified tag (for example stratum-node:<version>), so a pull would ask the default public registry for a name Stratum does not own. Nothing was fetched and nothing was changed.")?;
+    ui.line(
+        "Build the images on this host (--images build, the default), or on a larger machine.",
+    )?;
+    Err(DeployError::refused(
+        "pulled images do not exist yet; use --images build",
+    ))
+}
+
+/// `--images archive`: each archive's SHA-256 is checked against the digest
+/// given with it, and then the flow stops. Loading an archive into the node
+/// account's daemon needs an entry in `stratum-host.sh` that does not exist,
+/// and the flow runs no `docker` of its own.
+fn check_archives(facts: &dyn Facts, ui: &mut Ui<'_>, opts: &Options) -> Result<(), DeployError> {
+    if opts.archives.is_empty() {
+        return Err(DeployError::refused(
+            "--images archive needs at least one --image-archive FILE with its --image-archive-sha256",
+        ));
+    }
+    ui.line("Image archives (checked by SHA-256 against the digest you gave; the release publishes no list to compare with):")?;
+    crate::images::verify_archives(facts, &opts.archives)?;
+    for a in &opts.archives {
+        ui.line(&format!("  {} matches {}", a.path.display(), a.sha256))?;
+    }
+    ui.line("Loading them is not built: no script entry loads images into the node account's rootless daemon, and this flow runs no docker of its own. Nothing was loaded and nothing was changed.")?;
+    Err(DeployError::stopped(
+        "image archives are verified but cannot be loaded by this flow yet",
+    ))
 }
