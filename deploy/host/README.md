@@ -821,13 +821,14 @@ netns connect at runtime, not at start.
 `deploy/host/tests/stratum-host-test.sh` need no root, no Docker daemon and no
 real user, and change nothing outside a temporary directory (`TMPDIR` moves it).
 `stratum-memory-provision-test.sh` runs `deploy/stratum-memory-provision.sh` with a
-fake `docker`, and `refresh-lock-test.sh` runs the stale-version guard of
+fake `docker`, `stratum-memory-backup-test.sh` runs `deploy/stratum-memory-backup.sh` with a
+fake `docker` and a fake `age`, and `refresh-lock-test.sh` runs the stale-version guard of
 `deploy/refresh-lock.sh` on a copy of the files that name the version.
 The first stubs `runuser`, `getent`, `useradd`, `ip` and `systemctl` on `PATH`. The second
 sources `stratum-host.sh` (which runs `main` only when executed) in a subshell
 per case and replaces the functions that reach the host, then lets everything
 else, including each `rmdir`, `rm` and state-file write, run on files in the
-temporary directory. CI runs all four, after `shellcheck -S warning` on every
+temporary directory. CI runs all five, after `shellcheck -S warning` on every
 shell file under `deploy/`.
 
 > **Warning: undo an instance only through the wrapper.** In this release,

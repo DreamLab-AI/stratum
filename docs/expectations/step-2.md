@@ -26,7 +26,7 @@ Left out, with where it goes:
 | A storage quota per tenant | Step 3. Step 2 stops all writes when the pod volume runs low. |
 | A WebID profile document | Step 3, where R07 needs it. In Step 2 a tenant's identity is their `did:nostr`. |
 | Browser clients, cross-origin requests, the notification socket | Not served by the gate in Step 2. |
-| Pod history (Git marks) | Step 5. The pod data layout is the one the pod server's Git feature uses, so turning it on moves nothing. |
+| Pod history (Git marks) | Its own slice after Step 5 (decision Q7 in [the Step 5 contract](step-5.md#decision-record)). The pod data layout is the one the pod server's Git feature uses, so turning it on moves nothing. |
 | "A peer attempting enrolment fails" (R02) | Step 4a, when peers exist. |
 
 ## Trust boundary

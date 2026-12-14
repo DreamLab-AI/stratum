@@ -92,6 +92,7 @@ jobs:
       - run: STRATUM_INSTANCE_TEST_COMPOSE=1 deploy/host/tests/stratum-instance-test.sh
       - run: deploy/host/tests/stratum-host-test.sh
       - run: deploy/host/tests/stratum-memory-provision-test.sh
+      - run: deploy/host/tests/stratum-memory-backup-test.sh
       - run: deploy/host/tests/refresh-lock-test.sh
   supply-chain:
     runs-on: ubuntu-latest

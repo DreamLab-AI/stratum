@@ -16,7 +16,7 @@ Taken on 13 December 2026 by the operator's standing instruction to follow the r
 
 | # | Question | Decision | Where it lands |
 |---|---|---|---|
-| Q1 | Is a member's memory database the node's to back up, or the member's to export? | The node's: a documented per-member dump and restore step, with RVF kept for members' own exports. | FR13; not in the hold slice |
+| Q1 | Is a member's memory database the node's to back up, or the member's to export? | The node's: a documented per-member dump and restore step, with RVF kept for members' own exports. | FR13: [`deploy/stratum-memory-backup.sh`](../../deploy/stratum-memory-backup.sh) and the [deploy guide](../../deploy/README.md#back-up-the-members-memory-databases), written and not run on a host |
 | Q2 | Widen `PodPath` to percent-encoded names, or map names in the client? | Map names in the client for 5b. `PodPath` and the gate's grammar stay as they are. | 5b |
 | Q3 | One paired VisionClaw for the node, or one per member? | One per member first. | 5c |
 | Q4 | Is Stratum a mutation owner of the formal corpus? | No. Stratum proposes; the existing single writer applies (D16). | 5d |
@@ -36,7 +36,7 @@ Two consequences of Q5 are decided here and not left to the operator at the keyb
 | Restoring a live node in place without an operator's schedule | FR24 is run only when the operator chooses to stop a node. |
 | Backing up workspace slots | Workspaces are scratch storage; slot markers and quarantine protect a restored node ([Step 3b](step-3b.md)). |
 | Secret values in a backup | By design ([Step 4f](step-4f.md)); a restored node marks them `missing`. |
-| Pod history, marks and owner rollback (R16) | Not part of Step 5 (Q7). It needs a pod server build with history, which none of 5a to 5d needs. It is its own later slice, and the roadmap and scope lines that still list it under Step 5 are to be brought into line separately. |
+| Pod history, marks and owner rollback (R16) | Not part of Step 5 (Q7). It needs a pod server build with history, which none of 5a to 5d needs. It is its own later slice after Step 5 ([roadmap](../design/roadmap.md), [scope](../design/scope.md)). |
 | Detecting a second node with the same identity | Not detectable from the node (see the decision record). The release is the administrator's decision. |
 | An Obsidian plugin; a node-side sync adapter | 5b is a member-side command. |
 
@@ -68,8 +68,8 @@ Two consequences of Q5 are decided here and not left to the operator at the keyb
 | FR10 | On a restore onto a fresh signer, a live installation's required secret reads `missing` with exactly one `secret.lost`; after the member sets it, the next scheduled occurrence runs one job, which reads the secret over its lease socket. | e2e (existing SJ65), host |
 | FR11 | An installation resumes only by its owner's signed `resume`; a calendar schedule starts from the resume, and nothing earlier runs. | tests (existing), host |
 | FR12 | A slot whose marker matches the restored assignment is kept for its owner; a slot whose marker is missing or names someone else is quarantined, and a quarantined slot is never mounted until wiped. | e2e (existing 3b-3), host |
-| FR13 | Memory: the per-member database is restored by the documented step, and a federated read under a restored grant returns a restored entry after the release; or, if the decision is that members export, the guide says plainly that a restore brings back no memory. | host |
-| FR14 | The deploy guide lists every host file a full restore needs (units, environment files, instance files, gateway configuration and key files, hub and sidecar files, project mounts file, relay certificate and key, federation CA), marking which hold secrets. | review |
+| FR13 | Memory: the per-member database is restored by the documented step, and a federated read under a restored grant returns a restored entry after the release; or, if the decision is that members export, the guide says plainly that a restore brings back no memory. Decided (Q1): the node dumps and restores; the procedure, its commands and what it does and does not cover are in [Back up](../../deploy/README.md#back-up-the-members-memory-databases), [Restore](../../deploy/README.md#restore-the-members-memory-databases) and [what a dump covers](../../deploy/README.md#what-a-memory-dump-covers-and-what-it-leaves-out); its script is shellchecked and tested with a fake `docker` and `age` (`stratum-memory-backup-test.sh`). Not run on a host. | host |
+| FR14 | The deploy guide lists every host file a full restore needs (units, environment files, instance files, gateway configuration and key files, hub and sidecar files, project mounts file, relay certificate and key, federation CA), marking which hold secrets. Written: [the table](../../deploy/README.md#host-files-a-full-restore-needs-that-no-backup-holds), with each default path taken from the repository's own docs and "set by the operator" where it names none, and the parts left out on purpose. | review |
 | FR15 | `stratumd audit verify` passes on the restored node, and its chain extends the backup's checkpoint. | tests (existing), host |
 
 ## 5a: the drill on a scratch pair

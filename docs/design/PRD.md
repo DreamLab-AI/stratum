@@ -55,10 +55,10 @@ The HP pilot also exercises one interactive agent runtime alongside the report w
    - **4d. Optional sidecars:** System One skill picker and Headroom/System One compactors, opt-in and fail-open.
 5. **Governed knowledge workflow:** Deliver Obsidian-led tenant sync and paired VisionClaw projections (R15, R17), followed by forum-admin decisions and gated formal writes with `patch_digest` and `base_revision` pinned in kind `31402` fields (R18). Exercise full-stack infrastructure restore (R10) as each store is introduced.
 
-R16 (user history) is scheduled for Step 5.
+R16 (user history) is its own slice after Step 5, not part of it: it needs a pod server build with history, which none of Step 5's slices needs.
 
 Read-only SSH checks established that the HP is reachable and has Docker Compose, 48 cores, 251 GiB RAM and 478 GiB free disk. Step 0 settles storage, ports and the Cloudflare Tunnel origin. The Agentbox relay check moves to Step 4a-live. The exchange establishes peer transport. The paired VisionClaw and forum journey below establishes the knowledge product. Workstation migration, the estate tool catalogue, arbitrary user-supplied shell environments, payments and a public plugin marketplace have no first-release dependency.
 
 ## Knowledge product release gate
 
-R15 establishes canonical DID ownership across all contexts. R16 covers the Step 5 design for Git history, Blocktrails verification and resource rollback. R17 delivers a pod-backed Obsidian working graph for each tenant in a paired VisionClaw instance. R18 covers a formal ontology governed by forum administrators. The forum can apply a signed decision; a VisionClaw agent can propose or apply within its explicit gate. The receipt identifies the deciding forum admin, executor, patch and disclosed tenant revision. [Journeys and acceptance cases](knowledge-and-history.md) · [Diagram gap review](diagram-review.md)
+R15 establishes canonical DID ownership across all contexts. R16 covers the design, scheduled after Step 5, for Git history, Blocktrails verification and resource rollback. R17 delivers a pod-backed Obsidian working graph for each tenant in a paired VisionClaw instance. R18 covers a formal ontology governed by forum administrators. The forum can apply a signed decision; a VisionClaw agent can propose or apply within its explicit gate. The receipt identifies the deciding forum admin, executor, patch and disclosed tenant revision. [Journeys and acceptance cases](knowledge-and-history.md) · [Diagram gap review](diagram-review.md)
