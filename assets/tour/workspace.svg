@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 470" width="800" height="470" role="img" aria-labelledby="t d">
   <title id="t">AI coding workspaces</title>
-  <desc id="d">stratum attach opens the member's own tmux session in their own container, which has a read-only root, no network interface and the member's files on a fixed-size slot. Four harnesses are ready in tabs: claude, codex, agy and opencode. One profile, a TOML document, declares the MCP servers, hooks, settings and instructions, and is written into each harness on attach; on a host, claude, codex and opencode have listed the profile's servers, and agy has not yet been shown doing so. The only ways out are Unix sockets from the host: an allowlisting HTTPS proxy for named hosts, the MCP hub that keeps server credentials on the host, the member's own memory server, and the model gateway that keeps API keys on the host and meters use per member.</desc>
+  <desc id="d">stratum attach opens the member's own tmux session in their own container, which has a read-only root, no network interface and the member's files on a fixed-size slot. Four harnesses are ready in tabs: claude, codex, agy and opencode. One profile, a TOML document, declares the MCP servers, hooks, settings and instructions, and is written into each harness on attach; on a host, claude, codex and opencode have listed the profile's servers, and agy has not yet been shown doing so. The only ways out are five Unix sockets from the host: an allowlisting HTTPS proxy for named hosts, the sidecar relay, the MCP hub that keeps server credentials on the host, the member's own memory server, and the model gateway that keeps API keys on the host and meters use per member.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a0f1e"/>
@@ -88,25 +88,26 @@
   <text x="540" y="110" class="sans h">The only ways out</text>
   <text x="540" y="130" class="sans" font-size="12" fill="#a9b6d3">Unix sockets from the host</text>
   <g>
-    <rect x="540" y="146" width="236" height="62" rx="10" class="box"/>
-    <text x="556" y="170" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">Egress proxy</text>
-    <text x="556" y="192" class="sans" font-size="12" fill="#a9b6d3">HTTPS to named hosts only</text>
-    <rect x="540" y="218" width="236" height="62" rx="10" class="box"/>
-    <text x="556" y="242" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">MCP hub</text>
-    <text x="556" y="264" class="sans" font-size="12" fill="#a9b6d3">credentials stay on the host</text>
-    <rect x="540" y="290" width="236" height="62" rx="10" class="box"/>
-    <text x="556" y="314" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">Memory server</text>
-    <text x="556" y="336" class="sans" font-size="12" fill="#a9b6d3">your own database</text>
-    <rect x="540" y="362" width="236" height="62" rx="10" class="box"/>
-    <text x="556" y="386" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">Model gateway</text>
-    <text x="556" y="408" class="sans" font-size="12" fill="#a9b6d3">keys on the host; metered</text>
+    <rect x="540" y="146" width="236" height="52" rx="10" class="box"/>
+    <text x="556" y="167" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">Egress proxy</text>
+    <text x="556" y="187" class="sans" font-size="12" fill="#a9b6d3">HTTPS to named hosts only</text>
+    <rect x="540" y="206" width="236" height="52" rx="10" class="box"/>
+    <text x="556" y="227" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">Sidecar relay</text>
+    <text x="556" y="247" class="sans" font-size="12" fill="#a9b6d3">one socket per sidecar port</text>
+    <rect x="540" y="266" width="236" height="52" rx="10" class="box"/>
+    <text x="556" y="287" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">MCP hub</text>
+    <text x="556" y="307" class="sans" font-size="12" fill="#a9b6d3">credentials stay on the host</text>
+    <rect x="540" y="326" width="236" height="52" rx="10" class="box"/>
+    <text x="556" y="347" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">Memory server</text>
+    <text x="556" y="367" class="sans" font-size="12" fill="#a9b6d3">your own database</text>
+    <rect x="540" y="386" width="236" height="52" rx="10" class="box"/>
+    <text x="556" y="407" class="sans" font-size="14" font-weight="700" fill="#e6eaf4">Model gateway</text>
+    <text x="556" y="427" class="sans" font-size="12" fill="#a9b6d3">keys on the host; metered</text>
   </g>
   <g fill="#0a0f1e" stroke="#3fb8a5" stroke-width="2">
-    <circle cx="500" cy="177" r="5"/><circle cx="500" cy="249" r="5"/>
-    <circle cx="500" cy="321" r="5"/><circle cx="500" cy="393" r="5"/>
+    <circle cx="500" cy="172" r="5"/><circle cx="500" cy="232" r="5"/><circle cx="500" cy="292" r="5"/><circle cx="500" cy="352" r="5"/><circle cx="500" cy="412" r="5"/>
   </g>
   <g class="flow">
-    <path d="M505 177 H536" marker-end="url(#ah)"/><path d="M505 249 H536" marker-end="url(#ah)"/>
-    <path d="M505 321 H536" marker-end="url(#ah)"/><path d="M505 393 H536" marker-end="url(#ah)"/>
+    <path d="M505 172 H536" marker-end="url(#ah)"/><path d="M505 232 H536" marker-end="url(#ah)"/><path d="M505 292 H536" marker-end="url(#ah)"/><path d="M505 352 H536" marker-end="url(#ah)"/><path d="M505 412 H536" marker-end="url(#ah)"/>
   </g>
 </svg>

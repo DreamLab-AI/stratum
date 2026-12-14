@@ -29,24 +29,24 @@ Every member gets a Solid pod behind a gate that checks membership on every requ
 - **A public profile card** at `profile/card.jsonld`, the only thing served without a signature, and only while it names its owner and nobody else.
 - **Your pod from other sites** the operator lists, by the same signed requests from the browser.
 
-**Shown on a host:** yes for install, membership and pods; the front page only in part, run once in Chrome with a test signing provider and not the PodKey extension. [Ledger](docs/status.md#maturity)
+**Shown on a host:** yes for install, membership and pods; the front page only in part, run once in Chrome with a test signing provider and not the PodKey extension; browser origins for other sites in part. [Ledger](docs/status.md#maturity)
 
 ## Applications as sealed jobs
 
-<p align="center"><img src="assets/tour/sealed-job.svg" alt="Diagram: a schedule, such as the cron line 30 6 * * * in UTC or with --tz Europe/London, starts a job container: approved image only, its own rootless Docker daemon, no network interface, read-only root, one run at a time. Its lease socket leads to the pod proxy, which checks the run's lease and has the request signed by the signer, which holds the installation key and the job's secrets and releases a secret once per run. The request reaches the member's pod: the installer's pod only, granted folders only. Only if approved, an egress socket leads to a separate egress service that connects to destinations, exact names and ports from the manifest, and counts bytes. Egress is off by default and opens only when four agree: the manifest declares it, the administrator approves it, the node's switch is on, and the member consents to the terms by hash. The service refuses private, loopback, link-local and metadata addresses; a LAN class is separate and also off." width="800"></p>
+<p align="center"><img src="assets/tour/sealed-job.svg" alt="Diagram: a schedule, such as the cron line 30 6 * * * in UTC or with --tz Europe/London, starts a job container: approved image only, its own rootless Docker daemon, no network interface, read-only root, one run at a time. Its lease socket leads to the pod proxy, which checks the run's lease and has the request signed by the signer, which holds the installation key and the job's secrets and releases a secret once per run. Through the gate, the request reaches the member's pod: the installer's pod only, granted folders only. Only if approved, an egress socket leads to a separate egress service that connects to destinations, exact names and ports from the manifest, and counts bytes. Egress is off by default and opens only when four agree: the manifest declares it, the administrator approves it, the node's switch is on, and the member consents to the terms by hash. The service refuses private, loopback, link-local and metadata addresses; a LAN class is separate and also off." width="800"></p>
 
 The operator approves an application's image; a member installs it and decides when it runs. Each run is a job with no network, whose only way out is a socket opened for that run.
 
 - **On your schedule.** A cron line in UTC or an IANA time zone (`--tz Europe/London`). After downtime one run is made up, not a burst. [Guide](docs/scheduled-jobs.md)
 - **Secrets that stay out of the image.** Set with `stratum app secret set`, held by the node's signer, released once per run over the lease socket, never written to the audit log. [Secrets](docs/scheduled-jobs.md#secrets)
-- **Egress you approve, name by name.** Off by default; four separate approvals must agree, and a separate service makes the connection. [Approved egress](docs/scheduled-jobs.md#approved-egress)
+- **Egress you approve, name by name.** Off by default; four conditions must all hold, and a separate service makes the connection. [Approved egress](docs/scheduled-jobs.md#approved-egress)
 - **A fair share.** One run per installation at a time, and a cap on each member's concurrent jobs.
 
 **Shown on a host:** in part. Schedules, secrets and external egress ran on one rootless host; the LAN class ran only in part, and the time-zone host case waits for the clock changes of 2027. [Ledger](docs/status.md#maturity)
 
 ## AI coding workspaces
 
-<p align="center"><img src="assets/tour/workspace.svg" alt="Diagram: stratum attach opens your own tmux session in your own container, with a read-only root, no network interface and files on a fixed-size slot. Tabs hold claude, codex, agy and opencode, and logins persist between attaches. One profile, a TOML document of MCP servers, hooks, settings and instructions, is written into each harness on attach; on a host claude, codex and opencode listed its servers, and agy has not yet been shown doing so. The operator can also mount named project directories and set one read-only instruction file for every workspace. The only ways out are Unix sockets from the host: an egress proxy for HTTPS to named hosts only, the MCP hub, where credentials stay on the host, your own memory server, and the model gateway, which keeps keys on the host and meters use." width="800"></p>
+<p align="center"><img src="assets/tour/workspace.svg" alt="Diagram: stratum attach opens your own tmux session in your own container, with a read-only root, no network interface and files on a fixed-size slot. Tabs hold claude, codex, agy and opencode, and logins persist between attaches. One profile, a TOML document of MCP servers, hooks, settings and instructions, is written into each harness on attach; on a host claude, codex and opencode listed its servers, and agy has not yet been shown doing so. The operator can also mount named project directories and set one read-only instruction file for every workspace. The only ways out are five Unix sockets from the host: an egress proxy for HTTPS to named hosts only, the sidecar relay, the MCP hub, where credentials stay on the host, your own memory server, and the model gateway, which keeps keys on the host and meters use." width="800"></p>
 
 `stratum attach` opens your own `tmux` session in your own container, with four coding harnesses ready. The container has no network interface: sockets from the host are its only way out, so credentials stay on the host.
 
@@ -70,9 +70,9 @@ New in `0.1.0-alpha.26`: `stratum vault` mirrors a folder that a note editor suc
 <details>
 <summary>A real run, in a terminal</summary>
 
-<p align="center"><img src="assets/tour/vault-terminal.svg" alt="Terminal: two folders on one machine stand in for computers A and B. A pushes three notes to revision 1 and B pulls them. Both edit One.md; A's sync keeps a conflict copy, One.conflict-3fa9c12e.md, reaching revision 3 with exit status 69. A rename and a delete in A sync as revision 4, the rename moving no data. B, now behind, tries to push and is refused with precondition_failed and told to run stratum vault pull first, exit status 31." width="800"></p>
+<p align="center"><img src="assets/tour/vault-terminal.svg" alt="Terminal, on the node's own host through the gate's loopback address: two folders on one machine stand in for computers A and B. A pushes three notes to revision 1 and B pulls them. Both edit One.md; A's sync keeps a conflict copy, One.conflict-3fa9c12e.md, reaching revision 3 with exit status 69. A rename and a delete in A sync as revision 4, the rename moving no data. B, now behind, tries to push and is refused with precondition_failed and told to run stratum vault pull first, exit status 31." width="800"></p>
 
-Output from a run on a live node, shortened; names changed, and the comment lines added. The run used two folders on one machine in place of two computers.
+Output from a run on a live node, shortened; names changed, and the comment lines added. The run was made on the node's own host through the gate's loopback address, with two folders on one machine in place of two computers.
 </details>
 
 **Shown on a host:** once, on one live node as a test member, with two folders on one machine and a handful of notes. Not at scale, not on two machines, and not for exit 70, `repair` or the size limits. [Record](docs/evidence/step-5/alpha26-host-run.md#alpha26-vault)
@@ -99,7 +99,7 @@ What the operator does is recorded, can be backed up and restored, and is upgrad
 - **Suspension that takes effect at once**, stewards who may invite and nothing more, and a departed member's workspace slot freed by the administrator at once.
 - **Several nodes on one host**, one instance file each ([guide](deploy/host/README.md#several-nodes-on-one-host-stratum-instance)), and **signed RVF exports** you can check offline ([guide](docs/rvf-exports.md)).
 
-**Shown on a host:** in part. Four live nodes have been upgraded in place at every release from `0.1.0-alpha.19` to `0.1.0-alpha.26`. A restore into fresh volumes is verified, but a restore into a live node's volumes has not been run, and no run on rootful Docker is recorded. [Ledger](docs/status.md#maturity)
+**Shown on a host:** in part. Four live nodes have been upgraded in place at every release from `0.1.0-alpha.19` through `0.1.0-alpha.26`. A restore into fresh volumes is verified, but a restore into a live node's volumes has not been run, and no run on rootful Docker is recorded. [Ledger](docs/status.md#maturity)
 
 ## Setting up
 
@@ -143,7 +143,7 @@ Five limits of the current release are worth knowing:
 
 `0.1.0-alpha.26` is the current pre-release, on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.26), with its client and library crates (`stratum-node-core`, `stratum-node-config`, `stratum-node-cli`) on crates.io at the same version.
 
-- **Upgraded in place, release after release.** Four live nodes have been upgraded in place at each of the seven releases from `0.1.0-alpha.19` to `0.1.0-alpha.26`, and none was rolled back. At every upgrade the records show the schema at 10 and no break in the audit chain's continuity (a check of continuity, not a re-hash); the public configuration hash was the same wherever it was recorded (on all four nodes at five of the upgrades, on one node at alpha.23, and not at alpha.24). [Latest record](docs/evidence/step-5/alpha26-host-run.md)
+- **Upgraded in place, release after release.** Four live nodes have been upgraded in place seven times, release by release from `0.1.0-alpha.19` through `0.1.0-alpha.26`, and none was rolled back. At every upgrade the records show the schema at 10 and no break in the audit chain's continuity (a check of continuity, not a re-hash); the public configuration hash was the same wherever it was recorded (on all four nodes at five of the upgrades, on one node at alpha.23, and not at alpha.24). [Latest record](docs/evidence/step-5/alpha26-host-run.md)
 - **Reviewed from outside.** Three outside model families reviewed the source, and every finding was checked against the code before it was accepted; none of the reviewers built or ran anything. [Review record](docs/review/2026-12-external-review.md)
 - **Not shown on a host yet:** a run on rootful Docker, any node on arm64, a request through the model gateway to a model provider, `agy` reading the profile, a harness finishing a decline end to end, the time-zone case (it waits for the clock changes of 2027), a restore into a live node's volumes, `stratum vault` at scale or on two machines, and `stratum-deploy` at all.
 
