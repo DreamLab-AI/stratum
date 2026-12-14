@@ -329,3 +329,10 @@ fn gd19_warns_on_a_runtime_directory_not_at_mode_0700() {
     });
     assert!(warned(&h, "account-runtime-dir").found.contains("755"));
 }
+
+#[test]
+fn gd17_listeners_that_cannot_be_listed_fail_closed() {
+    let h = FakeHost::healthy();
+    h.with(|w| w.ss_missing = true);
+    fails(&full(&h), "listeners-unknown");
+}

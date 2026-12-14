@@ -86,6 +86,46 @@ pub const BUILT: [Stage; 4] = [
 /// The stages of the design that are not built yet, named in the closing text.
 pub const NOT_BUILT: &str = "S3 rootless Docker for the node account (needs a new host script item), S5 images, S6 node start, S7 work plane, S8 claim, S9 restart for the origin, S10 signer recipients, S11 and S12 on the operator's machine, S13 public name; the profiles and the pods-only overlay";
 
+/// The items of `stratum-host.sh` that `prepare` owns: 0 (the node account it
+/// reads), 1 to 6 and 8. `check` also evaluates item 7 (workspace slots, which
+/// only `add-slots` makes), 9 and 10 whenever the instance file configures them,
+/// so a passing `prepare` can still leave `check` exiting 1.
+const PREPARE_ITEMS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 8];
+
+/// Reads the `PASS  item N …` and `FAIL  item N …` lines of `host check` and
+/// says whether every item `prepare` owns passes.
+///
+/// # Errors
+/// The first failing owned item's line, or a note that the output had none of
+/// the items `prepare` owns (a script error rather than a check).
+pub fn owned_items_ok(output: &str) -> Result<(), String> {
+    let mut passed = 0_usize;
+    for line in output.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(verdict), Some("item"), Some(number)) =
+            (words.next(), words.next(), words.next())
+        else {
+            continue;
+        };
+        let Ok(number) = number.parse::<u8>() else {
+            continue;
+        };
+        if !PREPARE_ITEMS.contains(&number) {
+            continue;
+        }
+        match verdict {
+            "FAIL" => return Err(line.trim().to_owned()),
+            "PASS" => passed += 1,
+            _ => {}
+        }
+    }
+    if passed >= 6 {
+        Ok(())
+    } else {
+        Err("the check printed no PASS lines for the items that prepare owns".to_owned())
+    }
+}
+
 /// What a stage can read and run.
 pub struct Env<'a, 'u> {
     /// Host facts.
@@ -294,10 +334,9 @@ impl Stage {
             Self::HostPrepare => {
                 let out = run(env, &host_command(env, "check", &[], Effect::Reads))
                     .map_err(|f| DeployError::failed(format!("{}: {}", f.what, f.output)))?;
-                Ok(if out.success() {
-                    Check::Done
-                } else {
-                    Check::Pending(format!("stratum-host.sh check: {}", first_failure(&out)))
+                Ok(match owned_items_ok(&out.stdout) {
+                    Ok(()) => Check::Done,
+                    Err(why) => Check::Pending(format!("stratum-host.sh check: {why}")),
                 })
             }
         }
@@ -350,6 +389,7 @@ impl Stage {
             }
             Self::Download => {
                 for d in downloads(env) {
+                    d.require_private_dir(env.facts)?;
                     env.ui.line(&format!("Download {}", d.url))?;
                     env.ui.line(&format!(
                         "  expected SHA-256 (the value you gave): {}",
@@ -364,14 +404,46 @@ impl Stage {
             }
             Self::HostPrepare => {
                 let tenant = env.inst.tenant_user.clone();
-                if env.opts.profile == Profile::Full && env.facts.account(&tenant).is_none() {
-                    env.ui.line(&format!("`prepare` creates the tenant daemon account `{tenant}` with the script's default login shell (/bin/bash) and the home named in the instance file."))?;
-                    return env.ui.typed(
-                        &format!("Type the account name `{tenant}` to allow that:"),
-                        &tenant,
-                    );
+                if env.opts.profile != Profile::Full {
+                    return Ok(true);
                 }
-                Ok(true)
+                // `prepare` creates the tenant account (item 2), adds its subordinate
+                // ranges with `usermod` (item 3) and enables lingering (item 4). Its own
+                // dry run says which of these it would do on this host.
+                let dry = env
+                    .exec
+                    .run(&host_command(env, "prepare", &["--dry-run"], Effect::Reads))
+                    .map_err(|e| {
+                        DeployError::failed(format!("the dry run of prepare could not start: {e}"))
+                    })?;
+                if !dry.success() {
+                    return Err(DeployError::failed(format!(
+                        "the dry run of prepare failed (exit {}): {}",
+                        dry.code,
+                        dry.stdout
+                            .lines()
+                            .chain(dry.stderr.lines())
+                            .last()
+                            .unwrap_or("")
+                    )));
+                }
+                let changes: Vec<&str> = dry
+                    .stdout
+                    .lines()
+                    .filter(|l| changes_an_account(l))
+                    .map(str::trim)
+                    .collect();
+                if changes.is_empty() {
+                    return Ok(true);
+                }
+                env.ui.line(&format!("`prepare` would create or change the tenant daemon account `{tenant}` (the home and the default login shell /bin/bash come from the instance file and the script):"))?;
+                for line in changes {
+                    env.ui.line(&format!("    {line}"))?;
+                }
+                env.ui.typed(
+                    &format!("Type the account name `{tenant}` to allow that:"),
+                    &tenant,
+                )
             }
         }
     }
@@ -454,10 +526,31 @@ impl Stage {
                     what: "output".into(),
                     output: e.to_string(),
                 })?;
-                run_ok(env, &host_command(env, "check", &[], Effect::Reads)).map(|_| ())
+                let after = run(env, &host_command(env, "check", &[], Effect::Reads))?;
+                owned_items_ok(&after.stdout).map_err(|why| Failure {
+                    what: format!(
+                        "{} (exit {})",
+                        host_command(env, "check", &[], Effect::Reads).display(),
+                        after.code
+                    ),
+                    output: format!("{why}\n{}{}", after.stdout, after.stderr),
+                })
             }
         }
     }
+}
+
+/// `true` for a line of `prepare --dry-run` that creates or changes an
+/// account or its logind state.
+fn changes_an_account(line: &str) -> bool {
+    let line = line.trim();
+    [
+        "would run: useradd",
+        "would run: usermod",
+        "would run: loginctl enable-linger",
+    ]
+    .iter()
+    .any(|p| line.starts_with(p))
 }
 
 fn warning_ids(facts: &dyn Facts, name: &str) -> String {
@@ -484,6 +577,23 @@ struct Download {
 }
 
 impl Download {
+    /// The destination's directory must be root-owned and closed to group and
+    /// others: `curl` runs as root and writes `<dest>.part`, so anyone who could
+    /// plant a link there could redirect the write.
+    fn require_private_dir(&self, facts: &dyn Facts) -> Result<(), DeployError> {
+        let dir = std::path::Path::new(&self.dest)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("/"));
+        if facts.dir_private(dir) {
+            Ok(())
+        } else {
+            Err(DeployError::refused(format!(
+                "the directory {} is not a real directory owned by root and closed to group and others, so the flow will not download into it as root. Use a destination in a directory such as /var/lib/stratum-deploy-downloads (mkdir -m 0700), or fix the directory",
+                dir.display()
+            )))
+        }
+    }
+
     fn part(&self) -> String {
         format!("{}.part", self.dest)
     }
@@ -569,5 +679,48 @@ pub fn check_digest(text: &str) -> Result<String, DeployError> {
         Err(DeployError::refused(
             "a SHA-256 must be 64 lower-case hexadecimal digits",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owned_items_ok;
+
+    fn lines(items: &[(&str, u8)]) -> String {
+        items
+            .iter()
+            .map(|(v, n)| [v, "  item ", &n.to_string(), " x: detail\n"].concat())
+            .collect()
+    }
+
+    #[test]
+    fn items_prepare_does_not_own_are_ignored() {
+        let all_pass = [
+            ("PASS", 0),
+            ("PASS", 1),
+            ("PASS", 2),
+            ("PASS", 3),
+            ("PASS", 4),
+            ("PASS", 5),
+            ("PASS", 6),
+        ];
+        let mut text = lines(&all_pass);
+        text.push_str("FAIL  item 7 workspace slots: none\nFAIL  item 9 member directories: x\nFAIL  item 10 relay: x\n");
+        assert_eq!(owned_items_ok(&text), Ok(()));
+    }
+
+    #[test]
+    fn a_failing_owned_item_is_named() {
+        let text = lines(&[("PASS", 1), ("FAIL", 5)]);
+        assert_eq!(
+            owned_items_ok(&text),
+            Err("FAIL  item 5 x: detail".to_owned())
+        );
+    }
+
+    #[test]
+    fn output_with_no_items_is_not_a_pass() {
+        assert!(owned_items_ok("").is_err());
+        assert!(owned_items_ok("stratum-host.sh: option --slots needs a value\n").is_err());
     }
 }

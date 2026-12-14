@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -46,8 +47,17 @@ pub struct World {
     pub clock: bool,
     /// Accounts by name.
     pub accounts: BTreeMap<String, Account>,
-    /// Set once `host prepare` has run: `host check` then passes.
+    /// Set once `host prepare` has run: `host check` then passes its items.
     pub prepared: bool,
+    /// `ss` is not installed.
+    pub ss_missing: bool,
+    /// The tenant account exists but lacks its subordinate ID ranges, so
+    /// `prepare` would run `usermod` on it.
+    pub subids_missing: bool,
+    /// An item that `host check` reports as failing even after `prepare`.
+    pub broken_item: Option<u8>,
+    /// Directories that are not private (not root-owned, or writable by others).
+    pub unsafe_dirs: Vec<PathBuf>,
     /// What a download of each URL yields: its SHA-256.
     pub downloads: BTreeMap<String, String>,
     /// Every command run, in order.
@@ -130,6 +140,10 @@ impl FakeHost {
             clock: true,
             accounts: BTreeMap::new(),
             prepared: false,
+            ss_missing: false,
+            subids_missing: false,
+            broken_item: None,
+            unsafe_dirs: Vec::new(),
             downloads: BTreeMap::new(),
             log: Vec::new(),
             kill_at: None,
@@ -204,8 +218,12 @@ impl Facts for FakeHost {
     fn archive_elf_machine(&self, archive: &Path) -> Option<u16> {
         self.elf_machine(archive)
     }
-    fn listeners(&self) -> Vec<Listener> {
-        self.0.borrow().listeners.clone()
+    fn listeners(&self) -> Option<Vec<Listener>> {
+        let w = self.0.borrow();
+        (!w.ss_missing).then(|| w.listeners.clone())
+    }
+    fn dir_private(&self, dir: &Path) -> bool {
+        !self.0.borrow().unsafe_dirs.iter().any(|d| d == dir)
     }
     fn clock_synchronised(&self) -> bool {
         self.0.borrow().clock
@@ -255,21 +273,22 @@ impl Executor for FakeHost {
                 Outcome::ok("")
             }
             ("stratum-instance", ["check"]) => Outcome::ok("ok\n"),
-            ("stratum-instance", [_, "host", "check", ..]) if w.prepared => {
-                Outcome::ok("item 1 cgroups: PASS\n")
-            }
-            ("stratum-instance", [_, "host", "check", ..]) => Outcome {
-                code: 1,
-                stdout: "item 2 tenant daemon user: FAIL: missing\n".into(),
-                stderr: String::new(),
-            },
+            ("stratum-instance", [_, "host", "check", ..]) => host_check(&w),
             ("stratum-instance", [_, "host", "prepare", rest @ ..])
                 if rest.contains(&"--dry-run") =>
             {
-                Outcome::ok("item 2: would create\n")
+                let mut text = String::new();
+                if !w.accounts.contains_key("stratum-jobs") {
+                    text.push_str("      would run: useradd -r -U -m -d /var/lib/stratum-jobs -s /bin/bash stratum-jobs\n");
+                } else if w.subids_missing {
+                    text.push_str("      would run: usermod --add-subuids 100000-165535 --add-subgids 100000-165535 stratum-jobs\n");
+                }
+                text.push_str("item 6 bridge directories: would create the missing bridge directories and ACLs\n");
+                Outcome::ok(&text)
             }
             ("stratum-instance", [_, "host", "prepare", ..]) => {
                 w.prepared = true;
+                w.subids_missing = false;
                 w.accounts
                     .entry("stratum-jobs".into())
                     .or_insert_with(|| clean_account(950));
@@ -311,6 +330,27 @@ impl Executor for FakeHost {
                 stderr: "the fake host does not know this command".into(),
             },
         })
+    }
+}
+
+/// What `stratum-host.sh check` prints for the items `prepare` owns and for
+/// item 7, which an instance with workspace slots configured also checks and
+/// which only `add-slots` makes true: the check exits 1 while item 7 fails.
+fn host_check(w: &World) -> Outcome {
+    let mut text = String::from("PASS  item 0 node daemon user: uid 900\n");
+    for item in 1_u8..=6 {
+        let ok = w.prepared && w.broken_item != Some(item);
+        let _ = writeln!(
+            text,
+            "{}  item {item} thing: detail",
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    text.push_str("FAIL  item 7 workspace slots: no slots exist yet\n");
+    Outcome {
+        code: 1,
+        stdout: text,
+        stderr: String::new(),
     }
 }
 

@@ -38,8 +38,8 @@ Exit status: 0 done, 1 a check or command failed, 2 refused (no root, a containe
 | S0 preflight | Read-only: GD17 to GD19. Writes nothing | Rust checks over a `Facts` trait |
 | S1 inputs | `stratum-instance check`, then your public key and age recipient, shown back in both forms, with the warning that the operator seat cannot be moved to another key | none (records two public values) |
 | S2 accounts | Creates the node daemon account if it is missing: no login shell, locked password, no `authorized_keys`. An existing account is never changed: its exposure is shown and you acknowledge it by typing | `useradd -r -U -m -s /usr/sbin/nologin <name>` |
-| Downloads | The extras archive and `slirp4netns`, only when a URL was given | `curl` to `<file>.part`, SHA-256 checked in Rust, then `mv`; a mismatch deletes the part and stops |
-| S4 host preparation | `prepare --dry-run` (shown), `prepare`, `check`. The tenant account name is typed before `prepare` runs, because `prepare` creates it | `stratum-instance <name> host …` |
+| Downloads | The extras archive and `slirp4netns`, only when a URL was given | `curl` to `<file>.part`, SHA-256 checked in Rust, then `mv`; a mismatch deletes the part and stops. The destination's directory must be root-owned and closed to group and others, or the stage is refused |
+| S4 host preparation | `prepare --dry-run` (shown), `prepare`, `check`. If the dry run holds `useradd`, `usermod` or `loginctl enable-linger` (the script creates the tenant account, adds its subordinate ranges, enables lingering), the tenant account name is typed first. Done means items 0 to 6 and 8 of `check` pass: item 7 (workspace slots) and items 9 and 10 are not made by `prepare`, so the flow ignores them | `stratum-instance <name> host …` |
 
 **Not built, so not done when the flow ends** (it says so on its last lines): S3 rootless Docker for the node account (it needs a new item in `stratum-host.sh`), S5 images, S6 node start, S7 work plane, S8 claim, S9 restart for the origin, S10 signer recipients, S11 and S12 on the operator's machine, S13 public name, and the profiles with the pods-only overlay. Until S3 exists, `prepare` may stop at an item that needs the node account's own daemon; the flow shows what it said.
 
@@ -60,6 +60,7 @@ Each failure prints **what was found**, **why Stratum needs it** and **a remedy 
 | `port-in-use` | something listens on a loopback port of the instance |
 | `public-listener` | something listens on a non-loopback address at one of the instance's ports |
 | `clock` | the clock is not synchronised |
+| `listeners-unknown` | `ss` cannot list the listening sockets (the two listener checks then could not be trusted) |
 
 Warnings (GD19), for an **existing** node account only: `account-shell`, `account-password` (an empty or unreadable field counts as usable), `account-authorized-keys`, `account-group` (the group's member list and every account whose primary group it is), `account-runtime-dir` (`/run/user/<uid>` not at 0700). Each says that this account can claim the node until the claim stage.
 

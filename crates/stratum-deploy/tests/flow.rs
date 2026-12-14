@@ -140,8 +140,8 @@ fn gd25_the_tenant_name_is_typed_before_prepare_runs() {
     assert!(
         !h.log()
             .iter()
-            .any(|c| c.args.iter().any(|a| a == "prepare")),
-        "not even the dry run of `prepare` ran before the name was typed"
+            .any(|c| c.mutates && c.args.iter().any(|a| a == "prepare")),
+        "`prepare` itself did not run before the name was typed (its read-only dry run did, to say what it would change)"
     );
     assert!(!h.0.borrow().prepared);
 }
@@ -233,7 +233,7 @@ fn gd26_the_real_executor_never_starts_a_firewall_tool_even_with_one_on_its_path
     stub(
         &release,
         "stratum-instance",
-        &format!("case \"$*\" in\n *\"host prepare\"*\"--dry-run\"*) exit 0;;\n *\"host prepare\"*) : > {m}; exit 0;;\n *\"host check\"*) if [ -f {m} ]; then exit 0; fi; echo FAIL; exit 1;;\nesac\nexit 0", m = mark.display()),
+        &format!("case \"$*\" in\n *\"host prepare\"*\"--dry-run\"*) exit 0;;\n *\"host prepare\"*) : > {m}; exit 0;;\n *\"host check\"*) if [ -f {m} ]; then echo 'PASS  item 0 a: b'; echo 'PASS  item 1 a: b'; echo 'PASS  item 2 a: b'; echo 'PASS  item 3 a: b'; echo 'PASS  item 4 a: b'; echo 'PASS  item 5 a: b'; echo 'PASS  item 6 a: b'; echo 'FAIL  item 7 a: b'; exit 1; fi; echo 'FAIL  item 2 a: b'; exit 1;;\nesac\nexit 0", m = mark.display()),
     );
     let h = host(tmp.path());
     let opts = options();
@@ -756,4 +756,120 @@ fn gd19_a_changed_exposure_asks_again() {
         "{}",
         run.out
     );
+}
+
+#[test]
+fn gd12_host_preparation_is_done_when_the_items_prepare_owns_pass_whatever_item_7_says() {
+    // `host check` exits 1 here because item 7 (workspace slots, which only
+    // `add-slots` makes) fails; items 0 to 6 pass.
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    run_agreeing(&h, tmp.path(), &options()).result.unwrap();
+    let second = run_agreeing(&h, tmp.path(), &options());
+    second.result.unwrap();
+    let stage = &second.out[second.out.find("S4 host preparation").unwrap()..];
+    assert!(stage.contains("already done"), "{}", second.out);
+    assert_eq!(
+        h.mutations()
+            .iter()
+            .filter(|c| c.args.contains(&"prepare".to_owned()))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn gd14_an_owned_item_that_still_fails_after_prepare_fails_the_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| w.broken_item = Some(4));
+    let run = run_agreeing(&h, tmp.path(), &options());
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(
+        run.out.contains("FAIL  item 4") && run.out.contains("FAILED:"),
+        "{}",
+        run.out
+    );
+    assert!(fs::read_to_string(state_path(tmp.path()))
+        .unwrap()
+        .contains("stage host_prepare failed"));
+}
+
+#[test]
+fn gd25_an_existing_tenant_account_that_prepare_would_change_needs_the_typed_name_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| {
+        w.accounts.insert(
+            "stratum-jobs".into(),
+            stratum_deploy::testing::clean_account(950),
+        );
+        w.subids_missing = true;
+    });
+    let answers = ["yes", "yes", "yes", "yes", "stratum-node", "yes", "no"];
+    let run = run_with(
+        &h,
+        tmp.path(),
+        &options(),
+        ScriptedPrompter::terminal(&answers),
+    );
+    assert_eq!(run.result.unwrap_err().exit_code(), 3, "{}", run.out);
+    assert!(
+        run.out.contains("would run: usermod --add-subuids")
+            && run
+                .out
+                .contains("create or change the tenant daemon account"),
+        "{}",
+        run.out
+    );
+    assert!(
+        !h.log()
+            .iter()
+            .any(|c| c.mutates && c.args.contains(&"prepare".to_owned())),
+        "prepare did not run without the typed name"
+    );
+    // With the name typed, it goes on.
+    run_agreeing(&h, tmp.path(), &options()).result.unwrap();
+    assert!(h.0.borrow().prepared);
+}
+
+#[test]
+fn gd25_no_typed_name_is_asked_when_prepare_would_change_no_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| {
+        w.accounts.insert(
+            "stratum-node".into(),
+            stratum_deploy::testing::clean_account(900),
+        );
+        w.accounts.insert(
+            "stratum-jobs".into(),
+            stratum_deploy::testing::clean_account(950),
+        );
+    });
+    // No terminal at all: only plain questions remain, and `--yes` answers them.
+    let run = run_with_yes(&h, tmp.path(), &options(), ScriptedPrompter::none());
+    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+    assert!(h.0.borrow().prepared);
+}
+
+#[test]
+fn gd28_a_download_into_a_directory_others_can_write_is_refused_before_anything_is_fetched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| {
+        w.files.remove(std::path::Path::new("/srv/in/slirp4netns"));
+        w.unsafe_dirs.push("/srv/in".into());
+    });
+    let mut opts = options();
+    opts.slirp_url = Some("https://download.example/slirp4netns".into());
+    let run = run_agreeing(&h, tmp.path(), &opts);
+    let err = run.result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.message().contains("closed to group and others"),
+        "{}",
+        err.message()
+    );
+    assert!(!names(&h).contains(&"curl".to_owned()));
 }

@@ -360,7 +360,15 @@ fn artifact_findings(
 }
 
 fn network(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
-    let listeners = facts.listeners();
+    let Some(listeners) = facts.listeners() else {
+        out.push(fail(
+            "listeners-unknown",
+            "the listening sockets could not be listed",
+            "the flow must know that nothing else uses the instance's ports and that nothing listens on them off loopback",
+            &["install iproute2 so that `ss` exists, then: ss -H -ltn"],
+        ));
+        return;
+    };
     for port in [input.node_port, input.gate_port] {
         let at: Vec<_> = listeners.iter().filter(|l| l.port == port).collect();
         if at.iter().any(|l| l.is_loopback()) {

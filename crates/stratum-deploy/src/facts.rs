@@ -72,8 +72,12 @@ pub trait Facts {
     fn elf_machine(&self, path: &Path) -> Option<u16>;
     /// The ELF `e_machine` of `rootlesskit` inside a rootless extras archive.
     fn archive_elf_machine(&self, archive: &Path) -> Option<u16>;
-    /// Every listening TCP socket.
-    fn listeners(&self) -> Vec<Listener>;
+    /// Every listening TCP socket; `None` when they cannot be listed, which
+    /// the flow treats as a failure, never as "nothing listens".
+    fn listeners(&self) -> Option<Vec<Listener>>;
+    /// `true` when `dir` is a real directory (not a link) owned by root and
+    /// closed to group and others, so no one else can plant a file in it.
+    fn dir_private(&self, dir: &Path) -> bool;
     /// `true` when the clock is synchronised.
     fn clock_synchronised(&self) -> bool;
     /// An account by name, or `None` when it does not exist.
@@ -253,10 +257,12 @@ impl Facts for HostFacts {
         elf_machine_of(&header)
     }
 
-    fn listeners(&self) -> Vec<Listener> {
-        capture("ss", &["-H", "-ltn"])
-            .map(|out| parse_ss(&out))
-            .unwrap_or_default()
+    fn listeners(&self) -> Option<Vec<Listener>> {
+        capture("ss", &["-H", "-ltn"]).map(|out| parse_ss(&out))
+    }
+
+    fn dir_private(&self, dir: &Path) -> bool {
+        fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
     }
 
     fn clock_synchronised(&self) -> bool {
