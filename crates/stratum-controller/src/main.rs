@@ -10,9 +10,10 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
@@ -71,18 +72,27 @@ struct ServeArgs {
     /// Path to `stratum-signer`'s administration socket.
     #[arg(long, default_value = DEFAULT_SIGNER_ADMIN_SOCKET)]
     signer_admin_socket: PathBuf,
-    /// Listen address override; must be a loopback address unless
-    /// --bind-private-network is given.
+    /// Listen address override: `IP:PORT`, `[IPv6]:PORT` or `HOST:PORT`. A host
+    /// name is resolved once, at start, and must give exactly one address
+    /// (in Compose, the alias of the network that carries the published
+    /// port). The address must be loopback unless --bind-private-network
+    /// is given.
     #[arg(long)]
-    listen: Option<SocketAddr>,
-    /// Allow --listen to be a non-loopback address such as 0.0.0.0:7460.
+    listen: Option<ListenAt>,
+    /// Allow --listen to be a non-loopback address, such as the node's
+    /// address on one container network.
     ///
     /// For containers, where a published port reaches the container's own
     /// interface and never its loopback. Giving this flag states that the
     /// network namespace is private and the port is published only on the
-    /// host's loopback address. Use it only where the port cannot be
-    /// reached from other machines. Requests must still name a loopback
-    /// Host; nothing else is relaxed. Requires --listen.
+    /// host's loopback address. It does not make the listener safe on a
+    /// namespace that other services share: the listener answers every
+    /// peer that can reach the address it is bound to, and the Host check
+    /// does not tell peers apart. Bind one network's address (HOST:PORT
+    /// with an alias on that network only); an unspecified address
+    /// (`0.0.0.0`, `[::]`) binds every network of the namespace and is
+    /// warned about. Requests must still name a loopback Host; nothing
+    /// else is relaxed. Requires --listen.
     #[arg(long, requires = "listen")]
     bind_private_network: bool,
     /// Run directory for tenant.sock and gate.sock. Running with pods
@@ -259,6 +269,100 @@ enum AuditCommand {
     },
 }
 
+/// Where `--listen` binds: a literal address, or a host name that is
+/// resolved once at start.
+///
+/// The grammar and the rejections mirror the gate's `ProxyListen`: no port,
+/// an underscore in the name, a port above 65535, a name of digits and dots
+/// only (a malformed IPv4 address) are all refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListenAt {
+    /// Bind exactly this address.
+    Addr(SocketAddr),
+    /// Resolve `host` at start and bind the one address it names.
+    Host { host: String, port: u16 },
+}
+
+/// Why a `--listen` value did not parse.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("expected IP:PORT, [IPv6]:PORT or HOST:PORT with a DNS host name")]
+struct ListenParseError;
+
+impl FromStr for ListenAt {
+    type Err = ListenParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if let Ok(addr) = text.parse::<SocketAddr>() {
+            return Ok(Self::Addr(addr));
+        }
+        let (host, port) = text.rsplit_once(':').ok_or(ListenParseError)?;
+        let port: u16 = port.parse().map_err(|_| ListenParseError)?;
+        let valid = !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            && !host.starts_with(['-', '.'])
+            && !host.ends_with(['-', '.'])
+            && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !valid {
+            return Err(ListenParseError);
+        }
+        Ok(Self::Host {
+            host: host.to_owned(),
+            port,
+        })
+    }
+}
+
+/// Turns `--listen` into the one address the controller binds, using the
+/// system resolver. See [`resolve_listen_with`].
+fn resolve_listen(at: &ListenAt, scope: ListenScope) -> Result<SocketAddr> {
+    resolve_listen_with(at, scope, |host, port| {
+        Ok((host, port).to_socket_addrs()?.collect())
+    })
+}
+
+/// Turns `--listen` into the one address the controller binds.
+///
+/// An address is returned as it is: the boot sequence applies the loopback
+/// rule to it, as it always has. A host name is looked up through `lookup`
+/// and must give exactly one address, which must be loopback unless
+/// `scope` is [`ListenScope::PrivateNetwork`]. A name that gave several
+/// would leave the choice of network to the resolver's ordering, so it is
+/// refused with the count.
+fn resolve_listen_with(
+    at: &ListenAt,
+    scope: ListenScope,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<SocketAddr> {
+    let (host, port) = match at {
+        ListenAt::Addr(addr) => return Ok(*addr),
+        ListenAt::Host { host, port } => (host.as_str(), *port),
+    };
+    let found = lookup(host, port).with_context(|| format!("--listen: resolving {host:?}"))?;
+    let addr = match found.as_slice() {
+        [] => anyhow::bail!("--listen: {host:?} resolves to no address"),
+        [one] => *one,
+        many => anyhow::bail!(
+            "--listen: {host:?} resolves to {} addresses ({}); it must name exactly one, \
+             so give an alias that is on one network only",
+            many.len(),
+            many.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    if scope == ListenScope::LoopbackOnly && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "--listen: {host:?} resolves to {addr}, which is not a loopback address; \
+             --bind-private-network states that the network is private"
+        );
+    }
+    Ok(addr)
+}
+
 /// Whether `--listen` may name a non-loopback address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListenScope {
@@ -346,8 +450,10 @@ fn serve(args: ServeArgs) -> Result<()> {
     if let Some(pods) = pods {
         options = options.with_pods(pods);
     }
-    if let Some(addr) = args.listen {
-        options = options.with_listen(addr);
+    // Resolved here, once, before the runtime and the state lock: a name
+    // that is refused binds and locks nothing.
+    if let Some(at) = &args.listen {
+        options = options.with_listen(resolve_listen(at, scope)?);
     }
     if scope == ListenScope::PrivateNetwork {
         options = options.with_bind_private_network();
@@ -686,5 +792,180 @@ mod tests {
             .find(|arg| arg.get_id() == "host_addresses")
             .expect("the flag");
         assert!(arg.get_env().is_none(), "no clap env on the flag");
+    }
+
+    use super::{resolve_listen_with, ListenAt, ListenScope};
+    use std::net::{SocketAddr, ToSocketAddrs as _};
+
+    fn listen_of(extra: &[&str]) -> Result<Option<ListenAt>, clap::Error> {
+        let mut line = vec!["stratumd", "serve", "--state-dir", "state"];
+        line.extend_from_slice(extra);
+        Cli::try_parse_from(line).map(|cli| {
+            let super::Command::Serve(args) = cli.command else {
+                unreachable!("the line names serve")
+            };
+            args.listen
+        })
+    }
+
+    /// `--listen` takes an address as before, or `HOST:PORT`; a value that is
+    /// neither does not parse.
+    #[test]
+    fn listen_flag_takes_an_address_or_a_host_name() {
+        for (text, want) in [
+            (
+                "127.0.0.1:7460",
+                ListenAt::Addr("127.0.0.1:7460".parse().unwrap()),
+            ),
+            ("[::1]:7460", ListenAt::Addr("[::1]:7460".parse().unwrap())),
+            (
+                "0.0.0.0:7460",
+                ListenAt::Addr("0.0.0.0:7460".parse().unwrap()),
+            ),
+            (
+                "node-admin-listener:7460",
+                ListenAt::Host {
+                    host: "node-admin-listener".to_owned(),
+                    port: 7460,
+                },
+            ),
+        ] {
+            assert_eq!(
+                listen_of(&["--listen", text]).expect("parses"),
+                Some(want),
+                "{text}"
+            );
+        }
+        assert_eq!(listen_of(&[]).expect("default"), None);
+        for bad in [
+            "node-admin-listener",
+            "under_score:7460",
+            "x:99999",
+            "-x:1",
+            "x-:1",
+            "1.2.3:4",
+        ] {
+            assert!(listen_of(&["--listen", bad]).is_err(), "{bad:?} refused");
+        }
+    }
+
+    fn one(ip: &str) -> impl Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + '_ {
+        move |_, port| Ok(vec![SocketAddr::new(ip.parse().unwrap(), port)])
+    }
+
+    /// An address argument is returned untouched: no lookup is made, and the
+    /// loopback rule is left to the boot sequence exactly as before.
+    #[test]
+    fn an_address_is_not_resolved() {
+        let never = |_: &str, _: u16| -> std::io::Result<Vec<SocketAddr>> {
+            panic!("no lookup for an address")
+        };
+        let addr: SocketAddr = "0.0.0.0:7460".parse().unwrap();
+        assert_eq!(
+            resolve_listen_with(&ListenAt::Addr(addr), ListenScope::LoopbackOnly, never)
+                .expect("passes"),
+            addr
+        );
+    }
+
+    /// A name that resolves to one loopback address is used, with no flag.
+    #[test]
+    fn a_name_resolving_to_loopback_is_used() {
+        let at = ListenAt::Host {
+            host: "edge".to_owned(),
+            port: 7460,
+        };
+        let got =
+            resolve_listen_with(&at, ListenScope::LoopbackOnly, one("127.0.0.2")).expect("ok");
+        assert_eq!(got, "127.0.0.2:7460".parse().unwrap());
+    }
+
+    /// A name that resolves to nothing is refused, naming the name.
+    #[test]
+    fn a_name_resolving_to_nothing_is_refused() {
+        let at = ListenAt::Host {
+            host: "gone.invalid".to_owned(),
+            port: 7460,
+        };
+        let err = resolve_listen_with(&at, ListenScope::PrivateNetwork, |_, _| Ok(Vec::new()))
+            .expect_err("refused");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("gone.invalid") && text.contains("no address"),
+            "{text}"
+        );
+        let err = resolve_listen_with(&at, ListenScope::PrivateNetwork, |_, _| {
+            Err(std::io::Error::other("lookup failed"))
+        })
+        .expect_err("refused");
+        assert!(format!("{err:#}").contains("gone.invalid"));
+    }
+
+    /// A name that resolves to several addresses is refused, naming the count.
+    #[test]
+    fn a_name_resolving_to_several_addresses_is_refused() {
+        let at = ListenAt::Host {
+            host: "edge".to_owned(),
+            port: 7460,
+        };
+        let two = |_: &str, port: u16| {
+            Ok(vec![
+                SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+                SocketAddr::new("::1".parse().unwrap(), port),
+            ])
+        };
+        let err = resolve_listen_with(&at, ListenScope::PrivateNetwork, two).expect_err("refused");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("edge") && text.contains("2 addresses"),
+            "{text}"
+        );
+    }
+
+    /// A name that resolves to a non-loopback address is refused without
+    /// `--bind-private-network` and used with it.
+    #[test]
+    fn a_non_loopback_name_needs_the_private_network_flag() {
+        let at = ListenAt::Host {
+            host: "edge".to_owned(),
+            port: 7460,
+        };
+        let err = resolve_listen_with(&at, ListenScope::LoopbackOnly, one("192.0.2.5"))
+            .expect_err("refused");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("edge") && text.contains("--bind-private-network"),
+            "{text}"
+        );
+        let got =
+            resolve_listen_with(&at, ListenScope::PrivateNetwork, one("192.0.2.5")).expect("ok");
+        assert_eq!(got, "192.0.2.5:7460".parse().unwrap());
+    }
+
+    /// The operating system's own resolver is used for a name: `localhost`
+    /// gives a loopback address that needs no flag, or, where it gives both
+    /// `127.0.0.1` and `::1`, is refused with the count. A host that cannot
+    /// resolve it at all skips the case, loudly.
+    #[test]
+    fn localhost_goes_through_the_system_resolver() {
+        let at = ListenAt::Host {
+            host: "localhost".to_owned(),
+            port: 0,
+        };
+        let found = ("localhost", 0u16)
+            .to_socket_addrs()
+            .map_or(0, Iterator::count);
+        let result = super::resolve_listen(&at, ListenScope::LoopbackOnly);
+        match found {
+            0 => eprintln!("skipped: localhost does not resolve on this host"),
+            1 => assert!(result.expect("serves").ip().is_loopback()),
+            n => {
+                let text = format!("{:#}", result.expect_err("refused"));
+                assert!(text.contains(&format!("{n} addresses")), "{text}");
+            }
+        }
+        if found > 1 {
+            eprintln!("localhost resolves to {found} addresses here: the refusal was checked");
+        }
     }
 }

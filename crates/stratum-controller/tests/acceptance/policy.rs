@@ -84,6 +84,33 @@ fn e1_1_binary_refuses_non_loopback_listen() {
     assert!(listing(&volume.state).is_empty(), "nothing created");
 }
 
+/// A `--listen` host name that resolves to nothing is refused by the binary
+/// before the state directory is touched: nothing is created, so the lock
+/// was never taken.
+#[test]
+fn e1_1_binary_refuses_an_unresolvable_listen_name_before_the_lock() {
+    let volume = Volume::new();
+    let output = stratumd([
+        "serve",
+        "--state-dir",
+        volume.state.to_str().expect("utf-8"),
+        "--listen",
+        "does-not-exist.invalid:7460",
+        "--bind-private-network",
+    ]);
+    assert!(
+        !output.status.success(),
+        "exit status: {}",
+        output_text(&output)
+    );
+    assert!(
+        output_text(&output).contains("does-not-exist.invalid"),
+        "the name is in the reason: {}",
+        output_text(&output)
+    );
+    assert!(listing(&volume.state).is_empty(), "nothing created");
+}
+
 /// Starts a server on `0.0.0.0:0` with private-network binding asserted and
 /// returns it with the `127.0.0.1` address of its port.
 fn private_network_server() -> (Volume, Server, SocketAddr) {
@@ -123,6 +150,37 @@ fn e1_1_private_network_flag_binds_non_loopback() {
             && line.contains("asserted that the network is private")),
         "warn line naming {} logged",
         server.addr
+    );
+}
+
+/// An unspecified address with `--bind-private-network` is warned about in a
+/// line of its own, which says every network is bound; a specific address
+/// is not.
+#[test]
+fn e1_1_unspecified_bind_gets_its_own_warning() {
+    let (_volume, server, _local) = private_network_server();
+    let log = String::from_utf8_lossy(&captured()).into_owned();
+    assert!(
+        log.lines().any(|line| line.contains("WARN")
+            && line.contains(&server.addr.to_string())
+            && line.contains("every network of this namespace")),
+        "unspecified-address warning logged for {}",
+        server.addr
+    );
+    drop(server);
+    let volume = Volume::new();
+    let options = ServeOptions::new(&volume.state, volume.signer_admin())
+        .with_listen("127.0.0.2:0".parse().expect("addr"))
+        .with_bind_private_network();
+    let specific = Server::try_start_with(options, &ManualClock::new(T0))
+        .unwrap_or_else(|err| panic!("server start: {err:?}"));
+    let log = String::from_utf8_lossy(&captured()).into_owned();
+    assert!(
+        !log.lines()
+            .any(|line| line.contains(&specific.addr.to_string())
+                && line.contains("every network of this namespace")),
+        "no unspecified-address warning for {}",
+        specific.addr
     );
 }
 

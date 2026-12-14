@@ -175,3 +175,45 @@ pub(crate) fn listens_on(pid: u32, port: u16) -> bool {
             && sockets.iter().any(|inode| inode == fields[9])
     })
 }
+
+/// The local IPv4 addresses on which process `pid` itself holds a listening
+/// TCP socket on `port`, as its network namespace's table shows them
+/// (`0.0.0.0` for a wildcard bind). Empty when none, or when the table
+/// cannot be read.
+pub(crate) fn listen_addresses(pid: u32, port: u16) -> Vec<std::net::Ipv4Addr> {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Vec::new();
+    };
+    let sockets: Vec<String> = fds
+        .filter_map(Result::ok)
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|link| {
+            link.to_str()
+                .and_then(|l| l.strip_prefix("socket:["))
+                .and_then(|l| l.strip_suffix(']'))
+                .map(str::to_owned)
+        })
+        .collect();
+    let Ok(table) = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")) else {
+        return Vec::new();
+    };
+    let suffix = format!(":{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|row| {
+            let fields: Vec<&str> = row.split_whitespace().collect();
+            let hex = fields.get(1)?.strip_suffix(suffix.as_str())?;
+            let listening = fields.get(3) == Some(&"0A");
+            let ours = fields
+                .get(9)
+                .is_some_and(|inode| sockets.iter().any(|s| s == inode));
+            if !(listening && ours) {
+                return None;
+            }
+            // Host byte order, as in `listens_on`.
+            let raw = u32::from_str_radix(hex, 16).ok()?;
+            Some(std::net::Ipv4Addr::from(raw.to_ne_bytes()))
+        })
+        .collect()
+}
