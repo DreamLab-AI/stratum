@@ -1360,7 +1360,7 @@ Commands used, and the pages they were checked against:
 
 | Command and flags | Checked against |
 |---|---|
-| `pg_restore -U stratum_admin -w --dbname=<db> --clean --if-exists --single-transaction`, archive on standard input | [pg_restore](https://www.postgresql.org/docs/17/app-pgrestore.html) (`-1`, which implies `--exit-on-error`; `-j` needing a regular file, not a pipe) |
+| `pg_restore -U stratum_admin -w --dbname=<db> --single-transaction`, archive on standard input | [pg_restore](https://www.postgresql.org/docs/17/app-pgrestore.html) (`-1`, which implies `--exit-on-error`; `-j` needing a regular file, not a pipe) |
 | `age --decrypt --identity <file> <dump file>` | [age(1)](https://github.com/FiloSottile/age/blob/main/doc/age.1.ronn) |
 | provisioning (`CREATE ROLE`, `CREATE DATABASE`, `REVOKE ALL ... FROM PUBLIC`, `CREATE EXTENSION`) | `deploy/stratum-memory-provision.sh`, unchanged |
 
