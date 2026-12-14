@@ -1472,6 +1472,11 @@ enum VaultCommand {
     Sync(VaultArgs),
     /// Show what a pull and a push would do; writes nothing anywhere.
     Status(VaultArgs),
+    /// Write again any blob the pod's current manifest names that is missing
+    /// from the pod, from the files of this folder that hold the same bytes.
+    /// Changes neither the folder nor the manifest. Exit 69 when a blob
+    /// cannot be repaired from this folder.
+    Repair(VaultArgs),
 }
 
 #[derive(Debug, Args)]
@@ -2558,6 +2563,7 @@ fn run_vault(session: &Session, command: VaultCommand) -> Result<u8, CliError> {
         VaultCommand::Pull(args) => ("pull", args),
         VaultCommand::Sync(args) => ("sync", args),
         VaultCommand::Status(args) => ("status", args),
+        VaultCommand::Repair(args) => ("repair", args),
     };
     let options = VaultOptions {
         dir: args.dir,
@@ -2569,6 +2575,7 @@ fn run_vault(session: &Session, command: VaultCommand) -> Result<u8, CliError> {
         "push" => session.vault_push(&target, &options),
         "pull" => session.vault_pull(&target, &options),
         "sync" => session.vault_sync(&target, &options),
+        "repair" => session.vault_repair(&target, &options),
         _ => session.vault_status(&target, &options),
     }
 }

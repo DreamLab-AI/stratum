@@ -31,7 +31,7 @@ use serde_json::json;
 use self::manifest::{len_u64, Config, Entry, Manifest, MAX_FILE_BYTES, MAX_MANIFEST_BYTES};
 use self::merge::{apply_changes, conflict_path, plan_pull, plan_push, Change, PullAction};
 use self::remote::{BlobPut, GatePod, ManifestCondition, Pod, WriteFailure};
-use self::scan::{hash_file, read_all, scan, sha256_hex, Skipped};
+use self::scan::{hash_file, read_all, scan, sha256_hex, Scan, Skipped};
 use self::state::{ensure_private_dir, Base, State};
 use crate::error::CliError;
 use crate::exit;
@@ -71,14 +71,20 @@ pub(crate) struct Report {
     pub(crate) skipped: Vec<Skipped>,
     pub(crate) held: Vec<(String, String)>,
     pub(crate) repaired: Vec<String>,
+    pub(crate) unrepaired: Vec<String>,
     pub(crate) deleted_blobs: usize,
     pub(crate) up_to_date: bool,
+    /// A report of what would be done, from `status`: nothing was.
+    pub(crate) dry_run: bool,
 }
 
 impl Report {
     /// Whether the person needs to look at something.
     pub(crate) fn needs_attention(&self) -> bool {
-        !self.conflicts.is_empty() || !self.skipped.is_empty() || !self.held.is_empty()
+        !self.conflicts.is_empty()
+            || !self.skipped.is_empty()
+            || !self.held.is_empty()
+            || !self.unrepaired.is_empty()
     }
 
     fn json(&self, command: &str) -> serde_json::Value {
@@ -96,6 +102,7 @@ impl Report {
             "skipped": self.skipped.iter().map(|s| json!({"path": s.path, "reason": s.reason})).collect::<Vec<_>>(),
             "held": self.held.iter().map(|(p, r)| json!({"path": p, "reason": r})).collect::<Vec<_>>(),
             "repaired_blobs": self.repaired.len(),
+            "unrepaired_blobs": self.unrepaired,
             "deleted_blobs": self.deleted_blobs,
             "needs_attention": self.needs_attention(),
         })
@@ -106,10 +113,25 @@ impl Report {
         let count = |label: &str, items: &[String]| {
             (!items.is_empty()).then(|| format!("{label}: {}", items.len()))
         };
-        out.extend(count("written to the folder", &self.pulled));
-        out.extend(count("deleted from the folder", &self.deleted_locally));
-        out.extend(count("sent to the pod", &self.pushed));
-        out.extend(count("removed from the vault", &self.removed));
+        let (to_folder, from_folder, to_pod, from_vault) = if self.dry_run {
+            (
+                "a pull would write to the folder",
+                "a pull would delete from the folder",
+                "a push would send to the pod",
+                "a push would remove from the vault",
+            )
+        } else {
+            (
+                "written to the folder",
+                "deleted from the folder",
+                "sent to the pod",
+                "removed from the vault",
+            )
+        };
+        out.extend(count(to_folder, &self.pulled));
+        out.extend(count(from_folder, &self.deleted_locally));
+        out.extend(count(to_pod, &self.pushed));
+        out.extend(count(from_vault, &self.removed));
         for (from, to) in &self.renamed {
             out.push(format!(
                 "renamed (no data moved): {} -> {}",
@@ -143,9 +165,12 @@ impl Report {
         }
         if !self.repaired.is_empty() {
             out.push(format!(
-                "repaired {} blob(s) another device's cleanup had removed",
+                "repaired {} blob(s) missing from the pod",
                 self.repaired.len()
             ));
+        }
+        for what in &self.unrepaired {
+            out.push(format!("CANNOT REPAIR {}", sanitize(what)));
         }
         if self.deleted_blobs > 0 {
             out.push(format!(
@@ -162,6 +187,13 @@ impl Report {
 enum Locate {
     Existing,
     Create,
+}
+
+/// What making sure of a blob found.
+enum Repair {
+    Present,
+    Written,
+    Unavailable,
 }
 
 /// How a pull fails to stage a revision.
@@ -240,6 +272,7 @@ impl Engine<'_> {
     /// Refuses a manifest that is older than, or different from at the same
     /// revision as, the one last synced.
     fn check_revision(
+        &self,
         state: &State,
         manifest: &Manifest,
         etag: Option<&String>,
@@ -249,14 +282,17 @@ impl Engine<'_> {
         if older || altered {
             return Err(CliError::Refused(format!(
                 "the pod's manifest is revision {}, but this folder last synced revision {} \
-                 ({}); nothing was changed",
+                 ({}); nothing was changed. If the pod was restored from an older backup, move {} \
+                 away and sync again: every difference then comes back as a conflict that keeps \
+                 both versions",
                 manifest.revision,
                 state.revision,
                 if older {
                     "older"
                 } else {
                     "the same revision with other contents"
-                }
+                },
+                State::dir(self.root).display()
             )));
         }
         Ok(())
@@ -283,7 +319,7 @@ impl Engine<'_> {
                 report.up_to_date = true;
                 return Ok(());
             };
-            Self::check_revision(&state, &manifest, etag.as_ref())?;
+            self.check_revision(&state, &manifest, etag.as_ref())?;
             if etag.is_none() {
                 return Err(CliError::Protocol(
                     "the pod answered no entity tag for the manifest, so the vault cannot be \
@@ -304,7 +340,7 @@ impl Engine<'_> {
                         return Err(CliError::Local(format!(
                             "revision {} of the vault is incomplete ({why}); nothing was changed. \
                              A device that holds the bytes repairs it by running \
-                             `stratum vault push`",
+                             `stratum vault repair <folder>`",
                             manifest.revision
                         )));
                     }
@@ -620,7 +656,7 @@ impl Engine<'_> {
         report.skipped.clone_from(&found.skipped);
 
         let (remote, etag) = if let Some((manifest, etag)) = self.read_manifest(&state)? {
-            Self::check_revision(&state, &manifest, etag.as_ref())?;
+            self.check_revision(&state, &manifest, etag.as_ref())?;
             if manifest.revision != state.revision || etag != state.manifest_etag {
                 return Err(precondition(
                     "the pod holds a newer revision than this folder last synced: run \
@@ -640,6 +676,8 @@ impl Engine<'_> {
         };
 
         let skipped = found.skipped_paths();
+        let named_now: BTreeSet<String> = remote.files.iter().map(|e| e.pod.clone()).collect();
+        self.verify_relied(&mut state, &named_now, &found, report)?;
         let plan = plan_push(&state.files, &found.files, &skipped, &state.held, &remote);
         if plan.changes.is_empty() {
             report.up_to_date = true;
@@ -674,8 +712,14 @@ impl Engine<'_> {
             };
             // A blob the current manifest names is already in the pod and is
             // never deleted while it is named: a rename moves no data.
-            if uploaded.contains(&entry.sha256) || named.contains(entry.sha256.as_str()) {
+            if named.contains(entry.sha256.as_str()) {
+                relied
+                    .entry(entry.sha256.clone())
+                    .or_insert_with(|| path.clone());
                 uploaded.insert(entry.sha256.clone());
+                continue;
+            }
+            if uploaded.contains(&entry.sha256) {
                 continue;
             }
             match self.upload(path, entry, &mut relied) {
@@ -714,8 +758,9 @@ impl Engine<'_> {
             .map(|e| e.pod.clone())
             .filter(|pod| !new_pods.contains(pod.as_str()))
             .collect();
-        let before = state.pending_deletes.clone();
+        let before = (state.pending_deletes.clone(), state.relied.clone());
         state.pending_deletes.extend(superseded);
+        state.relied.extend(relied);
         state.save(self.root)?;
 
         let condition = match &etag {
@@ -727,7 +772,7 @@ impl Engine<'_> {
             Err(failure) => {
                 // Nothing was published: the old revision stands, so nothing
                 // is deleted.
-                state.pending_deletes = before;
+                (state.pending_deletes, state.relied) = before;
                 state.save(self.root)?;
                 return Err(match failure {
                     WriteFailure::Precondition => precondition(
@@ -782,28 +827,113 @@ impl Engine<'_> {
         }
 
         // Every blob this push relied on as already present must still be
-        // there now that the manifest names it.
-        for (sha, path) in &relied {
-            if !self.pod.has_blob(sha)? {
-                let bytes = read_checked(self.root, path, sha).map_err(|why| {
-                    CliError::Local(format!(
-                        "blob {} named by revision {} is missing from the pod and {path} no \
-                         longer has its bytes ({why}); a device that holds them repairs it by \
-                         pushing",
-                        &sha[..12],
-                        next.revision
-                    ))
-                })?;
-                self.pod
-                    .put_blob(sha, &bytes)
-                    .map_err(|failure| match failure {
-                        WriteFailure::Failed(err) => err,
-                        _ => CliError::Local(format!("repairing blob {} failed", &sha[..12])),
-                    })?;
-                report.repaired.push(sha.clone());
+        // there now that the manifest names it. The list is in the state, so
+        // a push cut off here is finished by the next one.
+        let named_next: BTreeSet<String> = next.files.iter().map(|e| e.pod.clone()).collect();
+        self.verify_relied(&mut state, &named_next, &found, report)?;
+        self.finish_pending_deletes(&mut state, report)
+    }
+
+    /// Makes sure `sha` is in the pod, writing it again from the folder if it
+    /// is missing. The bytes come from `path` if it still has them, else from
+    /// any file of the folder with the same digest.
+    fn restore_blob(&self, sha: &str, path: &str, found: &Scan) -> Result<Repair, CliError> {
+        if self.pod.has_blob(sha)? {
+            return Ok(Repair::Present);
+        }
+        let candidates = std::iter::once(path).chain(
+            found
+                .files
+                .iter()
+                .filter(|(_, local)| local.sha256 == sha)
+                .map(|(p, _)| p.as_str()),
+        );
+        for candidate in candidates {
+            if let Ok(bytes) = read_checked(self.root, candidate, sha) {
+                return match self.pod.put_blob(sha, &bytes) {
+                    Ok(BlobPut::Created) => Ok(Repair::Written),
+                    Ok(BlobPut::Existed) => Ok(Repair::Present),
+                    Err(WriteFailure::Failed(err)) => Err(err),
+                    Err(_) => Ok(Repair::Unavailable),
+                };
             }
         }
-        self.finish_pending_deletes(&mut state, report)
+        Ok(Repair::Unavailable)
+    }
+
+    /// Checks the blobs recorded in the state as relied on, for those the
+    /// manifest `named` names, and writes again any that is missing. Blobs
+    /// not named were never published and are forgotten.
+    fn verify_relied(
+        &self,
+        state: &mut State,
+        named: &BTreeSet<String>,
+        found: &Scan,
+        report: &mut Report,
+    ) -> Result<(), CliError> {
+        if state.relied.is_empty() {
+            return Ok(());
+        }
+        let todo: Vec<(String, String)> = state
+            .relied
+            .iter()
+            .filter(|(sha, _)| named.contains(*sha))
+            .map(|(sha, path)| (sha.clone(), path.clone()))
+            .collect();
+        let mut result = Ok(());
+        for (sha, path) in todo {
+            match self.restore_blob(&sha, &path, found) {
+                Ok(Repair::Present) => {}
+                Ok(Repair::Written) => report.repaired.push(sha.clone()),
+                Ok(Repair::Unavailable) => report.unrepaired.push(format!(
+                    "blob {} is missing from the pod and no file here has its bytes",
+                    &sha[..12]
+                )),
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+            state.relied.remove(&sha);
+        }
+        if result.is_ok() {
+            state.relied.clear();
+        }
+        state.save(self.root)?;
+        result
+    }
+
+    /// Writes again every blob the pod's current manifest names that is
+    /// missing from the pod, from the files of this folder that have the same
+    /// digest. Changes neither the folder, the manifest nor the state.
+    pub(crate) fn repair(&self, report: &mut Report) -> Result<(), CliError> {
+        let state = self.open_state()?;
+        let Some((manifest, _)) = self.read_manifest(&state)? else {
+            report.notes.push("the pod holds no vault yet".to_owned());
+            report.up_to_date = true;
+            return Ok(());
+        };
+        report.revision = manifest.revision;
+        let found = scan(self.root, self.config())
+            .map_err(|err| io_err("reading the folder", self.root, &err))?;
+        report.skipped.clone_from(&found.skipped);
+        let mut seen = BTreeSet::new();
+        for entry in &manifest.files {
+            if !seen.insert(entry.pod.as_str()) {
+                continue;
+            }
+            match self.restore_blob(&entry.pod, &entry.path, &found)? {
+                Repair::Present => {}
+                Repair::Written => report.repaired.push(entry.pod.clone()),
+                Repair::Unavailable => report.unrepaired.push(format!(
+                    "{} (blob {}): missing from the pod and this folder does not hold those bytes",
+                    entry.path,
+                    &entry.pod[..12]
+                )),
+            }
+        }
+        report.up_to_date = report.repaired.is_empty() && report.unrepaired.is_empty();
+        Ok(())
     }
 
     /// Sends one blob with `If-None-Match: *`; a blob already there is
@@ -882,6 +1012,7 @@ impl Engine<'_> {
 
     /// What a pull and a push would do. Writes nothing, to the folder or the pod.
     pub(crate) fn status(&self, report: &mut Report) -> Result<(), CliError> {
+        report.dry_run = true;
         let state = self.open_state()?;
         let found = scan(self.root, Config::from(state.include_obsidian_config))
             .map_err(|err| io_err("reading the folder", self.root, &err))?;
@@ -906,7 +1037,7 @@ impl Engine<'_> {
             report.pushed = plan.changes.keys().cloned().collect();
             return Ok(());
         };
-        Self::check_revision(&state, &remote, etag.as_ref())?;
+        self.check_revision(&state, &remote, etag.as_ref())?;
         report.revision = remote.revision;
         let pull = plan_pull(&state.files, &found.files, &skipped, &remote);
         for (path, action) in &pull {
@@ -995,6 +1126,7 @@ impl Session {
             "pull" => engine.pull(&mut report),
             "push" => engine.push(&mut report),
             "status" => engine.status(&mut report),
+            "repair" => engine.repair(&mut report),
             _ => engine
                 .pull(&mut report)
                 .and_then(|()| engine.push(&mut report)),
@@ -1054,6 +1186,22 @@ impl Session {
     /// As [`vault_pull`](Self::vault_pull) and [`vault_push`](Self::vault_push).
     pub fn vault_sync(&self, target: &GateTarget, options: &VaultOptions) -> Result<u8, CliError> {
         self.vault_run(target, options, "sync")
+    }
+
+    /// `stratum vault repair <dir>`: writes again any blob the pod's current
+    /// manifest names that is missing from the pod, from the files of this
+    /// folder that hold the same bytes. Changes neither the folder nor the
+    /// manifest. Exit 69 when a blob cannot be repaired from this folder.
+    ///
+    /// # Errors
+    ///
+    /// As [`vault_pull`](Self::vault_pull).
+    pub fn vault_repair(
+        &self,
+        target: &GateTarget,
+        options: &VaultOptions,
+    ) -> Result<u8, CliError> {
+        self.vault_run(target, options, "repair")
     }
 
     /// `stratum vault status <dir>`: what a pull and a push would do. Writes

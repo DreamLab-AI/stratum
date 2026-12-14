@@ -98,7 +98,7 @@ use std::time::Duration;
 
 use crate::support::binaries::binaries;
 use crate::support::stack::Run;
-use crate::support::{path_str, write_file, Tenant, ORIGIN};
+use crate::support::{path_str, write_file, Tenant, Upstream, ORIGIN};
 
 /// Exit status of `vault …` when something needs a look.
 const ATTENTION: i32 = 69;
@@ -267,10 +267,11 @@ fn vs3_awkward_names_reach_a_second_folder_unchanged() {
     }
 }
 
-/// VS4: a second device that is behind is refused by the manifest's own
-/// `If-Match` on the real pod, and publishes nothing.
+/// VS8: a second device that is behind is refused by the client before any
+/// write (the pod's own refusal of a stale `If-Match` is VS4's first test),
+/// and publishes nothing.
 #[test]
-fn vs4_a_stale_manifest_etag_is_refused_by_the_real_pod() {
+fn vs8_a_push_from_a_device_that_is_behind_is_refused_by_the_client() {
     let stack = Stack::fresh(&[]);
     let a = stack.new_tenant("a");
     stack.admit(&a);
@@ -428,4 +429,104 @@ fn vs6_a_push_killed_before_the_manifest_leaves_the_last_revision() {
     vault(&stack, &a, "pull", &d3).ok();
     assert_eq!(notes(&d3), notes(&d1));
     assert_eq!(notes(&d3).len(), 121);
+}
+
+/// VS4: every `PUT` the client sends the pod, as the pod sees it after the
+/// gate, carries `If-None-Match: *` or `If-Match`, and every `DELETE` carries
+/// `If-Match`. A recording proxy sits between the gate and the real pod.
+#[test]
+fn vs4_every_write_the_client_sends_carries_a_precondition() {
+    let stack = Stack::fresh_with(Upstream::Recorded, &[]);
+    let a = stack.new_tenant("a");
+    stack.admit(&a);
+    let d1 = device(&stack, "d1");
+    let mark = stack.recorder().upstream_bytes();
+    put_note(&d1, "a.md", b"first version");
+    put_note(&d1, "b.md", b"second note");
+    vault(&stack, &a, "push", &d1).ok();
+    put_note(&d1, "a.md", b"first version, edited");
+    std::fs::remove_file(d1.join("b.md")).expect("rm");
+    vault(&stack, &a, "push", &d1).ok();
+    let sent = stack.recorder().upstream_since(mark);
+
+    // A request body runs straight into the next request on the recording, so
+    // each write is found by its request line and read to the end of its head.
+    let mut writes: Vec<(String, Vec<String>)> = Vec::new();
+    let starts: Vec<usize> = ["PUT /pods/", "DELETE /pods/"]
+        .iter()
+        .flat_map(|prefix| sent.match_indices(prefix).map(|(at, _)| at))
+        .collect();
+    for at in starts {
+        let rest = &sent[at..];
+        let head = rest.split("\r\n\r\n").next().expect("head");
+        let mut lines = head.split("\r\n");
+        let request = lines.next().expect("request line").to_owned();
+        writes.push((request, lines.map(str::to_ascii_lowercase).collect()));
+    }
+    let puts: Vec<_> = writes
+        .iter()
+        .filter(|(l, _)| l.starts_with("PUT "))
+        .collect();
+    let deletes: Vec<_> = writes
+        .iter()
+        .filter(|(l, _)| l.starts_with("DELETE "))
+        .collect();
+    assert!(
+        puts.len() >= 5,
+        "two blobs, a manifest, a blob, a manifest: {puts:?}"
+    );
+    assert!(!deletes.is_empty(), "the superseded blobs were deleted");
+    for (line, headers) in &puts {
+        let conditional = headers
+            .iter()
+            .any(|h| h == "if-none-match: *" || h.starts_with("if-match: "));
+        assert!(conditional, "an unconditional write: {line} {headers:?}");
+    }
+    for (line, headers) in &deletes {
+        assert!(
+            headers.iter().any(|h| h.starts_with("if-match: ")),
+            "an unconditional delete: {line} {headers:?}"
+        );
+    }
+    let manifest_puts: Vec<_> = puts
+        .iter()
+        .filter(|(l, _)| l.contains("/manifest.json"))
+        .collect();
+    assert_eq!(manifest_puts.len(), 2);
+    assert!(manifest_puts[0].1.iter().any(|h| h == "if-none-match: *"));
+    assert!(manifest_puts[1]
+        .1
+        .iter()
+        .any(|h| h.starts_with("if-match: ")));
+}
+
+/// VS26: a blob that is gone from the pod makes `pull` refuse the revision
+/// and change nothing; `vault repair` from a device that holds the bytes
+/// writes it again, through the real pod.
+#[test]
+fn vs26_a_missing_blob_is_reported_and_repaired() {
+    let stack = Stack::fresh(&[]);
+    let a = stack.new_tenant("a");
+    stack.admit(&a);
+    let (d1, d2) = (device(&stack, "d1"), device(&stack, "d2"));
+    put_note(&d1, "one.md", b"first note");
+    put_note(&d1, "two.md", b"second note");
+    vault(&stack, &a, "push", &d1).ok();
+    let digest = stratum_node_core::Sha256Digest::of(b"second note").to_hex();
+    let blob = format!("vault/main/blobs/{digest}");
+    stack.tenant(&a, &["pod", "rm", &blob, "--yes"]).ok();
+
+    let pull = vault(&stack, &a, "pull", &d2);
+    assert_ne!(pull.code, 0, "{pull}");
+    assert!(pull.stderr.contains("incomplete"), "{pull}");
+    assert!(pull.stderr.contains("vault repair"), "{pull}");
+    assert!(notes(&d2).is_empty(), "nothing was applied");
+
+    // A device without the bytes cannot repair it.
+    let none = vault(&stack, &a, "repair", &d2);
+    assert_eq!(none.code, ATTENTION, "{none}");
+    let fixed = vault(&stack, &a, "repair", &d1);
+    assert_eq!(fixed.code, 0, "{fixed}");
+    vault(&stack, &a, "pull", &d2).ok();
+    assert_eq!(notes(&d2), notes(&d1));
 }

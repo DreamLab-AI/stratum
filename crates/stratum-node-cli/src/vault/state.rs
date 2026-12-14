@@ -57,6 +57,10 @@ pub(crate) struct State {
     pub(crate) held: BTreeSet<String>,
     /// Blobs a push has still to delete (lower-case hex).
     pub(crate) pending_deletes: BTreeSet<String>,
+    /// Blobs a push relied on as already in the pod (digest, a path that held
+    /// the bytes), to check once the manifest naming them is written.
+    #[serde(default)]
+    pub(crate) relied: BTreeMap<String, String>,
 }
 
 impl State {
@@ -73,6 +77,7 @@ impl State {
             files: BTreeMap::new(),
             held: BTreeSet::new(),
             pending_deletes: BTreeSet::new(),
+            relied: BTreeMap::new(),
         }
     }
 

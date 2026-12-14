@@ -214,6 +214,11 @@ fn pull(pod: &MemPod, dir: &Path) -> Result<Report, CliError> {
     engine(pod, dir).pull(&mut report).map(|()| report)
 }
 
+fn repair(pod: &MemPod, dir: &Path) -> Result<Report, CliError> {
+    let mut report = Report::default();
+    engine(pod, dir).repair(&mut report).map(|()| report)
+}
+
 fn status(pod: &MemPod, dir: &Path) -> Result<Report, CliError> {
     let mut report = Report::default();
     engine(pod, dir).status(&mut report).map(|()| report)
@@ -447,7 +452,7 @@ fn vs7_a_pull_applies_a_revision_whole_or_not_at_all() {
     let text = err.to_string();
     assert!(text.contains("revision 1"), "{text}");
     assert!(text.contains("incomplete"), "{text}");
-    assert!(text.contains("vault push"), "{text}");
+    assert!(text.contains("vault repair"), "{text}");
     assert_eq!(
         pod.store
             .borrow()
@@ -474,16 +479,31 @@ fn vs7_a_pull_applies_a_revision_whole_or_not_at_all() {
     assert!(err.to_string().contains("incomplete"), "{err}");
     assert_eq!(tree(b.path()).len(), 1);
     assert!(!exists(b.path(), "one.md"), "not even the good file");
-    // A device that holds the bytes repairs it by pushing.
-    let report = push(&pod, a.path());
-    assert!(report.is_ok());
-    // The repair path: the pod's blob is replaced by a pusher that finds the
-    // revision unchanged, so nothing is re-sent; the deleted blob is put back
-    // only by an edit, which this test does not make. Put it back directly.
-    pod.store
-        .borrow_mut()
-        .blobs
-        .insert(sha(b"two"), b"two".to_vec());
+    // A tampered blob is not missing, so `repair` (which looks for missing
+    // blobs) leaves it; a pod that lost it is repaired below.
+    pod.store.borrow_mut().blobs.remove(&sha(b"two"));
+    // A device that does not hold the bytes cannot repair it.
+    let report = repair(&pod, b.path()).expect("repair runs");
+    assert!(report.needs_attention(), "{report:?}");
+    assert_eq!(report.unrepaired.len(), 1);
+    assert!(report.repaired.is_empty());
+    // A device that holds the bytes repairs it with `vault repair`, and a
+    // reader then gets the revision.
+    let report = repair(&pod, a.path()).expect("repair");
+    assert_eq!(report.repaired, [sha(b"two")]);
+    assert!(!report.needs_attention());
+    assert_eq!(
+        pod.store
+            .borrow()
+            .blobs
+            .get(&sha(b"two"))
+            .map(Vec::as_slice),
+        Some(&b"two"[..])
+    );
+    assert!(
+        repair(&pod, a.path()).expect("again").up_to_date,
+        "nothing left to do"
+    );
     pull(&pod, b.path()).expect("complete now");
     assert_eq!(read(b.path(), "two.md"), b"two");
 }
@@ -1153,4 +1173,93 @@ fn names_are_escaped_before_they_reach_a_terminal() {
     let text = report.lines().join("\n");
     assert!(text.contains("SKIPPED"), "{text}");
     assert!(!text.contains('\u{202e}'), "{text:?}");
+}
+
+#[test]
+fn a_blob_reused_from_the_current_manifest_is_checked_after_the_write() {
+    // A rename names an existing blob under a new path: it moves no data,
+    // but the blob is relied on, so it is checked and, if gone, written again.
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "old.md", b"the bytes");
+    push(&pod, d.path()).expect("r1");
+    fs::rename(d.path().join("old.md"), d.path().join("new.md")).expect("mv");
+    let removed = std::rc::Rc::new(Cell::new(false));
+    let removed_in = std::rc::Rc::clone(&removed);
+    *pod.hook.borrow_mut() = Some(Box::new(move |pod, op| {
+        if matches!(op, Op::HasBlob(_)) && !removed_in.get() {
+            removed_in.set(true);
+            pod.store.borrow_mut().blobs.clear();
+        }
+    }));
+    let report = push(&pod, d.path()).expect("rename push");
+    assert!(removed.get(), "the reused blob was checked");
+    assert_eq!(report.repaired, [sha(b"the bytes")]);
+    assert!(pod.store.borrow().blobs.contains_key(&sha(b"the bytes")));
+}
+
+#[test]
+fn a_push_cut_off_before_the_blob_check_finishes_it_next_time() {
+    let (pod, d) = (MemPod::default(), dir());
+    pod.store
+        .borrow_mut()
+        .blobs
+        .insert(sha(b"shared"), b"shared".to_vec());
+    write(d.path(), "b.md", b"shared");
+    // Cut off at the first check after the manifest is written, and the blob
+    // goes missing meanwhile.
+    *pod.hook.borrow_mut() = Some(Box::new(|pod, op| {
+        if matches!(op, Op::HasBlob(_)) {
+            pod.store.borrow_mut().blobs.clear();
+            pod.budget.set(Some(0));
+        }
+    }));
+    push(&pod, d.path()).expect_err("cut");
+    *pod.hook.borrow_mut() = None;
+    pod.budget.set(None);
+    assert_eq!(
+        pod.manifest().expect("m").revision,
+        1,
+        "the manifest was written"
+    );
+    assert!(state(d.path()).relied.contains_key(&sha(b"shared")));
+    let report = push(&pod, d.path()).expect("next run");
+    assert_eq!(report.repaired, [sha(b"shared")]);
+    assert!(state(d.path()).relied.is_empty());
+    assert!(pod.store.borrow().blobs.contains_key(&sha(b"shared")));
+}
+
+#[test]
+fn a_refusal_after_a_restore_says_how_to_recover() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "a.md", b"1");
+    push(&pod, d.path()).expect("r1");
+    write(d.path(), "a.md", b"2");
+    push(&pod, d.path()).expect("r2");
+    // The pod is restored from an older backup: revision 1 again.
+    let old = Manifest::new("main", 1, vec![]);
+    pod.put_as_other_device(&old);
+    let err = pull(&pod, d.path()).expect_err("older");
+    let text = err.to_string();
+    assert!(text.contains(".stratum-vault"), "{text}");
+    assert!(text.contains("restored"), "{text}");
+    // Following the advice: the differences come back as conflicts.
+    fs::remove_dir_all(d.path().join(".stratum-vault")).expect("rm state");
+    write(d.path(), "kept.md", b"mine");
+    pod.put_as_other_device(&Manifest::new(
+        "main",
+        1,
+        vec![Entry {
+            path: "kept.md".to_owned(),
+            pod: sha(b"theirs"),
+            size: 6,
+            sha256: sha(b"theirs"),
+        }],
+    ));
+    pod.store
+        .borrow_mut()
+        .blobs
+        .insert(sha(b"theirs"), b"theirs".to_vec());
+    let report = pull(&pod, d.path()).expect("afresh");
+    assert_eq!(report.conflicts.len(), 1, "{report:?}");
+    assert_eq!(read(d.path(), "kept.md"), b"theirs");
 }
