@@ -25,12 +25,13 @@ fn steward() -> stratum_node_core::NostrSecretKey {
 const LIST: &str = "/api/v1/backups";
 const DELETE: &str = "/api/v1/backups/delete";
 
-/// A node with pods, a backup recipient and a backup directory.
+/// A node (with pods unless it says otherwise), a backup recipient and a
+/// backup directory.
 struct Rig {
     volume: Volume,
     node: Node,
-    _pod: PodStandIn,
-    _gate: GateSim,
+    pod: PodStandIn,
+    _gate: Option<GateSim>,
 }
 
 impl Rig {
@@ -41,9 +42,47 @@ impl Rig {
     fn start_with(
         tune: impl FnOnce(stratum_controller::ServeOptions) -> stratum_controller::ServeOptions,
     ) -> Self {
+        Self::start_node(true, tune)
+    }
+
+    /// A node with no pods: no gate to drain, and a backup holds the core
+    /// lock for its whole run.
+    fn start_without_pods(
+        tune: impl FnOnce(stratum_controller::ServeOptions) -> stratum_controller::ServeOptions,
+    ) -> Self {
+        Self::start_node(false, tune)
+    }
+
+    /// Stops the node and starts it again on the same volume.
+    fn restart(self) -> Self {
+        let Self {
+            volume, node, pod, ..
+        } = self;
+        node.stop();
+        let node = Start::new(&volume, &pod).run();
+        let gate = GateSim::start(
+            node.gate.clone(),
+            GateMode::Drains {
+                hold: Duration::ZERO,
+            },
+        );
+        gate.wait_connected();
+        Self {
+            volume,
+            node,
+            pod,
+            _gate: Some(gate),
+        }
+    }
+
+    fn start_node(
+        pods: bool,
+        tune: impl FnOnce(stratum_controller::ServeOptions) -> stratum_controller::ServeOptions,
+    ) -> Self {
         let volume = Volume::new();
         let pod = PodStandIn::start(volume.pods.clone());
-        let node = Start::new(&volume, &pod).tune(tune).run();
+        let start = Start::new(&volume, &pod).tune(tune);
+        let node = if pods { start } else { start.without_pods() }.run();
         let (_identity, recipient) = pq_identity();
         volume.set_signer_recipients(std::slice::from_ref(&recipient));
         bind(
@@ -56,17 +95,20 @@ impl Rig {
         );
         // A backup on a node with pods waits for the gate to report itself
         // drained.
-        let gate = GateSim::start(
-            node.gate.clone(),
-            GateMode::Drains {
-                hold: Duration::ZERO,
-            },
-        );
-        gate.wait_connected();
+        let gate = pods.then(|| {
+            let gate = GateSim::start(
+                node.gate.clone(),
+                GateMode::Drains {
+                    hold: Duration::ZERO,
+                },
+            );
+            gate.wait_connected();
+            gate
+        });
         Self {
             volume,
             node,
-            _pod: pod,
+            pod,
             _gate: gate,
         }
     }
@@ -656,4 +698,306 @@ fn fr32_the_restore_hold_blocks_neither_list_nor_delete() {
     assert!(!s.volume.backups.join(name).exists());
     assert_eq!(deleted_records(node).len(), 1);
     assert!(crate::hold::restored(node), "still held");
+}
+
+/// FR27: a new operation for a backup whose deletion is already recorded
+/// (an earlier one stopped after its record) finishes the removal, writes no
+/// second record, and answers 404 naming the record that holds the deletion.
+#[test]
+fn fr27_a_new_operation_for_a_recorded_deletion_writes_no_second_record() {
+    let rig =
+        Rig::start_with(|options| options.with_backup_delete_fault(BackupDeleteStage::AfterRecord));
+    let (name, _) = rig.backup();
+    let tomb = rig.dir(&format!("{BACKUP_DELETING_PREFIX}{name}"));
+    assert_eq!(delete(&rig.node, &name, &op("first")).status, 500);
+    let records = deleted_records(&rig.node);
+    assert_eq!(records.len(), 1);
+    assert!(tomb.is_dir(), "the files are still there");
+
+    rig.node.clock.advance(1);
+    let second = delete(&rig.node, &name, &op("second"));
+    assert_eq!(second.status, 404, "{}", second.text());
+    assert!(
+        second
+            .text()
+            .contains(&format!("audit record {}", records[0].0)),
+        "names the record that holds it: {}",
+        second.text()
+    );
+    assert!(!tomb.exists(), "the removal is finished");
+    assert_eq!(deleted_records(&rig.node).len(), 1, "no second record");
+    // And now there is nothing for any operation to find.
+    rig.node.clock.advance(1);
+    assert_eq!(delete(&rig.node, &name, &op("third")).status, 404);
+    assert_eq!(deleted_records(&rig.node).len(), 1);
+}
+
+/// FR27: two deletions of one backup never both write a record: while one
+/// is between its record and the end of its removal, another under a new
+/// operation ID is refused with 409 and writes nothing, on a node with pods
+/// and on one without.
+fn two_deletes_of_one_name(rig: &Rig, reached: &mpsc::Receiver<()>, go: &mpsc::Sender<()>) {
+    let (name, _) = rig.backup();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| delete(&rig.node, &name, &op("first")));
+        reached
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the first delete reached its record");
+        let second = delete(&rig.node, &name, &op("second"));
+        assert_eq!(second.status, 409, "while one runs: {}", second.text());
+        assert_eq!(deleted_records(&rig.node).len(), 1, "only the first record");
+        go.send(()).expect("go");
+        let first = first.join().expect("first delete");
+        assert_eq!(first.status, 200, "{}", first.text());
+    });
+    assert_eq!(deleted_records(&rig.node).len(), 1, "still one record");
+    assert_eq!(listing(&rig.volume.backups), Vec::<String>::new());
+}
+
+fn pausing_at_the_record() -> (
+    impl FnOnce(stratum_controller::ServeOptions) -> stratum_controller::ServeOptions,
+    mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+) {
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let go_rx = Mutex::new(go_rx);
+    let tune = move |options: stratum_controller::ServeOptions| {
+        options.with_backup_delete_hook(move |stage| {
+            if stage == BackupDeleteStage::AfterRecord {
+                reached_tx.lock().expect("tx").send(()).expect("reached");
+                let _ = go_rx
+                    .lock()
+                    .expect("rx")
+                    .recv_timeout(Duration::from_secs(30));
+            }
+        })
+    };
+    (tune, reached_rx, go_tx)
+}
+
+#[test]
+fn fr27_two_deletes_of_one_name_write_one_record_with_pods() {
+    let (tune, reached, go) = pausing_at_the_record();
+    let rig = Rig::start_with(tune);
+    two_deletes_of_one_name(&rig, &reached, &go);
+}
+
+#[test]
+fn fr27_two_deletes_of_one_name_write_one_record_without_pods() {
+    let (tune, reached, go) = pausing_at_the_record();
+    let rig = Rig::start_without_pods(tune);
+    two_deletes_of_one_name(&rig, &reached, &go);
+}
+
+/// FR27: the same signed request sent again after a stop that followed the
+/// record is answered by event ID from the store and still finishes the
+/// removal.
+#[test]
+fn fr27_the_same_signed_request_again_finishes_the_removal() {
+    let rig =
+        Rig::start_with(|options| options.with_backup_delete_fault(BackupDeleteStage::AfterRecord));
+    let (name, _) = rig.backup();
+    let tomb = rig.dir(&format!("{BACKUP_DELETING_PREFIX}{name}"));
+    let body =
+        json!({"node": rig.node.did.to_string(), "operation_id": op("delete"), "name": name})
+            .to_string()
+            .into_bytes();
+    let req = rig.node.admin_post_req(&admin(), DELETE, &body);
+    assert_eq!(rig.node.admin(req.clone()).status, 500, "the injected stop");
+    assert!(tomb.is_dir());
+    let again = rig.node.admin(req);
+    assert_eq!(again.status, 200, "{}", again.text());
+    assert!(!tomb.exists(), "the removal is finished by the resend");
+    assert_eq!(deleted_records(&rig.node).len(), 1);
+}
+
+/// FR27: a tree nested deeper than any limit is listed (with no size) and
+/// deleted whole: the removal has no depth limit, so a deletion cannot
+/// commit its record and then fail to remove the files.
+#[test]
+fn fr27_a_deeply_nested_backup_is_deleted_whole() {
+    let rig = Rig::start();
+    let (name, _) = rig.backup();
+    let deep = "d/".repeat(300);
+    let bottom = rig.dir(&name).join(&deep);
+    std::fs::create_dir_all(&bottom).expect("deep tree");
+    std::fs::write(bottom.join("file"), b"x").expect("file");
+    let listed = rig.list();
+    assert_eq!(listed["backups"][0]["name"], json!(name));
+    assert!(listed["backups"][0]["size_bytes"].is_null(), "{listed}");
+    let operation = op("delete");
+    let done = delete(&rig.node, &name, &operation);
+    assert_eq!(done.status, 200, "{}", done.text());
+    assert_eq!(listing(&rig.volume.backups), Vec::<String>::new());
+    assert_eq!(deleted_records(&rig.node).len(), 1);
+    rig.node.clock.advance(1);
+    assert_eq!(
+        delete(&rig.node, &name, &operation).status,
+        200,
+        "resend"
+    );
+}
+
+/// FR31: a failure that is not a crash (here, the transaction failing after
+/// the rename) puts the backup back where it was: listed, intact and
+/// unrecorded; the same operation sent again succeeds.
+#[test]
+fn fr31_a_failure_after_the_rename_puts_the_backup_back() {
+    let rig = Rig::start_with(|options| {
+        options.with_backup_delete_fault(BackupDeleteStage::BeforeCommit)
+    });
+    let (name, _) = rig.backup();
+    let operation = op("delete");
+    let failed = delete(&rig.node, &name, &operation);
+    assert_eq!(failed.status, 500, "{}", failed.text());
+    assert!(rig.dir(&name).join("manifest.json").is_file(), "put back");
+    assert!(
+        !rig.dir(&format!("{BACKUP_DELETING_PREFIX}{name}")).exists(),
+        "no tombstone"
+    );
+    assert_eq!(rig.names(), vec![name.clone()], "listed again");
+    assert!(deleted_records(&rig.node).is_empty(), "nothing recorded");
+    rig.node.clock.advance(1);
+    let done = delete(&rig.node, &name, &operation);
+    assert_eq!(done.status, 200, "{}", done.text());
+    assert_eq!(deleted_records(&rig.node).len(), 1);
+}
+
+/// FR31: at start the node puts back a tombstone nothing recorded (it would
+/// otherwise stay out of sight for ever) and finishes the removal of one
+/// whose deletion is recorded.
+#[test]
+fn fr31_a_start_puts_back_an_unrecorded_tombstone_and_finishes_a_recorded_one() {
+    let rig =
+        Rig::start_with(|options| options.with_backup_delete_fault(BackupDeleteStage::AfterRecord));
+    let (kept, _) = rig.backup();
+    rig.node.clock.advance(10);
+    let (deleted, _) = rig.backup();
+    // `kept` is renamed by hand, as a stop before the record leaves it.
+    let kept_tomb = rig.dir(&format!("{BACKUP_DELETING_PREFIX}{kept}"));
+    std::fs::rename(rig.dir(&kept), &kept_tomb).expect("tombstone");
+    // `deleted` stops after its record.
+    assert_eq!(delete(&rig.node, &deleted, &op("delete")).status, 500);
+    let deleted_tomb = rig.dir(&format!("{BACKUP_DELETING_PREFIX}{deleted}"));
+    assert!(deleted_tomb.is_dir());
+    assert!(rig.names().is_empty());
+
+    let rig = rig.restart();
+    assert!(!kept_tomb.exists(), "put back");
+    assert!(rig.dir(&kept).join("manifest.json").is_file());
+    assert!(!deleted_tomb.exists(), "the recorded deletion is finished");
+    assert_eq!(rig.names(), vec![kept], "the unrecorded backup is listed");
+    assert_eq!(deleted_records(&rig.node).len(), 1, "no new record");
+}
+
+/// FR31: a backup and a `.deleting-` directory of the same name together
+/// are refused with a message that says how to go on, and nothing is
+/// touched. The node's own steps cannot make this state; a copy put back by
+/// hand can.
+#[test]
+fn fr31_a_backup_beside_its_own_tombstone_is_refused_with_a_way_out() {
+    let rig = Rig::start();
+    let (name, _) = rig.backup();
+    let tomb = rig.dir(&format!("{BACKUP_DELETING_PREFIX}{name}"));
+    std::fs::create_dir(&tomb).expect("stray tombstone");
+    let refused = delete(&rig.node, &name, &op("delete"));
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert!(
+        refused.text().contains("remove the .deleting- directory"),
+        "{}",
+        refused.text()
+    );
+    assert!(rig.dir(&name).join("manifest.json").is_file());
+    assert!(tomb.is_dir());
+    assert!(deleted_records(&rig.node).is_empty());
+    std::fs::remove_dir(&tomb).expect("the operator removes it");
+    rig.node.clock.advance(1);
+    assert_eq!(delete(&rig.node, &name, &op("delete")).status, 200);
+}
+
+/// FR26: a resend of a finished deletion under a new signature is answered
+/// from the store even while a backup runs: it needs no backup claim.
+#[test]
+fn fr26_a_resend_of_a_finished_delete_is_answered_during_a_running_backup() {
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let go_rx = Mutex::new(go_rx);
+    let rig = Rig::start_with(move |options| {
+        options.with_backup_hook(move |stage| {
+            if stage == BackupStage::Rename {
+                reached_tx.lock().expect("tx").send(()).expect("reached");
+                let _ = go_rx
+                    .lock()
+                    .expect("rx")
+                    .recv_timeout(Duration::from_secs(30));
+            }
+        })
+    });
+    go_tx.send(()).expect("go");
+    let (name, _) = rig.backup();
+    reached_rx
+        .recv()
+        .expect("the first backup reached the rename");
+    let operation = op("delete");
+    let first = delete(&rig.node, &name, &operation);
+    assert_eq!(first.status, 200, "{}", first.text());
+    rig.node.clock.advance(10);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| rig.backup());
+        reached_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the second backup reached the rename");
+        rig.node.clock.advance(1);
+        let resent = delete(&rig.node, &name, &operation);
+        assert_eq!(resent.status, 200, "resend: {}", resent.text());
+        assert_eq!(resent.body, first.body);
+        go_tx.send(()).expect("go");
+        running.join().expect("backup thread");
+    });
+}
+
+/// FR30 on a node without pods: a backup holds the core lock for its whole
+/// run, so a delete made meanwhile waits for it and then runs; the backup
+/// finishes whole and the delete never sees its staging directory.
+#[test]
+fn fr30_without_pods_a_delete_waits_for_the_running_backup() {
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let go_rx = Mutex::new(go_rx);
+    let rig = Rig::start_without_pods(move |options| {
+        options.with_backup_hook(move |stage| {
+            if stage == BackupStage::Rename {
+                reached_tx.lock().expect("tx").send(()).expect("reached");
+                let _ = go_rx
+                    .lock()
+                    .expect("rx")
+                    .recv_timeout(Duration::from_secs(30));
+            }
+        })
+    });
+    go_tx.send(()).expect("go");
+    let (earlier, _) = rig.backup();
+    reached_rx.recv().expect("first backup reached the rename");
+    rig.node.clock.advance(10);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| rig.backup());
+        reached_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the second backup reached the rename");
+        let deleting = scope.spawn(|| delete(&rig.node, &earlier, &op("delete")));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!deleting.is_finished(), "the delete waits for the backup");
+        assert!(rig.dir(&earlier).is_dir(), "and has removed nothing");
+        go_tx.send(()).expect("go");
+        let (finished, _) = running.join().expect("backup thread");
+        assert!(rig.dir(&finished).join("manifest.json").is_file(), "whole");
+        let done = deleting.join().expect("delete thread");
+        assert_eq!(done.status, 200, "{}", done.text());
+    });
+    assert_eq!(rig.names().len(), 1, "the new backup is left");
+    assert_eq!(deleted_records(&rig.node).len(), 1);
 }

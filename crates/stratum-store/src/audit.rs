@@ -933,6 +933,38 @@ pub(crate) fn entries(
     Ok(out)
 }
 
+/// The sequence number of the `backup.deleted` record that names the backup
+/// directory `name`, if the chain holds one. The chain has no index by action
+/// or detail, so this reads and decodes it in pages from the start; it is for
+/// the rare deletion that meets a half-removed backup, not for a hot path.
+pub(crate) fn find_backup_deleted(
+    conn: &Connection,
+    name: &str,
+) -> Result<Option<u64>, DatabaseError> {
+    const PAGE: usize = 512;
+    let mut from = 0u64;
+    loop {
+        let page = entries(conn, from, PAGE)?;
+        let Some(last) = page.last().map(AuditEntry::sequence) else {
+            return Ok(None);
+        };
+        for entry in &page {
+            let record = entry.record();
+            if record.action() == action::BACKUP_DELETED
+                && record.detail().get("directory").map(String::as_str) == Some(name)
+            {
+                return Ok(Some(entry.sequence()));
+            }
+        }
+        if page.len() < PAGE {
+            return Ok(None);
+        }
+        from = last
+            .checked_add(1)
+            .ok_or_else(DatabaseError::out_of_range)?;
+    }
+}
+
 impl From<rusqlite::Error> for AuditError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Database(DatabaseError::from(error))

@@ -10,24 +10,31 @@
 //!
 //! 1. the name is checked against the grammar of the names the node gives a
 //!    published backup (400 before the filesystem is touched);
-//! 2. on a node with pods the claim a backup holds is taken, once the
-//!    caller is the administrator and the request is well formed (409
-//!    while a backup or an archive runs); without pods the core lock a
-//!    backup holds for its whole run is the exclusion;
-//! 3. in one store transaction: the replay check, the administrator check,
-//!    the rename of the backup to `.deleting-<name>` (404 when there is no
-//!    such backup, 409 when the entry is a link or not a directory), the
-//!    `backup.deleted` audit record and its stored response, the commit;
+//! 2. the name's claim is taken: one deletion of a name runs at a time, on a
+//!    node with pods or without (409 while another runs; nothing is
+//!    written);
+//! 3. in one store transaction: the replay check (a resend never needs more
+//!    than the name's claim), the administrator check, then, on a node with
+//!    pods, the claim a backup or an archive holds (409 while one runs;
+//!    without pods the core lock a backup holds for its whole run is the
+//!    exclusion), the rename of the backup to `.deleting-<name>` (404 when
+//!    there is no such backup, 409 when the entry is a link or not a
+//!    directory), the `backup.deleted` audit record and its stored
+//!    response, the commit. If the record cannot be written for a reason
+//!    that is not a crash, the rename is reversed;
 //! 4. the tombstone is removed by descriptor, links unlinked and never
-//!    followed.
+//!    followed, at any depth.
 //!
-//! A stop after step 3's rename and before its commit leaves the backup
-//! out of every listing and unrecorded; the same operation sent again
-//! finds it and records the deletion. A stop after the commit leaves the
-//! record and a tombstone; the same operation sent again answers with the
-//! stored response and removes the tombstone, writing nothing more. A
-//! half-removed tree is never listed, because the listing knows no
-//! tombstone.
+//! A stop (a crash) after step 3's rename and before its commit leaves the
+//! backup out of every listing and unrecorded; the next deletion of that
+//! name, under any operation ID, records it and removes it, and at the next
+//! start the node puts it back as a backup unless a deletion was recorded.
+//! A stop after the commit leaves the record and a tombstone; the same
+//! operation sent again answers with the stored response and removes the
+//! tombstone; a new operation for that name finishes the removal, writes no
+//! second record and answers 404 naming the record that holds the
+//! deletion; the next start finishes it too. A half-removed tree is never
+//! listed, because the listing knows no tombstone.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -35,7 +42,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use stratum_node_core::{BackupList, DeleteBackupRequest, DeleteBackupResponse, UnixTime};
-use stratum_store::{BackupDeleteError, Mutation, StoredResponse};
+use stratum_store::{BackupDeleteError, BackupDeletion, Mutation, StoredResponse};
 
 use super::admin::BackupRunning;
 use super::context::{require_admin, Mutating, RequestCtx};
@@ -45,6 +52,9 @@ use super::{blocking, parse_body, Ctx};
 use crate::backup::is_backup_name;
 use crate::backups::{self, BackupDeleteStage, DeleteRefusal};
 use crate::server::{App, Core};
+
+use std::collections::HashSet;
+use std::sync::Mutex;
 
 pub(super) fn router() -> Router<App> {
     Router::new()
@@ -70,21 +80,70 @@ async fn delete_backup(State(app): State<App>, Extension(ctx): Ctx) -> Response 
     blocking(app, move |app, now| handle_delete(app, &ctx, now)).await
 }
 
+/// The claim on one backup name for the life of a deletion, released on
+/// every path out.
+struct NameClaim<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    name: String,
+}
+
+impl<'a> NameClaim<'a> {
+    fn take(set: &'a Mutex<HashSet<String>>, name: &str) -> Result<Self, ApiError> {
+        let mut held = set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.insert(name.to_owned()) {
+            Ok(Self {
+                set,
+                name: name.to_owned(),
+            })
+        } else {
+            Err(ApiError::conflict(
+                "that backup is being deleted by another request",
+            ))
+        }
+    }
+}
+
+impl Drop for NameClaim<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.name);
+    }
+}
+
+/// Tells a test's hook the deletion has reached `stage`, and whether an
+/// injected stop is set for it.
+fn reached(app: &App, stage: BackupDeleteStage) -> bool {
+    if let Some(hook) = &app.backup_testing.delete_hook {
+        (hook.0)(stage);
+    }
+    backups::fires(&app.backup_testing.delete_fault, stage)
+}
+
 /// `POST /api/v1/backups/delete`: order as the other administrator routes:
 /// signature, administrator, stored response by event ID, body and `node`,
-/// the name's grammar, then the store, which answers a resend of the
-/// operation from its stored response and refuses any other reuse of the
-/// ID.
+/// the name's grammar, the name's claim, then the store, which answers a
+/// resend of the operation from its stored response and refuses any other
+/// reuse of the ID.
 fn handle_delete(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
     let mut core = app.core();
     let verified = match ctx.authenticate_mutation(&core.store, now, require_admin)? {
         Mutating::Stored(response) => {
             // The same signed request again: the stored answer, after the
             // removal it recorded is finished.
-            let name = parse_body::<DeleteBackupRequest>(ctx).ok().map(|r| r.name);
+            let name = parse_body::<DeleteBackupRequest>(ctx)
+                .ok()
+                .map(|r| r.name)
+                .filter(|name| is_backup_name(name));
             let backup_dir = backup_dir(&core);
             drop(core);
-            finish(&backup_dir, name.as_deref())?;
+            if let Some(name) = name {
+                let _claim = NameClaim::take(&app.deleting, &name)?;
+                finish(&backup_dir, Some(&name))?;
+            }
             return Ok(from_stored(response));
         }
         Mutating::Fresh(verified) => verified,
@@ -96,59 +155,95 @@ fn handle_delete(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response,
             "name is not the name of a backup this node made",
         ));
     }
-    // On a node with pods, the claim a backup or an archive holds for its
-    // run is taken now, after the caller is known to be the administrator
-    // and the request well formed, so a stranger cannot make a backup
-    // refuse; a node without pods has the core lock a backup holds for its
-    // whole run. The claim is not waited for: a backup holds it while it
-    // waits for the core lock this request holds.
-    let claim = app
-        .pods
-        .as_ref()
-        .map(|pods| {
-            BackupRunning::claim(&pods.backup_running)
-                .ok_or_else(|| ApiError::conflict("a backup or an archive is already running"))
-        })
-        .transpose()?;
+    // One deletion of a name at a time, with or without pods, from before
+    // the rename until the files are gone. Taken once the caller is known to
+    // be the administrator and the request well formed, and not waited for.
+    let _name_claim = NameClaim::take(&app.deleting, &req.name)?;
     let mutation = Mutation::from_verified(&verified, now).with_operation_id(req.operation_id);
     let backup_dir = backup_dir(&core);
-    let fault = &app.backup_testing.delete_fault;
+    // On a node with pods the claim a backup or an archive holds for its
+    // run is taken inside the store's step, after the replay and
+    // administrator checks, so a resend of a finished operation never needs
+    // it and a stranger cannot make a backup refuse; without pods the core
+    // lock a backup holds for its whole run is the exclusion. The claim is
+    // not waited for: a backup holds it while it waits for the core lock
+    // this request holds.
+    let mut pod_claim: Option<BackupRunning<'_>> = None;
+    let mut put_back_failed: Option<String> = None;
     let Core { store, .. } = &mut *core;
-    let outcome = store
-        .record_backup_deleted(
-            &mutation,
-            &req.name,
-            || {
-                let checkpoint =
-                    backups::take_out_of_service(&backup_dir, &req.name, &app.node_did)?;
-                if backups::fires(fault, BackupDeleteStage::AfterRename) {
-                    return Err(DeleteRefusal::Injected);
-                }
-                Ok(checkpoint)
-            },
-            |audit_sequence| {
-                let response: StoredResponse = stored_json(
-                    StatusCode::OK,
-                    &DeleteBackupResponse {
-                        deleted: true,
-                        name: req.name.clone(),
-                        audit_sequence,
-                    },
+    let result = store.record_backup_deleted(
+        &mutation,
+        &req.name,
+        || {
+            if let Some(pods) = &app.pods {
+                pod_claim = Some(
+                    BackupRunning::claim(&pods.backup_running).ok_or(DeleteRefusal::Busy)?,
                 );
-                response
-            },
-        )
-        .map_err(delete_error)?;
-    // The record is committed, or the answer is a replay: the core lock is
-    // no longer needed for the removal, which can take long on a node with
-    // pods; the claim, where there is one, is kept.
+            }
+            let taken = backups::take_out_of_service(&backup_dir, &req.name, &app.node_did)?;
+            if reached(app, BackupDeleteStage::AfterRename) {
+                return Err(DeleteRefusal::Injected);
+            }
+            Ok(taken)
+        },
+        || {
+            if let Err(err) = backups::put_back(&backup_dir, &req.name) {
+                tracing::error!(directory = %req.name, error = %err, "could not put a backup back after its deletion failed");
+                put_back_failed = Some(err.to_string());
+            }
+        },
+        |audit_sequence| {
+            if reached(app, BackupDeleteStage::BeforeCommit) {
+                return Err(DeleteRefusal::Injected);
+            }
+            let response: StoredResponse = stored_json(
+                StatusCode::OK,
+                &DeleteBackupResponse {
+                    deleted: true,
+                    name: req.name.clone(),
+                    audit_sequence,
+                },
+            );
+            Ok(response)
+        },
+    );
+    // The record is committed, the answer is a replay, or nothing was
+    // written: the core lock is no longer needed, and the removal can take
+    // long. The claims, where there are any, are kept until it is done.
     drop(core);
-    if backups::fires(fault, BackupDeleteStage::AfterRecord) {
-        return Err(ApiError::internal(&"injected stop after the audit record"));
+    let deletion = match result {
+        Ok(deletion) => deletion,
+        Err(error) => {
+            return Err(match put_back_failed {
+                Some(why) => ApiError::internal_saying(
+                    &why,
+                    format!(
+                        "the deletion could not be recorded and the backup could not be put back: it is held as .deleting-{} and is not listed; send the same request again",
+                        req.name
+                    ),
+                ),
+                None => delete_error(error),
+            });
+        }
+    };
+    match deletion {
+        BackupDeletion::Recorded(outcome) => {
+            if reached(app, BackupDeleteStage::AfterRecord) {
+                return Err(ApiError::internal(&"injected stop after the audit record"));
+            }
+            finish(&backup_dir, Some(&req.name))?;
+            drop(pod_claim);
+            Ok(from_stored(outcome.response().clone()))
+        }
+        BackupDeletion::AlreadyRecorded { sequence } => {
+            finish(&backup_dir, Some(&req.name))?;
+            drop(pod_claim);
+            Err(ApiError::not_found_because(format!(
+                "that backup was already deleted (audit record {sequence}); its removal is now finished"
+            )))
+        }
+        _ => Err(ApiError::internal(&"unknown store outcome")),
     }
-    finish(&backup_dir, Some(&req.name))?;
-    drop(claim);
-    Ok(from_stored(outcome.response().clone()))
 }
 
 fn backup_dir(core: &Core) -> std::path::PathBuf {
@@ -176,9 +271,15 @@ fn delete_error(err: BackupDeleteError<DeleteRefusal>) -> ApiError {
         BackupDeleteError::Effect(DeleteRefusal::NotABackup) => {
             ApiError::conflict("that entry is not a backup directory this node can delete")
         }
+        BackupDeleteError::Effect(DeleteRefusal::BothPresent) => ApiError::conflict(
+            "both the backup and a .deleting- directory of its name exist, so the node cannot tell which is the backup; remove the .deleting- directory from the host once you are sure it is a stale copy",
+        ),
+        BackupDeleteError::Effect(DeleteRefusal::Busy) => {
+            ApiError::conflict("a backup or an archive is already running")
+        }
         BackupDeleteError::Effect(DeleteRefusal::Io(err)) => ApiError::internal(&err),
         BackupDeleteError::Effect(DeleteRefusal::Injected) => {
-            ApiError::internal(&"injected stop after the rename")
+            ApiError::internal(&"injected stop")
         }
         BackupDeleteError::Database(err) => ApiError::internal(&err),
         _ => ApiError::internal(&"unknown store refusal"),

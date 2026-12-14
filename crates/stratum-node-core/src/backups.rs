@@ -21,8 +21,11 @@ pub struct BackupEntryView {
     /// The audit checkpoint (`<seq>:<hex>`) the signed manifest names;
     /// `null` when the manifest does not verify.
     pub audit_checkpoint: Option<String>,
-    /// The total size of the files in the directory, in bytes.
-    pub size_bytes: u64,
+    /// The total size of the files in the directory, in bytes, counting a
+    /// file with two hard links twice; `null` when the tree could not be
+    /// read in full (a directory that cannot be opened, one on another
+    /// device, or one nested too deeply for a read-only walk).
+    pub size_bytes: Option<u64>,
     /// Whether `manifest.json` is a validly signed backup manifest of this
     /// node in a format restore accepts. The files' hashes are not checked
     /// here: the pod archive can be very large, and `stratumd restore`

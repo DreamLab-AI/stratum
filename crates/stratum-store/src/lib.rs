@@ -277,6 +277,7 @@ mod app_key;
 mod application;
 mod audit;
 mod backup_record;
+pub use backup_record::{BackupDeletion, BackupTaken};
 mod db;
 mod egress;
 mod error;

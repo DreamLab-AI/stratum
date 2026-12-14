@@ -35,7 +35,7 @@ fn fr25_backup_list_prints_each_backup() {
              "audit_checkpoint": format!("7:{}", "ab".repeat(32)), "size_bytes": 12_345_u64,
              "manifest_verifies": true},
             {"name": "backup-1600000000-cafebabe", "created_at": 1_600_000_000_u64,
-             "format_version": null, "audit_checkpoint": null, "size_bytes": 9_u64,
+             "format_version": null, "audit_checkpoint": null, "size_bytes": null,
              "manifest_verifies": false},
         ]})
         .to_string(),
@@ -62,6 +62,7 @@ fn fr25_backup_list_prints_each_backup() {
         .expect("second line");
     assert!(second.contains("manifest=DOES NOT VERIFY"), "{second}");
     assert!(second.contains("format=unknown"), "{second}");
+    assert!(second.contains("size=unreadable"), "{second}");
     let requests = node.take();
     let get = requests
         .iter()

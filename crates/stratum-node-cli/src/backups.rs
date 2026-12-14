@@ -31,7 +31,7 @@ impl Session {
         }
         for backup in &list.backups {
             self.output().line(&format!(
-                "{}  created={}  format={}  checkpoint={}  size={} bytes  manifest={}",
+                "{}  created={}  format={}  checkpoint={}  size={}  manifest={}",
                 sanitize(&backup.name),
                 backup.created_at.as_secs(),
                 backup
@@ -41,7 +41,9 @@ impl Session {
                     .audit_checkpoint
                     .as_deref()
                     .map_or_else(|| "unknown".to_owned(), sanitize),
-                backup.size_bytes,
+                backup
+                    .size_bytes
+                    .map_or_else(|| "unreadable".to_owned(), |n| format!("{n} bytes")),
                 if backup.manifest_verifies {
                     "verifies"
                 } else {
