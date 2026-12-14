@@ -8,18 +8,21 @@
 //! removal grace, and the purge is recorded through the store, as
 //! `stratumd purge` records it.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 use stratum_node_core::{DidNostr, EventId, NostrSecretKey, UnixTime};
 use stratum_store::{Actor, Mutation, QuarantineCause, Released, SlotState};
 use stratum_work_wire::runner::{BlockedEntry, SlotProblem, WipeRequest};
-use stratum_work_wire::testing::{RunnerCall, ScriptedRunner, WipeBehaviour};
+use stratum_work_wire::testing::{ReserveBehaviour, RunnerCall, ScriptedRunner, WipeBehaviour};
 
 use crate::common::{
     admin, invitation, invite, key, op, redeem_req, tenant_a, tenant_b, Node, Resp,
 };
 use crate::slots::{
-    approved, audit_count, change_slot, facts, generation, installed_on, marker, member_action,
-    restarted_with_the_runner_down, row, slot, slot_node, wait_for, wait_kicking, TOTAL, USABLE,
+    approved, audit_count, change_slot, consent, facts, generation, install, installed_on, marker,
+    member_action, restarted_with_the_runner_down, row, runner_marker, slot, slot_node, wait_for,
+    wait_kicking, TOTAL, USABLE,
 };
 use crate::support::WorkNode;
 
@@ -749,34 +752,47 @@ fn e3b_38_release_route_refuses_a_foreign_operation_id_and_writes_nothing() {
 /// between the reservation and the marker) is released and wiped to
 /// `free`: the runner accepts an absent marker, so nothing is
 /// quarantined.
+///
+/// The row is made by the product: the runner is down when A consents, so
+/// the slot is reserved and has no marker, and the slot pass, which keeps
+/// trying to finish it, leaves it so. Rewriting the runner's slot list and
+/// the store behind the running node races that pass, which quarantines an
+/// assigned slot whose marker went missing and clears its owner.
 #[test]
 fn e3b_38_release_route_frees_a_reserved_slot_that_has_no_marker() {
-    let (work, held, _) = node_with_a_removed_members_slot();
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
     let node = &work.node;
     let a = tenant_a().public();
-    assert!(
-        work.runner.update_slot("slot0", |slot| slot.marker = None),
-        "the runner lists the slot"
-    );
-    rusqlite::Connection::open(node.state.join("stratum.db"))
-        .expect("sqlite")
-        .execute(
-            "UPDATE workspace_slot SET state = 'reserved' WHERE slot = 'slot0'",
-            [],
-        )
-        .expect("force reserved");
+    let application = approved(&work, 0xab, "write");
+    let created = install(node, &tenant_a(), &application, "write");
+    work.runner.set_reserve(ReserveBehaviour::Down);
+    let r = consent(node, &tenant_a(), &created);
+    assert_eq!(r.status, 503, "{}", r.text());
+    let (held, _) = removed(node, &tenant_a());
     assert_eq!(
         facts(node, "slot0"),
         (SlotState::Reserved, Some((a, held)), None),
         "reserved, and the runner shows no marker"
     );
+    assert_eq!(runner_marker(&work.runner, "slot0"), None);
 
     work.runner.set_wipe(WipeBehaviour::Ok(0));
-    let r = post(
-        node,
-        &member_release_path(a),
-        &json!({"operation_id": op("release")}),
-    );
+    // The slot pass starts a reserve of the row on every wake while the
+    // runner is down, and the route refuses 409 for as long as one runs:
+    // "send the request again once it has finished". A reserve the runner
+    // does not answer ends at once, so the second send finds none, unless
+    // another pass has begun; the same operation ID is sent each time.
+    let release = json!({"operation_id": op("release")});
+    let mut r = post(node, &member_release_path(a), &release);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while r.status == 409
+        && r.text()
+            .contains("a reservation of this member's slot is running")
+    {
+        assert!(Instant::now() < deadline, "the reservation never ended");
+        std::thread::sleep(Duration::from_millis(20));
+        r = post(node, &member_release_path(a), &release);
+    }
     assert_eq!(
         (r.status, r.json()),
         (200, json!({"slot": "slot0", "entries_removed": 0})),

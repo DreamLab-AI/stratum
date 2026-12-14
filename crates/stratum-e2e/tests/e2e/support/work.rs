@@ -103,6 +103,10 @@ pub(crate) enum JobBinary {
     /// `stratum-runner-fake-slots`, whose `wipe-slot` and `check-slot` are
     /// the shipped runner's.
     FakeSlotsRunner,
+    /// `stratum-probe` behind a gate: a script that waits for
+    /// `<lease dir>.release` and then runs the probe with the same
+    /// arguments ([`JobImage::gated_probe`]).
+    GatedProbe,
     /// Any other executable (a stand-in).
     Path(PathBuf),
 }
@@ -141,6 +145,23 @@ impl JobImage {
         }
     }
 
+    /// As [`JobImage::probe`], held until the test releases it
+    /// ([`WorkStack::release_gated_attempt`]).
+    ///
+    /// The fake engine starts the process at once, so a probe that does
+    /// its work and exits within milliseconds can be gone, with its cgroup
+    /// scope, before the runner reads the container's limits. The runner
+    /// fails that closed on purpose (E3b.19: the attempt is counted
+    /// `limits_not_applied` and the job goes back to `pending` with no exit
+    /// code), so a test that needs a probe's first attempt to run holds it
+    /// until the lease is recorded `started`, which is after the read.
+    pub(crate) fn gated_probe(name: &str, args: &[&str]) -> Self {
+        Self {
+            binary: JobBinary::GatedProbe,
+            ..Self::probe(name, args)
+        }
+    }
+
     /// The wipe image, named `wipe`: the runner's own image on a real
     /// host, here the test-only runner binary. The runner gives the
     /// subcommand as the container's command, so the image has no default
@@ -170,11 +191,13 @@ impl JobImage {
         self
     }
 
-    /// The `--image` value for the fake engine.
-    fn spec(&self) -> String {
+    /// The `--image` value for the fake engine. A gated image's script is
+    /// written into `scripts`.
+    fn spec(&self, scripts: &Path) -> String {
         let binary = match &self.binary {
             JobBinary::Report => work_binaries().report().clone(),
             JobBinary::Probe => work_binaries().probe().clone(),
+            JobBinary::GatedProbe => gated_probe_script(scripts, &self.name),
             JobBinary::FakeSlotsRunner => fake_slots_runner().clone(),
             JobBinary::Path(path) => path.clone(),
         };
@@ -210,6 +233,35 @@ pub(crate) fn gated_exit_script(dir: &Path, code: u8) -> PathBuf {
     );
     write_file(&path, script.as_bytes());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+/// The script of the gated probe image `name`, written into `dir`: it
+/// waits for the file `<lease dir>.release` (the lease directory is the
+/// value after `--lease-dir`, which the fake engine appends) and then runs
+/// the probe with every argument it was given. Its own wait is bounded
+/// (about a minute): a probe nobody releases exits 99, which no test
+/// expects. `PATH` is dropped before the probe starts, as the engine gave
+/// the process none.
+fn gated_probe_script(dir: &Path, name: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("gate script directory");
+    let path = dir.join(format!("gated-probe-{name}.sh"));
+    let script = format!(
+        "#!/bin/sh\nexport PATH='{}'\nprevious=''\nlease=''\n\
+         for argument in \"$@\"; do\n\
+         [ \"$previous\" = --lease-dir ] && lease=$argument\nprevious=$argument\ndone\n\
+         n=0\nwhile [ ! -e \"$lease.release\" ]; do\n\
+         n=$((n + 1))\n[ \"$n\" -gt 1200 ] && exit 99\nsleep 0.05\ndone\n\
+         unset PATH\nexec '{}' \"$@\"\n",
+        std::env::var("PATH").unwrap_or_default(),
+        work_binaries().probe().display()
+    );
+    // A restarted engine asks again; a script a surviving job may still be
+    // running is left as it is.
+    if std::fs::read(&path).ok().as_deref() != Some(script.as_bytes()) {
+        write_file(&path, script.as_bytes());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
     path
 }
 
@@ -444,7 +496,9 @@ impl FakeDocker {
             .arg("--cgroup-root")
             .arg(&self.cgroup);
         for image in &self.images {
-            command.arg("--image").arg(image.spec());
+            command
+                .arg("--image")
+                .arg(image.spec(&self.state.with_file_name("gates")));
         }
         self.service.start(command);
         self.service.wait_line(Stream::Stderr, |line| {
@@ -1661,11 +1715,13 @@ impl WorkStack {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+        // The runner's own check and wipe containers carry a role label
+        // and are not the gated job.
         let running: Vec<_> = self
             .fake
             .containers()
             .into_iter()
-            .filter(|c| c["state"] == "running")
+            .filter(|c| c["state"] == "running" && c["labels"]["org.stratum.role"].is_null())
             .collect();
         assert_eq!(running.len(), 1, "one gated job is running: {running:?}");
         let lease_dir = running[0]["lease_dir"].as_str().expect("a lease dir");
