@@ -3,8 +3,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  # By hand, for a branch that should have the arm64 job before it merges.
+  workflow_dispatch:
 permissions:
   contents: read
+# A new push to a pull request replaces the run for the push before it. Runs
+# on main are never cancelled: each merge keeps its own result.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
   RUSTDOCFLAGS: -D warnings
@@ -152,7 +159,40 @@ jobs:
   #   - deploy/Dockerfile.workspace*: not built on arm64 in CI. The
   #     harnesses image stages Nix closures built on an x86-64 host and stays
   #     x86-64 only.
+  #
+  # When it runs: on every push to main and on a run started by hand, and on
+  # a pull request only when the change touches what differs by architecture
+  # (`arm-scope` below). Every merge is therefore still tested on arm64, on
+  # main, before a release is tagged from it.
+  arm-scope:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          run=true
+          if [ "$EVENT" = pull_request ]; then
+            run=false
+            # The paths whose behaviour or build can differ on arm64: the
+            # host scripts and images, the crates that touch the engine,
+            # cgroups or the host, the lock file, the toolchain and this file.
+            if git diff --name-only "$BASE...$HEAD" | grep -qE '^(deploy/|crates/stratum-(runner|deploy|egress)[^/]*/|Cargo\.lock$|rust-toolchain|\.github/workflows/)'; then
+              run=true
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
   aarch64:
+    needs: arm-scope
+    if: needs.arm-scope.outputs.run == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
