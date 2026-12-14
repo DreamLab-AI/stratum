@@ -821,7 +821,7 @@ netns connect at runtime, not at start.
 `deploy/host/tests/stratum-host-test.sh` need no root, no Docker daemon and no
 real user, and change nothing outside a temporary directory (`TMPDIR` moves it).
 `stratum-memory-provision-test.sh` runs `deploy/stratum-memory-provision.sh` with a
-fake `docker`, `stratum-memory-backup-test.sh` runs `deploy/stratum-memory-backup.sh` with a
+fake `docker` (it also checks that the log settings precede the password line), `stratum-memory-backup-test.sh` runs `deploy/stratum-memory-backup.sh` with a
 fake `docker` and a fake `age`, and `refresh-lock-test.sh` runs the stale-version guard of
 `deploy/refresh-lock.sh` on a copy of the files that name the version.
 The first stubs `runuser`, `getent`, `useradd`, `ip` and `systemctl` on `PATH`. The second

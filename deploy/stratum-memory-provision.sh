@@ -30,7 +30,23 @@ if [ ! -f "$PW_FILE" ]; then
 fi
 PW="$(cat "$PW_FILE")"
 
-docker exec -i "$PG_CONTAINER" psql -U stratum_admin -d postgres -v ON_ERROR_STOP=1 << SQL
+# The password travels as SQL text, so before any statement that carries it the
+# same session turns off every server-log path for statement text (issue #110):
+# log_statement (default none, but a server may set ddl or all), the failing-
+# statement log (log_min_error_statement defaults to ERROR), the duration logs
+# (log_min_duration_statement and log_min_duration_sample, which print the text
+# of a slow statement), and the QUERY and CONTEXT lines of an error message
+# (log_error_verbosity). All are superuser-settable per session. ON_ERROR_STOP
+# makes a refused SET end the session before the next line is sent, so the
+# password statement is never sent with logging on. -X skips any psqlrc, and the
+# explicit ECHO none keeps psql from echoing what it sends.
+docker exec -i "$PG_CONTAINER" psql -X -U stratum_admin -d postgres -v ON_ERROR_STOP=1 << SQL
+\set ECHO none
+SET log_statement = 'none';
+SET log_min_error_statement = 'panic';
+SET log_min_duration_statement = -1;
+SET log_min_duration_sample = -1;
+SET log_error_verbosity = 'terse';
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ROLE}') THEN
