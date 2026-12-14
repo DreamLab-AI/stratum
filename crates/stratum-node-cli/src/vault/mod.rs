@@ -425,14 +425,12 @@ impl Engine<'_> {
         let flushed = self.flush_applied(&plan);
         let _cleanup = fs::remove_dir_all(&staging);
         let _cleanup = fs::remove_dir_all(state_dir.join("tmp"));
-        if let Err(err) = flushed {
-            // The bases of what was written are saved, so the next pull finds
-            // the folder and the pod agreeing (no second conflict copy); the
-            // revision is not claimed, so the next pull goes over it again
-            // and flushes.
-            state.save(self.root)?;
-            return Err(err);
-        }
+        // A failed flush saves nothing: a state that claimed the new bases
+        // while a crash lost the renames would make the old bytes look like a
+        // local edit. The next pull goes over the revision again; the files
+        // already written converge and the conflict copy has a deterministic
+        // name, so it is not repeated.
+        flushed?;
         report.up_to_date = plan.is_empty();
         state.revision = manifest.revision;
         state.manifest_etag = etag;

@@ -2389,8 +2389,9 @@ fn t2_a_rate_limited_delete_looks_again_before_it_is_sent_again() {
     assert!(!pod2.store.borrow().blobs.contains_key(&sha(b"v1")));
 }
 
-/// A flush that fails after a pull has written its files does not claim the
-/// revision, and the next pull does not make a second conflict copy.
+/// A flush that fails after a pull has written its files saves nothing (so a
+/// crash cannot leave new bases over lost renames), and the next pull does not
+/// make a second conflict copy.
 #[test]
 fn t3_a_failed_flush_does_not_repeat_the_conflict_copy() {
     let (pod, a, b) = (MemPod::default(), dir(), dir());
@@ -2405,6 +2406,11 @@ fn t3_a_failed_flush_does_not_repeat_the_conflict_copy() {
     super::state::FAIL_FLUSH.with(|failing| failing.borrow_mut().clear());
     assert!(err.to_string().contains("flushing"), "{err}");
     assert_eq!(state(b.path()).revision, 1, "the revision is not claimed");
+    assert_eq!(
+        state(b.path()).files.get("n.md").map(|f| f.sha256.clone()),
+        Some(sha(b"v1")),
+        "the bases are not saved either"
+    );
     pull(&pod, b.path()).expect("the next pull");
     let copies: Vec<_> = tree(b.path())
         .into_keys()
