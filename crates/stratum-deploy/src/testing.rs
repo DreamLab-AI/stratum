@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::exec::{Command, Executor, Outcome};
-use crate::facts::{Account, Facts, Listener};
+use crate::facts::{Account, Facts, Listener, MountSuid};
 use crate::ui::Prompter;
 
 /// The world a [`FakeHost`] stands for.
@@ -69,6 +69,8 @@ pub struct World {
     pub useradd_gives_no_subids: bool,
     /// Paths on a `nosuid` mount.
     pub nosuid: Vec<PathBuf>,
+    /// Paths whose mount flags cannot be read.
+    pub unknown_mounts: Vec<PathBuf>,
     /// Every archive whose architecture was probed.
     pub elf_probes: Vec<PathBuf>,
     /// `useradd` leaves the new account with an `authorized_keys` file (a skeleton that has one).
@@ -172,6 +174,7 @@ impl FakeHost {
             without_subids: Vec::new(),
             useradd_gives_no_subids: false,
             nosuid: Vec::new(),
+            unknown_mounts: Vec::new(),
             elf_probes: Vec::new(),
             useradd_leaves_authorized_keys: false,
             useradd_creates_nothing: false,
@@ -276,8 +279,15 @@ impl Facts for FakeHost {
     fn is_directory(&self, path: &Path) -> bool {
         self.0.borrow().dirs.iter().any(|d| d == path)
     }
-    fn mounted_nosuid(&self, path: &Path) -> bool {
-        self.0.borrow().nosuid.iter().any(|d| path.starts_with(d))
+    fn mount_suid(&self, path: &Path) -> MountSuid {
+        let w = self.0.borrow();
+        if w.unknown_mounts.iter().any(|d| path.starts_with(d)) {
+            MountSuid::Unknown
+        } else if w.nosuid.iter().any(|d| path.starts_with(d)) {
+            MountSuid::NoSuid
+        } else {
+            MountSuid::Suid
+        }
     }
     fn has_subid_ranges(&self, name: &str, _uid: u32) -> bool {
         let w = self.0.borrow();

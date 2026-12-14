@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::DeployError;
-use crate::facts::Facts;
+use crate::facts::{Facts, MountSuid};
 use crate::names::{valid_account, valid_instance, valid_path};
 
 /// What the flow needs from an instance file.
@@ -53,6 +53,22 @@ fn reject_duplicate_keys(text: &str, file: &Path) -> Result<(), DeployError> {
     Ok(())
 }
 
+/// Refuses an instance file on a `nosuid` mount, or on one whose flags cannot
+/// be read: the owner and mode reported there cannot be believed.
+fn refuse_unsafe_mount(facts: &dyn Facts, file: &Path) -> Result<(), DeployError> {
+    match facts.mount_suid(file) {
+        MountSuid::Suid => Ok(()),
+        MountSuid::NoSuid => Err(DeployError::refused(format!(
+            "the instance file {} is on a file system mounted nosuid (removable media and FUSE mounts are), where the owner and mode the system reports cannot be believed. Nothing was read or run. Keep instance files on the host's own root-owned file system",
+            file.display()
+        ))),
+        MountSuid::Unknown => Err(DeployError::refused(format!(
+            "cannot tell how the file system holding the instance file {} is mounted, so its owner and mode cannot be believed. Nothing was read or run. Check that the path exists and can be read",
+            file.display()
+        ))),
+    }
+}
+
 impl Instance {
     /// Reads and validates the instance file.
     ///
@@ -77,12 +93,7 @@ impl Instance {
                 file = file.display()
             )));
         }
-        if facts.mounted_nosuid(&file) {
-            return Err(DeployError::refused(format!(
-                "the instance file {} is on a file system mounted nosuid (removable media and FUSE mounts are), where the owner and mode the system reports cannot be believed. Nothing was read or run. Keep instance files on the host's own root-owned file system",
-                file.display()
-            )));
-        }
+        refuse_unsafe_mount(facts, &file)?;
         let text = facts
             .read_trusted(&file)
             .map_err(|err| DeployError::failed(format!("cannot read the instance file {}: {err}. Copy deploy/examples/instance.env.example there and edit it", file.display())))?;

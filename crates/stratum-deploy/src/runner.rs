@@ -4,7 +4,7 @@
 
 use crate::error::DeployError;
 use crate::exec::{CheckedScript, Command, Executor};
-use crate::facts::Facts;
+use crate::facts::{Facts, MountSuid};
 use crate::instance::Instance;
 use crate::names::{AgeRecipient, OperatorKey};
 use crate::preflight::{self, ImageSource, Profile, Severity};
@@ -103,11 +103,20 @@ pub fn verify_release(facts: &dyn Facts, inst: &Instance) -> Result<CheckedScrip
             inst.state_dir.display()
         )));
     }
-    if facts.mounted_nosuid(&inst.release_dir) {
-        return Err(DeployError::refused(format!(
-            "the release directory {} is on a file system mounted nosuid (removable media and FUSE mounts are), where the owner and mode the system reports cannot be believed. Nothing was run. Install the release tree on the host's own root-owned file system, for example under /opt/stratum",
-            inst.release_dir.display()
-        )));
+    match facts.mount_suid(&inst.release_dir) {
+        MountSuid::Suid => {}
+        MountSuid::NoSuid => {
+            return Err(DeployError::refused(format!(
+                "the release directory {} is on a file system mounted nosuid (removable media and FUSE mounts are), where the owner and mode the system reports cannot be believed. Nothing was run. Install the release tree on the host's own root-owned file system, for example under /opt/stratum",
+                inst.release_dir.display()
+            )));
+        }
+        MountSuid::Unknown => {
+            return Err(DeployError::refused(format!(
+                "cannot tell how the file system holding the release directory {} is mounted, so its owner and mode cannot be believed. Nothing was run. Check that the path exists and can be read, or install the release tree on the host's own root-owned file system, for example under /opt/stratum",
+                inst.release_dir.display()
+            )));
+        }
     }
     for name in ["stratum-instance", "stratum-host.sh"] {
         let path = inst.release_dir.join("deploy/host").join(name);

@@ -1449,6 +1449,35 @@ fn x1_a_release_or_instance_file_on_a_nosuid_mount_is_refused() {
 }
 
 #[test]
+fn x8_a_mount_whose_flags_cannot_be_read_is_refused_not_trusted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| w.unknown_mounts.push(tmp.path().join("release")));
+    let err = run_agreeing(&h, tmp.path(), &options()).result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.message().contains("cannot tell how") && err.message().contains("release"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(h.log(), Vec::new());
+    let h = stratum_deploy::testing::FakeHost::healthy();
+    h.with(|w| w.unknown_mounts.push("/etc/stratum".into()));
+    let err = stratum_deploy::instance::Instance::load(
+        &h,
+        std::path::Path::new("/etc/stratum/instances"),
+        "forum",
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.message().contains("cannot tell how") && err.message().contains("forum.env"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
 fn x6_the_state_directory_is_walked_from_the_root_before_anything_is_written() {
     let tmp = tempfile::tempdir().unwrap();
     let h = host(tmp.path());

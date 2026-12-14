@@ -28,6 +28,18 @@ impl Listener {
     }
 }
 
+/// How the file system holding a path is mounted, as far as `nosuid` goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MountSuid {
+    /// Mounted without `nosuid`.
+    Suid,
+    /// Mounted `nosuid`.
+    NoSuid,
+    /// The flags could not be read, so nothing can be assumed.
+    Unknown,
+}
+
 /// What the flow reads about one existing account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -91,11 +103,12 @@ pub trait Facts {
     fn exists_in_any_form(&self, path: &Path) -> bool;
     /// `true` when `path` is a directory, or a link to one.
     fn is_directory(&self, path: &Path) -> bool;
-    /// `true` when the file system holding `path` is mounted `nosuid`, as
+    /// Whether the file system holding `path` is mounted `nosuid`, as
     /// removable media and FUSE mounts usually are. Such a file system can
     /// report an owner and a mode that are not the truth, so the ownership
-    /// walk cannot be believed there.
-    fn mounted_nosuid(&self, path: &Path) -> bool;
+    /// walk cannot be believed there. When the answer cannot be had the
+    /// result is [`MountSuid::Unknown`], and callers must refuse.
+    fn mount_suid(&self, path: &Path) -> MountSuid;
     /// `true` when the account has exactly one UID range and exactly one GID
     /// range of at least 65536, in `/etc/subuid` and `/etc/subgid`, which is
     /// what item 3 of `stratum-host.sh` requires of the node account.
@@ -351,16 +364,19 @@ impl Facts for HostFacts {
         fs::metadata(path).is_ok_and(|m| m.is_dir())
     }
 
-    fn mounted_nosuid(&self, path: &Path) -> bool {
+    fn mount_suid(&self, path: &Path) -> MountSuid {
         let mut here = path;
         while !here.exists() {
             match here.parent() {
                 Some(parent) => here = parent,
-                None => return false,
+                None => return MountSuid::Unknown,
             }
         }
-        rustix::fs::statvfs(here)
-            .is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::NOSUID))
+        match rustix::fs::statvfs(here) {
+            Ok(s) if s.f_flag.contains(rustix::fs::StatVfsMountFlags::NOSUID) => MountSuid::NoSuid,
+            Ok(_) => MountSuid::Suid,
+            Err(_) => MountSuid::Unknown,
+        }
     }
 
     fn has_subid_ranges(&self, name: &str, uid: u32) -> bool {
