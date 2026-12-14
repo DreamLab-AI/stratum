@@ -139,3 +139,66 @@ jobs:
         with:
           manifest-path: sidecars/stratum-rvf/Cargo.toml
           command: check advisories bans licenses sources
+  # The same build and tests on a native arm64 Linux runner, the target of a
+  # small ARM64 cloud VM. It proves the workspace compiles, the test suite
+  # passes, the host scripts' tests pass and the node-project images build
+  # for linux/arm64. It does not prove a node runs on an arm64 host.
+  # Skipped here, and why:
+  #   - web-dist: the committed wasm bundle does not depend on the machine
+  #     that builds it, and its optimiser (binaryen) is pinned only as an
+  #     x86_64 tarball, so the x86-64 job above stays its only check.
+  #   - msrv, supply-chain and rvf-sidecar: architecture-neutral (the
+  #     lock file and the policy do not change with the host); not repeated.
+  #   - deploy/Dockerfile.workspace*: not built on arm64 in CI. The
+  #     harnesses image stages Nix closures built on an x86-64 host and stays
+  #     x86-64 only.
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      # Full history: one end-to-end test builds the Step 3a gate from its
+      # pinned commit to prove the upgrade order.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1 (the branch carries the toolchain)
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The pod server is built from its pinned crates.io release, as in
+      # `check`, so it is an arm64 binary here. The key carries the
+      # architecture: `runner.os` is Linux on both runners, and an x86-64
+      # binary restored on arm64 would not execute.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: pod-server
+        with:
+          path: ~/.cargo/bin/solid-pod-rs-server
+          key: solid-pod-rs-server-0.5.0-alpha.28-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.pod-server.outputs.cache-hit != 'true'
+        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.28 --locked
+      - run: echo "STRATUM_TEST_POD_SERVER=$HOME/.cargo/bin/solid-pod-rs-server" >> "$GITHUB_ENV"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo doc --workspace --no-deps --locked
+      # The host scripts' tests, as in `deploy-scripts`.
+      - run: shellcheck --version
+      - run: grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' deploy | sort | xargs shellcheck -S warning
+      - run: docker compose version
+      - run: STRATUM_INSTANCE_TEST_COMPOSE=1 deploy/host/tests/stratum-instance-test.sh
+      - run: deploy/host/tests/stratum-host-test.sh
+      - run: deploy/host/tests/stratum-memory-provision-test.sh
+      - run: deploy/host/tests/stratum-memory-backup-test.sh
+      - run: deploy/host/tests/refresh-lock-test.sh
+      # The node-project images, built natively for arm64 and not pushed.
+      # Every base image in deploy/Dockerfile is pinned by the digest of a
+      # multi-architecture index that lists linux/arm64. Free the Rust test
+      # build's disk first: the image builds compile the workspace again.
+      - run: cargo clean
+      - run: |
+          set -eu
+          for target in node signer gate pod pod-proxy egress-jobs runner report probe relay egress memory; do
+            echo "::group::linux/arm64 $target"
+            docker buildx build --platform linux/arm64 -f deploy/Dockerfile --target "$target" .
+            echo "::endgroup::"
+          done

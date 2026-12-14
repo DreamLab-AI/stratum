@@ -149,7 +149,7 @@ fn meta_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Meta> {
                 dev: stat.st_dev,
                 ino: stat.st_ino,
                 size: u64::try_from(stat.st_size).unwrap_or(0),
-                nlink: stat.st_nlink,
+                nlink: widen(stat.st_nlink),
             }
         }
         Err(err) => return Err(err.into()),
@@ -157,6 +157,13 @@ fn meta_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Meta> {
     #[cfg(test)]
     let meta = seam::adjust(meta);
     Ok(meta)
+}
+
+/// Widens a link count to `u64`. `st_nlink` is a `u64` on x86-64 and a `u32`
+/// on aarch64, so the conversion goes through a generic bound that is lossless
+/// on both and a lint-clean no-op on the first.
+fn widen(count: impl Into<u64>) -> u64 {
+    count.into()
 }
 
 /// Opens the directory `name` relative to `dir` without following a link at

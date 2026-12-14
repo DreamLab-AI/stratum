@@ -3,6 +3,7 @@
 # it only on a node that federates and has no other relay. The relay is a
 # separate host binary built from stratum-federation; build it with
 #   cargo build --release --target x86_64-unknown-linux-musl -p stratum-federation --bin stratum-relay
+# (on an arm64 host, use --target aarch64-unknown-linux-musl)
 # and install it as /usr/local/bin/stratum-relay (root-owned, mode 0755).
 # `stratum-host.sh check` reports that binary's version against the release.
 #
