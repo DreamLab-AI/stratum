@@ -1185,14 +1185,14 @@ stratum --key-file ./operator.nsec backup
 
 Run the backup with all four services up. The node verifies signer-vs-store application-key consistency, pauses pod writes at the gate, waits for it to drain, exports the encrypted keystore from `stratum-signer`, and archives the pod data with the store. Without a gate the backup fails with `gate_unavailable` and writes nothing.
 
-Backups are written inside the state volume, and each one stays there until you delete it, including one you took only to test a restore. Copy each one off it, and keep `age-identity.txt` somewhere other than this host:
+Backups are written inside the state volume, and each one stays there until you delete it (with `stratum backup delete`, below), including one you took only to test a restore. Copy each one off it, and keep `age-identity.txt` somewhere other than this host:
 
 ```sh
 docker cp "$(docker compose -f deploy/compose.yml ps -q node)":/var/lib/stratum/backups - | tar -tf - | grep -E '^backups/[^/]+/$'
 docker compose -f deploy/compose.yml cp node:/var/lib/stratum/backups/<backup directory> ./<backup directory>
 ```
 
-The first command streams every backup through `tar` just to print the directory names. If you can read the state volume's data directory on the host, listing its `backups/` directory is cheaper; the host run in [the restore record](../docs/evidence/step-5/alpha19-restore-host-run.md) listed it that way.
+To see what the node holds without reading its volume, run `stratum backup list` ([below](#list-and-delete-backups)). The first command above streams every backup through `tar` just to print the directory names; if you can read the state volume's data directory on the host, listing its `backups/` directory is cheaper, and the host run in [the restore record](../docs/evidence/step-5/alpha19-restore-host-run.md) listed it that way.
 
 ### List and delete backups
 
@@ -1207,7 +1207,7 @@ stratum --key-file ./operator.nsec backup delete backup-1764720000-0123abcd     
 
 `backup delete` is permanent, and it is yours alone to take back: a copy kept off the node, which the section above asks you to make, is the only other copy. The node writes one `backup.deleted` audit record naming the backup and its checkpoint. Send the same `--operation-id` again after a lost answer and you get the stored answer; nothing more is deleted. The name must be one `backup list` printed (`backup-<time>-<8 hex>`); anything else is refused before the node looks at its disk, and a backup directory that is a link, or a file, is refused rather than followed. A delete while a backup or an archive is running is refused with a conflict: try again when it has finished. A node held after a restore lists and deletes as usual.
 
-If a delete is cut short, the backup is renamed `.deleting-<name>` and no longer listed. Send the same command with the same `--operation-id` and it finishes. A `.deleting-` directory the node never finishes (the node stopped before the audit record was written) is left in place on purpose, because it may hold the only copy of a backup: remove it from the host yourself once you are sure you do not want it.
+If a delete is cut short, the backup is renamed `.deleting-<name>` and no longer listed. Send the same `backup delete <name>` again, with the same `--operation-id` if you have it (a new one works too) and it finishes. The node never removes a `.deleting-` directory on its own at start, because one that stopped before its audit record was written may hold the only copy of a backup.
 
 ### Back up the members' memory databases
 

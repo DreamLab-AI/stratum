@@ -6,10 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DidNostr, OperationId, UnixTime};
 
-/// The longest backup directory name the node gives or accepts:
-/// `backup-` (7), up to 20 digits of the Unix time, `-` and 8 hex digits.
-pub const MAX_BACKUP_NAME_LEN: usize = 7 + 20 + 1 + 8;
-
 /// One backup the node holds, as `GET /api/v1/backups` lists it. It carries
 /// no key material and no recipient identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

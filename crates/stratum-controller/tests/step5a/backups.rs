@@ -12,10 +12,15 @@ use serde_json::{json, Value};
 use stratum_controller::{BackupDeleteStage, BackupStage, BACKUP_DELETING_PREFIX};
 
 use crate::common::{
-    admin, bind, listing, op, pq_identity, stranger, tenant_a, GateMode, GateSim, Node, PodStandIn,
-    Req, Resp, Start, Volume,
+    admin, bind, key, listing, op, pq_identity, provisioned, stranger, tenant_a, GateMode, GateSim,
+    Node, PodStandIn, Req, Resp, Start, Volume,
 };
 use crate::hold::{audited, Egress, Held, Restore};
+
+/// The steward the rig's configuration names.
+fn steward() -> stratum_node_core::NostrSecretKey {
+    key(0x44)
+}
 
 const LIST: &str = "/api/v1/backups";
 const DELETE: &str = "/api/v1/backups/delete";
@@ -44,7 +49,10 @@ impl Rig {
         bind(
             &node,
             &volume,
-            &[json!({"path": "backup.age_recipients", "value": [recipient]})],
+            &[
+                json!({"path": "backup.age_recipients", "value": [recipient]}),
+                json!({"path": "membership.stewards", "value": [steward().public().to_hex()]}),
+            ],
         );
         // A backup on a node with pods waits for the gate to report itself
         // drained.
@@ -254,7 +262,10 @@ fn fr25_a_backup_whose_manifest_does_not_verify_says_so() {
 fn fr26_only_the_administrator_lists_and_deletes() {
     let rig = Rig::start();
     let (name, _) = rig.backup();
-    for key in [stranger(), tenant_a()] {
+    // A member (admitted and provisioned) and a steward are not the
+    // administrator either.
+    provisioned(&rig.node, &tenant_a());
+    for key in [stranger(), tenant_a(), steward()] {
         let resp = rig.node.admin_get(&key, LIST);
         assert_eq!(resp.status, 403, "list: {}", resp.text());
         let resp = delete_as(&rig.node, &key, &name, &op("delete"));
