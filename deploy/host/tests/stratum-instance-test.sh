@@ -1006,7 +1006,7 @@ if [[ ${STRATUM_INSTANCE_TEST_COMPOSE:-0} == 1 ]]; then
         IFS=: read -r label overlays <<<"$case"
         files=("${admin[@]}")
         [[ -z $overlays ]] || files+=(-f "$DEPLOY/$overlays")
-        got=$("${files[@]}" --env-file "$INST/forum.env" config node 2>"$T/c.err" | grep -A1 -- '- --listen$' | paste -sd ' ' - | tr -s ' ') || true
+        got=$("${files[@]}" --env-file "$INST/forum.env" config node 2>"$T/c.err" | grep -A1 -- '- --listen$' | paste -sd ' ' - | tr -s ' ' | sed 's/^ //') || true
         if [[ $got == "- --listen - node-admin-listener:7460" ]]; then
             pass "I123 $label: 'config node | grep -A1' shows the node's --listen alone"
         else fail "I123 $label: 'config node | grep -A1' shows the node's --listen alone" "got: $got $(cat "$T/c.err")"; fi
