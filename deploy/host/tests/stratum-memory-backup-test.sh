@@ -35,7 +35,12 @@ esac
 case "$*" in
   *"datname ~"*) printf 'stratum_t_aaaaaaaaaaaaaaaa\nstratum_t_bbbbbbbbbbbbbbbb\n' ;;
   *"FROM pg_database WHERE datname="*) echo 1 ;;
-  *to_regclass*) echo "${STUB_ROWS:-0}" ;;
+  *"FROM public.memory_entries"*)
+    # As Postgres does: a statement that names a table which does not exist
+    # fails as a whole, whatever else it tests for.
+    if [[ ${STUB_ROWS:-0} == unavailable ]]; then echo 'ERROR:  relation "public.memory_entries" does not exist' >&2; exit 1; fi
+    echo "${STUB_ROWS:-0}" ;;
+  *to_regclass*) if [[ ${STUB_ROWS:-0} == unavailable ]]; then echo f; else echo t; fi ;;
 esac
 exit 0
 STUB
@@ -141,6 +146,22 @@ else fail "a_bad_owner_key_is_refused" "rc=$RC err=$ERR"; fi
 STUB_ROWS=4 run count pgbox "$HEX_A"
 if [[ $RC == 0 && $OUT == "db=stratum_t_aaaaaaaaaaaaaaaa rows=4" ]]; then pass "count_prints_a_number_and_no_value"
 else fail "count_prints_a_number_and_no_value" "rc=$RC out=$OUT"; fi
+
+# A member whose memory server never started has no table. The count must say
+# so and succeed: this is the state `restore` requires, so a count that errors
+# here makes every restore fail.
+STUB_ROWS=unavailable run count pgbox "$HEX_A"
+if [[ $RC == 0 && $OUT == "db=stratum_t_aaaaaaaaaaaaaaaa rows=unavailable" && -z $ERR ]]; then pass "count_of_a_database_with_no_table_says_unavailable_and_succeeds"
+else fail "count_of_a_database_with_no_table_says_unavailable_and_succeeds" "rc=$RC out=$OUT err=$ERR"; fi
+
+rm -f "$T/dest"/*
+STUB_ROWS=unavailable run dump pgbox "$T/recipients" "$T/dest"
+if [[ $RC == 0 && $OUT == *"rows_after_dump=unavailable"* && $ERR != *"does not exist"* ]]; then pass "dump_of_a_database_with_no_table_reports_unavailable_without_an_error"
+else fail "dump_of_a_database_with_no_table_reports_unavailable_without_an_error" "rc=$RC out=$OUT err=$ERR"; fi
+
+STUB_FAIL_ON='to_regclass' run count pgbox "$HEX_A"
+if [[ $RC != 0 && $ERR == *"could not read"* && $OUT != *"rows="* ]]; then pass "a_count_that_cannot_be_read_fails_and_prints_no_row_count"
+else fail "a_count_that_cannot_be_read_fails_and_prints_no_row_count" "rc=$RC out=$OUT err=$ERR"; fi
 
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 ((FAILED == 0))
