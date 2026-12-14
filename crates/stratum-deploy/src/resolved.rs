@@ -39,8 +39,13 @@ struct Config {
 
 #[derive(Debug, Default, Deserialize)]
 struct Service {
+    /// A list. Were Compose ever to give a string, the parse fails, which is
+    /// a refusal and so the safe side; left as it is on purpose.
     #[serde(default)]
     command: Option<Vec<String>>,
+    /// The same flags can be carried by the entrypoint.
+    #[serde(default)]
+    entrypoint: Option<Vec<String>>,
     #[serde(default)]
     volumes: Option<Vec<Mount>>,
     #[serde(default)]
@@ -58,8 +63,15 @@ struct Mount {
 }
 
 impl Service {
-    fn flags(&self) -> &[String] {
-        self.command.as_deref().unwrap_or(&[])
+    /// Whether `flag` is among the arguments of the command or the entrypoint,
+    /// as `flag` or as `flag=value`.
+    fn has_flag(&self, flag: &str) -> bool {
+        let with_value = format!("{flag}=");
+        [&self.command, &self.entrypoint]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|a| a == flag || a.starts_with(&with_value))
     }
 
     fn mounts(&self) -> &[Mount] {
@@ -106,8 +118,8 @@ pub fn verify_pods_only(json: &str) -> Result<(), Vec<String>> {
     }
     if let Some(node) = config.services.get("node") {
         for flag in WORK_FLAGS {
-            if node.flags().iter().any(|a| a == flag) {
-                found.push(format!("the node's command has {flag}"));
+            if node.has_flag(flag) {
+                found.push(format!("the node's command or entrypoint has {flag}"));
             }
         }
         if node
@@ -130,8 +142,10 @@ pub fn verify_pods_only(json: &str) -> Result<(), Vec<String>> {
         found.push("the project has no node service".to_owned());
     }
     if let Some(gate) = config.services.get("gate") {
-        if gate.flags().iter().any(|a| a == PROXY_LISTEN_FLAG) {
-            found.push(format!("the gate's command has {PROXY_LISTEN_FLAG}"));
+        if gate.has_flag(PROXY_LISTEN_FLAG) {
+            found.push(format!(
+                "the gate's command or entrypoint has {PROXY_LISTEN_FLAG}"
+            ));
         }
         if gate.network_names().iter().any(|n| n == PROXY_NETWORK) {
             found.push(format!("the gate is on the {PROXY_NETWORK} network"));
@@ -215,6 +229,39 @@ mod tests {
         // A list of networks is read as a list.
         let listed = r#"{"services":{"node":{},"gate":{"networks":["proxy-gate"]}}}"#;
         assert!(found(listed).iter().any(|f| f.contains("proxy-gate")));
+    }
+
+    #[test]
+    fn a_flag_with_its_value_joined_by_an_equals_sign_is_found() {
+        let json = r#"{"services":{"node":{"command":["serve","--runner-socket=/run/runner/runner.sock","--proxy-socket-dir=/run/proxy"]},
+            "gate":{"command":["--proxy-listen=gate-proxy-listener:7462"]}}}"#;
+        let got = found(json);
+        for want in ["--runner-socket", "--proxy-socket-dir", "--proxy-listen"] {
+            assert!(got.iter().any(|f| f.contains(want)), "{want}: {got:?}");
+        }
+        // A longer flag that merely starts the same is not the flag.
+        let other = r#"{"services":{"node":{"command":["--runner-socket-extra"]},"gate":{}}}"#;
+        assert_eq!(verify_pods_only(other), Ok(()));
+    }
+
+    #[test]
+    fn the_entrypoint_is_read_like_the_command() {
+        let json = r#"{"services":{"node":{"entrypoint":["stratumd","serve","--runner-socket","/r"],"command":null},
+            "gate":{"entrypoint":["gate","--proxy-listen=x:1"]}}}"#;
+        let got = found(json);
+        assert!(
+            got.iter()
+                .any(|f| f.contains("node") && f.contains("--runner-socket")),
+            "{got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|f| f.contains("gate") && f.contains("--proxy-listen")),
+            "{got:?}"
+        );
+        // A string where a list is expected fails the parse, which is a refusal.
+        let string = r#"{"services":{"node":{"command":"serve --runner-socket x"},"gate":{}}}"#;
+        assert!(found(string)[0].contains("not JSON"));
     }
 
     #[test]
