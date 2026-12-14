@@ -20,6 +20,13 @@ use crate::error::DeployError;
 /// The file's name.
 pub const STATE_NAME: &str = "stratum-deploy.state";
 const HEADER: &str = "stratum-deploy-state v1";
+const LOCK_NAME: &str = "stratum-deploy.lock";
+
+/// The state directory's lock; released when it is dropped.
+#[derive(Debug)]
+pub struct StateLock {
+    _file: File,
+}
 
 /// How a stage ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +210,54 @@ impl Store {
         Record::parse(&fs::read_to_string(&path)?)
     }
 
+    /// Takes an exclusive lock on the state directory for the length of a run,
+    /// making the directory first (root, 0700) when it is missing. A second run
+    /// on the same directory is refused instead of deleting the first one's
+    /// temporary file. The lock file is opened without following a link.
+    ///
+    /// # Errors
+    /// When the directory is unsafe, the lock file cannot be opened safely, or
+    /// another run holds the lock.
+    pub fn lock(&self) -> Result<StateLock, DeployError> {
+        if !self.check_dir()? {
+            fs::DirBuilder::new().mode(0o700).create(&self.dir)?;
+            self.check_dir()?;
+        }
+        let nofollow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
+            .map_err(|_| DeployError::failed("O_NOFOLLOW does not fit"))?;
+        let path = self.dir.join(LOCK_NAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nofollow)
+            .open(&path)
+            .map_err(|e| {
+                DeployError::failed(format!(
+                    "cannot open the lock file {} safely ({e}); a link there is refused",
+                    path.display()
+                ))
+            })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != self.owner || meta.mode() & 0o077 != 0 {
+            return Err(DeployError::failed(format!(
+                "the lock file {} is not a regular file owned by root with mode 0600",
+                path.display()
+            )));
+        }
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+            |_| {
+                DeployError::failed(format!(
+                    "another stratum-deploy run holds {}; wait for it to finish. Nothing was changed",
+                    path.display()
+                ))
+            },
+        )?;
+        Ok(StateLock { _file: file })
+    }
+
     /// Removes `stratum-deploy.state.<pid>.tmp` files that a killed run left
     /// behind. A reused process ID would otherwise find its name taken.
     fn sweep_stale_temporaries(&self) -> Result<(), DeployError> {
@@ -278,6 +333,33 @@ mod tests {
             fs::metadata(tmp.path().join("state")).unwrap().mode() & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn a_second_run_on_the_same_state_directory_is_refused_while_the_first_holds_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let first = store.lock().unwrap();
+        let err = store.lock().unwrap_err();
+        assert!(
+            err.message().contains("another stratum-deploy run"),
+            "{}",
+            err.message()
+        );
+        drop(first);
+        store.lock().unwrap();
+    }
+
+    #[test]
+    fn a_lock_file_that_is_a_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        store.save(&Record::default()).unwrap();
+        let target = tmp.path().join("target");
+        fs::write(&target, "keep").unwrap();
+        symlink(&target, tmp.path().join("state").join(LOCK_NAME)).unwrap();
+        assert!(store.lock().is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
     }
 
     #[test]

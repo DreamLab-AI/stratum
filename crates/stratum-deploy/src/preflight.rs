@@ -206,7 +206,17 @@ fn tenant_home(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
             "stratum-host.sh prepare refuses to adopt an existing directory as the new tenant account's home",
             &["name a path that does not exist in STRATUM_TENANT_HOME, or move the directory aside"],
         )),
-        Some(_) => {}
+        Some(home) => {
+            let parent = home.parent().unwrap_or_else(|| Path::new("/"));
+            if !facts.is_directory(parent) {
+                out.push(fail(
+                    "tenant-home-parent-missing",
+                    format!("the parent {} of STRATUM_TENANT_HOME does not exist", parent.display()),
+                    "stratum-host.sh prepare stops at item 2, after the node account was made, when the parent of the new tenant account's home is missing",
+                    &["create the parent directory, or name another path in STRATUM_TENANT_HOME"],
+                ));
+            }
+        }
     }
 }
 
@@ -376,6 +386,10 @@ fn artifact_findings(
                     &["download the file again, and take the expected digest from the publisher, not from the download"],
                 ));
             }
+            // Root never parses an archive whose digest did not match.
+            if actual != art.sha256 {
+                return;
+            }
             let found = if label == "extras" { facts.archive_elf_machine(&art.path) } else { facts.elf_machine(&art.path) };
             if found != Some(machine) {
                 out.push(fail(
@@ -526,7 +540,13 @@ fn login_warnings(
         .supplementary_groups
         .iter()
         .map(String::as_str)
-        .filter(|g| matches!(*g, "docker" | "sudo" | "wheel"))
+        .chain(std::iter::once(account.primary_group.as_str()))
+        .filter(|g| {
+            matches!(
+                *g,
+                "docker" | "sudo" | "wheel" | "lxd" | "incus" | "libvirt" | "disk" | "root"
+            )
+        })
         .collect();
     if !privileged.is_empty() {
         warn(

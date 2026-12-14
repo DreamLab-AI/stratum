@@ -194,7 +194,8 @@ fn main() -> ExitCode {
         let store = Store::new(&inst.state_dir, 0);
         // The one script the flow runs by path; `run` checks it and every
         // directory above it before the first command.
-        let mut exec = RealExecutor::default().trusting_script(&inst.wrapper());
+        let checked = runner::verify_release(&facts, &inst)?;
+        let mut exec = RealExecutor::default().trusting_script(&checked);
         if opts.dry_run {
             exec = exec.in_dry_run();
         }

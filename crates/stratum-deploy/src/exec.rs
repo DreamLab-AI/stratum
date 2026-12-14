@@ -132,6 +132,27 @@ pub trait Executor {
     fn run(&mut self, cmd: &Command) -> io::Result<Outcome>;
 }
 
+/// Proof that the `stratum-instance` script at one full path was checked:
+/// every component from `/` down is owned by root, closed to group and others
+/// and free of links, and its file system is not `nosuid`. Only the runner can
+/// make one, so an executor cannot be told to trust a script nobody checked.
+#[derive(Debug, Clone)]
+pub struct CheckedScript {
+    path: String,
+}
+
+impl CheckedScript {
+    pub(crate) fn new(path: String) -> Self {
+        Self { path }
+    }
+
+    /// The full path that was checked.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 /// Runs real processes with an empty environment but the command's own
 /// variables, a fixed search path and no standard input.
 #[derive(Debug, Clone)]
@@ -152,13 +173,12 @@ impl RealExecutor {
         }
     }
 
-    /// Lets the executor run the program at exactly this full path, which the
-    /// caller has checked (every component root-owned, closed to others, no
-    /// links). A path that is not registered here, and not a bare name on the
+    /// Lets the executor run the program at exactly the full path a
+    /// [`CheckedScript`] holds. A path that is not registered here, and not a bare name on the
     /// allow-list, is refused, whatever its file name.
     #[must_use]
-    pub fn trusting_script(mut self, full_path: &str) -> Self {
-        self.scripts.push(full_path.to_owned());
+    pub fn trusting_script(mut self, script: &CheckedScript) -> Self {
+        self.scripts.push(script.path.clone());
         self
     }
 
@@ -270,8 +290,9 @@ mod tests {
 
     #[test]
     fn a_script_runs_only_by_the_full_path_that_was_registered() {
-        let mut exec =
-            RealExecutor::default().trusting_script("/opt/r/deploy/host/stratum-instance");
+        let mut exec = RealExecutor::default().trusting_script(&CheckedScript::new(
+            "/opt/r/deploy/host/stratum-instance".into(),
+        ));
         let other = exec
             .run(&Command::reading(
                 "/home/alice/deploy/host/stratum-instance",

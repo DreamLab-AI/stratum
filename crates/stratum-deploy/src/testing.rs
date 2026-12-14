@@ -67,6 +67,14 @@ pub struct World {
     /// `useradd` gives the new account no subordinate range (a distribution
     /// whose defaults allocate none).
     pub useradd_gives_no_subids: bool,
+    /// Paths on a `nosuid` mount.
+    pub nosuid: Vec<PathBuf>,
+    /// Every archive whose architecture was probed.
+    pub elf_probes: Vec<PathBuf>,
+    /// `useradd` leaves the new account with an `authorized_keys` file (a skeleton that has one).
+    pub useradd_leaves_authorized_keys: bool,
+    /// `useradd` reports success and makes nothing.
+    pub useradd_creates_nothing: bool,
     /// Directories that exist (made by `mkdir`).
     pub dirs: Vec<PathBuf>,
     /// Something exists at these paths that is not a file the world knows:
@@ -99,6 +107,7 @@ pub fn clean_account(uid: u32) -> Account {
         has_authorized_keys: false,
         group_members: Vec::new(),
         runtime_dir_mode: Some(0o700),
+        primary_group: "nogroup".into(),
         supplementary_groups: Vec::new(),
     }
 }
@@ -162,7 +171,11 @@ impl FakeHost {
             untrusted: BTreeMap::new(),
             without_subids: Vec::new(),
             useradd_gives_no_subids: false,
-            dirs: Vec::new(),
+            nosuid: Vec::new(),
+            elf_probes: Vec::new(),
+            useradd_leaves_authorized_keys: false,
+            useradd_creates_nothing: false,
+            dirs: vec![PathBuf::from("/home")],
             planted: Vec::new(),
             downloads: BTreeMap::new(),
             log: Vec::new(),
@@ -236,6 +249,7 @@ impl Facts for FakeHost {
         self.0.borrow().files.get(path).and_then(|f| f.1)
     }
     fn archive_elf_machine(&self, archive: &Path) -> Option<u16> {
+        self.0.borrow_mut().elf_probes.push(archive.to_path_buf());
         self.elf_machine(archive)
     }
     fn listeners(&self) -> Option<Vec<Listener>> {
@@ -258,6 +272,12 @@ impl Facts for FakeHost {
             || w.texts.contains_key(path)
             || w.dirs.iter().any(|d| d == path)
             || w.planted.iter().any(|d| d == path)
+    }
+    fn is_directory(&self, path: &Path) -> bool {
+        self.0.borrow().dirs.iter().any(|d| d == path)
+    }
+    fn mounted_nosuid(&self, path: &Path) -> bool {
+        self.0.borrow().nosuid.iter().any(|d| path.starts_with(d))
     }
     fn has_subid_ranges(&self, name: &str, _uid: u32) -> bool {
         let w = self.0.borrow();
@@ -310,7 +330,11 @@ impl Executor for FakeHost {
                 if w.useradd_gives_no_subids || rest.contains(&"-r") {
                     w.without_subids.push(name.clone());
                 }
-                w.accounts.insert(name, clean_account(uid));
+                if !w.useradd_creates_nothing {
+                    let mut account = clean_account(uid);
+                    account.has_authorized_keys = w.useradd_leaves_authorized_keys;
+                    w.accounts.insert(name, account);
+                }
                 Outcome::ok("")
             }
             ("stratum-instance", ["check"]) if w.instance_check_fails => Outcome {
@@ -351,7 +375,7 @@ impl Executor for FakeHost {
                     },
                 }
             }
-            ("mv", ["--", from, to]) => {
+            ("mv", ["-T", "--", from, to]) => {
                 let moved = w.files.remove(Path::new(from));
                 if let Some(f) = moved {
                     w.files.insert(PathBuf::from(*to), f);
@@ -408,6 +432,10 @@ fn prepare(w: &mut World, mode: Prepare) -> Outcome {
                 "user stratum-jobs does not exist; pass --tenant-home to create it",
             );
         };
+        let parent = std::path::Path::new(&home).parent().map(Path::to_path_buf);
+        if parent.is_none_or(|p| !w.dirs.contains(&p)) {
+            return stop(2, "parent of the tenant home does not exist");
+        }
         if dry {
             let _ = writeln!(
                 text,

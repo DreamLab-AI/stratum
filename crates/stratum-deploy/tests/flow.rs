@@ -207,6 +207,27 @@ fn gd26_no_command_reaches_a_firewall_a_tunnel_or_a_proxy() {
     }
 }
 
+/// Runs each command on the real executor and, when it is `useradd`, also on
+/// the fake world, so the facts the flow reads back see the account the stub
+/// stood for.
+struct RealThenFake {
+    real: stratum_deploy::exec::RealExecutor,
+    fake: stratum_deploy::testing::FakeHost,
+}
+
+impl stratum_deploy::exec::Executor for RealThenFake {
+    fn run(
+        &mut self,
+        cmd: &stratum_deploy::exec::Command,
+    ) -> std::io::Result<stratum_deploy::exec::Outcome> {
+        let out = self.real.run(cmd)?;
+        if cmd.program_name() == "useradd" {
+            self.fake.run(cmd)?;
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn gd26_the_real_executor_never_starts_a_firewall_tool_even_with_one_on_its_path() {
@@ -243,8 +264,13 @@ fn gd26_the_real_executor_never_starts_a_firewall_tool_even_with_one_on_its_path
     let opts = options();
     let inst = stratum_deploy::instance::Instance::load(&h, &opts.instance_dir, "forum").unwrap();
     let store = stratum_deploy::state::Store::new(&inst.state_dir, common::me());
-    let mut exec = stratum_deploy::exec::RealExecutor::new(&bin.to_string_lossy())
-        .trusting_script(&inst.wrapper());
+    let checked = stratum_deploy::runner::verify_release(&h, &inst).unwrap();
+    let real =
+        stratum_deploy::exec::RealExecutor::new(&bin.to_string_lossy()).trusting_script(&checked);
+    let mut exec = RealThenFake {
+        real,
+        fake: h.clone(),
+    };
     let mut out = Vec::new();
     let mut prompter = ScriptedPrompter::agreeing();
     let result = {
@@ -1068,7 +1094,7 @@ fn n12_text_from_a_script_never_starts_a_line_at_the_left_margin() {
         .lines()
         .find(|l| l.contains("also used by other.env"))
         .expect("the script's output is shown");
-    assert!(line.starts_with("    "), "{line:?}");
+    assert!(line.starts_with("    | "), "{line:?}");
 }
 
 #[test]
@@ -1319,6 +1345,7 @@ fn n5_a_download_goes_through_a_directory_the_flow_owns_and_is_moved_after_its_d
     assert_eq!(
         mv.args,
         [
+            "-T",
             "--",
             &format!("{staging}/slirp4netns.part"),
             "/srv/in/slirp4netns"
@@ -1389,4 +1416,156 @@ fn n5_a_failed_removal_of_a_bad_download_is_reported_not_hidden() {
         run.out
     );
     assert!(!run.out.contains("nothing was kept"));
+}
+
+// ---- Second review: X1 to X7, the lock ----
+
+#[test]
+fn x1_a_release_or_instance_file_on_a_nosuid_mount_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| w.nosuid.push(tmp.path().join("release")));
+    let err = run_agreeing(&h, tmp.path(), &options()).result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.message().contains("mounted nosuid"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(h.log(), Vec::new());
+    let h = stratum_deploy::testing::FakeHost::healthy();
+    h.with(|w| w.nosuid.push("/etc/stratum".into()));
+    let err = stratum_deploy::instance::Instance::load(
+        &h,
+        std::path::Path::new("/etc/stratum/instances"),
+        "forum",
+    )
+    .unwrap_err();
+    assert!(
+        err.message().contains("mounted nosuid"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn x6_the_state_directory_is_walked_from_the_root_before_anything_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    untrusted(
+        &h,
+        &tmp.path().join("state").to_string_lossy(),
+        "is owned by user 1000, not by root",
+    );
+    let err = run_agreeing(&h, tmp.path(), &options()).result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.message().contains("state directory"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(h.log(), Vec::new());
+    assert!(!state_path(tmp.path()).exists());
+}
+
+#[test]
+fn x3_a_tenant_home_whose_parent_is_missing_fails_preflight_and_the_fake_prepare_stops_at_item_2() {
+    use stratum_deploy::exec::{Command, Executor as _};
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| w.dirs.clear());
+    let run = run_agreeing(&h, tmp.path(), &options());
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(
+        run.out.contains("FAIL tenant-home-parent-missing"),
+        "{}",
+        run.out
+    );
+    assert_eq!(h.mutations(), Vec::new());
+    let mut exec = h;
+    let out = exec
+        .run(&Command::changing(
+            "stratum-instance",
+            &["forum", "host", "prepare"],
+        ))
+        .unwrap();
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("item 2"), "{}", out.stderr);
+}
+
+#[test]
+fn x4_the_new_account_is_read_back_and_an_exposed_one_fails_the_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| w.useradd_leaves_authorized_keys = true);
+    let run = run_agreeing(&h, tmp.path(), &options());
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(
+        run.out.contains("the new account stratum-node is exposed")
+            && run.out.contains("account-authorized-keys"),
+        "{}",
+        run.out
+    );
+    assert!(!h
+        .log()
+        .iter()
+        .any(|c| c.args.iter().any(|a| a == "prepare")));
+}
+
+#[test]
+fn x4_an_account_that_cannot_be_read_back_is_an_error_not_user_id_0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| w.useradd_creates_nothing = true);
+    let run = run_agreeing(&h, tmp.path(), &options());
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(
+        run.out.contains("was not found after useradd"),
+        "{}",
+        run.out
+    );
+}
+
+#[test]
+fn x7_an_archive_whose_digest_did_not_match_is_never_parsed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| {
+        w.files.insert(
+            "/srv/in/docker-rootless-extras-29.9.2.tgz".into(),
+            ("dd".repeat(32), Some(62)),
+        );
+    });
+    let run = run_agreeing(&h, tmp.path(), &options());
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(run.out.contains("FAIL extras-checksum"), "{}", run.out);
+    assert_eq!(h.0.borrow().elf_probes, Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+fn n10_a_second_run_on_the_same_state_directory_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    let inst = stratum_deploy::instance::Instance::load(
+        &h,
+        std::path::Path::new("/etc/stratum/instances"),
+        "forum",
+    )
+    .unwrap();
+    let store = stratum_deploy::state::Store::new(&inst.state_dir, common::me());
+    let _held = store.lock().unwrap();
+    let err = run_agreeing(&h, tmp.path(), &options()).result.unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(
+        err.message().contains("another stratum-deploy run"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(h.mutations(), Vec::new());
+    // A dry run writes nothing and takes no lock.
+    let mut opts = options();
+    opts.dry_run = true;
+    run_with(&h, tmp.path(), &opts, ScriptedPrompter::none())
+        .result
+        .unwrap();
 }

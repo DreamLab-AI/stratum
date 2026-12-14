@@ -333,7 +333,7 @@ impl Stage {
                 None => vec![create_account(&env.inst.node_user).display()],
                 Some(_) => vec!["(no command: an existing account is never changed; you acknowledge what is shown)".to_owned()],
             },
-            Self::Download => downloads(env).iter().flat_map(|d| [format!("mkdir -m 0700 -- {}   (if it does not exist)", d.staging), d.fetch().display(), format!("(verify SHA-256 {}; on a mismatch delete {})", d.sha, d.part), format!("mv -- {} {}", d.part, d.dest)]).collect(),
+            Self::Download => downloads(env).iter().flat_map(|d| [format!("mkdir -m 0700 -- {}   (if it does not exist)", d.staging), d.fetch().display(), format!("(verify SHA-256 {}; on a mismatch delete {})", d.sha, d.part), format!("mv -T -- {} {}", d.part, d.dest)]).collect(),
             Self::HostPrepare => vec![
                 host_command(env, "prepare", &["--dry-run"], Effect::Reads).display(),
                 host_command(env, "prepare", &[], Effect::Changes).display(),
@@ -445,13 +445,34 @@ impl Stage {
                         what: "saving the state file".into(),
                         output: e.to_string(),
                     })?;
-                    let uid = env.facts.account(&name).map_or(0, |a| a.uid);
-                    if !env.facts.has_subid_ranges(&name, uid) {
+                    let Some(made) = env.facts.account(&name) else {
+                        return Err(Failure {
+                            what: format!("account {name} was not found after useradd"),
+                            output: "useradd reported success but the account cannot be read back from the password database; nothing further was done. Check it by hand: getent passwd".into(),
+                        });
+                    };
+                    if !env.facts.has_subid_ranges(&name, made.uid) {
                         return Err(Failure {
                             what: format!("account {name} was created without subordinate ID ranges"),
                             output: format!(
                                 "useradd on this host gave it no single range of 65536 in /etc/subuid and /etc/subgid (SUB_UID_COUNT and SUB_GID_COUNT in /etc/login.defs may be 0), and `prepare` stops at item 3 for it and never adds one. The flow does not run usermod. Add the ranges yourself:\n{}",
                                 preflight::subid_remedy(&name).join("\n")
+                            ),
+                        });
+                    }
+                    // `-m` copies /etc/skel, and the password default is the
+                    // distribution's: read the new account back like any other.
+                    let exposed = account_warnings(env.facts, &name);
+                    if !exposed.is_empty() {
+                        let lines: Vec<String> = exposed
+                            .iter()
+                            .map(|f| format!("{}: {}", f.id, f.found))
+                            .collect();
+                        return Err(Failure {
+                            what: format!("the new account {name} is exposed"),
+                            output: format!(
+                                "the account was made, and this host's defaults left it open to login or to the bootstrap token:\n{}\nFix it by hand (for example passwd -l {name}; remove ~/.ssh/authorized_keys of {name}), or remove the account with userdel -r {name}, then run the flow again",
+                                lines.join("\n")
                             ),
                         });
                     }
@@ -546,7 +567,10 @@ fn download_all(env: &mut Env<'_, '_>) -> Result<(), Failure> {
                 ),
             });
         }
-        run_ok(env, &Command::changing("mv", &["--", &d.part, &d.dest]))?;
+        run_ok(
+            env,
+            &Command::changing("mv", &["-T", "--", &d.part, &d.dest]),
+        )?;
     }
     // The digest says the bytes are the publisher's; it does not say
     // they are for this host's architecture.

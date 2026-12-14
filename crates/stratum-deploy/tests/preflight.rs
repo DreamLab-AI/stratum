@@ -432,3 +432,33 @@ fn gd17_a_tenant_account_to_create_needs_a_home_that_does_not_exist_yet() {
     });
     assert_eq!(run(None), Vec::new());
 }
+
+#[test]
+fn gd19_the_primary_group_counts_too_and_the_wider_list_warns() {
+    for group in ["lxd", "incus", "libvirt", "disk", "root"] {
+        let h = FakeHost::healthy();
+        h.with(|w| {
+            let mut a = clean_account(900);
+            a.primary_group = group.into();
+            w.accounts.insert("stratum-node".into(), a);
+        });
+        assert!(warned(&h, "account-privileged-group").found.contains(group));
+    }
+}
+
+#[test]
+fn gd17_an_archive_with_a_wrong_digest_is_not_probed_for_its_architecture() {
+    let h = FakeHost::healthy();
+    h.with(|w| {
+        w.files.insert(EXTRAS.into(), ("dd".repeat(32), Some(62)));
+    });
+    fails(&full(&h), "extras-checksum");
+    assert_eq!(h.0.borrow().elf_probes, Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+fn gd17_a_tenant_home_whose_parent_does_not_exist_fails() {
+    let h = FakeHost::healthy();
+    h.with(|w| w.dirs.clear());
+    fails(&full(&h), "tenant-home-parent-missing");
+}

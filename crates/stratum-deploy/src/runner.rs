@@ -3,7 +3,7 @@
 //! after the last implemented stage, saying plainly what is not built.
 
 use crate::error::DeployError;
-use crate::exec::{Command, Executor};
+use crate::exec::{CheckedScript, Command, Executor};
 use crate::facts::Facts;
 use crate::instance::Instance;
 use crate::names::{AgeRecipient, OperatorKey};
@@ -61,7 +61,7 @@ pub fn run(
     // Before anything is executed: root runs the release's script, so the script
     // and every directory above it must be safe from everyone else. Then the
     // script validates the instance files, before preflight uses a value from them.
-    verify_release(facts, inst)?;
+    let _checked = verify_release(facts, inst)?;
     verify_instance_files(exec, ui, inst)?;
     report_preflight(facts, ui, opts, inst)?;
     if opts.preflight_only {
@@ -73,6 +73,12 @@ pub fn run(
             "no stages are built for the chosen profile or image source",
         ));
     }
+    // One run at a time on a state directory; a dry run writes nothing and takes no lock.
+    let _lock = if opts.dry_run {
+        None
+    } else {
+        Some(store.lock()?)
+    };
     let mut rec = store.load()?;
     for stage in BUILT {
         run_stage(stage, facts, exec, ui, store, opts, inst, &mut rec)?;
@@ -83,7 +89,26 @@ pub fn run(
     Ok(())
 }
 
-fn verify_release(facts: &dyn Facts, inst: &Instance) -> Result<(), DeployError> {
+/// Checks everything root will run or write on the strength of the instance
+/// file: the release's two scripts and every directory above them, and the
+/// state directory and its ancestors. The returned proof is what the real
+/// executor needs before it will run `stratum-instance`.
+///
+/// # Errors
+/// A refusal naming the component that cannot be trusted, with commands.
+pub fn verify_release(facts: &dyn Facts, inst: &Instance) -> Result<CheckedScript, DeployError> {
+    if let Some(why) = facts.untrusted_component(&inst.state_dir) {
+        return Err(DeployError::refused(format!(
+            "the state directory {} is where root writes the record, so every part of its path must be owned by root, closed to group and others, and free of links, and {why}. Nothing was written. Fix it, for example: sudo chown root:root <that path>; sudo chmod go-w <that path>",
+            inst.state_dir.display()
+        )));
+    }
+    if facts.mounted_nosuid(&inst.release_dir) {
+        return Err(DeployError::refused(format!(
+            "the release directory {} is on a file system mounted nosuid (removable media and FUSE mounts are), where the owner and mode the system reports cannot be believed. Nothing was run. Install the release tree on the host's own root-owned file system, for example under /opt/stratum",
+            inst.release_dir.display()
+        )));
+    }
     for name in ["stratum-instance", "stratum-host.sh"] {
         let path = inst.release_dir.join("deploy/host").join(name);
         if let Some(why) = facts.untrusted_component(&path) {
@@ -95,7 +120,7 @@ fn verify_release(facts: &dyn Facts, inst: &Instance) -> Result<(), DeployError>
             )));
         }
     }
-    Ok(())
+    Ok(CheckedScript::new(inst.wrapper()))
 }
 
 fn verify_instance_files(

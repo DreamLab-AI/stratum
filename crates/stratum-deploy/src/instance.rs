@@ -77,6 +77,12 @@ impl Instance {
                 file = file.display()
             )));
         }
+        if facts.mounted_nosuid(&file) {
+            return Err(DeployError::refused(format!(
+                "the instance file {} is on a file system mounted nosuid (removable media and FUSE mounts are), where the owner and mode the system reports cannot be believed. Nothing was read or run. Keep instance files on the host's own root-owned file system",
+                file.display()
+            )));
+        }
         let text = facts
             .read_trusted(&file)
             .map_err(|err| DeployError::failed(format!("cannot read the instance file {}: {err}. Copy deploy/examples/instance.env.example there and edit it", file.display())))?;

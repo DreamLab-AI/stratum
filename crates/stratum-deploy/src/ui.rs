@@ -96,15 +96,15 @@ impl<'a> Ui<'a> {
 
     /// Prints text that came from another program (a script's output, a
     /// command's error): the last lines only, each cut, indented by at least
-    /// two spaces so no line of it starts at the left margin, where the
-    /// flow's own lines start.
+    /// two spaces and marked with `| `, so no line of it starts where the
+    /// flow's own lines start or looks like one.
     ///
     /// # Errors
     /// When writing fails.
     pub fn external(&mut self, indent: usize, text: &str) -> Result<(), DeployError> {
         let pad = " ".repeat(indent.max(2));
         for line in crate::sanitize::capped_lines(text) {
-            self.line(&format!("{pad}{line}"))?;
+            self.line(&format!("{pad}| {line}"))?;
         }
         Ok(())
     }

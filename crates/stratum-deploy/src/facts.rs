@@ -44,6 +44,8 @@ pub struct Account {
     pub group_members: Vec<String>,
     /// The mode of `/run/user/<uid>`, or `None` when there is none.
     pub runtime_dir_mode: Option<u32>,
+    /// The name of the account's primary group.
+    pub primary_group: String,
     /// The groups other than the primary one that list the account as a
     /// member (`docker`, `sudo` and `wheel` give root's power).
     pub supplementary_groups: Vec<String>,
@@ -87,6 +89,13 @@ pub trait Facts {
     fn untrusted_component(&self, path: &Path) -> Option<String>;
     /// `true` when anything at all exists at `path`, a dangling link included.
     fn exists_in_any_form(&self, path: &Path) -> bool;
+    /// `true` when `path` is a directory, or a link to one.
+    fn is_directory(&self, path: &Path) -> bool;
+    /// `true` when the file system holding `path` is mounted `nosuid`, as
+    /// removable media and FUSE mounts usually are. Such a file system can
+    /// report an owner and a mode that are not the truth, so the ownership
+    /// walk cannot be believed there.
+    fn mounted_nosuid(&self, path: &Path) -> bool;
     /// `true` when the account has exactly one UID range and exactly one GID
     /// range of at least 65536, in `/etc/subuid` and `/etc/subgid`, which is
     /// what item 3 of `stratum-host.sh` requires of the node account.
@@ -338,6 +347,22 @@ impl Facts for HostFacts {
         fs::symlink_metadata(path).is_ok()
     }
 
+    fn is_directory(&self, path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|m| m.is_dir())
+    }
+
+    fn mounted_nosuid(&self, path: &Path) -> bool {
+        let mut here = path;
+        while !here.exists() {
+            match here.parent() {
+                Some(parent) => here = parent,
+                None => return false,
+            }
+        }
+        rustix::fs::statvfs(here)
+            .is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::NOSUID))
+    }
+
     fn has_subid_ranges(&self, name: &str, uid: u32) -> bool {
         ["/etc/subuid", "/etc/subgid"].iter().all(|file| {
             fs::read_to_string(file).is_ok_and(|text| single_subid_range(&text, name, uid))
@@ -407,6 +432,13 @@ impl Facts for HostFacts {
             runtime_dir_mode: fs::metadata(format!("/run/user/{uid}"))
                 .ok()
                 .map(|m| m.mode() & 0o777),
+            primary_group: fs::read_to_string("/etc/group")
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.split(':').collect::<Vec<_>>())
+                .find(|f| f.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(gid))
+                .and_then(|f| f.first().map(|g| (*g).to_owned()))
+                .unwrap_or_default(),
             supplementary_groups,
         })
     }
