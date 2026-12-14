@@ -14,6 +14,7 @@ use crate::listener::Connection;
 use crate::server::App;
 
 mod admin;
+mod backups;
 mod bootstrap;
 mod catalogue;
 mod context;
@@ -205,6 +206,7 @@ pub(crate) fn router(app: App) -> Router {
         .merge(catalogue::router())
         .merge(workspace::router())
         .merge(federation::router())
+        .merge(backups::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(

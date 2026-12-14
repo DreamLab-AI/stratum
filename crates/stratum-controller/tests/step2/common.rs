@@ -618,6 +618,9 @@ pub(crate) struct Start<'v> {
     /// The signer administration socket the node uses, when not the
     /// volume's own (a relay in front of it).
     pub(crate) signer_socket: Option<PathBuf>,
+    /// Whether the node runs with pods (the default); `false` is a node
+    /// with no tenant or gate sockets and no pod server.
+    pub(crate) with_pods: bool,
 }
 
 impl<'v> Start<'v> {
@@ -634,6 +637,7 @@ impl<'v> Start<'v> {
             free_space: ManualFreeSpace::new(u64::MAX / 2),
             tune: Box::new(|options| options),
             signer_socket: None,
+            with_pods: true,
         }
     }
 
@@ -668,13 +672,17 @@ impl<'v> Start<'v> {
             .with_clock(self.clock.clone())
             .with_free_space(self.free_space)
             .with_free_space_interval(Duration::from_millis(20))
-            .with_provision_retry_base(Duration::from_millis(50))
-            .with_pods(PodOptions::new(
+            .with_provision_retry_base(Duration::from_millis(50));
+        let options = if self.with_pods {
+            options.with_pods(PodOptions::new(
                 &volume.run,
                 &volume.control,
                 self.upstream.clone(),
                 &volume.pods,
-            ));
+            ))
+        } else {
+            options
+        };
         let options = (self.tune)(options);
         let handle = rt.block_on(stratum_controller::start(options))?;
         Ok(Node {

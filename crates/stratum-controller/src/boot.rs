@@ -396,6 +396,7 @@ pub(crate) fn boot(
         addr
     };
     clean_backup_staging(running.config().backup_dir());
+    recover_half_deleted_backups(&store, running.config().backup_dir());
     Ok(Booted {
         store,
         signer,
@@ -569,15 +570,42 @@ pub(crate) fn is_backup_staging_name(name: &str) -> bool {
     }) else {
         return false;
     };
-    let Some((time, suffix)) = rest.split_once('-') else {
-        return false;
-    };
-    (1..=20).contains(&time.len())
-        && time.bytes().all(|b| b.is_ascii_digit())
-        && suffix.len() == 8
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::backup::is_stamp(rest)
+}
+
+/// Finishes or reverses the backup deletions an earlier run stopped in the
+/// middle of: a `.deleting-<name>` directory whose deletion the audit chain
+/// records is removed, and one it does not record is put back as the backup
+/// `<name>`, since nothing says the administrator deleted it. A directory
+/// whose record cannot be looked up is left for the next start.
+fn recover_half_deleted_backups(store: &Store, backup_dir: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // The same trust boundary as the staging sweep: in a directory another
+    // user can write to, a rename could dress up a finished backup as a
+    // tombstone.
+    let private = std::fs::metadata(backup_dir).is_ok_and(|meta| {
+        meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
+    });
+    if !private {
+        return;
+    }
+    let done = crate::backups::recover_tombstones(backup_dir, |name| {
+        store
+            .backup_deletion_sequence(name)
+            .ok()
+            .map(|sequence| sequence.is_some())
+    });
+    for (name, what) in done {
+        match what {
+            crate::backups::Recovery::PutBack => {
+                tracing::warn!(directory = %name, "put back a backup whose deletion was never recorded");
+            }
+            crate::backups::Recovery::Removed => {
+                tracing::warn!(directory = %name, "finished removing a backup whose deletion was recorded");
+            }
+        }
+    }
 }
 
 /// Removes staging directories left in the backup directory by an

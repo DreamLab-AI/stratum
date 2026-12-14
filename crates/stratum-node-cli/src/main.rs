@@ -172,8 +172,16 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
-    /// Ask the node for a backup and verify its signed manifest.
+    /// Ask the node for a backup and verify its signed manifest; or list
+    /// or delete the backups it holds.
+    ///
+    /// With no subcommand this makes a new backup. `backup list` and
+    /// `backup delete` are for the administrator.
+    #[command(args_conflicts_with_subcommands = true)]
     Backup {
+        #[command(subcommand)]
+        command: Option<BackupCommand>,
+
         /// Operation ID to reuse when retrying; random when omitted.
         #[arg(long, value_name = "ID")]
         operation_id: Option<String>,
@@ -1610,6 +1618,30 @@ struct GuideApplyArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum BackupCommand {
+    /// List the backups the node holds, newest first: name, creation time,
+    /// format, audit checkpoint, size, and whether the signed manifest
+    /// verifies for the node (administrator). Nothing secret is shown.
+    List,
+    /// Delete one backup the node holds (administrator).
+    ///
+    /// Deleting is permanent. A copy kept off the node is yours to keep:
+    /// take it before you delete. The node writes one audit record and
+    /// answers a resend of the same operation without deleting anything
+    /// more.
+    Delete {
+        /// The backup's directory name, as `backup list` shows it.
+        name: String,
+        /// Operation ID to reuse when retrying; random when omitted.
+        #[arg(long, value_name = "ID")]
+        operation_id: Option<String>,
+        /// Proceed without asking.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum AuditCommand {
     /// Print the audit checkpoint `<seq>:<hex>` and the node DID.
     Checkpoint,
@@ -1875,9 +1907,15 @@ fn main() -> ExitCode {
             command: AuditCommand::Checkpoint,
         } => session.audit_checkpoint(),
         Command::Backup {
+            command,
             operation_id,
             expect_node,
-        } => session.backup(operation_id.as_deref(), expect_node.as_ref()),
+        } => run_backup(
+            &session,
+            command,
+            operation_id.as_deref(),
+            expect_node.as_ref(),
+        ),
         Command::Invite { command } => run_invite(&session, command),
         Command::Steward { command } => run_steward(&session, command),
         Command::Member { command } => run_member(&session, command),
@@ -2036,6 +2074,32 @@ fn run_federation(session: &Session, command: FederationCommand) -> Result<u8, C
         }),
         FederationCommand::Messages => session.federation_messages(),
         FederationCommand::ReleaseHold { operation_id, yes } => session.federation_release_hold(
+            operation_id.as_deref(),
+            if yes {
+                Confirmation::Assumed
+            } else {
+                Confirmation::Prompt
+            },
+        ),
+    }
+}
+
+/// Runs `backup`: a new backup with no subcommand, else `list` or `delete`.
+fn run_backup(
+    session: &Session,
+    command: Option<BackupCommand>,
+    operation_id: Option<&str>,
+    expect_node: Option<&DidNostr>,
+) -> Result<u8, CliError> {
+    match command {
+        None => session.backup(operation_id, expect_node),
+        Some(BackupCommand::List) => session.backup_list(),
+        Some(BackupCommand::Delete {
+            name,
+            operation_id,
+            yes,
+        }) => session.backup_delete(
+            &name,
             operation_id.as_deref(),
             if yes {
                 Confirmation::Assumed

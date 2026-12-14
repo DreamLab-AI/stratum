@@ -283,6 +283,43 @@ pub enum OperationError {
     Database(#[from] DatabaseError),
 }
 
+/// The reasons [`Store::record_backup_deleted`](crate::Store::record_backup_deleted)
+/// can fail. `E` is the error of the filesystem step the caller supplies.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BackupDeleteError<E> {
+    /// No administrator is bound yet.
+    NotBound,
+    /// The request signer is not the bound administrator.
+    NotAdministrator,
+    /// The operation ID was already used by a different request.
+    OperationConflict(OperationConflictError),
+    /// The filesystem step failed; nothing was recorded.
+    Effect(E),
+    /// The database rejected the operation.
+    Database(DatabaseError),
+}
+
+impl<E> From<DatabaseError> for BackupDeleteError<E> {
+    fn from(error: DatabaseError) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl<E> std::fmt::Display for BackupDeleteError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotBound => "no administrator is bound",
+            Self::NotAdministrator => "request signer is not the administrator",
+            Self::OperationConflict(_) => "operation id was used for a different request",
+            Self::Effect(_) => "the backup could not be taken out of service",
+            Self::Database(_) => "database error",
+        })
+    }
+}
+
+impl<E: std::fmt::Debug> std::error::Error for BackupDeleteError<E> {}
+
 /// The reasons [`Store::snapshot_into`](crate::Store::snapshot_into) can
 /// fail. On failure nothing is left at the destination, and the only files
 /// removed are the private staging files this call created.

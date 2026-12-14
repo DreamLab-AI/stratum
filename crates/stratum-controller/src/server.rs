@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::backup::BackupStage;
+use crate::backups::BackupDeleteStage;
 use crate::boot::{self, BootError, OverrideScope, Runtime};
 use crate::clock::{Clock, SystemClock};
 use crate::control;
@@ -207,12 +208,25 @@ impl PodOptions {
 pub(crate) struct BackupTesting {
     pub(crate) fault: Option<BackupStage>,
     pub(crate) hook: Option<BackupHook>,
+    pub(crate) delete_fault: crate::backups::DeleteFault,
+    pub(crate) delete_hook: Option<DeleteHook>,
 }
 
 impl BackupTesting {
     /// The hook as the backup builder takes it.
     pub(crate) fn hook(&self) -> Option<&(dyn Fn(BackupStage) + Send + Sync)> {
         self.hook.as_ref().map(|hook| &*hook.0)
+    }
+}
+
+/// A test's callback for each stage a backup deletion reaches; see
+/// [`ServeOptions::with_backup_delete_hook`].
+#[derive(Clone)]
+pub(crate) struct DeleteHook(pub(crate) Arc<dyn Fn(BackupDeleteStage) + Send + Sync>);
+
+impl std::fmt::Debug for DeleteHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeleteHook")
     }
 }
 
@@ -484,6 +498,31 @@ impl ServeOptions {
         self
     }
 
+    /// Makes the next backup deletion stop at `stage`, once, as a crash
+    /// would. For tests of the deletion's crash behaviour only.
+    #[must_use]
+    pub fn with_backup_delete_fault(self, stage: BackupDeleteStage) -> Self {
+        if let Ok(mut armed) = self.backup_testing.delete_fault.lock() {
+            *armed = Some(stage);
+        }
+        self
+    }
+
+    /// Calls `hook` with each [`BackupDeleteStage`] a backup deletion
+    /// reaches (after the rename, after the record, before the commit),
+    /// before the injected fault of
+    /// [`with_backup_delete_fault`](Self::with_backup_delete_fault) would
+    /// fire there. For tests that must hold a deletion at a known point;
+    /// the hook runs on the deletion's blocking thread.
+    #[must_use]
+    pub fn with_backup_delete_hook(
+        mut self,
+        hook: impl Fn(BackupDeleteStage) + Send + Sync + 'static,
+    ) -> Self {
+        self.backup_testing.delete_hook = Some(DeleteHook(Arc::new(hook)));
+        self
+    }
+
     /// Calls `hook` with each [`BackupStage`] a backup reaches, before the
     /// injected fault of [`with_backup_fault`](Self::with_backup_fault)
     /// would fire there. For tests that must act at a known point of a
@@ -563,6 +602,9 @@ pub(crate) struct AppInner {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) image_digests: Option<BTreeMap<String, String>>,
     pub(crate) backup_testing: BackupTesting,
+    /// The names of the backups being deleted now: one deletion of a name
+    /// at a time, on every kind of node (see `api::backups`).
+    pub(crate) deleting: Mutex<std::collections::HashSet<String>>,
     pub(crate) max_body: usize,
     /// Deadline for reading a request body before authentication.
     pub(crate) body_timeout: Duration,
@@ -1012,6 +1054,10 @@ pub(crate) async fn until_shutdown(mut shutdown: watch::Receiver<bool>) {
 /// # Errors
 ///
 /// A [`BootError`] naming the step that refused.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one boot sequence, ending in the application assembled in place"
+)]
 pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     let now = options.clock.now();
     let state_dir = options.state_dir.clone();
@@ -1067,6 +1113,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         clock: options.clock,
         image_digests: options.image_digests,
         backup_testing: options.backup_testing,
+        deleting: Mutex::default(),
         max_body,
         body_timeout: options.body_timeout,
         pods,

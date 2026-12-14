@@ -343,6 +343,7 @@
 mod api;
 mod archive;
 mod backup;
+mod backups;
 mod boot;
 mod clock;
 mod configs;
@@ -389,6 +390,7 @@ pub use backup::{
     BACKUP_FORMAT_VERSION_SEALED, BACKUP_KEY, BACKUP_MANIFEST, BACKUP_POD_ARCHIVE,
     BACKUP_REFUSED_ACTION,
 };
+pub use backups::{BackupDeleteStage, DELETING_PREFIX as BACKUP_DELETING_PREFIX};
 pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
 #[cfg(debug_assertions)]
 pub use clock::FileClock;

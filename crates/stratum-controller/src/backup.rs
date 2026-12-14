@@ -29,6 +29,44 @@ use crate::signer_client::SignerBridge;
 /// [`BACKUP_STAGING_PREFIX`] in front.
 pub(crate) const BACKUP_DIR_PREFIX: &str = "backup-";
 
+/// Whether `rest` is `<unix time>-<8 lowercase hex>`: 1 to 20 decimal digits,
+/// `-` and 8 lowercase hex digits. The one grammar behind both the names of
+/// finished backups ([`is_backup_name`]) and the staging names the boot
+/// sweep removes, so the two cannot drift.
+pub(crate) fn is_stamp(rest: &str) -> bool {
+    let Some((time, suffix)) = rest.split_once('-') else {
+        return false;
+    };
+    (1..=20).contains(&time.len())
+        && time.bytes().all(|b| b.is_ascii_digit())
+        && suffix.len() == 8
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `name` is exactly a name the node gives a published backup:
+/// [`BACKUP_DIR_PREFIX`], the Unix time as [`create`] writes it (decimal, no
+/// leading zero, fits 64 bits) and 8 lowercase hex digits. Anything else,
+/// an empty string, `.`, `..`, a name with a slash or a NUL, a staging or
+/// deleting name, an archive, is not a backup name.
+pub(crate) fn is_backup_name(name: &str) -> bool {
+    parse_backup_name(name).is_some()
+}
+
+/// The Unix time inside a backup name that satisfies [`is_backup_name`].
+pub(crate) fn parse_backup_name(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix(BACKUP_DIR_PREFIX)?;
+    if !is_stamp(rest) {
+        return None;
+    }
+    let (time, _) = rest.split_once('-')?;
+    if time.len() > 1 && time.starts_with('0') {
+        return None;
+    }
+    time.parse().ok()
+}
+
 /// Version of the backup directory format and its manifest when the node
 /// runs without pods: the Step 1 format, unchanged.
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
@@ -512,4 +550,59 @@ pub(crate) fn create(
         checkpoint: facts.checkpoint,
         pod_archive,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_backup_name, parse_backup_name};
+
+    #[test]
+    fn backup_names_are_exactly_the_names_the_node_gives() {
+        for good in [
+            "backup-0-00000000",
+            "backup-1-deadbeef",
+            "backup-1764720000-0123abcd",
+            "backup-18446744073709551615-ffffffff",
+        ] {
+            assert!(is_backup_name(good), "is a backup name: {good}");
+        }
+        assert_eq!(
+            parse_backup_name("backup-1764720000-0123abcd"),
+            Some(1_764_720_000)
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/",
+            "backup-",
+            "backup-1-",
+            "backup--deadbeef",
+            "backup-1-DEADBEEF",
+            "backup-1-deadbee",
+            "backup-1-deadbeeff",
+            "backup-01-deadbeef",
+            "backup-00-deadbeef",
+            "backup-1x-deadbeef",
+            "backup-18446744073709551616-deadbeef",
+            "backup-123456789012345678901-deadbeef",
+            "backup-1-deadbeef/",
+            "/backup-1-deadbeef",
+            "./backup-1-deadbeef",
+            "../backup-1-deadbeef",
+            "backup-1-deadbeef/..",
+            "backup-1\0-deadbeef",
+            "backup-1-deadbeef\0",
+            " backup-1-deadbeef",
+            "backup-1-deadbeef ",
+            ".staging-backup-1-deadbeef",
+            ".deleting-backup-1-deadbeef",
+            "archive-1-deadbeef",
+            "Backup-1-deadbeef",
+            "backup-1-deadbeef\n",
+            "backup-１-deadbeef",
+        ] {
+            assert!(!is_backup_name(bad), "is not a backup name: {bad:?}");
+        }
+    }
 }

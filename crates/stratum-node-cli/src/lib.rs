@@ -128,6 +128,7 @@ mod admin;
 mod app;
 mod application;
 mod attach;
+mod backups;
 mod changes;
 mod client;
 mod error;

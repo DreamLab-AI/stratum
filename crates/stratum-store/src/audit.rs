@@ -230,6 +230,14 @@ pub mod action {
     /// The administrator released the restore hold: the node may open
     /// relay connections and answer federated requests again.
     pub const NODE_RESTORE_RELEASED: &str = "node.restore_released";
+    /// The administrator deleted a backup the node held (Step 5, slice 5a):
+    /// `directory` (the backup's directory name) and `checkpoint` (the audit
+    /// checkpoint the backup held, or `unknown` when its manifest could not
+    /// be read). Reserved: only
+    /// [`Store::record_backup_deleted`](crate::Store::record_backup_deleted)
+    /// writes it, so the record and the removal from service are one
+    /// transaction.
+    pub const BACKUP_DELETED: &str = "backup.deleted";
 
     /// The reserved names of membership records, each of which records
     /// the generation it is about (schema 3) or is read as generation 1.
@@ -251,8 +259,9 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 79] = [
+    pub(crate) const RESERVED: [&str; 80] = [
         GENESIS,
+        BACKUP_DELETED,
         NODE_DID_RECORDED,
         NODE_RESTORED,
         NODE_RESTORE_RELEASED,
@@ -922,6 +931,38 @@ pub(crate) fn entries(
         });
     }
     Ok(out)
+}
+
+/// The sequence number of the `backup.deleted` record that names the backup
+/// directory `name`, if the chain holds one. The chain has no index by action
+/// or detail, so this reads and decodes it in pages from the start; it is for
+/// the rare deletion that meets a half-removed backup, not for a hot path.
+pub(crate) fn find_backup_deleted(
+    conn: &Connection,
+    name: &str,
+) -> Result<Option<u64>, DatabaseError> {
+    const PAGE: usize = 512;
+    let mut from = 0u64;
+    loop {
+        let page = entries(conn, from, PAGE)?;
+        let Some(last) = page.last().map(AuditEntry::sequence) else {
+            return Ok(None);
+        };
+        for entry in &page {
+            let record = entry.record();
+            if record.action() == action::BACKUP_DELETED
+                && record.detail().get("directory").map(String::as_str) == Some(name)
+            {
+                return Ok(Some(entry.sequence()));
+            }
+        }
+        if page.len() < PAGE {
+            return Ok(None);
+        }
+        from = last
+            .checked_add(1)
+            .ok_or_else(DatabaseError::out_of_range)?;
+    }
 }
 
 impl From<rusqlite::Error> for AuditError {

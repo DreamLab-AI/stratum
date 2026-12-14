@@ -8,6 +8,7 @@
 //! |---|---|
 //! | `common` | the Step 2 harness (`tests/step2/common.rs`), included as is |
 //! | `peer` | the Step 4e peer signer, included as is |
+//! | `backups` | FR25 to FR32: the backups the node holds, listed and deleted |
 //! | `hold` | FR2, FR4 and the apply rule: the wrap path, the release route, the hold across a restart |
 //! | `relay` | FR1 and FR3 against a counting listener; FR6 on two nodes, an in-process relay, a backup and a restore |
 
@@ -24,5 +25,6 @@ mod common;
 )]
 mod peer;
 
+mod backups;
 mod hold;
 mod relay;
