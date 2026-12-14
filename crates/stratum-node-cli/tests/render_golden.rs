@@ -21,17 +21,37 @@ const BACKUPS: &str = "/api/v1/backups";
 const PEERS: &str = "/api/v1/federation/peers";
 const SLOTS: &str = "/api/v1/workspace/slots";
 
-/// Writes bidirectional controls as escapes, so no golden file holds a
-/// character that hides how it reads. Applied to both sides of the compare.
+/// Shows a raw bidirectional control as `<U+202E>`, a marker that
+/// `sanitize` never produces (it writes `\u{202e}`), so a golden file
+/// holds no character that hides how it reads and can still tell an escaped
+/// control from one that leaked through raw.
 fn visible(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
-                format!("\\u{{{:x}}}", u32::from(c))
+                format!("<U+{:04X}>", u32::from(c))
             }
             other => other.to_string(),
         })
         .collect()
+}
+
+/// Whether rendered text is what a golden file records.
+fn same(actual: &str, recorded: &str) -> bool {
+    visible(actual) == recorded
+}
+
+#[test]
+fn a_raw_bidirectional_control_does_not_match_its_escaped_form() {
+    let escaped = "last error: pod\\u{202e}x\n";
+    let raw = "last error: pod\u{202e}x\n";
+    assert!(same(escaped, escaped), "the escaped form matches itself");
+    assert!(
+        !same(raw, escaped),
+        "a raw control must fail against the escaped form"
+    );
+    assert!(same(raw, "last error: pod<U+202E>x\n"));
+    assert!(!same(escaped, "last error: pod<U+202E>x\n"));
 }
 
 /// Compares a run against its recorded golden file, or records it.
@@ -44,17 +64,16 @@ fn golden(name: &str, run: &Run) {
         run.stdout, run.stderr
     )
     .expect("string");
-    let text = visible(&text);
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(format!("{name}.txt"));
     if std::env::var_os("STRATUM_BLESS").is_some() {
-        std::fs::write(&path, &text).expect("write golden");
+        std::fs::write(&path, visible(&text)).expect("write golden");
         return;
     }
     let expected = std::fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("{}: {err}; run with STRATUM_BLESS=1", path.display()));
-    assert_eq!(text, expected, "{name} changed");
+    assert!(same(&text, &expected), "{name} changed:\n{text}");
 }
 
 /// Runs `args` in text and in `--json`, recording both.
@@ -255,6 +274,76 @@ fn tu7_workspace_list_is_unchanged() {
     both(&fx, &node, "workspace-list", &["workspace", "list"]);
     node.force(SLOTS, 200, r#"{"slots":[]}"#);
     both(&fx, &node, "workspace-list-empty", &["workspace", "list"]);
+}
+
+#[test]
+fn tu7_list_views_fail_the_same_way() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let error = |code: &str, message: &str| {
+        json!({"error": {"code": code, "message": message}}).to_string()
+    };
+    node.force(MEMBERS, 401, &error("unauthorized", "no valid signature"));
+    both(&fx, &node, "member-list-401", &["member", "list"]);
+    node.force(INVITATIONS, 500, &error("internal", "boom\u{1b}[31m"));
+    both(&fx, &node, "invite-list-500", &["invite", "list"]);
+    node.force(PEERS, 200, "not json");
+    both(
+        &fx,
+        &node,
+        "peer-list-garbled",
+        &["federation", "peer", "list"],
+    );
+    node.force(BACKUPS, 200, r#"{"backups":[{"name":"x"}]}"#);
+    both(&fx, &node, "backup-list-contract", &["backup", "list"]);
+}
+
+#[test]
+fn tu7_a_missing_key_file_fails_before_the_node_is_asked() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    for (name, args) in [
+        ("member-list-no-key", vec!["member", "list"]),
+        ("audit-checkpoint-no-key", vec!["audit", "checkpoint"]),
+        ("workspace-list-no-key", vec!["workspace", "list"]),
+    ] {
+        golden(&format!("{name}-text"), &fx.run_no_key(&node.url(), &args));
+    }
+    // A key file that is not there: the same words, naming the path.
+    let missing = fx.dir.path().join("absent.nsec");
+    let run = fx.run_env(
+        &node.url(),
+        &["member", "list"],
+        &[("STRATUM_KEY_FILE", missing.to_str().expect("utf8"))],
+    );
+    assert_ne!(run.code, 0);
+}
+
+#[test]
+fn tu7_member_show_writes_hostile_text_as_escapes() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let did = support::key("11".repeat(32).as_str()).public();
+    let shown = json!({
+        "did": did, "state": "suspended", "generation": 2, "suspension": 1,
+        "reserved_at": 1_700_000_000, "provisioned_at": 1_700_000_010,
+        "activated_at": 1_700_000_020, "suspended_at": 1_700_000_900,
+        "cancelled_at": null, "removed_at": null, "enforcement": "enforced",
+        "over_quota": false, "pod_bytes": null, "measured_at": null,
+        "measurement_ms": null, "purge_not_before": null, "archive": null,
+        "workspace": {"slot": "slot\u{1b}[2J\u{202e}0", "state": "assigned", "usable_bytes": null},
+    });
+    node.force(
+        &format!("{MEMBERS}/{}", did.to_hex()),
+        200,
+        &shown.to_string(),
+    );
+    both(
+        &fx,
+        &node,
+        "member-show-hostile",
+        &["member", "show", &did.to_string()],
+    );
 }
 
 #[test]

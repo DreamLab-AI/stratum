@@ -320,7 +320,7 @@ impl Session {
 
 /// The revision an unconfigured node reports: none committed, so its text
 /// is the seed configuration.
-const SEED_REVISION: u64 = 0;
+pub(crate) const SEED_REVISION: u64 = 0;
 
 /// Derives the initial configuration locally: the seed text of
 /// `stratum-node-config` with `changes` applied, in the preview wire shape

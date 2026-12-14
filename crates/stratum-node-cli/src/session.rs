@@ -831,7 +831,7 @@ pub(crate) fn invalid_preview(preview: &PreviewResponse) -> CliError {
 }
 
 /// Formats one validation error as `path: message`.
-fn validation_line(error: &crate::wire::ValidationEntry) -> String {
+pub(crate) fn validation_line(error: &crate::wire::ValidationEntry) -> String {
     match &error.path {
         Some(path) => sanitize(&format!("{path}: {}", error.message)),
         None => sanitize(&error.message),

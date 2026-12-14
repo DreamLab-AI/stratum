@@ -16,7 +16,7 @@ use crate::questions::{
 use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
 use crate::views::peer_list_lines;
 
-const PEERS: &str = "/api/v1/federation/peers";
+pub(crate) const PEERS: &str = "/api/v1/federation/peers";
 const MESSAGES: &str = "/api/v1/federation/messages";
 const RELEASE: &str = "/api/v1/restore/release";
 

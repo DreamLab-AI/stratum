@@ -21,9 +21,9 @@ use crate::wire::{
 };
 
 /// `POST` and `GET` route: invitations.
-const INVITATIONS: &str = "/api/v1/invitations";
+pub(crate) const INVITATIONS: &str = "/api/v1/invitations";
 /// `GET` route: members.
-const MEMBERS: &str = "/api/v1/members";
+pub(crate) const MEMBERS: &str = "/api/v1/members";
 /// `GET` route: the effective configuration, for the default invitation
 /// lifetime.
 const CONFIG: &str = "/api/v1/config";

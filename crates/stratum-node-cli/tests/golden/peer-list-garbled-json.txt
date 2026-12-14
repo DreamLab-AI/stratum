@@ -1,0 +1,5 @@
+exit: 5
+--- stdout ---
+--- stderr ---
+{"error":{"code":"protocol","details":[],"hint":null,"message":"unexpected response from the node: HTTP 200 with a body that is not JSON"},"exit_code":5}
+

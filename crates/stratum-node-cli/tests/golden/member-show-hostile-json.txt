@@ -1,0 +1,28 @@
+exit: 0
+--- stdout ---
+{
+  "activated_at": 1700000020,
+  "archive": null,
+  "cancelled_at": null,
+  "did": "did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+  "enforcement": "enforced",
+  "generation": 2,
+  "measured_at": null,
+  "measurement_ms": null,
+  "over_quota": false,
+  "pod_bytes": null,
+  "provisioned_at": 1700000010,
+  "purge_not_before": null,
+  "removed_at": null,
+  "reserved_at": 1700000000,
+  "state": "suspended",
+  "suspended_at": 1700000900,
+  "suspension": 1,
+  "workspace": {
+    "slot": "slot\u001b[2J<U+202E>0",
+    "state": "assigned",
+    "usable_bytes": null
+  }
+}
+--- stderr ---
+

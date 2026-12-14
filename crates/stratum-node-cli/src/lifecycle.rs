@@ -17,7 +17,8 @@ use crate::error::CliError;
 use crate::exit;
 use crate::output::sanitize;
 use crate::questions::{
-    archive_question, remove_question, remove_waiver_question, resume_question, suspend_question,
+    archive_question, remove_notice_after, remove_notice_before, remove_question,
+    remove_waiver_question, resume_question, suspend_question, WAIVER_NOTICE,
 };
 use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
 
@@ -49,16 +50,6 @@ const MIN_WAIT_READ: Duration = Duration::from_secs(1);
 /// for the gate to drain, then compresses and encrypts the pod, as for a
 /// backup, so this is the backup's allowance.
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-
-/// What `remove` prints about grants other members hold for the key.
-const GRANTS_NOTICE: &str = "other members' ACLs that name this key are not changed: the node \
-     cannot read them. If this key is admitted again, it regains whatever access those ACLs still \
-     give it; members withdraw such grants themselves";
-
-/// What `remove --no-archive` prints about the waiver.
-pub(crate) const WAIVER_NOTICE: &str =
-    "this removes the member WITHOUT an archive of their pod: the waiver \
-     is part of the signed request, and the node records who waived it";
 
 /// Options for [`Session::member_suspend`].
 ///
@@ -446,8 +437,8 @@ impl Session {
         } else {
             remove_waiver_question(&member)
         };
-        if !options.require_archive {
-            self.output().note(WAIVER_NOTICE)?;
+        if let Some(notice) = remove_notice_before(options) {
+            self.output().note(notice)?;
         }
         let sent = self.send_action::<RemoveResponse>(
             &member,
@@ -488,7 +479,7 @@ impl Session {
             "purge_not_before": answer.purge_not_before,
             "archive": answer.archive,
             "archive_waived": answer.archive == RemovalArchive::Waived,
-            "grants_notice": GRANTS_NOTICE,
+            "grants_notice": remove_notice_after(),
         }))?;
         self.output().line(&format!("{member}: removed"))?;
         self.output().line(&archive_line)?;
@@ -497,7 +488,8 @@ impl Session {
              runs `stratumd purge --member {member}`",
             answer.purge_not_before
         ))?;
-        self.output().line(&format!("note: {GRANTS_NOTICE}"))?;
+        self.output()
+            .line(&format!("note: {}", remove_notice_after()))?;
         Ok(exit::OK)
     }
 

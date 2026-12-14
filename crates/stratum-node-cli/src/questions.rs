@@ -3,11 +3,17 @@
 //!
 //! The command line asks these on the terminal and a terminal UI shows the
 //! same words in its own dialogue, so a warning cannot differ between the
-//! two (TU6). Anything that came from the node or the operator's arguments
-//! is passed through [`sanitize`] where it is free text.
+//! two (TU6). A name that came from the node (a backup name, a relay URL) is
+//! passed through [`sanitize`]. The subject of a wipe and the slot of a
+//! reinstatement are the operator's own arguments, checked by the command
+//! before the question is made, and are shown as given.
+//!
+//! The notices an operation prints outside its question are here too, so a
+//! front end that shows the question can show the same warnings.
 
-use stratum_node_core::{DidNostr, FederationDirection};
+use stratum_node_core::{DidNostr, FederationDirection, SlotListResponse};
 
+use crate::lifecycle::RemoveOptions;
 use crate::output::sanitize;
 
 /// `member suspend`.
@@ -105,4 +111,39 @@ pub(crate) fn reinstate_question(slot: &str) -> String {
         "reinstate {slot}? The owner its marker names gets the slot back with its contents as \
          they are"
     )
+}
+
+/// What `remove` prints about grants other members hold for the key, after
+/// the member is removed.
+pub(crate) const GRANTS_NOTICE: &str =
+    "other members' ACLs that name this key are not changed: the node \
+     cannot read them. If this key is admitted again, it regains whatever access those ACLs still \
+     give it; members withdraw such grants themselves";
+
+/// What `remove --no-archive` prints about the waiver, before it sends.
+pub(crate) const WAIVER_NOTICE: &str =
+    "this removes the member WITHOUT an archive of their pod: the waiver \
+     is part of the signed request, and the node records who waived it";
+
+/// The notice `member remove` prints before it sends: the waiver's, when
+/// the archive is waived.
+pub(crate) fn remove_notice_before(options: &RemoveOptions) -> Option<&'static str> {
+    (!options.require_archive).then_some(WAIVER_NOTICE)
+}
+
+/// The notice `member remove` prints after it succeeds.
+pub(crate) fn remove_notice_after() -> &'static str {
+    GRANTS_NOTICE
+}
+
+/// What `member wipe-workspace --quarantined` shows before it asks: what
+/// the node holds about the slot, so the administrator decides after
+/// reading whom the marker names.
+pub(crate) fn quarantine_note(list: &SlotListResponse, slot: &str) -> String {
+    match list.slots.iter().find(|entry| entry.slot == slot) {
+        Some(entry) => crate::workspace::describe_slot(entry),
+        None => {
+            format!("{slot} is not among the slots the node has recorded; the node will refuse")
+        }
+    }
 }

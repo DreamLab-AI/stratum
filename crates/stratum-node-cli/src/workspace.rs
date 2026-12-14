@@ -19,7 +19,7 @@ use crate::error::CliError;
 use crate::exit;
 use crate::lifecycle::read_member;
 use crate::output::sanitize;
-use crate::questions::{reinstate_question, wipe_question};
+use crate::questions::{quarantine_note, reinstate_question, wipe_question};
 use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
 use crate::views::workspace_slot_lines;
 
@@ -506,12 +506,7 @@ impl Session {
         slot: &str,
     ) -> Result<(), CliError> {
         let (list, _raw) = read_slots(client, key)?;
-        match list.slots.iter().find(|entry| entry.slot == slot) {
-            Some(entry) => self.output().note(&describe_slot(entry)),
-            None => self.output().note(&format!(
-                "{slot} is not among the slots the node has recorded; the node will refuse"
-            )),
-        }
+        self.output().note(&quarantine_note(&list, slot))
     }
 }
 

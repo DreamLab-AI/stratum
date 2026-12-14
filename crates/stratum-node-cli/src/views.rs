@@ -10,28 +10,23 @@
 //! the node answered; encoding the typed value again would reorder keys and
 //! drop members the client does not name.
 //!
-//! The same module holds the question each operation asks before it
-//! changes anything. They are functions of the operation's own data, so a
-//! front end that asks the question shows the words the command prints.
+//! The question each operation asks before it changes anything, and the
+//! notices it prints, are in `questions.rs`.
 
 use serde_json::Value as Json;
 use stratum_node_core::{BackupList, DidNostr, MemberView, PeerList, SlotListResponse};
 
+use crate::admin::{INVITATIONS, MEMBERS};
 use crate::client::Client;
 use crate::error::CliError;
 use crate::exit;
+use crate::federation::PEERS;
 use crate::output::sanitize;
 use crate::session::{Session, READYZ};
 use crate::wire::{CheckpointResponse, InvitationList, MemberList, Readyz};
 
-/// `GET` route: invitations.
-const INVITATIONS: &str = "/api/v1/invitations";
-/// `GET` route: members.
-const MEMBERS: &str = "/api/v1/members";
 /// `GET` route: backups.
 const BACKUPS: &str = "/api/v1/backups";
-/// `GET` route: federation peers.
-const PEERS: &str = "/api/v1/federation/peers";
 /// `GET` route: the audit checkpoint.
 const CHECKPOINT: &str = "/api/v1/audit/checkpoint";
 

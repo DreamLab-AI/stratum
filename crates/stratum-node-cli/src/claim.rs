@@ -23,9 +23,12 @@ use stratum_node_core::{ClaimBody, DidNostr, Sha256Digest, UnixTime};
 
 use crate::client;
 use crate::error::CliError;
+use crate::output::sanitize;
+use crate::session::{preview_lines, validation_line};
 use crate::session::{Session, CLAIM};
-use crate::setup::derive_initial;
+use crate::setup::{derive_initial, SEED_REVISION};
 use crate::url::LoopbackUrl;
+use crate::wire::PreviewResponse;
 
 /// Why [`claim_check`] refused a claim body. Nothing was signed.
 ///
@@ -77,6 +80,12 @@ pub enum ClaimRefusal {
     },
     /// The system clock is before 1970, so expiry cannot be judged.
     ClockUnavailable,
+    /// The body failed a check this client version does not know by name.
+    /// Nothing was signed. The text is `stratum-node-core`'s own.
+    UnrecognisedCheck {
+        /// The reason, as `stratum-node-core` states it.
+        reason: String,
+    },
 }
 
 impl fmt::Display for ClaimRefusal {
@@ -114,6 +123,12 @@ impl fmt::Display for ClaimRefusal {
                  versions; nothing was signed"
             ),
             Self::ClockUnavailable => f.write_str("the system clock is before 1970"),
+            Self::UnrecognisedCheck { reason } => write!(
+                f,
+                "the claim body failed a check this client does not recognise ({}); the host and \
+                 this client may be built on different versions; nothing was signed",
+                sanitize(reason)
+            ),
         }
     }
 }
@@ -128,16 +143,73 @@ impl From<ClaimRefusal> for CliError {
 
 /// A claim body that passed [`claim_check`], with what the operator is
 /// asked to approve.
+///
+/// The fields are private and the only constructors are [`claim_check`] and
+/// [`claim_check_at`], so a value of this type is proof that a body was
+/// checked; [`Session::claim_sign`] takes it and nothing else. Neither
+/// building one nor replacing its body compiles outside this crate:
+///
+/// ```compile_fail
+/// use stratum_node_cli::CheckedClaim;
+/// use stratum_node_core::ClaimBody;
+/// fn replace(mut checked: CheckedClaim, other: ClaimBody) {
+///     checked.body = other;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use stratum_node_cli::CheckedClaim;
+/// use stratum_node_core::ClaimBody;
+/// fn forge(body: ClaimBody) -> CheckedClaim {
+///     CheckedClaim { body, config_text: String::new(), diff: String::new() }
+/// }
+/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CheckedClaim {
-    /// The claim body, exactly as issued. These are the bytes to sign.
-    pub body: ClaimBody,
-    /// The initial configuration text this client derived, whose SHA-256
-    /// the claim binds.
-    pub config_text: String,
-    /// The difference between the seed configuration and `config_text`.
-    pub diff: String,
+    body: ClaimBody,
+    preview: PreviewResponse,
+    trailing_whitespace: bool,
+}
+
+impl CheckedClaim {
+    /// The claim body, exactly as issued. These are the bytes that are signed.
+    pub fn body(&self) -> &ClaimBody {
+        &self.body
+    }
+
+    /// The initial configuration text this client derived, whose SHA-256 the
+    /// claim binds.
+    ///
+    /// This is data derived from what the host's change list said and is not
+    /// sanitised: do not write it to a terminal as it is. Use
+    /// [`display_lines`](Self::display_lines) for that.
+    pub fn config_text(&self) -> &str {
+        &self.preview.text
+    }
+
+    /// The difference between the seed configuration and
+    /// [`config_text`](Self::config_text).
+    ///
+    /// Not sanitised, as for [`config_text`](Self::config_text).
+    pub fn diff(&self) -> &str {
+        &self.preview.diff
+    }
+
+    /// The lines to show the operator before signing: the diff and the
+    /// changes, with escape sequences and bidirectional controls written as
+    /// escapes, exactly as `stratum setup` shows them.
+    pub fn display_lines(&self) -> Vec<String> {
+        preview_lines(&self.preview)
+    }
+
+    /// Whether the claim body text ended in whitespace. The node compares
+    /// the exact bytes it issued, so a trailing newline added by an editor
+    /// makes the signature fail there; a front end should warn, as
+    /// `stratum sign-challenge` does.
+    pub fn trailing_whitespace(&self) -> bool {
+        self.trailing_whitespace
+    }
 }
 
 /// Checks a claim body against the change list it was issued for, with the
@@ -196,7 +268,7 @@ pub fn claim_check(
 /// let text = std::str::from_utf8(body.as_bytes())?;
 /// let now = UnixTime::from_secs(1_700_000_000);
 /// let checked = claim_check_at(text, &node, &operator, &[], now)?;
-/// assert_eq!(checked.body.node(), node);
+/// assert_eq!(checked.body().node(), node);
 /// // Another node than the one the operator expects is refused.
 /// let other = NostrSecretKey::from_hex(&"08".repeat(32))?.public();
 /// assert!(matches!(
@@ -227,27 +299,22 @@ pub fn claim_check_at(
                 expected: *claimant,
                 actual: body.claimant(),
             },
-            _ => ClaimRefusal::NotAClaimBody,
+            other => ClaimRefusal::UnrecognisedCheck {
+                reason: other.to_string(),
+            },
         });
     }
-    if body.base_revision().get() != 0 {
+    if body.base_revision().get() != SEED_REVISION {
         return Err(ClaimRefusal::BaseRevision {
             base_revision: body.base_revision().get(),
         });
     }
     let (derived, _raw) = derive_initial(changes).map_err(|err| ClaimRefusal::InvalidChanges {
-        details: vec![err.to_string()],
+        details: vec![sanitize(&err.to_string())],
     })?;
     if !derived.errors.is_empty() {
         return Err(ClaimRefusal::InvalidChanges {
-            details: derived
-                .errors
-                .iter()
-                .map(|entry| match &entry.path {
-                    Some(path) => format!("{path}: {}", entry.message),
-                    None => entry.message.clone(),
-                })
-                .collect(),
+            details: derived.errors.iter().map(validation_line).collect(),
         });
     }
     let derived_hash = Sha256Digest::of(derived.text.as_bytes());
@@ -259,8 +326,11 @@ pub fn claim_check_at(
     }
     Ok(CheckedClaim {
         body,
-        config_text: derived.text,
-        diff: derived.diff,
+        preview: derived,
+        trailing_whitespace: claim_body
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_whitespace),
     })
 }
 
@@ -269,56 +339,49 @@ impl Session {
     /// header value (a NIP-98 event, usable once, valid for the node's 60
     /// second signature window).
     ///
-    /// The URL is the one given, not this session's: a host that reaches the
-    /// node through its own address names that address, and the signature is
-    /// bound to it. To keep this from being a signer for any route, `url`
-    /// must be a canonical loopback `http://` URL whose path is exactly
-    /// `/api/v1/bootstrap/claim`, and `body` must name this key as its
-    /// claimant. The method is `POST` and the signed body is
-    /// [`ClaimBody::as_bytes`], byte for byte.
-    ///
-    /// This does not check the body against a change list: call
-    /// [`claim_check`] first, and sign only what it returned.
+    /// It takes a [`CheckedClaim`], which only [`claim_check`] and
+    /// [`claim_check_at`] can make, so a body that was not checked against
+    /// the change list cannot be signed. The URL is the one given, not this
+    /// session's: a host that reaches the node through its own address names
+    /// that address, and the signature is bound to it. To keep this from
+    /// being a signer for any route, `url` must be a canonical loopback
+    /// `http://` URL whose path is exactly `/api/v1/bootstrap/claim`, and the
+    /// claim must name this key as its claimant. The method is `POST` and the
+    /// signed body is the claim body's bytes, byte for byte.
     ///
     /// # Errors
     ///
     /// [`CliError::Usage`] for a URL that is not the canonical claim URL,
-    /// [`CliError::Refused`] when the body names another claimant, and key
+    /// [`CliError::Refused`] when the claim names another claimant, and key
     /// and clock errors.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// use stratum_node_cli::{Output, OutputFormat, Session};
-    /// use stratum_node_core::{
-    ///     ChallengeId, ClaimBody, ClaimFields, NostrSecretKey, Revision, Sha256Digest, UnixTime,
-    /// };
+    /// use stratum_node_cli::{claim_check, load_key_file, Output, OutputFormat, Session};
+    /// use stratum_node_core::NostrSecretKey;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let key_file = std::path::Path::new("operator.nsec");
     /// let session = Session::new(
     ///     "http://127.0.0.1:7460".parse()?,
-    ///     Some("operator.nsec".into()),
+    ///     Some(key_file.into()),
     ///     Output::new(OutputFormat::Human),
     /// );
-    /// // In practice the body is the one `claim_check` returned.
+    /// let operator = load_key_file(key_file)?.public();
     /// let node = NostrSecretKey::from_hex(&"06".repeat(32))?.public();
-    /// let operator = stratum_node_cli::load_key_file(std::path::Path::new("operator.nsec"))?.public();
-    /// let body = ClaimBody::new(ClaimFields {
-    ///     nonce: ChallengeId::from_bytes([9; 16]),
-    ///     node,
-    ///     claimant: operator,
-    ///     expires_at: UnixTime::from_secs(1_700_000_300),
-    ///     base_revision: Revision::new(0),
-    ///     config_sha256: Sha256Digest::of(b"seed"),
-    /// });
+    /// // The claim body the host issued, and the change list it was issued for.
+    /// let issued = std::fs::read_to_string("claim-body.json")?;
+    /// let checked = claim_check(&issued, &node, &operator, &[])?;
     /// // Signs the host's own forward, not the session's URL.
     /// let authorization =
-    ///     session.claim_sign("http://127.0.0.1:7460/api/v1/bootstrap/claim", &body)?;
+    ///     session.claim_sign("http://127.0.0.1:7460/api/v1/bootstrap/claim", &checked)?;
     /// # let _ = authorization;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn claim_sign(&self, url: &str, body: &ClaimBody) -> Result<String, CliError> {
+    pub fn claim_sign(&self, url: &str, claim: &CheckedClaim) -> Result<String, CliError> {
+        let body = claim.body();
         let not_claim_url = || {
             CliError::Usage(format!(
                 "claim_sign signs only the claim route: the url must be a canonical loopback \
@@ -400,16 +463,16 @@ mod tests {
         let changes = change("node.name", "ward-9");
         let body = body_for(&changes, |_| {});
         let checked = check(&body, &changes).expect("accepted");
-        assert_eq!(checked.body.as_bytes(), body.as_bytes());
+        assert_eq!(checked.body().as_bytes(), body.as_bytes());
         assert!(
-            checked.config_text.contains("ward-9"),
+            checked.config_text().contains("ward-9"),
             "{}",
-            checked.config_text
+            checked.config_text()
         );
-        assert!(checked.diff.contains("ward-9"), "{}", checked.diff);
+        assert!(checked.diff().contains("ward-9"), "{}", checked.diff());
         assert_eq!(
-            checked.body.config_sha256(),
-            Sha256Digest::of(checked.config_text.as_bytes())
+            checked.body().config_sha256(),
+            Sha256Digest::of(checked.config_text().as_bytes())
         );
     }
 
@@ -531,6 +594,19 @@ mod tests {
         body_for(&[], |f| f.claimant = claimant)
     }
 
+    /// A checked claim whose claimant is `claimant`, checked as that claimant.
+    fn checked_for(claimant: DidNostr) -> CheckedClaim {
+        let body = body_naming(claimant);
+        claim_check_at(
+            text(&body),
+            &node(),
+            &claimant,
+            &[],
+            UnixTime::from_secs(NOW),
+        )
+        .expect("accepted")
+    }
+
     fn verifies(authorization: &str, url: &str, body: &ClaimBody) -> bool {
         verify_request(
             authorization,
@@ -545,10 +621,11 @@ mod tests {
     fn claim_sign_signs_exactly_the_url_it_is_given() {
         let dir = tempfile::tempdir().expect("dir");
         let (session, key) = session(&dir);
-        let body = body_naming(key.public());
+        let checked = checked_for(key.public());
+        let body = checked.body().clone();
         // A port other than the session's own: the forward the host named.
         let url = "http://127.0.0.1:7460/api/v1/bootstrap/claim";
-        let authorization = session.claim_sign(url, &body).expect("signed");
+        let authorization = session.claim_sign(url, &checked).expect("signed");
         assert!(
             verifies(&authorization, url, &body),
             "verifies for the given url"
@@ -561,10 +638,9 @@ mod tests {
             ),
             "not for the session's own url"
         );
-        let other = body_naming(key.public());
         let other = ClaimBody::new(ClaimFields {
             nonce: ChallengeId::from_bytes([1; 16]),
-            ..*other.fields()
+            ..*body.fields()
         });
         assert!(
             !verifies(&authorization, url, &other),
@@ -576,7 +652,7 @@ mod tests {
     fn claim_sign_refuses_other_routes_and_other_claimants() {
         let dir = tempfile::tempdir().expect("dir");
         let (session, key) = session(&dir);
-        let body = body_naming(key.public());
+        let checked = checked_for(key.public());
         for url in [
             "http://127.0.0.1:7460",
             "http://127.0.0.1:7460/api/v1/config/apply",
@@ -586,7 +662,7 @@ mod tests {
             "http://192.0.2.7:7460/api/v1/bootstrap/claim",
         ] {
             assert!(
-                matches!(session.claim_sign(url, &body), Err(CliError::Usage(_))),
+                matches!(session.claim_sign(url, &checked), Err(CliError::Usage(_))),
                 "{url}"
             );
         }
@@ -596,9 +672,58 @@ mod tests {
         assert!(matches!(
             session.claim_sign(
                 "http://127.0.0.1:7460/api/v1/bootstrap/claim",
-                &body_naming(stranger)
+                &checked_for(stranger)
             ),
             Err(CliError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn host_text_in_a_refusal_or_a_display_is_written_as_escapes() {
+        // Two changes for one path make the config crate's duplicate-path
+        // message, which prints the path as it is.
+        let hostile = "node.name\u{1b}[2J\u{202e}";
+        let changes = [Change::new(hostile, "a"), Change::new(hostile, "b")];
+        let refusal = check(&body_for(&[], |_| {}), &changes).expect_err("refused");
+        let shown = refusal.to_string();
+        assert!(
+            matches!(refusal, ClaimRefusal::InvalidChanges { .. }),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+            "{shown:?}"
+        );
+        // The config crate refuses control characters in a value, so the
+        // display path is exercised with a bidirectional override, which
+        // `sanitize` escapes and the getter keeps raw.
+        let changes = change("node.name", "ward\u{202e}9");
+        let checked = check(&body_for(&changes, |_| {}), &changes).expect("accepted");
+        assert!(checked.diff().contains('\u{202e}'), "{}", checked.diff());
+        for line in checked.display_lines() {
+            assert!(!line.contains('\u{202e}'), "{line:?}");
+        }
+        assert!(checked
+            .display_lines()
+            .iter()
+            .any(|l| l.contains("\\u{202e}")));
+    }
+
+    #[test]
+    fn trailing_whitespace_in_the_body_text_is_reported() {
+        let body = body_for(&[], |_| {});
+        let clean = check(&body, &[]).expect("accepted");
+        assert!(!clean.trailing_whitespace());
+        let padded = format!("{}\n", text(&body));
+        let checked = claim_check_at(
+            &padded,
+            &node(),
+            &operator_key().public(),
+            &[],
+            UnixTime::from_secs(NOW),
+        )
+        .expect("accepted");
+        assert!(checked.trailing_whitespace());
+        assert_eq!(checked.body().as_bytes(), padded.as_bytes());
     }
 }
