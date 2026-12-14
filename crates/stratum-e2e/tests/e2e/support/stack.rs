@@ -248,6 +248,18 @@ impl Tenant {
         target: &str,
         body: Option<(&[u8], &str)>,
     ) -> Vec<u8> {
+        self.signed_request_with(method, target, body, &[])
+    }
+
+    /// As [`Tenant::signed_request`], with `extra` request fields added
+    /// (a precondition, for instance).
+    pub(crate) fn signed_request_with(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<(&[u8], &str)>,
+        extra: &[(&str, &str)],
+    ) -> Vec<u8> {
         let url = format!("{ORIGIN}{target}");
         let nonce = random_hex16();
         let authorization = http::sign_with_tags(
@@ -262,6 +274,7 @@ impl Tenant {
         if let Some((_, content_type)) = body {
             headers.push(("Content-Type", content_type));
         }
+        headers.extend_from_slice(extra);
         http::request(
             method,
             target,
@@ -1040,6 +1053,23 @@ impl Stack {
     ) -> Response {
         http::through_start_hold(|| {
             http::exchange(self.gate(), &tenant.signed_request(method, target, body))
+        })
+    }
+
+    /// As [`Stack::signed_as`], with `extra` request fields added.
+    pub(crate) fn signed_as_with(
+        &self,
+        tenant: &Tenant,
+        method: &str,
+        target: &str,
+        body: Option<(&[u8], &str)>,
+        extra: &[(&str, &str)],
+    ) -> Response {
+        http::through_start_hold(|| {
+            http::exchange(
+                self.gate(),
+                &tenant.signed_request_with(method, target, body, extra),
+            )
         })
     }
 
