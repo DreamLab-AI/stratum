@@ -1,5 +1,7 @@
 # Running Stratum in containers
 
+See also the optional [private GPU sandbox and Loom model routes](gcpu/README.md) for a GPU host.
+
 Two Compose projects on two Docker daemons:
 
 - **The node project** (`deploy/compose.yml`, on the node's daemon): five long-running services (`node`, `signer`, `gate`, `pod`, `proxy`) and four profile-gated one-off services (`restore`, `purge`, `signer-recipients`, `keymove`).

@@ -1,0 +1,18 @@
+# Route fragment for the HP. Grant both routes to the intended members.
+[[route]]
+name = "house"
+base_url = "http://127.0.0.1:8085/v1"
+api = "openai"
+locality = "local"
+data_class = "internal"
+models = [{ name = "default", upstream = "qwen4-35b-a3b-uncensored-q8e6" }]
+max_output_tokens = 32768
+
+[[route]]
+name = "loom"
+base_url = "http://127.0.0.1:8084/v1"
+api = "openai"
+locality = "local"
+data_class = "internal"
+models = [{ name = "loom", upstream = "qwen4-35b-a3b-uncensored-q8e6" }]
+max_output_tokens = 32768
