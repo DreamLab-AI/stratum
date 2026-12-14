@@ -106,6 +106,25 @@ pub(crate) fn scan_with(
     Ok(found)
 }
 
+/// Lists the names in `dir`.
+fn list(dir: &Path) -> Result<Vec<std::ffi::OsString>, std::io::Error> {
+    #[cfg(test)]
+    if FAIL_LISTING.with(|failing| failing.borrow().iter().any(|path| path == dir)) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    fs::read_dir(dir)
+        .and_then(|entries| entries.map(|entry| entry.map(|e| e.file_name())).collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Folders whose listing fails with "permission denied" on this thread:
+    /// the same as an unreadable folder, whoever runs the tests (root reads
+    /// through a mode of 000).
+    pub(crate) static FAIL_LISTING: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn walk(
     dir: &Path,
     prefix: &str,
@@ -113,8 +132,7 @@ fn walk(
     stat: Stat<'_>,
     found: &mut Scan,
 ) -> Result<(), std::io::Error> {
-    let listing: Result<Vec<_>, std::io::Error> = fs::read_dir(dir)
-        .and_then(|entries| entries.map(|entry| entry.map(|e| e.file_name())).collect());
+    let listing = list(dir);
     let mut names = match listing {
         Ok(names) => names,
         // The folder itself must be readable; a subfolder that is not is
@@ -297,18 +315,17 @@ mod tests {
     }
 
     /// VS33: a folder that cannot be read, and a file that vanishes between
-    /// the listing and the look, are skipped; the walk goes on.
+    /// the listing and the look, are skipped; the walk goes on. The listing
+    /// failure is injected, so the test means the same to root as to anyone.
     #[test]
     fn vs33_an_unreadable_folder_or_a_vanished_file_is_skipped_not_fatal() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("dir");
         let p = dir.path();
         fs::write(p.join("ok.md"), b"ok").expect("ok");
         fs::write(p.join("gone.md"), b"gone").expect("gone");
         fs::create_dir(p.join("locked")).expect("locked");
         fs::write(p.join("locked/inside.md"), b"in").expect("inside");
-        fs::set_permissions(p.join("locked"), fs::Permissions::from_mode(0o000)).expect("chmod");
-        let readable = fs::read_dir(p.join("locked")).is_ok();
+        FAIL_LISTING.with(|failing| failing.borrow_mut().push(p.join("locked")));
         let found = scan_with(p, Config::Left, &|path| {
             if path.ends_with("gone.md") {
                 Err(std::io::Error::from(std::io::ErrorKind::NotFound))
@@ -316,7 +333,7 @@ mod tests {
                 fs::symlink_metadata(path)
             }
         });
-        fs::set_permissions(p.join("locked"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        FAIL_LISTING.with(|failing| failing.borrow_mut().clear());
         let found = found.expect("the walk does not abort");
         let files: Vec<_> = found.files.keys().map(String::as_str).collect();
         let skipped: BTreeMap<_, _> = found
@@ -325,16 +342,14 @@ mod tests {
             .map(|s| (s.path.as_str(), s.reason.as_str()))
             .collect();
         assert!(skipped["gone.md"].contains("vanished"), "{skipped:?}");
-        if readable {
-            // Running as a user the mode does not bind (root): only the
-            // vanished file can be checked.
-            assert_eq!(files, ["locked/inside.md", "ok.md"]);
-        } else {
-            assert_eq!(files, ["ok.md"]);
-            assert!(skipped["locked"].contains("cannot be read"), "{skipped:?}");
-        }
+        assert_eq!(files, ["ok.md"]);
+        assert!(skipped["locked"].contains("cannot be read"), "{skipped:?}");
         // The folder named by the caller must still be readable.
         assert!(scan(&p.join("missing"), Config::Left).is_err());
+        FAIL_LISTING.with(|failing| failing.borrow_mut().push(p.to_path_buf()));
+        let top = scan(p, Config::Left);
+        FAIL_LISTING.with(|failing| failing.borrow_mut().clear());
+        assert!(top.is_err(), "the folder itself is not skipped");
     }
 
     /// VS18 and VS19: the state folder, editor folders, odd names, case

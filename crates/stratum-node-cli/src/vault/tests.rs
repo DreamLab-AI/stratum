@@ -8,7 +8,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use super::manifest::{len_u64, Config, Entry, Manifest, MAX_MANIFEST_BYTES};
-use super::remote::{vault_root, BlobPut, Fetched, ManifestCondition, Pod, WriteFailure};
+use super::remote::{vault_root, BlobPut, Fetched, Head, ManifestCondition, Pod, WriteFailure};
 use super::scan::sha256_hex;
 use super::state::State;
 use super::{Engine, Report};
@@ -18,6 +18,7 @@ use crate::error::CliError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Op {
     GetManifest,
+    HeadManifest,
     PutManifest(String),
     PutBlob(String),
     HasBlob(String),
@@ -38,6 +39,9 @@ type Hook = Box<dyn FnMut(&MemPod, &Op)>;
 
 /// Runs between a delete's `HEAD` and its conditional `DELETE`.
 type AfterHead = Box<dyn FnMut(&MemPod, &str)>;
+
+/// Runs when a manifest write arrives, before the pod looks at it.
+type BeforePut = Box<dyn FnMut(&MemPod)>;
 
 /// How the next manifest write goes wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +82,10 @@ struct MemPod {
     reset_over: Cell<Option<usize>>,
     /// Runs after a delete's `HEAD`, before its `DELETE`.
     after_head: RefCell<Option<AfterHead>>,
+    /// Runs when a manifest write arrives.
+    before_put: RefCell<Option<BeforePut>>,
+    /// A read of the manifest (`GET` or `HEAD`) answers no entity tag.
+    omit_get_etag: Cell<bool>,
 }
 
 impl MemPod {
@@ -161,8 +169,15 @@ impl Pod for MemPod {
             .as_ref()
             .map(|(bytes, v)| Fetched {
                 bytes: bytes.clone(),
-                etag: Some(Self::etag(*v)),
+                etag: (!self.omit_get_etag.get()).then(|| Self::etag(*v)),
             }))
+    }
+
+    fn head_manifest(&self) -> Result<Option<Head>, CliError> {
+        self.begin(Op::HeadManifest)?;
+        Ok(self.store.borrow().manifest.as_ref().map(|(_, v)| Head {
+            etag: (!self.omit_get_etag.get()).then(|| Self::etag(*v)),
+        }))
     }
 
     fn put_manifest(
@@ -177,6 +192,16 @@ impl Pod for MemPod {
         let op = Op::PutManifest(label);
         if let Err(err) = self.begin(op) {
             return Err(err.into());
+        }
+        // Every manifest a client sends must pass the reader's own check.
+        if let Err(err) = Manifest::parse(bytes, "main") {
+            return Err(WriteFailure::Failed(CliError::Local(format!(
+                "the client sent a manifest a reader refuses: {err}"
+            ))));
+        }
+        let before = self.before_put.borrow_mut().take();
+        if let Some(mut before) = before {
+            before(self);
         }
         let fault = self.fault.take();
         if fault == Some(Fault::ErrorBeforeApply) {
@@ -238,16 +263,32 @@ impl Pod for MemPod {
         Ok(self.store.borrow().blobs.get(sha256).cloned())
     }
 
-    fn delete_blob(&self, sha256: &str) -> Result<(), CliError> {
+    fn delete_blob(
+        &self,
+        sha256: &str,
+        still_free: &mut dyn FnMut() -> Result<bool, CliError>,
+    ) -> Result<bool, CliError> {
         self.begin(Op::DeleteBlob(sha256.to_owned()))?;
         // HEAD: the blob's tag, or nothing to delete.
         let tag = {
             let store = self.store.borrow();
             if !store.blobs.contains_key(sha256) {
-                return Ok(());
+                return Ok(true);
             }
             store.blob_gen.get(sha256).copied().unwrap_or(0)
         };
+        if !still_free()? {
+            // The `DELETE` was never sent: the log holds only what was.
+            let mut store = self.store.borrow_mut();
+            if let Some(at) = store
+                .log
+                .iter()
+                .rposition(|op| *op == Op::DeleteBlob(sha256.to_owned()))
+            {
+                store.log.remove(at);
+            }
+            return Ok(false);
+        }
         let hook = self.after_head.borrow_mut().take();
         if let Some(mut hook) = hook {
             hook(self, sha256);
@@ -263,7 +304,7 @@ impl Pod for MemPod {
             store.blobs.remove(sha256);
             store.blob_gen.remove(sha256);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -388,7 +429,7 @@ fn vs2_pod_names_are_inside_the_pod_alphabet() {
             Op::PutBlob(sha) | Op::HasBlob(sha) | Op::GetBlob(sha) | Op::DeleteBlob(sha) => {
                 format!("blobs/{sha}")
             }
-            Op::GetManifest | Op::PutManifest(_) => "manifest.json".to_owned(),
+            Op::GetManifest | Op::HeadManifest | Op::PutManifest(_) => "manifest.json".to_owned(),
         };
         let path = root.join(&name).expect("the pod accepts the name");
         assert!(!path.is_acl(), "{name}");
@@ -1436,24 +1477,21 @@ fn vs29_a_folder_replaced_by_a_link_deletes_nothing_anywhere() {
     assert_eq!(read(b.path(), "note.md"), b"note edited");
 }
 
-/// VS29: the same for a folder the scan cannot read.
+/// VS29: the same for a folder the scan cannot read (the listing failure is
+/// injected, so the test means the same to root as to anyone).
 #[test]
 fn vs29_an_unreadable_folder_deletes_nothing_anywhere() {
-    use std::os::unix::fs::PermissionsExt as _;
     let (pod, a) = (MemPod::default(), dir());
     write(a.path(), "Attachments/x.png", b"picture");
     write(a.path(), "note.md", b"note");
     push(&pod, a.path()).expect("r1");
-    let folder = a.path().join("Attachments");
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).expect("chmod");
-    let unreadable = fs::read_dir(&folder).is_err();
     write(a.path(), "note.md", b"note edited");
+    super::scan::FAIL_LISTING
+        .with(|failing| failing.borrow_mut().push(a.path().join("Attachments")));
     let result = push(&pod, a.path());
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("chmod");
+    super::scan::FAIL_LISTING.with(|failing| failing.borrow_mut().clear());
     let report = result.expect("a folder that cannot be read does not stop the push");
-    if unreadable {
-        assert!(report.skipped.iter().any(|s| s.path == "Attachments"));
-    }
+    assert!(report.skipped.iter().any(|s| s.path == "Attachments"));
     let manifest = pod.manifest().expect("m");
     assert!(manifest.files.iter().any(|e| e.path == "Attachments/x.png"));
     assert!(pod.store.borrow().blobs.contains_key(&sha(b"picture")));
@@ -1546,14 +1584,33 @@ fn vs22d_the_read_back_tells_another_device_from_a_write_that_never_arrived() {
     assert_eq!(pod.manifest().expect("m").revision, 1);
     push(&pod, a.path()).expect("a later push works");
     assert_eq!(pod.manifest().expect("m").revision, 2);
-    // Now another device pushes first and A's write is lost to an error.
-    pull(&pod, b.path()).expect("B pulls r2");
-    write(b.path(), "b.md", b"theirs");
-    push(&pod, b.path()).expect("B pushes r3");
-    write(a.path(), "a.md", b"v3");
+}
+
+/// VS22: another device pushes between this push's read and its write, and
+/// the write is then lost to an error: the read-back finds a different
+/// manifest, which is a precondition failure (exit 31), not the bare error.
+/// The early check does not catch it: A's view of the pod was current.
+#[test]
+fn vs22d_another_devices_manifest_found_by_the_read_back_is_exit_31() {
+    let (pod, a) = (MemPod::default(), dir());
+    write(a.path(), "a.md", b"v1");
+    push(&pod, a.path()).expect("r1");
+    write(a.path(), "a.md", b"v2");
+    // As A's manifest write arrives, another device's push has just landed.
+    *pod.before_put.borrow_mut() = Some(Box::new(|pod| {
+        pod.readd_blob(&sha(b"theirs"), b"theirs");
+        other_device_names(pod, 2, &[("b.md", b"theirs")]);
+    }));
     pod.fault.set(Some(Fault::ErrorBeforeApply));
     let err = push(&pod, a.path()).expect_err("behind");
     assert_eq!(err.exit_code(), crate::exit::PRECONDITION_FAILED, "{err}");
+    assert!(
+        err.to_string().contains("different manifest"),
+        "the read-back branch spoke: {err}"
+    );
+    // Nothing of A's was claimed, and the other device's manifest stands.
+    assert_eq!(state(a.path()).revision, 1);
+    assert_eq!(pod.manifest().expect("m").files[0].path, "b.md");
 }
 
 /// A manifest write answered with no entity tag is read back for it.
@@ -1604,10 +1661,11 @@ fn vs24b_the_manifest_is_read_again_before_each_delete() {
     let count = std::rc::Rc::clone(&reads);
     let name = second_bytes;
     *pod.hook.borrow_mut() = Some(Box::new(move |pod, op| {
-        if *op == Op::GetManifest {
+        if *op == Op::HeadManifest {
             count.set(count.get() + 1);
-            // Read 1 is the list; reads 2, 3 and 4 come before each delete.
-            if count.get() == 3 {
+            // One HEAD comes before each delete; the second blob's is
+            // answered with a manifest that names it.
+            if count.get() == 2 {
                 other_device_names(pod, 3, &[("again.md", &name)]);
             }
         }
@@ -1666,7 +1724,7 @@ fn vs31_a_second_mutating_command_is_refused_and_status_is_not() {
         .lock()
         .expect("the first command's lock");
     let err = engine(&pod, d.path()).lock().expect_err("the second");
-    assert_eq!(err.exit_code(), crate::exit::REFUSED, "{err}");
+    assert_eq!(err.exit_code(), crate::exit::VAULT_BUSY, "{err}");
     assert!(
         err.to_string().contains("another vault command is running"),
         "{err}"
@@ -1887,4 +1945,347 @@ fn vs17_a_reset_while_sending_an_over_limit_blob_names_the_limit_and_size() {
         .map(|s| s.reason.clone())
         .expect("medium is skipped");
     assert!(!reason.contains("probably"), "{reason}");
+}
+
+// -------------------------------- second review (B1, C1, S1 to S7)
+
+/// B1: the editor folder follows the folder's own setting, made when it was
+/// first synced, in every command: a later run without the flag still syncs
+/// it (edits, deletions, repair), and a push keeps its bases.
+#[test]
+fn b1_the_editor_folder_follows_the_state_not_the_flag() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), ".obsidian/app.json", b"{\"v\":1}");
+    write(d.path(), ".obsidian/extra.json", b"{\"x\":1}");
+    write(d.path(), "n.md", b"note");
+    let mut first = Report::default();
+    engine_with(&pod, d.path(), Config::Synced)
+        .push(&mut first)
+        .expect("r1 with the flag");
+    // From here on, no flag.
+    write(d.path(), "n.md", b"note edited");
+    push(&pod, d.path()).expect("r2");
+    assert!(
+        state(d.path()).files.contains_key(".obsidian/app.json"),
+        "a push keeps the bases of the editor folder: {:?}",
+        state(d.path()).files.keys().collect::<Vec<_>>()
+    );
+    // An edit and a deletion in the folder, with no flag.
+    write(d.path(), ".obsidian/app.json", b"{\"v\":2}");
+    fs::remove_file(d.path().join(".obsidian/extra.json")).expect("rm");
+    let report = sync(&pod, d.path()).expect("r3");
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    assert!(!report.needs_attention(), "{report:?}");
+    let kept: Vec<_> = pod
+        .manifest()
+        .expect("m")
+        .files
+        .iter()
+        .map(|e| (e.path.clone(), e.sha256.clone()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (".obsidian/app.json".to_owned(), sha(b"{\"v\":2}")),
+            ("n.md".to_owned(), sha(b"note edited")),
+        ],
+        "the edit went and the deletion propagated"
+    );
+    assert!(tree_with_config(d.path())
+        .keys()
+        .all(|p| !p.contains("conflict")));
+    // `repair` covers the editor folder's blobs too.
+    pod.store.borrow_mut().blobs.remove(&sha(b"{\"v\":2}"));
+    let report = repair(&pod, d.path()).expect("repair");
+    assert_eq!(report.repaired, [sha(b"{\"v\":2}")], "{report:?}");
+}
+
+/// Every file of the folder, the editor folder included.
+fn tree_with_config(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    super::scan::scan(dir, Config::Synced)
+        .expect("scan")
+        .files
+        .keys()
+        .map(|p| (p.clone(), read(dir, p)))
+        .collect()
+}
+
+/// C1 (a): a file beside a folder that differs only by case, on a
+/// case-sensitive disk, is reported and left out; the manifest still parses
+/// and a second device can pull the vault.
+#[test]
+fn c1_a_file_beside_a_folder_of_the_same_name_is_not_published() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    write(a.path(), "A/x.md", b"inside");
+    write(a.path(), "a", b"a file");
+    write(a.path(), "other.md", b"other");
+    let report = push(&pod, a.path()).expect("push");
+    assert!(report.needs_attention(), "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.path == "a" && s.reason.contains("folder")),
+        "{report:?}"
+    );
+    let paths: Vec<_> = pod
+        .manifest()
+        .expect("m")
+        .files
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(paths, ["A/x.md", "other.md"]);
+    pull(&pod, b.path()).expect("a second device can still pull");
+    assert_eq!(read(b.path(), "A/x.md"), b"inside");
+}
+
+/// C1 (b): a second device creates a name that differs only by case from one
+/// already in the pod; its push leaves the new name out instead of
+/// publishing a manifest every device then refuses.
+#[test]
+fn c1_a_name_that_differs_only_by_case_from_the_pods_is_not_published() {
+    let (pod, a, b, c) = (MemPod::default(), dir(), dir(), dir());
+    write(a.path(), "note.md", b"first");
+    push(&pod, a.path()).expect("A pushes r1");
+    // B, offline, made `Note.md`; then it syncs.
+    write(b.path(), "Note.md", b"second");
+    let report = sync(&pod, b.path()).expect("B syncs");
+    assert!(report.needs_attention(), "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.path == "Note.md" && s.reason.contains("only by case")),
+        "{report:?}"
+    );
+    let paths: Vec<_> = pod
+        .manifest()
+        .expect("m")
+        .files
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(paths, ["note.md"]);
+    // Nobody is wedged: a third device pulls, and A pushes again.
+    pull(&pod, c.path()).expect("C pulls");
+    write(a.path(), "note.md", b"first edited");
+    push(&pod, a.path()).expect("A pushes r2");
+    // B keeps its file, and every later sync keeps reporting it.
+    assert_eq!(read(b.path(), "Note.md"), b"second");
+}
+
+/// A push whose only changes all clash says so, and names the revision that
+/// is still current (exit 69, nothing published).
+#[test]
+fn c1_a_push_of_only_clashing_names_publishes_nothing() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    write(a.path(), "note.md", b"first");
+    push(&pod, a.path()).expect("r1");
+    pull(&pod, b.path()).expect("B pulls");
+    write(b.path(), "NOTE.md", b"second");
+    pod.clear_log();
+    let report = push(&pod, b.path()).expect("the push ends");
+    assert!(report.needs_attention() && !report.up_to_date, "{report:?}");
+    assert_eq!(report.revision, 1);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("nothing was published")),
+        "{report:?}"
+    );
+    assert!(pod.writes().is_empty(), "{:?}", pod.writes());
+}
+
+/// S1: the manifest's body is read once for the list; each delete then
+/// compares only its tag (a HEAD), after the blob's own HEAD, and the body is
+/// read again only when the tag has changed.
+#[test]
+fn s1_a_delete_compares_the_manifest_tag_and_does_not_read_the_body() {
+    let (pod, a) = (MemPod::default(), dir());
+    for (name, bytes) in [("a.md", "a1"), ("b.md", "b1"), ("c.md", "c1")] {
+        write(a.path(), name, bytes.as_bytes());
+    }
+    push(&pod, a.path()).expect("r1");
+    for (name, bytes) in [("a.md", "a2"), ("b.md", "b2"), ("c.md", "c2")] {
+        write(a.path(), name, bytes.as_bytes());
+    }
+    // The first delete is cut, so the next run does all three.
+    *pod.hook.borrow_mut() = Some(Box::new(|pod, op| {
+        if matches!(op, Op::DeleteBlob(_)) {
+            pod.budget.set(Some(0));
+        }
+    }));
+    push(&pod, a.path()).expect_err("cut");
+    *pod.hook.borrow_mut() = None;
+    pod.budget.set(None);
+    pod.clear_log();
+    let report = push(&pod, a.path()).expect("the run that finishes the deletes");
+    assert_eq!(report.deleted_blobs, 3, "{report:?}");
+    let log = pod.store.borrow().log.clone();
+    let gets = log.iter().filter(|op| **op == Op::GetManifest).count();
+    let heads = log.iter().filter(|op| **op == Op::HeadManifest).count();
+    assert_eq!(heads, 3, "one tag check per delete: {log:?}");
+    assert!(
+        gets <= 3,
+        "the body is read for the pull and the list only: {log:?}"
+    );
+    // Each manifest HEAD follows the blob's HEAD and precedes the next.
+    let sequence: Vec<&Op> = log
+        .iter()
+        .filter(|op| matches!(op, Op::DeleteBlob(_) | Op::HeadManifest))
+        .collect();
+    for pair in sequence.chunks(2) {
+        assert!(
+            matches!(pair, [Op::DeleteBlob(_), Op::HeadManifest]),
+            "{sequence:?}"
+        );
+    }
+}
+
+/// S1: a manifest that changes while the blob's own HEAD is being answered
+/// is seen: the check comes after that HEAD, just before the DELETE.
+#[test]
+fn s1_a_manifest_that_changes_during_the_blobs_head_spares_the_blob() {
+    let (pod, a) = (MemPod::default(), dir());
+    write(a.path(), "a.md", b"v1");
+    push(&pod, a.path()).expect("r1");
+    write(a.path(), "a.md", b"v2");
+    // The delete is cut once, so it is the next run's.
+    *pod.hook.borrow_mut() = Some(Box::new(|pod, op| {
+        if matches!(op, Op::DeleteBlob(_)) {
+            pod.budget.set(Some(0));
+        }
+    }));
+    push(&pod, a.path()).expect_err("cut");
+    *pod.hook.borrow_mut() = None;
+    pod.budget.set(None);
+    assert!(state(a.path()).pending_deletes.contains(&sha(b"v1")));
+    // Another device names the blob just as its HEAD is answered.
+    *pod.hook.borrow_mut() = Some(Box::new(|pod, op| {
+        if matches!(op, Op::DeleteBlob(_)) {
+            other_device_names(pod, 3, &[("again.md", b"v1")]);
+        }
+    }));
+    let _ = push(&pod, a.path());
+    *pod.hook.borrow_mut() = None;
+    assert!(
+        pod.store.borrow().blobs.contains_key(&sha(b"v1")),
+        "the blob a new manifest names is not deleted"
+    );
+}
+
+/// S4: a pull flushes the folders it wrote into, and each one above them,
+/// BEFORE the state that says they were written.
+#[test]
+fn s4_a_pull_flushes_the_folders_before_it_saves_the_state() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    write(a.path(), "deep/er/x.md", b"x");
+    write(a.path(), "top.md", b"top");
+    push(&pod, a.path()).expect("r1");
+    super::state::FLUSHED.with(|seen| seen.borrow_mut().clear());
+    pull(&pod, b.path()).expect("B pulls");
+    let seen = super::state::FLUSHED.with(|seen| seen.borrow().clone());
+    let at = |dir: &Path| seen.iter().position(|p| p == dir);
+    let state_dir = b.path().join(".stratum-vault");
+    let nested = at(&b.path().join("deep/er")).expect("the deepest folder is flushed");
+    let parent = at(&b.path().join("deep")).expect("and its parent");
+    let root = at(b.path()).expect("and the root");
+    let saved = seen
+        .iter()
+        .rposition(|p| *p == state_dir)
+        .expect("the state's folder is flushed after its rename");
+    assert!(
+        nested < saved && parent < saved && root < saved,
+        "folders first, state last: {seen:?}"
+    );
+}
+
+/// S6: a pod that answers the manifest with no entity tag is refused by a
+/// pull, and a push whose write landed but whose read-back has no tag does not
+/// claim a revision it cannot condition on.
+#[test]
+fn s6_a_manifest_without_an_entity_tag_is_not_trusted() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    write(a.path(), "a.md", b"v1");
+    push(&pod, a.path()).expect("r1");
+    pod.omit_get_etag.set(true);
+    let err = pull(&pod, b.path()).expect_err("no tag");
+    assert_eq!(err.exit_code(), crate::exit::PROTOCOL, "{err}");
+    assert!(!exists(b.path(), "a.md"), "nothing was applied");
+    // The push whose own answer and read-back both carry no tag.
+    let (pod2, c) = (MemPod::default(), dir());
+    pod2.omit_put_etag.set(true);
+    pod2.omit_get_etag.set(true);
+    write(c.path(), "c.md", b"c1");
+    let err = push(&pod2, c.path()).expect_err("no tag anywhere");
+    assert_eq!(err.exit_code(), crate::exit::PROTOCOL, "{err}");
+    assert_eq!(pod2.manifest().expect("m").revision, 1, "it did land");
+    assert_eq!(state(c.path()).revision, 0, "the state does not claim it");
+    // With tags back, a sync settles it.
+    pod2.omit_put_etag.set(false);
+    pod2.omit_get_etag.set(false);
+    sync(&pod2, c.path()).expect("settled");
+    assert_eq!(state(c.path()).revision, 1);
+}
+
+/// S7: a file the pod deleted while its folder could not be pulled into is
+/// not sent back by a later push, and the next pull deletes it here.
+#[test]
+fn s7_a_file_deleted_in_the_pod_is_not_resurrected_by_a_returning_folder() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    let away = dir();
+    write(a.path(), "Dir/x.md", b"x");
+    write(a.path(), "keep.md", b"keep");
+    push(&pod, a.path()).expect("r1");
+    pull(&pod, b.path()).expect("B pulls r1");
+    // A deletes the file.
+    fs::remove_file(a.path().join("Dir/x.md")).expect("rm");
+    push(&pod, a.path()).expect("r2");
+    // On B the folder is a link while B pulls, then comes back as it was.
+    fs::remove_dir_all(b.path().join("Dir")).expect("rm dir");
+    symlink(away.path(), b.path().join("Dir")).expect("link");
+    pull(&pod, b.path()).expect("B pulls r2");
+    fs::remove_file(b.path().join("Dir")).expect("rm link");
+    write(b.path(), "Dir/x.md", b"x");
+    write(b.path(), "keep.md", b"keep edited");
+    push(&pod, b.path()).expect("B pushes r3");
+    let paths: Vec<_> = pod
+        .manifest()
+        .expect("m")
+        .files
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(paths, ["keep.md"], "the deleted file is not sent back");
+    assert!(state(b.path()).files.contains_key("Dir/x.md"));
+    pull(&pod, b.path()).expect("B pulls r3");
+    assert!(
+        !exists(b.path(), "Dir/x.md"),
+        "the pod's deletion is applied"
+    );
+}
+
+/// S7: a command that has published nothing says "holds no revision yet".
+#[test]
+fn s7_the_closing_line_names_a_vault_that_holds_no_revision() {
+    let (pod, d) = (MemPod::default(), dir());
+    write(d.path(), "new.md", b"new bytes");
+    pod.max_body.set(Some(0));
+    let report = push(&pod, d.path()).expect("the push ends");
+    assert_eq!(report.revision, 0);
+    assert_eq!(
+        super::closing_line("main", &report),
+        "vault main holds no revision yet"
+    );
+    let report = Report {
+        revision: 4,
+        up_to_date: true,
+        ..Report::default()
+    };
+    assert_eq!(
+        super::closing_line("main", &report),
+        "vault main is up to date (revision 4)"
+    );
 }

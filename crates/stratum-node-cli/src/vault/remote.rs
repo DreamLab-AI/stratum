@@ -39,6 +39,13 @@ pub(crate) struct Fetched {
     pub(crate) etag: Option<String>,
 }
 
+/// What a `HEAD` of the manifest found: it is there, with this tag (none
+/// when the pod answered none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub(crate) etag: Option<String>,
+}
+
 /// How a manifest is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManifestCondition<'a> {
@@ -79,6 +86,10 @@ pub(crate) trait Pod {
     /// Reads the manifest; `None` when there is none.
     fn get_manifest(&self) -> Result<Option<Fetched>, CliError>;
 
+    /// `HEAD` of the manifest: `None` when there is none. Far cheaper than
+    /// [`Pod::get_manifest`] for a manifest of megabytes.
+    fn head_manifest(&self) -> Result<Option<Head>, CliError>;
+
     /// Writes the manifest under `condition`; returns the new entity tag
     /// when the pod answered one. `WriteFailure::Failed` means the outcome
     /// is not known: the write may have been applied.
@@ -100,7 +111,17 @@ pub(crate) trait Pod {
     /// Deletes a blob with `If-Match` of the tag a `HEAD` just returned. A
     /// blob that is gone (404, which after a request that may have been
     /// applied also means done), or whose tag changed, is left alone.
-    fn delete_blob(&self, sha256: &str) -> Result<(), CliError>;
+    ///
+    /// `still_free` is called once the blob's `HEAD` has answered (after any
+    /// wait or retry that took) and immediately before the `DELETE`, and
+    /// returns whether the blob may still be deleted: no `DELETE` is sent
+    /// when it returns `false`. Returns `true` when the blob is deleted or
+    /// was already gone, `false` when it was spared.
+    fn delete_blob(
+        &self,
+        sha256: &str,
+        still_free: &mut dyn FnMut() -> Result<bool, CliError>,
+    ) -> Result<bool, CliError>;
 }
 
 /// Spaces requests out.
@@ -229,6 +250,23 @@ impl Pod for GatePod {
         }))
     }
 
+    fn head_manifest(&self) -> Result<Option<Head>, CliError> {
+        let path = self.path("manifest.json")?;
+        let response = self.send(
+            &Request::new("HEAD", path.as_str(), ANY),
+            MAX_RESPONSE_BYTES,
+        )?;
+        if response.head.status == 404 {
+            return Ok(None);
+        }
+        if !response.head.is_success() {
+            return Err(response.into_error(Route::Pod));
+        }
+        Ok(Some(Head {
+            etag: response.head.etag,
+        }))
+    }
+
     fn put_manifest(
         &self,
         bytes: &[u8],
@@ -292,14 +330,18 @@ impl Pod for GatePod {
         }
     }
 
-    fn delete_blob(&self, sha256: &str) -> Result<(), CliError> {
+    fn delete_blob(
+        &self,
+        sha256: &str,
+        still_free: &mut dyn FnMut() -> Result<bool, CliError>,
+    ) -> Result<bool, CliError> {
         let path = self.path(&format!("blobs/{sha256}"))?;
         let head = self.send(
             &Request::new("HEAD", path.as_str(), ANY),
             MAX_RESPONSE_BYTES,
         )?;
         if head.head.status == 404 {
-            return Ok(());
+            return Ok(true);
         }
         if !head.head.is_success() {
             return Err(head.into_error(Route::Pod));
@@ -310,12 +352,17 @@ impl Pod for GatePod {
                 sanitize(path.as_str())
             )));
         };
+        // The last look at the manifest comes after the blob's HEAD, so a
+        // wait or a retry in that HEAD cannot widen the window.
+        if !still_free()? {
+            return Ok(false);
+        }
         let request = Request::new("DELETE", path.as_str(), ANY)
             .with_precondition(Precondition::IfMatch(&tag));
         let response = self.send_write(&request, MAX_RESPONSE_BYTES)?;
         match response.head.status {
-            404 | 412 => Ok(()),
-            _ if response.head.is_success() => Ok(()),
+            404 | 412 => Ok(true),
+            _ if response.head.is_success() => Ok(true),
             _ => Err(response.into_error(Route::Pod)),
         }
     }

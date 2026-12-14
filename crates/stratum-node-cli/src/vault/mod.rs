@@ -31,8 +31,10 @@ use serde_json::json;
 use self::manifest::{
     in_editor_config, len_u64, Config, Entry, Manifest, MAX_FILE_BYTES, MAX_MANIFEST_BYTES,
 };
-use self::merge::{apply_changes, conflict_path, plan_pull, plan_push, Change, PullAction};
-use self::remote::{BlobPut, GatePod, ManifestCondition, Pod, WriteFailure};
+use self::merge::{
+    apply_changes, conflict_path, drop_clashes, plan_pull, plan_push, Change, PullAction,
+};
+use self::remote::{BlobPut, GatePod, Head, ManifestCondition, Pod, WriteFailure};
 use self::scan::{hash_file, is_covered, read_all, scan, sha256_hex, Scan, Skipped};
 use self::state::{ensure_private_dir, Base, Lock, State};
 use crate::error::CliError;
@@ -231,6 +233,17 @@ pub(crate) struct Engine<'a> {
     pub(crate) include_obsidian_config: bool,
 }
 
+/// The last line a vault command prints.
+pub(crate) fn closing_line(name: &str, report: &Report) -> String {
+    if report.up_to_date && !report.needs_attention() {
+        format!("vault {name} is up to date (revision {})", report.revision)
+    } else if report.revision == 0 {
+        format!("vault {name} holds no revision yet")
+    } else {
+        format!("vault {name} at revision {}", report.revision)
+    }
+}
+
 fn precondition(message: &str) -> CliError {
     CliError::Server {
         status: 412,
@@ -266,7 +279,7 @@ impl Engine<'_> {
     ///
     /// # Errors
     ///
-    /// [`CliError::Refused`] (exit 7) when another vault command holds it.
+    /// [`CliError::VaultBusy`] (exit 70) when another vault command holds it.
     pub(crate) fn lock(&self) -> Result<Lock, CliError> {
         self.check_folder()?;
         Lock::acquire(self.root)
@@ -403,6 +416,10 @@ impl Engine<'_> {
             }
         };
         self.apply(&mut state, &plan, &staging, report);
+        // The folders the files went into are flushed before the state says
+        // they are there: a crash must not leave a state at the new revision
+        // over the old bytes.
+        self.flush_applied(&plan)?;
         let _cleanup = fs::remove_dir_all(&staging);
         let _cleanup = fs::remove_dir_all(state_dir.join("tmp"));
         report.up_to_date = plan.is_empty();
@@ -410,6 +427,36 @@ impl Engine<'_> {
         state.manifest_etag = etag;
         state.save(self.root)?;
         report.revision = manifest.revision;
+        Ok(())
+    }
+
+    /// Flushes every folder (and each folder above it, up to the root) that a
+    /// write, a conflict copy or a deletion of `plan` touched.
+    fn flush_applied(&self, plan: &BTreeMap<String, PullAction>) -> Result<(), CliError> {
+        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for (path, action) in plan {
+            if !matches!(
+                action,
+                PullAction::Apply(_)
+                    | PullAction::RestoreRemote(_)
+                    | PullAction::Delete
+                    | PullAction::Conflict { .. }
+            ) {
+                continue;
+            }
+            let mut dir = self.root.join(path);
+            while dir.pop() && dir.starts_with(self.root) {
+                dirs.insert(dir.clone());
+                if dir == self.root {
+                    break;
+                }
+            }
+        }
+        for dir in dirs {
+            if dir.is_dir() {
+                state::sync_dir(&dir)?;
+            }
+        }
         Ok(())
     }
 
@@ -732,10 +779,25 @@ impl Engine<'_> {
         let skipped = found.skipped_paths();
         let named_now: BTreeSet<String> = remote.files.iter().map(|e| e.pod.clone()).collect();
         self.verify_relied(&mut state, &named_now, &found, report)?;
-        let plan = plan_push(&state.files, &found.files, &skipped, &state.held, &remote);
+        let mut plan = plan_push(&state.files, &found.files, &skipped, &state.held, &remote);
+        // A name that cannot share a manifest with the others is reported and
+        // left out, never published: readers refuse such a manifest whole.
+        let clashes = drop_clashes(&remote, &mut plan);
+        let any_clash = !clashes.is_empty();
+        for (path, reason) in clashes {
+            report.skipped.push(Skipped { path, reason });
+        }
         if plan.changes.is_empty() {
-            report.up_to_date = true;
             report.revision = remote.revision;
+            if any_clash {
+                report.notes.push(format!(
+                    "nothing was published: every change had a name that cannot share the \
+                     vault, so it stays at revision {}",
+                    remote.revision
+                ));
+            } else {
+                report.up_to_date = true;
+            }
             return Ok(());
         }
 
@@ -754,6 +816,11 @@ impl Engine<'_> {
                 files.len()
             )));
         }
+        Self::check_publishable(&Manifest::new(
+            &self.name,
+            remote.revision + 1,
+            files.clone(),
+        ))?;
 
         // Blobs first.
         let named: BTreeSet<&str> = remote.files.iter().map(|e| e.pod.as_str()).collect();
@@ -790,7 +857,6 @@ impl Engine<'_> {
             }
         }
         // A path whose blob could not be sent keeps the pod's entry.
-        let mut plan = plan;
         for path in &dropped {
             plan.changes.remove(path);
         }
@@ -808,6 +874,7 @@ impl Engine<'_> {
         }
         files = apply_changes(&remote, &plan);
         let next = Manifest::new(&self.name, remote.revision + 1, files);
+        Self::check_publishable(&next)?;
         let bytes = next.to_bytes();
 
         // Record the deletes before the manifest is written, so an
@@ -848,7 +915,9 @@ impl Engine<'_> {
         for entry in &next.files {
             // The editor configuration folder is not this folder's business
             // unless it syncs it: the entries stay in the manifest only.
-            if self.config() == Config::Left && in_editor_config(&entry.path) {
+            if Config::from(state.include_obsidian_config) == Config::Left
+                && in_editor_config(&entry.path)
+            {
                 continue;
             }
             let keep_old =
@@ -865,6 +934,13 @@ impl Engine<'_> {
                         size: entry.size,
                     },
                 );
+            }
+        }
+        // A file the pod deleted while this folder could not be pulled into
+        // stays recorded as synced, so the next pull deletes it here.
+        for path in &plan.awaiting_pull {
+            if let Some(old) = state.files.get(path) {
+                files.insert(path.clone(), old.clone());
             }
         }
         state.files = files;
@@ -886,6 +962,20 @@ impl Engine<'_> {
         let named_next: BTreeSet<String> = next.files.iter().map(|e| e.pod.clone()).collect();
         self.verify_relied(&mut state, &named_next, &found, report)?;
         self.finish_pending_deletes(&mut state, report)
+    }
+
+    /// Round-trips the manifest through the reader's own check, so a push
+    /// never publishes one that every device (this one included) would
+    /// refuse: such a vault could not be pulled or repaired again.
+    fn check_publishable(next: &Manifest) -> Result<(), CliError> {
+        Manifest::parse(&next.to_bytes(), &next.vault)
+            .map(|_| ())
+            .map_err(|err| {
+                CliError::Local(format!(
+                "the manifest this push would publish is one a reader refuses ({err}); nothing \
+                 was sent"
+            ))
+            })
     }
 
     /// Writes the manifest. A write whose outcome is not known (an error
@@ -1049,20 +1139,21 @@ impl Engine<'_> {
     /// missing from the pod, from the files of this folder that have the same
     /// digest. Changes neither the folder, the manifest nor the state.
     pub(crate) fn repair(&self, report: &mut Report) -> Result<(), CliError> {
-        self.open_state()?;
+        let state = self.open_state()?;
+        let config = Config::from(state.include_obsidian_config);
         let Some((manifest, _)) = self.read_manifest()? else {
             report.notes.push("the pod holds no vault yet".to_owned());
             report.up_to_date = true;
             return Ok(());
         };
         report.revision = manifest.revision;
-        let found = scan(self.root, self.config())
-            .map_err(|err| io_err("reading the folder", self.root, &err))?;
+        let found =
+            scan(self.root, config).map_err(|err| io_err("reading the folder", self.root, &err))?;
         report.skipped.clone_from(&found.skipped);
         let mut seen = BTreeSet::new();
         for entry in &manifest.files {
             // Entries this folder does not sync are another device's to repair.
-            if self.config() == Config::Left && in_editor_config(&entry.path) {
+            if config == Config::Left && in_editor_config(&entry.path) {
                 continue;
             }
             if !seen.insert(entry.pod.as_str()) {
@@ -1142,11 +1233,16 @@ impl Engine<'_> {
     ///
     /// A delete cannot be taken back, and another device may push a
     /// manifest that names a blob (the same bytes under a new name) at any
-    /// moment. So the manifest is read again before EACH delete, and the
-    /// list is cut down again whenever its entity tag has changed. What is
-    /// left is the time between that read and the blob's own `HEAD` and
-    /// `DELETE`, two request gaps; `stratum vault repair` writes a blob lost
-    /// in that window back from any folder that holds its bytes.
+    /// moment. So the manifest is read once for the list, and then before
+    /// EACH delete its entity tag is compared with a `HEAD` (the body, up to
+    /// 8 MiB, is read again only when the tag has changed, and the list is
+    /// cut down again). That check comes after the blob's own `HEAD`, so a
+    /// wait or a retry there does not widen anything. What remains is the
+    /// gap between that `HEAD` of the manifest and the conditional `DELETE`:
+    /// one request gap (120 ms) plus the `DELETE`'s own round trip. It cannot
+    /// be closed from the client, because the pod offers no delete that is
+    /// conditional on another resource; `stratum vault repair` writes a blob
+    /// lost in it back from any folder that holds its bytes.
     fn finish_pending_deletes(
         &self,
         state: &mut State,
@@ -1155,31 +1251,35 @@ impl Engine<'_> {
         if state.pending_deletes.is_empty() {
             return Ok(());
         }
-        let (mut tag, named) = self.named_now()?;
+        let (tag, named) = self.named_now()?;
         state.pending_deletes.retain(|sha| !named.contains(sha));
         let todo: Vec<String> = state.pending_deletes.iter().cloned().collect();
         let mut result = Ok(());
+        let known = std::cell::RefCell::new(tag);
+        let pending = std::cell::RefCell::new(std::mem::take(&mut state.pending_deletes));
         for sha in todo {
-            let (now_tag, named) = match self.named_now() {
-                Ok(read) => read,
-                Err(err) => {
-                    result = Err(err);
-                    break;
-                }
-            };
-            if now_tag.is_none() || now_tag != tag {
-                tag = now_tag;
-                state
-                    .pending_deletes
-                    .retain(|pending| !named.contains(pending));
-            }
-            if !state.pending_deletes.contains(&sha) {
+            if !pending.borrow().contains(&sha) {
                 continue;
             }
-            match self.pod.delete_blob(&sha) {
-                Ok(()) => {
-                    state.pending_deletes.remove(&sha);
-                    report.deleted_blobs += 1;
+            let mut still_free = || -> Result<bool, CliError> {
+                let now = self.pod.head_manifest()?;
+                let unchanged = matches!(
+                    &now,
+                    Some(Head { etag: Some(tag) }) if known.borrow().as_deref() == Some(tag.as_str())
+                );
+                if !unchanged {
+                    let (fresh, named) = self.named_now()?;
+                    *known.borrow_mut() = fresh;
+                    pending.borrow_mut().retain(|p| !named.contains(p));
+                }
+                Ok(pending.borrow().contains(&sha))
+            };
+            match self.pod.delete_blob(&sha, &mut still_free) {
+                Ok(deleted) => {
+                    pending.borrow_mut().remove(&sha);
+                    if deleted {
+                        report.deleted_blobs += 1;
+                    }
                 }
                 Err(err) => {
                     result = Err(err);
@@ -1187,6 +1287,7 @@ impl Engine<'_> {
                 }
             }
         }
+        state.pending_deletes = pending.into_inner();
         state.save(self.root)?;
         result
     }
@@ -1361,20 +1462,7 @@ impl Session {
         }
         result?;
         self.output().json(&report.json(command))?;
-        if report.up_to_date && !report.needs_attention() {
-            self.output().line(&format!(
-                "vault {} is up to date (revision {})",
-                options.name, report.revision
-            ))?;
-        } else if report.revision == 0 {
-            self.output()
-                .line(&format!("vault {} holds no revision yet", options.name))?;
-        } else {
-            self.output().line(&format!(
-                "vault {} at revision {}",
-                options.name, report.revision
-            ))?;
-        }
+        self.output().line(&closing_line(&options.name, &report))?;
         if report.needs_attention() && command != "status" {
             return Ok(exit::VAULT_ATTENTION);
         }

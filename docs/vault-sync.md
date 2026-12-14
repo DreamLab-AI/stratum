@@ -1,6 +1,6 @@
 # Vault sync: an Obsidian folder in your own pod
 
-`stratum vault` mirrors a folder that a note editor such as Obsidian edits into your own pod, and back. It is a command you run on your own computer with your own key file. Nothing about your key, your notes or your pod passes through anyone else: every request is signed by you, through the node's gate, to your pod only. The contract is [rows VS1 to VS36](expectations/step-5.md#5b-vault-sync); the client reference is [stratum-node-cli](crates/stratum-node-cli.md#step-5b-additions-vault-sync).
+`stratum vault` mirrors a folder that a note editor such as Obsidian edits into your own pod, and back. It is a command you run on your own computer with your own key file. Nothing about your key, your notes or your pod passes through anyone else: every request is signed by you, through the node's gate, to your pod only. The contract is [rows VS1 to VS39](expectations/step-5.md#5b-vault-sync); the client reference is [stratum-node-cli](crates/stratum-node-cli.md#step-5b-additions-vault-sync).
 
 ## What you get
 
@@ -53,7 +53,7 @@ When anything is skipped, or a conflict is kept, the command finishes the rest, 
 
 A note a pull could not write (for example because a link sits at its name) is held: `vault status` lists it with the reason, and a push leaves it alone. Once the pod's copy of the note is back to what you last synced, the hold ends by itself and your edit is pushed.
 
-Only one command that changes things runs on a folder at a time. A second `push`, `pull`, `sync` or `repair` on the same folder exits with status 7 ("another vault command is running") and changes nothing; `vault status` never waits and never changes anything.
+Only one command that changes things runs on a folder at a time. A second `push`, `pull`, `sync` or `repair` on the same folder exits with status 70 ("another vault command is running") and changes nothing, so a script can wait and run it again; `vault status` never waits and never changes anything. The lock is an advisory lock on `.stratum-vault/lock` (it goes when the command ends, even if the command crashes); it does not work across a network filesystem, so keep a vault folder on a local disk.
 
 ## Conflicts
 
@@ -81,7 +81,7 @@ A rename is a delete and a create that moves no data: the new revision names the
 
 ## Safety, in short
 
-- Every write to the pod is conditional (create-only, or on the entity tag you last read), so a stale computer cannot overwrite a newer revision. A write that is cut off or answered with an error is never simply sent again: the client reads the manifest back to see whether it landed, and until it knows it deletes nothing.
-- Before it deletes an old blob the client reads the manifest again, every time, and keeps any blob a newer manifest names. A very short window remains (about a quarter of a second) in which another computer could name a blob that is being deleted; the result is an incomplete revision that `pull` reports and `vault repair` fixes.
+- Every write to the pod is conditional (create-only, or on the entity tag you last read), so a stale computer cannot overwrite a newer revision. A write that is cut off or answered with an error is never simply sent again: the client reads the manifest back to see whether it landed. If the read-back cannot be done either, nothing is deleted until a later run has read the manifest and checked what it still names.
+- Before it deletes each old blob the client checks that the manifest has not changed (a cheap `HEAD`, and a full read only if it has), after it has looked at the blob itself, and keeps any blob a newer manifest names. A very short window remains, of the order of one request gap (about a tenth of a second) plus the delete's own round trip, with no hard bound, in which another computer could name a blob that is being deleted; the result is an incomplete revision that `pull` reports and `vault repair` fixes.
 - A manifest read from the pod is checked before anything is written: it cannot name a path outside the folder, a link, or a file under `.stratum-vault/`.
 - Nothing is hand-rolled cryptography: SHA-256 from the workspace's `sha2` crate names and checks the bytes, and every request is signed by the existing NIP-98 path of the other member commands.

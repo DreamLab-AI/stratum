@@ -27,15 +27,48 @@ const FILE: &str = "state.json";
 /// The most bytes read from a state file.
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// Every folder `sync_dir` was asked to flush on this thread, in order.
+    pub(crate) static FLUSHED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Flushes a folder's entries to disk, so a rename in it survives a crash.
+/// A filesystem that cannot flush a folder (the call is refused as
+/// unsupported or invalid) has nothing to flush, and that is not an error.
 ///
 /// # Errors
 ///
 /// [`CliError::Local`] when the folder cannot be opened or flushed.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), CliError> {
-    File::open(dir)
-        .and_then(|handle| handle.sync_all())
-        .map_err(|err| CliError::Local(format!("flushing {} failed: {err}", dir.display())))
+    sync_dir_with(dir, File::sync_all)
+}
+
+/// [`sync_dir`] with the flush supplied, so a test can make it fail.
+fn sync_dir_with(
+    dir: &Path,
+    flush: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<(), CliError> {
+    #[cfg(test)]
+    FLUSHED.with(|seen| seen.borrow_mut().push(dir.to_path_buf()));
+    let fail =
+        |err: std::io::Error| CliError::Local(format!("flushing {} failed: {err}", dir.display()));
+    let handle = File::open(dir).map_err(fail)?;
+    match flush(&handle) {
+        Ok(()) => Ok(()),
+        Err(err) if cannot_flush_a_folder(&err) => Ok(()),
+        Err(err) => Err(fail(err)),
+    }
+}
+
+/// Whether `err` says the filesystem does not flush folders (EINVAL, or
+/// ENOTSUP / EOPNOTSUPP, which are 95 on Linux and 45 on the BSDs and macOS).
+fn cannot_flush_a_folder(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+    ) || matches!(err.raw_os_error(), Some(22 | 45 | 95))
 }
 
 /// A file as last synced.
@@ -223,7 +256,7 @@ impl Lock {
     ///
     /// # Errors
     ///
-    /// [`CliError::Refused`] when another vault command holds it;
+    /// [`CliError::VaultBusy`] (exit 70) when another vault command holds it;
     /// [`CliError::Local`] when the lock file cannot be made or locked.
     pub(crate) fn acquire(root: &Path) -> Result<Self, CliError> {
         let dir = State::dir(root);
@@ -239,7 +272,7 @@ impl Lock {
             .map_err(|err| CliError::Local(format!("opening {} failed: {err}", path.display())))?;
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => Err(CliError::Refused(format!(
+            Err(fs::TryLockError::WouldBlock) => Err(CliError::VaultBusy(format!(
                 "another vault command is running on this folder (it holds {}); wait for it to \
                  finish, then run this again. Nothing was changed",
                 path.display()
@@ -313,7 +346,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let first = Lock::acquire(dir.path()).expect("first");
         let err = Lock::acquire(dir.path()).expect_err("second");
-        assert!(matches!(err, CliError::Refused(_)), "{err}");
+        assert!(matches!(err, CliError::VaultBusy(_)), "{err}");
+        assert_eq!(err.exit_code(), crate::exit::VAULT_BUSY);
         assert!(
             err.to_string().contains("another vault command is running"),
             "{err}"
@@ -322,11 +356,39 @@ mod tests {
         Lock::acquire(dir.path()).expect("free again");
     }
 
-    /// VS36: a folder's entries can be flushed; a missing folder is an error.
+    /// VS36: a folder's entries can be flushed; a missing folder is an error;
+    /// a filesystem that refuses to flush a folder is not one.
     #[test]
     fn vs36_a_folder_is_flushed_after_a_rename_into_it() {
         let dir = tempfile::tempdir().expect("dir");
         sync_dir(dir.path()).expect("flushed");
         assert!(sync_dir(&dir.path().join("missing")).is_err());
+        for code in [22, 95, 45] {
+            sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(code)))
+                .unwrap_or_else(|err| panic!("os error {code} is tolerated: {err}"));
+        }
+        let err = sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(5)))
+            .expect_err("an I/O error is not tolerated");
+        assert!(err.to_string().contains("flushing"), "{err}");
+    }
+
+    /// The state's format: a state file in an older shape (the held paths
+    /// were a list before they carried a reason) is refused with a message
+    /// that names the way out, not read as something else.
+    #[test]
+    fn an_older_state_shape_is_refused_with_the_way_out() {
+        let dir = tempfile::tempdir().expect("dir");
+        State::fresh("aa", "https://stratum.example", "main", Config::Left)
+            .save(dir.path())
+            .expect("save");
+        let path = State::dir(dir.path()).join("state.json");
+        let text = fs::read_to_string(&path).expect("read");
+        let old = text.replace("\"held\": {}", "\"held\": []");
+        assert_ne!(text, old, "the fixture changed");
+        fs::write(&path, old).expect("write");
+        let err = State::load(dir.path()).expect_err("old shape");
+        let message = err.to_string();
+        assert!(message.contains("is not a vault state file"), "{message}");
+        assert!(message.contains("move"), "{message}");
     }
 }

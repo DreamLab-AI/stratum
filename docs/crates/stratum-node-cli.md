@@ -112,7 +112,8 @@ It depends only on the two other published crates, `stratum-node-core` (identiti
 | 66 | `app secret list`: a secret the application requires has no value; the list was printed |
 | 67 | `terms_changed`, or the client's own check of the egress terms found them not to be the ones shown; nothing was consented |
 | 68 | `app egress`: the member consented to destinations and none is in force now; the list was printed |
-| 69 | `vault push`, `vault pull`, `vault sync`, `vault repair`: the command completed, but a conflict was kept (both versions are in the folder and the pod), a file was skipped (a link, a file over the limit, an unreadable file or folder, a name that cannot be synced), a path could not be applied, or `repair` could not rewrite a blob from the folder; the report says which. A second vault command on a folder that one is already running on exits 7, and `status` takes no lock |
+| 69 | `vault push`, `vault pull`, `vault sync`, `vault repair`: the command completed, but a conflict was kept (both versions are in the folder and the pod), a file was skipped (a link, a file over the limit, an unreadable file or folder, a name that cannot be synced), a path could not be applied, or `repair` could not rewrite a blob from the folder; the report says which. A second vault command on a folder that one is already running on exits 70, and `status` takes no lock |
+| 70 | `vault push`, `vault pull`, `vault sync`, `vault repair`: another vault command is running on the same folder (it holds `.stratum-vault/lock`); nothing was changed, and the command is safe to run again when the other has finished. `vault status` never exits 70 |
 
 `app_forbidden` exits with the status of `forbidden` (12). For `suspended`, `archive_required`, `pod_data_present`, `gate_unavailable`, `pod_unavailable`, `insufficient_storage`, `app_forbidden` and `rate_limited` a `hint:` line says what to do (the `hint` member under `--json`).
 
@@ -227,7 +228,7 @@ Contract: [Step 4f, slice 2](../expectations/step-4f.md#step-4f-slice-2-secrets-
 
 ## Step 5b additions: vault sync
 
-`stratum vault push|pull|sync|status <dir>` ([contract](../expectations/step-5.md#5b-vault-sync), VS1 to VS36; [member guide](../vault-sync.md)). Client only: signed with the member's own key file through the gate, with no change to the node, the gate or `stratum-node-core`. Public items: `VaultOptions`, `DEFAULT_VAULT_NAME`, `Session::vault_push`, `vault_pull`, `vault_sync`, `vault_status`, `vault_repair`, and the exit code `exit::VAULT_ATTENTION` (69).
+`stratum vault push|pull|sync|status|repair <dir>` ([contract](../expectations/step-5.md#5b-vault-sync), VS1 to VS39; [member guide](../vault-sync.md)). Client only: signed with the member's own key file through the gate, with no change to the node, the gate or `stratum-node-core`. Public items: `VaultOptions`, `DEFAULT_VAULT_NAME`, `Session::vault_push`, `vault_pull`, `vault_sync`, `vault_status`, `vault_repair`, the exit codes `exit::VAULT_ATTENTION` (69) and `exit::VAULT_BUSY` (70), and `CliError::VaultBusy` (a new variant of a `#[non_exhaustive]` enum).
 
 **Layout.** `/pods/<pk>/vault/<name>/manifest.json` (mutable) and `/pods/<pk>/vault/<name>/blobs/<sha256 hex>` (immutable, created with `If-None-Match: *`). A real file name never becomes a pod name; it is carried in the manifest. Blob names are the SHA-256 of the content, so the pod copy is not browsable by note name without the manifest, and anyone allowed to list the container can confirm that a known file is present. Sharing one note by ACL is not designed.
 

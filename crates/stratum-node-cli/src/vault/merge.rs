@@ -129,6 +129,10 @@ pub(crate) struct PushPlan {
     pub(crate) changes: BTreeMap<String, Change>,
     /// Pairs of a deleted path and an added path with the same bytes.
     pub(crate) renames: Vec<(String, String)>,
+    /// Paths whose file is as last synced but whose entry the pod has since
+    /// removed: the pod's deletion, which the next pull applies here. A push
+    /// neither sends them back nor forgets that they were synced.
+    pub(crate) awaiting_pull: BTreeSet<String>,
 }
 
 /// Decides what a push changes, given that the pod's manifest `remote` is
@@ -166,6 +170,11 @@ pub(crate) fn plan_push(
             Some(_) => {
                 plan.changes.insert(path.clone(), Change::Modify(entry));
             }
+            None if base.get(path).is_some_and(|b| b.sha256 == file.sha256) => {
+                // Synced, unchanged, and gone from the pod: another device
+                // deleted it while this folder could not be pulled into.
+                plan.awaiting_pull.insert(path.clone());
+            }
             None => {
                 plan.changes.insert(path.clone(), Change::Add(entry));
             }
@@ -201,6 +210,90 @@ pub(crate) fn plan_push(
     }
     plan.renames.sort();
     plan
+}
+
+/// The names of a manifest, to tell whether another can join it.
+#[derive(Default)]
+struct Names {
+    /// Every file, by its case-folded path.
+    files: BTreeMap<String, String>,
+    /// Every folder (case-folded), with a file inside it.
+    dirs: BTreeMap<String, String>,
+}
+
+impl Names {
+    fn clash(&self, path: &str) -> Option<String> {
+        let folded = path.to_ascii_lowercase();
+        if let Some(other) = self.files.get(&folded) {
+            return Some(format!("its name differs from {other:?} only by case"));
+        }
+        if let Some(inside) = self.dirs.get(&folded) {
+            return Some(format!(
+                "it is a file here, and a folder in the vault holding {inside:?}"
+            ));
+        }
+        let mut end = 0;
+        while let Some(at) = folded[end..].find('/') {
+            end += at;
+            if let Some(file) = self.files.get(&folded[..end]) {
+                return Some(format!(
+                    "it needs a folder where the vault has the file {file:?}"
+                ));
+            }
+            end += 1;
+        }
+        None
+    }
+
+    fn add(&mut self, path: &str) {
+        let folded = path.to_ascii_lowercase();
+        let mut end = 0;
+        while let Some(at) = folded[end..].find('/') {
+            end += at;
+            self.dirs
+                .entry(folded[..end].to_owned())
+                .or_insert_with(|| path.to_owned());
+            end += 1;
+        }
+        self.files.insert(folded, path.to_owned());
+    }
+}
+
+/// Removes from `plan` every added file whose name cannot share a manifest
+/// with the names that stay: a name that differs from another only by case,
+/// a file where the vault has a folder, a folder where it has a file. The
+/// names that stay are the pod's entries (those under `.obsidian/` that a
+/// device does not sync included) the plan does not delete, then the plan's
+/// own additions in path order. Returns each removed path with the reason.
+///
+/// This is what keeps a push from publishing a manifest that
+/// [`Manifest::parse`] would refuse, which would stop every device.
+pub(crate) fn drop_clashes(remote: &Manifest, plan: &mut PushPlan) -> Vec<(String, String)> {
+    let mut names = Names::default();
+    for entry in &remote.files {
+        if plan.changes.get(&entry.path) != Some(&Change::Delete) {
+            names.add(&entry.path);
+        }
+    }
+    let mut dropped = Vec::new();
+    let adds: Vec<String> = plan
+        .changes
+        .iter()
+        .filter(|(_, change)| matches!(change, Change::Add(_)))
+        .map(|(path, _)| path.clone())
+        .collect();
+    for path in adds {
+        match names.clash(&path) {
+            Some(reason) => {
+                plan.changes.remove(&path);
+                dropped.push((path, reason));
+            }
+            None => names.add(&path),
+        }
+    }
+    plan.renames
+        .retain(|(from, to)| plan.changes.contains_key(from) && plan.changes.contains_key(to));
+    dropped
 }
 
 /// Applies `plan` to the pod's file list, giving the next revision's files.
@@ -462,6 +555,145 @@ mod tests {
         let files = apply_changes(&r, &plan);
         let paths: Vec<_> = files.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, [".obsidian/app.json", "n.md"]);
+    }
+
+    /// A small deterministic generator for the property test.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, below: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(self.0 >> 33).expect("fits") % below
+        }
+    }
+
+    fn random_path(rng: &mut Lcg) -> String {
+        const SEGMENTS: [&str; 6] = ["a", "A", "b", "B", "a.md", "A.md"];
+        let depth = 1 + rng.next(3);
+        (0..depth)
+            .map(|_| SEGMENTS[rng.next(SEGMENTS.len())])
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn random_files(rng: &mut Lcg, most: usize) -> Vec<(String, char)> {
+        (0..rng.next(most + 1))
+            .map(|_| (random_path(rng), ['1', '2', '3'][rng.next(3)]))
+            .collect()
+    }
+
+    /// C1: whatever the folder, the base and the pod hold, the manifest a push
+    /// would publish always passes the reader's check.
+    #[test]
+    fn c1_a_planned_manifest_always_parses() {
+        let mut rng = Lcg(7);
+        let (mut valid, mut dropped_any) = (0, 0);
+        for _ in 0..6_000 {
+            let mut remote_items = random_files(&mut rng, 6);
+            remote_items.sort();
+            remote_items.dedup_by(|a, b| a.0 == b.0);
+            let refs: Vec<(&str, char)> =
+                remote_items.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+            let r = remote(&refs);
+            if Manifest::parse(&r.to_bytes(), "main").is_err() {
+                continue;
+            }
+            valid += 1;
+            let local_items = random_files(&mut rng, 6);
+            let mut l = BTreeMap::new();
+            for (p, c) in &local_items {
+                l.insert(
+                    p.clone(),
+                    Local {
+                        sha256: sha(*c),
+                        size: 1,
+                    },
+                );
+            }
+            // The base: a random part of what the pod holds.
+            let b: BTreeMap<String, Base> = remote_items
+                .iter()
+                .filter(|_| rng.next(2) == 0)
+                .map(|(p, c)| {
+                    (
+                        p.clone(),
+                        Base {
+                            sha256: sha(*c),
+                            size: 1,
+                        },
+                    )
+                })
+                .collect();
+            let mut plan = plan_push(&b, &l, &BTreeSet::new(), &BTreeMap::new(), &r);
+            dropped_any += usize::from(!drop_clashes(&r, &mut plan).is_empty());
+            let next = Manifest::new("main", 3, apply_changes(&r, &plan));
+            assert!(
+                Manifest::parse(&next.to_bytes(), "main").is_ok(),
+                "remote {remote_items:?} local {local_items:?} base {:?} -> {:?}",
+                b.keys().collect::<Vec<_>>(),
+                next.files.iter().map(|e| &e.path).collect::<Vec<_>>()
+            );
+        }
+        assert!(valid > 500 && dropped_any > 50, "{valid} {dropped_any}");
+    }
+
+    /// C1: the three ways a name cannot join a manifest, each dropped with a
+    /// reason, against the pod's own entries and against each other.
+    #[test]
+    fn c1_clashing_names_are_dropped_not_published() {
+        let r = remote(&[("note.md", '1'), ("Dir/x.md", '2')]);
+        let b = base(&[("note.md", '1'), ("Dir/x.md", '2')]);
+        let l = local(&[
+            ("note.md", '1'),
+            ("Dir/x.md", '2'),
+            ("Note.md", '3'),
+            ("dir", '4'),
+            ("note.md/inner", '5'),
+            ("fresh.md", '6'),
+        ]);
+        let mut plan = plan_push(&b, &l, &BTreeSet::new(), &BTreeMap::new(), &r);
+        let dropped = drop_clashes(&r, &mut plan);
+        let names: Vec<&str> = dropped.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(names, ["Note.md", "dir", "note.md/inner"], "{dropped:?}");
+        assert_eq!(plan.changes.len(), 1, "{plan:?}");
+        assert!(plan.changes.contains_key("fresh.md"));
+        // A rename that is a case change is fine: the old name goes first.
+        let r = remote(&[("note.md", '1')]);
+        let mut plan = plan_push(
+            &base(&[("note.md", '1')]),
+            &local(&[("Note.md", '1')]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &r,
+        );
+        assert!(drop_clashes(&r, &mut plan).is_empty(), "{plan:?}");
+        assert_eq!(plan.renames.len(), 1);
+    }
+
+    /// A file the pod deleted, unchanged here, is not sent back.
+    #[test]
+    fn a_file_the_pod_deleted_is_not_sent_back_by_a_push() {
+        let plan = plan_push(
+            &base(&[("gone.md", '1')]),
+            &local(&[("gone.md", '1')]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &remote(&[("other.md", '2')]),
+        );
+        assert!(plan.changes.is_empty(), "{plan:?}");
+        assert!(plan.awaiting_pull.contains("gone.md"));
+        // Edited here, it is a real change and goes.
+        let plan = plan_push(
+            &base(&[("gone.md", '1')]),
+            &local(&[("gone.md", '9')]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &remote(&[("other.md", '2')]),
+        );
+        assert!(plan.changes.contains_key("gone.md"));
     }
 
     /// VS10, VS11: a delete is a change only when the file was synced; a
