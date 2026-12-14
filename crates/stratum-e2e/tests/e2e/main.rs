@@ -39,3 +39,4 @@ mod step3b2_work;
 mod step3b3_restore;
 mod step3b3_workspace;
 mod suspension;
+mod vault;

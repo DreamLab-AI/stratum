@@ -170,6 +170,11 @@ pub enum CliError {
     /// was checked against, so nothing was applied.
     #[error("the plan is stale: {0}")]
     PlanStale(String),
+    /// A `vault` command that changes things found another one running on
+    /// the same folder (it holds the folder's lock). Nothing was changed;
+    /// running the command again once the other has finished is safe.
+    #[error("{0}")]
+    VaultBusy(String),
 }
 
 impl CliError {
@@ -212,6 +217,7 @@ impl CliError {
             Self::AclNotEvaluated(_) => exit::ACL_NOT_EVALUATED,
             Self::GuideRefused { .. } => exit::GUIDE_REFUSED,
             Self::PlanStale(_) => exit::PLAN_STALE,
+            Self::VaultBusy(_) => exit::VAULT_BUSY,
         }
     }
 
@@ -219,7 +225,7 @@ impl CliError {
     /// one of `usage`, `local`, `unreachable`, `protocol`, `refused`,
     /// `invalid`, `not_confirmed`, `timed_out`, `export_incomplete`,
     /// `read_back_mismatch`, `consent_refused`, `cleanup_pending`,
-    /// `acl_not_evaluated`, `guide_refused` and `plan_stale` for failures
+    /// `acl_not_evaluated`, `guide_refused`, `plan_stale` and `vault_busy` for failures
     /// found by the client.
     pub fn code(&self) -> &str {
         match self {
@@ -245,6 +251,7 @@ impl CliError {
             Self::AclNotEvaluated(_) => "acl_not_evaluated",
             Self::GuideRefused { .. } => "guide_refused",
             Self::PlanStale(_) => "plan_stale",
+            Self::VaultBusy(_) => "vault_busy",
         }
     }
 

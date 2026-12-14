@@ -70,6 +70,8 @@
 //! | 66 | `app secret list`: a secret the application requires has no value (`unset` or `missing`) |
 //! | 67 | Server error `terms_changed`, or the client's own check of the egress terms: the node's hash is not the hash of the terms it sent, or it offers a destination or secret name the application's manifest does not declare, or the terms moved between the offer and the consent; nothing was consented |
 //! | 68 | `app egress`: the member consented to destinations and none is in force now (the node's switch is off, the approval was withdrawn, or the manifest no longer lists them) |
+//! | 69 | `vault push`, `vault pull`, `vault sync` or `vault repair`: the command completed, but something needs the member's eye: a conflict was kept (both versions are kept in the folder and the pod), a file could not be synced and was skipped (a link, a file over the limit, an unreadable file or folder), a path could not be applied, or `repair` could not rewrite a blob from the folder |
+//! | 70 | `vault push`, `vault pull`, `vault sync` or `vault repair`: another vault command is running on the same folder (it holds the folder's lock); nothing was changed, and the command is safe to run again when the other has finished. `vault status` takes no lock and never exits 70 |
 //!
 //! Code 37 is unassigned. An earlier pre-release gave it to `lease_expired`,
 //! when that was only the gate's log name for a decision. `lease_expired` is
@@ -433,6 +435,16 @@ pub const EGRESS_DISABLED: u8 = 68;
 /// because it was never set, it was deleted, or it was lost (a restore
 /// carries no secret values). The list was printed.
 pub const SECRET_MISSING: u8 = 66;
+/// `vault push`, `vault pull`, `vault sync`, `vault repair`: the command
+/// completed, but a conflict was kept, a file was skipped, a path could not
+/// be applied, or a blob could not be repaired from the folder. The report
+/// says which.
+pub const VAULT_ATTENTION: u8 = 69;
+/// `vault push`, `vault pull`, `vault sync`, `vault repair`: another vault
+/// command that changes things is running on the same folder and holds its
+/// lock. Nothing was changed, so a script may wait and run the command
+/// again.
+pub const VAULT_BUSY: u8 = 70;
 
 /// The server error codes no person meets, which therefore have no exit code
 /// of their own and fall to [`UNKNOWN_SERVER_ERROR`] (21) if they ever reach
