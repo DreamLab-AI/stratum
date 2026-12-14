@@ -17,8 +17,8 @@ use stratum_node_cli::{
     MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, ProfileInitOptions,
     PutOptions, ReleaseWorkspaceOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme,
     SecretDeleteOptions, SecretSetOptions, SecretSource, Session, SetupOptions,
-    StewardInviteOptions, SuspendOptions, TlsOptions, WipeWorkspaceOptions, WriteCondition,
-    DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    StewardInviteOptions, SuspendOptions, TlsOptions, VaultOptions, WipeWorkspaceOptions,
+    WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL, DEFAULT_VAULT_NAME,
 };
 use stratum_node_core::{
     ApplicationId, CalendarSchedule, DidNostr, EgressApproval, EventId, FederationDirection,
@@ -232,6 +232,15 @@ enum Command {
     Pod {
         #[command(subcommand)]
         command: PodCommand,
+    },
+    /// Mirror a folder that a note editor edits into your own pod (tenant).
+    ///
+    /// Every write is conditional and signed with your own key; a conflict
+    /// keeps both versions; a revision is a manifest written last, so a
+    /// reader of the pod sees only complete revisions.
+    Vault {
+        #[command(subcommand)]
+        command: VaultCommand,
     },
     /// Export your own pod to a .tar.zst archive and a manifest (tenant).
     Export(ExportArgs),
@@ -1449,6 +1458,41 @@ enum PodCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum VaultCommand {
+    /// Publish the folder's changes as a new revision of the vault. Refuses
+    /// (exit 31) when the pod holds a newer revision: pull first. Exit 69
+    /// when a file was skipped.
+    Push(VaultArgs),
+    /// Apply the pod's current revision to the folder, keeping both versions
+    /// of anything changed on both sides. Never writes to the pod. Exit 69
+    /// when a conflict was kept.
+    Pull(VaultArgs),
+    /// A pull, then a push.
+    Sync(VaultArgs),
+    /// Show what a pull and a push would do; writes nothing anywhere.
+    Status(VaultArgs),
+}
+
+#[derive(Debug, Args)]
+struct VaultArgs {
+    /// The folder a note editor edits.
+    dir: PathBuf,
+
+    /// The vault's name: it lives at `vault/<name>/` in your own pod
+    /// (a-z 0-9 -, at most 64 characters).
+    #[arg(long, default_value = DEFAULT_VAULT_NAME, value_name = "NAME")]
+    name: String,
+
+    /// Sync the editor configuration folder `.obsidian/` too. Decided when
+    /// the folder is first synced.
+    #[arg(long)]
+    include_obsidian_config: bool,
+
+    #[command(flatten)]
+    gate: GateArgs,
+}
+
 #[derive(Debug, Args)]
 struct RmArgs {
     /// The resource or container.
@@ -1935,6 +1979,7 @@ fn main() -> ExitCode {
             })
         }
         Command::Pod { command } => run_pod(&session, command),
+        Command::Vault { command } => run_vault(&session, command),
         Command::Profile { command } => run_profile(&session, command),
         Command::App { command } => run_app(&session, command),
         Command::Application { command } => run_application(&session, command),
@@ -2503,6 +2548,28 @@ fn run_application(session: &Session, command: ApplicationCommand) -> Result<u8,
         ApplicationCommand::Withdraw(args) => action(args, ApplicationAction::Withdraw),
         ApplicationCommand::Approve(args) => action(args, ApplicationAction::Approve),
         ApplicationCommand::Disable(args) => action(args, ApplicationAction::Disable),
+    }
+}
+
+/// Runs a `vault` command.
+fn run_vault(session: &Session, command: VaultCommand) -> Result<u8, CliError> {
+    let (which, args) = match command {
+        VaultCommand::Push(args) => ("push", args),
+        VaultCommand::Pull(args) => ("pull", args),
+        VaultCommand::Sync(args) => ("sync", args),
+        VaultCommand::Status(args) => ("status", args),
+    };
+    let options = VaultOptions {
+        dir: args.dir,
+        name: args.name,
+        include_obsidian_config: args.include_obsidian_config,
+    };
+    let target = args.gate.target()?;
+    match which {
+        "push" => session.vault_push(&target, &options),
+        "pull" => session.vault_pull(&target, &options),
+        "sync" => session.vault_sync(&target, &options),
+        _ => session.vault_status(&target, &options),
     }
 }
 

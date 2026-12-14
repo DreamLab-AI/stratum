@@ -155,6 +155,7 @@ mod steward;
 mod tls;
 mod token;
 mod url;
+mod vault;
 mod wire;
 mod workspace;
 
@@ -193,6 +194,7 @@ pub use steward::{StewardInviteOptions, MAX_STEWARD_INVITATION_LIFETIME, STEWARD
 pub use tls::{KeyExchange, TlsOptions};
 pub use token::{BootstrapToken, TokenFileError};
 pub use url::{LoopbackUrl, ParseUrlError};
+pub use vault::{VaultOptions, DEFAULT_VAULT_NAME};
 pub use workspace::{ReleaseWorkspaceOptions, WipeWorkspaceOptions, WIPE_REQUEST_TIMEOUT};
 
 /// The default node URL: the loopback address the controller listens on by

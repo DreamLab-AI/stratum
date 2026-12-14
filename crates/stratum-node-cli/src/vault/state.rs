@@ -1,0 +1,245 @@
+//! The local state file: what this folder last synced.
+//!
+//! `<dir>/.stratum-vault/state.json` records the member, the origin and the
+//! vault it belongs to, the manifest revision and entity tag last synced,
+//! the digest of every file as last synced (the base of the three-way
+//! comparison), the paths a pull could not resolve, and the blobs a push
+//! still has to delete. It is private (0600), replaced whole by a rename,
+//! and never synced.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::manifest::{Config, STATE_DIR};
+use crate::error::CliError;
+
+/// The `format` value of the state file.
+const FORMAT: &str = "stratum-vault-state/1";
+
+/// The state file's name inside [`STATE_DIR`].
+const FILE: &str = "state.json";
+
+/// The most bytes read from a state file.
+const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A file as last synced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Base {
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+}
+
+/// The state of one folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct State {
+    format: String,
+    /// The member's public key, lower-case hex.
+    pub(crate) member: String,
+    /// The canonical origin the vault was synced with.
+    pub(crate) origin: String,
+    /// The vault name.
+    pub(crate) vault: String,
+    /// Whether `.obsidian/` is synced; decided when the folder is first synced.
+    pub(crate) include_obsidian_config: bool,
+    /// The manifest revision last synced (0 before the first).
+    pub(crate) revision: u64,
+    /// The entity tag of the manifest last synced.
+    pub(crate) manifest_etag: Option<String>,
+    /// Every file as last synced.
+    pub(crate) files: BTreeMap<String, Base>,
+    /// Paths whose pod copy a pull could not apply, and so a push leaves alone.
+    pub(crate) held: BTreeSet<String>,
+    /// Blobs a push has still to delete (lower-case hex).
+    pub(crate) pending_deletes: BTreeSet<String>,
+}
+
+impl State {
+    /// A state for a folder never synced.
+    pub(crate) fn fresh(member: &str, origin: &str, vault: &str, config: Config) -> Self {
+        Self {
+            format: FORMAT.to_owned(),
+            member: member.to_owned(),
+            origin: origin.to_owned(),
+            vault: vault.to_owned(),
+            include_obsidian_config: config == Config::Synced,
+            revision: 0,
+            manifest_etag: None,
+            files: BTreeMap::new(),
+            held: BTreeSet::new(),
+            pending_deletes: BTreeSet::new(),
+        }
+    }
+
+    /// The directory the state and its scratch files live in.
+    pub(crate) fn dir(root: &Path) -> PathBuf {
+        root.join(STATE_DIR)
+    }
+
+    /// Loads the state of `root`, or `None` when it has never been synced.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Local`] when the file is unreadable or not a state file.
+    pub(crate) fn load(root: &Path) -> Result<Option<Self>, CliError> {
+        let path = Self::dir(root).join(FILE);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CliError::Local(format!(
+                    "{} cannot be opened: {err}",
+                    path.display()
+                )))
+            }
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| CliError::Local(format!("{} cannot be read: {err}", path.display())))?;
+        let state: Self = serde_json::from_slice(&bytes).map_err(|err| {
+            CliError::Local(format!(
+                "{} is not a vault state file ({err}); move {} away to sync this folder afresh",
+                path.display(),
+                Self::dir(root).display()
+            ))
+        })?;
+        if state.format != FORMAT {
+            return Err(CliError::Local(format!(
+                "{} has format {:?}, which this client does not read",
+                path.display(),
+                crate::output::sanitize(&state.format)
+            )));
+        }
+        Ok(Some(state))
+    }
+
+    /// Writes the state whole: a private temporary file, flushed, then
+    /// renamed over the old one.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Local`] when the folder cannot be written.
+    pub(crate) fn save(&self, root: &Path) -> Result<(), CliError> {
+        let dir = Self::dir(root);
+        ensure_private_dir(&dir)?;
+        let temp = dir.join(format!("{FILE}.tmp"));
+        let bytes = serde_json::to_vec_pretty(self).expect("state serialises");
+        let fail = |what: &str, err: std::io::Error| {
+            CliError::Local(format!("{what} {} failed: {err}", temp.display()))
+        };
+        let _removed = fs::remove_file(&temp);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|err| fail("creating", err))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| fail("writing", err))?;
+        drop(file);
+        fs::rename(&temp, dir.join(FILE)).map_err(|err| fail("replacing the state with", err))
+    }
+
+    /// Checks that this state belongs to the member, origin and vault asked
+    /// for.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Usage`] naming what differs.
+    pub(crate) fn check_owner(
+        &self,
+        member: &str,
+        origin: &str,
+        vault: &str,
+        config: Config,
+    ) -> Result<(), CliError> {
+        if self.member != member {
+            return Err(CliError::Usage(
+                "this folder was synced by another key; it is not synced with this one".to_owned(),
+            ));
+        }
+        if self.origin != origin {
+            return Err(CliError::Usage(format!(
+                "this folder was synced with {}, not {origin}",
+                crate::output::sanitize(&self.origin)
+            )));
+        }
+        if self.vault != vault {
+            return Err(CliError::Usage(format!(
+                "this folder was synced to vault {:?}, not {vault:?}; pass --name {}",
+                crate::output::sanitize(&self.vault),
+                crate::output::sanitize(&self.vault)
+            )));
+        }
+        if config == Config::Synced && !self.include_obsidian_config {
+            return Err(CliError::Usage(
+                "--include-obsidian-config is decided when a folder is first synced; this folder \
+                 was synced without it"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Creates `dir` (and the scratch folders in it) with mode 0700 if needed.
+///
+/// # Errors
+///
+/// [`CliError::Local`].
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), CliError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|err| CliError::Local(format!("creating {} failed: {err}", dir.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// VS18: the state file is private, replaced whole, and bound to its owner.
+    #[test]
+    fn vs18_the_state_file_is_private_atomic_and_bound_to_its_owner() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert!(State::load(dir.path()).expect("load").is_none());
+        let mut state = State::fresh("aa", "https://stratum.example", "main", Config::Left);
+        state.revision = 3;
+        state.manifest_etag = Some("\"e\"".to_owned());
+        state.save(dir.path()).expect("save");
+        let path = State::dir(dir.path()).join("state.json");
+        let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(State::load(dir.path()).expect("load"), Some(state.clone()));
+        assert!(
+            !State::dir(dir.path()).join("state.json.tmp").exists(),
+            "no temporary file is left"
+        );
+        assert!(state
+            .check_owner("aa", "https://stratum.example", "main", Config::Left)
+            .is_ok());
+        for (member, origin, vault, config) in [
+            ("bb", "https://stratum.example", "main", Config::Left),
+            ("aa", "https://other.example", "main", Config::Left),
+            ("aa", "https://stratum.example", "notes", Config::Left),
+            ("aa", "https://stratum.example", "main", Config::Synced),
+        ] {
+            assert!(
+                state.check_owner(member, origin, vault, config).is_err(),
+                "{member} {origin} {vault} {config:?}"
+            );
+        }
+        fs::write(&path, b"not json").expect("damage");
+        assert!(State::load(dir.path()).is_err());
+    }
+}

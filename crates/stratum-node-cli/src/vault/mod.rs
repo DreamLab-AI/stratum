@@ -1,0 +1,1058 @@
+//! `stratum vault push|pull|sync|status <dir>`: mirror a folder that a note
+//! editor (Obsidian) edits into the member's own pod.
+//!
+//! The command is member-side only: it signs every request with the
+//! member's own key file through the gate, and needs no change to the node,
+//! the gate or the pod path grammar. See the step 5 contract
+//! (`docs/expectations/step-5.md`, rows VS1 to VS23) and the guide for the
+//! layout, the manifest format, the conflict rule and the limits.
+//!
+//! # Layout in the pod
+//!
+//! Under `vault/<name>/`: `manifest.json`, the one mutable resource (the
+//! current revision), and `blobs/<sha256 hex>`, one immutable resource per
+//! distinct file content. A real file name never becomes a pod name: it is
+//! carried verbatim inside the manifest.
+
+mod manifest;
+mod merge;
+mod remote;
+mod scan;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use self::manifest::{len_u64, Config, Entry, Manifest, MAX_FILE_BYTES, MAX_MANIFEST_BYTES};
+use self::merge::{apply_changes, conflict_path, plan_pull, plan_push, Change, PullAction};
+use self::remote::{BlobPut, GatePod, ManifestCondition, Pod, WriteFailure};
+use self::scan::{hash_file, read_all, scan, sha256_hex, Skipped};
+use self::state::{ensure_private_dir, Base, State};
+use crate::error::CliError;
+use crate::exit;
+use crate::gate::GateClient;
+use crate::origin::GateTarget;
+use crate::output::sanitize;
+use crate::session::Session;
+
+/// The default vault name.
+pub const DEFAULT_VAULT_NAME: &str = "main";
+
+/// Which folder to sync, and how.
+#[derive(Debug, Clone)]
+pub struct VaultOptions {
+    /// The folder a note editor edits. It must exist and must not be a
+    /// symbolic link.
+    pub dir: PathBuf,
+    /// The vault name: `a-z 0-9 -`, at most 64 characters. The vault lives
+    /// at `vault/<name>/` in the member's own pod.
+    pub name: String,
+    /// Sync the editor configuration folder `.obsidian/` too. Decided when a
+    /// folder is first synced and recorded in its state.
+    pub include_obsidian_config: bool,
+}
+
+/// What a command did, for the report.
+#[derive(Debug, Default)]
+pub(crate) struct Report {
+    pub(crate) revision: u64,
+    pub(crate) pulled: Vec<String>,
+    pub(crate) deleted_locally: Vec<String>,
+    pub(crate) pushed: Vec<String>,
+    pub(crate) removed: Vec<String>,
+    pub(crate) renamed: Vec<(String, String)>,
+    pub(crate) conflicts: Vec<(String, String)>,
+    pub(crate) notes: Vec<String>,
+    pub(crate) skipped: Vec<Skipped>,
+    pub(crate) held: Vec<(String, String)>,
+    pub(crate) repaired: Vec<String>,
+    pub(crate) deleted_blobs: usize,
+    pub(crate) up_to_date: bool,
+}
+
+impl Report {
+    /// Whether the person needs to look at something.
+    pub(crate) fn needs_attention(&self) -> bool {
+        !self.conflicts.is_empty() || !self.skipped.is_empty() || !self.held.is_empty()
+    }
+
+    fn json(&self, command: &str) -> serde_json::Value {
+        json!({
+            "command": command,
+            "revision": self.revision,
+            "up_to_date": self.up_to_date,
+            "pulled": self.pulled,
+            "deleted_locally": self.deleted_locally,
+            "pushed": self.pushed,
+            "removed": self.removed,
+            "renamed": self.renamed.iter().map(|(a, b)| json!({"from": a, "to": b})).collect::<Vec<_>>(),
+            "conflicts": self.conflicts.iter().map(|(p, c)| json!({"path": p, "conflict_file": c})).collect::<Vec<_>>(),
+            "notes": self.notes,
+            "skipped": self.skipped.iter().map(|s| json!({"path": s.path, "reason": s.reason})).collect::<Vec<_>>(),
+            "held": self.held.iter().map(|(p, r)| json!({"path": p, "reason": r})).collect::<Vec<_>>(),
+            "repaired_blobs": self.repaired.len(),
+            "deleted_blobs": self.deleted_blobs,
+            "needs_attention": self.needs_attention(),
+        })
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let count = |label: &str, items: &[String]| {
+            (!items.is_empty()).then(|| format!("{label}: {}", items.len()))
+        };
+        out.extend(count("written to the folder", &self.pulled));
+        out.extend(count("deleted from the folder", &self.deleted_locally));
+        out.extend(count("sent to the pod", &self.pushed));
+        out.extend(count("removed from the vault", &self.removed));
+        for (from, to) in &self.renamed {
+            out.push(format!("renamed (no data moved): {from} -> {to}"));
+        }
+        for (path, file) in &self.conflicts {
+            out.push(format!(
+                "CONFLICT {path}: the pod's copy keeps the name; your version is saved as {file}"
+            ));
+        }
+        for (path, reason) in &self.held {
+            out.push(format!("NOT APPLIED {path}: {reason}"));
+        }
+        for skipped in &self.skipped {
+            out.push(format!("SKIPPED {}: {}", skipped.path, skipped.reason));
+        }
+        for note in &self.notes {
+            out.push(format!("note: {note}"));
+        }
+        if !self.repaired.is_empty() {
+            out.push(format!(
+                "repaired {} blob(s) another device's cleanup had removed",
+                self.repaired.len()
+            ));
+        }
+        if self.deleted_blobs > 0 {
+            out.push(format!(
+                "deleted {} superseded blob(s) from the pod",
+                self.deleted_blobs
+            ));
+        }
+        out
+    }
+}
+
+/// Whether [`Engine::locate`] makes the folders a path needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Locate {
+    Existing,
+    Create,
+}
+
+/// How a pull fails to stage a revision.
+enum StageError {
+    /// A blob is missing or does not match the manifest.
+    Incomplete(String),
+    /// Anything else.
+    Other(CliError),
+}
+
+/// Runs the sync against `pod`.
+pub(crate) struct Engine<'a> {
+    pub(crate) pod: &'a dyn Pod,
+    pub(crate) root: &'a Path,
+    pub(crate) member: String,
+    pub(crate) origin: String,
+    pub(crate) name: String,
+    pub(crate) include_obsidian_config: bool,
+}
+
+fn precondition(message: &str) -> CliError {
+    CliError::Server {
+        status: 412,
+        code: "precondition_failed".to_owned(),
+        message: message.to_owned(),
+        details: Vec::new(),
+    }
+}
+
+fn io_err(what: &str, path: &Path, err: &std::io::Error) -> CliError {
+    CliError::Local(format!("{what} {} failed: {err}", path.display()))
+}
+
+impl Engine<'_> {
+    fn config(&self) -> Config {
+        Config::from(self.include_obsidian_config)
+    }
+
+    /// Checks the folder and loads (or starts) its state.
+    pub(crate) fn open_state(&self) -> Result<State, CliError> {
+        let meta = fs::symlink_metadata(self.root)
+            .map_err(|err| io_err("reading the folder", self.root, &err))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CliError::Usage(format!(
+                "{} is not a folder (a symbolic link to one is refused: give the folder itself)",
+                self.root.display()
+            )));
+        }
+        match State::load(self.root)? {
+            Some(state) => {
+                state.check_owner(&self.member, &self.origin, &self.name, self.config())?;
+                Ok(state)
+            }
+            None => Ok(State::fresh(
+                &self.member,
+                &self.origin,
+                &self.name,
+                self.config(),
+            )),
+        }
+    }
+
+    fn read_manifest(&self, state: &State) -> Result<Option<(Manifest, Option<String>)>, CliError> {
+        let Some(fetched) = self.pod.get_manifest()? else {
+            return Ok(None);
+        };
+        let manifest = Manifest::parse(
+            &fetched.bytes,
+            &self.name,
+            Config::from(state.include_obsidian_config),
+        )
+        .map_err(|err| CliError::Refused(format!("the pod's manifest is refused: {err}")))?;
+        Ok(Some((manifest, fetched.etag)))
+    }
+
+    /// Refuses a manifest that is older than, or different from at the same
+    /// revision as, the one last synced.
+    fn check_revision(
+        state: &State,
+        manifest: &Manifest,
+        etag: Option<&String>,
+    ) -> Result<(), CliError> {
+        let older = manifest.revision < state.revision;
+        let altered = manifest.revision == state.revision && etag != state.manifest_etag.as_ref();
+        if older || altered {
+            return Err(CliError::Refused(format!(
+                "the pod's manifest is revision {}, but this folder last synced revision {} \
+                 ({}); nothing was changed",
+                manifest.revision,
+                state.revision,
+                if older {
+                    "older"
+                } else {
+                    "the same revision with other contents"
+                }
+            )));
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ pull
+
+    /// Applies the pod's revision to the folder. Never writes to the pod.
+    pub(crate) fn pull(&self, report: &mut Report) -> Result<(), CliError> {
+        let mut state = self.open_state()?;
+        let state_dir = State::dir(self.root);
+        let mut attempt = 0;
+        let (manifest, etag, plan, staging) = loop {
+            let Some((manifest, etag)) = self.read_manifest(&state)? else {
+                if state.revision > 0 {
+                    return Err(CliError::Refused(format!(
+                        "the pod holds no manifest, but this folder last synced revision {}; \
+                         nothing was changed. To sync this folder afresh, move {} away",
+                        state.revision,
+                        state_dir.display()
+                    )));
+                }
+                report.notes.push("the pod holds no vault yet".to_owned());
+                report.up_to_date = true;
+                return Ok(());
+            };
+            Self::check_revision(&state, &manifest, etag.as_ref())?;
+            if etag.is_none() {
+                return Err(CliError::Protocol(
+                    "the pod answered no entity tag for the manifest, so the vault cannot be \
+                     written conditionally"
+                        .to_owned(),
+                ));
+            }
+            let found = scan(self.root, Config::from(state.include_obsidian_config))
+                .map_err(|err| io_err("reading the folder", self.root, &err))?;
+            report.skipped.clone_from(&found.skipped);
+            let skipped = found.skipped_paths();
+            let plan = plan_pull(&state.files, &found.files, &skipped, &manifest);
+            match self.stage(&plan, &state_dir) {
+                Ok(staging) => break (manifest, etag, plan, staging),
+                Err(StageError::Incomplete(why)) => {
+                    attempt += 1;
+                    if attempt >= 2 {
+                        return Err(CliError::Local(format!(
+                            "revision {} of the vault is incomplete ({why}); nothing was changed. \
+                             A device that holds the bytes repairs it by running \
+                             `stratum vault push`",
+                            manifest.revision
+                        )));
+                    }
+                }
+                Err(StageError::Other(err)) => return Err(err),
+            }
+        };
+        self.apply(&mut state, &plan, &staging, report);
+        let _cleanup = fs::remove_dir_all(&staging);
+        let _cleanup = fs::remove_dir_all(state_dir.join("tmp"));
+        report.up_to_date = plan.is_empty();
+        state.revision = manifest.revision;
+        state.manifest_etag = etag;
+        state.save(self.root)?;
+        report.revision = manifest.revision;
+        Ok(())
+    }
+
+    /// Reads every blob the plan needs into a staging folder, checking each
+    /// against the manifest. Nothing in the vault folder changes.
+    fn stage(
+        &self,
+        plan: &BTreeMap<String, PullAction>,
+        state_dir: &Path,
+    ) -> Result<PathBuf, StageError> {
+        let staging = state_dir.join("stage");
+        let _removed = fs::remove_dir_all(&staging);
+        ensure_private_dir(&staging).map_err(StageError::Other)?;
+        ensure_private_dir(&state_dir.join("tmp")).map_err(StageError::Other)?;
+        let mut needed: BTreeMap<&str, u64> = BTreeMap::new();
+        for action in plan.values() {
+            match action {
+                PullAction::Apply(entry)
+                | PullAction::RestoreRemote(entry)
+                | PullAction::Conflict { entry, .. } => {
+                    needed.insert(entry.sha256.as_str(), entry.size);
+                }
+                _ => {}
+            }
+        }
+        for (sha, size) in needed {
+            let bytes = match self.pod.get_blob(sha, MAX_FILE_BYTES + 1) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    return Err(StageError::Incomplete(format!(
+                        "blob {} is missing",
+                        &sha[..12]
+                    )))
+                }
+                Err(err) => return Err(StageError::Other(err)),
+            };
+            if len_u64(bytes.len()) != size || sha256_hex(&bytes) != sha {
+                return Err(StageError::Incomplete(format!(
+                    "blob {} does not match the manifest",
+                    &sha[..12]
+                )));
+            }
+            let path = staging.join(sha);
+            fs::write(&path, &bytes)
+                .map_err(|err| StageError::Other(io_err("staging", &path, &err)))?;
+        }
+        Ok(staging)
+    }
+
+    fn apply(
+        &self,
+        state: &mut State,
+        plan: &BTreeMap<String, PullAction>,
+        staging: &Path,
+        report: &mut Report,
+    ) {
+        let mut counter = 0u32;
+        let mut tmp = |root: &Path| {
+            counter += 1;
+            State::dir(root).join("tmp").join(format!("t{counter}"))
+        };
+        for (path, action) in plan {
+            let outcome: Result<(), String> = match action {
+                PullAction::Converge(entry) => {
+                    Self::set_base(state, path, entry.as_ref());
+                    Ok(())
+                }
+                PullAction::Apply(entry) | PullAction::RestoreRemote(entry) => {
+                    let expect = state.files.get(path).map(|b| b.sha256.clone());
+                    let expect = if matches!(action, PullAction::RestoreRemote(_)) {
+                        None
+                    } else {
+                        expect
+                    };
+                    self.write_file(
+                        path,
+                        &staging.join(&entry.sha256),
+                        expect.as_deref(),
+                        &tmp(self.root),
+                    )
+                    .map(|()| {
+                        Self::set_base(state, path, Some(entry));
+                        report.pulled.push(path.clone());
+                        if matches!(action, PullAction::RestoreRemote(_)) {
+                            report.notes.push(format!(
+                                "{path} was deleted here and changed in the pod: the pod's \
+                                     version was restored"
+                            ));
+                        }
+                    })
+                }
+                PullAction::Delete => {
+                    let expect = state.files.get(path).map(|b| b.sha256.clone());
+                    self.delete_file(path, expect.as_deref()).map(|()| {
+                        state.files.remove(path);
+                        state.held.remove(path);
+                        report.deleted_locally.push(path.clone());
+                    })
+                }
+                PullAction::KeepLocal => {
+                    state.files.remove(path);
+                    state.held.remove(path);
+                    report.notes.push(format!(
+                        "{path} was deleted in the pod and changed here: your version is kept \
+                         and will be sent by the next push"
+                    ));
+                    Ok(())
+                }
+                PullAction::Conflict {
+                    entry,
+                    local_sha256,
+                } => self
+                    .keep_both(
+                        path,
+                        local_sha256,
+                        &staging.join(&entry.sha256),
+                        &tmp(self.root),
+                    )
+                    .map(|saved| {
+                        Self::set_base(state, path, Some(entry));
+                        report.pulled.push(path.clone());
+                        report.conflicts.push((path.clone(), saved));
+                    }),
+                PullAction::Hold(reason) => Err(reason.clone()),
+            };
+            if let Err(reason) = outcome {
+                state.held.insert(path.clone());
+                report.held.push((path.clone(), reason));
+            }
+        }
+    }
+
+    /// Sets the base of `path` to the pod's entry (or removes it) and clears
+    /// any hold.
+    fn set_base(state: &mut State, path: &str, entry: Option<&Entry>) {
+        state.held.remove(path);
+        match entry {
+            Some(entry) => {
+                state.files.insert(
+                    path.to_owned(),
+                    Base {
+                        sha256: entry.sha256.clone(),
+                        size: entry.size,
+                    },
+                );
+            }
+            None => {
+                state.files.remove(path);
+            }
+        }
+    }
+
+    /// Walks the parents of `rel` under the root without following a link.
+    /// With [`Locate::Create`], missing folders are made.
+    fn locate(&self, rel: &str, mode: Locate) -> Result<PathBuf, String> {
+        let parts: Vec<&str> = rel.split('/').collect();
+        let (last, parents) = parts.split_last().ok_or("the path is empty")?;
+        let mut current = self.root.to_path_buf();
+        for part in parents {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err("a symbolic link is on the path".to_owned())
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err("a file is where a folder is needed".to_owned()),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound && mode == Locate::Create =>
+                {
+                    fs::create_dir(&current).map_err(|e| format!("cannot create a folder: {e}"))?;
+                }
+                Err(err) => return Err(format!("cannot read the path: {err}")),
+            }
+        }
+        current.push(last);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err("a symbolic link is at this path".to_owned())
+            }
+            Ok(meta) if meta.is_dir() => Err("a folder is at this path".to_owned()),
+            Ok(_) => Ok(current),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(current),
+            Err(err) => Err(format!("cannot read the path: {err}")),
+        }
+    }
+
+    /// The digest of the file at `target`, or `None` when there is none.
+    fn current(target: &Path) -> Result<Option<String>, String> {
+        match fs::symlink_metadata(target) {
+            Ok(_) => hash_file(target)
+                .map(|local| Some(local.sha256))
+                .map_err(|err| format!("cannot read it: {err}")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("cannot read it: {err}")),
+        }
+    }
+
+    /// Writes the staged bytes to `rel`, only if the file is still what the
+    /// plan saw (`expect`: its digest, or none for an absent file).
+    fn write_file(
+        &self,
+        rel: &str,
+        staged: &Path,
+        expect: Option<&str>,
+        temp: &Path,
+    ) -> Result<(), String> {
+        let target = self.locate(rel, Locate::Create)?;
+        if Self::current(&target)?.as_deref() != expect {
+            return Err("it changed while the sync ran".to_owned());
+        }
+        fs::copy(staged, temp).map_err(|err| format!("cannot write it: {err}"))?;
+        fs::rename(temp, &target).map_err(|err| {
+            let _gone = fs::remove_file(temp);
+            format!("cannot write it: {err}")
+        })
+    }
+
+    /// Deletes `rel` if it still has the digest `expect`, then removes the
+    /// folders it leaves empty.
+    fn delete_file(&self, rel: &str, expect: Option<&str>) -> Result<(), String> {
+        let target = match self.locate(rel, Locate::Existing) {
+            Ok(target) => target,
+            Err(_) if !self.root.join(rel).exists() => return Ok(()),
+            Err(why) => return Err(why),
+        };
+        match Self::current(&target)? {
+            None => return Ok(()),
+            Some(digest) if Some(digest.as_str()) != expect => {
+                return Err("it changed while the sync ran".to_owned())
+            }
+            Some(_) => {}
+        }
+        fs::remove_file(&target).map_err(|err| format!("cannot delete it: {err}"))?;
+        let mut dir = target.parent();
+        while let Some(parent) = dir {
+            if parent == self.root || fs::remove_dir(parent).is_err() {
+                break;
+            }
+            dir = parent.parent();
+        }
+        Ok(())
+    }
+
+    /// A conflict: saves the folder's version beside `rel`, then lets the
+    /// pod's bytes take the name. Returns the saved name.
+    fn keep_both(
+        &self,
+        rel: &str,
+        local_sha256: &str,
+        staged: &Path,
+        temp: &Path,
+    ) -> Result<String, String> {
+        let saved = conflict_path(rel, local_sha256).map_err(str::to_owned)?;
+        let original = self.locate(rel, Locate::Existing)?;
+        let target = self.locate(&saved, Locate::Create)?;
+        if Self::current(&original)?.as_deref() != Some(local_sha256) {
+            return Err("it changed while the sync ran".to_owned());
+        }
+        match Self::current(&target)? {
+            Some(existing) if existing == local_sha256 => {}
+            Some(_) => {
+                return Err(format!(
+                    "a different file is already named {saved}, so your version cannot be saved \
+                     there; move one of them and pull again"
+                ))
+            }
+            None => {
+                fs::copy(&original, temp)
+                    .map_err(|err| format!("cannot save your version: {err}"))?;
+                if Self::current(temp)?.as_deref() != Some(local_sha256) {
+                    let _gone = fs::remove_file(temp);
+                    return Err("it changed while the sync ran".to_owned());
+                }
+                // A hard link fails if the name exists, so a file made in the
+                // meantime is never replaced.
+                let linked = fs::hard_link(temp, &target);
+                let _gone = fs::remove_file(temp);
+                linked.map_err(|err| format!("cannot save your version as {saved}: {err}"))?;
+            }
+        }
+        let second = temp.with_extension("b");
+        self.write_file(rel, staged, Some(local_sha256), &second)?;
+        Ok(saved)
+    }
+
+    // ------------------------------------------------------------ push
+
+    /// Sends the folder's changes to the pod as a new revision.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one protocol, read top to bottom: check, upload, record, publish, repair, clean up"
+    )]
+    pub(crate) fn push(&self, report: &mut Report) -> Result<(), CliError> {
+        let mut state = self.open_state()?;
+        self.finish_pending_deletes(&mut state, report)?;
+        let found = scan(self.root, Config::from(state.include_obsidian_config))
+            .map_err(|err| io_err("reading the folder", self.root, &err))?;
+        report.skipped.clone_from(&found.skipped);
+
+        let (remote, etag) = if let Some((manifest, etag)) = self.read_manifest(&state)? {
+            Self::check_revision(&state, &manifest, etag.as_ref())?;
+            if manifest.revision != state.revision || etag != state.manifest_etag {
+                return Err(precondition(
+                    "the pod holds a newer revision than this folder last synced: run \
+                     `stratum vault pull` first",
+                ));
+            }
+            (manifest, etag)
+        } else {
+            if state.revision > 0 {
+                return Err(CliError::Refused(format!(
+                    "the pod holds no manifest, but this folder last synced revision {}; \
+                     nothing was changed",
+                    state.revision
+                )));
+            }
+            (Manifest::new(&self.name, 0, Vec::new()), None)
+        };
+
+        let skipped = found.skipped_paths();
+        let plan = plan_push(&state.files, &found.files, &skipped, &state.held, &remote);
+        if plan.changes.is_empty() {
+            report.up_to_date = true;
+            report.revision = remote.revision;
+            return Ok(());
+        }
+
+        // The manifest is built, and its size checked, before any blob is
+        // written.
+        let mut files = apply_changes(&remote, &plan);
+        let size = len_u64(
+            Manifest::new(&self.name, remote.revision + 1, files.clone())
+                .to_bytes()
+                .len(),
+        );
+        if size > MAX_MANIFEST_BYTES {
+            return Err(CliError::Usage(format!(
+                "this vault would need a manifest of {size} bytes ({} files); the most a manifest \
+                 may have is {MAX_MANIFEST_BYTES} bytes. Nothing was sent",
+                files.len()
+            )));
+        }
+
+        // Blobs first.
+        let named: BTreeSet<&str> = remote.files.iter().map(|e| e.pod.as_str()).collect();
+        let mut relied: BTreeMap<String, String> = BTreeMap::new();
+        let mut dropped: BTreeSet<String> = BTreeSet::new();
+        let mut uploaded: BTreeSet<String> = BTreeSet::new();
+        for (path, change) in &plan.changes {
+            let (Change::Add(entry) | Change::Modify(entry)) = change else {
+                continue;
+            };
+            // A blob the current manifest names is already in the pod and is
+            // never deleted while it is named: a rename moves no data.
+            if uploaded.contains(&entry.sha256) || named.contains(entry.sha256.as_str()) {
+                uploaded.insert(entry.sha256.clone());
+                continue;
+            }
+            match self.upload(path, entry, &mut relied) {
+                Ok(()) => {
+                    uploaded.insert(entry.sha256.clone());
+                }
+                Err(why) => {
+                    dropped.insert(path.clone());
+                    report.skipped.push(Skipped {
+                        path: path.clone(),
+                        reason: why,
+                    });
+                }
+            }
+        }
+        // A path whose blob could not be sent keeps the pod's entry.
+        let mut plan = plan;
+        for path in &dropped {
+            plan.changes.remove(path);
+        }
+        plan.renames
+            .retain(|(from, to)| plan.changes.contains_key(from) && plan.changes.contains_key(to));
+        if plan.changes.is_empty() {
+            return Ok(());
+        }
+        files = apply_changes(&remote, &plan);
+        let next = Manifest::new(&self.name, remote.revision + 1, files);
+        let bytes = next.to_bytes();
+
+        // Record the deletes before the manifest is written, so an
+        // interrupted push finishes them.
+        let new_pods: BTreeSet<&str> = next.files.iter().map(|e| e.pod.as_str()).collect();
+        let superseded: BTreeSet<String> = remote
+            .files
+            .iter()
+            .map(|e| e.pod.clone())
+            .filter(|pod| !new_pods.contains(pod.as_str()))
+            .collect();
+        let before = state.pending_deletes.clone();
+        state.pending_deletes.extend(superseded);
+        state.save(self.root)?;
+
+        let condition = match &etag {
+            Some(tag) => ManifestCondition::IfMatch(tag),
+            None => ManifestCondition::Create,
+        };
+        let new_etag = match self.pod.put_manifest(&bytes, condition) {
+            Ok(tag) => tag,
+            Err(failure) => {
+                // Nothing was published: the old revision stands, so nothing
+                // is deleted.
+                state.pending_deletes = before;
+                state.save(self.root)?;
+                return Err(match failure {
+                    WriteFailure::Precondition => precondition(
+                        "another device pushed first, so nothing was published: run \
+                         `stratum vault pull`, then push again",
+                    ),
+                    WriteFailure::TooLarge => CliError::Usage(format!(
+                        "the node refused the manifest ({} bytes) as too large for one resource; \
+                         nothing was published",
+                        bytes.len()
+                    )),
+                    WriteFailure::Failed(err) => err,
+                });
+            }
+        };
+        let Some(new_etag) = new_etag else {
+            return Err(CliError::Protocol(
+                "the pod answered no entity tag for the manifest".to_owned(),
+            ));
+        };
+
+        // Base: the new manifest, except where a path is held or skipped.
+        let mut files: BTreeMap<String, Base> = BTreeMap::new();
+        for entry in &next.files {
+            let keep_old =
+                state.held.contains(&entry.path) || skipped.contains(entry.path.as_str());
+            if keep_old {
+                if let Some(old) = state.files.get(&entry.path) {
+                    files.insert(entry.path.clone(), old.clone());
+                }
+            } else {
+                files.insert(
+                    entry.path.clone(),
+                    Base {
+                        sha256: entry.sha256.clone(),
+                        size: entry.size,
+                    },
+                );
+            }
+        }
+        state.files = files;
+        state.revision = next.revision;
+        state.manifest_etag = Some(new_etag);
+        state.save(self.root)?;
+        report.revision = next.revision;
+        report.renamed.clone_from(&plan.renames);
+        for (path, change) in &plan.changes {
+            match change {
+                Change::Add(_) | Change::Modify(_) => report.pushed.push(path.clone()),
+                Change::Delete => report.removed.push(path.clone()),
+            }
+        }
+
+        // Every blob this push relied on as already present must still be
+        // there now that the manifest names it.
+        for (sha, path) in &relied {
+            if !self.pod.has_blob(sha)? {
+                let bytes = read_checked(self.root, path, sha).map_err(|why| {
+                    CliError::Local(format!(
+                        "blob {} named by revision {} is missing from the pod and {path} no \
+                         longer has its bytes ({why}); a device that holds them repairs it by \
+                         pushing",
+                        &sha[..12],
+                        next.revision
+                    ))
+                })?;
+                self.pod
+                    .put_blob(sha, &bytes)
+                    .map_err(|failure| match failure {
+                        WriteFailure::Failed(err) => err,
+                        _ => CliError::Local(format!("repairing blob {} failed", &sha[..12])),
+                    })?;
+                report.repaired.push(sha.clone());
+            }
+        }
+        self.finish_pending_deletes(&mut state, report)
+    }
+
+    /// Sends one blob with `If-None-Match: *`; a blob already there is
+    /// recorded in `relied` with a path that holds its bytes.
+    fn upload(
+        &self,
+        path: &str,
+        entry: &Entry,
+        relied: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let bytes = read_checked(self.root, path, &entry.sha256)?;
+        match self.pod.put_blob(&entry.sha256, &bytes) {
+            Ok(BlobPut::Created) => Ok(()),
+            Ok(BlobPut::Existed) => {
+                relied.insert(entry.sha256.clone(), path.to_owned());
+                Ok(())
+            }
+            Err(WriteFailure::TooLarge) => Err(format!(
+                "the node refuses a body of {} bytes: its limit on a write is lower",
+                entry.size
+            )),
+            Err(WriteFailure::Precondition) => Err("the pod refused the write".to_owned()),
+            Err(WriteFailure::Failed(err)) => Err(sanitize(&err.to_string())),
+        }
+    }
+
+    /// Deletes the blobs recorded as superseded, after re-reading the
+    /// manifest and dropping every blob it names.
+    fn finish_pending_deletes(
+        &self,
+        state: &mut State,
+        report: &mut Report,
+    ) -> Result<(), CliError> {
+        if state.pending_deletes.is_empty() {
+            return Ok(());
+        }
+        let referenced: BTreeSet<String> = match self.pod.get_manifest()? {
+            Some(fetched) => Manifest::parse(
+                &fetched.bytes,
+                &self.name,
+                Config::from(state.include_obsidian_config),
+            )
+            .map_err(|err| {
+                CliError::Refused(format!(
+                    "the pod's manifest is refused, so no blob is deleted: {err}"
+                ))
+            })?
+            .files
+            .into_iter()
+            .map(|e| e.pod)
+            .collect(),
+            None => BTreeSet::new(),
+        };
+        state
+            .pending_deletes
+            .retain(|sha| !referenced.contains(sha));
+        let todo: Vec<String> = state.pending_deletes.iter().cloned().collect();
+        let mut result = Ok(());
+        for sha in todo {
+            match self.pod.delete_blob(&sha) {
+                Ok(()) => {
+                    state.pending_deletes.remove(&sha);
+                    report.deleted_blobs += 1;
+                }
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+        state.save(self.root)?;
+        result
+    }
+
+    // ---------------------------------------------------------- status
+
+    /// What a pull and a push would do. Writes nothing, to the folder or the pod.
+    pub(crate) fn status(&self, report: &mut Report) -> Result<(), CliError> {
+        let state = self.open_state()?;
+        let found = scan(self.root, Config::from(state.include_obsidian_config))
+            .map_err(|err| io_err("reading the folder", self.root, &err))?;
+        report.skipped.clone_from(&found.skipped);
+        let skipped = found.skipped_paths();
+        let Some((remote, etag)) = self.read_manifest(&state)? else {
+            report.notes.push(if state.revision > 0 {
+                format!(
+                    "the pod holds no manifest, but this folder last synced revision {}",
+                    state.revision
+                )
+            } else {
+                "the pod holds no vault yet; a push would create revision 1".to_owned()
+            });
+            let plan = plan_push(
+                &state.files,
+                &found.files,
+                &skipped,
+                &state.held,
+                &Manifest::new(&self.name, 0, Vec::new()),
+            );
+            report.pushed = plan.changes.keys().cloned().collect();
+            return Ok(());
+        };
+        Self::check_revision(&state, &remote, etag.as_ref())?;
+        report.revision = remote.revision;
+        let pull = plan_pull(&state.files, &found.files, &skipped, &remote);
+        for (path, action) in &pull {
+            match action {
+                PullAction::Converge(_) | PullAction::KeepLocal => {}
+                PullAction::Apply(_) | PullAction::RestoreRemote(_) => {
+                    report.pulled.push(path.clone());
+                }
+                PullAction::Delete => report.deleted_locally.push(path.clone()),
+                PullAction::Conflict { local_sha256, .. } => {
+                    let saved = conflict_path(path, local_sha256)
+                        .unwrap_or_else(|why| format!("(no name: {why})"));
+                    report.conflicts.push((path.clone(), saved));
+                }
+                PullAction::Hold(reason) => report.held.push((path.clone(), reason.clone())),
+            }
+        }
+        if remote.revision == state.revision && etag == state.manifest_etag {
+            let plan = plan_push(&state.files, &found.files, &skipped, &state.held, &remote);
+            for (path, change) in &plan.changes {
+                match change {
+                    Change::Add(_) | Change::Modify(_) => report.pushed.push(path.clone()),
+                    Change::Delete => report.removed.push(path.clone()),
+                }
+            }
+            report.renamed = plan.renames;
+        } else {
+            report
+                .notes
+                .push("the pod has a newer revision: pull before pushing".to_owned());
+        }
+        report.up_to_date = report.pulled.is_empty()
+            && report.deleted_locally.is_empty()
+            && report.pushed.is_empty()
+            && report.removed.is_empty()
+            && report.conflicts.is_empty();
+        if !state.pending_deletes.is_empty() {
+            report.notes.push(format!(
+                "{} superseded blob(s) will be deleted by the next push",
+                state.pending_deletes.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reads `rel` under `root` without following a link, checking its digest.
+fn read_checked(root: &Path, rel: &str, sha256: &str) -> Result<Vec<u8>, String> {
+    let mut current = root.to_path_buf();
+    for part in rel.split('/') {
+        current.push(part);
+        let meta =
+            fs::symlink_metadata(&current).map_err(|err| format!("cannot read it: {err}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("it is now a symbolic link".to_owned());
+        }
+    }
+    let bytes = read_all(&current).map_err(|err| format!("cannot read it: {err}"))?;
+    if sha256_hex(&bytes) != sha256 {
+        return Err("it changed while the sync ran".to_owned());
+    }
+    Ok(bytes)
+}
+
+impl Session {
+    fn vault_run(
+        &self,
+        target: &GateTarget,
+        options: &VaultOptions,
+        command: &str,
+    ) -> Result<u8, CliError> {
+        let key = self.key()?;
+        let member = key.public().to_hex();
+        let gate = GateClient::new(target.clone())?.with_busy_retries(*self.output());
+        let pod = GatePod::new(gate, key, &options.name)?;
+        let engine = Engine {
+            pod: &pod,
+            root: &options.dir,
+            member,
+            origin: target.origin().as_str(),
+            name: options.name.clone(),
+            include_obsidian_config: options.include_obsidian_config,
+        };
+        let mut report = Report::default();
+        let result = match command {
+            "pull" => engine.pull(&mut report),
+            "push" => engine.push(&mut report),
+            "status" => engine.status(&mut report),
+            _ => engine
+                .pull(&mut report)
+                .and_then(|()| engine.push(&mut report)),
+        };
+        // What was done before a failure is still worth saying.
+        for line in report.lines() {
+            self.output().note(&line)?;
+        }
+        result?;
+        self.output().json(&report.json(command))?;
+        if report.up_to_date && !report.needs_attention() {
+            self.output().line(&format!(
+                "vault {} is up to date (revision {})",
+                options.name, report.revision
+            ))?;
+        } else {
+            self.output().line(&format!(
+                "vault {} at revision {}",
+                options.name, report.revision
+            ))?;
+        }
+        if report.needs_attention() && command != "status" {
+            return Ok(exit::VAULT_ATTENTION);
+        }
+        Ok(exit::OK)
+    }
+
+    /// `stratum vault pull <dir>`: applies the pod's current revision to the
+    /// folder, keeping both versions of anything changed on both sides.
+    /// Never writes to the pod.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Usage`] for a folder or name that is refused, a revision
+    /// that is incomplete or refused as hostile, and key, transport and
+    /// server errors.
+    pub fn vault_pull(&self, target: &GateTarget, options: &VaultOptions) -> Result<u8, CliError> {
+        self.vault_run(target, options, "pull")
+    }
+
+    /// `stratum vault push <dir>`: publishes the folder's changes as a new
+    /// revision (blobs first, the manifest last, all writes conditional).
+    /// Refuses, with exit 31, when the pod holds a newer revision.
+    ///
+    /// # Errors
+    ///
+    /// As [`vault_pull`](Self::vault_pull); `precondition_failed` when
+    /// another device pushed first.
+    pub fn vault_push(&self, target: &GateTarget, options: &VaultOptions) -> Result<u8, CliError> {
+        self.vault_run(target, options, "push")
+    }
+
+    /// `stratum vault sync <dir>`: a pull, then a push.
+    ///
+    /// # Errors
+    ///
+    /// As [`vault_pull`](Self::vault_pull) and [`vault_push`](Self::vault_push).
+    pub fn vault_sync(&self, target: &GateTarget, options: &VaultOptions) -> Result<u8, CliError> {
+        self.vault_run(target, options, "sync")
+    }
+
+    /// `stratum vault status <dir>`: what a pull and a push would do. Writes
+    /// nothing to the folder or the pod.
+    ///
+    /// # Errors
+    ///
+    /// As [`vault_pull`](Self::vault_pull).
+    pub fn vault_status(
+        &self,
+        target: &GateTarget,
+        options: &VaultOptions,
+    ) -> Result<u8, CliError> {
+        self.vault_run(target, options, "status")
+    }
+}
