@@ -48,15 +48,23 @@ db_for_owner() {
 }
 
 # Row count of public.memory_entries. Prints "unavailable" when the table does
-# not exist yet (a member whose memory server never started).
+# not exist yet (a member whose memory server never started). Two statements,
+# because Postgres resolves every relation a statement names before it runs
+# any of it: one statement that both tests for the table and counts its rows
+# fails with "relation does not exist" when the table is absent.
 rows_in() {
-  local pg="$1" db="$2" n
-  if n="$(docker exec "$pg" psql -U "$ADMIN_ROLE" -w -d "$db" -v ON_ERROR_STOP=1 -tAc \
-    "SELECT CASE WHEN to_regclass('public.memory_entries') IS NULL THEN 'unavailable' ELSE (SELECT count(*)::text FROM public.memory_entries) END")"; then
-    printf '%s' "$n"
-  else
-    return 1
-  fi
+  local pg="$1" db="$2" present n
+  present="$(docker exec "$pg" psql -U "$ADMIN_ROLE" -w -d "$db" -v ON_ERROR_STOP=1 -tAc \
+    "SELECT to_regclass('public.memory_entries') IS NOT NULL")" || return 1
+  case "$present" in
+    f) printf 'unavailable'; return 0 ;;
+    t) ;;
+    *) return 1 ;;
+  esac
+  n="$(docker exec "$pg" psql -U "$ADMIN_ROLE" -w -d "$db" -v ON_ERROR_STOP=1 -tAc \
+    "SELECT count(*) FROM public.memory_entries")" || return 1
+  [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$n"
 }
 
 cmd_dump() {
@@ -81,7 +89,7 @@ cmd_dump() {
     fi
     chmod 0600 -- "${out}.partial"
     mv -f -- "${out}.partial" "$out"
-    rows="$(rows_in "$pg" "$db")" || rows="unavailable"
+    rows="$(rows_in "$pg" "$db")" || rows="unread"
     echo "dumped db=${db} file=${out} rows_after_dump=${rows}"
     count=$((count + 1))
   done <<< "$dbs"
@@ -124,13 +132,17 @@ cmd_restore() {
       --single-transaction; then
     die "restore of ${db} failed; the transaction was rolled back, so ${db} is as provisioned"
   fi
-  echo "restored db=${db} rows=$(rows_in "$pg" "$db")"
+  local rows
+  rows="$(rows_in "$pg" "$db")" || die "${db} was restored, but its rows could not be counted"
+  echo "restored db=${db} rows=${rows}"
 }
 
 cmd_count() {
   local pg="${1:?missing pg_container}" owner="${2:?missing owner_hex}" db
   db="$(db_for_owner "$owner")"
-  echo "db=${db} rows=$(rows_in "$pg" "$db")"
+  local rows
+  rows="$(rows_in "$pg" "$db")" || die "could not read ${db}"
+  echo "db=${db} rows=${rows}"
 }
 
 case "${1:-}" in
