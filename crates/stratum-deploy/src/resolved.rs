@@ -180,17 +180,32 @@ fn listen_value(service: &Service) -> Option<&str> {
 /// The alias the release files bind the node's administrator listener to.
 const ADMIN_ALIAS: &str = "node-admin-listener";
 
+/// The network names of a service's `networks`, from either shape Compose
+/// can give: a map keyed by network, or a list of names.
+fn network_names(networks: Option<&serde_json::Value>) -> Vec<String> {
+    match networks {
+        Some(serde_json::Value::Object(map)) => map.keys().cloned().collect(),
+        Some(serde_json::Value::Array(list)) => list
+            .iter()
+            .filter_map(|n| n.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Checks that the node's administrator listener is bound through
-/// `node-admin-listener` and that exactly one network of the node carries that
-/// alias, and that network is not `node-pod` (issue 123). It is an
-/// allowlist: anything else is a problem, so an override that copies the
-/// node's `command` with `--listen 0.0.0.0:7460`, one that drops `--listen`
-/// (the image default is `0.0.0.0:7460`), a different port, an alias on
-/// `node-pod` or on two networks all say so, whichever way Docker resolves a
-/// name on several networks.
+/// `node-admin-listener`, and that exactly one network of the node carries
+/// that alias, which no other service is attached to (the pod server above
+/// all; the check follows the resolved attachments, not a network's name),
+/// and which is `federation` when the node is on it (with the federation
+/// overlay Docker forwards the published port there). It is an allowlist:
+/// anything else is a problem, so an override that copies the node's
+/// `command` with `--listen 0.0.0.0:7460`, one that drops `--listen`, a
+/// different port, or an alias in the wrong place all say so, whichever way
+/// Docker resolves a name on several networks.
 ///
-/// The result is warnings, never a refusal: the controller still starts on
-/// such a listener with `--bind-private-network`.
+/// The result is warnings, never a refusal: this tool builds and starts
+/// nothing (`stratum-instance` is the one that refuses at start).
 ///
 /// # Errors
 /// The text is not a Compose configuration, or it has no `node` service: a
@@ -206,8 +221,12 @@ pub fn admin_listen_problems(json: &str) -> Result<Vec<String>, String> {
     let want = format!("{ADMIN_ALIAS}:7460");
     let mut problems = Vec::new();
     match listen_value(node) {
+        None if node.command.is_none() && node.entrypoint.is_none() => problems.push(
+            "the node has no command, so it binds the image default, 0.0.0.0:7460 (every network of the node)"
+                .to_owned(),
+        ),
         None => problems.push(
-            "the node has no --listen, so it binds the image default, 0.0.0.0:7460 (every network of the node)"
+            "the node command has no --listen, so it binds its configured address (loopback by default) and the administrator port will not answer"
                 .to_owned(),
         ),
         Some(listen) if listen == want => {}
@@ -218,6 +237,7 @@ pub fn admin_listen_problems(json: &str) -> Result<Vec<String>, String> {
             _ => format!("the node's --listen is {listen}, not {want}"),
         }),
     }
+    let node_networks = network_names(node.networks.as_ref());
     let carriers: Vec<&str> = node
         .networks
         .as_ref()
@@ -234,10 +254,30 @@ pub fn admin_listen_problems(json: &str) -> Result<Vec<String>, String> {
         })
         .unwrap_or_default();
     match carriers.as_slice() {
-        ["node-pod"] => problems.push(format!(
-            "the {ADMIN_ALIAS} alias is on node-pod, the network the pod server is on"
-        )),
-        [_] => {}
+        [carrier] => {
+            let sharers: Vec<&str> = config
+                .services
+                .iter()
+                .filter(|(name, _)| name.as_str() != "node")
+                .filter(|(_, svc)| {
+                    network_names(svc.networks.as_ref())
+                        .iter()
+                        .any(|n| n == carrier)
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if !sharers.is_empty() {
+                problems.push(format!(
+                    "the {ADMIN_ALIAS} alias is on network {carrier}, which is shared with {}",
+                    sharers.join(", ")
+                ));
+            }
+            if *carrier != "federation" && node_networks.iter().any(|n| n == "federation") {
+                problems.push(format!(
+                    "the {ADMIN_ALIAS} alias is on {carrier} but the node is on federation, where the published port goes with the federation overlay, so the administrator port will not answer on host loopback"
+                ));
+            }
+        }
         many => problems.push(format!(
             "the {ADMIN_ALIAS} alias is on {} networks of the node ({}), not exactly one",
             many.len(),
@@ -420,7 +460,7 @@ mod tests {
             (
                 "no --listen",
                 r#"["serve","--bind-private-network"]"#,
-                "image default",
+                "has no --listen",
             ),
         ] {
             let found = problems(command, GOOD_NETWORKS);
@@ -432,29 +472,99 @@ mod tests {
         }
     }
 
+    fn with_services(node: &str, others: &str) -> String {
+        format!(r#"{{"services":{{"node":{node}{others}}}}}"#)
+    }
+
     #[test]
-    fn the_alias_must_be_on_exactly_one_network_and_not_node_pod() {
-        for (what, networks, want) in [
+    fn the_alias_must_be_on_exactly_one_network_that_nothing_else_shares() {
+        let node =
+            |networks: &str| format!(r#"{{"command":{GOOD_COMMAND},"networks":{networks}}}"#);
+        let pod = |networks: &str| format!(r#","pod":{{"networks":{networks}}}"#);
+        let problems_of = |n: &str, o: &str| {
+            admin_listen_problems(&with_services(&node(n), o)).expect("a configuration")
+        };
+        for (what, networks, others, want) in [
             (
                 "two",
                 r#"{"node-edge":{"aliases":["node-admin-listener"]},"federation":{"aliases":["node-admin-listener"]}}"#,
+                pod(r#"{"node-pod":null}"#),
                 "2 networks",
             ),
             (
                 "none",
                 r#"{"node-edge":null,"node-pod":null}"#,
+                pod(r#"{"node-pod":null}"#),
                 "0 networks",
             ),
-            ("a list", r#"["node-edge","node-pod"]"#, "0 networks"),
             (
-                "node-pod",
+                "a list",
+                r#"["node-edge","node-pod"]"#,
+                pod(r#"{"node-pod":null}"#),
+                "0 networks",
+            ),
+            (
+                "the pod's network",
                 r#"{"node-pod":{"aliases":["node-admin-listener"]},"node-edge":null}"#,
-                "alias is on node-pod",
+                pod(r#"{"node-pod":null}"#),
+                "shared with pod",
+            ),
+            (
+                "a differently named shared network",
+                r#"{"custom":{"aliases":["node-admin-listener"]}}"#,
+                pod(r#"["custom"]"#),
+                "shared with pod",
+            ),
+            (
+                "federation with the alias left on node-edge",
+                r#"{"node-edge":{"aliases":["node-admin-listener"]},"federation":null,"node-pod":null}"#,
+                pod(r#"{"node-pod":null}"#),
+                "node is on federation",
             ),
         ] {
-            let found = problems(GOOD_COMMAND, networks);
+            let found = problems_of(networks, &others);
             assert!(found.iter().any(|p| p.contains(want)), "{what}: {found:?}");
         }
+    }
+
+    #[test]
+    fn a_command_without_listen_and_no_command_are_told_apart() {
+        let networks = r#"{"node-edge":{"aliases":["node-admin-listener"]}}"#;
+        let none =
+            admin_listen_problems(&with_services(&format!(r#"{{"networks":{networks}}}"#), ""))
+                .expect("a configuration");
+        assert!(
+            none.iter()
+                .any(|p| p.contains("no command, so it binds the image default")),
+            "{none:?}"
+        );
+        let without = admin_listen_problems(&with_services(
+            &format!(r#"{{"command":["serve"],"networks":{networks}}}"#),
+            "",
+        ))
+        .expect("a configuration");
+        assert!(
+            without
+                .iter()
+                .any(|p| p.contains("has no --listen") && p.contains("will not answer")),
+            "{without:?}"
+        );
+        assert!(
+            !without.iter().any(|p| p.contains("image default")),
+            "{without:?}"
+        );
+        // The flags can sit in the entrypoint.
+        let entry = admin_listen_problems(&with_services(
+            &format!(
+                r#"{{"entrypoint":["stratumd","--listen","0.0.0.0:7460"],"networks":{networks}}}"#
+            ),
+            "",
+        ))
+        .expect("a configuration");
+        assert!(
+            entry.iter().any(|p| p.contains("every network")),
+            "{entry:?}"
+        );
     }
 
     #[test]

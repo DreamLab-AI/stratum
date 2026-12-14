@@ -277,12 +277,47 @@ fn gd20_the_federation_overlay_needs_the_compose_floor_too() {
     );
 }
 
+/// With the federation overlay named, the alias is on federation and the full
+/// path is silent; left on node-edge (an override that merged the networks
+/// the wrong way) it is said, and the build goes ahead.
+#[test]
+fn gd20_the_federation_shape_is_silent_and_a_misplaced_alias_is_said() {
+    for (leak, said) in [(None, false), (Some("admin-alias-stays"), true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = host(tmp.path());
+        let release = tmp.path().join("release");
+        let text = format!(
+            "{}STRATUM_NODE_OVERRIDES=compose.federation.yml\n",
+            stratum_deploy::testing::instance_text_in(
+                &tmp.path().join("state").to_string_lossy(),
+                &release.to_string_lossy(),
+            )
+        );
+        h.with(|w| {
+            w.texts
+                .insert("/etc/stratum/instances/forum.env".into(), text);
+            w.overlay_leaks = leak.into_iter().map(str::to_owned).collect();
+        });
+        with_release_files(&h, tmp.path());
+        let run = run_agreeing(&h, tmp.path(), &options());
+        run.result
+            .unwrap_or_else(|e| panic!("a warning must not stop the run: {e}\n{}", run.out));
+        assert_eq!(
+            run.out.contains("node is on federation"),
+            said,
+            "{leak:?}: {}",
+            run.out
+        );
+        assert!(!run.out.contains("shared with"), "{leak:?}: {}", run.out);
+    }
+}
+
 /// An alias on node-pod, or a configuration that cannot be read, is said on
 /// the screen too, and neither stops the build.
 #[test]
 fn gd20_an_alias_on_the_pod_network_and_an_unreadable_configuration_are_said() {
     for (leak, want) in [
-        ("admin-alias-pod", "alias is on 2 networks"),
+        ("admin-alias-pod", "shared with pod"),
         ("config-unreadable", "could not be checked"),
     ] {
         let tmp = tempfile::tempdir().unwrap();

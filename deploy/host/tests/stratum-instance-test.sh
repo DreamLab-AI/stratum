@@ -141,7 +141,8 @@ config_with_host_ip() { # HOST_IP (empty: no host_ip line)
         printf 'name: stratum-forum\nservices:\n  gate:\n    image: stratum-gate:test\n    ports:\n      - mode: ingress\n'
         [[ -z $1 ]] || printf '        host_ip: %s\n' "$1"
         printf '        target: 7461\n        published: "7471"\n        protocol: tcp\n    restart: unless-stopped\n'
-        printf '  node:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 7460\n        published: "7470"\n        protocol: tcp\n'
+        printf '  node:\n    command:\n      - serve\n      - --listen\n      - node-admin-listener:7460\n    networks:\n      node-edge:\n        aliases:\n          - node-admin-listener\n      node-pod: null\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 7460\n        published: "7470"\n        protocol: tcp\n'
+        printf '  pod:\n    networks:\n      node-pod: null\n'
         printf 'networks:\n  gate-edge:\n    name: stratum-forum_gate-edge\n'
     } >"$STRATUM_TEST_CONFIG"
 }
@@ -395,37 +396,80 @@ reset
 run_wrapper nosuch node ps
 expect_rc "an unknown instance is refused" 2 && expect_err_has "an unknown instance is refused" "no instance file" && pass "an unknown instance is refused"
 
-# Issue 123: a resolved node that does not bind through the alias on one
-# network is warned about on the starting path, and still started.
-admin_config() { # LISTEN-ITEMS NETWORKS-YAML
+# Issue 123: a resolved node that does not bind its administrator listener
+# through the alias is refused when it is the node service being started (a
+# definite exposure or a certain start failure), warned about otherwise, and
+# never checked against a release that has no alias of its own.
+admin_config() { # NODE-SECTIONS-YAML [EXTRA-SERVICES-YAML]
     {
-        printf 'name: stratum-forum\nservices:\n  node:\n    command:\n%b    networks:\n%b' "$1" "$2"
+        printf 'name: stratum-forum\nservices:\n  node:\n%b' "$1"
         printf '    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 7460\n        published: "7470"\n        protocol: tcp\n'
+        printf '  pod:\n    networks:\n      node-pod: null\n%b' "${2:-}"
         printf 'networks:\n  node-edge:\n    name: stratum-forum_node-edge\n'
     } >"$STRATUM_TEST_CONFIG"
 }
-good_cmd='      - serve\n      - --listen\n      - node-admin-listener:7460\n'
-good_nets='      node-edge:\n        aliases:\n          - node-admin-listener\n      node-pod: null\n'
-two_nets='      node-edge:\n        aliases:\n          - node-admin-listener\n      federation:\n        aliases:\n          - node-admin-listener\n'
+good_cmd='    command:\n      - serve\n      - --listen\n      - node-admin-listener:7460\n'
+good_nets='    networks:\n      node-edge:\n        aliases:\n          - node-admin-listener\n      node-pod: null\n'
+alias_on() { # NETWORK...: a networks section with the alias on each
+    local n out='    networks:\n'
+    for n in "$@"; do out+="      $n:\n        aliases:\n          - node-admin-listener\n"; done
+    printf '%s' "$out"
+}
+# label|node sections|extra services|expected: ok, WARN text or REFUSE text
 for case in \
-    "ok|$good_cmd|$good_nets|" \
-    "all|      - serve\n      - --listen\n      - 0.0.0.0:7460\n|$good_nets|--listen is 0.0.0.0:7460" \
-    "joined|      - --listen=0.0.0.0:7460\n|$good_nets|--listen is 0.0.0.0:7460" \
-    "port|      - --listen\n      - node-admin-listener:9999\n|$good_nets|--listen is node-admin-listener:9999" \
-    "none|      - serve\n|$good_nets|--listen is absent" \
-    "two|$good_cmd|$two_nets|on 2 networks" \
-    "missing|$good_cmd|      node-edge: null\n|on 0 networks" \
-    "pod|$good_cmd|      node-pod:\n        aliases:\n          - node-admin-listener\n|on node-pod"; do
-    IFS="|" read -r label cmd nets want <<<"$case"
-    reset; admin_config "$cmd" "$nets"
+    "ok|$good_cmd$good_nets||ok" \
+    "all|    command:\n      - serve\n      - --listen\n      - 0.0.0.0:7460\n$good_nets||REFUSE every network" \
+    "ipv6 all|    command:\n      - --listen=[::]:7460\n$good_nets||REFUSE every network" \
+    "long ipv6 all|    command:\n      - --listen\n      - '[0:0:0:0:0:0:0:0]:7460'\n$good_nets||REFUSE every network" \
+    "no command|$good_nets||REFUSE image default" \
+    "entrypoint|    entrypoint:\n      - stratumd\n      - --listen\n      - 0.0.0.0:7460\n$good_nets||REFUSE every network" \
+    "command without listen|    command:\n      - serve\n$good_nets||WARN has no --listen" \
+    "port|    command:\n      - --listen\n      - node-admin-listener:9999\n$good_nets||WARN not node-admin-listener:7460" \
+    "another name|    command:\n      - --listen\n      - edge.example:7460\n$good_nets||WARN not node-admin-listener:7460" \
+    "two|$good_cmd$(alias_on node-edge federation)||WARN on 2 networks" \
+    "none|$good_cmd    networks:\n      node-edge: null\n||REFUSE on no network" \
+    "pod|$good_cmd$(alias_on node-pod)||REFUSE shared with pod" \
+    "shared custom|$good_cmd$(alias_on shared)|  gate:\n    networks:\n      shared: null\n|REFUSE shared with gate" \
+    "federation left on node-edge|$good_cmd$(alias_on node-edge)    networks:\n      federation: null\n||WARN federation"; do
+    IFS="|" read -r label cmd extra want <<<"$case"
+    kind=${want%% *}; text=${want#* }
+    reset; admin_config "$cmd" "$extra"
+    if [[ $label == "federation left on node-edge" ]]; then
+        admin_config "$good_cmd$(alias_on node-edge)      federation: null\n"
+    fi
     run_wrapper forum node up -d
     name="I123 wrapper: node listener case '$label'"
-    if [[ -z $want ]]; then
-        if expect_rc "$name" 0 && [[ $ERR != *WARNING* ]] && log_has " up -d"; then pass "$name is silent"; else fail "$name is silent" "stderr: $ERR"; fi
-    else
-        if expect_rc "$name" 0 && expect_err_has "$name" "$want" && log_has " up -d"; then pass "$name warns and still starts"; fi
-    fi
+    case $kind in
+        ok) if expect_rc "$name" 0 && [[ $ERR != *WARNING* && $ERR != *REFUSED* ]] && log_has " up -d"; then pass "$name is silent"; else fail "$name is silent" "stderr: $ERR"; fi ;;
+        WARN) if expect_rc "$name" 0 && expect_err_has "$name" "WARNING" "$text" && log_has " up -d"; then pass "$name warns and still starts"; fi ;;
+        REFUSE) if expect_rc "$name" 1 && expect_err_has "$name" "REFUSED" "$text" "nothing was started" && ! log_has " up -d"; then pass "$name is refused before up"; fi ;;
+    esac
 done
+
+# The escape key, the other subcommands and an older release.
+all_cmd='    command:\n      - serve\n      - --listen\n      - 0.0.0.0:7460\n'
+reset; admin_config "$all_cmd$good_nets"; set_key "$INST/forum.env" STRATUM_ALLOW_ADMIN_LISTEN 1
+run_wrapper forum node up -d
+if expect_rc "I123 escape key" 0 && expect_err_has "I123 escape key" "WARNING" "every network" && log_has " up -d"; then
+    pass "I123 wrapper: STRATUM_ALLOW_ADMIN_LISTEN=1 turns the refusal into a warning"; fi
+for args in "up -d gate" "run --rm restore" "ps"; do
+    reset; admin_config "$all_cmd$good_nets"
+    # shellcheck disable=SC2086
+    run_wrapper forum node $args
+    if expect_rc "I123 not the node: $args" 0 && [[ $ERR != *REFUSED* ]]; then pass "I123 wrapper: '$args' does not start the node service, so it is not refused"
+    else fail "I123 wrapper: '$args' does not start the node service, so it is not refused" "stderr: $ERR"; fi
+done
+for args in "up -d node" "restart" "create" "start node"; do
+    reset; admin_config "$all_cmd$good_nets"
+    # shellcheck disable=SC2086
+    run_wrapper forum node $args
+    if expect_rc "I123 the node: $args" 1 && expect_err_has "I123 the node: $args" "REFUSED"; then pass "I123 wrapper: '$args' starts the node service, so it is refused"; fi
+done
+reset; admin_config "$all_cmd$good_nets"; cp "$REL/deploy/compose.yml" "$T/compose.keep"; grep -v 'node-admin-listener' "$T/compose.keep" >"$REL/deploy/compose.yml"
+run_wrapper forum node up -d
+if expect_rc "I123 older release" 0 && [[ -z $ERR ]] && log_has " up -d"; then pass "I123 wrapper: a release without the alias is not checked (rollback still starts)"
+else fail "I123 wrapper: a release without the alias is not checked (rollback still starts)" "stderr: $ERR"; fi
+cp "$T/compose.keep" "$REL/deploy/compose.yml"
 
 # FT54, the wrapper's side: a resolved configuration off loopback starts nothing.
 for case in 0.0.0.0 '' '"::"'; do
@@ -955,6 +999,42 @@ if [[ ${STRATUM_INSTANCE_TEST_COMPOSE:-0} == 1 ]]; then
             [[ $(node_listen "$T/c.out") == "node-admin-listener:7460" ]]; then
             pass "I123 $label: --listen is node-admin-listener:7460 and the alias is on $want only"
         else fail "I123 $label: --listen is node-admin-listener:7460 and the alias is on $want only" "$(cat "$T/c.err"; echo "listen: $(node_listen "$T/c.out")"; echo "alias on: $(alias_networks "$T/c.out")")"; fi
+    done
+    # The documented post-upgrade read: the node service alone, so that the
+    # gate's and the pod's own --listen flags are not in it.
+    for case in "base:" "federation:compose.federation.yml"; do
+        IFS=: read -r label overlays <<<"$case"
+        files=("${admin[@]}")
+        [[ -z $overlays ]] || files+=(-f "$DEPLOY/$overlays")
+        got=$("${files[@]}" --env-file "$INST/forum.env" config node 2>"$T/c.err" | grep -A1 -- '- --listen$' | paste -sd ' ' - | tr -s ' ') || true
+        if [[ $got == "- --listen - node-admin-listener:7460" ]]; then
+            pass "I123 $label: 'config node | grep -A1' shows the node's --listen alone"
+        else fail "I123 $label: 'config node | grep -A1' shows the node's --listen alone" "got: $got $(cat "$T/c.err")"; fi
+    done
+    # The wrapper's own check (admin_listener_problems), on real Compose
+    # output: the four supported shapes are silent, and an override that
+    # copies the node command with 0.0.0.0 is refused, alone and layered
+    # after the federation overlay (the override a memory-grant node carries).
+    reset
+    set_key "$INST/forum.env" STRATUM_FEDERATION_CA_FILE /etc/ssl/stratum-test-ca.pem
+    set_key "$INST/forum.env" STRATUM_EGRESS_BRIDGE /srv/bridge/stratum-forum/egress
+    printf 'services:\n  node:\n    command:\n      - serve\n      - --listen\n      - 0.0.0.0:7460\n      - --bind-private-network\n' >"$T/bad.yml"
+    for case in "base:|ok" "pods-only:compose.pods-only.yml|ok" "federation:compose.federation.yml|ok" \
+        "federation+egress:compose.federation.yml:compose.egress.yml|ok" \
+        "bad override:$T/bad.yml|refused" "federation+bad override:compose.federation.yml:$T/bad.yml|refused"; do
+        IFS='|' read -r head want <<<"$case"
+        label=${head%%:*}; overs=${head#*:}; [[ $head == *:* ]] || overs=''
+        [[ $label == base ]] && overs=''
+        : >"$LOG"
+        set_key "$INST/forum.env" STRATUM_NODE_OVERRIDES "$overs"
+        STRATUM_TEST_REAL_CONFIG=1 run_wrapper forum node up -d
+        name="I123 wrapper on real Compose output, $label"
+        if [[ $want == ok ]]; then
+            if expect_rc "$name" 0 && [[ $ERR != *WARNING* && $ERR != *REFUSED* ]] && log_has " up -d"; then pass "$name: silent"
+            else fail "$name: silent" "stderr: $ERR"; fi
+        else
+            if expect_rc "$name" 1 && expect_err_has "$name" "REFUSED" "every network" && ! log_has " up -d"; then pass "$name: refused"; fi
+        fi
     done
     unset STRATUM_FEDERATION_CA_FILE STRATUM_EGRESS_BRIDGE
 else

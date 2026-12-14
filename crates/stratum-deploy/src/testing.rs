@@ -631,19 +631,37 @@ fn node_config_json(w: &World) -> String {
     if !honoured {
         gate_networks["proxy-gate"] = serde_json::Value::Null;
     }
-    // The alias on the network that carries the published port; the
-    // federation overlay moves it to `federation` (and a leak puts it on
-    // node-pod too, as a local override that gets the merge wrong would).
+    // The alias on the network that carries the published port: node-edge,
+    // or federation when the instance names the federation overlay, which
+    // also puts the node on that network. A leak puts it on the pod's
+    // network instead, as a local override that gets the merge wrong would.
     let alias = serde_json::json!({"aliases": ["node-admin-listener"]});
-    let mut node_networks = serde_json::json!({"node-pod": null, "node-edge": alias});
-    if w.overlay_leaks.iter().any(|l| l == "admin-alias-pod") {
-        node_networks["node-pod"] = alias;
-    }
+    let federation = crate::preflight::names_overlay(
+        &instance_value(w, "STRATUM_NODE_OVERRIDES")
+            .map(|v| v.split(':').map(str::to_owned).collect::<Vec<_>>())
+            .unwrap_or_default(),
+        std::path::Path::new(&instance_value(w, "STRATUM_RELEASE_DIR").unwrap_or_default()),
+        crate::preflight::FEDERATION_OVERLAY,
+    );
+    let mut node_networks = serde_json::json!({"node-pod": null, "node-edge": null});
+    let carrier = if w.overlay_leaks.iter().any(|l| l == "admin-alias-pod") {
+        "node-pod"
+    } else if federation {
+        node_networks["federation"] = serde_json::Value::Null;
+        if w.overlay_leaks.iter().any(|l| l == "admin-alias-stays") {
+            "node-edge"
+        } else {
+            "federation"
+        }
+    } else {
+        "node-edge"
+    };
+    node_networks[carrier] = alias;
     let mut services = serde_json::json!({
         "node": {"command": command, "volumes": volumes, "environment": environment, "networks": node_networks},
         "gate": {"command": gate_command, "networks": gate_networks},
         "signer": {},
-        "pod": {},
+        "pod": {"networks": {"node-pod": null}},
     });
     if !overlay {
         services["proxy"] = serde_json::json!({});
