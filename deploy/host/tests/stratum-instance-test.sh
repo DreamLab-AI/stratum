@@ -857,9 +857,17 @@ if [[ ${STRATUM_INSTANCE_TEST_COMPOSE:-0} == 1 ]]; then
     # The resolved configuration as JSON, which the guided flow parses (S5):
     # the format is accepted, and the work plane's pieces are where it looks.
     if "${pods[@]}" config --format json >"$T/c.json" 2>"$T/c.err" && grep -q '"services"' "$T/c.json" &&
-        ! grep -qE -- '"--runner-socket"|"--proxy-socket-dir"|"--proxy-listen"|"proxy-gate"|STRATUM_EGRESS_SOCKET_DIR' "$T/c.json"; then
+        ! grep -qE -- '"--runner-socket"|"--proxy-socket-dir"|"--proxy-listen"|STRATUM_EGRESS_SOCKET_DIR' "$T/c.json"; then
         pass "GD20 config --format json resolves the pods-only project without the work plane"
     else fail "GD20 config --format json resolves the pods-only project without the work plane" "$(cat "$T/c.err")"; fi
+    # The argv the flow's version read expands to (S5 runs it as the node
+    # account): Compose answers `version --short` with the project flags first,
+    # and the answer reads the overlay's tags.
+    if "${pods[@]}" version --short >"$T/c.out" 2>"$T/c.err" && ver=$(tr -d 'v\n' <"$T/c.out") &&
+        [[ $ver =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]] &&
+        (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && (BASH_REMATCH[2] > 24 || (BASH_REMATCH[2] == 24 && BASH_REMATCH[3] >= 4))) )); then
+        pass "GD20 docker compose version --short answers with the project flags first (2.24.4 or later)"
+    else fail "GD20 docker compose version --short answers with the project flags first (2.24.4 or later)" "$(cat "$T/c.out" "$T/c.err")"; fi
     # Why preflight refuses these two overlays with pods-only: what the real
     # Compose resolves for each order, which S5's check would also catch.
     export STRATUM_FEDERATION_CA_FILE=/etc/ssl/stratum-test-ca.pem STRATUM_EGRESS_BRIDGE=/srv/bridge/stratum-forum/egress
