@@ -4,7 +4,7 @@ Source decisions: D08 and R10 (restore), D04, D10, D11 and D16 in [ADR](../desig
 
 ## Status of this contract
 
-Revision 2 (14 December 2026): slice 5b (VS1 to VS39) is built and checked by tests in the release after `0.1.0-alpha.25`: unit tests against an in-memory pod, and end-to-end tests with the real client, gate and pod server. Nothing has been run on a host. Decision Q8 (content-addressed blobs) is recorded under 5b and can be overturned.
+Revision 2 (14 December 2026): slice 5b (VS1 to VS39) is built and checked by tests in the release after `0.1.0-alpha.25`: unit tests against an in-memory pod, and end-to-end tests with the real client, gate and pod server. One small run on a live node is in the [alpha.26 record](../evidence/step-5/alpha26-host-run.md#alpha26-vault) (3 to 5 notes, two folders on one host, one key); the rest has not been run on a host. Decision Q8 (content-addressed blobs) is recorded under 5b and can be overturned.
 
 Revision 1 (13 December 2026): slice 5a is written in full, and its hold rows (FR1 to FR6) are built and checked by tests in the release after `0.1.0-alpha.24`. The backup list and delete rows (FR25 to FR33, decision Q6) are built and checked by tests in the same release. The rest of 5a (FR7 to FR24: what a restore covers, and the drill on a scratch pair) was built in `0.1.0-alpha.25` and run once on a host (see the alpha.25 record). Slices 5b, 5c and 5d are in outline, pending the decisions listed under each.
 

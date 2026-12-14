@@ -268,7 +268,7 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 ## Upgrading from `0.1.0-alpha.25`
 
-`0.1.0-alpha.26` follows the alpha.25 host run ([record](../docs/evidence/step-5/alpha25-host-run.md)). **No node image changes in behaviour.** The one source change in a node binary is a link-count conversion in the controller (`crates/stratum-controller/src/poddata.rs`) that is an identity on x86-64 and only matters on aarch64. The gate, signer, pod proxy, runner, egress, memory and federation crates have no source change since alpha.25, and neither have `stratum-node-core`, `stratum-node-config`, `stratum-store` or `stratum-hub`. What is new is on the client (the `stratum vault` commands), in one host script (the memory dump and restore fix), in an optional Compose overlay (pods-only), in an optional host unit directory (`deploy/gcpu`), and in a new, unpublished crate, `stratum-deploy`, that no node needs. **A node needs nothing from this release except the new tag.**
+`0.1.0-alpha.26` follows the alpha.25 host run ([record](../docs/evidence/step-5/alpha25-host-run.md)); the alpha.26 host run is [recorded here](../docs/evidence/step-5/alpha26-host-run.md). **No node image changes in behaviour.** The one source change in a node binary is a link-count conversion in the controller (`crates/stratum-controller/src/poddata.rs`) that is an identity on x86-64 and only matters on aarch64. The gate, signer, pod proxy, runner, egress, memory and federation crates have no source change since alpha.25, and neither have `stratum-node-core`, `stratum-node-config`, `stratum-store` or `stratum-hub`. What is new is on the client (the `stratum vault` commands), in one host script (the memory dump and restore fix), in an optional Compose overlay (pods-only), in an optional host unit directory (`deploy/gcpu`), and in a new, unpublished crate, `stratum-deploy`, that no node needs. **A node needs nothing from this release except the new tag.**
 
 **The store schema does not change.** It stays at schema 10 (`DB_SCHEMA_VERSION` is 10 in `stratum-store`, as it was in alpha.25). No route, body type, audit action or setting is added or changed on the node, and nothing in `stratum-node-core` or `stratum-node-config` differs from alpha.25 apart from the version. Rolling back to alpha.25 therefore needs no restore (take `stratum backup` as you would before any upgrade).
 
@@ -303,14 +303,21 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 ### What has not been run on a host (alpha.26)
 
-Nothing in alpha.26 has been run on a host; the host rerun follows the release. Each change has tests that CI runs; the notes above are claims about the code, not about a node. Specifically not run:
+On 14 December 2026 all four nodes were upgraded in place from alpha.25 and read with the alpha.26 client, and `stratum vault` was run once against one live node as a test member ([record](../docs/evidence/step-5/alpha26-host-run.md)). Each change also has tests that CI runs.
 
-- **`stratum vault`** against a live node, and not against a vault of thousands of notes. Slice 5b is checked by unit tests against an in-memory pod and by end-to-end tests with the real client, gate and pod server on loopback ([`docs/expectations/step-5.md`](../docs/expectations/step-5.md), VS1 to VS39).
+**Shown on a host.** The node images upgraded on four nodes with the runner recreated first and the node project second (runner 0.3 to 1.0 s, node stop 0.3 to 0.7 s, `compose up -d` 1.6 to 3.5 s), `readyz` at alpha.26 on each, schema 10 before and after, and the audit row count, tail sequence and tail hash, the member and installation counts, the configuration digests and the backup lists the same before and after; two armed scheduled installations unchanged field by field, and the long-running workspaces keeping their container identifiers and start times. **Not done in that run:** the host services (relay, egress proxy, hub, telemetry) were not rebuilt or restarted, so on a federating node `stratum-host.sh check` would report the relay as differing from `RELEASE_VERSION` (it was not run), and step 2 above was deliberately skipped.
+
+**`stratum vault`, run once.** Against one node, as a test member, with two folders standing for two computers: a first push of 3 notes, a pull into an empty folder, an unchanged push that sent nothing, a conflict kept as a `.conflict-<8 hex>.md` copy (exit 69), a rename that moved no data, a delete that propagated, a push from a folder that was behind refused with exit 31, and a clean-up to an empty vault; the node's audit chain did not move. **Limits:** 3 to 5 small notes only; both "computers" were folders on one host with one key file; the one file with a space in its name was not hashed (a fault in the test script), so its equality rests on the push and pull counts; exit 70, `repair`, `--include-obsidian-config`, the request pacing and the size limits were not exercised; an empty vault remains in that member's pod.
+
+Still not run on a host:
+
+- **`stratum vault`** beyond the one small run above: a vault of thousands of notes, two real machines, exit 70, `repair`, `--include-obsidian-config`, the pacing and the size limits. The rest of slice 5b is checked by unit tests against an in-memory pod and by end-to-end tests with the real client, gate and pod server on loopback ([`docs/expectations/step-5.md`](../docs/expectations/step-5.md), VS1 to VS39).
 - **`stratum-deploy`**, at all: see above for what it does not do even in principle.
 - **The pods-only profile.** The overlay was resolved by a real Docker Compose once, in CI; no node was started with it.
 - **Any node on arm64.**
 - **The fixed `deploy/stratum-memory-backup.sh`** against a real member's database, and the fixed restore on a node's own volume rather than a throwaway one.
 - **`deploy/gcpu/`.**
+- **Any node on arm64**, and `stratum-host.sh check` at alpha.26 (the host services were not rebuilt in the host run).
 
 ## Upgrading from `0.1.0-alpha.24`
 
