@@ -873,3 +873,31 @@ fn gd28_a_download_into_a_directory_others_can_write_is_refused_before_anything_
     );
     assert!(!names(&h).contains(&"curl".to_owned()));
 }
+
+#[test]
+fn gd11_instance_files_the_wrapper_refuses_stop_the_flow_before_anything_changes() {
+    for yes in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = host(tmp.path());
+        h.with(|w| w.instance_check_fails = true);
+        let run = if yes {
+            run_with_yes(&h, tmp.path(), &options(), ScriptedPrompter::none())
+        } else {
+            run_agreeing(&h, tmp.path(), &options())
+        };
+        let err = run.result.unwrap_err();
+        assert_eq!(err.exit_code(), 1, "yes={yes}");
+        assert!(
+            err.message().contains("also used by other.env")
+                && err.message().contains("Fix the instance file"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(
+            h.mutations().len(),
+            0,
+            "yes={yes}: no account may be made for files the wrapper refuses"
+        );
+        assert!(!state_path(tmp.path()).exists(), "yes={yes}");
+    }
+}

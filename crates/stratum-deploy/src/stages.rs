@@ -206,15 +206,6 @@ fn run_ok(env: &mut Env<'_, '_>, cmd: &Command) -> Result<Outcome, Failure> {
     }
 }
 
-fn first_failure(out: &Outcome) -> String {
-    out.stdout
-        .lines()
-        .chain(out.stderr.lines())
-        .find(|l| l.contains("FAIL") || l.contains("not "))
-        .unwrap_or("the check failed")
-        .to_owned()
-}
-
 impl Stage {
     /// The id used in the state file.
     #[must_use]
@@ -261,9 +252,13 @@ impl Stage {
                 let out = run(env, &check)
                     .map_err(|f| DeployError::failed(format!("{}: {}", f.what, f.output)))?;
                 if !out.success() {
-                    return Ok(Check::Pending(format!(
-                        "stratum-instance check refused the instance files: {}",
-                        first_failure(&out)
+                    // Not a stage to run: the wrapper refuses these instance files, and
+                    // every later command goes through it.
+                    let all: Vec<&str> = out.stdout.lines().chain(out.stderr.lines()).collect();
+                    let tail = all[all.len().saturating_sub(20)..].join("\n");
+                    return Err(DeployError::failed(format!(
+                        "stratum-instance check refused the instance files (exit {}); nothing was changed. Fix the instance file, then run the flow again:\n{tail}",
+                        out.code
                     )));
                 }
                 let given =

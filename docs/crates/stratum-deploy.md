@@ -36,7 +36,7 @@ Exit status: 0 done, 1 a check or command failed, 2 refused (no root, a containe
 | Stage | What it does | Executor |
 |---|---|---|
 | S0 preflight | Read-only: GD17 to GD19. Writes nothing | Rust checks over a `Facts` trait |
-| S1 inputs | `stratum-instance check`, then your public key and age recipient, shown back in both forms, with the warning that the operator seat cannot be moved to another key | none (records two public values) |
+| S1 inputs | `stratum-instance check` (a refusal ends the run: every later command goes through the wrapper), then your public key and age recipient, shown back in both forms, with the warning that the operator seat cannot be moved to another key | none (records two public values) |
 | S2 accounts | Creates the node daemon account if it is missing: no login shell, locked password, no `authorized_keys`. An existing account is never changed: its exposure is shown and you acknowledge it by typing | `useradd -r -U -m -s /usr/sbin/nologin <name>` |
 | Downloads | The extras archive and `slirp4netns`, only when a URL was given | `curl` to `<file>.part`, SHA-256 checked in Rust, then `mv`; a mismatch deletes the part and stops. The destination's directory must be root-owned and closed to group and others, or the stage is refused |
 | S4 host preparation | `prepare --dry-run` (shown), `prepare`, `check`. If the dry run holds `useradd`, `usermod` or `loginctl enable-linger` (the script creates the tenant account, adds its subordinate ranges, enables lingering), the tenant account name is typed first. Done means items 0 to 6 and 8 of `check` pass: item 7 (workspace slots) and items 9 and 10 are not made by `prepare`, so the flow ignores them | `stratum-instance <name> host …` |

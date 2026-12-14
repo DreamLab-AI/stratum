@@ -51,6 +51,8 @@ pub struct World {
     pub prepared: bool,
     /// `ss` is not installed.
     pub ss_missing: bool,
+    /// `stratum-instance check` refuses the instance files.
+    pub instance_check_fails: bool,
     /// The tenant account exists but lacks its subordinate ID ranges, so
     /// `prepare` would run `usermod` on it.
     pub subids_missing: bool,
@@ -141,6 +143,7 @@ impl FakeHost {
             accounts: BTreeMap::new(),
             prepared: false,
             ss_missing: false,
+            instance_check_fails: false,
             subids_missing: false,
             broken_item: None,
             unsafe_dirs: Vec::new(),
@@ -272,6 +275,11 @@ impl Executor for FakeHost {
                 w.accounts.insert(name, clean_account(uid));
                 Outcome::ok("")
             }
+            ("stratum-instance", ["check"]) if w.instance_check_fails => Outcome {
+                code: 1,
+                stdout: String::new(),
+                stderr: "stratum-instance: forum.env: STRATUM_NODE_PORT 7470 is also used by other.env\n".into(),
+            },
             ("stratum-instance", ["check"]) => Outcome::ok("ok\n"),
             ("stratum-instance", [_, "host", "check", ..]) => host_check(&w),
             ("stratum-instance", [_, "host", "prepare", rest @ ..])
