@@ -127,7 +127,12 @@ pub(super) fn apply(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         .map_err(apply_error)?;
     match outcome {
         Outcome::Fresh { value, response } => {
-            runtime.restored = false;
+            // A restore from Step 5 on stays held until released; only a
+            // restore recorded before then ends with an apply.
+            if runtime.restored_until_apply {
+                runtime.restored = false;
+                runtime.restored_until_apply = false;
+            }
             project(app, runtime, doc.text());
             // Held first, whatever follows: a removal from the browser
             // origins or the stewards counts at once, even when the revision
@@ -151,6 +156,9 @@ pub(super) fn apply(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
             // change, reaches it now, not at the end of its current long
             // poll.
             app.directory_changed();
+            // `federation.egress_enabled` may have changed: the outbox and
+            // the subscriptions look again now, not at their next poll.
+            app.federation_wake.notify_waiters();
             Ok(from_stored(response))
         }
         Outcome::Replayed(response) => Ok(from_stored(response)),

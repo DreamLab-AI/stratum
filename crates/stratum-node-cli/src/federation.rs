@@ -3,7 +3,8 @@
 
 use stratum_node_core::{
     AddPeerRequest, DidNostr, FederationDirection, FederationMessageList, FederationPeerView,
-    OutboxMessageView, PeerList, SendFederationMessageRequest, WithdrawPeerRequest,
+    OutboxMessageView, PeerList, ReleaseHoldRequest, ReleaseHoldResponse,
+    SendFederationMessageRequest, WithdrawPeerRequest,
 };
 
 use crate::error::CliError;
@@ -13,6 +14,7 @@ use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
 
 const PEERS: &str = "/api/v1/federation/peers";
 const MESSAGES: &str = "/api/v1/federation/messages";
+const RELEASE: &str = "/api/v1/restore/release";
 
 /// Options for [`Session::federation_peer_add`].
 #[derive(Debug, Clone)]
@@ -160,6 +162,45 @@ impl Session {
         self.output().json(&raw)?;
         self.output()
             .line(&format!("peer {} {}", view.peer, view.state.as_str()))?;
+        Ok(exit::OK)
+    }
+
+    /// `stratum federation release-hold`: the administrator releases a
+    /// restored node from its hold (Step 5, 5a), so it may open relay
+    /// connections, take inbound wraps and answer federated requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if the node is unreachable, the key is missing,
+    /// confirmation is declined, the node is not held (409), or the request
+    /// is refused.
+    pub fn federation_release_hold(
+        &self,
+        op_id: Option<&str>,
+        confirmation: Confirmation,
+    ) -> Result<u8, CliError> {
+        let op = operation_id(op_id)?;
+        let key = self.key()?;
+        let client = self.client()?;
+        let ready = readyz(&client)?;
+        let question = format!(
+            "release the restore hold on node {}? Only once the original node is gone.",
+            ready.node_did
+        );
+        if !self.confirmed(&question, confirmation)? {
+            return Err(CliError::NotConfirmed);
+        }
+        let body = to_body(&ReleaseHoldRequest {
+            node: ready.node_did,
+            operation_id: op,
+        })?;
+        let (answer, raw): (ReleaseHoldResponse, serde_json::Value) =
+            client.post(RELEASE, &body, Some(&key))?.into_json()?;
+        self.output().json(&raw)?;
+        self.output().line(&format!(
+            "restore hold released (audit record {})",
+            answer.audit_sequence
+        ))?;
         Ok(exit::OK)
     }
 

@@ -29,7 +29,7 @@ use crate::projection;
 use crate::signer_client::{reason_names, SignerBridge};
 
 /// Audit action appended to a store by `stratumd restore`.
-pub const RESTORED_ACTION: &str = "node.restored";
+pub const RESTORED_ACTION: &str = stratum_store::action::NODE_RESTORED;
 
 /// Largest manifest file accepted.
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -1191,8 +1191,10 @@ fn finish_staged_store(
         "backup_checkpoint".to_owned(),
         backup_checkpoint.to_string(),
     );
+    // The store adds the hold marker: the hold lasts until the administrator
+    // releases it (Step 5, 5a), and a configuration apply no longer ends it.
     let checkpoint = store
-        .append_audit(now, Actor::Operator, RESTORED_ACTION, &detail)
+        .record_restore(now, Actor::Operator, &detail)
         .map_err(|err| RestoreError::StagedStore(err.to_string()))?;
     let members =
         member_summaries(&store).map_err(|err| RestoreError::StagedStore(err.to_string()))?;

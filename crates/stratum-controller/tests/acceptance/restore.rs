@@ -208,7 +208,8 @@ fn e1_16_backup_restore_verify_end_to_end() {
         "stored response returned"
     );
     assert_eq!(audit_len(&dest), len, "replay executed nothing");
-    // An applied configuration clears the restored flag.
+    // An applied configuration no longer clears the restored flag (Step 5,
+    // 5a): the hold ends only with the administrator's signed release.
     let applied = apply(
         &server,
         &admin(),
@@ -224,8 +225,23 @@ fn e1_16_backup_restore_verify_end_to_end() {
     );
     assert_eq!(
         server.get("/readyz").json()["restored"],
+        true,
+        "an apply leaves the hold in place"
+    );
+    let release = server.send(
+        &server.signed_post(
+            &admin(),
+            "/api/v1/restore/release",
+            json!({"node": f.node.to_string(), "operation_id": "release-after-restore"})
+                .to_string()
+                .as_bytes(),
+        ),
+    );
+    assert_eq!(release.status, 200, "release: {}", release.text());
+    assert_eq!(
+        server.get("/readyz").json()["restored"],
         false,
-        "flag cleared"
+        "the release clears the flag"
     );
 }
 

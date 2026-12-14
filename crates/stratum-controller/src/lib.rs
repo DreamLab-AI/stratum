@@ -300,10 +300,13 @@
 //! durability not confirmed"; `stratumd restore` prints the report, warns
 //! and exits with status 3). Files in the backup are opened with
 //! `O_NOFOLLOW | O_NONBLOCK` and checked on the open handle. Until an
-//! administrator applies a configuration, `/readyz` reports
-//! `"restored": true` and federation egress is to be treated as disabled
-//! (ADR D08); the flag is derived from the audit log, so it survives
-//! restarts.
+//! administrator releases the node (`POST /api/v1/restore/release`),
+//! `/readyz` reports `"restored": true` and the node is held (ADR D08, Step
+//! 5): it opens no relay connection, takes no inbound wrap and answers no
+//! federated request. A configuration apply does not end the hold (the one
+//! exception is a restore recorded by a build before Step 5, which carries no
+//! `hold` marker and keeps its earlier rule: an apply, or the release, ends
+//! it); the flag is derived from the audit log, so it survives restarts.
 //!
 //! [`restore_with_pods`] also installs a backup's pod archive into an
 //! existing, empty pod data directory (`--pod-data-dir`), run with the node,

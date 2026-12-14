@@ -9,12 +9,11 @@ use std::path::{Path, PathBuf};
 
 use stratum_node_config::{Config, ConfigDocument};
 use stratum_node_core::{DidNostr, UnixTime};
-use stratum_store::{action, Actor, AuditError, NodeDidRecord, Store};
+use stratum_store::{Actor, NodeDidRecord, RestoreHold, Store};
 
 use crate::configs;
 use crate::fsutil;
 use crate::projection;
-use crate::restore::RESTORED_ACTION;
 use crate::signer_client::{SignerBridge, SignerBridgeError};
 use crate::token::{self, TokenFileError};
 
@@ -116,9 +115,16 @@ pub(crate) struct Runtime {
     pub(crate) running: ConfigDocument,
     /// Reasons `/readyz` reports `degraded`; empty when healthy.
     pub(crate) degraded: BTreeSet<&'static str>,
-    /// Whether the store was restored and no configuration has been applied
-    /// since (ADR D08): federation egress is reported disabled.
+    /// Whether the store was restored and the administrator has not yet
+    /// released it (ADR D08, Step 5 5a): no relay connection is opened and
+    /// no federated request is answered. Derived from the audit chain at
+    /// boot; only the release clears it (a restore recorded before Step 5
+    /// is also cleared by a configuration apply).
     pub(crate) restored: bool,
+    /// Whether the hold is one a configuration apply also ends: a restore
+    /// recorded before Step 5, which had no release. Always `false` for a
+    /// restore made since.
+    pub(crate) restored_until_apply: bool,
     /// The latest applied revision while it is not running: an apply whose
     /// differences are not all live is held until the restart. A removal
     /// it makes from `node.browser_origins` or `membership.stewards` still
@@ -134,6 +140,18 @@ impl Runtime {
     pub(crate) fn run(&mut self, doc: ConfigDocument) {
         self.running = doc;
         self.held = None;
+    }
+
+    /// Whether the node may open a relay connection or answer a federated
+    /// request now: it is not held after a restore and the running
+    /// configuration has `federation.egress_enabled` on. The one place three
+    /// paths (outbox delivery, relay subscriptions, and the memory answer
+    /// and request routes) read it from, so they cannot drift. The inbound
+    /// wrap (`federation::receive`) does not use it: it checks the hold
+    /// only, because with egress off and no hold a node still takes a wrap
+    /// handed to it.
+    pub(crate) fn federation_allowed(&self) -> bool {
+        !self.restored && self.running.config().federation_egress_enabled()
     }
 
     /// `node.browser_origins` as the gate is to apply it now: the running
@@ -367,10 +385,7 @@ pub(crate) fn boot(
             .ok_or(BootError::InvalidStoredConfig(head.get()))?;
         configs::parse_stored(&text).ok_or(BootError::InvalidStoredConfig(head.get()))?
     };
-    let restored = restored_since_last_apply(&store).map_err(|err| match err {
-        AuditError::Database(db) => BootError::Database(db),
-        _ => BootError::InvalidStoredConfig(head.get()),
-    })?;
+    let hold = store.restore_hold().map_err(BootError::Database)?;
 
     // An override was checked against `scope` before anything was touched.
     let listen = if let Some(addr) = listen {
@@ -387,7 +402,8 @@ pub(crate) fn boot(
         runtime: Runtime {
             running,
             degraded,
-            restored,
+            restored: hold.is_held(),
+            restored_until_apply: hold == RestoreHold::UntilApplyOrRelease,
             held: None,
         },
         listen,
@@ -612,36 +628,6 @@ fn clean_backup_staging(backup_dir: &Path) {
             }
         }
     }
-}
-
-/// Whether the last restore record is later than the last applied
-/// configuration.
-pub(crate) fn restored_since_last_apply(store: &Store) -> Result<bool, AuditError> {
-    const PAGE: usize = 512;
-    let mut from = 0;
-    let mut last_restore = None;
-    let mut last_apply = None;
-    loop {
-        let entries = store.audit_entries(from, PAGE)?;
-        let Some(last) = entries.last() else { break };
-        let next = last.sequence().saturating_add(1);
-        for entry in &entries {
-            match entry.record().action() {
-                RESTORED_ACTION => last_restore = Some(entry.sequence()),
-                action::CONFIG_APPLIED => last_apply = Some(entry.sequence()),
-                _ => {}
-            }
-        }
-        if entries.len() < PAGE {
-            break;
-        }
-        from = next;
-    }
-    Ok(match (last_restore, last_apply) {
-        (Some(restore), Some(apply)) => restore > apply,
-        (Some(_), None) => true,
-        (None, _) => false,
-    })
 }
 
 #[cfg(test)]

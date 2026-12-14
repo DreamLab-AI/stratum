@@ -255,8 +255,7 @@ fn remote_intent(
     };
     let request: RemoteMemoryRequest = parse_body(ctx)?;
     check_node(app, &request.node)?;
-    let egress =
-        !core.runtime.restored && core.runtime.running.config().federation_egress_enabled();
+    let egress = core.runtime.federation_allowed();
     if !egress {
         return Err(ApiError::forbidden(
             "federation egress is disabled (set federation.egress_enabled = true)",

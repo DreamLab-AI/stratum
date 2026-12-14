@@ -3,6 +3,10 @@
 //! - `POST /api/v1/federation/peers`
 //! - `GET /api/v1/federation/peers`
 //! - `POST /api/v1/federation/peers/{peer}/withdraw`
+//! - `POST /api/v1/restore/release` (Step 5, 5a): the administrator's
+//!   signed release of the restore hold, with an `operation_id`; one
+//!   `node.restore_released` audit record, a resend answered from the
+//!   stored response, 409 `conflict` when the node is not held
 //! - `POST /api/v1/federation/messages`: content of at most 4,096 bytes as
 //!   it sits in the rumor, escaped (`federation_content_fits`), so the
 //!   receiving signer can open the wrap
@@ -21,19 +25,21 @@ use axum::routing::post;
 use axum::{Extension, Router};
 use stratum_node_core::{
     federation_content_fits, AddPeerRequest, DidNostr, FederationMessageList, FederationPeerView,
-    InboxMessageView, OutboxMessageView, PeerList, PeerState, SendFederationMessageRequest,
-    UnixTime, WithdrawPeerRequest, DEFAULT_FEDERATION_KIND,
+    InboxMessageView, OutboxMessageView, PeerList, PeerState, ReleaseHoldRequest,
+    ReleaseHoldResponse, SendFederationMessageRequest, UnixTime, WithdrawPeerRequest,
+    DEFAULT_FEDERATION_KIND,
 };
 use stratum_signer::wire::FederationWrapRequest;
 use stratum_store::{
     FederationError, FederationPeer, InboxEntry, Mutation, NewOutboxMessage, NewPeer, OutboxEntry,
+    StoredResponse,
 };
 
 use super::context::{require_admin, Mutating, RequestCtx};
 use super::error::{from_stored, json, stored_json, ApiError};
 use super::lifecycle::check_node;
 use super::{blocking, parse_body, Ctx};
-use crate::server::App;
+use crate::server::{App, Core};
 
 pub(super) fn router() -> Router<App> {
     Router::new()
@@ -46,6 +52,7 @@ pub(super) fn router() -> Router<App> {
             "/api/v1/federation/messages",
             post(send_message).get(list_messages),
         )
+        .route("/api/v1/restore/release", post(release_hold))
 }
 
 fn peer_view(p: &FederationPeer) -> FederationPeerView {
@@ -99,6 +106,9 @@ fn fed_error(err: FederationError) -> ApiError {
             ApiError::forbidden("peer is not trusted for outbound delivery of this kind")
         }
         FederationError::AlreadyWithdrawn => ApiError::conflict("peer is already withdrawn"),
+        FederationError::RestoreNotHeld => {
+            ApiError::conflict("the node is not held after a restore")
+        }
         FederationError::DuplicateOutbox => ApiError::conflict("rumor is already queued"),
         FederationError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
@@ -163,8 +173,7 @@ async fn list_peers(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     blocking(app, move |app, now| {
         let core = app.core();
         ctx.authenticate_admin(&core.store, now)?;
-        let egress_enabled =
-            !core.runtime.restored && core.runtime.running.config().federation_egress_enabled();
+        let egress_enabled = core.runtime.federation_allowed();
         let peers = core
             .store
             .federation_peers()
@@ -227,6 +236,67 @@ fn handle_withdraw_peer(
     Ok(from_stored(outcome.response().clone()))
 }
 
+async fn release_hold(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    blocking(app, move |app, now| handle_release_hold(app, &ctx, now)).await
+}
+
+/// `POST /api/v1/restore/release`: order as the other administrator
+/// routes: signature, administrator, stored response by event ID, body and
+/// `node`, then the store, which answers a resend of the operation from
+/// its stored response and refuses any other reuse of the ID.
+fn handle_release_hold(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
+    let mut core = app.core();
+    let verified = match ctx.authenticate_mutation(&core.store, now, require_admin)? {
+        Mutating::Stored(response) => return stored_release(&core, response),
+        Mutating::Fresh(verified) => verified,
+    };
+    let req: ReleaseHoldRequest = parse_body(ctx)?;
+    check_node(app, &req.node)?;
+    let mutation = Mutation::from_verified(&verified, now).with_operation_id(req.operation_id);
+    let outcome = core
+        .store
+        .release_restore_hold(&mutation, |audit_sequence| {
+            stored_json(
+                StatusCode::OK,
+                &ReleaseHoldResponse {
+                    released: true,
+                    audit_sequence,
+                },
+            )
+        })
+        .map_err(fed_error)?;
+    if outcome.is_replayed() {
+        return stored_release(&core, outcome.response().clone());
+    }
+    core.runtime.restored = false;
+    core.runtime.restored_until_apply = false;
+    drop(core);
+    // The subscriptions and the outbox start within this wake, not at the
+    // end of their poll interval.
+    app.federation_wake.notify_waiters();
+    Ok(from_stored(outcome.response().clone()))
+}
+
+/// The answer to a resend of a release: the stored response, unless the node
+/// is held now. The stored response is looked up by event ID before the
+/// release's binding to a restore is checked, so after a second restore it
+/// would say `released: true` for a node that is held. That release was for
+/// an earlier restore.
+fn stored_release(core: &Core, stored: StoredResponse) -> Result<Response, ApiError> {
+    if core
+        .store
+        .restore_hold()
+        .map_err(|e| ApiError::internal(&e))?
+        .is_held()
+    {
+        return Err(ApiError::conflict(
+            "this release was for an earlier restore; the node has been restored since and is \
+             held again, so it needs a new release",
+        ));
+    }
+    Ok(from_stored(stored))
+}
+
 async fn send_message(State(app): State<App>, Extension(ctx): Ctx) -> Response {
     blocking(app, move |app, now| handle_send_message(app, &ctx, now)).await
 }
@@ -246,8 +316,7 @@ fn handle_send_message(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
                  (quotes, backslashes and control characters count twice or more)",
             ));
         }
-        let egress =
-            !core.runtime.restored && core.runtime.running.config().federation_egress_enabled();
+        let egress = core.runtime.federation_allowed();
         if !egress {
             return Err(ApiError::forbidden(
                 "federation egress is disabled (set federation.egress_enabled = true)",
