@@ -1797,6 +1797,38 @@ fn vs34_status_lists_held_paths_and_a_returned_pod_copy_releases_the_hold() {
     assert_eq!(entry.sha256, sha(b"b's edit"));
 }
 
+/// VS34: a path held for a reason a plan does not repeat (a file that changed
+/// while the sync ran) is still listed by `status`, with that reason.
+#[test]
+fn vs34b_status_lists_a_held_path_the_plan_does_not_name() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    write(a.path(), "a.md", b"v1");
+    push(&pod, a.path()).expect("r1");
+    pull(&pod, b.path()).expect("B pulls r1");
+    write(a.path(), "a.md", b"v2");
+    push(&pod, a.path()).expect("r2");
+    let mut held = state(b.path());
+    held.held.insert(
+        "a.md".to_owned(),
+        "it changed while the sync ran".to_owned(),
+    );
+    held.save(b.path()).expect("save");
+    let seen = status(&pod, b.path()).expect("status");
+    assert_eq!(
+        seen.held,
+        [(
+            "a.md".to_owned(),
+            "it changed while the sync ran".to_owned()
+        )],
+        "{seen:?}"
+    );
+    // The next pull applies the pod's change (the folder still has the
+    // synced bytes) and ends the hold.
+    pull(&pod, b.path()).expect("B pulls r2");
+    assert_eq!(read(b.path(), "a.md"), b"v2");
+    assert!(state(b.path()).held.is_empty());
+}
+
 /// VS35: a push where no upload succeeds says so and names the revision
 /// that is still current.
 #[test]

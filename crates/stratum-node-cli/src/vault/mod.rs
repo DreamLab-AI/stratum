@@ -729,9 +729,6 @@ impl Engine<'_> {
             (Manifest::new(&self.name, 0, Vec::new()), None)
         };
 
-        if Self::release_held(&mut state, &remote) {
-            state.save(self.root)?;
-        }
         let skipped = found.skipped_paths();
         let named_now: BTreeSet<String> = remote.files.iter().map(|e| e.pod.clone()).collect();
         self.verify_relied(&mut state, &named_now, &found, report)?;
