@@ -272,12 +272,23 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 ### What has not been run on a host (alpha.25)
 
-Nothing in alpha.25 has been run on a host; the host rerun follows the release. Each change has tests that CI runs; the notes above are claims about the code, not about a node. Specifically not run on a host:
+On 14 December 2026 all four nodes were upgraded in place from alpha.24 and read with the alpha.25 client, and the restore, backup and memory-backup changes were run on a throwaway pair of nodes with no route out ([record](../docs/evidence/step-5/alpha25-host-run.md)). Each change also has tests that CI runs.
 
-- **The restore hold** across a backup, a stop and a restore with two nodes and a real relay. The tests use an in-process relay ([`docs/expectations/step-5.md`](../docs/expectations/step-5.md), FR6). A restore with the federation overlay loaded has not been run on a host (FR18 to FR19).
-- **`stratum federation release-hold`**, **`stratum backup list`** and **`stratum backup delete`** against a real node.
-- **`deploy/stratum-memory-backup.sh`** and **`deploy/stratum-memory-provision.sh`** against a real Postgres container (their tests use a fake `docker`).
-- **The subscription change** (`federation.egress_enabled`) on a node with a real peer.
+**Shown on a host.** The restore hold: no relay handshake and no federation audit record while held, `stratum federation release-hold` writing one record with the first relay connection 0.4 s later, and a second release refused with exit 14 ([results](../docs/evidence/step-5/alpha25-host-run.md#alpha25-results)). `stratum backup list` on all four real nodes (0, 1, 1 and 5 backups, every one verifying), and `stratum backup delete` on the scratch nodes (one audit record, a resend answered without a second). The restored node's membership, pod read, audit chain, secrets marked `missing` and scheduled job after the owner's `resume`. The memory provisioning script's log protection (the server log and its own output only).
+
+**Partly.** The refusals of `backup delete` (malformed names, links, unknown names), FR19 (one message each way after the release, a replayed wrap not shown), and the search for planted secret values (four values and key patterns not found, a fifth test value reached two of the run's own evidence files, and was removed). See the record for each row.
+
+**The memory dump and restore script fails as released.** In alpha.25 `restore` exits 1 on every fresh volume ([issue #115](https://github.com/DreamLab-AI/stratum/issues/115)); [PR #116](https://github.com/DreamLab-AI/stratum/pull/116) fixes it and is not in the alpha.25 tag. With the fix, a restore of two members onto a fresh volume gave the same rows, extension, `hnsw` index and similarity result on a throwaway Postgres. Until a release carries it, restore by hand: provision, decrypt once to nowhere, then pipe the decrypted dump to `pg_restore --single-transaction`.
+
+**Not shown on a host.**
+
+- **The in-place restore of a live node** (FR24).
+- **The replay clause of FR19**: a replayed wrap refused.
+- **A federated memory read** under a restored grant.
+- **The subscription rule with egress off** on a real node. All four real nodes have `federation.egress_enabled` on, so the change altered nothing there.
+- **The tenant-side slot rules** beyond a kept slot and a quarantined one, and the refusals of `backup delete` for non-administrators and reused operation identifiers.
+
+Defects found: [#115](https://github.com/DreamLab-AI/stratum/issues/115) (memory restore), [#117](https://github.com/DreamLab-AI/stratum/issues/117) (a restored node's signer has no backup recipients) and [#118](https://github.com/DreamLab-AI/stratum/issues/118) (a resumed schedule does not make up missed runs, a refused replay leaves no trace, and `start` removes a stale staging directory).
 
 ## Upgrading from `0.1.0-alpha.23`
 
@@ -1259,7 +1270,7 @@ Commands used, and the pages they were checked against. The image `ruvnet/ruvect
 | `psql -U stratum_admin -w -d <db> -v ON_ERROR_STOP=1 -tAc <sql>` (the listing and the row count) | [psql](https://www.postgresql.org/docs/17/app-psql.html) (`-w`, `-t`, `-A`, `-c`, `ON_ERROR_STOP`) |
 | `age --encrypt --recipients-file <file>`, output by redirection | [age(1)](https://github.com/FiloSottile/age/blob/main/doc/age.1.ronn), `-R`, `-o`, `-d`, `-i`; post-quantum recipients need `age` 1.3 or later ([README](https://github.com/FiloSottile/age#post-quantum-keys)) |
 
-**Not run on a host.** The script and its tests (`deploy/host/tests/stratum-memory-backup-test.sh`, run by CI with a fake `docker` and a fake `age`) check the order of the steps, the modes, the refusals and that no key, password or plaintext reaches an argument or a file. Nothing here has been run against Postgres or the real `age`. Read [what a memory dump covers](#what-a-memory-dump-covers-and-what-it-leaves-out) before relying on it.
+**Run on a host in part.** The script and its tests (`deploy/host/tests/stratum-memory-backup-test.sh`, run by CI with a fake `docker` and a fake `age`) check the order of the steps, the modes, the refusals and that no key, password or plaintext reaches an argument or a file. On 14 December 2026 the dump was run against a throwaway Postgres 17 (encrypted dumps, no plaintext, an `hnsw` index included), and **`restore` as released in alpha.25 failed on every fresh volume** ([issue #115](https://github.com/DreamLab-AI/stratum/issues/115)). With the fix of [PR #116](https://github.com/DreamLab-AI/stratum/pull/116), which is not in the alpha.25 tag, two members restored with 5 and 3 rows, the extension and the `hnsw` index back, and the same similarity result ([record](../docs/evidence/step-5/alpha25-host-run.md#alpha25-memory)). Not run: a federated read under a restored grant, and anything against a member's real database. Read [what a memory dump covers](#what-a-memory-dump-covers-and-what-it-leaves-out) before relying on it.
 
 ## Restore
 
@@ -1394,7 +1405,7 @@ deploy/stratum-memory-backup.sh count "$PG" <owner hex>
 - **The password files.** `<secrets dir>` is the directory that holds each member's `<owner hex>.pgpass`. The name is historical: the file is not in libpq's `.pgpass` format. It holds the bare password and is read by `stratum-memory --pg-password-file`. If you restored your host's copies of those files, provisioning reuses each one and sets the new role's password to it, so the member's memory server needs no change. If a file is gone, provisioning makes a new one (mode 0600) and the new role takes that password; the member's `stratum-memory` must be pointed at it and restarted. The password never appears on a command line: provisioning passes it to `psql` on standard input.
 - **The identity.** `age` reads it from the file named with `--identity`. The script refuses a file with any group or other permission, and the identity is never an argument value or in the environment.
 - **What the restore does.** First `age --decrypt` once to nowhere, so a truncated file or a wrong identity is refused before anything is loaded (`age` releases data in authenticated chunks and notices a cut-off file only at its end). Then `pg_restore --dbname=<db> --single-transaction`, reading the decrypted stream on standard input. Ownership comes back as dumped, which is why provisioning runs first: the member's role must exist to own its table. The archive's `CREATE EXTENSION` is written `IF NOT EXISTS` (`pg_dump.c`, `dumpExtension`), so the extension provisioning made stays. A failure rolls the whole database back, so it is left as provisioned. `--jobs` is not used: `pg_restore` reads a pipe only with one job. The script refuses a database that already has a `memory_entries` table, which a member's memory server creates at its first start, so start no member server before the restore and never restore over one.
-- **If the restore reports an error naming `ruvector`.** Whether the extension's own objects and any index type load cleanly from a dump has not been run. The restore is rolled back; keep the output and report it, because the fix belongs in the script.
+- **If the restore reports an error naming `ruvector`.** On a throwaway Postgres 17 the extension and its `hnsw` index loaded cleanly from a dump (with the fix of PR #116), but no real member's database was restored. The restore is rolled back; keep the output and report it, because the fix belongs in the script.
 
 Commands used, and the pages they were checked against:
 
@@ -1404,12 +1415,12 @@ Commands used, and the pages they were checked against:
 | `age --decrypt --identity <file> <dump file>` | [age(1)](https://github.com/FiloSottile/age/blob/main/doc/age.1.ronn) |
 | provisioning (`CREATE ROLE`, `CREATE DATABASE`, `REVOKE ALL ... FROM PUBLIC`, `CREATE EXTENSION`) | `deploy/stratum-memory-provision.sh`, unchanged |
 
-**Not run on a host.** FR13's host check (a federated read under a restored grant returns a restored entry after the release) has not been run. The restore, the extension step and the row counts have not been run against Postgres.
+**Run on a host in part.** With the fix of PR #116 (not in the alpha.25 tag; the script as released fails here, [issue #115](https://github.com/DreamLab-AI/stratum/issues/115)), the restore, the extension step and the row counts were run against a throwaway Postgres 17 ([record](../docs/evidence/step-5/alpha25-host-run.md#alpha25-memory)). FR13's host check (a federated read under a restored grant returns a restored entry after the release) has **not** been run. If the released script's restore exits 1 with "could not read", use the by-hand route: provision, decrypt once to nowhere, then pipe the decrypted dump to `pg_restore --single-transaction`.
 
 ### What a memory dump covers, and what it leaves out
 
 - **Covered.** Each member's database `stratum_t_<16 hex>`: the `memory_entries` rows (namespace, key, value, tags, timestamps) and the table's definition.
-- **Embeddings and indexes.** In the node's own `stratum` layout the table has no vector column, so there is nothing to embed. If a member's database carries the `agentbox` layout (a vector column, `ruvector(384)`), the embedding values are table data and are in the dump; the dump holds an index's definition, not its pages, so `pg_restore` rebuilds each index after loading the rows. Whether the `ruvector` index type rebuilds and gives the same search results through a dump and a restore has not been tested.
+- **Embeddings and indexes.** In the node's own `stratum` layout the table has no vector column, so there is nothing to embed. If a member's database carries the `agentbox` layout (a vector column, `ruvector(384)`), the embedding values are table data and are in the dump; the dump holds an index's definition, not its pages, so `pg_restore` rebuilds each index after loading the rows. On a throwaway Postgres 17 the `hnsw` index rebuilt and gave the same top-3 similarity result through a dump and a restore (with the fix of PR #116); a real member's database was not tested.
 - **Not covered: the shared `agentbox` schema.** A corpus another server governs is read-only here (decision D16, [`stratum-memory`](../docs/crates/stratum-memory.md)) and is not the node's to restore. The script finds only databases named `stratum_t_` and 16 hex digits, so a shared database is never dumped or restored by it.
 - **Not covered: roles and grants.** `pg_dump` takes no roles. Provisioning re-creates each role. A memory grant lives in the node's store and comes back with the node backup, not with this dump.
 - **Not atomic with the node backup.** The node backup and each memory dump are separate snapshots taken at separate moments. A restored grant can therefore name a namespace whose entries are newer than the backup (a member wrote after the grant was recorded, or after the node backup but before the dump) or older (a member wrote after the dump). A read under the grant returns what the restored database holds, not what the grant's author saw. For the closest pair, take the dump straight after `stratum backup` while members are idle; the row count printed after the dump can differ from the dump itself by a write made in between.
@@ -1444,12 +1455,13 @@ Files baked into the workspace images (`/etc/stratum/sessions.toml`, `profile.to
 
 ### What a restore leaves out on purpose
 
-No file above is made again by the restore. These four parts of a node are left out of a backup by design, and a restored node deals with each as the linked text says:
+No file above is made again by the restore. These five parts of a node are left out of a backup by design, and a restored node deals with each as the linked text says:
 
 - **Workspace slots.** Workspaces are scratch storage and are not backed up. A restored node keeps a slot whose marker matches the restored assignment and quarantines any other, which is never mounted until wiped. See [A quarantined slot](#a-quarantined-slot).
 - **The `secrets` volume.** Secret values are never in a backup. A restored node marks the secret of each live installation that the signer no longer holds as `missing` and writes `secret.lost`; the member sets it again. See the paragraph on the `secrets` volume in [Restore](#restore).
 - **The pod admin key** in the `control` volume. It is never backed up; the node keeps the one it has or makes a new one. See the list under [Restore](#restore).
 - **The session ceiling** (`session-ceiling` in the state directory). It is not part of a backup; a restored node fences session replays on its start time for its first start. See [the controller's state directory](../docs/crates/stratum-controller.md).
+- **The signer's backup recipients.** A restored node's signer has none ([issue #117](https://github.com/DreamLab-AI/stratum/issues/117)): the first backup there is refused with exit 19 even though the configuration still lists recipients, so set them again before the first backup.
 
 ## Upgrading a Step 3b-1 deployment
 
