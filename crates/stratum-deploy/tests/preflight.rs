@@ -336,3 +336,59 @@ fn gd17_listeners_that_cannot_be_listed_fail_closed() {
     h.with(|w| w.ss_missing = true);
     fails(&full(&h), "listeners-unknown");
 }
+
+#[test]
+fn gd17_a_node_account_that_is_user_id_0_or_an_alias_of_it_fails() {
+    let h = FakeHost::healthy();
+    h.with(|w| {
+        w.accounts.insert("stratum-node".into(), clean_account(0));
+    });
+    let f = fails(&full(&h), "account-root");
+    assert!(f.found.contains("user ID 0"), "{}", f.found);
+}
+
+#[test]
+fn gd17_an_existing_node_account_without_the_subordinate_ranges_fails_with_commands() {
+    let h = FakeHost::healthy();
+    h.with(|w| {
+        w.accounts.insert("stratum-node".into(), clean_account(900));
+        w.without_subids.push("stratum-node".into());
+    });
+    let f = fails(&full(&h), "account-subids");
+    assert!(
+        f.why.contains("item 3")
+            && f.remedy
+                .iter()
+                .any(|r| r.starts_with("usermod --add-subuids")),
+        "{f:?}"
+    );
+}
+
+#[test]
+fn gd19_warns_on_membership_of_a_group_that_gives_root_power() {
+    for group in ["docker", "sudo", "wheel"] {
+        let h = FakeHost::healthy();
+        h.with(|w| {
+            let mut a = clean_account(900);
+            a.supplementary_groups = vec![group.into(), "audio".into()];
+            w.accounts.insert("stratum-node".into(), a);
+        });
+        let w = warned(&h, "account-privileged-group");
+        assert!(
+            w.found.contains(group) && !w.found.contains("audio"),
+            "{}",
+            w.found
+        );
+    }
+}
+
+#[test]
+fn gd19_the_authorized_keys_warning_says_a_custom_file_is_not_inspected() {
+    let h = FakeHost::healthy();
+    h.with(|w| {
+        let mut a = clean_account(900);
+        a.has_authorized_keys = true;
+        w.accounts.insert("stratum-node".into(), a);
+    });
+    assert!(warned(&h, "account-authorized-keys").remedy[0].contains("AuthorizedKeysFile"));
+}

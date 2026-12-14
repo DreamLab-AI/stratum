@@ -55,9 +55,68 @@ pub fn escape(text: &str) -> String {
     clean
 }
 
+/// How many lines of a program's output the flow shows (the last ones).
+pub const MAX_EXTERNAL_LINES: usize = 40;
+/// How many characters of one line of a program's output the flow shows.
+pub const MAX_EXTERNAL_COLUMNS: usize = 200;
+
+/// The last [`MAX_EXTERNAL_LINES`] lines of `text`, each cut at
+/// [`MAX_EXTERNAL_COLUMNS`] characters, with a marker line for what was left
+/// out. Text from another program is shown only through this, indented, so it
+/// can neither flood the screen nor start a line that looks like the flow's own.
+#[must_use]
+pub fn capped_lines(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let skipped = lines.len().saturating_sub(MAX_EXTERNAL_LINES);
+    let mut out = Vec::new();
+    if skipped > 0 {
+        out.push(format!("[{skipped} earlier line(s) not shown]"));
+    }
+    for line in &lines[skipped..] {
+        let mut chars = line.chars();
+        let head: String = chars.by_ref().take(MAX_EXTERNAL_COLUMNS).collect();
+        if chars.next().is_some() {
+            out.push(format!("{head} [line cut]"));
+        } else {
+            out.push(head);
+        }
+    }
+    out
+}
+
+/// The last non-empty line of `text`, cut for use inside one message.
+#[must_use]
+pub fn last_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(MAX_EXTERNAL_COLUMNS).collect();
+    if chars.next().is_some() {
+        format!("{head} [line cut]")
+    } else {
+        head
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::escape;
+    use super::{capped_lines, escape, last_line};
+
+    #[test]
+    fn external_text_is_capped_in_lines_and_columns_with_a_marker() {
+        let long = "x".repeat(500);
+        let mut lines: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        lines.push(long);
+        let text = lines.join("\n");
+        let out = capped_lines(&text);
+        assert_eq!(out.len(), 41);
+        assert_eq!(out[0], "[21 earlier line(s) not shown]");
+        assert!(out[40].ends_with(" [line cut]") && out[40].len() < 220);
+        assert_eq!(last_line("a\n\n"), "a");
+    }
 
     #[test]
     fn escape_sequences_overrides_and_separators_are_shown_escaped() {

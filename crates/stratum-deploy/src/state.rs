@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::DeployError;
@@ -203,6 +203,20 @@ impl Store {
         Record::parse(&fs::read_to_string(&path)?)
     }
 
+    /// Removes `stratum-deploy.state.<pid>.tmp` files that a killed run left
+    /// behind. A reused process ID would otherwise find its name taken.
+    fn sweep_stale_temporaries(&self) -> Result<(), DeployError> {
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&format!("{STATE_NAME}.")) && name.ends_with(".tmp") {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the record atomically, making the state directory (root, 0700)
     /// first if its parent exists and it does not.
     ///
@@ -210,10 +224,11 @@ impl Store {
     /// When the directory is unsafe or the write fails.
     pub fn save(&self, record: &Record) -> Result<(), DeployError> {
         if !self.check_dir()? {
-            fs::create_dir(&self.dir)?;
-            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+            // Made 0700 from the start, so there is no moment under the umask.
+            fs::DirBuilder::new().mode(0o700).create(&self.dir)?;
             self.check_dir()?;
         }
+        self.sweep_stale_temporaries()?;
         let tmp = self
             .dir
             .join(format!("{STATE_NAME}.{}.tmp", std::process::id()));
@@ -237,7 +252,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn me() -> u32 {
         rustix::process::geteuid().as_raw()
@@ -263,6 +278,22 @@ mod tests {
             fs::metadata(tmp.path().join("state")).unwrap().mode() & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn a_temporary_file_left_by_a_killed_run_is_cleaned_up_and_does_not_block_a_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        store.save(&Record::default()).unwrap();
+        let stale = tmp
+            .path()
+            .join("state")
+            .join(format!("{STATE_NAME}.{}.tmp", std::process::id()));
+        fs::write(&stale, "half").unwrap();
+        let other = tmp.path().join("state").join(format!("{STATE_NAME}.1.tmp"));
+        fs::write(&other, "half").unwrap();
+        store.save(&Record::default()).unwrap();
+        assert!(!stale.exists() && !other.exists());
     }
 
     #[test]

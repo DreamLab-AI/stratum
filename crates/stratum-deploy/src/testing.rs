@@ -58,8 +58,20 @@ pub struct World {
     pub subids_missing: bool,
     /// An item that `host check` reports as failing even after `prepare`.
     pub broken_item: Option<u8>,
-    /// Directories that are not private (not root-owned, or writable by others).
-    pub unsafe_dirs: Vec<PathBuf>,
+    /// Paths root must not trust, each with why (a link, owned by a user,
+    /// writable by others). A path is untrusted when it, or any directory
+    /// above it, is listed.
+    pub untrusted: BTreeMap<PathBuf, String>,
+    /// Accounts that have no single subordinate range of 65536.
+    pub without_subids: Vec<String>,
+    /// `useradd` gives the new account no subordinate range (a distribution
+    /// whose defaults allocate none).
+    pub useradd_gives_no_subids: bool,
+    /// Directories that exist (made by `mkdir`).
+    pub dirs: Vec<PathBuf>,
+    /// Something exists at these paths that is not a file the world knows:
+    /// a directory or a link planted at a destination.
+    pub planted: Vec<PathBuf>,
     /// What a download of each URL yields: its SHA-256.
     pub downloads: BTreeMap<String, String>,
     /// Every command run, in order.
@@ -87,6 +99,7 @@ pub fn clean_account(uid: u32) -> Account {
         has_authorized_keys: false,
         group_members: Vec::new(),
         runtime_dir_mode: Some(0o700),
+        supplementary_groups: Vec::new(),
     }
 }
 
@@ -99,7 +112,7 @@ pub fn instance_text() -> String {
 /// The same instance file with its state and release directories named.
 #[must_use]
 pub fn instance_text_in(state_dir: &str, release_dir: &str) -> String {
-    format!("# example\nSTRATUM_INSTANCE=forum\nSTRATUM_PROJECT=stratum-forum\nSTRATUM_NODE_PORT=7470\nSTRATUM_GATE_PORT=7471\nSTRATUM_RELEASE_DIR={release_dir}\nSTRATUM_NODE_USER=stratum-node\nSTRATUM_TENANT_USER=stratum-jobs\nSTRATUM_STATE_DIR={state_dir}\n")
+    format!("# example\nSTRATUM_INSTANCE=forum\nSTRATUM_PROJECT=stratum-forum\nSTRATUM_NODE_PORT=7470\nSTRATUM_GATE_PORT=7471\nSTRATUM_RELEASE_DIR={release_dir}\nSTRATUM_NODE_USER=stratum-node\nSTRATUM_TENANT_USER=stratum-jobs\nSTRATUM_TENANT_HOME=/home/stratum-jobs\nSTRATUM_STATE_DIR={state_dir}\n")
 }
 
 impl FakeHost {
@@ -146,7 +159,11 @@ impl FakeHost {
             instance_check_fails: false,
             subids_missing: false,
             broken_item: None,
-            unsafe_dirs: Vec::new(),
+            untrusted: BTreeMap::new(),
+            without_subids: Vec::new(),
+            useradd_gives_no_subids: false,
+            dirs: Vec::new(),
+            planted: Vec::new(),
             downloads: BTreeMap::new(),
             log: Vec::new(),
             kill_at: None,
@@ -225,8 +242,26 @@ impl Facts for FakeHost {
         let w = self.0.borrow();
         (!w.ss_missing).then(|| w.listeners.clone())
     }
-    fn dir_private(&self, dir: &Path) -> bool {
-        !self.0.borrow().unsafe_dirs.iter().any(|d| d == dir)
+    fn untrusted_component(&self, path: &Path) -> Option<String> {
+        let w = self.0.borrow();
+        let mut chain: Vec<&Path> = path.ancestors().collect();
+        chain.reverse();
+        chain.into_iter().find_map(|p| {
+            w.untrusted
+                .get(p)
+                .map(|why| format!("{} {why}", p.display()))
+        })
+    }
+    fn exists_in_any_form(&self, path: &Path) -> bool {
+        let w = self.0.borrow();
+        w.files.contains_key(path)
+            || w.texts.contains_key(path)
+            || w.dirs.iter().any(|d| d == path)
+            || w.planted.iter().any(|d| d == path)
+    }
+    fn has_subid_ranges(&self, name: &str, _uid: u32) -> bool {
+        let w = self.0.borrow();
+        !w.without_subids.iter().any(|n| n == name)
     }
     fn clock_synchronised(&self) -> bool {
         self.0.borrow().clock
@@ -234,7 +269,7 @@ impl Facts for FakeHost {
     fn account(&self, name: &str) -> Option<Account> {
         self.0.borrow().accounts.get(name).cloned()
     }
-    fn read_text(&self, path: &Path) -> io::Result<String> {
+    fn read_trusted(&self, path: &Path) -> io::Result<String> {
         self.0
             .borrow()
             .texts
@@ -272,6 +307,9 @@ impl Executor for FakeHost {
             ("useradd", rest) => {
                 let name = (*rest.last().unwrap_or(&"")).to_owned();
                 let uid = 900 + u32::try_from(w.accounts.len()).unwrap_or(0);
+                if w.useradd_gives_no_subids || rest.contains(&"-r") {
+                    w.without_subids.push(name.clone());
+                }
                 w.accounts.insert(name, clean_account(uid));
                 Outcome::ok("")
             }
@@ -282,25 +320,17 @@ impl Executor for FakeHost {
             },
             ("stratum-instance", ["check"]) => Outcome::ok("ok\n"),
             ("stratum-instance", [_, "host", "check", ..]) => host_check(&w),
-            ("stratum-instance", [_, "host", "prepare", rest @ ..])
-                if rest.contains(&"--dry-run") =>
-            {
-                let mut text = String::new();
-                if !w.accounts.contains_key("stratum-jobs") {
-                    text.push_str("      would run: useradd -r -U -m -d /var/lib/stratum-jobs -s /bin/bash stratum-jobs\n");
-                } else if w.subids_missing {
-                    text.push_str("      would run: usermod --add-subuids 100000-165535 --add-subgids 100000-165535 stratum-jobs\n");
-                }
-                text.push_str("item 6 bridge directories: would create the missing bridge directories and ACLs\n");
-                Outcome::ok(&text)
+            ("stratum-instance", [_, "host", "prepare", rest @ ..]) => {
+                let mode = if rest.contains(&"--dry-run") {
+                    Prepare::DryRun
+                } else {
+                    Prepare::Real
+                };
+                prepare(&mut w, mode)
             }
-            ("stratum-instance", [_, "host", "prepare", ..]) => {
-                w.prepared = true;
-                w.subids_missing = false;
-                w.accounts
-                    .entry("stratum-jobs".into())
-                    .or_insert_with(|| clean_account(950));
-                Outcome::ok("item 2: created\n")
+            ("mkdir", ["-m", "0700", "--", dir]) => {
+                w.dirs.push(PathBuf::from(*dir));
+                Outcome::ok("")
             }
             ("curl", rest) => {
                 let out = rest
@@ -339,6 +369,76 @@ impl Executor for FakeHost {
             },
         })
     }
+}
+
+/// The value of `key` in the instance file the fake holds.
+fn instance_value(w: &World, key: &str) -> Option<String> {
+    w.texts.values().find_map(|t| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(str::to_owned))
+    })
+}
+
+fn stop(item: u8, why: &str) -> Outcome {
+    Outcome {
+        code: 1,
+        stdout: String::new(),
+        stderr: format!("stratum-host.sh: item {item}: {why}\n"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prepare {
+    DryRun,
+    Real,
+}
+
+/// `stratum-host.sh prepare`, as far as the flow depends on it: item 2 needs
+/// `STRATUM_TENANT_HOME` to make the tenant account and says what it would run;
+/// item 3 stops when the node account has no single range of 65536 (never
+/// changed by the script), and a dry run skips it while item 2 is pending.
+fn prepare(w: &mut World, mode: Prepare) -> Outcome {
+    let dry = mode == Prepare::DryRun;
+    let tenant_exists = w.accounts.contains_key("stratum-jobs");
+    let mut text = String::new();
+    if !tenant_exists {
+        let Some(home) = instance_value(w, "STRATUM_TENANT_HOME") else {
+            return stop(
+                2,
+                "user stratum-jobs does not exist; pass --tenant-home to create it",
+            );
+        };
+        if dry {
+            let _ = writeln!(
+                text,
+                "      would run: useradd -r -U -m -d {home} -s /bin/bash stratum-jobs"
+            );
+        } else {
+            w.accounts.insert("stratum-jobs".into(), clean_account(950));
+        }
+    }
+    if tenant_exists || !dry {
+        let node_ok = w.accounts.contains_key("stratum-node")
+            && !w.without_subids.iter().any(|n| n == "stratum-node");
+        if !node_ok {
+            return stop(
+                3,
+                "the node daemon user has no single range of 65536 (never changed by this script)",
+            );
+        }
+        if tenant_exists && w.subids_missing && dry {
+            text.push_str("      would run: usermod --add-subuids 100000-165535 --add-subgids 100000-165535 stratum-jobs\n");
+        }
+    }
+    if !dry {
+        w.prepared = true;
+        w.subids_missing = false;
+        return Outcome::ok("item 2: created\n");
+    }
+    text.push_str(
+        "item 6 bridge directories: would create the missing bridge directories and ACLs\n",
+    );
+    Outcome::ok(&text)
 }
 
 /// What `stratum-host.sh check` prints for the items `prepare` owns and for

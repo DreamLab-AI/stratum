@@ -9,7 +9,7 @@ use stratum_deploy::error::DeployError;
 use stratum_deploy::exec::RealExecutor;
 use stratum_deploy::facts::HostFacts;
 use stratum_deploy::instance::Instance;
-use stratum_deploy::names::{valid_https_url, valid_path};
+use stratum_deploy::names::{secret_shaped, valid_https_url, valid_path};
 use stratum_deploy::preflight::{Artifact, ImageSource, Profile};
 use stratum_deploy::runner;
 use stratum_deploy::stages::{check_digest, Options};
@@ -157,10 +157,23 @@ fn build(cli: Cli) -> Result<Options, DeployError> {
     })
 }
 
+/// `true` when any argument, or the value of a `--flag=value`, looks like a
+/// secret key: such a value must never be echoed, not even by the parser's
+/// own error message.
+fn any_secret_shaped(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| secret_shaped(a) || a.split_once('=').is_some_and(|(_, v)| secret_shaped(v)))
+}
+
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
+            if any_secret_shaped(&args) {
+                let _written = writeln!(std::io::stderr(), "stratum-deploy: the arguments were not understood, and one of them looks like a secret key, so no argument is repeated here. Give only public keys (a did:nostr: DID, an npub, an age1 recipient). See --help");
+                return ExitCode::from(2);
+            }
             let _written = err.print();
             return ExitCode::from(if err.use_stderr() { 2 } else { 0 });
         }
@@ -178,14 +191,13 @@ fn main() -> ExitCode {
         let opts = build(cli)?;
         let inst = Instance::load(&facts, &opts.instance_dir, &opts.instance)?;
         let store = Store::new(&inst.state_dir, 0);
-        runner::run(
-            &facts,
-            &mut RealExecutor::default(),
-            &mut ui,
-            &store,
-            &opts,
-            &inst,
-        )
+        // The one script the flow runs by path; `run` checks it and every
+        // directory above it before the first command.
+        let mut exec = RealExecutor::default().trusting_script(&inst.wrapper());
+        if opts.dry_run {
+            exec = exec.in_dry_run();
+        }
+        runner::run(&facts, &mut exec, &mut ui, &store, &opts, &inst)
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,

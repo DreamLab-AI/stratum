@@ -3,7 +3,7 @@
 //! after the last implemented stage, saying plainly what is not built.
 
 use crate::error::DeployError;
-use crate::exec::Executor;
+use crate::exec::{Command, Executor};
 use crate::facts::Facts;
 use crate::instance::Instance;
 use crate::names::{AgeRecipient, OperatorKey};
@@ -11,9 +11,6 @@ use crate::preflight::{self, ImageSource, Profile, Severity};
 use crate::stages::{Check, Env, Options, Stage, BUILT, NOT_BUILT};
 use crate::state::{Record, Status, Store};
 use crate::ui::Ui;
-
-/// The text of the failure message's last lines: the end of the output.
-const OUTPUT_LINES: usize = 40;
 
 /// Refuses to run without root or inside a container.
 ///
@@ -61,6 +58,11 @@ pub fn run(
     if opts.dry_run {
         ui.line("DRY RUN: every check runs and every command is shown; nothing is changed, the state file included.")?;
     }
+    // Before anything is executed: root runs the release's script, so the script
+    // and every directory above it must be safe from everyone else. Then the
+    // script validates the instance files, before preflight uses a value from them.
+    verify_release(facts, inst)?;
+    verify_instance_files(exec, ui, inst)?;
     report_preflight(facts, ui, opts, inst)?;
     if opts.preflight_only {
         return Ok(());
@@ -79,6 +81,44 @@ pub fn run(
     ui.line("Every stage built so far is done. Not built yet, so not done: ")?;
     ui.block(2, NOT_BUILT)?;
     Ok(())
+}
+
+fn verify_release(facts: &dyn Facts, inst: &Instance) -> Result<(), DeployError> {
+    for name in ["stratum-instance", "stratum-host.sh"] {
+        let path = inst.release_dir.join("deploy/host").join(name);
+        if let Some(why) = facts.untrusted_component(&path) {
+            return Err(DeployError::refused(format!(
+                "root would run {}, so every part of its path must be owned by root, closed to group and others, and free of links, and {why}. Nothing was run. Install the release tree under a root-owned directory and point STRATUM_RELEASE_DIR in {}/{}.env at it, for example: sudo install -d -m 0755 -o root -g root /opt/stratum; sudo cp -a <your clone> /opt/stratum/release; sudo chown -R root:root /opt/stratum/release. A clone made as an ordinary user, as the quick start does, is refused by this flow for that reason: it is meant to run the scripts as root from a tree only root can change",
+                path.display(),
+                inst.dir.display(),
+                inst.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_instance_files(
+    exec: &mut dyn Executor,
+    ui: &mut Ui<'_>,
+    inst: &Instance,
+) -> Result<(), DeployError> {
+    let check = Command::reading(&inst.wrapper(), &["check"])
+        .with_env("STRATUM_INSTANCE_DIR", &inst.dir.to_string_lossy());
+    let out = exec
+        .run(&check)
+        .map_err(|e| DeployError::failed(format!("{} could not run: {e}", check.display())))?;
+    if out.success() {
+        return Ok(());
+    }
+    ui.line(&format!(
+        "stratum-instance check refused the instance files (exit {}); its output, last lines:",
+        out.code
+    ))?;
+    ui.external(4, &format!("{}\n{}", out.stdout, out.stderr))?;
+    Err(DeployError::failed(
+        "the instance files are refused; nothing was changed. Fix the instance file, then run the flow again",
+    ))
 }
 
 fn report_preflight(
@@ -152,6 +192,7 @@ fn run_stage(
         inst,
         opts,
         rec,
+        store,
     };
     ui_line(&mut env, &format!("\n{}", stage.title()))?;
     let recorded = env.rec.stage(stage.id());
@@ -235,12 +276,10 @@ fn report_failure(
     what: &str,
     output: &str,
 ) -> Result<(), DeployError> {
-    let lines: Vec<&str> = output.lines().collect();
-    let tail = &lines[lines.len().saturating_sub(OUTPUT_LINES)..];
     ui_line(env, &format!("  FAILED: {what}"))?;
-    env.ui.block(4, &tail.join("\n"))?;
+    env.ui.external(4, output)?;
     ui_line(env, &format!("  Remedy: {}", remedy(stage)))?;
-    let undo = crate::exec::Command::changing(
+    let undo = Command::changing(
         &env.inst.wrapper(),
         &[&env.inst.name, "host", "undo", "--dry-run"],
     )
@@ -259,7 +298,7 @@ fn report_failure(
 fn remedy(stage: Stage) -> &'static str {
     match stage {
         Stage::Inputs => "fix the instance file or the value named above, then run the flow again",
-        Stage::Accounts => "read the error above (for example the account name is taken by a different kind of entry), fix it by hand and run the flow again",
+        Stage::Accounts => "read the error above (for example the account name is taken by a different kind of entry, or the new account has no subordinate ID ranges and the commands to add them are shown), fix it by hand and run the flow again",
         Stage::Download => "check the URL and the digest against the publisher's page, then run the flow again",
         Stage::HostPrepare => "read the item the script stopped at (deploy/host/README.md explains each), fix it, and run the flow again: it resumes at this stage",
     }

@@ -5,7 +5,8 @@
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use sha2::{Digest, Sha256};
@@ -43,6 +44,9 @@ pub struct Account {
     pub group_members: Vec<String>,
     /// The mode of `/run/user/<uid>`, or `None` when there is none.
     pub runtime_dir_mode: Option<u32>,
+    /// The groups other than the primary one that list the account as a
+    /// member (`docker`, `sudo` and `wheel` give root's power).
+    pub supplementary_groups: Vec<String>,
 }
 
 /// Reads of the host. Every method is read-only.
@@ -75,18 +79,29 @@ pub trait Facts {
     /// Every listening TCP socket; `None` when they cannot be listed, which
     /// the flow treats as a failure, never as "nothing listens".
     fn listeners(&self) -> Option<Vec<Listener>>;
-    /// `true` when `dir` is a real directory (not a link) owned by root and
-    /// closed to group and others, so no one else can plant a file in it.
-    fn dir_private(&self, dir: &Path) -> bool;
+    /// Why root must not read or run `path`, or `None` when it is safe: the
+    /// first component from `/` down to `path` itself that is a symbolic link,
+    /// is not owned by root, or is writable by its group or by others. Anyone
+    /// who owns or can write such a component can change what root reads or
+    /// runs there.
+    fn untrusted_component(&self, path: &Path) -> Option<String>;
+    /// `true` when anything at all exists at `path`, a dangling link included.
+    fn exists_in_any_form(&self, path: &Path) -> bool;
+    /// `true` when the account has exactly one UID range and exactly one GID
+    /// range of at least 65536, in `/etc/subuid` and `/etc/subgid`, which is
+    /// what item 3 of `stratum-host.sh` requires of the node account.
+    fn has_subid_ranges(&self, name: &str, uid: u32) -> bool;
     /// `true` when the clock is synchronised.
     fn clock_synchronised(&self) -> bool;
     /// An account by name, or `None` when it does not exist.
     fn account(&self, name: &str) -> Option<Account>;
-    /// A small text file.
+    /// A small text file that root may trust: opened without following a
+    /// link, and a regular file owned by root that no one else can write.
     ///
     /// # Errors
-    /// When the file is missing, unreadable or larger than 64 KiB.
-    fn read_text(&self, path: &Path) -> io::Result<String>;
+    /// When the file is missing, is a link, is owned by another user or
+    /// writable by others, is unreadable or is larger than 64 KiB.
+    fn read_trusted(&self, path: &Path) -> io::Result<String>;
     /// Seconds since the epoch.
     fn now_unix(&self) -> u64;
 }
@@ -131,6 +146,60 @@ pub fn elf_machine_of(header: &[u8]) -> Option<u16> {
         2 => Some(u16::from_be_bytes(bytes)),
         _ => None,
     }
+}
+
+/// `true` when `text` (the contents of `/etc/subuid` or `/etc/subgid`) has
+/// exactly one entry naming the account, by name or by numeric ID, whose
+/// count is at least 65536.
+#[must_use]
+pub fn single_subid_range(text: &str, name: &str, uid: u32) -> bool {
+    let uid_text = uid.to_string();
+    text.lines()
+        .filter(|line| {
+            let mut f = line.split(':');
+            let (Some(who), Some(_start), Some(count)) = (f.next(), f.next(), f.next()) else {
+                return false;
+            };
+            (who == name || who == uid_text) && count.parse::<u64>().is_ok_and(|c| c >= 65536)
+        })
+        .count()
+        == 1
+}
+
+/// The first component of `path` at or below `start` that root must not
+/// trust, with the reason; see [`Facts::untrusted_component`]. `owner` is the
+/// user that may own a component (0, root, outside tests).
+#[must_use]
+pub fn untrusted_below(path: &Path, start: &Path, owner: u32) -> Option<String> {
+    let mut here = PathBuf::new();
+    for part in path.components() {
+        here.push(part);
+        if !here.starts_with(start) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&here) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+            Err(err) => return Some(format!("{} cannot be inspected: {err}", here.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Some(format!("{} is a symbolic link", here.display()));
+        }
+        if meta.uid() != owner {
+            return Some(format!(
+                "{} is owned by user {}, not by root",
+                here.display(),
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Some(format!(
+                "{} can be written by its group or by others",
+                here.display()
+            ));
+        }
+    }
+    None
 }
 
 /// The real host. Written for Linux; not exercised by any test, because a
@@ -261,8 +330,18 @@ impl Facts for HostFacts {
         capture("ss", &["-H", "-ltn"]).map(|out| parse_ss(&out))
     }
 
-    fn dir_private(&self, dir: &Path) -> bool {
-        fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    fn untrusted_component(&self, path: &Path) -> Option<String> {
+        untrusted_below(path, Path::new("/"), 0)
+    }
+
+    fn exists_in_any_form(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    fn has_subid_ranges(&self, name: &str, uid: u32) -> bool {
+        ["/etc/subuid", "/etc/subgid"].iter().all(|file| {
+            fs::read_to_string(file).is_ok_and(|text| single_subid_range(&text, name, uid))
+        })
     }
 
     fn clock_synchronised(&self) -> bool {
@@ -304,6 +383,16 @@ impl Facts for HostFacts {
                 .filter(|f| f.get(3).and_then(|g| g.parse::<u32>().ok()) == Some(gid))
                 .filter_map(|f| f.first().map(|n| (*n).to_owned())),
         );
+        let supplementary_groups: Vec<String> = fs::read_to_string("/etc/group")
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split(':').collect::<Vec<_>>())
+            .filter(|f| {
+                f.get(2).and_then(|g| g.parse::<u32>().ok()) != Some(gid)
+                    && f.get(3).is_some_and(|m| m.split(',').any(|x| x == name))
+            })
+            .filter_map(|f| f.first().map(|g| (*g).to_owned()))
+            .collect();
         members.retain(|m| !m.is_empty() && m != name);
         members.sort();
         members.dedup();
@@ -318,18 +407,39 @@ impl Facts for HostFacts {
             runtime_dir_mode: fs::metadata(format!("/run/user/{uid}"))
                 .ok()
                 .map(|m| m.mode() & 0o777),
+            supplementary_groups,
         })
     }
 
-    fn read_text(&self, path: &Path) -> io::Result<String> {
-        let meta = fs::metadata(path)?;
-        if meta.len() > 64 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file is larger than 64 KiB",
-            ));
+    fn read_trusted(&self, path: &Path) -> io::Result<String> {
+        let nofollow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
+            .map_err(|_| io::Error::other("O_NOFOLLOW does not fit"))?;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow)
+            .open(path)?;
+        let meta = file.metadata()?;
+        let refuse = |why: &str| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} {why}", path.display()),
+            ))
+        };
+        if !meta.is_file() {
+            return refuse("is not a regular file");
         }
-        fs::read_to_string(path)
+        if meta.uid() != 0 {
+            return refuse("is not owned by root");
+        }
+        if meta.mode() & 0o022 != 0 {
+            return refuse("can be written by its group or by others");
+        }
+        if meta.len() > 64 * 1024 {
+            return refuse("is larger than 64 KiB");
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
     }
 
     fn now_unix(&self) -> u64 {
@@ -352,6 +462,59 @@ mod tests {
             l[0].is_loopback() && l[1].is_loopback() && !l[2].is_loopback() && !l[3].is_loopback()
         );
         assert_eq!((l[1].addr.as_str(), l[1].port), ("::1", 7471));
+    }
+
+    #[test]
+    fn a_subid_range_must_be_single_and_at_least_65536() {
+        let one = "stratum-node:100000:65536\nother:200000:65536\n";
+        assert!(single_subid_range(one, "stratum-node", 900));
+        assert!(single_subid_range(
+            "900:100000:65536\n",
+            "stratum-node",
+            900
+        ));
+        assert!(!single_subid_range("other:1:65536\n", "stratum-node", 900));
+        assert!(!single_subid_range(
+            "stratum-node:1:1000\n",
+            "stratum-node",
+            900
+        ));
+        let two = "stratum-node:100000:65536\nstratum-node:300000:65536\n";
+        assert!(!single_subid_range(two, "stratum-node", 900));
+    }
+
+    #[test]
+    fn untrusted_below_names_a_link_a_foreign_owner_and_a_writable_component() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let me = rustix::process::geteuid().as_raw();
+        let deep = root.join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        for d in [root.join("a"), deep.clone()] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let file = deep.join("f");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(untrusted_below(&file, &root.join("a"), me), None);
+        let why = untrusted_below(&file, &root.join("a"), me + 1).unwrap();
+        assert!(
+            why.contains("is owned by user") && why.contains("/a"),
+            "{why}"
+        );
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o775)).unwrap();
+        let why = untrusted_below(&file, &root.join("a"), me).unwrap();
+        assert!(
+            why.contains("a/b") && why.contains("written by its group"),
+            "{why}"
+        );
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&deep, root.join("a/link")).unwrap();
+        let why = untrusted_below(&root.join("a/link/f"), &root.join("a"), me).unwrap();
+        assert!(why.contains("a/link is a symbolic link"), "{why}");
+        symlink(&file, deep.join("l")).unwrap();
+        let why = untrusted_below(&deep.join("l"), &root.join("a"), me).unwrap();
+        assert!(why.contains("b/l is a symbolic link"), "{why}");
     }
 
     #[test]

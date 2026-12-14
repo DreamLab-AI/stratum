@@ -10,10 +10,12 @@ use std::process::Stdio;
 /// The search path every command runs with, as `stratum-host.sh` sets its own.
 pub const DEFAULT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// The programs the flow may run, by file name. Anything else is refused by
-/// the real executor before it spawns, so the flow cannot reach a firewall,
-/// a tunnel or a proxy tool even by mistake.
-pub const ALLOWED_PROGRAMS: &[&str] = &["useradd", "stratum-instance", "curl", "mv", "rm"];
+/// The programs the flow may run by bare name, found on the fixed search
+/// path. Anything else is refused by the real executor before it spawns, so
+/// the flow cannot reach a firewall, a tunnel or a proxy tool even by mistake.
+/// `stratum-instance` is not on this list: it runs only by the full path of
+/// the one script the flow has checked (see [`RealExecutor::trusting_script`]).
+pub const ALLOWED_PROGRAMS: &[&str] = &["useradd", "curl", "mv", "rm", "mkdir"];
 
 /// One command: what to run, with exactly which arguments and environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +137,8 @@ pub trait Executor {
 #[derive(Debug, Clone)]
 pub struct RealExecutor {
     path: String,
+    scripts: Vec<String>,
+    dry_run: bool,
 }
 
 impl RealExecutor {
@@ -143,7 +147,27 @@ impl RealExecutor {
     pub fn new(path: &str) -> Self {
         Self {
             path: path.to_owned(),
+            scripts: Vec::new(),
+            dry_run: false,
         }
+    }
+
+    /// Lets the executor run the program at exactly this full path, which the
+    /// caller has checked (every component root-owned, closed to others, no
+    /// links). A path that is not registered here, and not a bare name on the
+    /// allow-list, is refused, whatever its file name.
+    #[must_use]
+    pub fn trusting_script(mut self, full_path: &str) -> Self {
+        self.scripts.push(full_path.to_owned());
+        self
+    }
+
+    /// A defence in depth for a dry run: the executor then refuses any
+    /// command marked as changing the host, whatever the runner decided.
+    #[must_use]
+    pub fn in_dry_run(mut self) -> Self {
+        self.dry_run = true;
+        self
     }
 
     fn resolve(&self, program: &str) -> Option<PathBuf> {
@@ -165,13 +189,27 @@ impl Default for RealExecutor {
 
 impl Executor for RealExecutor {
     fn run(&mut self, cmd: &Command) -> io::Result<Outcome> {
-        if !ALLOWED_PROGRAMS.contains(&cmd.program_name()) {
+        let permitted = if cmd.program.contains('/') {
+            self.scripts.contains(&cmd.program)
+        } else {
+            ALLOWED_PROGRAMS.contains(&cmd.program.as_str())
+        };
+        if !permitted {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "refusing to run {}: this flow runs only {}",
-                    cmd.program_name(),
+                    "refusing to run {}: this flow runs only {} and the one checked stratum-instance script",
+                    cmd.program,
                     ALLOWED_PROGRAMS.join(", ")
+                ),
+            ));
+        }
+        if self.dry_run && cmd.mutates {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to run {} in a dry run: it changes the host",
+                    cmd.display()
                 ),
             ));
         }
@@ -222,9 +260,42 @@ mod tests {
             "cloudflared",
             "/usr/bin/nft",
             "sh",
+            "stratum-instance",
+            "/home/alice/x/deploy/host/stratum-instance",
         ] {
             let err = exec.run(&Command::changing(program, &[])).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{program}");
+        }
+    }
+
+    #[test]
+    fn a_script_runs_only_by_the_full_path_that_was_registered() {
+        let mut exec =
+            RealExecutor::default().trusting_script("/opt/r/deploy/host/stratum-instance");
+        let other = exec
+            .run(&Command::reading(
+                "/home/alice/deploy/host/stratum-instance",
+                &["check"],
+            ))
+            .unwrap_err();
+        assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
+        // The registered path passes the allow-list and fails only because it is absent here.
+        let own = exec
+            .run(&Command::reading(
+                "/opt/r/deploy/host/stratum-instance",
+                &["check"],
+            ))
+            .unwrap_err();
+        assert_ne!(own.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_dry_run_executor_refuses_every_command_that_changes_the_host() {
+        let mut exec = RealExecutor::default().in_dry_run();
+        for program in ["useradd", "curl", "mv", "rm", "mkdir"] {
+            let err = exec.run(&Command::changing(program, &["x"])).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{program}");
+            assert!(err.to_string().contains("dry run"), "{err}");
         }
     }
 }

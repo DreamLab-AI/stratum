@@ -175,6 +175,7 @@ pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
             &["timedatectl set-ntp true", "timedatectl show -p NTPSynchronized"],
         ));
     }
+    out.extend(account_failures(facts, input.node_user));
     out.extend(account_warnings(facts, input.node_user));
     out.sort_by_key(|f| f.severity == Severity::Warn);
     out
@@ -390,6 +391,48 @@ fn network(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
     }
 }
 
+/// The remedy for a node account that lacks the one UID range and the one GID
+/// range of 65536 that item 3 of `stratum-host.sh` requires of it. The flow
+/// never runs these itself: they change an account.
+#[must_use]
+pub fn subid_remedy(name: &str) -> Vec<String> {
+    vec![
+        "cat /etc/subuid /etc/subgid   # see every range in use".to_owned(),
+        "awk -F: 'NF >= 3 {e = $2 + $3; if (e > m) m = e} END {printf \"%d\\n\", int((m + 65535) / 65536) * 65536}' /etc/subuid /etc/subgid   # a free start, aligned to 65536".to_owned(),
+        format!("usermod --add-subuids <START>-<START+65535> --add-subgids <START>-<START+65535> {name}   # with that start; the node account needs exactly one range of each"),
+        "then run the flow again".to_owned(),
+    ]
+}
+
+/// The failures for an existing node daemon account: one that is root, and
+/// one without the subordinate ranges `prepare` needs and never adds.
+#[must_use]
+pub fn account_failures(facts: &dyn Facts, name: &str) -> Vec<Finding> {
+    let Some(account) = facts.account(name) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if account.uid == 0 {
+        out.push(fail(
+            "account-root",
+            format!("account {name} is user ID 0: it is root or another name for root"),
+            "the node daemon must be an unprivileged account; the rootless daemon and its isolation mean nothing as root",
+            &["name a different, unprivileged account in STRATUM_NODE_USER in the instance file, or let the flow create one"],
+        ));
+    } else if !facts.has_subid_ranges(name, account.uid) {
+        let mut remedy = subid_remedy(name);
+        remedy.insert(0, "(a system account made with `useradd -r` has none; an ordinary one made with `useradd` usually does)".to_owned());
+        out.push(Finding {
+            id: "account-subids",
+            severity: Severity::Fail,
+            found: format!("account {name} does not have exactly one UID range and one GID range of at least 65536 in /etc/subuid and /etc/subgid"),
+            why: "stratum-host.sh item 3 stops, and never changes the node account, when it does not; the rootless Docker daemon needs the ranges",
+            remedy,
+        });
+    }
+    out
+}
+
 /// The GD19 warnings for an existing node daemon account: until the node is
 /// claimed this account can read the bootstrap token. Empty when the account
 /// does not exist.
@@ -447,7 +490,23 @@ fn login_warnings(
         warn(
             "account-authorized-keys",
             format!("account {name} has an authorized_keys file"),
-            &["Stratum will not change it. Review ~/.ssh/authorized_keys of that account"],
+            &["Stratum will not change it. Review ~/.ssh/authorized_keys of that account (a custom AuthorizedKeysFile in sshd_config is not inspected: read `sshd -T | grep -i authorizedkeysfile` too)"],
+        );
+    }
+    let privileged: Vec<&str> = account
+        .supplementary_groups
+        .iter()
+        .map(String::as_str)
+        .filter(|g| matches!(*g, "docker" | "sudo" | "wheel"))
+        .collect();
+    if !privileged.is_empty() {
+        warn(
+            "account-privileged-group",
+            format!(
+                "account {name} is a member of {}, which gives it the power of root",
+                privileged.join(", ")
+            ),
+            &["Stratum will not change it. If you want to: gpasswd -d <name> <group>   # for each group named"],
         );
     }
     if !account.group_members.is_empty() {

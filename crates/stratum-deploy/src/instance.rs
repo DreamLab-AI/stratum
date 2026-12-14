@@ -30,6 +30,26 @@ pub struct Instance {
     pub release_dir: PathBuf,
 }
 
+/// Refuses a key set twice, as `stratum-instance` does: which line wins is
+/// otherwise a question the flow and the script could answer differently.
+fn reject_duplicate_keys(text: &str, file: &Path) -> Result<(), DeployError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for key in text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+    {
+        if seen.contains(&key) {
+            return Err(DeployError::failed(format!(
+                "the instance file {} sets {key} twice; keep one line, as stratum-instance requires",
+                file.display()
+            )));
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
 impl Instance {
     /// Reads and validates the instance file.
     ///
@@ -47,9 +67,17 @@ impl Instance {
             ));
         }
         let file = dir.join(format!("{name}.env"));
+        if let Some(why) = facts.untrusted_component(&file) {
+            return Err(DeployError::refused(format!(
+                "the instance file decides which program root runs, so it must be safe from everyone else: {why}. Nothing was read or run. Make the file and every directory above it root-owned and closed to others, for example: sudo chown root:root {dir} {file}; sudo chmod go-w {dir} {file}; and if a part is a link, replace it with the real file or directory",
+                dir = dir.display(),
+                file = file.display()
+            )));
+        }
         let text = facts
-            .read_text(&file)
+            .read_trusted(&file)
             .map_err(|err| DeployError::failed(format!("cannot read the instance file {}: {err}. Copy deploy/examples/instance.env.example there and edit it", file.display())))?;
+        reject_duplicate_keys(&text, &file)?;
         let get = |key: &str| -> Option<&str> {
             text.lines()
                 .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
