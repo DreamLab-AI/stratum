@@ -22,8 +22,10 @@ services:
       - /var/lib/stratum/state
       - --signer-admin-socket
       - /run/signer-admin/signer-admin.sock
+      # Bound through an alias on the federation network (below), not on
+      # every network of the node.
       - --listen
-      - 0.0.0.0:7460
+      - node-admin-listener:7460
       - --bind-private-network
       - --run-dir
       - /var/lib/stratum-run
@@ -46,10 +48,25 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    networks:
-      - node-pod
-      - node-edge
-      - federation
+    # With this overlay the node has two networks that are not internal,
+    # node-edge and federation, and Docker forwards the published admin port
+    # to the federation one (the network that holds the default route; this
+    # file does not set that).
+    # The administrator listener therefore binds the node's federation
+    # address: the alias is here and not on node-edge, because two addresses
+    # for one name are refused at start. `!override` is needed: Compose
+    # merges `networks` by key, which would keep the base file's alias on
+    # node-edge as well. The federation network must stay the default route
+    # (the relay is on the LAN), so it cannot be moved to node-edge with a
+    # gateway priority. A new Docker or Compose release that changes where
+    # the published port goes shows as the admin port not answering on host
+    # loopback after `up -d`.
+    networks: !override
+      node-pod: {}
+      node-edge: {}
+      federation:
+        aliases:
+          - node-admin-listener
 
 networks:
   federation:

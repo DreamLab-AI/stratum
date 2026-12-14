@@ -377,6 +377,8 @@ EXPOSE 7460
 # is private. Inside a container the published port is the only way in, and
 # deploy/compose.yml publishes it on the host's loopback address alone.
 # This default runs the node without pods, as in Step 1; deploy/compose.yml
-# gives the full Step 2 command.
+# gives the full Step 2 command, and binds the administrator listener to one
+# network through an alias instead of every network (0.0.0.0). Use the same
+# in any project that shares this container's network with another service.
 ENTRYPOINT ["/usr/local/bin/stratumd"]
 CMD ["serve", "--state-dir", "/var/lib/stratum/state", "--listen", "0.0.0.0:7460", "--bind-private-network"]

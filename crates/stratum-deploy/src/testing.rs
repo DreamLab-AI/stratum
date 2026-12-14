@@ -53,7 +53,8 @@ pub struct World {
     pub compose_ignores_overlay: bool,
     /// Pieces of the work plane another overlay, one preflight does not know
     /// by name, puts back into the resolved project: `runner-flags`,
-    /// `egress-env`, `egress-service` or `proxy-listen`.
+    /// `egress-env`, `egress-service` or `proxy-listen`; or, for a local override
+    /// that copies the node's command, `admin-listen-all` (`--listen 0.0.0.0:7460`).
     pub overlay_leaks: Vec<String>,
     /// Repositories of services other overlays named in the instance file add
     /// to the node project (the memory sidecar, the egress service).
@@ -583,7 +584,18 @@ fn node_config_json(w: &World) -> String {
         "--runner-socket",
         "/run/runner/runner.sock",
     ];
-    let mut command: Vec<&str> = vec!["serve", "--state-dir", "/var/lib/stratum/state"];
+    let listen = if w.overlay_leaks.iter().any(|l| l == "admin-listen-all") {
+        "0.0.0.0:7460"
+    } else {
+        "node-admin-listener:7460"
+    };
+    let mut command: Vec<&str> = vec![
+        "serve",
+        "--state-dir",
+        "/var/lib/stratum/state",
+        "--listen",
+        listen,
+    ];
     if !overlay || w.overlay_leaks.iter().any(|l| l == "runner-flags") {
         command.extend(work_flags);
     }

@@ -1075,7 +1075,10 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
     // gate-edge (contract revision 2: bound to the gate's gate-edge address
     // alone, not on proxy-gate or gate-pod), and the proxy listener on
     // proxy-gate (contract: "a second listener of its own" on proxy-gate).
-    // These are the only two aliases in the project.
+    // The node's administrator listener is bound the same way, on node-edge,
+    // the network that carries its published port (issue 123: it was bound
+    // on every network, `node-pod` included, where the pod server is).
+    // These are the only three aliases in the project.
     let all_aliases: Vec<(&str, &str, &str)> = project
         .services
         .iter()
@@ -1090,9 +1093,19 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
         != [
             ("gate", "gate-edge", "gate-member-listener"),
             ("gate", "proxy-gate", "gate-proxy-listener"),
+            ("node", "node-edge", "node-admin-listener"),
         ]
     {
         problems.push(format!("network aliases {all_aliases:?}"));
+    }
+    if let Some(node) = project.services.get("node") {
+        let value = flag_value(node, "--listen");
+        let host = value.and_then(|v| v.rsplit_once(':')).map(|(host, _)| host);
+        if host != Some("node-admin-listener") {
+            problems.push(format!(
+                "node: --listen {value:?} is not bound through its node-edge alias"
+            ));
+        }
     }
     if let Some(gate) = project.services.get("gate") {
         for (flag, alias, network) in [
@@ -1999,7 +2012,11 @@ fn e3b_33_check_reads_list_form_networks() {
         "      gate-pod: {}\n      gate-edge:\n        aliases:\n          - gate-member-listener\n      proxy-gate:\n        aliases:\n          - gate-proxy-listener\n",
         "      - gate-pod\n      - gate-edge\n      - proxy-gate\n",
     );
-    assert_refused(&problems, "network aliases []");
+    // Only the node's alias is left: both of the gate's are gone.
+    assert_refused(
+        &problems,
+        "network aliases [(\"node\", \"node-edge\", \"node-admin-listener\")]",
+    );
     assert!(
         !problems.iter().any(|p| p.contains("gate: network_mode")),
         "the list form names the same three networks: {problems:?}"
@@ -2039,6 +2056,43 @@ fn e3b_33_check_refuses_member_listener_on_every_interface() {
         &problems,
         "gate: --listen Some(\"0.0.0.0:7461\") is not bound through its gate-edge alias",
     );
+}
+
+/// Issue 123: the node's administrator listener bound on every interface
+/// (`0.0.0.0`, as before) is refused. On the file as it was, this is what
+/// the contract did not say.
+#[test]
+fn e3b_33_check_refuses_admin_listener_on_every_interface() {
+    let problems = violations_after(
+        "      - node-admin-listener:7460\n",
+        "      - 0.0.0.0:7460\n",
+    );
+    assert_refused(
+        &problems,
+        "node: --listen Some(\"0.0.0.0:7460\") is not bound through its node-edge alias",
+    );
+}
+
+/// Issue 123: the administrator listener's alias also on node-pod (where
+/// the pod server is) is refused.
+#[test]
+fn e3b_33_check_refuses_admin_alias_on_node_pod() {
+    let problems = violations_after(
+        "      node-pod: {}\n      node-edge:\n",
+        "      node-pod:\n        aliases:\n          - node-admin-listener\n      node-edge:\n",
+    );
+    assert_refused(&problems, "network aliases");
+}
+
+/// Issue 123: the alias missing from node-edge (the name would not resolve
+/// and the node would refuse to start) is refused.
+#[test]
+fn e3b_33_check_refuses_admin_listener_without_its_alias() {
+    let problems = violations_after(
+        "      node-edge:\n        aliases:\n          - node-admin-listener\n",
+        "      node-edge: {}\n",
+    );
+    assert_refused(&problems, "network aliases");
 }
 
 /// The member listener's alias also on proxy-gate (so a proxy could reach

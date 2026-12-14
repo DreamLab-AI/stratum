@@ -8,7 +8,9 @@
 #
 #   STRATUM_NODE_OVERRIDES=compose.pods-only.yml
 #
-# Nothing here adds a port, a network, a volume or a service. It removes what
+# Nothing here adds a port, a network, a volume or a service. The node's
+# networks, and so the `node-admin-listener` alias its --listen is bound
+# through, are inherited from compose.yml unchanged. It removes what
 # only the work plane used:
 #
 #   node   the two work flags, the runner bridge bind (`/run/runner`) and the
@@ -36,7 +38,7 @@ services:
       - --signer-admin-socket
       - /run/signer-admin/signer-admin.sock
       - --listen
-      - 0.0.0.0:7460
+      - node-admin-listener:7460
       - --bind-private-network
       - --run-dir
       - /var/lib/stratum-run

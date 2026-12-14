@@ -233,6 +233,31 @@ fn gd20_another_overlay_that_puts_the_work_plane_back_stops_the_build() {
     }
 }
 
+/// Issue 123: an override that copies the node's command and keeps
+/// `--listen 0.0.0.0:7460` is warned about on the screen, and does not stop
+/// the build; the release's own `--listen` says nothing.
+#[test]
+fn gd20_a_node_listener_on_every_network_is_warned_about_not_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = pods_host(tmp.path());
+    h.with(|w| w.overlay_leaks = vec!["admin-listen-all".into()]);
+    let run = run_agreeing(&h, tmp.path(), &pods_options());
+    run.result
+        .unwrap_or_else(|e| panic!("a warning must not stop the run: {e}\n{}", run.out));
+    for want in ["warning:", "0.0.0.0:7460", "node-admin-listener"] {
+        assert!(run.out.contains(want), "{want}: {}", run.out);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let h = pods_host(tmp.path());
+    let run = run_agreeing(&h, tmp.path(), &pods_options());
+    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+    assert!(
+        !run.out.contains("binds every network"),
+        "no warning for the release's own listener: {}",
+        run.out
+    );
+}
+
 #[test]
 fn gd20_the_resolved_project_is_read_before_the_build_and_in_a_dry_run() {
     let tmp = tempfile::tempdir().unwrap();
@@ -323,12 +348,14 @@ fn gd30_a_full_run_builds_the_node_project_then_the_runner_with_exactly_these_co
         images,
         [
             "node config --images",
+            "node config --format json",
             "node config --images",
+            "node config --format json",
             "node build",
             "tenant config --images",
             "tenant build"
         ],
-        "the check, then the stage's own verify, then each build"
+        "the check, then the stage's own verify (each also reads the resolved configuration, for the listener warning), then each build"
     );
     // Every command is the checked wrapper or an allow-listed bare program.
     let wrapper = format!(

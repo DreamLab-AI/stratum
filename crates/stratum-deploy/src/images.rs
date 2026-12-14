@@ -243,8 +243,10 @@ enum Inspected {
     /// A command did not answer (no node account yet, no daemon to ask): not
     /// an error of the plan, and the stage's own run reads it again.
     Unreadable(Failure),
-    /// The project fits the profile; the images other overlays also build.
-    Fits(Vec<String>),
+    /// The project fits the profile; the images other overlays also build,
+    /// and the warnings the resolved configuration earned (none that stop
+    /// the build).
+    Fits(Vec<String>, Vec<String>),
 }
 
 fn failure_of(cmd: &Command, out: &Outcome) -> Failure {
@@ -296,12 +298,24 @@ fn inspect(env: &mut Env<'_, '_>) -> Result<Inspected, Failure> {
         what: "the node project's images".into(),
         output: why,
     })?;
+    let mut warnings = Vec::new();
+    if !pods_only {
+        // Read only for its warnings: a configuration that cannot be read
+        // here is for the build to report.
+        let cmd = wrapper(env, &["node", "config", "--format", "json"], Effect::Reads);
+        if let Ok(out) = run(env, &cmd) {
+            if out.success() {
+                warnings.extend(crate::resolved::admin_listen_warning(&out.stdout));
+            }
+        }
+    }
     if pods_only {
         let cmd = wrapper(env, &["node", "config", "--format", "json"], Effect::Reads);
         let out = run(env, &cmd)?;
         if !out.success() {
             return Ok(Inspected::Unreadable(failure_of(&cmd, &out)));
         }
+        warnings.extend(crate::resolved::admin_listen_warning(&out.stdout));
         if let Err(found) = crate::resolved::verify_pods_only(&out.stdout) {
             return Err(Failure {
                 what: "the node project still has the work plane, or it could not be checked".into(),
@@ -312,7 +326,25 @@ fn inspect(env: &mut Env<'_, '_>) -> Result<Inspected, Failure> {
             });
         }
     }
-    Ok(Inspected::Fits(extras))
+    Ok(Inspected::Fits(extras, warnings))
+}
+
+/// The warnings of the resolved configuration as text for the check's line,
+/// with the overlays the instance names, which is where a local `command`
+/// comes from.
+fn warning_text(env: &Env<'_, '_>, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let overrides = if env.inst.node_overrides.is_empty() {
+        "none".to_owned()
+    } else {
+        env.inst.node_overrides.join(", ")
+    };
+    format!(
+        "; warning: {} (STRATUM_NODE_OVERRIDES names: {overrides})",
+        warnings.join("; ")
+    )
 }
 
 /// The read-only check: what Compose resolves for the node project, as the
@@ -327,7 +359,7 @@ pub fn check(env: &mut Env<'_, '_>) -> Result<String, DeployError> {
             "the node project's Compose configuration cannot be read yet ({})",
             last_line(&f.output)
         )),
-        Inspected::Fits(extra) => {
+        Inspected::Fits(extra, warnings) => {
             let also = if extra.is_empty() {
                 String::new()
             } else {
@@ -336,7 +368,7 @@ pub fn check(env: &mut Env<'_, '_>) -> Result<String, DeployError> {
                     extra.join(", ")
                 )
             };
-            Ok(format!("the images this host holds cannot be listed through the release's scripts, so the stage is offered on every run; a repeat is a cached rebuild{also}"))
+            Ok(format!("the images this host holds cannot be listed through the release's scripts, so the stage is offered on every run; a repeat is a cached rebuild{also}{}", warning_text(env, &warnings)))
         }
     }
 }
@@ -348,7 +380,13 @@ pub fn check(env: &mut Env<'_, '_>) -> Result<String, DeployError> {
 pub fn execute(env: &mut Env<'_, '_>) -> Result<(), Failure> {
     match inspect(env)? {
         Inspected::Unreadable(failure) => return Err(failure),
-        Inspected::Fits(_) => {}
+        Inspected::Fits(_, warnings) => {
+            // Never silent: the build goes ahead, and the warning is on the
+            // screen before it starts.
+            for warning in &warnings {
+                let _ = env.ui.line(&format!("warning: {warning}"));
+            }
+        }
     }
     run_ok(env, &wrapper(env, &["node", "build"], Effect::Changes))?;
     if env.opts.profile == Profile::Full {

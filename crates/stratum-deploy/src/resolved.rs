@@ -160,6 +160,44 @@ pub fn verify_pods_only(json: &str) -> Result<(), Vec<String>> {
     }
 }
 
+/// The address a service's `--listen` names, from `--listen VALUE` or
+/// `--listen=VALUE`, in its command or entrypoint.
+fn listen_value(service: &Service) -> Option<&str> {
+    [&service.entrypoint, &service.command]
+        .into_iter()
+        .flatten()
+        .find_map(|args| {
+            args.iter().enumerate().find_map(|(i, arg)| {
+                if arg == "--listen" {
+                    args.get(i + 1).map(String::as_str)
+                } else {
+                    arg.strip_prefix("--listen=")
+                }
+            })
+        })
+}
+
+/// Warns when the node's administrator listener is bound on an unspecified
+/// address (`0.0.0.0`, `[::]`), which is every network the node joins and
+/// so the pod server's network too (issue 123). The release files bind the
+/// `node-admin-listener` alias; an unspecified address comes from a local
+/// override that carries its own copy of the node's `command`.
+///
+/// It is a warning, never a refusal: the controller still starts on such an
+/// address with `--bind-private-network`. Returns `None` when there is
+/// nothing to say, including output that is not a configuration.
+#[must_use]
+pub fn admin_listen_warning(json: &str) -> Option<String> {
+    let config: Config = serde_json::from_str(json).ok()?;
+    let listen = listen_value(config.services.get("node")?)?;
+    let host = listen.rsplit_once(':').map_or(listen, |(host, _)| host);
+    matches!(host, "0.0.0.0" | "[::]" | "::").then(|| {
+        format!(
+            "the node's --listen is {listen}, which binds every network of the node, including the one the pod server is on; the release files bind node-admin-listener:7460 instead. A local override carries its own copy of the node command: change it to --listen node-admin-listener:7460 (and keep the node-admin-listener alias on the network that carries the published port)"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +310,36 @@ mod tests {
         let json = r#"{"services":{"node":{"command":["serve","--proxy-socket-dir","/run/proxy","--runner-socket","/run/runner/runner.sock","--federation-ca-file","/run/federation/ca.pem"]},
             "gate":{"command":["--listen","x"]}}}"#;
         assert_eq!(found(json).len(), 2);
+    }
+
+    #[test]
+    fn a_node_listener_on_every_network_is_warned_about() {
+        let node = |listen: &str| {
+            format!(
+                r#"{{"services":{{"node":{{"command":["serve","--listen","{listen}","--bind-private-network"]}}}}}}"#
+            )
+        };
+        for bad in ["0.0.0.0:7460", "[::]:7460"] {
+            let warning = admin_listen_warning(&node(bad)).unwrap_or_else(|| panic!("{bad}"));
+            assert!(warning.contains(bad), "{warning}");
+            assert!(warning.contains("node-admin-listener"), "{warning}");
+        }
+        for fine in [
+            "node-admin-listener:7460",
+            "127.0.0.1:7460",
+            "192.0.2.5:7460",
+        ] {
+            assert_eq!(admin_listen_warning(&node(fine)), None, "{fine}");
+        }
+        // The joined form is read too; no --listen, no node and bad JSON say nothing.
+        let joined = r#"{"services":{"node":{"command":["serve","--listen=0.0.0.0:7460"]}}}"#;
+        assert!(admin_listen_warning(joined).is_some());
+        assert_eq!(
+            admin_listen_warning(r#"{"services":{"node":{"command":["serve"]}}}"#),
+            None
+        );
+        assert_eq!(admin_listen_warning(r#"{"services":{}}"#), None);
+        assert_eq!(admin_listen_warning("not json"), None);
     }
 
     #[test]

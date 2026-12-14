@@ -884,6 +884,33 @@ if [[ ${STRATUM_INSTANCE_TEST_COMPOSE:-0} == 1 ]]; then
         grep -q 'STRATUM_EGRESS_SOCKET_DIR' "$T/c.json" && grep -q '"egress-jobs"' "$T/c.json"; then
         pass "GD20 egress with pods-only sets the egress directory and adds the egress service (refused with pods-only)"
     else fail "GD20 egress with pods-only sets the egress directory and adds the egress service (refused with pods-only)" "$(cat "$T/c.err")"; fi
+    # Issue 123: the node's administrator listener is bound through an alias
+    # on one network. Where the alias lands is what Compose's merge decides,
+    # so it is read from the real resolved configuration: on node-edge for
+    # the base file and for pods-only, on federation alone (not on node-edge
+    # as well) with the federation overlay, whose `networks: !override` is
+    # what keeps the base file's entry from being merged in.
+    alias_networks() {
+        awk '
+            /^[^ ]/ { svc = ""; innet = 0 }
+            /^  [A-Za-z0-9_-]+:$/ { svc = $1; innet = 0 }
+            svc == "node:" && /^    networks:$/ { innet = 1; next }
+            svc == "node:" && innet && /^    [A-Za-z]/ { innet = 0 }
+            svc == "node:" && innet && /^      [A-Za-z0-9_-]+:/ { net = $1 }
+            svc == "node:" && innet && /- node-admin-listener$/ { print net }
+        ' "$1" | paste -sd ' ' -
+    }
+    admin=(docker compose -p stratum-forum -f "$DEPLOY/compose.yml")
+    for case in "base::node-edge:" "pods-only:compose.pods-only.yml:node-edge:" "federation:compose.federation.yml:federation:"; do
+        IFS=: read -r label overlay want _ <<<"$case"
+        files=("${admin[@]}")
+        [[ -n $overlay ]] && files+=(-f "$DEPLOY/$overlay")
+        if "${files[@]}" --env-file "$INST/forum.env" config >"$T/c.out" 2>"$T/c.err" &&
+            [[ $(alias_networks "$T/c.out") == "$want:" ]] &&
+            grep -q -- '- node-admin-listener:7460$' "$T/c.out" && ! grep -q -- '- 0.0.0.0:7460$' "$T/c.out"; then
+            pass "I123 $label: the administrator listener is bound through an alias on $want only"
+        else fail "I123 $label: the administrator listener is bound through an alias on $want only" "$(cat "$T/c.err"; alias_networks "$T/c.out"; grep -n -- '7460$' "$T/c.out")"; fi
+    done
     unset STRATUM_FEDERATION_CA_FILE STRATUM_EGRESS_BRIDGE
 else
     printf 'skip  FT47 docker compose config (set STRATUM_INSTANCE_TEST_COMPOSE=1)\n'

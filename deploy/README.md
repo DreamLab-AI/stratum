@@ -7,7 +7,7 @@ Two Compose projects on two Docker daemons:
 - **The node project** (`deploy/compose.yml`, on the node's daemon): five long-running services (`node`, `signer`, `gate`, `pod`, `proxy`) and four profile-gated one-off services (`restore`, `purge`, `signer-recipients`, `keymove`).
 - **The tenant project** (`deploy/tenant-compose.yml`, on the tenant daemon, a rootless Docker of its own user): one service, `runner`, which starts every job container. See [The tenant project](#the-tenant-project-3b-2). On a host with workspace slots it is started with one more file, `deploy/tenant-compose.workspace.yml`: see [Workspace slots](#workspace-slots-3b-3).
 
-Only the host it runs on can reach the node's own listeners: the gate and the administrative API bind loopback. The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
+Only the host it runs on can reach the node's own listeners: the gate's member port and the administrative API are published on the host's loopback address, and each listener is bound on one network of its container, not on every network (the administrator listener on `node-edge`, so the pod server on `node-pod` cannot reach it). The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
 
 All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.26 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
@@ -152,7 +152,7 @@ Five networks in the node project, each joining only the ends that need it. The 
 | `node-pod` (internal) | node, pod | Provisioning and health checks |
 | `proxy-gate` (internal) | gate, proxy | Application-key pod requests on the gate's second listener (`gate-proxy-listener:7462`; the alias exists on this network only, so the listener is bound nowhere else) |
 | `gate-edge` | gate | The gate's member port on the host's loopback address (`gate-member-listener:7461`; the alias exists on this network only, so the member listener is bound nowhere else, and Docker forwards the published port to the gate's address on this network, the only non-internal one it joins) |
-| `node-edge` | node | The administrator port on the host's loopback address |
+| `node-edge` | node | The administrator port on the host's loopback address (`node-admin-listener:7460`; the alias exists on this network only, so the administrator listener is bound nowhere else, and `pod` on `node-pod` cannot reach it). With the federation overlay the published port is forwarded to the `federation` network instead, and the overlay puts the alias there |
 
 `signer`, `restore`, `purge`, `signer-recipients` and `keymove` have `network_mode: none`, as have `runner` and the job containers on the tenant daemon. The proxy joins `proxy-gate` and nothing else. The gate and the node share no network: they talk only over the Unix sockets in the `run` volume, which the gate mounts read-only, so a compromised gate cannot reach the administrator API or remove the sockets. The pod server has no published port and no route out of the host. Address masquerading is off on the two edge networks, so the gate and the node cannot open connections to the outside either.
 
@@ -265,6 +265,24 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 **Cause.** The host step for the egress bridge gave the default ACL only to the egress service's host user. The runner makes each lease directory mode 0770 and the service binds the socket 0660, so the job, which runs as 65532 on the tenant daemon (a different host UID from the service's on rootless daemons), had no entry. The text above and the comments in `compose.egress.yml` and `tenant-compose.egress.yml` are corrected here.
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
+
+## Unreleased: the administrator listener binds one network (issue 123)
+
+This note belongs to the next release and carries no version number yet.
+
+**What changes.** The node's administrator listener used to bind `0.0.0.0:7460`, which is every network the node joins, `node-pod` included. The pod server shares that network, and the controller's loopback rule reads the `Host` header and cannot tell peers apart, so a process in the pod server could send `Host: 127.0.0.1:7460` and be answered. The release files now start the node with `--listen node-admin-listener:7460`, an alias that exists on one network only: `node-edge` (the network that carries the published port), or `federation` when `compose.federation.yml` is in use. `stratumd` resolves the name once at start and binds the one address it names. A name with no address or with more than one address refuses the start, naming the count.
+
+**To upgrade.**
+
+1. Run one `stratum-instance <instance> node up -d` from the new release directory (or `docker compose ... up -d` with the same `-f` and `--env-file` arguments as before).
+2. The node restarts, as on any image change. Nothing else changes: no network is recreated, and the published port, the volumes, the instance file and the operators' tunnels stay as they are.
+3. Check that the administrator port still answers on the host's loopback address: `curl -s http://127.0.0.1:<admin port>/healthz`. Under the federation overlay this is the check that matters, because it is the overlay's `networks` entry that carries the alias.
+
+**Rollback.** Run `up -d` from the previous release directory: its compose files and its image tag go together, and it binds `0.0.0.0:7460` as before.
+
+**A local override that copies the node `command`** keeps `--listen 0.0.0.0:7460` after the upgrade, because an override that replaces `command` replaces the release's. The node still starts (the flag `--bind-private-network` still allows it), but the listener is again on every network. `stratum-deploy` warns about it in its images stage, naming the instance's `STRATUM_NODE_OVERRIDES`. To fix it, change the override's `--listen` value to `node-admin-listener:7460` and give the node's network entry the alias, as `compose.yml` does.
+
+**Not changed.** A host-local user can still reach the published loopback port; that is the documented model. The `Host` check and the signed-request rules are unchanged.
 
 ## Upgrading from `0.1.0-alpha.25`
 
