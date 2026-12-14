@@ -8,7 +8,9 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use super::manifest::{len_u64, Config, Entry, Manifest, MAX_MANIFEST_BYTES};
-use super::remote::{vault_root, BlobPut, Fetched, Head, ManifestCondition, Pod, WriteFailure};
+use super::remote::{
+    vault_root, BlobPut, DeleteOutcome, Fetched, Head, ManifestCondition, Pod, WriteFailure,
+};
 use super::scan::sha256_hex;
 use super::state::State;
 use super::{Engine, Report};
@@ -84,6 +86,9 @@ struct MemPod {
     after_head: RefCell<Option<AfterHead>>,
     /// Runs when a manifest write arrives.
     before_put: RefCell<Option<BeforePut>>,
+    /// The next this many blob deletes are rate-limited by the gate: nothing
+    /// is deleted and the caller is told to start again.
+    delete_429: Cell<u32>,
     /// A read of the manifest (`GET` or `HEAD`) answers no entity tag.
     omit_get_etag: Cell<bool>,
 }
@@ -267,13 +272,13 @@ impl Pod for MemPod {
         &self,
         sha256: &str,
         still_free: &mut dyn FnMut() -> Result<bool, CliError>,
-    ) -> Result<bool, CliError> {
+    ) -> Result<DeleteOutcome, CliError> {
         self.begin(Op::DeleteBlob(sha256.to_owned()))?;
         // HEAD: the blob's tag, or nothing to delete.
         let tag = {
             let store = self.store.borrow();
             if !store.blobs.contains_key(sha256) {
-                return Ok(true);
+                return Ok(DeleteOutcome::Deleted);
             }
             store.blob_gen.get(sha256).copied().unwrap_or(0)
         };
@@ -287,7 +292,13 @@ impl Pod for MemPod {
             {
                 store.log.remove(at);
             }
-            return Ok(false);
+            return Ok(DeleteOutcome::Spared);
+        }
+        if self.delete_429.get() > 0 {
+            self.delete_429.set(self.delete_429.get() - 1);
+            return Ok(DeleteOutcome::Busy {
+                wait: std::time::Duration::ZERO,
+            });
         }
         let hook = self.after_head.borrow_mut().take();
         if let Some(mut hook) = hook {
@@ -304,7 +315,7 @@ impl Pod for MemPod {
             store.blobs.remove(sha256);
             store.blob_gen.remove(sha256);
         }
-        Ok(true)
+        Ok(DeleteOutcome::Deleted)
     }
 }
 
@@ -2288,4 +2299,118 @@ fn s7_the_closing_line_names_a_vault_that_holds_no_revision() {
         super::closing_line("main", &report),
         "vault main is up to date (revision 4)"
     );
+}
+
+// ------------------------------------------------ third review
+
+/// Renaming a file to a name that clashes with the pod's must not lose the
+/// file: the pod keeps its old name, its blob is not queued for deletion, and
+/// the local file is reported.
+#[test]
+fn t1_a_rename_to_a_clashing_name_does_not_lose_the_file() {
+    let (pod, a) = (MemPod::default(), dir());
+    write(a.path(), "note.md", b"note");
+    write(a.path(), "x.md", b"precious");
+    push(&pod, a.path()).expect("r1");
+    fs::rename(a.path().join("x.md"), a.path().join("Note.md")).expect("rename");
+    pod.clear_log();
+    let report = push(&pod, a.path()).expect("the push ends");
+    assert!(report.needs_attention(), "{report:?}");
+    assert!(
+        report.skipped.iter().any(|s| s.path == "Note.md"),
+        "{report:?}"
+    );
+    let paths: Vec<_> = pod
+        .manifest()
+        .expect("m")
+        .files
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(paths, ["note.md", "x.md"], "the pod keeps x.md");
+    assert!(
+        pod.writes().is_empty(),
+        "nothing is written: {:?}",
+        pod.writes()
+    );
+    assert!(!state(a.path()).pending_deletes.contains(&sha(b"precious")));
+    assert!(pod.store.borrow().blobs.contains_key(&sha(b"precious")));
+    // A second device does not lose it either.
+    let b = dir();
+    pull(&pod, b.path()).expect("B pulls");
+    assert_eq!(read(b.path(), "x.md"), b"precious");
+}
+
+/// A rate-limited delete starts again from its first look, so a manifest
+/// that names the blob in the meantime spares it.
+#[test]
+fn t2_a_rate_limited_delete_looks_again_before_it_is_sent_again() {
+    let (pod, a) = (MemPod::default(), dir());
+    write(a.path(), "a.md", b"v1");
+    push(&pod, a.path()).expect("r1");
+    write(a.path(), "a.md", b"v2");
+    *pod.hook.borrow_mut() = Some(Box::new(|pod, op| {
+        if matches!(op, Op::DeleteBlob(_)) {
+            pod.budget.set(Some(0));
+        }
+    }));
+    push(&pod, a.path()).expect_err("cut at the delete");
+    *pod.hook.borrow_mut() = None;
+    pod.budget.set(None);
+    assert!(state(a.path()).pending_deletes.contains(&sha(b"v1")));
+    // The first attempt is rate-limited; before the second, another device
+    // publishes a manifest that names the blob.
+    pod.delete_429.set(1);
+    let attempts = std::rc::Rc::new(Cell::new(0u32));
+    let count = std::rc::Rc::clone(&attempts);
+    *pod.hook.borrow_mut() = Some(Box::new(move |pod, op| {
+        if matches!(op, Op::DeleteBlob(_)) {
+            count.set(count.get() + 1);
+            if count.get() == 2 {
+                other_device_names(pod, 3, &[("again.md", b"v1")]);
+            }
+        }
+    }));
+    let _ = push(&pod, a.path());
+    *pod.hook.borrow_mut() = None;
+    assert_eq!(attempts.get(), 2, "the delete was started again");
+    assert!(
+        pod.store.borrow().blobs.contains_key(&sha(b"v1")),
+        "the blob a manifest names was not deleted on the old look"
+    );
+    // Without the other device, the second attempt deletes it.
+    let (pod2, b) = (MemPod::default(), dir());
+    write(b.path(), "a.md", b"v1");
+    push(&pod2, b.path()).expect("r1");
+    write(b.path(), "a.md", b"v2");
+    pod2.delete_429.set(2);
+    let report = push(&pod2, b.path()).expect("r2");
+    assert_eq!(report.deleted_blobs, 1, "{report:?}");
+    assert!(!pod2.store.borrow().blobs.contains_key(&sha(b"v1")));
+}
+
+/// A flush that fails after a pull has written its files does not claim the
+/// revision, and the next pull does not make a second conflict copy.
+#[test]
+fn t3_a_failed_flush_does_not_repeat_the_conflict_copy() {
+    let (pod, a, b) = (MemPod::default(), dir(), dir());
+    write(a.path(), "n.md", b"v1");
+    push(&pod, a.path()).expect("r1");
+    pull(&pod, b.path()).expect("B pulls r1");
+    write(a.path(), "n.md", b"theirs");
+    push(&pod, a.path()).expect("r2");
+    write(b.path(), "n.md", b"mine");
+    super::state::FAIL_FLUSH.with(|failing| failing.borrow_mut().push(b.path().to_path_buf()));
+    let err = pull(&pod, b.path()).expect_err("the flush fails");
+    super::state::FAIL_FLUSH.with(|failing| failing.borrow_mut().clear());
+    assert!(err.to_string().contains("flushing"), "{err}");
+    assert_eq!(state(b.path()).revision, 1, "the revision is not claimed");
+    pull(&pod, b.path()).expect("the next pull");
+    let copies: Vec<_> = tree(b.path())
+        .into_keys()
+        .filter(|p| p.contains("conflict"))
+        .collect();
+    assert_eq!(copies.len(), 1, "one conflict copy, not two: {copies:?}");
+    assert_eq!(state(b.path()).revision, 2);
+    assert_eq!(read(b.path(), "n.md"), b"theirs");
 }

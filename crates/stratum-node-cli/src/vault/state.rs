@@ -34,6 +34,13 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Folders whose flush fails on this thread.
+    pub(crate) static FAIL_FLUSH: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Flushes a folder's entries to disk, so a rename in it survives a crash.
 /// A filesystem that cannot flush a folder (the call is refused as
 /// unsupported or invalid) has nothing to flush, and that is not an error.
@@ -51,7 +58,15 @@ fn sync_dir_with(
     flush: impl FnOnce(&File) -> std::io::Result<()>,
 ) -> Result<(), CliError> {
     #[cfg(test)]
-    FLUSHED.with(|seen| seen.borrow_mut().push(dir.to_path_buf()));
+    {
+        FLUSHED.with(|seen| seen.borrow_mut().push(dir.to_path_buf()));
+        if FAIL_FLUSH.with(|failing| failing.borrow().iter().any(|path| path == dir)) {
+            return Err(CliError::Local(format!(
+                "flushing {} failed: injected",
+                dir.display()
+            )));
+        }
+    }
     let fail =
         |err: std::io::Error| CliError::Local(format!("flushing {} failed: {err}", dir.display()));
     let handle = File::open(dir).map_err(fail)?;
@@ -62,13 +77,18 @@ fn sync_dir_with(
     }
 }
 
-/// Whether `err` says the filesystem does not flush folders (EINVAL, or
-/// ENOTSUP / EOPNOTSUPP, which are 95 on Linux and 45 on the BSDs and macOS).
+/// Whether `err` says the filesystem does not flush folders: the kinds
+/// `Unsupported` and `InvalidInput` (EOPNOTSUPP, EINVAL), and the raw numbers
+/// of the platforms this is built for (22 and 95 on Linux; 22 and 45 on
+/// Apple systems). A number means something else elsewhere (45 is EL2NSYNC on
+/// Linux), so it is tolerated only where it is the right one.
 fn cannot_flush_a_folder(err: &std::io::Error) -> bool {
+    let raw = err.raw_os_error();
     matches!(
         err.kind(),
         std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
-    ) || matches!(err.raw_os_error(), Some(22 | 45 | 95))
+    ) || (cfg!(target_os = "linux") && matches!(raw, Some(22 | 95)))
+        || (cfg!(target_vendor = "apple") && matches!(raw, Some(22 | 45)))
 }
 
 /// A file as last synced.
@@ -363,9 +383,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         sync_dir(dir.path()).expect("flushed");
         assert!(sync_dir(&dir.path().join("missing")).is_err());
-        for code in [22, 95, 45] {
+        for code in [22, 95] {
             sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(code)))
                 .unwrap_or_else(|err| panic!("os error {code} is tolerated: {err}"));
+        }
+        if cfg!(target_os = "linux") {
+            // 45 is EL2NSYNC here, not "not supported".
+            sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(45)))
+                .expect_err("a number that means something else on this system");
         }
         let err = sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(5)))
             .expect_err("an I/O error is not tolerated");

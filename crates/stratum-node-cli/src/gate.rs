@@ -557,6 +557,22 @@ impl GateClient {
         }
     }
 
+    /// Sends `request` once, signed by `key` when given: no retry of any
+    /// kind (not a 429, not a 503, not a node that has only just started),
+    /// so the caller knows how long ago it last looked at the world.
+    pub(crate) fn fetch_once(
+        &self,
+        request: &Request<'_>,
+        key: Option<&NostrSecretKey>,
+        limit: u64,
+    ) -> Result<Buffered, CliError> {
+        let authorization = match key {
+            Some(key) => Some(self.sign(key, request)?),
+            None => None,
+        };
+        self.fetch_with(request, authorization.as_deref(), limit)
+    }
+
     /// As [`fetch`](Self::fetch), and while the node answers 503 `busy` with
     /// a `Retry-After` (a controller that has only just started refuses
     /// session requests until their signed time is past what it accepted

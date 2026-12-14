@@ -34,7 +34,7 @@ use self::manifest::{
 use self::merge::{
     apply_changes, conflict_path, drop_clashes, plan_pull, plan_push, Change, PullAction,
 };
-use self::remote::{BlobPut, GatePod, Head, ManifestCondition, Pod, WriteFailure};
+use self::remote::{BlobPut, DeleteOutcome, GatePod, Head, ManifestCondition, Pod, WriteFailure};
 use self::scan::{hash_file, is_covered, read_all, scan, sha256_hex, Scan, Skipped};
 use self::state::{ensure_private_dir, Base, Lock, State};
 use crate::error::CliError;
@@ -233,6 +233,9 @@ pub(crate) struct Engine<'a> {
     pub(crate) include_obsidian_config: bool,
 }
 
+/// How many times a rate-limited delete is started again before the run stops.
+const MAX_RATE_LIMITED: u32 = 5;
+
 /// The last line a vault command prints.
 pub(crate) fn closing_line(name: &str, report: &Report) -> String {
     if report.up_to_date && !report.needs_attention() {
@@ -419,9 +422,17 @@ impl Engine<'_> {
         // The folders the files went into are flushed before the state says
         // they are there: a crash must not leave a state at the new revision
         // over the old bytes.
-        self.flush_applied(&plan)?;
+        let flushed = self.flush_applied(&plan);
         let _cleanup = fs::remove_dir_all(&staging);
         let _cleanup = fs::remove_dir_all(state_dir.join("tmp"));
+        if let Err(err) = flushed {
+            // The bases of what was written are saved, so the next pull finds
+            // the folder and the pod agreeing (no second conflict copy); the
+            // revision is not claimed, so the next pull goes over it again
+            // and flushes.
+            state.save(self.root)?;
+            return Err(err);
+        }
         report.up_to_date = plan.is_empty();
         state.revision = manifest.revision;
         state.manifest_etag = etag;
@@ -1236,13 +1247,17 @@ impl Engine<'_> {
     /// moment. So the manifest is read once for the list, and then before
     /// EACH delete its entity tag is compared with a `HEAD` (the body, up to
     /// 8 MiB, is read again only when the tag has changed, and the list is
-    /// cut down again). That check comes after the blob's own `HEAD`, so a
-    /// wait or a retry there does not widen anything. What remains is the
-    /// gap between that `HEAD` of the manifest and the conditional `DELETE`:
-    /// one request gap (120 ms) plus the `DELETE`'s own round trip. It cannot
-    /// be closed from the client, because the pod offers no delete that is
-    /// conditional on another resource; `stratum vault repair` writes a blob
-    /// lost in it back from any folder that holds its bytes.
+    /// cut down again). That check comes after the blob's own `HEAD`, and
+    /// the `DELETE` is sent once, never retried inside the client: a gate
+    /// that rate-limits it makes the whole delete start again from its first
+    /// look. What remains is the gap between the last look and the
+    /// conditional `DELETE`: the client's pacing (120 ms), plus the
+    /// `DELETE`'s own round trip (bounded by the client's response timeout),
+    /// plus, when the tag had changed, the full read of a manifest of up to
+    /// 8 MiB that comes first. It cannot be closed from the client, because
+    /// the pod offers no delete that is conditional on another resource;
+    /// `stratum vault repair` writes a blob lost in it back from any folder
+    /// that holds its bytes.
     fn finish_pending_deletes(
         &self,
         state: &mut State,
@@ -1274,10 +1289,28 @@ impl Engine<'_> {
                 }
                 Ok(pending.borrow().contains(&sha))
             };
-            match self.pod.delete_blob(&sha, &mut still_free) {
+            // A rate-limited delete starts again from its first look.
+            let mut limited = 0;
+            let outcome = loop {
+                match self.pod.delete_blob(&sha, &mut still_free) {
+                    Ok(DeleteOutcome::Busy { wait }) if limited < MAX_RATE_LIMITED => {
+                        limited += 1;
+                        std::thread::sleep(wait);
+                    }
+                    Ok(DeleteOutcome::Busy { .. }) => {
+                        break Err(CliError::Local(
+                            "the gate kept rate-limiting the delete of an old blob; it stays \
+                             queued for the next run"
+                                .to_owned(),
+                        ))
+                    }
+                    other => break other,
+                }
+            };
+            match outcome {
                 Ok(deleted) => {
                     pending.borrow_mut().remove(&sha);
-                    if deleted {
+                    if deleted == DeleteOutcome::Deleted {
                         report.deleted_blobs += 1;
                     }
                 }

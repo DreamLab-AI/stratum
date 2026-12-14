@@ -269,26 +269,64 @@ impl Names {
 /// This is what keeps a push from publishing a manifest that
 /// [`Manifest::parse`] would refuse, which would stop every device.
 pub(crate) fn drop_clashes(remote: &Manifest, plan: &mut PushPlan) -> Vec<(String, String)> {
-    let mut names = Names::default();
-    for entry in &remote.files {
-        if plan.changes.get(&entry.path) != Some(&Change::Delete) {
-            names.add(&entry.path);
-        }
-    }
-    let mut dropped = Vec::new();
-    let adds: Vec<String> = plan
-        .changes
+    let remote_sha: BTreeMap<&str, &str> = remote
+        .files
         .iter()
-        .filter(|(_, change)| matches!(change, Change::Add(_)))
-        .map(|(path, _)| path.clone())
+        .map(|entry| (entry.path.as_str(), entry.sha256.as_str()))
         .collect();
-    for path in adds {
-        match names.clash(&path) {
-            Some(reason) => {
-                plan.changes.remove(&path);
-                dropped.push((path, reason));
+    let mut dropped = Vec::new();
+    // A deletion whose bytes were to go to a dropped name (a rename, or a
+    // delete beside an add of the same bytes) is dropped with it: the pod
+    // keeps the file, so the move is neither half done nor its blob queued
+    // for deletion. A file that stays may in turn clash with an addition
+    // that had been accepted, so this runs until nothing more changes.
+    let mut dropped_shas: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut names = Names::default();
+        for entry in &remote.files {
+            if plan.changes.get(&entry.path) != Some(&Change::Delete) {
+                names.add(&entry.path);
             }
-            None => names.add(&path),
+        }
+        let adds: Vec<String> = plan
+            .changes
+            .iter()
+            .filter(|(_, change)| matches!(change, Change::Add(_)))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in adds {
+            match names.clash(&path) {
+                Some(reason) => {
+                    if let Some(Change::Add(entry)) = plan.changes.remove(&path) {
+                        dropped_shas.insert(entry.sha256);
+                    }
+                    dropped.push((path, reason));
+                }
+                None => names.add(&path),
+            }
+        }
+        let held_back: Vec<String> = plan
+            .changes
+            .iter()
+            .filter(|(path, change)| {
+                **change == Change::Delete
+                    && remote_sha
+                        .get(path.as_str())
+                        .is_some_and(|sha| dropped_shas.contains(*sha))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        if held_back.is_empty() {
+            break;
+        }
+        for path in held_back {
+            plan.changes.remove(&path);
+            dropped.push((
+                path,
+                "its deletion was not published, because the same bytes were to go to a name \
+                 that cannot share the vault"
+                    .to_owned(),
+            ));
         }
     }
     plan.renames
@@ -694,6 +732,31 @@ mod tests {
             &remote(&[("other.md", '2')]),
         );
         assert!(plan.changes.contains_key("gone.md"));
+    }
+
+    /// A rename to a clashing name is dropped whole: the old name stays in
+    /// the pod, so the file is not lost with the move.
+    #[test]
+    fn c1_a_rename_to_a_clashing_name_keeps_the_old_name() {
+        let r = remote(&[("note.md", '1'), ("x.md", '2')]);
+        let b = base(&[("note.md", '1'), ("x.md", '2')]);
+        // x.md renamed to Note.md; another file deleted with the same bytes.
+        let l = local(&[("note.md", '1'), ("Note.md", '2')]);
+        let mut plan = plan_push(&b, &l, &BTreeSet::new(), &BTreeMap::new(), &r);
+        assert_eq!(plan.renames.len(), 1, "paired as a rename: {plan:?}");
+        let dropped = drop_clashes(&r, &mut plan);
+        assert!(plan.changes.is_empty(), "{plan:?}");
+        assert_eq!(plan.renames, []);
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        let files = apply_changes(&r, &plan);
+        assert!(files.iter().any(|e| e.path == "x.md"));
+        // A deletion that shares the bytes but is not paired goes too.
+        let r = remote(&[("note.md", '1'), ("x.md", '2'), ("y.md", '2')]);
+        let b = base(&[("note.md", '1'), ("x.md", '2'), ("y.md", '2')]);
+        let l = local(&[("note.md", '1'), ("Note.md", '2')]);
+        let mut plan = plan_push(&b, &l, &BTreeSet::new(), &BTreeMap::new(), &r);
+        drop_clashes(&r, &mut plan);
+        assert!(plan.changes.is_empty(), "{plan:?}");
     }
 
     /// VS10, VS11: a delete is a change only when the file was synced; a

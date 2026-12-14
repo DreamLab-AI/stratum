@@ -22,6 +22,9 @@ use crate::error::CliError;
 use crate::gate::{GateClient, Precondition, Request, Route, ANY};
 use crate::output::sanitize;
 
+/// The longest wait on a gate's 429 that a blob delete will honour.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
+
 /// The content type of a blob.
 const OCTET_STREAM: &str = "application/octet-stream";
 
@@ -44,6 +47,22 @@ pub(crate) struct Fetched {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Head {
     pub(crate) etag: Option<String>,
+}
+
+/// What an attempt to delete a blob came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteOutcome {
+    /// The blob is deleted, or was already gone.
+    Deleted,
+    /// The blob was spared: the caller's last look said it may not go.
+    Spared,
+    /// The gate rate-limited the request before it reached the pod; nothing
+    /// was deleted. The caller waits `wait` and starts the delete again from
+    /// its first look, never resending the `DELETE` on an old look.
+    Busy {
+        /// How long the gate asked to wait (at most 30 seconds).
+        wait: Duration,
+    },
 }
 
 /// How a manifest is written.
@@ -112,16 +131,17 @@ pub(crate) trait Pod {
     /// blob that is gone (404, which after a request that may have been
     /// applied also means done), or whose tag changed, is left alone.
     ///
-    /// `still_free` is called once the blob's `HEAD` has answered (after any
-    /// wait or retry that took) and immediately before the `DELETE`, and
-    /// returns whether the blob may still be deleted: no `DELETE` is sent
-    /// when it returns `false`. Returns `true` when the blob is deleted or
-    /// was already gone, `false` when it was spared.
+    /// `still_free` is called once the blob's `HEAD` has answered and
+    /// immediately before the `DELETE`, and returns whether the blob may
+    /// still be deleted: no `DELETE` is sent when it returns `false`. The
+    /// `DELETE` is sent once, with no retry inside the call: a gate that
+    /// rate-limits it is answered with [`DeleteOutcome::Busy`], and the
+    /// caller starts again from the first look.
     fn delete_blob(
         &self,
         sha256: &str,
         still_free: &mut dyn FnMut() -> Result<bool, CliError>,
-    ) -> Result<bool, CliError>;
+    ) -> Result<DeleteOutcome, CliError>;
 }
 
 /// Spaces requests out.
@@ -334,14 +354,14 @@ impl Pod for GatePod {
         &self,
         sha256: &str,
         still_free: &mut dyn FnMut() -> Result<bool, CliError>,
-    ) -> Result<bool, CliError> {
+    ) -> Result<DeleteOutcome, CliError> {
         let path = self.path(&format!("blobs/{sha256}"))?;
         let head = self.send(
             &Request::new("HEAD", path.as_str(), ANY),
             MAX_RESPONSE_BYTES,
         )?;
         if head.head.status == 404 {
-            return Ok(true);
+            return Ok(DeleteOutcome::Deleted);
         }
         if !head.head.is_success() {
             return Err(head.into_error(Route::Pod));
@@ -355,14 +375,29 @@ impl Pod for GatePod {
         // The last look at the manifest comes after the blob's HEAD, so a
         // wait or a retry in that HEAD cannot widen the window.
         if !still_free()? {
-            return Ok(false);
+            return Ok(DeleteOutcome::Spared);
         }
         let request = Request::new("DELETE", path.as_str(), ANY)
             .with_precondition(Precondition::IfMatch(&tag));
-        let response = self.send_write(&request, MAX_RESPONSE_BYTES)?;
+        self.pace();
+        // Sent once: a retry inside the client could land minutes after the
+        // look above (a 429 is waited out for up to 30 seconds, five times).
+        let response = self
+            .writer
+            .fetch_once(&request, Some(&self.key), MAX_RESPONSE_BYTES)?;
         match response.head.status {
-            404 | 412 => Ok(true),
-            _ if response.head.is_success() => Ok(true),
+            404 | 412 => Ok(DeleteOutcome::Deleted),
+            429 => {
+                let wait = response
+                    .head
+                    .retry_after
+                    .as_deref()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map_or(Duration::from_secs(1), Duration::from_secs)
+                    .min(MAX_RATE_LIMIT_WAIT);
+                Ok(DeleteOutcome::Busy { wait })
+            }
+            _ if response.head.is_success() => Ok(DeleteOutcome::Deleted),
             _ => Err(response.into_error(Route::Pod)),
         }
     }
