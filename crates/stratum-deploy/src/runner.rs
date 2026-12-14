@@ -1,0 +1,266 @@
+//! The stage runner: root and container refusal, preflight, then each stage
+//! in order. It checks every stage on every run, records outcomes, and ends
+//! after the last implemented stage, saying plainly what is not built.
+
+use crate::error::DeployError;
+use crate::exec::Executor;
+use crate::facts::Facts;
+use crate::instance::Instance;
+use crate::names::{AgeRecipient, OperatorKey};
+use crate::preflight::{self, ImageSource, Profile, Severity};
+use crate::stages::{Check, Env, Options, Stage, BUILT, NOT_BUILT};
+use crate::state::{Record, Status, Store};
+use crate::ui::Ui;
+
+/// The text of the failure message's last lines: the end of the output.
+const OUTPUT_LINES: usize = 40;
+
+/// Refuses to run without root or inside a container.
+///
+/// # Errors
+/// A refusal naming the reason.
+pub fn guard(facts: &dyn Facts) -> Result<(), DeployError> {
+    if facts.in_container() {
+        return Err(DeployError::refused(
+            "stratum-deploy refuses to run inside a container: it prepares the host itself (accounts, systemd user services, cgroups), and a container is not the host. Run it on the host.",
+        ));
+    }
+    if facts.euid() != 0 {
+        return Err(DeployError::refused(
+            "stratum-deploy must run as root (for example with sudo): it creates accounts, reads the shadow file and runs the host preparation script, which write under /etc, /var and /run.",
+        ));
+    }
+    Ok(())
+}
+
+/// Runs the flow.
+///
+/// # Errors
+/// The error carries the exit status: 1 for a failed check or command, 2 for
+/// a refusal, 3 when the flow stopped for want of an answer.
+pub fn run(
+    facts: &dyn Facts,
+    exec: &mut dyn Executor,
+    ui: &mut Ui<'_>,
+    store: &Store,
+    opts: &Options,
+    inst: &Instance,
+) -> Result<(), DeployError> {
+    // Refuse a secret-shaped input given as an option before anything runs.
+    if let Some(v) = &opts.operator {
+        OperatorKey::parse(v)?;
+    }
+    if let Some(v) = &opts.age_recipient {
+        AgeRecipient::parse(v)?;
+    }
+    ui.line(&format!(
+        "stratum-deploy: instance {} (state directory {})",
+        inst.name,
+        inst.state_dir.display()
+    ))?;
+    if opts.dry_run {
+        ui.line("DRY RUN: every check runs and every command is shown; nothing is changed, the state file included.")?;
+    }
+    report_preflight(facts, ui, opts, inst)?;
+    if opts.preflight_only {
+        return Ok(());
+    }
+    if opts.profile == Profile::PodsOnly || opts.images != ImageSource::Build {
+        ui.line("Preflight is the only part built for this choice: the pods-only profile and pulled or archived images have no stages yet (rows GD20 to GD24 and GD30 to GD33). Nothing was changed.")?;
+        return Err(DeployError::stopped(
+            "no stages are built for the chosen profile or image source",
+        ));
+    }
+    let mut rec = store.load()?;
+    for stage in BUILT {
+        run_stage(stage, facts, exec, ui, store, opts, inst, &mut rec)?;
+    }
+    ui.line("")?;
+    ui.line("Every stage built so far is done. Not built yet, so not done: ")?;
+    ui.block(2, NOT_BUILT)?;
+    Ok(())
+}
+
+fn report_preflight(
+    facts: &dyn Facts,
+    ui: &mut Ui<'_>,
+    opts: &Options,
+    inst: &Instance,
+) -> Result<(), DeployError> {
+    let input = preflight::Input {
+        profile: opts.profile,
+        images: opts.images,
+        node_port: inst.node_port,
+        gate_port: inst.gate_port,
+        state_dir: &inst.state_dir,
+        node_user: &inst.node_user,
+        extras: opts.extras.as_ref(),
+        slirp: opts.slirp.as_ref(),
+        extras_download: opts.extras_url.is_some(),
+        slirp_download: opts.slirp_url.is_some(),
+    };
+    let findings = preflight::run(facts, &input);
+    ui.line("S0 preflight (read-only):")?;
+    for f in &findings {
+        let tag = if f.severity == Severity::Fail {
+            "FAIL"
+        } else {
+            "WARN"
+        };
+        ui.line(&format!("  {tag} {}: {}", f.id, f.found))?;
+        ui.line(&format!("       why: {}", f.why))?;
+        for r in &f.remedy {
+            ui.line(&format!("       remedy: {r}"))?;
+        }
+    }
+    let failed = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Fail)
+        .count();
+    if failed > 0 {
+        ui.line(&format!(
+            "Preflight found {failed} failure(s). Fix them and run again; nothing was changed."
+        ))?;
+        return Err(DeployError::failed("preflight failed"));
+    }
+    ui.line(if findings.is_empty() {
+        "  all checks passed"
+    } else {
+        "  no failures (warnings are dealt with by the stage that names them)"
+    })?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one runner step needs the whole environment; a wrapper struct would only rename these"
+)]
+fn run_stage(
+    stage: Stage,
+    facts: &dyn Facts,
+    exec: &mut dyn Executor,
+    ui: &mut Ui<'_>,
+    store: &Store,
+    opts: &Options,
+    inst: &Instance,
+    rec: &mut Record,
+) -> Result<(), DeployError> {
+    let mut env = Env {
+        facts,
+        exec,
+        ui,
+        inst,
+        opts,
+        rec,
+    };
+    ui_line(&mut env, &format!("\n{}", stage.title()))?;
+    let recorded = env.rec.stage(stage.id());
+    match stage.check(&mut env)? {
+        Check::Done => {
+            ui_line(&mut env, "  already done")?;
+            if recorded != Some(Status::Done) && !opts.dry_run {
+                env.rec
+                    .set_stage(stage.id(), Status::Done, facts.now_unix());
+                store.save(env.rec)?;
+            }
+            return Ok(());
+        }
+        Check::Pending(reason) => {
+            if recorded == Some(Status::Done) {
+                ui_line(
+                    &mut env,
+                    &format!("  DRIFT: recorded as done, but now: {reason}"),
+                )?;
+            } else {
+                ui_line(&mut env, &format!("  to do: {reason}"))?;
+            }
+            show_plan(stage, &mut env)?;
+            if opts.dry_run {
+                return Ok(());
+            }
+            if recorded == Some(Status::Done)
+                && !env.ui.strict_yes_no(
+                    "The host has drifted from what was recorded. Do this stage again?",
+                )?
+            {
+                return Err(DeployError::stopped(
+                    "stopped at your answer; nothing further was done",
+                ));
+            }
+        }
+    }
+    if !env.ui.yes_no("Run these commands?")? {
+        return Err(DeployError::stopped(
+            "stopped at your answer; nothing further was done",
+        ));
+    }
+    if !stage.confirm(&mut env)? {
+        return Err(DeployError::stopped(
+            "not confirmed; this stage changed nothing and the flow stopped",
+        ));
+    }
+    match stage.execute(&mut env) {
+        Ok(()) => {
+            env.rec
+                .set_stage(stage.id(), Status::Done, facts.now_unix());
+            store.save(env.rec)?;
+            ui_line(&mut env, "  done")
+        }
+        Err(failure) => {
+            env.rec
+                .set_stage(stage.id(), Status::Failed, facts.now_unix());
+            store.save(env.rec)?;
+            report_failure(&mut env, stage, &failure.what, &failure.output)
+        }
+    }
+}
+
+fn ui_line(env: &mut Env<'_, '_>, text: &str) -> Result<(), DeployError> {
+    env.ui.line(text)
+}
+
+fn show_plan(stage: Stage, env: &mut Env<'_, '_>) -> Result<(), DeployError> {
+    env.ui.block(2, "what and why:")?;
+    env.ui.block(4, stage.what())?;
+    env.ui.block(2, "commands:")?;
+    for line in stage.preview(env) {
+        env.ui.line(&format!("    {line}"))?;
+    }
+    Ok(())
+}
+
+fn report_failure(
+    env: &mut Env<'_, '_>,
+    stage: Stage,
+    what: &str,
+    output: &str,
+) -> Result<(), DeployError> {
+    let lines: Vec<&str> = output.lines().collect();
+    let tail = &lines[lines.len().saturating_sub(OUTPUT_LINES)..];
+    ui_line(env, &format!("  FAILED: {what}"))?;
+    env.ui.block(4, &tail.join("\n"))?;
+    ui_line(env, &format!("  Remedy: {}", remedy(stage)))?;
+    let undo = crate::exec::Command::changing(
+        &env.inst.wrapper(),
+        &[&env.inst.name, "host", "undo", "--dry-run"],
+    )
+    .with_env("STRATUM_INSTANCE_DIR", &env.inst.dir.to_string_lossy());
+    ui_line(env, "  To reverse what earlier stages created, read the plan first, then run it without --dry-run:")?;
+    ui_line(env, &format!("    {}", undo.display()))?;
+    if let Some(account) = env.rec.input("created_node_account") {
+        ui_line(env, &format!("  `undo` does not cover the node account `{account}`, which this flow created, and the flow never deletes an account. To remove it yourself: userdel -r {account}"))?;
+    }
+    Err(DeployError::failed(format!(
+        "stage {} failed; nothing further was done",
+        stage.id()
+    )))
+}
+
+fn remedy(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Inputs => "fix the instance file or the value named above, then run the flow again",
+        Stage::Accounts => "read the error above (for example the account name is taken by a different kind of entry), fix it by hand and run the flow again",
+        Stage::Download => "check the URL and the digest against the publisher's page, then run the flow again",
+        Stage::HostPrepare => "read the item the script stopped at (deploy/host/README.md explains each), fix it, and run the flow again: it resumes at this stage",
+    }
+}

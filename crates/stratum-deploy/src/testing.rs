@@ -1,0 +1,373 @@
+//! Test support: a stateful fake host and a scripted prompter. The fake
+//! implements both [`Facts`] and [`Executor`] over one shared world, so a
+//! command changes the facts the next check reads, and a run can be killed
+//! between two commands and run again. Nothing here touches the real host.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use crate::exec::{Command, Executor, Outcome};
+use crate::facts::{Account, Facts, Listener};
+use crate::ui::Prompter;
+
+/// The world a [`FakeHost`] stands for.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a fake world has one switch per fact the checks read"
+)]
+#[derive(Debug, Clone)]
+pub struct World {
+    /// The effective user ID.
+    pub euid: u32,
+    /// Inside a container.
+    pub container: bool,
+    /// Linux with systemd.
+    pub systemd: bool,
+    /// cgroup v2 mounted.
+    pub cgroup_v2: bool,
+    /// The architecture.
+    pub arch: String,
+    /// Total memory.
+    pub memory: u64,
+    /// Free disk.
+    pub disk: u64,
+    /// The engine version, or `None` when not installed.
+    pub engine: Option<String>,
+    /// Files by path: SHA-256 and ELF machine.
+    pub files: BTreeMap<PathBuf, (String, Option<u16>)>,
+    /// Text files (the instance file).
+    pub texts: BTreeMap<PathBuf, String>,
+    /// Listening sockets.
+    pub listeners: Vec<Listener>,
+    /// Clock synchronised.
+    pub clock: bool,
+    /// Accounts by name.
+    pub accounts: BTreeMap<String, Account>,
+    /// Set once `host prepare` has run: `host check` then passes.
+    pub prepared: bool,
+    /// What a download of each URL yields: its SHA-256.
+    pub downloads: BTreeMap<String, String>,
+    /// Every command run, in order.
+    pub log: Vec<Command>,
+    /// Kill the run (return an error) when this many commands have run.
+    pub kill_at: Option<usize>,
+    /// Make the mutating command with this index (counting mutating commands) fail.
+    pub fail_mutation: Option<usize>,
+    mutations: usize,
+    /// The clock reading.
+    pub now: u64,
+}
+
+/// A cheap handle on a shared [`World`].
+#[derive(Debug, Clone)]
+pub struct FakeHost(pub Rc<RefCell<World>>);
+
+/// A well-formed, healthy account: no login, locked password, nothing else.
+#[must_use]
+pub fn clean_account(uid: u32) -> Account {
+    Account {
+        uid,
+        shell: "/usr/sbin/nologin".into(),
+        password_field: Some("!".into()),
+        has_authorized_keys: false,
+        group_members: Vec::new(),
+        runtime_dir_mode: Some(0o700),
+    }
+}
+
+/// The instance file the tests use, for instance `forum`.
+#[must_use]
+pub fn instance_text() -> String {
+    instance_text_in("/var/lib/stratum-host-state/forum", "/opt/stratum-release")
+}
+
+/// The same instance file with its state and release directories named.
+#[must_use]
+pub fn instance_text_in(state_dir: &str, release_dir: &str) -> String {
+    format!("# example\nSTRATUM_INSTANCE=forum\nSTRATUM_PROJECT=stratum-forum\nSTRATUM_NODE_PORT=7470\nSTRATUM_GATE_PORT=7471\nSTRATUM_RELEASE_DIR={release_dir}\nSTRATUM_NODE_USER=stratum-node\nSTRATUM_TENANT_USER=stratum-jobs\nSTRATUM_STATE_DIR={state_dir}\n")
+}
+
+impl FakeHost {
+    /// A healthy x86-64 host with 16 GiB, 100 GiB free, Docker 29.9.2, a
+    /// synchronised clock, the `forum` instance file, and the extras archive
+    /// and `slirp4netns` in place (digests `aa..` and `bb..`). No node
+    /// account exists yet.
+    #[must_use]
+    pub fn healthy() -> Self {
+        let gib = 1024_u64 * 1024 * 1024;
+        let mut files = BTreeMap::new();
+        files.insert(
+            PathBuf::from("/srv/in/docker-rootless-extras-29.9.2.tgz"),
+            ("aa".repeat(32), Some(62)),
+        );
+        files.insert(
+            PathBuf::from("/srv/in/slirp4netns"),
+            ("bb".repeat(32), Some(62)),
+        );
+        let mut texts = BTreeMap::new();
+        texts.insert(
+            PathBuf::from("/etc/stratum/instances/forum.env"),
+            instance_text(),
+        );
+        Self(Rc::new(RefCell::new(World {
+            euid: 0,
+            container: false,
+            systemd: true,
+            cgroup_v2: true,
+            arch: "x86_64".into(),
+            memory: 16 * gib,
+            disk: 100 * gib,
+            engine: Some("29.9.2".into()),
+            files,
+            texts,
+            listeners: vec![Listener {
+                addr: "0.0.0.0".into(),
+                port: 22,
+            }],
+            clock: true,
+            accounts: BTreeMap::new(),
+            prepared: false,
+            downloads: BTreeMap::new(),
+            log: Vec::new(),
+            kill_at: None,
+            fail_mutation: None,
+            mutations: 0,
+            now: 1_000,
+        })))
+    }
+
+    /// Changes the world.
+    pub fn with(&self, f: impl FnOnce(&mut World)) -> &Self {
+        f(&mut self.0.borrow_mut());
+        self
+    }
+
+    /// Every command run so far.
+    #[must_use]
+    pub fn log(&self) -> Vec<Command> {
+        self.0.borrow().log.clone()
+    }
+
+    /// The commands that changed the host.
+    #[must_use]
+    pub fn mutations(&self) -> Vec<Command> {
+        self.log().into_iter().filter(|c| c.mutates).collect()
+    }
+
+    /// A summary of the host's state, to compare two runs.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let w = self.0.borrow();
+        format!(
+            "accounts={:?} prepared={} files={:?}",
+            w.accounts.keys().collect::<Vec<_>>(),
+            w.prepared,
+            w.files.keys().collect::<Vec<_>>()
+        )
+    }
+}
+
+impl Facts for FakeHost {
+    fn euid(&self) -> u32 {
+        self.0.borrow().euid
+    }
+    fn in_container(&self) -> bool {
+        self.0.borrow().container
+    }
+    fn is_linux_systemd(&self) -> bool {
+        self.0.borrow().systemd
+    }
+    fn cgroup_v2(&self) -> bool {
+        self.0.borrow().cgroup_v2
+    }
+    fn arch(&self) -> String {
+        self.0.borrow().arch.clone()
+    }
+    fn mem_total_bytes(&self) -> Option<u64> {
+        Some(self.0.borrow().memory)
+    }
+    fn disk_free_bytes(&self, _path: &Path) -> Option<u64> {
+        Some(self.0.borrow().disk)
+    }
+    fn engine_version(&self) -> Option<String> {
+        self.0.borrow().engine.clone()
+    }
+    fn file_sha256(&self, path: &Path) -> io::Result<Option<String>> {
+        Ok(self.0.borrow().files.get(path).map(|f| f.0.clone()))
+    }
+    fn elf_machine(&self, path: &Path) -> Option<u16> {
+        self.0.borrow().files.get(path).and_then(|f| f.1)
+    }
+    fn archive_elf_machine(&self, archive: &Path) -> Option<u16> {
+        self.elf_machine(archive)
+    }
+    fn listeners(&self) -> Vec<Listener> {
+        self.0.borrow().listeners.clone()
+    }
+    fn clock_synchronised(&self) -> bool {
+        self.0.borrow().clock
+    }
+    fn account(&self, name: &str) -> Option<Account> {
+        self.0.borrow().accounts.get(name).cloned()
+    }
+    fn read_text(&self, path: &Path) -> io::Result<String> {
+        self.0
+            .borrow()
+            .texts
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file"))
+    }
+    fn now_unix(&self) -> u64 {
+        self.0.borrow().now
+    }
+}
+
+impl Executor for FakeHost {
+    fn run(&mut self, cmd: &Command) -> io::Result<Outcome> {
+        let mut w = self.0.borrow_mut();
+        if w.kill_at.is_some_and(|k| w.log.len() >= k) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the run was killed here",
+            ));
+        }
+        w.log.push(cmd.clone());
+        if cmd.mutates {
+            w.mutations += 1;
+            if w.fail_mutation == Some(w.mutations - 1) {
+                return Ok(Outcome {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: "boom: the command failed\n\u{1b}[31mred\u{1b}[0m".into(),
+                });
+            }
+        }
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        Ok(match (cmd.program_name(), args.as_slice()) {
+            ("useradd", rest) => {
+                let name = (*rest.last().unwrap_or(&"")).to_owned();
+                let uid = 900 + u32::try_from(w.accounts.len()).unwrap_or(0);
+                w.accounts.insert(name, clean_account(uid));
+                Outcome::ok("")
+            }
+            ("stratum-instance", ["check"]) => Outcome::ok("ok\n"),
+            ("stratum-instance", [_, "host", "check", ..]) if w.prepared => {
+                Outcome::ok("item 1 cgroups: PASS\n")
+            }
+            ("stratum-instance", [_, "host", "check", ..]) => Outcome {
+                code: 1,
+                stdout: "item 2 tenant daemon user: FAIL: missing\n".into(),
+                stderr: String::new(),
+            },
+            ("stratum-instance", [_, "host", "prepare", rest @ ..])
+                if rest.contains(&"--dry-run") =>
+            {
+                Outcome::ok("item 2: would create\n")
+            }
+            ("stratum-instance", [_, "host", "prepare", ..]) => {
+                w.prepared = true;
+                w.accounts
+                    .entry("stratum-jobs".into())
+                    .or_insert_with(|| clean_account(950));
+                Outcome::ok("item 2: created\n")
+            }
+            ("curl", rest) => {
+                let out = rest
+                    .iter()
+                    .position(|a| *a == "--output")
+                    .and_then(|i| rest.get(i + 1))
+                    .unwrap_or(&"");
+                let url = rest.last().unwrap_or(&"");
+                match w.downloads.get(*url).cloned() {
+                    Some(sha) => {
+                        w.files.insert(PathBuf::from(out), (sha, Some(62)));
+                        Outcome::ok("")
+                    }
+                    None => Outcome {
+                        code: 22,
+                        stdout: String::new(),
+                        stderr: "404".into(),
+                    },
+                }
+            }
+            ("mv", ["--", from, to]) => {
+                let moved = w.files.remove(Path::new(from));
+                if let Some(f) = moved {
+                    w.files.insert(PathBuf::from(*to), f);
+                }
+                Outcome::ok("")
+            }
+            ("rm", ["-f", "--", path]) => {
+                w.files.remove(Path::new(path));
+                Outcome::ok("")
+            }
+            _ => Outcome {
+                code: 127,
+                stdout: String::new(),
+                stderr: "the fake host does not know this command".into(),
+            },
+        })
+    }
+}
+
+/// A prompter that answers from a script.
+#[derive(Debug, Clone)]
+pub struct ScriptedPrompter {
+    terminal: bool,
+    answers: VecDeque<String>,
+    auto: bool,
+}
+
+impl ScriptedPrompter {
+    /// A terminal that answers with `answers`, in order.
+    #[must_use]
+    pub fn terminal(answers: &[&str]) -> Self {
+        Self {
+            terminal: true,
+            answers: answers.iter().map(|a| (*a).to_owned()).collect(),
+            auto: false,
+        }
+    }
+
+    /// A terminal whose person agrees to everything: `yes` to a yes/no
+    /// question, and the first backtick-quoted text of any other question,
+    /// which is what each typed confirmation asks for.
+    #[must_use]
+    pub fn agreeing() -> Self {
+        Self {
+            terminal: true,
+            answers: VecDeque::new(),
+            auto: true,
+        }
+    }
+
+    /// No terminal: nothing can answer.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            terminal: false,
+            answers: VecDeque::new(),
+            auto: false,
+        }
+    }
+}
+
+impl Prompter for ScriptedPrompter {
+    fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+    fn read_line(&mut self, question: &str) -> io::Result<Option<String>> {
+        if self.auto {
+            let typed = question
+                .split('`')
+                .nth(1)
+                .filter(|_| !question.ends_with("[yes/no]"));
+            return Ok(Some(typed.unwrap_or("yes").to_owned()));
+        }
+        Ok(self.answers.pop_front())
+    }
+}

@@ -1,0 +1,465 @@
+//! Preflight (stage S0): read-only checks that write nothing, the state file
+//! included. Each failure says what was found, why Stratum needs it and a
+//! remedy as commands the operator can run. Warnings do not block.
+
+use std::path::{Path, PathBuf};
+
+use crate::facts::{Account, Facts};
+
+/// Which parts of a node the host will run. Only the minimums differ in this
+/// slice; the pods-only compose overlay is a later slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Profile {
+    /// Node, signer, gate, pod, proxy, tenant daemon and runner.
+    Full,
+    /// Node, signer, gate and pod only.
+    PodsOnly,
+}
+
+/// Where the images come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ImageSource {
+    /// Built on the host from the checksummed sources (the default).
+    Build,
+    /// Pulled by digest. Needs the open decision D1 and is not built.
+    Pull,
+    /// Loaded from archives. Not built.
+    Archive,
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+/// Placeholder: reasoned, not measured (design, section 3.9). Memory the full profile needs.
+pub const FULL_MIN_MEMORY: u64 = 4 * GIB;
+/// Placeholder: reasoned, not measured. Memory the pods-only profile needs.
+pub const PODS_MIN_MEMORY: u64 = GIB;
+/// Placeholder: reasoned, not measured. Memory a source build of the images needs.
+pub const BUILD_MIN_MEMORY: u64 = 4 * GIB;
+/// Placeholder: reasoned, not measured. Free disk the full profile needs.
+pub const FULL_MIN_DISK: u64 = 20 * GIB;
+/// Placeholder: reasoned, not measured. Free disk the pods-only profile needs.
+pub const PODS_MIN_DISK: u64 = 5 * GIB;
+/// The one Docker Engine major version recorded on a host (29.9.2, in the
+/// deploy guide). Others are outside the tested range.
+pub const TESTED_ENGINE_MAJOR: u32 = 29;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
+/// A file the operator gives with the digest it must have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// Where the file is.
+    pub path: PathBuf,
+    /// Its expected SHA-256, lower-case hex.
+    pub sha256: String,
+}
+
+/// What preflight checks.
+#[derive(Debug, Clone)]
+pub struct Input<'a> {
+    /// The chosen profile.
+    pub profile: Profile,
+    /// Where images come from.
+    pub images: ImageSource,
+    /// The instance's loopback admin port.
+    pub node_port: u16,
+    /// The instance's loopback gate port.
+    pub gate_port: u16,
+    /// The state directory, whose file system must have room.
+    pub state_dir: &'a Path,
+    /// The node daemon account's name.
+    pub node_user: &'a str,
+    /// The rootless extras archive.
+    pub extras: Option<&'a Artifact>,
+    /// The `slirp4netns` binary.
+    pub slirp: Option<&'a Artifact>,
+    /// `true` when a download of the extras archive was asked for, so its
+    /// absence now is not a failure.
+    pub extras_download: bool,
+    /// The same for `slirp4netns`.
+    pub slirp_download: bool,
+}
+
+/// Whether a finding blocks the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Severity {
+    /// The run does not go on.
+    Fail,
+    /// The operator is told, and acknowledges where a stage asks.
+    Warn,
+}
+
+/// One finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// A stable identifier, used by tests and the state file.
+    pub id: &'static str,
+    /// Whether it blocks.
+    pub severity: Severity,
+    /// What was found.
+    pub found: String,
+    /// Why Stratum needs it.
+    pub why: &'static str,
+    /// The remedy as commands (or, where there is no command, plain steps).
+    pub remedy: Vec<String>,
+}
+
+fn fail(id: &'static str, found: impl Into<String>, why: &'static str, remedy: &[&str]) -> Finding {
+    Finding {
+        id,
+        severity: Severity::Fail,
+        found: found.into(),
+        why,
+        remedy: remedy.iter().map(|r| (*r).to_owned()).collect(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnMissing {
+    Fail,
+    Download,
+}
+
+impl From<bool> for OnMissing {
+    fn from(download_asked: bool) -> Self {
+        if download_asked {
+            Self::Download
+        } else {
+            Self::Fail
+        }
+    }
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{}.{} GiB", bytes / GIB, (bytes % GIB) * 10 / GIB)
+}
+
+/// Runs every check and returns the findings, failures first.
+#[must_use]
+pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
+    let mut out = Vec::new();
+    platform(facts, &mut out);
+    resources(facts, input, &mut out);
+    engine(facts, &mut out);
+    let machine = match facts.arch().as_str() {
+        "x86_64" => Some(EM_X86_64),
+        "aarch64" => Some(EM_AARCH64),
+        _ => None,
+    };
+    if let Some(machine) = machine {
+        artifact_findings(
+            facts,
+            "extras",
+            input.extras,
+            machine,
+            OnMissing::from(input.extras_download),
+            &mut out,
+        );
+        artifact_findings(
+            facts,
+            "slirp",
+            input.slirp,
+            machine,
+            OnMissing::from(input.slirp_download),
+            &mut out,
+        );
+    }
+    network(facts, input, &mut out);
+    if !facts.clock_synchronised() {
+        out.push(fail(
+            "clock",
+            "the clock is not synchronised",
+            "signed requests carry the time, and the claim signature must reach the node within 60 seconds",
+            &["timedatectl set-ntp true", "timedatectl show -p NTPSynchronized"],
+        ));
+    }
+    out.extend(account_warnings(facts, input.node_user));
+    out.sort_by_key(|f| f.severity == Severity::Warn);
+    out
+}
+
+fn platform(facts: &dyn Facts, out: &mut Vec<Finding>) {
+    if !facts.is_linux_systemd() {
+        out.push(fail(
+            "os",
+            "this host is not Linux with systemd as process 1",
+            "the rootless daemons run as systemd user services, and the host script uses systemd and loginctl",
+            &["use a Linux distribution that runs systemd (see the deploy guide's supported hosts)"],
+        ));
+    }
+    if !facts.cgroup_v2() {
+        out.push(fail(
+            "cgroup",
+            "the cgroup v2 unified hierarchy is not mounted at /sys/fs/cgroup",
+            "job limits (memory, CPU, processes) come from delegated cgroup v2 controllers",
+            &["add systemd.unified_cgroup_hierarchy=1 to the kernel command line, then reboot"],
+        ));
+    }
+    if !matches!(facts.arch().as_str(), "x86_64" | "aarch64") {
+        out.push(fail(
+            "arch",
+            format!("the architecture is {}", facts.arch()),
+            "images are built for x86_64 and aarch64 only",
+            &["use an x86_64 or aarch64 host"],
+        ));
+    }
+}
+
+fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
+    let (min_mem, min_disk, name) = match input.profile {
+        Profile::Full => (FULL_MIN_MEMORY, FULL_MIN_DISK, "full"),
+        Profile::PodsOnly => (PODS_MIN_MEMORY, PODS_MIN_DISK, "pods-only"),
+    };
+    let mem = facts.mem_total_bytes();
+    if mem.is_none_or(|m| m < min_mem) {
+        out.push(fail(
+            "memory",
+            format!(
+                "memory is {}; the {name} profile needs {} (a reasoned figure, not measured)",
+                mem.map_or("unknown".to_owned(), gib),
+                gib(min_mem)
+            ),
+            "the daemons, the node's services and a job's memory ceiling must fit",
+            &[
+                "use a larger host",
+                "or choose the pods-only profile (--profile pods-only), which needs less",
+            ],
+        ));
+    }
+    if input.images == ImageSource::Build && mem.is_none_or(|m| m < BUILD_MIN_MEMORY) {
+        out.push(fail(
+            "build-memory",
+            format!(
+                "memory is {}; building the images from source needs {} (a reasoned figure, not measured)",
+                mem.map_or("unknown".to_owned(), gib),
+                gib(BUILD_MIN_MEMORY)
+            ),
+            "the Rust build's link step exceeds a small host's memory",
+            &[
+                "use a host with more memory, or build the images elsewhere",
+                "the pods-only profile with pulled images (--images pull) would suit a small host, but pulled images are not built yet (decision D1) and the pods-only profile has no stages in this release",
+            ],
+        ));
+    }
+    let disk = facts.disk_free_bytes(input.state_dir);
+    if disk.is_none_or(|d| d < min_disk) {
+        out.push(fail(
+            "disk",
+            format!(
+                "free disk is {}; the {name} profile needs {} (a reasoned figure, not measured)",
+                disk.map_or("unknown".to_owned(), gib),
+                gib(min_disk)
+            ),
+            "images, pod data, backups and workspace slots are kept on this disk",
+            &["add disk or free space", "df -h"],
+        ));
+    }
+}
+
+fn engine(facts: &dyn Facts, out: &mut Vec<Finding>) {
+    match facts.engine_version() {
+        None => out.push(fail(
+            "docker-missing",
+            "dockerd is not installed",
+            "both rootless daemons run the engine's own binaries, and the rootless extras archive must match its version",
+            &["install Docker Engine from your distribution or from Docker's repository (see https://docs.docker.com/engine/install/)", "dockerd --version"],
+        )),
+        Some(version) => {
+            let major: Option<u32> = version.split('.').next().and_then(|m| m.parse().ok());
+            if major != Some(TESTED_ENGINE_MAJOR) {
+                out.push(fail(
+                    "docker-version",
+                    format!("the Docker Engine is {version}; only {TESTED_ENGINE_MAJOR}.x has been run on a host"),
+                    "the rootless setup was tried against that engine only",
+                    &["install a Docker Engine 29.x package, then: dockerd --version"],
+                ));
+            }
+        }
+    }
+}
+
+/// The artifact findings alone, with no download pending: what the
+/// download stage checks once the files are in place.
+#[must_use]
+pub fn artifact_findings_for(
+    facts: &dyn Facts,
+    extras: Option<&Artifact>,
+    slirp: Option<&Artifact>,
+) -> Vec<Finding> {
+    let machine = match facts.arch().as_str() {
+        "x86_64" => EM_X86_64,
+        "aarch64" => EM_AARCH64,
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    artifact_findings(facts, "extras", extras, machine, OnMissing::Fail, &mut out);
+    artifact_findings(facts, "slirp", slirp, machine, OnMissing::Fail, &mut out);
+    out
+}
+
+fn artifact_findings(
+    facts: &dyn Facts,
+    label: &'static str,
+    art: Option<&Artifact>,
+    machine: u16,
+    on_missing: OnMissing,
+    out: &mut Vec<Finding>,
+) {
+    let (missing, checksum, arch) = if label == "extras" {
+        ("extras-missing", "extras-checksum", "extras-arch")
+    } else {
+        ("slirp-missing", "slirp-checksum", "slirp-arch")
+    };
+    let what = if label == "extras" {
+        "the rootless extras archive"
+    } else {
+        "the slirp4netns binary"
+    };
+    let how = if label == "extras" {
+        "download docker-rootless-extras-<engine version>.tgz for this architecture from Docker's static builds page, then pass it with --rootless-extras and its SHA-256 with --rootless-extras-sha256 (or give --rootless-extras-url and the digest, and the flow will ask before it downloads)"
+    } else {
+        "obtain a static slirp4netns binary for this architecture, then pass it with --slirp4netns and its SHA-256 with --slirp4netns-sha256 (or give --slirp4netns-url and the digest)"
+    };
+    let why = "the node daemon's rootless networking and engine binaries come from it, verified by SHA-256";
+    let Some(art) = art else {
+        out.push(fail(missing, format!("{what} was not given"), why, &[how]));
+        return;
+    };
+    match facts.file_sha256(&art.path) {
+        Ok(None) if on_missing == OnMissing::Download => out.push(Finding {
+            id: missing,
+            severity: Severity::Warn,
+            found: format!("{what} is not at {} yet; the download stage will fetch it, after you confirm its URL and digest", art.path.display()),
+            why,
+            remedy: Vec::new(),
+        }),
+        Ok(None) => out.push(fail(missing, format!("{what} is missing at {}", art.path.display()), why, &[how])),
+        Err(err) => out.push(fail(checksum, format!("{what} cannot be read: {err}"), why, &["ls -l <the file>"])),
+        Ok(Some(actual)) => {
+            if actual != art.sha256 {
+                out.push(fail(
+                    checksum,
+                    format!("the SHA-256 of {what} is {actual}, not the {} given", art.sha256),
+                    why,
+                    &["download the file again, and take the expected digest from the publisher, not from the download"],
+                ));
+            }
+            let found = if label == "extras" { facts.archive_elf_machine(&art.path) } else { facts.elf_machine(&art.path) };
+            if found != Some(machine) {
+                out.push(fail(
+                    arch,
+                    format!("{what} is not built for this host's architecture (ELF machine {found:?}, wanted {machine})"),
+                    why,
+                    &[how],
+                ));
+            }
+        }
+    }
+}
+
+fn network(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
+    let listeners = facts.listeners();
+    for port in [input.node_port, input.gate_port] {
+        let at: Vec<_> = listeners.iter().filter(|l| l.port == port).collect();
+        if at.iter().any(|l| l.is_loopback()) {
+            out.push(fail(
+                "port-in-use",
+                format!("a process already listens on loopback port {port}"),
+                "the node publishes its admin API and its gate on these loopback ports",
+                &["ss -ltnp", "choose other ports in the instance file (STRATUM_NODE_PORT, STRATUM_GATE_PORT)"],
+            ));
+        }
+        if at.iter().any(|l| !l.is_loopback()) {
+            out.push(fail(
+                "public-listener",
+                format!("a process listens on port {port} on a non-loopback address"),
+                "a node's ports must be reachable from loopback only until the operator decides otherwise",
+                &["ss -ltnp  # then check what can reach it, as the deploy guide's \"Check what the host can reach\" shows", "stop that listener or choose other ports in the instance file"],
+            ));
+        }
+    }
+}
+
+/// The GD19 warnings for an existing node daemon account: until the node is
+/// claimed this account can read the bootstrap token. Empty when the account
+/// does not exist.
+#[must_use]
+pub fn account_warnings(facts: &dyn Facts, name: &str) -> Vec<Finding> {
+    let Some(account) = facts.account(name) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let why =
+        "until the claim, this account can read the bootstrap token and so can claim the node";
+    let mut warn = |id: &'static str, found: String, remedy: &[&str]| {
+        out.push(Finding {
+            id,
+            severity: Severity::Warn,
+            found,
+            why,
+            remedy: remedy.iter().map(|r| (*r).to_owned()).collect(),
+        });
+    };
+    login_warnings(name, &account, &mut warn);
+    out
+}
+
+fn login_warnings(
+    name: &str,
+    account: &Account,
+    warn: &mut impl FnMut(&'static str, String, &[&str]),
+) {
+    let nologin = [
+        "/usr/sbin/nologin",
+        "/sbin/nologin",
+        "/bin/false",
+        "/usr/bin/false",
+    ];
+    if !nologin.contains(&account.shell.as_str()) {
+        warn(
+            "account-shell",
+            format!("account {name} has a login shell ({})", account.shell),
+            &["Stratum will not change it. If you want to: usermod -s /usr/sbin/nologin <name>"],
+        );
+    }
+    let usable = account
+        .password_field
+        .as_deref()
+        .is_none_or(|p| p.is_empty() || !(p.starts_with('!') || p.starts_with('*')));
+    if usable {
+        warn(
+            "account-password",
+            format!("account {name} has a usable password, or its password could not be read"),
+            &["Stratum will not change it. If you want to: passwd -l <name>"],
+        );
+    }
+    if account.has_authorized_keys {
+        warn(
+            "account-authorized-keys",
+            format!("account {name} has an authorized_keys file"),
+            &["Stratum will not change it. Review ~/.ssh/authorized_keys of that account"],
+        );
+    }
+    if !account.group_members.is_empty() {
+        warn(
+            "account-group",
+            format!(
+                "account {name} shares its group with {}",
+                account.group_members.join(", ")
+            ),
+            &["Stratum will not change it. Review: getent group <name>"],
+        );
+    }
+    if account.runtime_dir_mode.is_some_and(|m| m != 0o700) {
+        warn(
+            "account-runtime-dir",
+            format!(
+                "the runtime directory of {name} is mode {:o}, not 700",
+                account.runtime_dir_mode.unwrap_or(0)
+            ),
+            &["Stratum will not change it. Review: ls -ld /run/user/<uid>"],
+        );
+    }
+}

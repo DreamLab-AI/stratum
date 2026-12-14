@@ -2738,6 +2738,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-deploy"
+version = "0.1.0-alpha.25"
+dependencies = [
+ "bech32",
+ "clap",
+ "hex",
+ "rustix",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "stratum-e2e"
 version = "0.1.0-alpha.25"
 dependencies = [

@@ -1,0 +1,333 @@
+//! The state file, `stratum-deploy.state`, in the host-preparation state
+//! directory beside `stratum-host.state`.
+//!
+//! It records what each stage did and the public inputs the operator gave.
+//! It is a record, never trusted: every run checks every stage again. It holds
+//! no secret, and nothing but stage outcomes and public values can be written
+//! to it. The file is root-owned, mode 0600, and replaced atomically: a
+//! temporary file made with `O_EXCL` (which does not follow a link), its
+//! contents synced, then a rename and a sync of the directory.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::error::DeployError;
+
+/// The file's name.
+pub const STATE_NAME: &str = "stratum-deploy.state";
+const HEADER: &str = "stratum-deploy-state v1";
+
+/// How a stage ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Status {
+    /// The stage's check passed after it ran, or already passed.
+    Done,
+    /// The stage's commands failed.
+    Failed,
+}
+
+impl Status {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The parsed state file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Record {
+    stages: BTreeMap<String, (Status, u64)>,
+    inputs: BTreeMap<String, String>,
+}
+
+impl Record {
+    /// The recorded outcome of a stage.
+    #[must_use]
+    pub fn stage(&self, id: &str) -> Option<Status> {
+        self.stages.get(id).map(|s| s.0)
+    }
+
+    /// Records a stage outcome at `now`.
+    pub fn set_stage(&mut self, id: &str, status: Status, now: u64) {
+        self.stages.insert(id.to_owned(), (status, now));
+    }
+
+    /// A recorded public input.
+    #[must_use]
+    pub fn input(&self, key: &str) -> Option<&str> {
+        self.inputs.get(key).map(String::as_str)
+    }
+
+    /// Records a public input. `key` is `[a-z_]+` and `value` has no
+    /// whitespace or control character, so a line cannot be forged.
+    ///
+    /// # Panics
+    /// When `key` or `value` has a character the format cannot hold. The
+    /// flow's own callers pass only validated values.
+    pub fn set_input(&mut self, key: &str, value: &str) {
+        assert!(
+            key.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+            "state key shape"
+        );
+        assert!(
+            !value.is_empty() && value.chars().all(|c| c.is_ascii_graphic()),
+            "state value shape"
+        );
+        self.inputs.insert(key.to_owned(), value.to_owned());
+    }
+
+    fn render(&self) -> String {
+        let mut text = format!("{HEADER}\n");
+        for (id, (status, at)) in &self.stages {
+            let _ = writeln!(text, "stage {id} {} {at}", status.word());
+        }
+        for (key, value) in &self.inputs {
+            let _ = writeln!(text, "input {key} {value}");
+        }
+        text
+    }
+
+    fn parse(text: &str) -> Result<Self, DeployError> {
+        let bad = |n: usize| {
+            DeployError::failed(format!("the state file is not understood at line {n}; it was not changed. Move it aside to start the record again"))
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some(HEADER) {
+            return Err(bad(1));
+        }
+        let mut record = Self::default();
+        for (i, line) in lines.enumerate() {
+            let n = i + 2;
+            let parts: Vec<&str> = line.split(' ').collect();
+            match parts.as_slice() {
+                ["stage", id, status, at] => {
+                    let status = match *status {
+                        "done" => Status::Done,
+                        "failed" => Status::Failed,
+                        _ => return Err(bad(n)),
+                    };
+                    record
+                        .stages
+                        .insert((*id).to_owned(), (status, at.parse().map_err(|_| bad(n))?));
+                }
+                ["input", key, value] => {
+                    record.inputs.insert((*key).to_owned(), (*value).to_owned());
+                }
+                _ => return Err(bad(n)),
+            }
+        }
+        Ok(record)
+    }
+}
+
+/// The state file's place and the user that must own it.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+    owner: u32,
+}
+
+impl Store {
+    /// A store in `dir`, whose directory and file must belong to user `owner`
+    /// (0, root, outside tests).
+    #[must_use]
+    pub fn new(dir: &Path, owner: u32) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            owner,
+        }
+    }
+
+    /// The state file's path.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(STATE_NAME)
+    }
+
+    fn check_dir(&self) -> Result<bool, DeployError> {
+        let meta = match fs::symlink_metadata(&self.dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let unsafe_dir = |why: &str| {
+            DeployError::failed(format!(
+                "the state directory {} {why}; nothing was written",
+                self.dir.display()
+            ))
+        };
+        if !meta.is_dir() {
+            return Err(unsafe_dir("is not a plain directory (a link or a file)"));
+        }
+        if meta.uid() != self.owner {
+            return Err(unsafe_dir("is not owned by root"));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(unsafe_dir("is writable by its group or by others"));
+        }
+        Ok(true)
+    }
+
+    /// Reads the record; an absent directory or file is an empty record.
+    ///
+    /// # Errors
+    /// When the directory is unsafe, the file is not a regular file owned by
+    /// the right user, or its contents are not understood.
+    pub fn load(&self) -> Result<Record, DeployError> {
+        if !self.check_dir()? {
+            return Ok(Record::default());
+        }
+        let path = self.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Record::default()),
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file()
+            || meta.uid() != self.owner
+            || meta.mode() & 0o077 != 0
+            || meta.len() > 64 * 1024
+        {
+            return Err(DeployError::failed(format!(
+                "the state file {} is not a regular file owned by root with mode 0600 and a sane size; it was not read",
+                path.display()
+            )));
+        }
+        Record::parse(&fs::read_to_string(&path)?)
+    }
+
+    /// Writes the record atomically, making the state directory (root, 0700)
+    /// first if its parent exists and it does not.
+    ///
+    /// # Errors
+    /// When the directory is unsafe or the write fails.
+    pub fn save(&self, record: &Record) -> Result<(), DeployError> {
+        if !self.check_dir()? {
+            fs::create_dir(&self.dir)?;
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+            self.check_dir()?;
+        }
+        let tmp = self
+            .dir
+            .join(format!("{STATE_NAME}.{}.tmp", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let written = file
+            .write_all(record.render().as_bytes())
+            .and_then(|()| file.sync_all());
+        if let Err(err) = written.and_then(|()| fs::rename(&tmp, self.path())) {
+            let _removed = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn me() -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+
+    fn store(dir: &Path) -> Store {
+        Store::new(&dir.join("state"), me())
+    }
+
+    #[test]
+    fn a_record_round_trips_and_the_file_is_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        let mut rec = Record::default();
+        rec.set_stage("accounts", Status::Done, 5);
+        rec.set_stage("host_prepare", Status::Failed, 9);
+        rec.set_input("operator_did", "did:nostr:ab");
+        store.save(&rec).unwrap();
+        assert_eq!(store.load().unwrap(), rec);
+        let meta = fs::metadata(store.path()).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(tmp.path().join("state")).unwrap().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn a_missing_directory_or_file_is_an_empty_record_and_loading_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(store(tmp.path()).load().unwrap(), Record::default());
+        assert!(!tmp.path().join("state").exists());
+    }
+
+    #[test]
+    fn a_state_directory_that_is_a_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("real")).unwrap();
+        symlink(tmp.path().join("real"), tmp.path().join("state")).unwrap();
+        assert!(store(tmp.path())
+            .save(&Record::default())
+            .unwrap_err()
+            .message()
+            .contains("not a plain directory"));
+        assert!(!tmp.path().join("real").join(STATE_NAME).exists());
+    }
+
+    #[test]
+    fn a_state_file_that_is_a_link_is_refused_and_its_target_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        store.save(&Record::default()).unwrap();
+        let target = tmp.path().join("target");
+        fs::write(&target, "keep").unwrap();
+        fs::remove_file(store.path()).unwrap();
+        symlink(&target, store.path()).unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn a_group_writable_directory_and_a_loose_file_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        store.save(&Record::default()).unwrap();
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.load().is_err());
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(tmp.path().join("state"), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(store.load().unwrap_err().message().contains("writable"));
+    }
+
+    #[test]
+    fn a_file_owned_by_another_user_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        store(tmp.path()).save(&Record::default()).unwrap();
+        let other = Store::new(&tmp.path().join("state"), me() + 1);
+        assert!(other.load().unwrap_err().message().contains("not owned"));
+    }
+
+    #[test]
+    fn a_file_not_understood_is_refused_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        store.save(&Record::default()).unwrap();
+        fs::write(store.path(), "stratum-deploy-state v1\nstage a done x\n").unwrap();
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store.load().unwrap_err().message().contains("line 2"));
+        assert!(fs::read_to_string(store.path())
+            .unwrap()
+            .contains("stage a done x"));
+    }
+}

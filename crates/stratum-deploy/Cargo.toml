@@ -1,0 +1,24 @@
+[package]
+name = "stratum-deploy"
+description = "The guided host deployment of a Stratum node: stages, preflight and state, driving the host scripts"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+bech32.workspace = true
+clap.workspace = true
+hex.workspace = true
+rustix.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

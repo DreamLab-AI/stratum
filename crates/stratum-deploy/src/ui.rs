@@ -1,0 +1,174 @@
+//! Everything the flow prints and asks. All output passes through one
+//! sanitising writer, and the three kinds of question have different rules
+//! about `--yes` and the missing terminal.
+
+use std::fmt;
+use std::io::{self, BufRead, IsTerminal, Write};
+
+use crate::error::DeployError;
+use crate::sanitize::escape;
+
+/// Where answers come from.
+pub trait Prompter {
+    /// `true` when a person can answer.
+    fn is_terminal(&self) -> bool;
+    /// One line of input without its line ending, given the question that was
+    /// just printed; `None` at end of input.
+    ///
+    /// # Errors
+    /// When reading fails.
+    fn read_line(&mut self, question: &str) -> io::Result<Option<String>>;
+}
+
+/// Reads standard input. It is a terminal only when standard input and
+/// standard output both are.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdinPrompter;
+
+impl Prompter for StdinPrompter {
+    fn is_terminal(&self) -> bool {
+        io::stdin().is_terminal() && io::stdout().is_terminal()
+    }
+
+    fn read_line(&mut self, _question: &str) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(line.trim_end_matches(['\n', '\r']).to_owned()))
+    }
+}
+
+/// Output and questions.
+pub struct Ui<'a> {
+    out: &'a mut dyn Write,
+    prompter: &'a mut dyn Prompter,
+    assume_yes: bool,
+}
+
+impl fmt::Debug for Ui<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ui")
+            .field("assume_yes", &self.assume_yes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Ui<'a> {
+    /// A UI writing to `out`, asking through `prompter`, that does not
+    /// assume yes.
+    pub fn new(out: &'a mut dyn Write, prompter: &'a mut dyn Prompter) -> Self {
+        Self {
+            out,
+            prompter,
+            assume_yes: false,
+        }
+    }
+
+    /// Answers plain yes/no questions with yes (`--yes`). Typed
+    /// confirmations and questions about drift stay unanswered.
+    #[must_use]
+    pub fn assuming_yes(mut self) -> Self {
+        self.assume_yes = true;
+        self
+    }
+
+    /// Prints one line, escaping anything unprintable first.
+    ///
+    /// # Errors
+    /// When writing fails.
+    pub fn line(&mut self, text: &str) -> Result<(), DeployError> {
+        writeln!(self.out, "{}", escape(text))?;
+        Ok(())
+    }
+
+    /// Prints each line of `text` indented by `indent` spaces.
+    ///
+    /// # Errors
+    /// When writing fails.
+    pub fn block(&mut self, indent: usize, text: &str) -> Result<(), DeployError> {
+        for line in text.lines() {
+            self.line(&format!("{}{line}", " ".repeat(indent)))?;
+        }
+        Ok(())
+    }
+
+    /// `true` when a person can answer.
+    #[must_use]
+    pub fn interactive(&self) -> bool {
+        self.prompter.is_terminal()
+    }
+
+    fn ask(&mut self, question: &str) -> Result<String, DeployError> {
+        write!(self.out, "{} ", escape(question))?;
+        self.out.flush()?;
+        match self.prompter.read_line(question)? {
+            Some(answer) => Ok(answer),
+            None => Err(DeployError::stopped(
+                "input ended before the question was answered; nothing further was done",
+            )),
+        }
+    }
+
+    /// A plain yes or no. `--yes` answers it; with no terminal and no
+    /// `--yes` the flow stops.
+    ///
+    /// # Errors
+    /// When nobody can answer.
+    pub fn yes_no(&mut self, question: &str) -> Result<bool, DeployError> {
+        if self.assume_yes {
+            self.line(&format!("{question} yes (--yes)"))?;
+            return Ok(true);
+        }
+        self.strict_yes_no(question)
+    }
+
+    /// A yes or no that `--yes` does not answer: it needs a person.
+    ///
+    /// # Errors
+    /// When there is no terminal.
+    pub fn strict_yes_no(&mut self, question: &str) -> Result<bool, DeployError> {
+        if !self.prompter.is_terminal() {
+            return Err(DeployError::stopped(format!(
+                "this question needs a person at a terminal, and --yes does not answer it: {question}"
+            )));
+        }
+        Ok(matches!(
+            self.ask(&format!("{question} [yes/no]"))?
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "yes" | "y"
+        ))
+    }
+
+    /// Asks the operator to type `expected` exactly. `--yes` never answers
+    /// it, and without a terminal the flow stops. Returns `false` for any
+    /// other answer; the answer is not repeated.
+    ///
+    /// # Errors
+    /// When there is no terminal.
+    pub fn typed(&mut self, prompt: &str, expected: &str) -> Result<bool, DeployError> {
+        if !self.prompter.is_terminal() {
+            return Err(DeployError::stopped(format!(
+                "this step needs you to type `{expected}`, which --yes does not do for you, and there is no terminal"
+            )));
+        }
+        Ok(self.ask(prompt)?.trim() == expected)
+    }
+
+    /// Asks for one free-text value (a public key). It needs a terminal even
+    /// with `--yes`. The caller validates the answer and must not print it
+    /// back unless it passed.
+    ///
+    /// # Errors
+    /// When there is no terminal.
+    pub fn text(&mut self, prompt: &str) -> Result<String, DeployError> {
+        if !self.prompter.is_terminal() {
+            return Err(DeployError::stopped(format!(
+                "{prompt} Give it as an option, or run the flow at a terminal"
+            )));
+        }
+        self.ask(prompt)
+    }
+}
