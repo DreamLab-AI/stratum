@@ -29,7 +29,7 @@ use std::path::Path;
 use crate::error::DeployError;
 use crate::exec::{Command, Outcome};
 use crate::facts::{parse_compose_version, version_at_least};
-use crate::preflight::{Profile, BUILD_MIN_MEMORY};
+use crate::preflight::{Profile, BUILD_MIN_MEMORY, FEDERATION_OVERLAY, PODS_ONLY_OVERLAY};
 use crate::sanitize::last_line;
 use crate::stages::{run, run_ok, wrapper, Effect, Env, Failure};
 
@@ -269,7 +269,17 @@ fn failure_of(cmd: &Command, out: &Outcome) -> Failure {
 /// The first check that failed, or a command that could not be run at all.
 fn inspect(env: &mut Env<'_, '_>) -> Result<Inspected, Failure> {
     let pods_only = env.opts.profile == Profile::PodsOnly;
-    if pods_only {
+    let federation = crate::preflight::names_overlay(
+        &env.inst.node_overrides,
+        &env.inst.release_dir,
+        FEDERATION_OVERLAY,
+    );
+    if pods_only || federation {
+        let overlay = if pods_only {
+            PODS_ONLY_OVERLAY
+        } else {
+            FEDERATION_OVERLAY
+        };
         let cmd = wrapper(env, &["node", "version", "--short"], Effect::Reads);
         let out = run(env, &cmd)?;
         if !out.success() {
@@ -282,7 +292,7 @@ fn inspect(env: &mut Env<'_, '_>) -> Result<Inspected, Failure> {
                 return Err(Failure {
                     what: "the node account's Docker Compose".into(),
                     output: format!(
-                        "it is {}; the pods-only overlay needs {major}.{minor}.{patch} or later, because it uses the `!override` tag, which older releases do not read (they would merge the lists and leave the work plane in). Upgrade the Docker Compose plugin the node account runs (docker-compose-plugin, or its own ~/.docker/cli-plugins), then run again",
+                        "it is {}; the {overlay} overlay needs {major}.{minor}.{patch} or later, because it uses the `!override` tag, which older releases do not support (the result is undefined: lists may be merged rather than replaced). Upgrade the Docker Compose plugin the node account runs (docker-compose-plugin, or its own ~/.docker/cli-plugins), then run again",
                         other.unwrap_or_else(|| "not a version this flow can read".to_owned())
                     ),
                 })
@@ -299,23 +309,25 @@ fn inspect(env: &mut Env<'_, '_>) -> Result<Inspected, Failure> {
         output: why,
     })?;
     let mut warnings = Vec::new();
-    if !pods_only {
-        // Read only for its warnings: a configuration that cannot be read
-        // here is for the build to report.
-        let cmd = wrapper(env, &["node", "config", "--format", "json"], Effect::Reads);
-        if let Ok(out) = run(env, &cmd) {
-            if out.success() {
-                warnings.extend(crate::resolved::admin_listen_warning(&out.stdout));
-            }
+    let cmd = wrapper(env, &["node", "config", "--format", "json"], Effect::Reads);
+    let out = run(env, &cmd)?;
+    if out.success() {
+        match crate::resolved::admin_listen_problems(&out.stdout) {
+            Ok(problems) => warnings.extend(problems),
+            // A check that could not be made is said, not skipped.
+            Err(why) => warnings.push(format!(
+                "the node's administrator listener could not be checked: {why}"
+            )),
         }
+    } else if pods_only {
+        return Ok(Inspected::Unreadable(failure_of(&cmd, &out)));
+    } else {
+        warnings.push(format!(
+            "the node's administrator listener could not be checked: {}",
+            failure_of(&cmd, &out).output
+        ));
     }
     if pods_only {
-        let cmd = wrapper(env, &["node", "config", "--format", "json"], Effect::Reads);
-        let out = run(env, &cmd)?;
-        if !out.success() {
-            return Ok(Inspected::Unreadable(failure_of(&cmd, &out)));
-        }
-        warnings.extend(crate::resolved::admin_listen_warning(&out.stdout));
         if let Err(found) = crate::resolved::verify_pods_only(&out.stdout) {
             return Err(Failure {
                 what: "the node project still has the work plane, or it could not be checked".into(),

@@ -453,7 +453,15 @@ impl Executor for FakeHost {
                 Outcome::ok(&text)
             }
             ("stratum-instance", [_, "node", "config", "--format", "json"]) => {
-                Outcome::ok(&node_config_json(&w))
+                if w.overlay_leaks.iter().any(|l| l == "config-unreadable") {
+                    Outcome {
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: "the node project cannot be resolved\n".into(),
+                    }
+                } else {
+                    Outcome::ok(&node_config_json(&w))
+                }
             }
             ("stratum-instance", [_, "tenant", "config", "--images"]) => {
                 Outcome::ok("stratum-runner:0.1.0-alpha.25\n")
@@ -623,8 +631,16 @@ fn node_config_json(w: &World) -> String {
     if !honoured {
         gate_networks["proxy-gate"] = serde_json::Value::Null;
     }
+    // The alias on the network that carries the published port; the
+    // federation overlay moves it to `federation` (and a leak puts it on
+    // node-pod too, as a local override that gets the merge wrong would).
+    let alias = serde_json::json!({"aliases": ["node-admin-listener"]});
+    let mut node_networks = serde_json::json!({"node-pod": null, "node-edge": alias});
+    if w.overlay_leaks.iter().any(|l| l == "admin-alias-pod") {
+        node_networks["node-pod"] = alias;
+    }
     let mut services = serde_json::json!({
-        "node": {"command": command, "volumes": volumes, "environment": environment},
+        "node": {"command": command, "volumes": volumes, "environment": environment, "networks": node_networks},
         "gate": {"command": gate_command, "networks": gate_networks},
         "signer": {},
         "pod": {},

@@ -395,6 +395,38 @@ reset
 run_wrapper nosuch node ps
 expect_rc "an unknown instance is refused" 2 && expect_err_has "an unknown instance is refused" "no instance file" && pass "an unknown instance is refused"
 
+# Issue 123: a resolved node that does not bind through the alias on one
+# network is warned about on the starting path, and still started.
+admin_config() { # LISTEN-ITEMS NETWORKS-YAML
+    {
+        printf 'name: stratum-forum\nservices:\n  node:\n    command:\n%b    networks:\n%b' "$1" "$2"
+        printf '    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 7460\n        published: "7470"\n        protocol: tcp\n'
+        printf 'networks:\n  node-edge:\n    name: stratum-forum_node-edge\n'
+    } >"$STRATUM_TEST_CONFIG"
+}
+good_cmd='      - serve\n      - --listen\n      - node-admin-listener:7460\n'
+good_nets='      node-edge:\n        aliases:\n          - node-admin-listener\n      node-pod: null\n'
+two_nets='      node-edge:\n        aliases:\n          - node-admin-listener\n      federation:\n        aliases:\n          - node-admin-listener\n'
+for case in \
+    "ok|$good_cmd|$good_nets|" \
+    "all|      - serve\n      - --listen\n      - 0.0.0.0:7460\n|$good_nets|--listen is 0.0.0.0:7460" \
+    "joined|      - --listen=0.0.0.0:7460\n|$good_nets|--listen is 0.0.0.0:7460" \
+    "port|      - --listen\n      - node-admin-listener:9999\n|$good_nets|--listen is node-admin-listener:9999" \
+    "none|      - serve\n|$good_nets|--listen is absent" \
+    "two|$good_cmd|$two_nets|on 2 networks" \
+    "missing|$good_cmd|      node-edge: null\n|on 0 networks" \
+    "pod|$good_cmd|      node-pod:\n        aliases:\n          - node-admin-listener\n|on node-pod"; do
+    IFS="|" read -r label cmd nets want <<<"$case"
+    reset; admin_config "$cmd" "$nets"
+    run_wrapper forum node up -d
+    name="I123 wrapper: node listener case '$label'"
+    if [[ -z $want ]]; then
+        if expect_rc "$name" 0 && [[ $ERR != *WARNING* ]] && log_has " up -d"; then pass "$name is silent"; else fail "$name is silent" "stderr: $ERR"; fi
+    else
+        if expect_rc "$name" 0 && expect_err_has "$name" "$want" && log_has " up -d"; then pass "$name warns and still starts"; fi
+    fi
+done
+
 # FT54, the wrapper's side: a resolved configuration off loopback starts nothing.
 for case in 0.0.0.0 '' '"::"'; do
     reset; config_with_host_ip "$case"
@@ -896,20 +928,33 @@ if [[ ${STRATUM_INSTANCE_TEST_COMPOSE:-0} == 1 ]]; then
             /^  [A-Za-z0-9_-]+:$/ { svc = $1; innet = 0 }
             svc == "node:" && /^    networks:$/ { innet = 1; next }
             svc == "node:" && innet && /^    [A-Za-z]/ { innet = 0 }
-            svc == "node:" && innet && /^      [A-Za-z0-9_-]+:/ { net = $1 }
+            svc == "node:" && innet && /^      [A-Za-z0-9_-]+:/ { net = $1; sub(/:$/, "", net) }
             svc == "node:" && innet && /- node-admin-listener$/ { print net }
         ' "$1" | paste -sd ' ' -
     }
+    # The value after --listen in the merged node command, not a match
+    # anywhere in the file.
+    node_listen() {
+        awk '
+            /^  [^ ]/ { svc = $1; sect = ""; next }
+            svc == "node:" && /^    [^ ]/ { sect = $1; next }
+            svc == "node:" && sect == "command:" && /^      - / {
+                v = substr($0, 9); gsub(/["\047]/, "", v)
+                if (want) { print v; want = 0 } else if (v == "--listen") want = 1
+            }
+        ' "$1" | paste -sd ' ' -
+    }
     admin=(docker compose -p stratum-forum -f "$DEPLOY/compose.yml")
-    for case in "base::node-edge:" "pods-only:compose.pods-only.yml:node-edge:" "federation:compose.federation.yml:federation:"; do
-        IFS=: read -r label overlay want _ <<<"$case"
+    for case in "base::node-edge" "pods-only:compose.pods-only.yml:node-edge" "federation:compose.federation.yml:federation" "federation+egress:compose.federation.yml,compose.egress.yml:federation"; do
+        IFS=: read -r label overlays want <<<"$case"
         files=("${admin[@]}")
-        [[ -n $overlay ]] && files+=(-f "$DEPLOY/$overlay")
+        IFS=, read -ra ov <<<"$overlays"
+        for o in "${ov[@]}"; do [[ -z $o ]] || files+=(-f "$DEPLOY/$o"); done
         if "${files[@]}" --env-file "$INST/forum.env" config >"$T/c.out" 2>"$T/c.err" &&
-            [[ $(alias_networks "$T/c.out") == "$want:" ]] &&
-            grep -q -- '- node-admin-listener:7460$' "$T/c.out" && ! grep -q -- '- 0.0.0.0:7460$' "$T/c.out"; then
-            pass "I123 $label: the administrator listener is bound through an alias on $want only"
-        else fail "I123 $label: the administrator listener is bound through an alias on $want only" "$(cat "$T/c.err"; alias_networks "$T/c.out"; grep -n -- '7460$' "$T/c.out")"; fi
+            [[ $(alias_networks "$T/c.out") == "$want" ]] &&
+            [[ $(node_listen "$T/c.out") == "node-admin-listener:7460" ]]; then
+            pass "I123 $label: --listen is node-admin-listener:7460 and the alias is on $want only"
+        else fail "I123 $label: --listen is node-admin-listener:7460 and the alias is on $want only" "$(cat "$T/c.err"; echo "listen: $(node_listen "$T/c.out")"; echo "alias on: $(alias_networks "$T/c.out")")"; fi
     done
     unset STRATUM_FEDERATION_CA_FILE STRATUM_EGRESS_BRIDGE
 else

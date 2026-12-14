@@ -233,6 +233,68 @@ fn gd20_another_overlay_that_puts_the_work_plane_back_stops_the_build() {
     }
 }
 
+/// The federation overlay uses the same `!override` tag as pods-only, so the
+/// full profile with it needs the same Compose floor; without it, the version
+/// is not read at all.
+#[test]
+fn gd20_the_federation_overlay_needs_the_compose_floor_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    let release = tmp.path().join("release");
+    let text = format!(
+        "{}STRATUM_NODE_OVERRIDES=compose.federation.yml\n",
+        stratum_deploy::testing::instance_text_in(
+            &tmp.path().join("state").to_string_lossy(),
+            &release.to_string_lossy(),
+        )
+    );
+    h.with(|w| {
+        w.texts
+            .insert("/etc/stratum/instances/forum.env".into(), text);
+        w.compose = Some("2.20.0".into());
+    });
+    with_release_files(&h, tmp.path());
+    let run = run_agreeing(&h, tmp.path(), &options());
+    let err = run.result.unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{}", run.out);
+    let text = format!("{err}\n{}", run.out);
+    for want in ["compose.federation.yml", "2.24.4", "undefined"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(
+        !wrapper_calls(&h).iter().any(|c| c.contains("node build")),
+        "nothing built"
+    );
+    // A node that does not layer it is not asked.
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| w.compose = Some("2.20.0".into()));
+    let run = run_agreeing(&h, tmp.path(), &options());
+    assert!(
+        !wrapper_calls(&h).iter().any(|c| c.contains("node version")),
+        "{}",
+        run.out
+    );
+}
+
+/// An alias on node-pod, or a configuration that cannot be read, is said on
+/// the screen too, and neither stops the build.
+#[test]
+fn gd20_an_alias_on_the_pod_network_and_an_unreadable_configuration_are_said() {
+    for (leak, want) in [
+        ("admin-alias-pod", "alias is on 2 networks"),
+        ("config-unreadable", "could not be checked"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = host(tmp.path());
+        h.with(|w| w.overlay_leaks = vec![leak.into()]);
+        let run = run_agreeing(&h, tmp.path(), &options());
+        run.result
+            .unwrap_or_else(|e| panic!("{leak} must not stop the run: {e}\n{}", run.out));
+        assert!(run.out.contains(want), "{leak}: {}", run.out);
+    }
+}
+
 /// Issue 123: an override that copies the node's command and keeps
 /// `--listen 0.0.0.0:7460` is warned about on the screen, and does not stop
 /// the build; the release's own `--listen` says nothing.

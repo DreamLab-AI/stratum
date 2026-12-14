@@ -1100,8 +1100,8 @@ fn check(compose: &str, dockerfile: &str) -> Vec<String> {
     }
     if let Some(node) = project.services.get("node") {
         let value = flag_value(node, "--listen");
-        let host = value.and_then(|v| v.rsplit_once(':')).map(|(host, _)| host);
-        if host != Some("node-admin-listener") {
+        // The whole value: the port is the one the published port maps to.
+        if value != Some("node-admin-listener:7460") {
             problems.push(format!(
                 "node: --listen {value:?} is not bound through its node-edge alias"
             ));
@@ -2071,6 +2071,17 @@ fn e3b_33_check_refuses_admin_listener_on_every_interface() {
         &problems,
         "node: --listen Some(\"0.0.0.0:7460\") is not bound through its node-edge alias",
     );
+}
+
+/// Issue 123: the right alias on the wrong port is refused too (the
+/// published port maps to 7460).
+#[test]
+fn e3b_33_check_refuses_admin_listener_on_another_port() {
+    let problems = violations_after(
+        "      - node-admin-listener:7460\n",
+        "      - node-admin-listener:9999\n",
+    );
+    assert_refused(&problems, "is not bound through its node-edge alias");
 }
 
 /// Issue 123: the administrator listener's alias also on node-pod (where

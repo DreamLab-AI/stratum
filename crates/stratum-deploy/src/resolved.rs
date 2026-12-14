@@ -177,25 +177,79 @@ fn listen_value(service: &Service) -> Option<&str> {
         })
 }
 
-/// Warns when the node's administrator listener is bound on an unspecified
-/// address (`0.0.0.0`, `[::]`), which is every network the node joins and
-/// so the pod server's network too (issue 123). The release files bind the
-/// `node-admin-listener` alias; an unspecified address comes from a local
-/// override that carries its own copy of the node's `command`.
+/// The alias the release files bind the node's administrator listener to.
+const ADMIN_ALIAS: &str = "node-admin-listener";
+
+/// Checks that the node's administrator listener is bound through
+/// `node-admin-listener` and that exactly one network of the node carries that
+/// alias, and that network is not `node-pod` (issue 123). It is an
+/// allowlist: anything else is a problem, so an override that copies the
+/// node's `command` with `--listen 0.0.0.0:7460`, one that drops `--listen`
+/// (the image default is `0.0.0.0:7460`), a different port, an alias on
+/// `node-pod` or on two networks all say so, whichever way Docker resolves a
+/// name on several networks.
 ///
-/// It is a warning, never a refusal: the controller still starts on such an
-/// address with `--bind-private-network`. Returns `None` when there is
-/// nothing to say, including output that is not a configuration.
-#[must_use]
-pub fn admin_listen_warning(json: &str) -> Option<String> {
-    let config: Config = serde_json::from_str(json).ok()?;
-    let listen = listen_value(config.services.get("node")?)?;
-    let host = listen.rsplit_once(':').map_or(listen, |(host, _)| host);
-    matches!(host, "0.0.0.0" | "[::]" | "::").then(|| {
-        format!(
-            "the node's --listen is {listen}, which binds every network of the node, including the one the pod server is on; the release files bind node-admin-listener:7460 instead. A local override carries its own copy of the node command: change it to --listen node-admin-listener:7460 (and keep the node-admin-listener alias on the network that carries the published port)"
-        )
-    })
+/// The result is warnings, never a refusal: the controller still starts on
+/// such a listener with `--bind-private-network`.
+///
+/// # Errors
+/// The text is not a Compose configuration, or it has no `node` service: a
+/// check that could not be made, which the caller reports instead of
+/// skipping.
+pub fn admin_listen_problems(json: &str) -> Result<Vec<String>, String> {
+    let config: Config =
+        serde_json::from_str(json).map_err(|e| format!("not a Compose configuration ({e})"))?;
+    let node = config
+        .services
+        .get("node")
+        .ok_or_else(|| "the configuration has no node service".to_owned())?;
+    let want = format!("{ADMIN_ALIAS}:7460");
+    let mut problems = Vec::new();
+    match listen_value(node) {
+        None => problems.push(
+            "the node has no --listen, so it binds the image default, 0.0.0.0:7460 (every network of the node)"
+                .to_owned(),
+        ),
+        Some(listen) if listen == want => {}
+        Some(listen) => problems.push(match listen.parse::<std::net::SocketAddr>() {
+            Ok(addr) if addr.ip().is_unspecified() => format!(
+                "the node's --listen is {listen}, which binds every network of the node, including the one the pod server is on"
+            ),
+            _ => format!("the node's --listen is {listen}, not {want}"),
+        }),
+    }
+    let carriers: Vec<&str> = node
+        .networks
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .map(|nets| {
+            nets.iter()
+                .filter(|(_, net)| {
+                    net.get("aliases")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(ADMIN_ALIAS)))
+                })
+                .map(|(name, _)| name.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    match carriers.as_slice() {
+        ["node-pod"] => problems.push(format!(
+            "the {ADMIN_ALIAS} alias is on node-pod, the network the pod server is on"
+        )),
+        [_] => {}
+        many => problems.push(format!(
+            "the {ADMIN_ALIAS} alias is on {} networks of the node ({}), not exactly one",
+            many.len(),
+            many.join(", ")
+        )),
+    }
+    if !problems.is_empty() {
+        problems.push(format!(
+            "the release files bind {want} with the alias on the one network that carries the published port; a local override that copies the node command must keep that, and its networks must keep the alias"
+        ));
+    }
+    Ok(problems)
 }
 
 #[cfg(test)]
@@ -312,34 +366,101 @@ mod tests {
         assert_eq!(found(json).len(), 2);
     }
 
+    fn node_json(command: &str, networks: &str) -> String {
+        format!(r#"{{"services":{{"node":{{"command":{command},"networks":{networks}}}}}}}"#)
+    }
+
+    const GOOD_COMMAND: &str =
+        r#"["serve","--listen","node-admin-listener:7460","--bind-private-network"]"#;
+    const GOOD_NETWORKS: &str =
+        r#"{"node-edge":{"aliases":["node-admin-listener"]},"node-pod":null}"#;
+
+    fn problems(command: &str, networks: &str) -> Vec<String> {
+        admin_listen_problems(&node_json(command, networks)).expect("a configuration")
+    }
+
     #[test]
-    fn a_node_listener_on_every_network_is_warned_about() {
-        let node = |listen: &str| {
-            format!(
-                r#"{{"services":{{"node":{{"command":["serve","--listen","{listen}","--bind-private-network"]}}}}}}"#
-            )
-        };
-        for bad in ["0.0.0.0:7460", "[::]:7460"] {
-            let warning = admin_listen_warning(&node(bad)).unwrap_or_else(|| panic!("{bad}"));
-            assert!(warning.contains(bad), "{warning}");
-            assert!(warning.contains("node-admin-listener"), "{warning}");
-        }
-        for fine in [
-            "node-admin-listener:7460",
-            "127.0.0.1:7460",
-            "192.0.2.5:7460",
+    fn the_release_files_listener_is_not_warned_about() {
+        assert_eq!(problems(GOOD_COMMAND, GOOD_NETWORKS), Vec::<String>::new());
+        let joined = r#"["serve","--listen=node-admin-listener:7460"]"#;
+        assert_eq!(problems(joined, GOOD_NETWORKS), Vec::<String>::new());
+        // The federation overlay: the alias is on federation, not node-edge.
+        let federation = r#"{"node-edge":null,"node-pod":null,"federation":{"aliases":["node-admin-listener"]}}"#;
+        assert_eq!(problems(GOOD_COMMAND, federation), Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_way_to_bind_other_than_the_alias_is_warned_about() {
+        for (what, command, want) in [
+            (
+                "0.0.0.0",
+                r#"["serve","--listen","0.0.0.0:7460"]"#,
+                "every network",
+            ),
+            (
+                "[::]",
+                r#"["serve","--listen","[::]:7460"]"#,
+                "every network",
+            ),
+            (
+                "long IPv6",
+                r#"["serve","--listen=[0:0:0:0:0:0:0:0]:7460"]"#,
+                "every network",
+            ),
+            (
+                "other port",
+                r#"["serve","--listen","node-admin-listener:9999"]"#,
+                "not node-admin-listener:7460",
+            ),
+            (
+                "a pod address",
+                r#"["serve","--listen","192.0.2.9:7460"]"#,
+                "not node-admin-listener:7460",
+            ),
+            (
+                "no --listen",
+                r#"["serve","--bind-private-network"]"#,
+                "image default",
+            ),
         ] {
-            assert_eq!(admin_listen_warning(&node(fine)), None, "{fine}");
+            let found = problems(command, GOOD_NETWORKS);
+            assert!(found.iter().any(|p| p.contains(want)), "{what}: {found:?}");
+            assert!(
+                found.last().expect("remedy").contains("keep that"),
+                "{what}"
+            );
         }
-        // The joined form is read too; no --listen, no node and bad JSON say nothing.
-        let joined = r#"{"services":{"node":{"command":["serve","--listen=0.0.0.0:7460"]}}}"#;
-        assert!(admin_listen_warning(joined).is_some());
-        assert_eq!(
-            admin_listen_warning(r#"{"services":{"node":{"command":["serve"]}}}"#),
-            None
-        );
-        assert_eq!(admin_listen_warning(r#"{"services":{}}"#), None);
-        assert_eq!(admin_listen_warning("not json"), None);
+    }
+
+    #[test]
+    fn the_alias_must_be_on_exactly_one_network_and_not_node_pod() {
+        for (what, networks, want) in [
+            (
+                "two",
+                r#"{"node-edge":{"aliases":["node-admin-listener"]},"federation":{"aliases":["node-admin-listener"]}}"#,
+                "2 networks",
+            ),
+            (
+                "none",
+                r#"{"node-edge":null,"node-pod":null}"#,
+                "0 networks",
+            ),
+            ("a list", r#"["node-edge","node-pod"]"#, "0 networks"),
+            (
+                "node-pod",
+                r#"{"node-pod":{"aliases":["node-admin-listener"]},"node-edge":null}"#,
+                "alias is on node-pod",
+            ),
+        ] {
+            let found = problems(GOOD_COMMAND, networks);
+            assert!(found.iter().any(|p| p.contains(want)), "{what}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_check_that_cannot_be_made_is_an_error_not_silence() {
+        assert!(admin_listen_problems("not json").is_err());
+        assert!(admin_listen_problems(r#"{"services":{}}"#).is_err());
     }
 
     #[test]

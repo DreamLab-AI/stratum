@@ -198,7 +198,8 @@ fn the_federation_overlay_command_is_the_base_command_plus_the_ca_flag() {
 /// network, so the administrator alias is on it and on no other network:
 /// Compose merges `networks` by key, so the overlay replaces the mapping
 /// (`!override`) rather than add to the base file's, which carries the alias
-/// on node-edge. Two addresses for one name would be refused at start.
+/// on node-edge. Exactly one network must carry the alias, whichever way
+/// Docker answers a name that is on several.
 #[test]
 fn the_federation_overlay_moves_the_admin_alias_to_the_federation_network() {
     let text = deploy_file("compose.federation.yml");
