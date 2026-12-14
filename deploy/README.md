@@ -86,6 +86,23 @@ The workspace builds and passes its test suite in CI on a native arm64 Linux run
 - Every binary is built with `cargo-auditable` (version pinned, archive checked against `deploy/cargo-auditable.sha256`). The build fails if any binary lacks the embedded dependency list. `cargo audit bin <binary>` reads it.
 - `/readyz` reports `build`: the workspace version and the SHA-256 of `deploy/Cargo.lock`. Compare it with `sha256sum deploy/Cargo.lock`.
 
+### Pods-only profile
+
+A node that runs only pods: `node`, `signer`, `gate` and `pod`, with no jobs, applications, sessions or workspaces. It needs no tenant daemon, no tenant account, no bridge directories and no `proxy`. It is `deploy/compose.yml` with the overlay `deploy/compose.pods-only.yml` layered on it:
+
+```sh
+# in the instance file (deploy/examples/instance.env.example)
+STRATUM_NODE_OVERRIDES=compose.pods-only.yml
+```
+
+What the overlay removes: from `node`, the `--runner-socket` and `--proxy-socket-dir` flags, the runner bridge bind (`/run/runner`) and the `proxy-run` volume; from `gate`, the proxy listener and the `proxy-gate` network; and the `proxy` service itself, which it puts behind a profile that nothing starts. It adds nothing: no port, network, volume or service. It replaces lists with the `!override` tag, which needs Docker Compose 2.24.4 or later; an older plugin would merge the lists and leave the work plane in. The overlay is the whole profile: do not layer `compose.egress.yml` (it sets `STRATUM_EGRESS_SOCKET_DIR`, which the node refuses without the work flags, and adds a service with a way out) or `compose.federation.yml` (it replaces the node's whole `command`, so the work flags come back or the federation flag is lost, depending on the order) on it. The guided flow refuses both, and it reads the resolved configuration as the node account before building, refusing any piece of the work plane that another overlay or an old Compose leaves in.
+
+Why the node needs nothing else: `stratumd` started without the two work flags runs without a work plane. `readiness_work::respond` answers `/readyz` exactly as before, with no `runner` or `proxy` member, so the missing runner cannot degrade it (read in `crates/stratum-controller`, with the Step 2 readiness tests, which start a node without the flags; this combination was **not run on a host**). The gate's proxy listener is optional.
+
+What it does not change, and the instance file still needs: `stratum-instance` requires `STRATUM_TENANT_USER`, `STRATUM_TENANT_PROJECT`, `STRATUM_RUNNER_BRIDGE` and `STRATUM_LEASE_BRIDGE` in every instance file, and `compose.yml` still reads the two bridge variables, so a pods-only file keeps those lines as placeholders that nothing creates or mounts. A host prepared with `stratum-host.sh prepare` for a pods-only node gets a tenant account and bridges it does not use, because the script has no node-only mode: the guided flow therefore skips host preparation for this profile. Do not name the overlay on a node that runs jobs.
+
+A work command on a pods-only node gets the node's existing refusal; the client does not yet add a line saying the node runs the pods-only profile.
+
 ### The slim harness image (`Dockerfile.workspace.harnesses`)
 
 This image carries the four coding harnesses, the two monitoring TUIs, `stratum-ws-bridge` and, if given, `stratum-sessions`. (The workhorse image, below, is built differently.) It is built from a staged context, not from the repository root. The harness binaries come from the build host's `PATH`: they are not fetched by version and checksum (that is planned for a later release), so the build host is part of what you trust.

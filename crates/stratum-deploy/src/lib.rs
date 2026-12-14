@@ -15,9 +15,11 @@
 pub mod error;
 pub mod exec;
 pub mod facts;
+pub mod images;
 pub mod instance;
 pub mod names;
 pub mod preflight;
+pub mod resolved;
 pub mod runner;
 pub mod sanitize;
 pub mod stages;

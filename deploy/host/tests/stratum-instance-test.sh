@@ -842,6 +842,49 @@ if [[ ${STRATUM_INSTANCE_TEST_COMPOSE:-0} == 1 ]]; then
     if expect_rc "FT54 an override publishing on every address is refused (real Compose)" 1 && ! log_has " up -d"; then
         pass "FT54 an override publishing on every address is refused (real Compose)"
     fi
+    # The pods-only overlay (GD20), resolved by the real Compose, which also
+    # proves the installed version understands its `!override` tags: the
+    # project has node, signer, gate and pod and nothing of the work plane.
+    reset
+    pods=(docker compose -p stratum-forum -f "$DEPLOY/compose.yml" -f "$DEPLOY/compose.pods-only.yml" --env-file "$INST/forum.env")
+    if "${pods[@]}" config --services >"$T/c.out" 2>"$T/c.err" && [[ $(sort "$T/c.out" | paste -sd ' ' -) == "gate node pod signer" ]]; then
+        pass "GD20 the pods-only overlay leaves node, signer, gate and pod and no proxy"
+    else fail "GD20 the pods-only overlay leaves node, signer, gate and pod and no proxy" "$(cat "$T/c.out" "$T/c.err")"; fi
+    if "${pods[@]}" config >"$T/c.out" 2>"$T/c.err" &&
+        ! grep -qE -- '--runner-socket|--proxy-socket-dir|--proxy-listen|/run/runner|/run/proxy|gate-proxy-listener' "$T/c.out"; then
+        pass "GD20 the resolved pods-only project has no work flag, work mount or proxy network"
+    else fail "GD20 the resolved pods-only project has no work flag, work mount or proxy network" "$(cat "$T/c.err"; grep -nE -- '--runner-socket|--proxy-socket-dir|--proxy-listen|/run/runner|/run/proxy|gate-proxy-listener' "$T/c.out")"; fi
+    # The resolved configuration as JSON, which the guided flow parses (S5):
+    # the format is accepted, and the work plane's pieces are where it looks.
+    if "${pods[@]}" config --format json >"$T/c.json" 2>"$T/c.err" && grep -q '"services"' "$T/c.json" &&
+        ! grep -qE -- '"--runner-socket"|"--proxy-socket-dir"|"--proxy-listen"|STRATUM_EGRESS_SOCKET_DIR' "$T/c.json"; then
+        pass "GD20 config --format json resolves the pods-only project without the work plane"
+    else fail "GD20 config --format json resolves the pods-only project without the work plane" "$(cat "$T/c.err")"; fi
+    # The argv the flow's version read expands to (S5 runs it as the node
+    # account): Compose answers `version --short` with the project flags first,
+    # and the answer reads the overlay's tags.
+    if "${pods[@]}" version --short >"$T/c.out" 2>"$T/c.err" && ver=$(tr -d 'v\n' <"$T/c.out") &&
+        [[ $ver =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]] &&
+        (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && (BASH_REMATCH[2] > 24 || (BASH_REMATCH[2] == 24 && BASH_REMATCH[3] >= 4))) )); then
+        pass "GD20 docker compose version --short answers with the project flags first (2.24.4 or later)"
+    else fail "GD20 docker compose version --short answers with the project flags first (2.24.4 or later)" "$(cat "$T/c.out" "$T/c.err")"; fi
+    # Why preflight refuses these two overlays with pods-only: what the real
+    # Compose resolves for each order, which S5's check would also catch.
+    export STRATUM_FEDERATION_CA_FILE=/etc/ssl/stratum-test-ca.pem STRATUM_EGRESS_BRIDGE=/srv/bridge/stratum-forum/egress
+    both=(docker compose -p stratum-forum -f "$DEPLOY/compose.yml")
+    if "${both[@]}" -f "$DEPLOY/compose.pods-only.yml" -f "$DEPLOY/compose.federation.yml" --env-file "$INST/forum.env" config --format json >"$T/c.json" 2>"$T/c.err" &&
+        grep -q '"--runner-socket"' "$T/c.json"; then
+        pass "GD20 federation after pods-only brings the work flags back (refused with pods-only)"
+    else fail "GD20 federation after pods-only brings the work flags back (refused with pods-only)" "$(cat "$T/c.err")"; fi
+    if "${both[@]}" -f "$DEPLOY/compose.federation.yml" -f "$DEPLOY/compose.pods-only.yml" --env-file "$INST/forum.env" config --format json >"$T/c.json" 2>"$T/c.err" &&
+        ! grep -q -- '--federation-ca-file' "$T/c.json"; then
+        pass "GD20 federation before pods-only loses the federation flag (refused with pods-only)"
+    else fail "GD20 federation before pods-only loses the federation flag (refused with pods-only)" "$(cat "$T/c.err")"; fi
+    if "${both[@]}" -f "$DEPLOY/compose.pods-only.yml" -f "$DEPLOY/compose.egress.yml" --env-file "$INST/forum.env" config --format json >"$T/c.json" 2>"$T/c.err" &&
+        grep -q 'STRATUM_EGRESS_SOCKET_DIR' "$T/c.json" && grep -q '"egress-jobs"' "$T/c.json"; then
+        pass "GD20 egress with pods-only sets the egress directory and adds the egress service (refused with pods-only)"
+    else fail "GD20 egress with pods-only sets the egress directory and adds the egress service (refused with pods-only)" "$(cat "$T/c.err")"; fi
+    unset STRATUM_FEDERATION_CA_FILE STRATUM_EGRESS_BRIDGE
 else
     printf 'skip  FT47 docker compose config (set STRATUM_INSTANCE_TEST_COMPOSE=1)\n'
 fi

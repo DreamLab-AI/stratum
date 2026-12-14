@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 
 use crate::facts::{Account, Facts};
 
-/// Which parts of a node the host will run. Only the minimums differ in this
-/// slice; the pods-only compose overlay is a later slice.
+/// Which parts of a node the host will run. The pods-only profile also
+/// changes what the flow does: it names the Compose overlay
+/// [`PODS_ONLY_OVERLAY`] in the instance file, skips host preparation (which
+/// makes the tenant account, its daemon and the bridges) and builds four
+/// images, not five plus the runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Profile {
@@ -23,10 +26,39 @@ pub enum Profile {
 pub enum ImageSource {
     /// Built on the host from the checksummed sources (the default).
     Build,
-    /// Pulled by digest. Needs the open decision D1 and is not built.
+    /// Pulled by digest. No images are published (decision D1), so this is
+    /// refused before anything is fetched.
     Pull,
-    /// Loaded from archives. Not built.
+    /// Loaded from archives. The archives' digests are checked; loading them
+    /// into the node account's daemon needs a script entry that does not exist.
     Archive,
+}
+
+/// The pods-only Compose overlay, as the instance file names it in
+/// `STRATUM_NODE_OVERRIDES` (relative to the release's `deploy/` directory).
+pub const PODS_ONLY_OVERLAY: &str = "compose.pods-only.yml";
+/// The overlays that cannot be layered with the pods-only one, as the
+/// instance file names them, each with the reason.
+pub const PODS_ONLY_CONFLICTS: [(&str, &str); 2] = [
+    (
+        "compose.egress.yml",
+        "it sets STRATUM_EGRESS_SOCKET_DIR on the node, which the controller refuses without the two work flags, and it adds the egress service on a network with a way out",
+    ),
+    (
+        "compose.federation.yml",
+        "it replaces the node's whole command, so after the pods-only overlay the work flags come back and the node cannot start, and before it the federation flag is dropped without a word; the two have not been made to compose, so federation is not supported with pods-only yet",
+    ),
+];
+
+/// Whether `overrides` (the entries of `STRATUM_NODE_OVERRIDES`) names `file`
+/// of the release's `deploy/` directory: by its bare name, or by its exact
+/// absolute path in `release_dir`. One rule, for the flow and for the fake host.
+#[must_use]
+pub fn names_overlay(overrides: &[String], release_dir: &Path, file: &str) -> bool {
+    let absolute = release_dir.join("deploy").join(file);
+    overrides
+        .iter()
+        .any(|o| o == file || Path::new(o) == absolute)
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -66,6 +98,10 @@ pub struct Input<'a> {
     pub node_port: u16,
     /// The instance's loopback gate port.
     pub gate_port: u16,
+    /// The unpacked release, whose `deploy/` directory holds the overlay.
+    pub release_dir: &'a Path,
+    /// The instance file's `STRATUM_NODE_OVERRIDES`, split on `:`.
+    pub node_overrides: &'a [String],
     /// The state directory, whose file system must have room.
     pub state_dir: &'a Path,
     /// The node daemon account's name.
@@ -153,24 +189,37 @@ pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
         _ => None,
     };
     if let Some(machine) = machine {
-        artifact_findings(
-            facts,
-            "extras",
-            input.extras,
-            machine,
-            OnMissing::from(input.extras_download),
-            &mut out,
-        );
-        artifact_findings(
-            facts,
-            "slirp",
-            input.slirp,
-            machine,
-            OnMissing::from(input.slirp_download),
-            &mut out,
-        );
+        // G2c will bring this back for the pods-only profile: the node
+        // account's own daemon (S3) is installed from the same two inputs.
+        // Nothing in the pods-only profile uses the extras archive or
+        // `slirp4netns` until the node account's own daemon has a stage (S3),
+        // so a pods-only run does not demand them. When they are given, they
+        // are still checked.
+        let wanted =
+            |given: bool, download: bool| input.profile == Profile::Full || given || download;
+        if wanted(input.extras.is_some(), input.extras_download) {
+            artifact_findings(
+                facts,
+                "extras",
+                input.extras,
+                machine,
+                OnMissing::from(input.extras_download),
+                &mut out,
+            );
+        }
+        if wanted(input.slirp.is_some(), input.slirp_download) {
+            artifact_findings(
+                facts,
+                "slirp",
+                input.slirp,
+                machine,
+                OnMissing::from(input.slirp_download),
+                &mut out,
+            );
+        }
     }
     network(facts, input, &mut out);
+    profile_files(facts, input, &mut out);
     if !facts.clock_synchronised() {
         out.push(fail(
             "clock",
@@ -179,7 +228,9 @@ pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
             &["timedatectl set-ntp true", "timedatectl show -p NTPSynchronized"],
         ));
     }
-    tenant_home(facts, input, &mut out);
+    if input.profile == Profile::Full {
+        tenant_home(facts, input, &mut out);
+    }
     out.extend(account_failures(facts, input.node_user));
     out.extend(account_warnings(facts, input.node_user));
     out.sort_by_key(|f| f.severity == Severity::Warn);
@@ -254,6 +305,19 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
     };
     let mem = facts.mem_total_bytes();
     if mem.is_none_or(|m| m < min_mem) {
+        // GD24: below the full profile's minimum, the finding says which
+        // profile would fit and, honestly, that the flow cannot deploy it yet.
+        let pods_fits = input.profile == Profile::Full && mem.is_some_and(|m| m >= PODS_MIN_MEMORY);
+        let remedy: &[&str] = if pods_fits {
+            &[
+                "the pods-only profile (node, signer, gate and pod, with no jobs, applications, sessions or workspaces) would fit this host's memory, but this flow cannot deploy it here yet: the only image source it can run is a build, which needs 4 GiB, and a smaller path (the small-host slice) is not built",
+                "use a host with more memory",
+            ]
+        } else if input.profile == Profile::Full {
+            &["no profile fits this host: use a larger host"]
+        } else {
+            &["use a larger host"]
+        };
         out.push(fail(
             "memory",
             format!(
@@ -262,10 +326,7 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
                 gib(min_mem)
             ),
             "the daemons, the node's services and a job's memory ceiling must fit",
-            &[
-                "use a larger host",
-                "or choose the pods-only profile (--profile pods-only), which needs less",
-            ],
+            remedy,
         ));
     }
     if input.images == ImageSource::Build && mem.is_none_or(|m| m < BUILD_MIN_MEMORY) {
@@ -278,8 +339,8 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
             ),
             "the Rust build's link step exceeds a small host's memory",
             &[
-                "use a host with more memory, or build the images elsewhere",
-                "the pods-only profile with pulled images (--images pull) would suit a small host, but pulled images are not built yet (decision D1) and the pods-only profile has no stages in this release",
+                "use a host with more memory, or build the images on another machine",
+                "no images are published (decision D1), so --images pull is refused, and loading image archives into the node account's daemon needs a script entry that does not exist yet: a small host cannot be deployed by this flow today",
             ],
         ));
     }
@@ -295,6 +356,55 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
             "images, pod data, backups and workspace slots are kept on this disk",
             &["add disk or free space", "df -h"],
         ));
+    }
+}
+
+/// The profile and the instance file must agree, the pods-only overlay must
+/// be readable, and no overlay known to conflict with it may be named. The
+/// flow never edits the instance file: it says which line to change. That
+/// Compose understood the overlay is not decided here but in S5, from the
+/// resolved configuration, as the node account.
+fn profile_files(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
+    let overlay_path = input.release_dir.join("deploy").join(PODS_ONLY_OVERLAY);
+    let names_pods_only = names_overlay(input.node_overrides, input.release_dir, PODS_ONLY_OVERLAY);
+    match (input.profile, names_pods_only) {
+        (Profile::PodsOnly, false) => out.push(fail(
+            "overlay-missing",
+            format!("the profile is pods-only but STRATUM_NODE_OVERRIDES does not name {PODS_ONLY_OVERLAY}"),
+            "without the overlay the node project starts the proxy and the node expects a runner and a bridge directory that a pods-only host does not have",
+            &["set this line in the instance file: STRATUM_NODE_OVERRIDES=compose.pods-only.yml (colon-separate it from any other overlay)", "stratum-instance check"],
+        )),
+        (Profile::Full, true) => out.push(fail(
+            "overlay-unexpected",
+            format!("the profile is full but STRATUM_NODE_OVERRIDES names {PODS_ONLY_OVERLAY}"),
+            "the pods-only overlay removes the work plane, so a full node started with it would have no proxy and no runner",
+            &["remove compose.pods-only.yml from STRATUM_NODE_OVERRIDES, or run with --profile pods-only", "stratum-instance check"],
+        )),
+        _ => {}
+    }
+    if input.profile != Profile::PodsOnly {
+        return;
+    }
+    if let Err(err) = facts.read_trusted(&overlay_path) {
+        out.push(fail(
+            "overlay-unreadable",
+            format!("{} cannot be read as a file root can trust: {err}", overlay_path.display()),
+            "root reads the overlay's text before the node project is built from it, so it must be a regular file owned by root that no one else can write",
+            &["use a release that ships deploy/compose.pods-only.yml, owned by root and closed to group and others"],
+        ));
+    }
+    for (file, why) in PODS_ONLY_CONFLICTS {
+        if names_overlay(input.node_overrides, input.release_dir, file) {
+            out.push(fail(
+                "overlay-conflict",
+                format!("the profile is pods-only and STRATUM_NODE_OVERRIDES names {file}"),
+                why,
+                &[
+                    &format!("remove {file} from STRATUM_NODE_OVERRIDES, or run the full profile"),
+                    "stratum-instance check",
+                ],
+            ));
+        }
     }
 }
 

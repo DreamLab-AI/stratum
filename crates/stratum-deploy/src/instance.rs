@@ -31,6 +31,10 @@ pub struct Instance {
     /// The home `prepare` gives the tenant account when it creates it
     /// (`STRATUM_TENANT_HOME`); `None` when the file does not set it.
     pub tenant_home: Option<PathBuf>,
+    /// The extra node-project Compose files (`STRATUM_NODE_OVERRIDES`,
+    /// colon-separated in the file), in order; empty when the key is absent
+    /// or empty. The pods-only profile is one of them.
+    pub node_overrides: Vec<String>,
 }
 
 /// Refuses a key set twice, as `stratum-instance` does: which line wins is
@@ -157,6 +161,12 @@ impl Instance {
                 None => None,
                 Some(_) => Some(path("STRATUM_TENANT_HOME")?),
             },
+            node_overrides: get("STRATUM_NODE_OVERRIDES")
+                .unwrap_or("")
+                .split(':')
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect(),
         };
         if need("STRATUM_INSTANCE")? != name {
             return Err(DeployError::failed(

@@ -56,6 +56,12 @@ fn e2_19_pod_states() {
     assert_eq!(ready.status, 200, "ready: {}", ready.text());
     let body = ready.json();
     assert_eq!(body["status"], "ready", "ready");
+    // A node started without the work flags (the pods-only profile) answers
+    // the plain body: no `runner` or `proxy` member to degrade it.
+    assert!(
+        body.get("runner").is_none() && body.get("proxy").is_none(),
+        "no work members: {body}"
+    );
     assert_eq!(body["pod"]["reachable"], true, "reachable");
     assert_eq!(body["pod"]["version"], PINNED_POD_VERSION, "version");
     assert_eq!(body["pod"]["open_registrations"], false, "closed");

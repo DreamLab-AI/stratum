@@ -14,11 +14,14 @@ authors.workspace = true
 bech32.workspace = true
 clap.workspace = true
 hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 rustix.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+yaml-rust2 = { version = "=0.13.2", default-features = false }
 
 [lints]
 workspace = true
