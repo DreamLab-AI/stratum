@@ -1,0 +1,32 @@
+exit: 0
+--- stdout ---
+{
+  "capacity": 8,
+  "members": [
+    {
+      "activated_at": 1700000020,
+      "did": "did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "generation": 1,
+      "last_error": "pod\u001b[2Jserver said no‮",
+      "operation_id": "op-4f355bdc",
+      "pod_url": "https://stratum.test/\u001b]8;;x\u0007pods/",
+      "reserved_at": 1700000000,
+      "state": "suspended",
+      "suspension": 0
+    },
+    {
+      "activated_at": null,
+      "did": "did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "generation": 1,
+      "last_error": null,
+      "operation_id": "op-4f355bdc",
+      "pod_url": "https://stratum.test/pods/4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa/",
+      "reserved_at": 1700000000,
+      "state": "reserved",
+      "suspension": 0
+    }
+  ],
+  "used": 2
+}
+--- stderr ---
+

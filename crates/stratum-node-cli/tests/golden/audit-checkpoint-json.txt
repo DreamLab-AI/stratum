@@ -1,0 +1,10 @@
+exit: 0
+--- stdout ---
+{
+  "checkpoint": "5:abababababababababababababababababababababababababababababababab",
+  "node_did": "did:nostr:085fe2ca7a5758957ea811bd8e743d9cee6bc20072f1470a888c43a1091a8e8b",
+  "sequence": 5,
+  "tail_hash": "abababababababababababababababababababababababababababababababab"
+}
+--- stderr ---
+

@@ -1,0 +1,10 @@
+exit: 0
+--- stdout ---
+status: ready
+node: did:nostr:085fe2ca7a5758957ea811bd8e743d9cee6bc20072f1470a888c43a1091a8e8b
+version: 0.1.0-alpha.\u{1b}[31m1
+api version: 1
+revision: head 4, active 3
+public config hash: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+--- stderr ---
+

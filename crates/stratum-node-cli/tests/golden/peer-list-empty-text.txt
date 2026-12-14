@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+federation egress: disabled
+no federation peers configured
+--- stderr ---
+

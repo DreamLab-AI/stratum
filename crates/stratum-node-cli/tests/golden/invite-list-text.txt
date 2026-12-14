@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+0102030405060708090a0b0c0d0e0f10  issued    did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa  issued 1700000000  expires 1700086400
+1102030405060708090a0b0c0d0e0f10  us\u{1b}[0med  did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa  issued 1  expires 2
+--- stderr ---
+

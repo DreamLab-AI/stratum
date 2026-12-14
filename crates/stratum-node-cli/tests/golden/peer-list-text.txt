@@ -1,0 +1,6 @@
+exit: 0
+--- stdout ---
+federation egress: enabled
+did:nostr:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27  trusted  both  wss://relay.example/\u{1b}[7m  kinds=[14, 1059]
+--- stderr ---
+

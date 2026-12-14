@@ -1,0 +1,9 @@
+exit: 0
+--- stdout ---
+{
+  "capacity": 8,
+  "members": [],
+  "used": 0
+}
+--- stderr ---
+

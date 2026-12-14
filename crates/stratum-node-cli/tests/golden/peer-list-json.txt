@@ -1,0 +1,20 @@
+exit: 0
+--- stdout ---
+{
+  "egress_enabled": true,
+  "peers": [
+    {
+      "allowed_kinds": [
+        14,
+        1059
+      ],
+      "directions": "both",
+      "peer": "did:nostr:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+      "relay_url": "wss://relay.example/\u001b[7m",
+      "state": "trusted",
+      "updated_at": 1700000000
+    }
+  ]
+}
+--- stderr ---
+

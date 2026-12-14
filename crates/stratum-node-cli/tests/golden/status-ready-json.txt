@@ -1,0 +1,16 @@
+exit: 0
+--- stdout ---
+{
+  "active_revision": 3,
+  "api_version": 1,
+  "build": "extra member the client does not name",
+  "head_revision": 4,
+  "image_digests": null,
+  "node_did": "did:nostr:085fe2ca7a5758957ea811bd8e743d9cee6bc20072f1470a888c43a1091a8e8b",
+  "public_config_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "restored": false,
+  "status": "ready",
+  "version": "0.1.0-alpha.\u001b[31m1"
+}
+--- stderr ---
+

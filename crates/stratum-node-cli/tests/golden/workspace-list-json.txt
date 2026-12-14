@@ -1,0 +1,58 @@
+exit: 0
+--- stdout ---
+{
+  "slots": [
+    {
+      "generation": 3,
+      "owner": "did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "quarantine": null,
+      "runner": {
+        "marker": {
+          "generation": 3,
+          "owner": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+        },
+        "problem": null,
+        "wiping": true
+      },
+      "slot": "slot0",
+      "state": "assigned",
+      "total_bytes": 1182793728,
+      "usable_bytes": 1000000,
+      "wipe_begun": false
+    },
+    {
+      "generation": null,
+      "owner": null,
+      "quarantine": {
+        "cause": "marker\u001b[0m_on_free_slot",
+        "marker": {
+          "generation": 2,
+          "owner": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+        }
+      },
+      "runner": {
+        "marker": null,
+        "problem": "not_mounted",
+        "wiping": false
+      },
+      "slot": "slot2",
+      "state": "quarantined",
+      "total_bytes": null,
+      "usable_bytes": null,
+      "wipe_begun": false
+    },
+    {
+      "generation": 1,
+      "owner": "did:nostr:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "quarantine": null,
+      "runner": null,
+      "slot": "slot3",
+      "state": "wipe_pending",
+      "total_bytes": null,
+      "usable_bytes": null,
+      "wipe_begun": true
+    }
+  ]
+}
+--- stderr ---
+
