@@ -16,10 +16,11 @@ use crate::key::{generate_key_file, load_key_file};
 use crate::output::{sanitize, Output};
 use crate::private_file::{self, ModePolicy};
 use crate::url::LoopbackUrl;
+use crate::views::{checkpoint_lines, status_lines};
 use crate::wire::{
-    ApplyRequest, ApplyResponse, BackupManifest, BackupRequest, BackupResponse, CheckpointResponse,
-    ConfigResponse, PreviewRequest, PreviewResponse, Readyz, BACKUP_FILES, BACKUP_FILES_SEALED,
-    BACKUP_FORMAT, BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_PODS, BACKUP_FORMAT_VERSION_SEALED,
+    ApplyRequest, ApplyResponse, BackupManifest, BackupRequest, BackupResponse, ConfigResponse,
+    PreviewRequest, PreviewResponse, Readyz, BACKUP_FILES, BACKUP_FILES_SEALED, BACKUP_FORMAT,
+    BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_PODS, BACKUP_FORMAT_VERSION_SEALED,
     BACKUP_POD_ARCHIVE,
 };
 
@@ -33,8 +34,6 @@ pub(crate) const CONFIG: &str = "/api/v1/config";
 pub(crate) const PREVIEW: &str = "/api/v1/config/preview";
 /// `POST` route: apply a change.
 pub(crate) const APPLY: &str = "/api/v1/config/apply";
-/// `GET` route: the audit checkpoint.
-const CHECKPOINT: &str = "/api/v1/audit/checkpoint";
 /// `POST` route: take a backup.
 const BACKUP: &str = "/api/v1/backup";
 
@@ -178,48 +177,9 @@ impl Session {
     ///
     /// [`CliError::Unreachable`] (exit 2) or [`CliError::Protocol`].
     pub fn status(&self) -> Result<u8, CliError> {
-        let client = self.client()?;
-        let response = client.get(READYZ, None)?;
-        let status = response.status;
-        let (readyz, raw): (Readyz, Json) = response.parse()?;
-        let code = match (status, readyz.status.as_str()) {
-            (200, "ready") => exit::OK,
-            (200, "unconfigured") => exit::UNCONFIGURED,
-            (503, "degraded") => exit::DEGRADED,
-            _ => {
-                return Err(CliError::Protocol(format!(
-                    "readyz answered HTTP {status} with status {:?}",
-                    sanitize(&readyz.status)
-                )))
-            }
-        };
-        self.output.json(&raw)?;
-        self.output.line(&format!("status: {}", readyz.status))?;
-        self.output.line(&format!("node: {}", readyz.node_did))?;
-        self.output
-            .line(&format!("version: {}", sanitize(&readyz.version)))?;
-        self.output
-            .line(&format!("api version: {}", readyz.api_version))?;
-        self.output.line(&format!(
-            "revision: head {}, active {}",
-            readyz.head_revision, readyz.active_revision
-        ))?;
-        if readyz.restored {
-            self.output.line(
-                "restore hold: ON. Federation and memory answers are held: no relay \
-                 connection is opened, no inbound wrap is taken and no federated request \
-                 is answered. Release it with `stratum federation release-hold` once \
-                 the original node is gone.",
-            )?;
-        }
-        self.output.line(&format!(
-            "public config hash: {}",
-            readyz
-                .public_config_hash
-                .as_deref()
-                .map_or_else(|| "none".to_owned(), sanitize)
-        ))?;
-        Ok(code)
+        let view = self.status_view()?;
+        self.emit(&view.raw, &status_lines(&view.ready))?;
+        Ok(view.exit_code)
     }
 
     /// `stratum config schema`: prints the node's configuration schema.
@@ -404,20 +364,8 @@ impl Session {
     ///
     /// Key, transport, protocol and server errors.
     pub fn audit_checkpoint(&self) -> Result<u8, CliError> {
-        let key = self.key()?;
-        let client = self.client()?;
-        let (checkpoint, raw): (CheckpointResponse, Json) =
-            client.get(CHECKPOINT, Some(&key))?.into_json()?;
-        let expected = format!("{}:{}", checkpoint.sequence, checkpoint.tail_hash);
-        if checkpoint.checkpoint != expected {
-            return Err(CliError::Protocol(
-                "checkpoint text does not match its sequence and tail hash".to_owned(),
-            ));
-        }
-        self.output.json(&raw)?;
-        self.output.line(&expected)?;
-        self.output
-            .line(&format!("node: {}", checkpoint.node_did))?;
+        let view = self.audit_checkpoint_view()?;
+        self.emit(&view.raw, &checkpoint_lines(&view.value))?;
         Ok(exit::OK)
     }
 

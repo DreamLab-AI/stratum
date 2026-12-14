@@ -132,6 +132,7 @@ mod application;
 mod attach;
 mod backups;
 mod changes;
+mod claim;
 mod client;
 mod error;
 pub mod exit;
@@ -149,6 +150,7 @@ mod output;
 mod pod;
 mod private_file;
 mod profile;
+mod questions;
 mod redact;
 mod resume;
 mod session;
@@ -156,8 +158,11 @@ mod setup;
 mod steward;
 mod tls;
 mod token;
+#[cfg(test)]
+mod tui_map;
 mod url;
 mod vault;
+mod views;
 mod wire;
 mod workspace;
 
@@ -170,6 +175,7 @@ pub use app::{
 pub use application::ApplicationAction;
 pub use attach::AttachOptions;
 pub use changes::{parse_changes, ParseChangeError};
+pub use claim::{claim_check, claim_check_at, CheckedClaim, ClaimRefusal};
 pub use error::CliError;
 pub use export::{
     ExportOptions, MANIFEST_FORMAT, MANIFEST_FORMAT_VERSION, MANIFEST_SUFFIX, MAX_EXPORT_BYTES,

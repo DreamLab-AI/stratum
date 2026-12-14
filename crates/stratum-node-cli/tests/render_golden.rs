@@ -1,4 +1,4 @@
-//! TU7: the exact bytes the seven read-only commands write, in text and in
+//! TU7: the exact bytes the eight read-only views write, in text and in
 //! JSON, for fixed node responses that include hostile text. The existing
 //! tests mostly assert with `contains`; these pin whole outputs, so the split
 //! of each command into a data function and a renderer cannot change one byte.
@@ -25,8 +25,12 @@ const SLOTS: &str = "/api/v1/workspace/slots";
 fn golden(name: &str, run: &Run) {
     let mut text = String::new();
     writeln!(text, "exit: {}", run.code).expect("string");
-    writeln!(text, "--- stdout ---\n{}--- stderr ---\n{}", run.stdout, run.stderr)
-        .expect("string");
+    writeln!(
+        text,
+        "--- stdout ---\n{}--- stderr ---\n{}",
+        run.stdout, run.stderr
+    )
+    .expect("string");
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(format!("{name}.txt"));
@@ -47,11 +51,18 @@ fn both(fx: &Fixture, node: &FakeNode, name: &str, args: &[&str]) {
     golden(&format!("{name}-json"), &fx.run(&node.url(), &json_args));
 }
 
-fn readyz(node: &FakeNode, status: &str, restored: bool, hash: Option<&str>) -> String {
+/// Whether the node reports a restore hold.
+#[derive(Clone, Copy)]
+enum Hold {
+    Held,
+    Free,
+}
+
+fn readyz(node: &FakeNode, status: &str, hold: Hold, hash: Option<&str>) -> String {
     json!({
         "status": status, "version": "0.1.0-alpha.\u{1b}[31m1", "image_digests": null,
         "head_revision": 4, "active_revision": 3, "public_config_hash": hash,
-        "node_did": node.did(), "api_version": 1, "restored": restored,
+        "node_did": node.did(), "api_version": 1, "restored": matches!(hold, Hold::Held),
         "build": "extra member the client does not name",
     })
     .to_string()
@@ -62,16 +73,22 @@ fn tu7_status_is_unchanged_in_every_state() {
     let fx = Fixture::new();
     let node = FakeNode::start_bound();
     let hash = "cd".repeat(32);
-    for (name, status, http, restored, hash) in [
-        ("status-ready", "ready", 200, false, Some(hash.as_str())),
-        ("status-unconfigured", "unconfigured", 200, false, None),
-        ("status-degraded", "degraded", 503, false, None),
-        ("status-held", "ready", 200, true, None),
+    for (name, status, http, hold, hash) in [
+        (
+            "status-ready",
+            "ready",
+            200,
+            Hold::Free,
+            Some(hash.as_str()),
+        ),
+        ("status-unconfigured", "unconfigured", 200, Hold::Free, None),
+        ("status-degraded", "degraded", 503, Hold::Free, None),
+        ("status-held", "ready", 200, Hold::Held, None),
     ] {
-        node.force("/readyz", http, &readyz(&node, status, restored, hash));
+        node.force("/readyz", http, &readyz(&node, status, hold, hash));
         both(&fx, &node, name, &["status"]);
     }
-    node.force("/readyz", 200, &readyz(&node, "booting", false, None));
+    node.force("/readyz", 200, &readyz(&node, "booting", Hold::Free, None));
     both(&fx, &node, "status-unknown", &["status"]);
 }
 
@@ -101,13 +118,26 @@ fn tu7_member_list_and_show_are_unchanged() {
         "over_quota": true, "pod_bytes": 4096, "measured_at": 1_700_000_600,
         "measurement_ms": 12, "purge_not_before": null, "archive": null,
     });
-    node.force(&format!("{MEMBERS}/{}", did.to_hex()), 200, &shown.to_string());
-    both(&fx, &node, "member-show", &["member", "show", &did.to_string()]);
+    node.force(
+        &format!("{MEMBERS}/{}", did.to_hex()),
+        200,
+        &shown.to_string(),
+    );
+    both(
+        &fx,
+        &node,
+        "member-show",
+        &["member", "show", &did.to_string()],
+    );
     shown["state"] = json!("removed");
     shown["removed_at"] = json!(1_700_001_000);
     shown["enforcement"] = json!(null);
     shown["purge_not_before"] = json!(1_700_900_000);
-    node.force(&format!("{MEMBERS}/{}", did.to_hex()), 200, &shown.to_string());
+    node.force(
+        &format!("{MEMBERS}/{}", did.to_hex()),
+        200,
+        &shown.to_string(),
+    );
     both(
         &fx,
         &node,
@@ -175,7 +205,12 @@ fn tu7_federation_peer_list_is_unchanged() {
     );
     both(&fx, &node, "peer-list", &["federation", "peer", "list"]);
     node.force(PEERS, 200, r#"{"egress_enabled":false,"peers":[]}"#);
-    both(&fx, &node, "peer-list-empty", &["federation", "peer", "list"]);
+    both(
+        &fx,
+        &node,
+        "peer-list-empty",
+        &["federation", "peer", "list"],
+    );
 }
 
 #[test]
@@ -220,5 +255,10 @@ fn tu7_audit_checkpoint_is_unchanged() {
         &json!({"sequence": 5, "tail_hash": tail, "checkpoint": "6:wrong", "node_did": node.did()})
             .to_string(),
     );
-    both(&fx, &node, "audit-checkpoint-mismatch", &["audit", "checkpoint"]);
+    both(
+        &fx,
+        &node,
+        "audit-checkpoint-mismatch",
+        &["audit", "checkpoint"],
+    );
 }

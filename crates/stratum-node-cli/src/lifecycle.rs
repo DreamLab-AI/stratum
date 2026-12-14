@@ -16,6 +16,9 @@ use crate::client::{Client, REQUEST_TIMEOUT};
 use crate::error::CliError;
 use crate::exit;
 use crate::output::sanitize;
+use crate::questions::{
+    archive_question, remove_question, remove_waiver_question, resume_question, suspend_question,
+};
 use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
 
 /// The members route; each member is `MEMBERS/<pk>`.
@@ -53,7 +56,8 @@ const GRANTS_NOTICE: &str = "other members' ACLs that name this key are not chan
      give it; members withdraw such grants themselves";
 
 /// What `remove --no-archive` prints about the waiver.
-const WAIVER_NOTICE: &str = "this removes the member WITHOUT an archive of their pod: the waiver \
+pub(crate) const WAIVER_NOTICE: &str =
+    "this removes the member WITHOUT an archive of their pod: the waiver \
      is part of the signed request, and the node records who waived it";
 
 /// Options for [`Session::member_suspend`].
@@ -211,10 +215,7 @@ impl Session {
     /// ```
     pub fn member_suspend(&self, options: &SuspendOptions) -> Result<u8, CliError> {
         let member = options.member;
-        let question = format!(
-            "suspend member {member}? Every signed request by them, and every signed request to \
-             their pod, will be refused until they are resumed"
-        );
+        let question = suspend_question(&member);
         let sent = self.send_action::<SuspendResponse>(
             &member,
             Action::Suspend,
@@ -301,10 +302,7 @@ impl Session {
         operation_id_arg: Option<&str>,
         confirmation: Confirmation,
     ) -> Result<u8, CliError> {
-        let question = format!(
-            "resume member {member}? Their access, and access to their pod, works again; an \
-             archive taken during this suspension no longer counts for removal"
-        );
+        let question = resume_question(member);
         let sent = self.send_action::<ResumeResponse>(
             member,
             Action::Resume,
@@ -370,10 +368,7 @@ impl Session {
         operation_id_arg: Option<&str>,
         confirmation: Confirmation,
     ) -> Result<u8, CliError> {
-        let question = format!(
-            "archive the pod of suspended member {member}? Writes to every pod pause while the \
-             node reads it"
-        );
+        let question = archive_question(member);
         let sent = self.send_action::<ArchiveResponse>(
             member,
             Action::Archive,
@@ -447,15 +442,9 @@ impl Session {
     pub fn member_remove(&self, options: &RemoveOptions) -> Result<u8, CliError> {
         let member = options.member;
         let question = if options.require_archive {
-            format!(
-                "remove suspended member {member}? Their slot is freed and their pod becomes \
-                 unreachable; the node requires an archive from this suspension"
-            )
+            remove_question(&member)
         } else {
-            format!(
-                "remove suspended member {member} WITHOUT an archive? Their slot is freed and \
-                 their pod becomes unreachable; the waiver is signed and recorded"
-            )
+            remove_waiver_question(&member)
         };
         if !options.require_archive {
             self.output().note(WAIVER_NOTICE)?;
@@ -548,13 +537,8 @@ impl Session {
     /// # }
     /// ```
     pub fn member_show(&self, member: &DidNostr) -> Result<u8, CliError> {
-        let key = self.key()?;
-        let client = self.client()?;
-        let (view, raw) = read_member(&client, &key, member)?;
-        self.output().json(&raw)?;
-        for line in describe_view(&view) {
-            self.output().line(&line)?;
-        }
+        let view = self.member_view(member)?;
+        self.emit(&view.raw, &describe_view(&view.value))?;
         Ok(exit::OK)
     }
 
@@ -770,7 +754,7 @@ fn time(value: Option<UnixTime>) -> String {
 }
 
 /// The human lines of `member show`.
-fn describe_view(view: &MemberView) -> Vec<String> {
+pub(crate) fn describe_view(view: &MemberView) -> Vec<String> {
     let measurement = match (view.pod_bytes, view.measured_at, view.measurement_ms) {
         (Some(bytes), Some(at), Some(ms)) => {
             format!("{bytes} bytes, measured at {at} (unix time) in {ms} ms")

@@ -19,7 +19,9 @@ use crate::error::CliError;
 use crate::exit;
 use crate::lifecycle::read_member;
 use crate::output::sanitize;
+use crate::questions::{reinstate_question, wipe_question};
 use crate::session::{operation_id, readyz, to_body, Confirmation, Session};
+use crate::views::workspace_slot_lines;
 
 /// The members route; a member's wipe is `MEMBERS/<pk>/wipe-workspace`.
 const MEMBERS: &str = "/api/v1/members";
@@ -203,11 +205,7 @@ impl Session {
                 self.note_quarantined(&client, &key, slot)?;
             }
         }
-        let question = format!(
-            "wipe {}? Every file in it is deleted. This cannot be undone, and a workspace is in \
-             no backup",
-            target.subject
-        );
+        let question = wipe_question(&target.subject);
         if !self.confirmed(&question, options.confirmation)? {
             return Err(CliError::NotConfirmed);
         }
@@ -409,16 +407,8 @@ impl Session {
     /// # }
     /// ```
     pub fn workspace_list(&self) -> Result<u8, CliError> {
-        let key = self.key()?;
-        let client = self.client()?;
-        let (list, raw) = read_slots(&client, &key)?;
-        self.output().json(&raw)?;
-        if list.slots.is_empty() {
-            self.output().line("no workspace slots")?;
-        }
-        for entry in &list.slots {
-            self.output().line(&describe_slot(entry))?;
-        }
+        let view = self.workspace_slots_view()?;
+        self.emit(&view.raw, &workspace_slot_lines(&view.value))?;
         Ok(exit::OK)
     }
 
@@ -469,10 +459,7 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
-        let question = format!(
-            "reinstate {slot}? The owner its marker names gets the slot back with its contents \
-             as they are"
-        );
+        let question = reinstate_question(slot);
         if !self.confirmed(&question, confirmation)? {
             return Err(CliError::NotConfirmed);
         }
@@ -537,7 +524,7 @@ fn shell_quote(text: &str) -> String {
 /// The question `member release-workspace` asks before it deletes: whose
 /// files go, when the pod data may be purged, and that nothing brings them
 /// back.
-fn release_question(member: &DidNostr, purge_not_before: Option<UnixTime>) -> String {
+pub(crate) fn release_question(member: &DidNostr, purge_not_before: Option<UnixTime>) -> String {
     let not_before = purge_not_before.map_or_else(
         || "no purge time recorded".to_owned(),
         |at| format!("purge not before unix time {at}"),
@@ -602,7 +589,10 @@ fn check_slot_name(slot: &str) -> Result<(), CliError> {
 }
 
 /// `GET /api/v1/workspace/slots`.
-fn read_slots(client: &Client, key: &NostrSecretKey) -> Result<(SlotListResponse, Json), CliError> {
+pub(crate) fn read_slots(
+    client: &Client,
+    key: &NostrSecretKey,
+) -> Result<(SlotListResponse, Json), CliError> {
     client.get(SLOTS, Some(key))?.into_json()
 }
 
@@ -654,7 +644,7 @@ fn describe_marker(marker: &MarkerView) -> String {
 }
 
 /// The one line of `workspace list` for a slot.
-fn describe_slot(entry: &SlotEntry) -> String {
+pub(crate) fn describe_slot(entry: &SlotEntry) -> String {
     let dash = || "-".to_owned();
     let mut line = format!(
         "{}  {}  owner {}  generation {}  usable {}",

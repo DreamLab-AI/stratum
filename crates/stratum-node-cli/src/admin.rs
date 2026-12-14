@@ -12,10 +12,12 @@ use crate::error::CliError;
 use crate::exit;
 use crate::origin::{CanonicalOrigin, ConnectAddress, Scheme};
 use crate::output::sanitize;
+use crate::questions::member_action_question;
 use crate::session::{check_expected_node, operation_id, readyz, to_body, Confirmation, Session};
+use crate::views::{invitation_list_lines, member_list_lines};
 use crate::wire::{
-    ConfigResponse, InvitationList, InviteRequest, InviteResponse, MemberActionResponse,
-    MemberList, OperationRequest, RevokeResponse,
+    ConfigResponse, InviteRequest, InviteResponse, MemberActionResponse, OperationRequest,
+    RevokeResponse,
 };
 
 /// `POST` and `GET` route: invitations.
@@ -187,24 +189,8 @@ impl Session {
     ///
     /// Key, transport, protocol and server errors.
     pub fn invite_list(&self) -> Result<u8, CliError> {
-        let key = self.key()?;
-        let client = self.client()?;
-        let (list, raw): (InvitationList, Json) =
-            client.get(INVITATIONS, Some(&key))?.into_json()?;
-        self.output().json(&raw)?;
-        if list.invitations.is_empty() {
-            self.output().line("no invitations")?;
-        }
-        for entry in &list.invitations {
-            self.output().line(&format!(
-                "{}  {:<8}  {}  issued {}  expires {}",
-                entry.invitation,
-                sanitize(&entry.state),
-                entry.subject,
-                entry.issued_at,
-                entry.expires_at
-            ))?;
-        }
+        let view = self.invitation_list_view()?;
+        self.emit(&view.raw, &invitation_list_lines(&view.value))?;
         Ok(exit::OK)
     }
 
@@ -255,34 +241,8 @@ impl Session {
     ///
     /// Key, transport, protocol and server errors.
     pub fn member_list(&self) -> Result<u8, CliError> {
-        let key = self.key()?;
-        let client = self.client()?;
-        let (list, raw): (MemberList, Json) = client.get(MEMBERS, Some(&key))?.into_json()?;
-        self.output().json(&raw)?;
-        self.output().line(&format!(
-            "capacity: {} of {} used",
-            list.used, list.capacity
-        ))?;
-        for member in &list.members {
-            self.output().line(&format!(
-                "{}  {:<11}  {}",
-                member.did,
-                member.state,
-                sanitize(&member.pod_url)
-            ))?;
-            self.output().line(&format!(
-                "    operation {}, reserved {}, activated {}",
-                sanitize(&member.operation_id),
-                member.reserved_at,
-                member
-                    .activated_at
-                    .map_or_else(|| "never".to_owned(), |t| t.to_string())
-            ))?;
-            if let Some(err) = &member.last_error {
-                self.output()
-                    .line(&format!("    last error: {}", sanitize(err)))?;
-            }
-        }
+        let view = self.member_list_view()?;
+        self.emit(&view.raw, &member_list_lines(&view.value))?;
         Ok(exit::OK)
     }
 
@@ -332,7 +292,7 @@ impl Session {
         let key = self.key()?;
         let client = self.client()?;
         let ready = readyz(&client)?;
-        if !self.confirmed(&format!("{action} member {member}?"), confirmation)? {
+        if !self.confirmed(&member_action_question(action, member), confirmation)? {
             return Err(CliError::NotConfirmed);
         }
         self.output().note(&format!(
