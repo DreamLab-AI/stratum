@@ -31,6 +31,23 @@ fn overrides_for(profile: Profile) -> Vec<String> {
 }
 
 fn findings(host: &FakeHost, profile: Profile, images: ImageSource) -> Vec<Finding> {
+    findings_with(host, profile, images, &overrides_for(profile))
+}
+
+fn run_with_overrides(host: &FakeHost, overrides: &[String]) -> Vec<Finding> {
+    run_with_overrides_in(host, Profile::PodsOnly, overrides)
+}
+
+fn run_with_overrides_in(host: &FakeHost, profile: Profile, overrides: &[String]) -> Vec<Finding> {
+    findings_with(host, profile, ImageSource::Build, overrides)
+}
+
+fn findings_with(
+    host: &FakeHost,
+    profile: Profile,
+    images: ImageSource,
+    overrides: &[String],
+) -> Vec<Finding> {
     let (extras, slirp) = artifacts();
     preflight::run(
         host,
@@ -40,7 +57,7 @@ fn findings(host: &FakeHost, profile: Profile, images: ImageSource) -> Vec<Findi
             node_port: 7470,
             gate_port: 7471,
             release_dir: Path::new("/opt/stratum-release"),
-            node_overrides: &overrides_for(profile),
+            node_overrides: overrides,
             state_dir: Path::new("/var/lib/stratum-host-state/forum"),
             node_user: "stratum-node",
             tenant_user: "stratum-jobs",
@@ -121,16 +138,20 @@ fn gd17_memory_below_the_profile_minimum() {
 }
 
 #[test]
-fn gd24_below_the_full_minimum_only_pods_only_is_offered_and_why() {
+fn gd24_below_the_full_minimum_the_report_says_which_profile_fits_and_that_none_can_be_deployed_yet(
+) {
     let h = FakeHost::healthy();
     h.with(|w| w.memory = 2 * 1024 * 1024 * 1024);
     let f = fails(&full(&h), "memory");
     let remedy = f.remedy.join(" ");
+    // One message, and a true one: pods-only would fit the memory, but the
+    // flow's only image source is a build that needs more, so it does not
+    // tell the operator to run again with a profile the build check refuses.
     assert!(
-        remedy.contains("only pods-only is offered")
-            && remedy.contains("--profile pods-only")
+        remedy.contains("pods-only profile")
             && remedy.contains("no jobs, applications, sessions or workspaces")
-            && remedy.contains("STRATUM_NODE_OVERRIDES"),
+            && remedy.contains("cannot deploy it here yet")
+            && !remedy.contains("--profile pods-only"),
         "{remedy}"
     );
     // Below the pods-only minimum too, nothing is offered, and it says so.
@@ -226,7 +247,7 @@ fn gd20_the_pods_only_profile_needs_the_overlay_named_and_the_full_profile_must_
 }
 
 #[test]
-fn gd20_the_overlay_needs_a_compose_that_reads_its_tags() {
+fn gd20_overlays_known_to_conflict_with_pods_only_are_refused_by_name() {
     let h = FakeHost::healthy();
     h.with(|w| {
         w.texts.insert(
@@ -234,23 +255,47 @@ fn gd20_the_overlay_needs_a_compose_that_reads_its_tags() {
             "services: {}\n".into(),
         );
     });
-    let pods = |h: &FakeHost| findings(h, Profile::PodsOnly, ImageSource::Build);
-    assert_eq!(pods(&h), Vec::new(), "2.40.1 is enough");
-    for (version, id) in [
-        (Some("2.24.3"), "compose-old"),
-        (Some("2.9.9"), "compose-old"),
-        (Some("1.29.2"), "compose-old"),
-        (None, "compose-missing"),
+    let release = "/opt/stratum-release/deploy";
+    for (name, why) in [
+        ("compose.egress.yml", "STRATUM_EGRESS_SOCKET_DIR"),
+        ("compose.federation.yml", "not supported with pods-only yet"),
     ] {
-        h.with(|w| w.compose = version.map(str::to_owned));
-        let f = fails(&pods(&h), id);
-        assert!(f.remedy.join(" ").contains("2.24.4"), "{f:?}");
+        // Both orders, by bare name and by the exact absolute path.
+        for overrides in [
+            vec!["compose.pods-only.yml".to_owned(), name.to_owned()],
+            vec![name.to_owned(), "compose.pods-only.yml".to_owned()],
+            vec![
+                "compose.pods-only.yml".to_owned(),
+                format!("{release}/{name}"),
+            ],
+        ] {
+            let got = run_with_overrides(&h, &overrides);
+            let f = fails(&got, "overlay-conflict");
+            assert!(f.why.contains(why), "{name}: {f:?}");
+            assert!(f.remedy.join(" ").contains(name), "{f:?}");
+        }
     }
-    h.with(|w| w.compose = Some("2.24.4".into()));
-    assert_eq!(pods(&h), Vec::new(), "2.24.4 is the minimum");
-    // The full profile does not use the overlay and does not check the plugin.
-    h.with(|w| w.compose = None);
-    assert_eq!(full(&h), Vec::new());
+    // Other overlays are not refused here (S5 reads what they resolve to), and
+    // the full profile may use these two.
+    let fine = vec![
+        "compose.pods-only.yml".to_owned(),
+        "compose.memory.yml".to_owned(),
+    ];
+    assert_eq!(run_with_overrides(&h, &fine), Vec::new());
+    let full_with_egress =
+        run_with_overrides_in(&h, Profile::Full, &["compose.egress.yml".to_owned()]);
+    assert!(full_with_egress.iter().all(|f| f.id != "overlay-conflict"));
+}
+
+#[test]
+fn gd20_one_rule_names_an_overlay_for_the_flow_and_the_fake() {
+    use stratum_deploy::preflight::names_overlay;
+    let rel = std::path::Path::new("/opt/stratum-release");
+    let named = |o: &str| names_overlay(&[o.to_owned()], rel, "compose.pods-only.yml");
+    assert!(named("compose.pods-only.yml"));
+    assert!(named("/opt/stratum-release/deploy/compose.pods-only.yml"));
+    assert!(!named("/etc/stratum/compose.pods-only.yml"));
+    assert!(!named("x/compose.pods-only.yml"));
 }
 
 #[test]

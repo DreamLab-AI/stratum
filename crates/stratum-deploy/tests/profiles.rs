@@ -181,22 +181,130 @@ fn gd20_the_profile_and_the_instance_file_must_agree_before_anything_runs() {
     assert_eq!(h.mutations(), Vec::new());
 }
 
+/// A pods-only run through S5 that is expected to stop there, with the
+/// refusal text; nothing may have been built.
+fn pods_run_stopped_in_s5(h: &FakeHost, root: &Path) -> String {
+    let run = run_agreeing(h, root, &pods_options());
+    let err = run.result.expect_err("the run stops in S5");
+    assert_eq!(err.exit_code(), 1, "{}\n{}", err.message(), run.out);
+    assert!(!h.0.borrow().node_images_built, "nothing was built");
+    format!("{}\n{}", err.message(), run.out)
+}
+
 #[test]
-fn gd20_a_compose_that_did_not_apply_the_overlay_stops_the_build() {
-    // The set the real Compose resolves is read before anything is built.
+fn gd20_a_compose_that_did_not_apply_the_overlays_tags_stops_the_build() {
+    // An old Compose still leaves the proxy out (a plain `profiles` key) so the
+    // image set is the pods-only one, and still replaces `command`; it merges
+    // the node's volumes and the gate's networks. Only the resolved
+    // configuration shows that, and the stage reads it before anything is built.
     let tmp = tempfile::tempdir().unwrap();
     let h = pods_host(tmp.path());
     h.with(|w| w.compose_ignores_overlay = true);
-    let run = run_agreeing(&h, tmp.path(), &pods_options());
-    let err = run.result.unwrap_err();
-    assert_eq!(err.exit_code(), 1);
+    let text = pods_run_stopped_in_s5(&h, tmp.path());
+    for want in [
+        "/run/runner",
+        "/run/proxy",
+        "proxy-gate",
+        "still has the work plane",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
     assert!(
-        err.message().contains("stratum-pod-proxy")
-            && err.message().contains("overlay was not applied"),
-        "{}",
-        err.message()
+        !text.contains("--runner-socket"),
+        "the flags were replaced, as Compose does: {text}"
     );
-    assert!(!h.0.borrow().node_images_built, "nothing was built");
+}
+
+#[test]
+fn gd20_another_overlay_that_puts_the_work_plane_back_stops_the_build() {
+    // Preflight refuses the two overlays the repository ships that do this;
+    // an overlay it does not know by name is caught by what it resolves to.
+    for (leak, want) in [
+        ("runner-flags", "--runner-socket"),
+        ("egress-env", "STRATUM_EGRESS_SOCKET_DIR"),
+        ("egress-service", "egress-jobs"),
+        ("proxy-listen", "--proxy-listen"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = pods_host(tmp.path());
+        h.with(|w| w.overlay_leaks = vec![leak.to_owned()]);
+        let text = pods_run_stopped_in_s5(&h, tmp.path());
+        assert!(text.contains(want), "{leak}: {text}");
+    }
+}
+
+#[test]
+fn gd20_the_resolved_project_is_read_before_the_build_and_in_a_dry_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = pods_host(tmp.path());
+    let run = run_agreeing(&h, tmp.path(), &pods_options());
+    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+    let calls = wrapper_calls(&h);
+    let position = |what: &str| {
+        calls
+            .iter()
+            .position(|c| c == what)
+            .unwrap_or_else(|| panic!("{what} in {calls:?}"))
+    };
+    let (version, images, json, build) = (
+        position("node version --short"),
+        position("node config --images"),
+        position("node config --format json"),
+        position("node build"),
+    );
+    assert!(
+        version < images && images < json && json < build,
+        "{calls:?}"
+    );
+    // A dry run on a host that has the node account reads the same and builds nothing.
+    let tmp = tempfile::tempdir().unwrap();
+    let h = pods_host(tmp.path());
+    h.with(|w| {
+        w.accounts.insert(
+            "stratum-node".into(),
+            stratum_deploy::testing::clean_account(900),
+        );
+    });
+    let mut opts = pods_options();
+    opts.dry_run = true;
+    h.with(|w| w.overlay_leaks = vec!["egress-env".into()]);
+    let run = run_agreeing(&h, tmp.path(), &opts);
+    let shown = format!(
+        "{:?}\n{}",
+        run.result.map_err(|e| e.message().to_owned()),
+        run.out
+    );
+    assert!(shown.contains("STRATUM_EGRESS_SOCKET_DIR"), "{shown}");
+    assert_eq!(h.mutations(), Vec::new());
+}
+
+#[test]
+fn gd20_the_node_accounts_compose_must_read_the_overlays_tags() {
+    // Asked of the node account through the wrapper, not of root: its own
+    // plugin directories decide which Compose builds the images.
+    for (version, ok) in [
+        (Some("2.24.3"), false),
+        (Some("2.9.9"), false),
+        (Some("1.29.2"), false),
+        (Some("2.24.4-rc.1"), false),
+        (None, false),
+        (Some("2.24.4"), true),
+        (Some("v2.40.1"), true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = pods_host(tmp.path());
+        h.with(|w| w.compose = version.map(str::to_owned));
+        if ok {
+            let run = run_agreeing(&h, tmp.path(), &pods_options());
+            run.result
+                .unwrap_or_else(|e| panic!("{version:?}: {e}\n{}", run.out));
+        } else {
+            let text = pods_run_stopped_in_s5(&h, tmp.path());
+            if version.is_some() {
+                assert!(text.contains("2.24.4"), "{version:?}: {text}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -294,8 +402,8 @@ fn gd30_a_dry_run_reads_the_configuration_and_builds_nothing() {
     assert!(
         wrapper_calls(&h)
             .iter()
-            .any(|c| c == "node config --images"),
-        "the configuration is read, which a dry run may do"
+            .any(|c| c == "node version --short"),
+        "the node account's Compose is asked first, which a dry run may do (on a fresh host the account does not exist yet, so nothing more can be read)"
     );
     assert!(!common::state_path(tmp.path()).exists());
 }
@@ -428,7 +536,8 @@ fn gd32_archives_are_loaded_only_if_their_digest_matches_and_loading_is_not_buil
 }
 
 #[test]
-fn gd24_a_host_below_the_full_minimum_is_told_it_can_run_only_pods_only() {
+fn gd24_a_host_below_the_full_minimum_is_told_which_profile_fits_and_that_it_cannot_be_deployed_yet(
+) {
     let tmp = tempfile::tempdir().unwrap();
     let h = host(tmp.path());
     h.with(|w| w.memory = 2 * 1024 * 1024 * 1024);
@@ -437,7 +546,7 @@ fn gd24_a_host_below_the_full_minimum_is_told_it_can_run_only_pods_only() {
     let run = run_agreeing(&h, tmp.path(), &opts);
     assert_eq!(run.result.unwrap_err().exit_code(), 1);
     assert!(
-        run.out.contains("only pods-only is offered") && run.out.contains("--profile pods-only"),
+        run.out.contains("cannot deploy it here yet") && !run.out.contains("--profile pods-only"),
         "{}",
         run.out
     );
@@ -457,23 +566,33 @@ fn gd20_the_real_state_store_records_the_images_stage_by_name() {
 
 #[test]
 fn gd30_other_overlays_may_add_images_and_the_stage_says_which() {
-    // compose.memory.yml and compose.egress.yml add services; they are legitimate
-    // for the full profile, so the stage requires the profile's images and
-    // allows more, and for pods-only requires that the proxy is absent.
-    let tmp = tempfile::tempdir().unwrap();
-    let h = host(tmp.path());
-    h.with(|w| {
-        w.extra_node_images = vec!["stratum-egress".into(), "ruvnet/ruvector-postgres".into()];
-    });
-    let run = run_agreeing(&h, tmp.path(), &options());
-    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
-    assert!(
-        run.out
-            .contains("other overlays also build: ruvnet/ruvector-postgres, stratum-egress"),
-        "{}",
-        run.out
-    );
-    assert!(h.0.borrow().node_images_built);
+    // compose.memory.yml adds a service; that is legitimate for either
+    // profile, so the stage requires the profile's images and allows more,
+    // and says which. (compose.egress.yml is another matter: for pods-only
+    // it is refused, in preflight and from the resolved configuration.)
+    for profile in [Profile::Full, Profile::PodsOnly] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = if profile == Profile::Full {
+            host(tmp.path())
+        } else {
+            pods_host(tmp.path())
+        };
+        h.with(|w| w.extra_node_images = vec!["ruvnet/ruvector-postgres".into()]);
+        let opts = if profile == Profile::Full {
+            options()
+        } else {
+            pods_options()
+        };
+        let run = run_agreeing(&h, tmp.path(), &opts);
+        run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+        assert!(
+            run.out
+                .contains("other overlays also build: ruvnet/ruvector-postgres"),
+            "{}",
+            run.out
+        );
+        assert!(h.0.borrow().node_images_built);
+    }
 }
 
 #[test]

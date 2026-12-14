@@ -2745,6 +2745,8 @@ dependencies = [
  "clap",
  "hex",
  "rustix",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "yaml-rust2",

@@ -37,9 +37,29 @@ pub enum ImageSource {
 /// The pods-only Compose overlay, as the instance file names it in
 /// `STRATUM_NODE_OVERRIDES` (relative to the release's `deploy/` directory).
 pub const PODS_ONLY_OVERLAY: &str = "compose.pods-only.yml";
-/// The first Docker Compose release that reads the `!override` tag the
-/// overlay uses (2, 24, 4), from Docker's documentation; not run on a host.
-pub const OVERLAY_MIN_COMPOSE: (u32, u32, u32) = (2, 24, 4);
+/// The overlays that cannot be layered with the pods-only one, as the
+/// instance file names them, each with the reason.
+pub const PODS_ONLY_CONFLICTS: [(&str, &str); 2] = [
+    (
+        "compose.egress.yml",
+        "it sets STRATUM_EGRESS_SOCKET_DIR on the node, which the controller refuses without the two work flags, and it adds the egress service on a network with a way out",
+    ),
+    (
+        "compose.federation.yml",
+        "it replaces the node's whole command, so after the pods-only overlay the work flags come back and the node cannot start, and before it the federation flag is dropped without a word; the two have not been made to compose, so federation is not supported with pods-only yet",
+    ),
+];
+
+/// Whether `overrides` (the entries of `STRATUM_NODE_OVERRIDES`) names `file`
+/// of the release's `deploy/` directory: by its bare name, or by its exact
+/// absolute path in `release_dir`. One rule, for the flow and for the fake host.
+#[must_use]
+pub fn names_overlay(overrides: &[String], release_dir: &Path, file: &str) -> bool {
+    let absolute = release_dir.join("deploy").join(file);
+    overrides
+        .iter()
+        .any(|o| o == file || Path::new(o) == absolute)
+}
 
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Placeholder: reasoned, not measured (design, section 3.9). Memory the full profile needs.
@@ -285,13 +305,13 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
     };
     let mem = facts.mem_total_bytes();
     if mem.is_none_or(|m| m < min_mem) {
-        // GD24: below the full profile's minimum, only the pods-only profile
-        // is offered, and the finding says why.
+        // GD24: below the full profile's minimum, the finding says which
+        // profile would fit and, honestly, that the flow cannot deploy it yet.
         let pods_fits = input.profile == Profile::Full && mem.is_some_and(|m| m >= PODS_MIN_MEMORY);
         let remedy: &[&str] = if pods_fits {
             &[
-                "this host is below the full profile's minimum but meets the pods-only profile's, so only pods-only is offered: node, signer, gate and pod, with no jobs, applications, sessions or workspaces",
-                "run again with --profile pods-only, and name compose.pods-only.yml in STRATUM_NODE_OVERRIDES in the instance file",
+                "the pods-only profile (node, signer, gate and pod, with no jobs, applications, sessions or workspaces) would fit this host's memory, but this flow cannot deploy it here yet: the only image source it can run is a build, which needs 4 GiB, and a smaller path (the small-host slice) is not built",
+                "use a host with more memory",
             ]
         } else if input.profile == Profile::Full {
             &["no profile fits this host: use a larger host"]
@@ -339,17 +359,15 @@ fn resources(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
     }
 }
 
-/// The profile and the instance file must agree, and the pods-only overlay
-/// must be readable and the Compose plugin new enough to apply it. The flow
-/// never edits the instance file: it says which line to change.
+/// The profile and the instance file must agree, the pods-only overlay must
+/// be readable, and no overlay known to conflict with it may be named. The
+/// flow never edits the instance file: it says which line to change. That
+/// Compose understood the overlay is not decided here but in S5, from the
+/// resolved configuration, as the node account.
 fn profile_files(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
     let overlay_path = input.release_dir.join("deploy").join(PODS_ONLY_OVERLAY);
-    let absolute = overlay_path.to_string_lossy();
-    let names_overlay = input
-        .node_overrides
-        .iter()
-        .any(|o| o == PODS_ONLY_OVERLAY || *o == *absolute);
-    match (input.profile, names_overlay) {
+    let names_pods_only = names_overlay(input.node_overrides, input.release_dir, PODS_ONLY_OVERLAY);
+    match (input.profile, names_pods_only) {
         (Profile::PodsOnly, false) => out.push(fail(
             "overlay-missing",
             format!("the profile is pods-only but STRATUM_NODE_OVERRIDES does not name {PODS_ONLY_OVERLAY}"),
@@ -375,21 +393,18 @@ fn profile_files(facts: &dyn Facts, input: &Input<'_>, out: &mut Vec<Finding>) {
             &["use a release that ships deploy/compose.pods-only.yml, owned by root and closed to group and others"],
         ));
     }
-    let (major, minor, patch) = OVERLAY_MIN_COMPOSE;
-    match facts.compose_version() {
-        None => out.push(fail(
-            "compose-missing",
-            "`docker compose version` does not answer",
-            "the node project is started and built with Docker Compose, and the pods-only overlay needs a release that reads its tags",
-            &["install the Docker Compose plugin (docker-compose-plugin) at 2.24.4 or later", "docker compose version"],
-        )),
-        Some(v) if !crate::facts::version_at_least(&v, major, minor, patch) => out.push(fail(
-            "compose-old",
-            format!("Docker Compose is {v}; the pods-only overlay needs {major}.{minor}.{patch} or later"),
-            "the overlay uses the `!override` tag, which older Compose releases do not read: they would merge the lists and leave the work plane in",
-            &["upgrade the Docker Compose plugin (docker-compose-plugin) to 2.24.4 or later", "docker compose version"],
-        )),
-        Some(_) => {}
+    for (file, why) in PODS_ONLY_CONFLICTS {
+        if names_overlay(input.node_overrides, input.release_dir, file) {
+            out.push(fail(
+                "overlay-conflict",
+                format!("the profile is pods-only and STRATUM_NODE_OVERRIDES names {file}"),
+                why,
+                &[
+                    &format!("remove {file} from STRATUM_NODE_OVERRIDES, or run the full profile"),
+                    "stratum-instance check",
+                ],
+            ));
+        }
     }
 }
 

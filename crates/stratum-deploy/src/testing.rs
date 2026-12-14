@@ -43,10 +43,18 @@ pub struct World {
     /// The node account runs a rootless Docker daemon (made by hand: the flow
     /// has no stage for it yet). Without one, `node build` cannot reach a daemon.
     pub node_daemon: bool,
-    /// Compose does not apply the pods-only overlay (an old plugin that
-    /// merges the lists instead of replacing them, or a typo): `config` then
-    /// resolves the full project's images.
+    /// The node account's Compose does not read the overlay's `!override`
+    /// tags (a release before 2.24.4, were it to get this far): it still
+    /// leaves the proxy out, because `profiles` is a plain key, and still
+    /// replaces `command`, which replaces by default, but it merges the node's
+    /// `volumes` and the gate's `networks`, so the runner bind, the
+    /// `proxy-run` volume and the `proxy-gate` network stay. Modelled from
+    /// reading the overlay and Compose's merge rules, never run.
     pub compose_ignores_overlay: bool,
+    /// Pieces of the work plane another overlay, one preflight does not know
+    /// by name, puts back into the resolved project: `runner-flags`,
+    /// `egress-env`, `egress-service` or `proxy-listen`.
+    pub overlay_leaks: Vec<String>,
     /// Repositories of services other overlays named in the instance file add
     /// to the node project (the memory sidecar, the egress service).
     pub extra_node_images: Vec<String>,
@@ -186,6 +194,7 @@ impl FakeHost {
             compose: Some("2.40.1".into()),
             node_daemon: true,
             compose_ignores_overlay: false,
+            overlay_leaks: Vec::new(),
             extra_node_images: Vec::new(),
             node_images_built: false,
             tenant_images_built: false,
@@ -278,9 +287,6 @@ impl Facts for FakeHost {
     }
     fn engine_version(&self) -> Option<String> {
         self.0.borrow().engine.clone()
-    }
-    fn compose_version(&self) -> Option<String> {
-        self.0.borrow().compose.clone()
     }
     fn file_sha256(&self, path: &Path) -> io::Result<Option<String>> {
         Ok(self.0.borrow().files.get(path).map(|f| f.0.clone()))
@@ -419,13 +425,22 @@ impl Executor for FakeHost {
                     stderr: "stratum-instance: user stratum-jobs does not exist\n".into(),
                 }
             }
+            ("stratum-instance", [_, "node", "version", "--short"]) => {
+                // `docker compose version --short` as the node account.
+                match &w.compose {
+                    Some(v) => Outcome::ok(&format!("{v}\n")),
+                    None => Outcome {
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: "docker: 'compose' is not a docker command.\n".into(),
+                    },
+                }
+            }
             ("stratum-instance", [_, "node", "config", "--images"]) => {
                 // Modelled from reading deploy/compose.yml and the overlay (the
                 // `overlay` test checks these lists against both files): the
                 // services with no profile, and the overlay puts `proxy` behind one.
-                let pods = !w.compose_ignores_overlay
-                    && instance_value(&w, "STRATUM_NODE_OVERRIDES")
-                        .is_some_and(|v| v.split(':').any(|o| o.ends_with("compose.pods-only.yml")));
+                let pods = overlay_in_use(&w);
                 let mut text = node_config_images(if pods {
                     Profile::PodsOnly
                 } else {
@@ -435,6 +450,9 @@ impl Executor for FakeHost {
                     let _ = writeln!(text, "{extra}:1");
                 }
                 Outcome::ok(&text)
+            }
+            ("stratum-instance", [_, "node", "config", "--format", "json"]) => {
+                Outcome::ok(&node_config_json(&w))
             }
             ("stratum-instance", [_, "tenant", "config", "--images"]) => {
                 Outcome::ok("stratum-runner:0.1.0-alpha.25\n")
@@ -534,6 +552,82 @@ fn node_config_images(profile: Profile) -> String {
         let _ = writeln!(text, "{name}:0.1.0-alpha.25");
     }
     text
+}
+
+/// Whether the instance file names the pods-only overlay by the product's
+/// own rule, and the fake's Compose is one that applies the overlay's
+/// `profiles` (every Compose v2 does).
+fn overlay_in_use(w: &World) -> bool {
+    let overrides: Vec<String> = instance_value(w, "STRATUM_NODE_OVERRIDES")
+        .map(|v| v.split(':').map(str::to_owned).collect())
+        .unwrap_or_default();
+    let release = instance_value(w, "STRATUM_RELEASE_DIR").unwrap_or_default();
+    crate::preflight::names_overlay(
+        &overrides,
+        Path::new(&release),
+        crate::preflight::PODS_ONLY_OVERLAY,
+    )
+}
+
+/// `docker compose config --format json` for the node project: the full
+/// project of `deploy/compose.yml` with the pods-only overlay's effects
+/// applied as Compose would apply them (see [`World::compose_ignores_overlay`]
+/// for an old Compose), then the leaks of any other overlay. Modelled from
+/// reading the files; `tests/overlay.rs` ties its pieces to them.
+fn node_config_json(w: &World) -> String {
+    let overlay = overlay_in_use(w);
+    let honoured = overlay && !w.compose_ignores_overlay;
+    let work_flags = [
+        "--proxy-socket-dir",
+        "/run/proxy",
+        "--runner-socket",
+        "/run/runner/runner.sock",
+    ];
+    let mut command: Vec<&str> = vec!["serve", "--state-dir", "/var/lib/stratum/state"];
+    if !overlay || w.overlay_leaks.iter().any(|l| l == "runner-flags") {
+        command.extend(work_flags);
+    }
+    let mut volumes = vec![
+        serde_json::json!({"type": "volume", "source": "state", "target": "/var/lib/stratum"}),
+    ];
+    if !honoured {
+        volumes.push(
+            serde_json::json!({"type": "volume", "source": "proxy-run", "target": "/run/proxy"}),
+        );
+        volumes.push(
+            serde_json::json!({"type": "bind", "source": "/x/bridge", "target": "/run/runner"}),
+        );
+    }
+    let environment = if w.overlay_leaks.iter().any(|l| l == "egress-env") {
+        serde_json::json!({"STRATUM_EGRESS_SOCKET_DIR": "/run/egress"})
+    } else {
+        serde_json::json!({})
+    };
+    let mut gate_command = vec!["--listen", "gate-member-listener:7461"];
+    if !overlay || w.overlay_leaks.iter().any(|l| l == "proxy-listen") {
+        gate_command.extend(["--proxy-listen", "gate-proxy-listener:7462"]);
+    }
+    let mut gate_networks = serde_json::json!({"gate-pod": null, "gate-edge": null});
+    if !honoured {
+        gate_networks["proxy-gate"] = serde_json::Value::Null;
+    }
+    let mut services = serde_json::json!({
+        "node": {"command": command, "volumes": volumes, "environment": environment},
+        "gate": {"command": gate_command, "networks": gate_networks},
+        "signer": {},
+        "pod": {},
+    });
+    if !overlay {
+        services["proxy"] = serde_json::json!({});
+    }
+    if w.overlay_leaks.iter().any(|l| l == "egress-service") {
+        services["egress-jobs"] = serde_json::json!({});
+    }
+    for extra in &w.extra_node_images {
+        let name = extra.rsplit('/').next().unwrap_or(extra);
+        services[name] = serde_json::json!({});
+    }
+    serde_json::json!({"name": "stratum-forum", "services": services}).to_string()
 }
 
 /// The value of `key` in the instance file the fake holds.

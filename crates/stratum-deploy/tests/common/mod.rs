@@ -70,6 +70,11 @@ pub(crate) struct Run {
 /// process: until the child execs, it holds a copy of every open descriptor,
 /// including another test's lock, so that test's next run could find the lock
 /// still held. Taking this mutex around every flow keeps the two apart.
+///
+/// Any future test that spawns a real process (a `std::process::Command`, the
+/// real executor, a shell) must take this mutex too, for as long as another
+/// flow in the same binary could be holding or taking the lock; a test that
+/// forks without it brings the race back.
 pub(crate) static ONE_FLOW_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn one_flow_at_a_time() -> std::sync::MutexGuard<'static, ()> {

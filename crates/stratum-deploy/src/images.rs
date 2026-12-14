@@ -28,6 +28,7 @@ use std::path::Path;
 
 use crate::error::DeployError;
 use crate::exec::{Command, Outcome};
+use crate::facts::{parse_compose_version, version_at_least};
 use crate::preflight::{Profile, BUILD_MIN_MEMORY};
 use crate::sanitize::last_line;
 use crate::stages::{run, run_ok, wrapper, Effect, Env, Failure};
@@ -54,6 +55,11 @@ pub fn node_images(profile: Profile) -> &'static [&'static str] {
     }
 }
 
+/// The first Docker Compose release that reads the `!override` tag the
+/// pods-only overlay uses (2, 24, 4), from Docker's documentation; not run on
+/// a host. Checked as the node account, in S5.
+pub const OVERLAY_MIN_COMPOSE: (u32, u32, u32) = (2, 24, 4);
+
 /// The proxy's image, which the pods-only profile must not build.
 const PROXY_IMAGE: &str = "stratum-pod-proxy";
 
@@ -74,26 +80,43 @@ fn gib(bytes: u64) -> u64 {
     bytes / (1024 * 1024 * 1024)
 }
 
-/// The inputs `docker build` fetches that the Dockerfile pins: the `BuildKit`
-/// frontend and each base image, by digest. Lines that name no digest are
-/// left out (a stage that starts from another stage fetches nothing).
+/// The inputs `docker build` fetches from outside the release: the `BuildKit`
+/// frontend and each base image, each marked pinned (by digest) or not. A
+/// stage that starts from an earlier stage fetches nothing and is left out;
+/// `FROM --platform=... image` is read as `FROM image`.
 #[must_use]
 pub fn pinned_inputs(dockerfile: &str) -> Vec<String> {
+    let mut stages = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for line in dockerfile.lines() {
-        let reference = if let Some(rest) = line.strip_prefix("# syntax=") {
-            Some(("BuildKit frontend", rest.trim()))
+        let found = if let Some(rest) = line.strip_prefix("# syntax=") {
+            Some(("BuildKit frontend", rest.trim().to_owned()))
         } else if let Some(rest) = line.strip_prefix("FROM ") {
-            rest.split_whitespace()
-                .next()
-                .map(|image| ("base image", image))
+            let mut words = rest.split_whitespace().peekable();
+            while words.peek().is_some_and(|w| w.starts_with("--")) {
+                words.next();
+            }
+            let image = words.next().map(str::to_owned);
+            if words.next().is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+                if let Some(name) = words.next() {
+                    stages.insert(name.to_owned());
+                }
+            }
+            image
+                .filter(|i| !stages.contains(i) && i != "scratch")
+                .map(|i| ("base image", i))
         } else {
             None
         };
-        if let Some((what, reference)) = reference {
-            if reference.contains("@sha256:") && seen.insert(reference.to_owned()) {
-                out.push(format!("{what}: {reference}"));
+        if let Some((what, reference)) = found {
+            if seen.insert(reference.clone()) {
+                let state = if reference.contains("@sha256:") {
+                    "pinned"
+                } else {
+                    "NOT pinned by digest"
+                };
+                out.push(format!("{what}: {reference} ({state})"));
             }
         }
     }
@@ -105,7 +128,7 @@ pub fn pinned_inputs(dockerfile: &str) -> Vec<String> {
 /// statement about limits.
 pub fn briefing(env: &Env<'_, '_>) -> Vec<String> {
     let mut lines = vec![
-        "the build downloads these, each pinned in the release (read from deploy/Dockerfile):"
+        "the build downloads these (read from deploy/Dockerfile; each is marked pinned or not):"
             .to_owned(),
     ];
     match env
@@ -115,7 +138,7 @@ pub fn briefing(env: &Env<'_, '_>) -> Vec<String> {
         Ok(text) => {
             let pins = pinned_inputs(&text);
             if pins.is_empty() {
-                lines.push("  (no digest-pinned input found in the Dockerfile: do not go on until you have read it)".to_owned());
+                lines.push("  (no input found in the Dockerfile: do not go on until you have read it)".to_owned());
             }
             // Text from a release file, marked like any text from outside the flow.
             lines.extend(pins.into_iter().map(|p| format!("  | {p}")));
@@ -180,10 +203,11 @@ fn repositories(output: &str) -> BTreeSet<String> {
 
 /// Checks the images Compose resolved for the node project against the
 /// profile: every image the profile needs is there, and for pods-only the
-/// proxy's is not, which is what proves the overlay was applied by the real
-/// Compose on a host. Other overlays the instance names (the memory sidecar,
-/// the egress service) may add images, so extras are allowed; they are
-/// returned, to be shown.
+/// proxy's is not. This is a first look only: it cannot show that Compose
+/// applied the whole overlay (the proxy leaves through a `profiles` key every
+/// Compose reads), which is what [`crate::resolved::verify_pods_only`] is for.
+/// Other overlays the instance names (the memory sidecar, for one) may add
+/// images, so extras are allowed; they are returned, to be shown.
 ///
 /// # Errors
 /// What is missing or what must not be there, and which line of the instance
@@ -200,7 +224,7 @@ pub fn verify_node_images(profile: Profile, output: &str) -> Result<Vec<String>,
         return Ok(got.difference(&want).cloned().collect());
     }
     let hint = if proxy_present {
-        "the pods-only overlay was not applied or not understood: check STRATUM_NODE_OVERRIDES and the Compose version"
+        "the pods-only overlay was not applied: check STRATUM_NODE_OVERRIDES"
     } else {
         "check STRATUM_NODE_OVERRIDES in the instance file"
     };
@@ -214,34 +238,13 @@ pub fn verify_node_images(profile: Profile, output: &str) -> Result<Vec<String>,
     ))
 }
 
-/// The read-only check: what Compose resolves for the node project must match
-/// the profile. A configuration that cannot be read yet is not an error here
-/// (the stage's own run reads it again and reports it).
-///
-/// # Errors
-/// A resolved set that is not the profile's.
-pub fn check(env: &mut Env<'_, '_>) -> Result<String, DeployError> {
-    let cmd = wrapper(env, &["node", "config", "--images"], Effect::Reads);
-    let out = env
-        .exec
-        .run(&cmd)
-        .map_err(|e| DeployError::failed(format!("{} could not run: {e}", cmd.display())))?;
-    if !out.success() {
-        return Ok(format!(
-            "the node project's Compose configuration cannot be read yet ({})",
-            last_line(&format!("{}\n{}", out.stdout, out.stderr))
-        ));
-    }
-    let extra = verify_node_images(env.opts.profile, &out.stdout).map_err(DeployError::failed)?;
-    let also = if extra.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " (the instance's other overlays also build: {})",
-            extra.join(", ")
-        )
-    };
-    Ok(format!("the images this host holds cannot be listed through the release's scripts, so the stage is offered on every run; a repeat is a cached rebuild{also}"))
+/// What the read-only look at the node project found.
+enum Inspected {
+    /// A command did not answer (no node account yet, no daemon to ask): not
+    /// an error of the plan, and the stage's own run reads it again.
+    Unreadable(Failure),
+    /// The project fits the profile; the images other overlays also build.
+    Fits(Vec<String>),
 }
 
 fn failure_of(cmd: &Command, out: &Outcome) -> Failure {
@@ -251,21 +254,101 @@ fn failure_of(cmd: &Command, out: &Outcome) -> Failure {
     }
 }
 
+/// Reads the node project as the node account and checks it against the
+/// profile. All of it goes through the release's wrapper, so the Compose that
+/// answers is the one the build will use, with the account's own plugin
+/// directories, not root's.
+///
+/// For pods-only that is three reads: the Compose version (the overlay's tags
+/// need [`OVERLAY_MIN_COMPOSE`]), the resolved images, and the resolved
+/// configuration as JSON, which must hold none of the work plane.
+///
+/// # Errors
+/// The first check that failed, or a command that could not be run at all.
+fn inspect(env: &mut Env<'_, '_>) -> Result<Inspected, Failure> {
+    let pods_only = env.opts.profile == Profile::PodsOnly;
+    if pods_only {
+        let cmd = wrapper(env, &["node", "version", "--short"], Effect::Reads);
+        let out = run(env, &cmd)?;
+        if !out.success() {
+            return Ok(Inspected::Unreadable(failure_of(&cmd, &out)));
+        }
+        let (major, minor, patch) = OVERLAY_MIN_COMPOSE;
+        match parse_compose_version(&out.stdout) {
+            Some(v) if version_at_least(&v, major, minor, patch) => {}
+            other => {
+                return Err(Failure {
+                    what: "the node account's Docker Compose".into(),
+                    output: format!(
+                        "it is {}; the pods-only overlay needs {major}.{minor}.{patch} or later, because it uses the `!override` tag, which older releases do not read (they would merge the lists and leave the work plane in). Upgrade the Docker Compose plugin the node account runs (docker-compose-plugin, or its own ~/.docker/cli-plugins), then run again",
+                        other.unwrap_or_else(|| "not a version this flow can read".to_owned())
+                    ),
+                })
+            }
+        }
+    }
+    let cmd = wrapper(env, &["node", "config", "--images"], Effect::Reads);
+    let out = run(env, &cmd)?;
+    if !out.success() {
+        return Ok(Inspected::Unreadable(failure_of(&cmd, &out)));
+    }
+    let extras = verify_node_images(env.opts.profile, &out.stdout).map_err(|why| Failure {
+        what: "the node project's images".into(),
+        output: why,
+    })?;
+    if pods_only {
+        let cmd = wrapper(env, &["node", "config", "--format", "json"], Effect::Reads);
+        let out = run(env, &cmd)?;
+        if !out.success() {
+            return Ok(Inspected::Unreadable(failure_of(&cmd, &out)));
+        }
+        if let Err(found) = crate::resolved::verify_pods_only(&out.stdout) {
+            return Err(Failure {
+                what: "the node project still has the work plane, or it could not be checked".into(),
+                output: format!(
+                    "{}\nthe pods-only profile is the overlay alone: another overlay in STRATUM_NODE_OVERRIDES, or a Compose that did not apply the overlay's tags, leaves these in. Nothing was built",
+                    found.join("\n")
+                ),
+            });
+        }
+    }
+    Ok(Inspected::Fits(extras))
+}
+
+/// The read-only check: what Compose resolves for the node project, as the
+/// node account, must fit the profile. A configuration that cannot be read yet
+/// is not an error here (the stage's own run reads it again and reports it).
+///
+/// # Errors
+/// A resolved project that is not the profile's.
+pub fn check(env: &mut Env<'_, '_>) -> Result<String, DeployError> {
+    match inspect(env).map_err(|f| DeployError::failed(format!("{}: {}", f.what, f.output)))? {
+        Inspected::Unreadable(f) => Ok(format!(
+            "the node project's Compose configuration cannot be read yet ({})",
+            last_line(&f.output)
+        )),
+        Inspected::Fits(extra) => {
+            let also = if extra.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (the instance's other overlays also build: {})",
+                    extra.join(", ")
+                )
+            };
+            Ok(format!("the images this host holds cannot be listed through the release's scripts, so the stage is offered on every run; a repeat is a cached rebuild{also}"))
+        }
+    }
+}
+
 /// Runs the stage: verify, then build, node project first.
 ///
 /// # Errors
 /// The command that failed and its output.
 pub fn execute(env: &mut Env<'_, '_>) -> Result<(), Failure> {
-    let config = wrapper(env, &["node", "config", "--images"], Effect::Reads);
-    let out = run(env, &config)?;
-    if !out.success() {
-        return Err(failure_of(&config, &out));
-    }
-    if let Err(why) = verify_node_images(env.opts.profile, &out.stdout) {
-        return Err(Failure {
-            what: "the node project's images".into(),
-            output: why,
-        });
+    match inspect(env)? {
+        Inspected::Unreadable(failure) => return Err(failure),
+        Inspected::Fits(_) => {}
     }
     run_ok(env, &wrapper(env, &["node", "build"], Effect::Changes))?;
     if env.opts.profile == Profile::Full {
@@ -334,14 +417,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pins_are_read_from_syntax_and_from_lines_that_name_a_digest() {
-        let text = "# syntax=docker/dockerfile:1.29.0@sha256:aaa\nFROM rust:1.99-slim@sha256:bbb AS tools\nFROM tools AS workspace\nFROM gcr.io/x/cc:nonroot@sha256:ccc AS gate\nFROM gcr.io/x/cc:nonroot@sha256:ccc AS pod\nRUN echo FROM nothing@sha256:ddd\n";
+    fn inputs_are_read_from_syntax_and_from_froms_and_marked_pinned_or_not() {
+        let text = "# syntax=docker/dockerfile:1.29.0@sha256:aaa\nFROM rust:1.99-slim@sha256:bbb AS tools\nFROM tools AS workspace\nFROM --platform=$BUILDPLATFORM gcr.io/x/cc:nonroot@sha256:ccc AS gate\nFROM gcr.io/x/cc:nonroot@sha256:ccc AS pod\nFROM debian:12-slim AS loose\nFROM gate\nFROM scratch\nRUN echo FROM nothing@sha256:ddd\n";
         assert_eq!(
             pinned_inputs(text),
             [
-                "BuildKit frontend: docker/dockerfile:1.29.0@sha256:aaa",
-                "base image: rust:1.99-slim@sha256:bbb",
-                "base image: gcr.io/x/cc:nonroot@sha256:ccc",
+                "BuildKit frontend: docker/dockerfile:1.29.0@sha256:aaa (pinned)",
+                "base image: rust:1.99-slim@sha256:bbb (pinned)",
+                "base image: gcr.io/x/cc:nonroot@sha256:ccc (pinned)",
+                "base image: debian:12-slim (NOT pinned by digest)",
             ]
         );
     }
@@ -375,18 +459,23 @@ mod tests {
             why.contains("must not be there") && why.contains("overlay was not applied"),
             "{why}"
         );
-        // Other overlays (memory sidecar, egress) add images; they are allowed
-        // and reported, for either profile.
-        let more = format!("{full}stratum-egress:1\nruvnet/ruvector-postgres:2.0.5\n");
+        // Another overlay (the memory sidecar, for one) adds an image; it is
+        // allowed and reported, for either profile. The image check is only a
+        // first look: that the work plane is gone is decided from the
+        // resolved configuration (`resolved`), and the egress service, whose
+        // image is stratum-egress-jobs, is refused for pods-only there and in
+        // preflight.
+        let more = format!("{full}ruvnet/ruvector-postgres:2.0.5\n");
         assert_eq!(
             verify_node_images(Profile::Full, &more),
-            Ok(vec![
-                "ruvnet/ruvector-postgres".to_owned(),
-                "stratum-egress".to_owned()
-            ])
+            Ok(vec!["ruvnet/ruvector-postgres".to_owned()])
         );
-        assert!(
-            verify_node_images(Profile::PodsOnly, &format!("{pods}stratum-egress:1\n")).is_ok()
+        assert_eq!(
+            verify_node_images(
+                Profile::PodsOnly,
+                &format!("{pods}ruvnet/ruvector-postgres:2.0.5\n")
+            ),
+            Ok(vec!["ruvnet/ruvector-postgres".to_owned()])
         );
     }
 }

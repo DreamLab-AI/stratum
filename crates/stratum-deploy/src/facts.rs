@@ -81,9 +81,6 @@ pub trait Facts {
     fn disk_free_bytes(&self, path: &Path) -> Option<u64>;
     /// The installed `dockerd` version, such as `29.9.2`; `None` when it is not installed.
     fn engine_version(&self) -> Option<String>;
-    /// The installed Docker Compose plugin's version, such as `2.29.1`;
-    /// `None` when `docker compose version` does not answer.
-    fn compose_version(&self) -> Option<String>;
     /// The SHA-256 of a regular file as lower-case hex; `Ok(None)` when it does not exist.
     ///
     /// # Errors
@@ -163,7 +160,8 @@ pub fn parse_engine_version(output: &str) -> Option<String> {
 /// `v2.29.1`, possibly with a suffix such as `-desktop.1`) into its text.
 #[must_use]
 pub fn parse_compose_version(output: &str) -> Option<String> {
-    let version = output.trim().trim_start_matches('v');
+    let trimmed = output.trim();
+    let version = trimmed.strip_prefix('v').unwrap_or(trimmed);
     (!version.is_empty()
         && version.starts_with(|c: char| c.is_ascii_digit())
         && version
@@ -173,17 +171,25 @@ pub fn parse_compose_version(output: &str) -> Option<String> {
 }
 
 /// `true` when `version` (`2.24.4`, `2.24.4-desktop.1`) is at least
-/// `major.minor.patch`. A version that does not parse is never enough.
+/// `major.minor.patch`. A version that does not parse is never enough, and a
+/// pre-release of the very version asked for (`2.24.4-rc.1`) is not it yet;
+/// a vendor suffix such as `-desktop.1` is.
 #[must_use]
 pub fn version_at_least(version: &str, major: u32, minor: u32, patch: u32) -> bool {
-    let core = version.split(['-', '+']).next().unwrap_or("");
+    let (core, suffix) = version.split_once(['-', '+']).unwrap_or((version, ""));
+    let pre_release = ["rc", "alpha", "beta", "dev", "pre"]
+        .iter()
+        .any(|p| suffix.starts_with(p));
     let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
     match (
         parts.next().flatten(),
         parts.next().flatten(),
         parts.next().flatten(),
     ) {
-        (Some(a), Some(b), Some(c)) => (a, b, c) >= (major, minor, patch),
+        (Some(a), Some(b), Some(c)) => {
+            (a, b, c) > (major, minor, patch)
+                || ((a, b, c) == (major, minor, patch) && !pre_release)
+        }
         _ => false,
     }
 }
@@ -329,23 +335,28 @@ impl Facts for HostFacts {
         parse_engine_version(&capture("dockerd", &["--version"])?)
     }
 
-    fn compose_version(&self) -> Option<String> {
-        parse_compose_version(&capture("docker", &["compose", "version", "--short"])?)
-    }
-
     fn file_sha256(&self, path: &Path) -> io::Result<Option<String>> {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
+        // One open, then everything on the descriptor: a name checked and
+        // opened separately could be swapped between the two. NOFOLLOW
+        // refuses a symlink at the last component; NONBLOCK keeps a FIFO
+        // from holding the run, and the descriptor's own type is then checked.
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(i32::try_from(flags.bits()).unwrap_or(0))
+            .open(path)
+        {
+            Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        if !meta.file_type().is_file() {
+        if !file.metadata()?.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a regular file",
             ));
         }
-        let mut file = fs::File::open(path)?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0_u8; 64 * 1024].into_boxed_slice();
         loop {
@@ -538,6 +549,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hashing_opens_once_and_takes_only_a_regular_file() {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.tgz");
+        fs::write(&file, b"abc").unwrap();
+        let facts = HostFacts;
+        assert_eq!(
+            facts.file_sha256(&file).unwrap().as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(facts.file_sha256(&dir.path().join("none")).unwrap(), None);
+        // A link at the last component is refused, not followed.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(facts.file_sha256(&link).is_err());
+        // A FIFO is refused at once; a blocking open would have held the run.
+        let fifo = dir.path().join("fifo");
+        mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        assert!(facts.file_sha256(&fifo).is_err());
+        assert!(facts.file_sha256(dir.path()).is_err(), "a directory");
+    }
+
+    #[test]
     fn ss_output_is_parsed_for_both_families() {
         let out = "LISTEN 0 4096 127.0.0.1:7470 0.0.0.0:*\nLISTEN 0 4096 [::1]:7471 [::]:*\nLISTEN 0 128 *:22 *:*\nLISTEN 0 1 0.0.0.0:80 0.0.0.0:*\n";
         let l = parse_ss(out);
@@ -617,6 +651,12 @@ mod tests {
         assert!(version_at_least("2.30.0", 2, 24, 4));
         assert!(version_at_least("3.0.0", 2, 24, 4));
         assert!(version_at_least("2.24.4-desktop.1", 2, 24, 4));
+        assert!(
+            !version_at_least("2.24.4-rc.1", 2, 24, 4),
+            "a pre-release is not the release"
+        );
+        assert!(version_at_least("2.25.0-rc.1", 2, 24, 4));
+        assert_eq!(parse_compose_version("vv2.1.1"), None);
         assert!(!version_at_least("2.24.3", 2, 24, 4));
         assert!(!version_at_least("2.9.9", 2, 24, 4), "numeric, not textual");
         assert!(!version_at_least("2.24", 2, 24, 4));
