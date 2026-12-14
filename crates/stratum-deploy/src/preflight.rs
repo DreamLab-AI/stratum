@@ -169,6 +169,8 @@ pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
         _ => None,
     };
     if let Some(machine) = machine {
+        // G2c will bring this back for the pods-only profile: the node
+        // account's own daemon (S3) is installed from the same two inputs.
         // Nothing in the pods-only profile uses the extras archive or
         // `slirp4netns` until the node account's own daemon has a stage (S3),
         // so a pods-only run does not demand them. When they are given, they
