@@ -195,21 +195,27 @@ fn vs14_another_members_key_cannot_write_the_vault() {
     let before = stack.signed_as(&a, "GET", &manifest_path, None);
     assert_eq!(before.status, 200);
 
-    let evil = b"{\"format\":\"stratum-vault-manifest/1\",\"vault\":\"main\",\"revision\":9,\"files\":[]}";
+    let evil =
+        b"{\"format\":\"stratum-vault-manifest/1\",\"vault\":\"main\",\"revision\":9,\"files\":[]}";
     let blob = a.pod(&format!("vault/main/blobs/{}", "0".repeat(64)));
     for (method, target, body, extra) in [
-        ("PUT", manifest_path.as_str(), Some(&evil[..]), vec![("If-None-Match", "*")]),
+        (
+            "PUT",
+            manifest_path.as_str(),
+            Some(&evil[..]),
+            vec![("If-None-Match", "*")],
+        ),
         ("PUT", manifest_path.as_str(), Some(&evil[..]), vec![]),
-        ("PUT", blob.as_str(), Some(&b"x"[..]), vec![("If-None-Match", "*")]),
+        (
+            "PUT",
+            blob.as_str(),
+            Some(&b"x"[..]),
+            vec![("If-None-Match", "*")],
+        ),
         ("DELETE", manifest_path.as_str(), None, vec![]),
     ] {
-        let response = stack.signed_as_with(
-            &b,
-            method,
-            target,
-            body.map(|bytes| (bytes, OCTET)),
-            &extra,
-        );
+        let response =
+            stack.signed_as_with(&b, method, target, body.map(|bytes| (bytes, OCTET)), &extra);
         assert!(
             matches!(response.status, 401 | 403 | 404),
             "{method} {target}: {} {}",
@@ -279,7 +285,11 @@ fn vs4_a_stale_manifest_etag_is_refused_by_the_real_pod() {
     assert_eq!(refused.code, PRECONDITION, "{refused}");
     let d3 = device(&stack, "d3");
     vault(&stack, &a, "pull", &d3).ok();
-    assert_eq!(notes(&d3)["n.md"], b"two", "d2's refused push published nothing");
+    assert_eq!(
+        notes(&d3)["n.md"],
+        b"two",
+        "d2's refused push published nothing"
+    );
 }
 
 /// VS9: an offline conflict keeps both versions, in both places.
@@ -306,7 +316,11 @@ fn vs9_an_offline_conflict_keeps_both_versions_in_both_places() {
     vault(&stack, &a, "push", &d2).ok();
     vault(&stack, &a, "pull", &d1).ok();
     assert_eq!(notes(&d1), notes(&d2));
-    assert_eq!(notes(&d1).len(), 2, "both versions are on both devices and in the pod");
+    assert_eq!(
+        notes(&d1).len(),
+        2,
+        "both versions are on both devices and in the pod"
+    );
 }
 
 /// VS12: a delete and a rename made offline survive a reconnect.
@@ -377,7 +391,11 @@ fn vs6_a_push_killed_before_the_manifest_leaves_the_last_revision() {
     // Many new notes: the client paces its requests, so the push takes long
     // enough to be cut part way.
     for i in 0..120 {
-        put_note(&d1, &format!("bulk/note {i:03}.md"), format!("note {i}").as_bytes());
+        put_note(
+            &d1,
+            &format!("bulk/note {i:03}.md"),
+            format!("note {i}").as_bytes(),
+        );
     }
     let connect = stack.gate().to_string();
     let mut child = Command::new(&binaries().stratum)

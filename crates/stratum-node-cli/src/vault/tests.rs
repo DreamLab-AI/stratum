@@ -469,7 +469,7 @@ fn vs7_a_pull_applies_a_revision_whole_or_not_at_all() {
     pod.store
         .borrow_mut()
         .blobs
-        .insert(sha(b"two"), b"tampered".to_vec());
+        .insert(sha(b"two"), b"tw0".to_vec());
     let err = pull(&pod, b.path()).expect_err("mismatch");
     assert!(err.to_string().contains("incomplete"), "{err}");
     assert_eq!(tree(b.path()).len(), 1);
@@ -737,9 +737,12 @@ fn vs15_a_link_planted_on_a_pull_path_is_refused() {
 
 #[test]
 fn vs16_a_hostile_manifest_writes_nothing_outside_the_folder() {
-    let (pod, d) = (MemPod::default(), dir());
-    let outside = dir();
-    let parent = d.path().parent().expect("parent").to_owned();
+    let pod = MemPod::default();
+    // The folder sits inside a private parent, so an escape lands where the
+    // test can see it and nowhere else.
+    let outer = dir();
+    let folder = outer.path().join("vault");
+    fs::create_dir(&folder).expect("folder");
     let entry = |path: &str| Entry {
         path: path.to_owned(),
         pod: sha(b"x"),
@@ -757,12 +760,11 @@ fn vs16_a_hostile_manifest_writes_nothing_outside_the_folder() {
         ".stratum-vault/state.json",
     ] {
         pod.put_as_other_device(&Manifest::new("main", 1, vec![entry(path)]));
-        let err = pull(&pod, d.path()).expect_err(path);
+        let err = pull(&pod, &folder).expect_err(path);
         assert!(err.to_string().contains("refused"), "{path}: {err}");
-        assert!(tree(d.path()).is_empty(), "{path}");
-        assert!(!parent.join("escape.md").exists());
-        assert!(!outside.path().join("escape.md").exists());
-        assert!(State::load(d.path()).expect("load").is_none());
+        assert!(tree(&folder).is_empty(), "{path}");
+        assert!(!outer.path().join("escape.md").exists(), "{path}");
+        assert!(State::load(&folder).expect("load").is_none());
     }
 }
 
