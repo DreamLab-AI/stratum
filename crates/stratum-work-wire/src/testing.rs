@@ -212,6 +212,8 @@ struct RunnerState {
     containers: BTreeMap<LeaseId, Model>,
     create: CreateBehaviour,
     reserve: ReserveBehaviour,
+    /// Markers that appear on a slot when a reserve for it arrives.
+    marks_on_reserve: BTreeMap<String, SlotMarker>,
     wipe: WipeBehaviour,
     delay: Duration,
     unreachable: bool,
@@ -301,6 +303,7 @@ impl ScriptedRunner {
             containers: BTreeMap::new(),
             create: CreateBehaviour::Run,
             reserve: ReserveBehaviour::Ok,
+            marks_on_reserve: BTreeMap::new(),
             wipe: WipeBehaviour::Ok(0),
             delay: Duration::ZERO,
             unreachable: false,
@@ -446,6 +449,55 @@ impl ScriptedRunner {
             }
             None => false,
         }
+    }
+
+    /// Has `marker` appear on the slot `slot` when the next reserve for it
+    /// arrives, once, as a marker the host wrote after the controller last
+    /// read the runner would.
+    ///
+    /// Until then `/v1/info` shows the slot unmarked, so a controller's
+    /// own reads of the runner never see the marker early: a test that
+    /// writes the marker with [`ScriptedRunner::update_slot`] instead
+    /// races every background read. The reserve is then answered as the
+    /// [`ReserveBehaviour`] in force answers it for a slot with that
+    /// marker (`Ok` refuses it 409 `workspace_mismatch` with the field
+    /// `marker` when it names another owner or generation). A reserve for
+    /// a slot the runner does not list leaves the marker waiting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use stratum_node_core::DidNostr;
+    /// use stratum_work_wire::runner::{ReserveRequest, SlotInfo, SlotMarker};
+    /// use stratum_work_wire::testing::ScriptedRunner;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// let node = DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?;
+    /// let owner = DidNostr::from_hex("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")?;
+    /// let other = DidNostr::from_hex("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")?;
+    /// let runner = ScriptedRunner::start(dir.path().join("runner.sock"), node)?;
+    /// runner.set_slots(vec![SlotInfo {
+    ///     slot: "slot0".to_owned(),
+    ///     total_bytes: 1_182_793_728,
+    ///     usable_bytes: Some(1_077_936_128),
+    ///     marker: None,
+    ///     wiping: false,
+    ///     problem: None,
+    /// }]);
+    /// let foreign = SlotMarker { owner: other, generation: 9 };
+    /// runner.mark_on_reserve("slot0", foreign);
+    /// assert_eq!(runner.slots()[0].marker, None, "not yet");
+    /// let request = ReserveRequest { owner, generation: 1, min_usable_bytes: 1 << 30 };
+    /// assert!(runner.client().reserve("slot0", &request).is_err(), "refused");
+    /// assert_eq!(runner.slots()[0].marker, Some(foreign), "now it shows");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn mark_on_reserve(&self, slot: &str, marker: SlotMarker) {
+        lock(&self.state)
+            .marks_on_reserve
+            .insert(slot.to_owned(), marker);
     }
 
     /// Sets how the next reserves are answered ([`ReserveBehaviour::Ok`]
@@ -886,9 +938,16 @@ fn reserve(slot: &str, body: &[u8], state: &Mutex<RunnerState>) -> Option<Answer
     if behaviour == ReserveBehaviour::Down {
         return None;
     }
+    if s.info.slots.iter().all(|i| i.slot != slot) {
+        return Some(no_slot());
+    }
+    let mark = s.marks_on_reserve.remove(slot);
     let Some(found) = s.info.slots.iter_mut().find(|i| i.slot == slot) else {
         return Some(no_slot());
     };
+    if mark.is_some() {
+        found.marker = mark;
+    }
     Some(match behaviour {
         ReserveBehaviour::Mismatch(field) => mismatch(field),
         ReserveBehaviour::TooSmall => refuse(

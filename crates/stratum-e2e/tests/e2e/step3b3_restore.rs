@@ -63,9 +63,10 @@ const EXIT_CONSENT_REFUSED: i32 = 42;
 const KEPT_FILE: &str = "kept.txt";
 const KEPT_BODY: &str = "earlier-body";
 
-/// The writer image: puts [`KEPT_FILE`] in the workspace.
+/// The writer image: puts [`KEPT_FILE`] in the workspace. Gated, like every
+/// image here ([`wait_probe_ran`]).
 fn writer() -> JobImage {
-    JobImage::probe(
+    JobImage::gated_probe(
         "ws-write",
         &["workspace-write", "--name", KEPT_FILE, "--body", KEPT_BODY],
     )
@@ -73,7 +74,7 @@ fn writer() -> JobImage {
 
 /// The reader image: reads [`KEPT_FILE`] back.
 fn reader() -> JobImage {
-    JobImage::probe("ws-read", &["workspace-read", "--name", KEPT_FILE])
+    JobImage::gated_probe("ws-read", &["workspace-read", "--name", KEPT_FILE])
 }
 
 fn images() -> Vec<JobImage> {
@@ -172,12 +173,21 @@ fn assert_install_finds_no_slot(stack: &WorkStack, tenant: &Tenant, application:
 }
 
 /// A job that ran its probe once and left it for a retry: `pending`, one
-/// attempt, exit 0. The store writes the state, the counted attempt and
-/// the exit code in one statement, also when the probe exits before its
-/// lease is recorded `started`, so the wait needs no condition on the code:
-/// a null one here is the node's fault, not the wait's.
+/// attempt, exit 0.
+///
+/// The probe is held until its lease is recorded `started`, which is after
+/// the runner has read the container's limits, and released from here. A
+/// probe that did its work and exited before that read would have no
+/// cgroup scope left to read, and the runner fails that closed on purpose
+/// (E3b.19): the attempt is counted `limits_not_applied` with no exit code
+/// and the job waits 30 s for a retry that can lose the same race. The
+/// fake engine starts the process at once, so how fast the probe runs
+/// against the runner's read is a matter of the machine's load, and the
+/// gate takes it out of the test.
 fn wait_probe_ran(stack: &WorkStack, tenant: &Tenant, installation: &str, period: u64) -> Value {
-    stack.run_period(tenant, installation, period);
+    let created = stack.run_period(tenant, installation, period);
+    let job_id = created["job"].as_str().expect("a job ID").to_owned();
+    stack.release_gated_attempt(&job_id, 1, JOB);
     let job = stack.wait_job(tenant, installation, period, JOB, |job| {
         job["state"] == "pending" && job["attempts"] == 1
     });

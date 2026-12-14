@@ -633,7 +633,12 @@ fn e3b_28_a_crash_between_reservation_and_marker_is_finished_by_the_reconcile() 
 ///
 /// The scripted runner refuses every reserve or none, so the "next slot"
 /// half uses a slot that gained a marker after the controller last read
-/// the runner; the emptiness refusal itself is the second half.
+/// the runner; the emptiness refusal itself is the second half. The
+/// marker appears when the reserve for the slot arrives
+/// ([`ScriptedRunner::mark_on_reserve`]) and not before: the slot pass
+/// reads the runner on every wake and at least every 30 s and would
+/// quarantine a free slot that shows a marker as `marker_on_free_slot`,
+/// which is right, and not the refused reserve this test is about.
 #[test]
 fn e3b_28_a_failed_emptiness_check_quarantines_and_reserves_the_next_slot() {
     let work = slot_node(vec![slot("slot0"), slot("slot1"), slot("slot2")]);
@@ -642,8 +647,9 @@ fn e3b_28_a_failed_emptiness_check_quarantines_and_reserves_the_next_slot() {
     let application = approved(&work, 0xab, "write");
     let stale = marker(key(0x61).public(), 9);
 
-    // slot0 holds something the controller's last reading does not show.
-    change_slot(&work.runner, "slot0", |s| s.marker = Some(stale));
+    // slot0 holds something the controller's last reading does not show,
+    // and no reading shows it before the reserve does.
+    work.runner.mark_on_reserve("slot0", stale);
     let created = install(node, &tenant_a(), &application, "write");
     let r = consent(node, &tenant_a(), &created);
     assert_eq!(
