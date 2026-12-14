@@ -1,7 +1,9 @@
 //! TU6: every action the terminal UI plans, mapped to the library function
-//! it will call. The test fails when an action has no entry, when a named
-//! function is missing, or when the matching command no longer calls it, so
-//! a view or a question cannot be reimplemented beside its command.
+//! it will call. The tests fail when a named function is missing, when the
+//! matching command no longer calls it, when an operation the contract's
+//! TU40 and TU41 rows list has no entry, and when an entry's operation
+//! leaves those rows. They do not discover a view the contract does not
+//! list by those words: the views are held to the TU21 row by name.
 //!
 //! The map is honest about what slice G1 split. A view is split into a data
 //! function and a renderer. An operation is split only as far as its
@@ -315,9 +317,9 @@ fn tu6_the_actions_are_the_contracts() {
             .to_owned()
     };
     let rows = format!("{} {}", row("TU40"), row("TU41")).to_lowercase();
+    // Entry to contract: every operation word is still in the contract.
     for entry in ACTIONS {
-        // The contract lists yes-or-no and typed operations; peer add and
-        // member cancel are the CLI's own and are not in those rows.
+        // Peer add and member cancel are the CLI's own and are not in those rows.
         if matches!(entry.name, "peer add" | "member cancel") {
             continue;
         }
@@ -326,6 +328,36 @@ fn tu6_the_actions_are_the_contracts() {
                 rows.contains(&word.to_lowercase()),
                 "{}: TU40/TU41 no longer mention {word:?}",
                 entry.name
+            );
+        }
+    }
+    // Contract to entry: every operation the two rows list has an entry, so
+    // a verb added to the contract without a library function fails here.
+    for id in ["TU40", "TU41"] {
+        let row = row(id);
+        let cell = row
+            .split('|')
+            .nth(2)
+            .expect("the expectation cell")
+            .to_lowercase();
+        let list = cell
+            .split(" ask yes or no")
+            .next()
+            .and_then(|head| head.split(" need the operator").next())
+            .expect("the list of operations");
+        for item in list
+            .replace(" and ", ",")
+            .replace(" or ", ",")
+            .split(',')
+            .map(|item| item.trim().trim_start_matches("the ").to_owned())
+            .filter(|item| !item.is_empty())
+        {
+            assert!(
+                ACTIONS
+                    .iter()
+                    .filter_map(|a| a.contract_word)
+                    .any(|word| item.contains(&word.to_lowercase())),
+                "{id} lists {item:?}, which no tui_map entry names"
             );
         }
     }

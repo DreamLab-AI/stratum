@@ -21,6 +21,19 @@ const BACKUPS: &str = "/api/v1/backups";
 const PEERS: &str = "/api/v1/federation/peers";
 const SLOTS: &str = "/api/v1/workspace/slots";
 
+/// Writes bidirectional controls as escapes, so no golden file holds a
+/// character that hides how it reads. Applied to both sides of the compare.
+fn visible(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                format!("\\u{{{:x}}}", u32::from(c))
+            }
+            other => other.to_string(),
+        })
+        .collect()
+}
+
 /// Compares a run against its recorded golden file, or records it.
 fn golden(name: &str, run: &Run) {
     let mut text = String::new();
@@ -31,6 +44,7 @@ fn golden(name: &str, run: &Run) {
         run.stdout, run.stderr
     )
     .expect("string");
+    let text = visible(&text);
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(format!("{name}.txt"));

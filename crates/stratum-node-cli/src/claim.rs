@@ -290,7 +290,9 @@ impl Session {
     ///
     /// ```no_run
     /// use stratum_node_cli::{Output, OutputFormat, Session};
-    /// use stratum_node_core::ClaimBody;
+    /// use stratum_node_core::{
+    ///     ChallengeId, ClaimBody, ClaimFields, NostrSecretKey, Revision, Sha256Digest, UnixTime,
+    /// };
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let session = Session::new(
@@ -298,7 +300,18 @@ impl Session {
     ///     Some("operator.nsec".into()),
     ///     Output::new(OutputFormat::Human),
     /// );
-    /// # let body: ClaimBody = unimplemented!();
+    /// // In practice the body is the one `claim_check` returned.
+    /// let node = NostrSecretKey::from_hex(&"06".repeat(32))?.public();
+    /// let operator = stratum_node_cli::load_key_file(std::path::Path::new("operator.nsec"))?.public();
+    /// let body = ClaimBody::new(ClaimFields {
+    ///     nonce: ChallengeId::from_bytes([9; 16]),
+    ///     node,
+    ///     claimant: operator,
+    ///     expires_at: UnixTime::from_secs(1_700_000_300),
+    ///     base_revision: Revision::new(0),
+    ///     config_sha256: Sha256Digest::of(b"seed"),
+    /// });
+    /// // Signs the host's own forward, not the session's URL.
     /// let authorization =
     ///     session.claim_sign("http://127.0.0.1:7460/api/v1/bootstrap/claim", &body)?;
     /// # let _ = authorization;
