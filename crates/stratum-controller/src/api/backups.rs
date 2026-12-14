@@ -267,7 +267,9 @@ fn delete_error(err: BackupDeleteError<DeleteRefusal>) -> ApiError {
         BackupDeleteError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
         }
-        BackupDeleteError::Effect(DeleteRefusal::NotFound) => ApiError::not_found(),
+        BackupDeleteError::Effect(DeleteRefusal::NotFound) => {
+            ApiError::not_found_because("no backup of that name is held")
+        }
         BackupDeleteError::Effect(DeleteRefusal::NotABackup) => {
             ApiError::conflict("that entry is not a backup directory this node can delete")
         }

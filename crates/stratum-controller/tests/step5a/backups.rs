@@ -749,7 +749,13 @@ fn fr27_a_new_operation_for_a_recorded_deletion_writes_no_second_record() {
     assert_eq!(deleted_records(&rig.node).len(), 1, "no second record");
     // And now there is nothing for any operation to find.
     rig.node.clock.advance(1);
-    assert_eq!(delete(&rig.node, &name, &op("third")).status, 404);
+    let third = delete(&rig.node, &name, &op("third"));
+    assert_eq!(third.status, 404);
+    assert!(
+        third.text().contains("no backup of that name"),
+        "a plain not found: {}",
+        third.text()
+    );
     assert_eq!(deleted_records(&rig.node).len(), 1);
 }
 

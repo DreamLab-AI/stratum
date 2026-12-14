@@ -334,7 +334,18 @@ pub(crate) fn take_out_of_service(
                     DeleteRefusal::Io(e.into())
                 }
             })?;
-            fsync(&root)?;
+            if let Err(errno) = fsync(&root) {
+                // The rename may not be durable: put the backup back, so a
+                // failed step never leaves it hidden.
+                let _ = renameat_with(
+                    &root,
+                    tomb_c.as_c_str(),
+                    &root,
+                    name_c.as_c_str(),
+                    RenameFlags::NOREPLACE,
+                );
+                return Err(errno.into());
+            }
             Ok(BackupTaken::Renamed { checkpoint })
         }
         Err(Errno::NOENT) => match tomb_stat {
@@ -732,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flat_backup_has_a_size_and_a_deep_one_has_none() {
+    fn a_flat_backup_has_the_size_of_its_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let backups = dir.path().join("backups");
         std::fs::create_dir(&backups).expect("backups");
@@ -774,6 +785,11 @@ mod tests {
         std::fs::create_dir(backups.join(format!("{DELETING_PREFIX}{NAME}"))).expect("tomb");
         assert!(put_back(&backups, NAME).is_err());
         assert!(backups.join(NAME).join("file").is_file());
+        // Not even over an empty directory, which a plain rename would take.
+        std::fs::remove_dir_all(backups.join(NAME)).expect("remove");
+        std::fs::create_dir(backups.join(NAME)).expect("empty backup");
+        assert!(put_back(&backups, NAME).is_err());
+        assert!(backups.join(format!("{DELETING_PREFIX}{NAME}")).is_dir());
     }
 
     #[test]
