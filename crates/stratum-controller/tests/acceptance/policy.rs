@@ -84,6 +84,33 @@ fn e1_1_binary_refuses_non_loopback_listen() {
     assert!(listing(&volume.state).is_empty(), "nothing created");
 }
 
+/// A `--listen` host name that resolves to nothing is refused by the binary
+/// before the state directory is touched: nothing is created, so the lock
+/// was never taken.
+#[test]
+fn e1_1_binary_refuses_an_unresolvable_listen_name_before_the_lock() {
+    let volume = Volume::new();
+    let output = stratumd([
+        "serve",
+        "--state-dir",
+        volume.state.to_str().expect("utf-8"),
+        "--listen",
+        "does-not-exist.invalid:7460",
+        "--bind-private-network",
+    ]);
+    assert!(
+        !output.status.success(),
+        "exit status: {}",
+        output_text(&output)
+    );
+    assert!(
+        output_text(&output).contains("does-not-exist.invalid"),
+        "the name is in the reason: {}",
+        output_text(&output)
+    );
+    assert!(listing(&volume.state).is_empty(), "nothing created");
+}
+
 /// Starts a server on `0.0.0.0:0` with private-network binding asserted and
 /// returns it with the `127.0.0.1` address of its port.
 fn private_network_server() -> (Volume, Server, SocketAddr) {
