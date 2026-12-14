@@ -42,7 +42,7 @@ Rows are those of the [Step 5 contract](../../expectations/step-5.md). FR1 to FR
 | FR8 | SHOWN | A suspension made after the backup and re-applied before the gate started read `enforced` once the gate and proxy ran. |
 | FR9 | SHOWN | A pod file read through the restored gate had the same SHA-256 as before; an unsigned read gave 401. |
 | FR10 | SHOWN | A live installation's required secret read `missing` with 1 `secret.lost` record; after the member set it, the next scheduled occurrence ran 1 job that read it (status 200, 36 bytes). |
-| FR11 | PARTLY | No job ran between the restore and the owner's signed `resume` (count 2 before, an occurrence passed); after it, the next occurrence ran exactly 1 job (count 3). The missed-run policy is `run-latest` and the earlier occurrences were not made up, which is the fault of [issue #118](https://github.com/DreamLab-AI/stratum/issues/118). Operator-cannot-resume: NOT RUN. |
+| FR11 | PARTLY | No job ran between the restore and the owner's signed `resume` (count 2 before, an occurrence passed); after it, the next occurrence ran exactly 1 job (count 3). The missed-run policy is `run-latest` and the earlier occurrences were not made up; whether that is intended is [issue #118](https://github.com/DreamLab-AI/stratum/issues/118). Operator-cannot-resume: NOT RUN. |
 | FR12 | PARTLY | A slot with a matching marker was kept for its owner; a slot whose marker was altered was quarantined (reason `marker_unreadable`). "Never mounted until wiped" and "marker names someone else" were not observed. |
 | FR13 | **FAIL as released**, then SHOWN with the fix (below) | The script as released in alpha.25 fails: `restore` exits 1 on every fresh volume ([issue #115](https://github.com/DreamLab-AI/stratum/issues/115)). The rerun with the fix of [PR #116](https://github.com/DreamLab-AI/stratum/pull/116) passed. Federated read under a restored grant: NOT RUN. |
 | FR14 | NOT RUN | Review row. |
@@ -88,7 +88,7 @@ Rows are those of the [Step 5 contract](../../expectations/step-5.md). FR1 to FR
 
 - **[Issue #115](https://github.com/DreamLab-AI/stratum/issues/115): memory restore fails on a fresh volume.** `restore` exits 1 for every member. Fixed in [PR #116](https://github.com/DreamLab-AI/stratum/pull/116), not in the alpha.25 tag.
 - **[Issue #117](https://github.com/DreamLab-AI/stratum/issues/117): a restored node's signer has no backup recipients.** The first backup on the restored node was refused with exit 19, "no backup recipient is configured", although the node's configuration still lists recipients. Setting them again works. The guide's list of what a restore leaves out now names it.
-- **[Issue #118](https://github.com/DreamLab-AI/stratum/issues/118): three faults in the schedule and backup paths.** A resumed schedule does not make up missed runs under `run-latest`; a refused replay leaves no log or audit trace; and `start` removes a stale staging directory, which is undocumented.
+- **[Issue #118](https://github.com/DreamLab-AI/stratum/issues/118): three observations.** Whether the first is a defect or the intended rule is not settled. A resumed schedule does not make up missed runs under `run-latest`; a refused replay leaves no log or audit trace; and `start` removes a stale staging directory, which is undocumented.
 
 <a id="alpha25-not-run"></a>
 ### Not run
