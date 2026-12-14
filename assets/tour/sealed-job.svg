@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 552" width="800" height="552" role="img" aria-labelledby="t d">
+  <title id="t">Applications as sealed jobs</title>
+  <desc id="d">One run of an approved application. A schedule (a cron line, in UTC or an IANA time zone) starts a job. The job container runs an approved image on its own rootless Docker daemon, with no network interface. Its one way to the pod is a lease socket opened for that run, served by the pod proxy: the proxy checks the lease, the signer signs each request with the installation's key, and the request reaches only the pod of the member who installed the application, and only the folders they granted. The job asks the same socket for its secrets, which the signer releases once per run. Only where egress is approved does the job get a second socket, through which a separate egress service connects to named destinations from the manifest. Egress is off by default and needs four things to agree: the manifest declares the destination, the administrator approves it, the node's switch is on, and the member consents to the terms by hash. The egress service refuses private, loopback, link-local and metadata addresses; a separate LAN class is also off by default.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a0f1e"/>
+      <stop offset="1" stop-color="#131c33"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#ffffff" opacity="0.05"/>
+    </pattern>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c9d3ea"/>
+    </marker>
+    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#f4d9a0"/>
+    </marker>
+    <marker id="aht" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#3fb8a5"/>
+    </marker>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.4" stop-color="#ffe2a8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffe2a8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <style>
+    .sans { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .box { fill: #111a30; stroke: #3fb8a5; stroke-width: 1.5; }
+    .boxw { fill: #2a2418; stroke: #e8a86b; stroke-width: 1.5; }
+    .boxb { fill: #111a30; stroke: #4f9fd1; stroke-width: 1.5; }
+    .boxv { fill: #161a33; stroke: #8fa0f0; stroke-width: 1.5; }
+    .h { font-size: 16px; font-weight: 700; fill: #e6eaf4; }
+    .s { font-size: 13px; fill: #a9b6d3; }
+    .k { font-size: 13px; font-weight: 700; fill: #f4d9a0; }
+    .flow { stroke: #c9d3ea; stroke-width: 1.6; fill: none; }
+    .anim { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      .tok { animation: tok 9s linear infinite; }
+      @keyframes tok {
+        0% { transform: translateX(0); opacity: 0; }
+        5% { opacity: 1; }
+        40% { transform: translateX(316px); opacity: 1; }
+        46%, 100% { transform: translateX(316px); opacity: 0; }
+      }
+    }
+  </style>
+
+  <rect width="800" height="552" rx="18" fill="url(#bg)"/>
+  <rect width="800" height="552" rx="18" fill="url(#dots)"/>
+  <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#f4d9a0">Applications as sealed jobs</text>
+  <text x="24" y="62" class="sans" font-size="14" fill="#a9b6d3">One run of an approved application, on the member's schedule</text>
+
+  <!-- schedule -->
+  <rect x="24" y="86" width="230" height="84" rx="10" class="boxw"/>
+  <text x="40" y="111" class="sans h">Schedule</text>
+  <text x="40" y="135" class="mono s" fill="#f4d9a0">30 6 * * *</text>
+  <text x="40" y="156" class="sans s">UTC, or --tz Europe/London</text>
+  <path d="M139 170 V200" class="flow" marker-end="url(#ah)"/>
+
+  <!-- job container -->
+  <rect x="24" y="204" width="230" height="200" rx="10" class="box" stroke-dasharray="7 4"/>
+  <text x="40" y="230" class="sans h">Job container</text>
+  <text x="40" y="258" class="sans s">approved image only</text>
+  <text x="40" y="278" class="sans s">own rootless Docker daemon</text>
+  <text x="40" y="298" class="sans s" fill="#e6eaf4">no network interface</text>
+  <text x="40" y="318" class="sans s">read-only root</text>
+  <text x="40" y="338" class="sans s">one run at a time</text>
+  <circle cx="254" cy="262" r="5" fill="#0a0f1e" stroke="#3fb8a5" stroke-width="2"/>
+  <circle cx="254" cy="374" r="5" fill="#0a0f1e" stroke="#e8a86b" stroke-width="2"/>
+
+  <!-- signer -->
+  <rect x="320" y="86" width="210" height="84" rx="10" class="boxv"/>
+  <text x="336" y="111" class="sans h">Signer</text>
+  <text x="336" y="135" class="sans s">holds the installation key</text>
+  <text x="336" y="155" class="sans s">and the job's secrets</text>
+
+  <!-- pod proxy -->
+  <rect x="320" y="222" width="210" height="84" rx="10" class="box"/>
+  <text x="336" y="247" class="sans h">Pod proxy</text>
+  <text x="336" y="271" class="sans s">checks this run's lease</text>
+  <text x="336" y="291" class="sans s">and has the request signed</text>
+  <path d="M410 222 V174" class="flow" marker-end="url(#ah)"/>
+  <path d="M440 174 V218" class="flow" marker-end="url(#ah)"/>
+  <text x="452" y="194" class="sans" font-size="12" fill="#a9b6d3">signature;</text>
+  <text x="452" y="209" class="sans" font-size="12" fill="#a9b6d3">a secret, once per run</text>
+
+  <!-- member pod -->
+  <rect x="586" y="222" width="190" height="84" rx="10" class="box"/>
+  <text x="602" y="247" class="sans h">Member's pod</text>
+  <text x="602" y="271" class="sans s">the installer's pod only,</text>
+  <text x="602" y="291" class="sans s">granted folders only</text>
+
+  <path d="M259 262 H316" class="flow" stroke="#3fb8a5" marker-end="url(#aht)"/>
+  <text x="262" y="250" class="sans" font-size="12" fill="#9fe6d6">lease</text>
+  <path d="M530 264 H582" class="flow" marker-end="url(#ah)"/>
+
+  <!-- egress -->
+  <rect x="320" y="332" width="210" height="84" rx="10" class="boxw"/>
+  <text x="336" y="357" class="sans h">Egress service</text>
+  <text x="336" y="381" class="sans s">a separate service</text>
+  <text x="336" y="401" class="sans s">connects, counts bytes</text>
+  <rect x="586" y="332" width="190" height="84" rx="10" class="boxw"/>
+  <text x="602" y="357" class="sans h">Destinations</text>
+  <text x="602" y="381" class="sans s">exact names and ports</text>
+  <text x="602" y="401" class="sans s">from the manifest</text>
+  <path d="M259 374 H316" class="flow" stroke="#e8a86b" stroke-dasharray="5 4" marker-end="url(#ahg)"/>
+  <text x="262" y="362" class="sans" font-size="12" fill="#f4d9a0">egress</text>
+  <path d="M530 374 H582" class="flow" stroke="#e8a86b" stroke-dasharray="5 4" marker-end="url(#ahg)"/>
+
+  <g class="anim tok"><circle cx="262" cy="262" r="11" fill="url(#glow)"/><circle cx="262" cy="262" r="3.5" fill="#fff"/></g>
+
+  <!-- the four conditions -->
+  <rect x="24" y="432" width="752" height="104" rx="12" fill="#e8a86b" fill-opacity=".07" stroke="#e8a86b" stroke-opacity=".7"/>
+  <text x="44" y="456" class="sans" font-size="14" font-weight="700" fill="#f4d9a0">Egress is off by default. A destination opens only when all four agree:</text>
+  <g class="sans s">
+    <text x="44" y="480"><tspan class="k">1</tspan><tspan x="62">the manifest declares it</tspan></text>
+    <text x="400" y="480"><tspan class="k">2</tspan><tspan x="418">the administrator approves it</tspan></text>
+    <text x="44" y="500"><tspan class="k">3</tspan><tspan x="62">the node's switch is on</tspan></text>
+    <text x="400" y="500"><tspan class="k">4</tspan><tspan x="418">the member consents to the terms, by hash</tspan></text>
+  </g>
+  <text x="44" y="524" class="sans" font-size="12" fill="#a9b6d3">The service refuses private, loopback, link-local and metadata addresses. A LAN class is separate and also off.</text>
+</svg>
