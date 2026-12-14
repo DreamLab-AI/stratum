@@ -72,7 +72,7 @@ struct ServeArgs {
     /// Path to `stratum-signer`'s administration socket.
     #[arg(long, default_value = DEFAULT_SIGNER_ADMIN_SOCKET)]
     signer_admin_socket: PathBuf,
-    /// Listen address override: IP:PORT, [IPv6]:PORT or HOST:PORT. A host
+    /// Listen address override: `IP:PORT`, `[IPv6]:PORT` or `HOST:PORT`. A host
     /// name is resolved once, at start, and must give exactly one address
     /// (in Compose, the alias of the network that carries the published
     /// port). The address must be loopback unless --bind-private-network
@@ -90,7 +90,7 @@ struct ServeArgs {
     /// peer that can reach the address it is bound to, and the Host check
     /// does not tell peers apart. Bind one network's address (HOST:PORT
     /// with an alias on that network only); an unspecified address
-    /// (0.0.0.0, [::]) binds every network of the namespace and is
+    /// (`0.0.0.0`, `[::]`) binds every network of the namespace and is
     /// warned about. Requests must still name a loopback Host; nothing
     /// else is relaxed. Requires --listen.
     #[arg(long, requires = "listen")]
