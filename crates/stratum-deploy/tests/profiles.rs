@@ -454,3 +454,101 @@ fn gd20_the_real_state_store_records_the_images_stage_by_name() {
     );
     let _ = Store::new(std::path::Path::new("/nonexistent"), 0);
 }
+
+#[test]
+fn gd30_other_overlays_may_add_images_and_the_stage_says_which() {
+    // compose.memory.yml and compose.egress.yml add services; they are legitimate
+    // for the full profile, so the stage requires the profile's images and
+    // allows more, and for pods-only requires that the proxy is absent.
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| {
+        w.extra_node_images = vec!["stratum-egress".into(), "ruvnet/ruvector-postgres".into()];
+    });
+    let run = run_agreeing(&h, tmp.path(), &options());
+    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+    assert!(
+        run.out
+            .contains("other overlays also build: ruvnet/ruvector-postgres, stratum-egress"),
+        "{}",
+        run.out
+    );
+    assert!(h.0.borrow().node_images_built);
+}
+
+#[test]
+fn gd30_on_a_fresh_host_a_dry_run_reads_what_it_can_and_does_not_fail() {
+    // Before the node account exists the wrapper cannot run Compose as it
+    // (`user stratum-node does not exist`), so the configuration cannot be read
+    // yet; a dry run says so and goes on to show the commands.
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    let mut opts = options();
+    opts.dry_run = true;
+    let run = run_agreeing(&h, tmp.path(), &opts);
+    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+    assert!(
+        run.out.contains("Compose configuration cannot be read yet")
+            && run.out.contains("user stratum-node does not exist"),
+        "{}",
+        run.out
+    );
+    assert!(run.out.contains("forum node build"));
+}
+
+#[test]
+fn gd30_a_daemon_socket_that_is_not_the_accounts_stops_the_build_with_a_remedy() {
+    // The example instance file names a tenant socket for user ID 990; the
+    // wrapper honours it, so a tenant account with another ID has no daemon there.
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| {
+        let text = format!(
+            "{}STRATUM_TENANT_DOCKER_SOCKET=/run/user/990/docker.sock\n",
+            w.texts[Path::new("/etc/stratum/instances/forum.env")]
+        );
+        w.texts
+            .insert("/etc/stratum/instances/forum.env".into(), text);
+    });
+    let run = run_agreeing(&h, tmp.path(), &options());
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(
+        run.out
+            .contains("Cannot connect to the Docker daemon of the tenant account")
+            && run.out.contains("names a socket that is not the account's"),
+        "{}",
+        run.out
+    );
+    assert!(h.0.borrow().node_images_built && !h.0.borrow().tenant_images_built);
+}
+
+#[test]
+fn gd20_a_pods_only_run_needs_no_extras_archive_or_slirp4netns_yet_and_still_checks_them_when_given(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = pods_host(tmp.path());
+    let mut opts = pods_options();
+    opts.extras = None;
+    opts.slirp = None;
+    opts.preflight_only = true;
+    run_agreeing(&h, tmp.path(), &opts).result.unwrap();
+    // The full profile still demands them.
+    let mut full = options();
+    full.extras = None;
+    full.slirp = None;
+    full.preflight_only = true;
+    assert_eq!(
+        run_agreeing(&host(tmp.path()), tmp.path(), &full)
+            .result
+            .unwrap_err()
+            .exit_code(),
+        1
+    );
+    // Given with a wrong digest, a pods-only run refuses them.
+    let mut wrong = pods_options();
+    wrong.preflight_only = true;
+    wrong.extras.as_mut().unwrap().sha256 = "ee".repeat(32);
+    let run = run_agreeing(&h, tmp.path(), &wrong);
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(run.out.contains("extras-checksum"), "{}", run.out);
+}

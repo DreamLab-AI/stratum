@@ -47,6 +47,9 @@ pub struct World {
     /// merges the lists instead of replacing them, or a typo): `config` then
     /// resolves the full project's images.
     pub compose_ignores_overlay: bool,
+    /// Repositories of services other overlays named in the instance file add
+    /// to the node project (the memory sidecar, the egress service).
+    pub extra_node_images: Vec<String>,
     /// `node build` has built the node project's images.
     pub node_images_built: bool,
     /// `tenant build` has built the tenant project's runner image.
@@ -183,6 +186,7 @@ impl FakeHost {
             compose: Some("2.40.1".into()),
             node_daemon: true,
             compose_ignores_overlay: false,
+            extra_node_images: Vec::new(),
             node_images_built: false,
             tenant_images_built: false,
             files,
@@ -240,10 +244,12 @@ impl FakeHost {
     pub fn summary(&self) -> String {
         let w = self.0.borrow();
         format!(
-            "accounts={:?} prepared={} files={:?}",
+            "accounts={:?} prepared={} files={:?} node_images={} tenant_images={}",
             w.accounts.keys().collect::<Vec<_>>(),
             w.prepared,
-            w.files.keys().collect::<Vec<_>>()
+            w.files.keys().collect::<Vec<_>>(),
+            w.node_images_built,
+            w.tenant_images_built
         )
     }
 }
@@ -397,6 +403,22 @@ impl Executor for FakeHost {
                 };
                 prepare(&mut w, mode)
             }
+            // `as_user` in stratum-instance: `getent passwd <user> || die "user
+            // <user> does not exist"` (exit 2), before Compose runs at all.
+            ("stratum-instance", [_, "node", ..]) if !w.accounts.contains_key("stratum-node") => {
+                Outcome {
+                    code: 2,
+                    stdout: String::new(),
+                    stderr: "stratum-instance: user stratum-node does not exist\n".into(),
+                }
+            }
+            ("stratum-instance", [_, "tenant", ..]) if !w.accounts.contains_key("stratum-jobs") => {
+                Outcome {
+                    code: 2,
+                    stdout: String::new(),
+                    stderr: "stratum-instance: user stratum-jobs does not exist\n".into(),
+                }
+            }
             ("stratum-instance", [_, "node", "config", "--images"]) => {
                 // Modelled from reading deploy/compose.yml and the overlay (the
                 // `overlay` test checks these lists against both files): the
@@ -404,11 +426,15 @@ impl Executor for FakeHost {
                 let pods = !w.compose_ignores_overlay
                     && instance_value(&w, "STRATUM_NODE_OVERRIDES")
                         .is_some_and(|v| v.split(':').any(|o| o.ends_with("compose.pods-only.yml")));
-                Outcome::ok(&node_config_images(if pods {
+                let mut text = node_config_images(if pods {
                     Profile::PodsOnly
                 } else {
                     Profile::Full
-                }))
+                });
+                for extra in &w.extra_node_images {
+                    let _ = writeln!(text, "{extra}:1");
+                }
+                Outcome::ok(&text)
             }
             ("stratum-instance", [_, "tenant", "config", "--images"]) => {
                 Outcome::ok("stratum-runner:0.1.0-alpha.25\n")
@@ -416,7 +442,10 @@ impl Executor for FakeHost {
             ("stratum-instance", [_, "node", "build"]) => {
                 // `docker compose build` talks to the daemon of the node account;
                 // the real client's message when there is none (read, not run).
-                if !w.node_daemon {
+                let uid = w.accounts.get("stratum-node").map_or(0, |a| a.uid);
+                let socket_wrong = instance_value(&w, "STRATUM_NODE_DOCKER_SOCKET")
+                    .is_some_and(|s| s != format!("/run/user/{uid}/docker.sock"));
+                if !w.node_daemon || socket_wrong {
                     return Ok(Outcome {
                         code: 1,
                         stdout: String::new(),
@@ -427,8 +456,14 @@ impl Executor for FakeHost {
                 Outcome::ok("#12 DONE\n")
             }
             ("stratum-instance", [_, "tenant", "build"]) => {
-                // The tenant daemon is made by `prepare` (item 5).
-                if !w.prepared {
+                // The tenant daemon is made by `prepare` (item 5), and the wrapper
+                // points Docker at STRATUM_TENANT_DOCKER_SOCKET when the instance
+                // file sets one, else at /run/user/<uid>/docker.sock. A socket that
+                // is set to another user's number is honoured, and nothing answers.
+                let uid = w.accounts.get("stratum-jobs").map_or(0, |a| a.uid);
+                let socket_wrong = instance_value(&w, "STRATUM_TENANT_DOCKER_SOCKET")
+                    .is_some_and(|s| s != format!("/run/user/{uid}/docker.sock"));
+                if !w.prepared || socket_wrong {
                     return Ok(Outcome {
                         code: 1,
                         stdout: String::new(),

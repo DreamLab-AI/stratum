@@ -348,7 +348,7 @@ fn remedy(stage: Stage) -> &'static str {
         Stage::Accounts => "read the error above (for example the account name is taken by a different kind of entry, or the new account has no subordinate ID ranges and the commands to add them are shown), fix it by hand and run the flow again",
         Stage::Download => "check the URL and the digest against the publisher's page, then run the flow again",
         Stage::HostPrepare => "read the item the script stopped at (deploy/host/README.md explains each), fix it, and run the flow again: it resumes at this stage",
-        Stage::Images => "read the build's output above. A refusal at the daemon's socket means the node account has no running rootless Docker daemon, which this flow does not make yet (deploy/host/README.md); a resolved image set that is not the profile's means the instance file's STRATUM_NODE_OVERRIDES and the profile disagree. Then run the flow again: a cached rebuild is quick",
+        Stage::Images => "read the build's output above. A refusal at the daemon's socket means the node account has no running rootless Docker daemon, which this flow does not make yet (deploy/host/README.md), or that STRATUM_NODE_DOCKER_SOCKET or STRATUM_TENANT_DOCKER_SOCKET in the instance file names a socket that is not the account's (the example file's value is for another user ID); a resolved image set that is not the profile's means the instance file's STRATUM_NODE_OVERRIDES and the profile disagree. Then run the flow again: a cached rebuild is quick",
     }
 }
 

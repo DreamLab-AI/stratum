@@ -54,11 +54,14 @@ pub fn node_images(profile: Profile) -> &'static [&'static str] {
     }
 }
 
+/// The proxy's image, which the pods-only profile must not build.
+const PROXY_IMAGE: &str = "stratum-pod-proxy";
+
 /// The tenant project's image the runner runs from.
 pub const TENANT_IMAGE: &str = "stratum-runner";
 
 /// Placeholder, reasoned and never measured: how long the build takes.
-pub const BUILD_ESTIMATE: &str = "30 to 90 minutes on a host with two CPUs";
+pub const BUILD_ESTIMATE: &str = "30 to 90 minutes on a host with two CPUs for the node project; the full profile's runner is a second compile of the workspace inside the tenant account's daemon, which shares no build cache with the first, so allow about as long again, and the disk for both";
 
 const DOCKERFILE: &str = "deploy/Dockerfile";
 const CHECKSUM_FILES: [&str; 3] = [
@@ -114,7 +117,8 @@ pub fn briefing(env: &Env<'_, '_>) -> Vec<String> {
             if pins.is_empty() {
                 lines.push("  (no digest-pinned input found in the Dockerfile: do not go on until you have read it)".to_owned());
             }
-            lines.extend(pins.into_iter().map(|p| format!("  {p}")));
+            // Text from a release file, marked like any text from outside the flow.
+            lines.extend(pins.into_iter().map(|p| format!("  | {p}")));
         }
         Err(err) => lines.push(format!(
             "  the Dockerfile could not be read as a file root can trust ({err}); read it before you go on"
@@ -129,7 +133,7 @@ pub fn briefing(env: &Env<'_, '_>) -> Vec<String> {
                 |_| "could not be read".to_owned(),
                 |t| last_line(t.lines().next().unwrap_or("")),
             );
-        lines.push(format!("    {file}: {digest}"));
+        lines.push(format!("    | {file}: {digest}"));
     }
     lines.push(format!(
         "estimate: {BUILD_ESTIMATE}, and about {} GiB of memory at the link step (reasoned from the design, not measured here)",
@@ -175,29 +179,38 @@ fn repositories(output: &str) -> BTreeSet<String> {
 }
 
 /// Checks the images Compose resolved for the node project against the
-/// profile: exactly the profile's set. This is what proves the pods-only
-/// overlay was applied (no `stratum-pod-proxy`) by the real Compose on a host.
+/// profile: every image the profile needs is there, and for pods-only the
+/// proxy's is not, which is what proves the overlay was applied by the real
+/// Compose on a host. Other overlays the instance names (the memory sidecar,
+/// the egress service) may add images, so extras are allowed; they are
+/// returned, to be shown.
 ///
 /// # Errors
-/// What differs, and which line of the instance file decides it.
-pub fn verify_node_images(profile: Profile, output: &str) -> Result<(), String> {
+/// What is missing or what must not be there, and which line of the instance
+/// file decides it.
+pub fn verify_node_images(profile: Profile, output: &str) -> Result<Vec<String>, String> {
     let got = repositories(output);
     let want: BTreeSet<String> = node_images(profile)
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    if got == want {
-        return Ok(());
-    }
     let missing: Vec<&String> = want.difference(&got).collect();
-    let extra: Vec<&String> = got.difference(&want).collect();
-    let hint = if profile == Profile::PodsOnly {
+    let proxy_present = profile == Profile::PodsOnly && got.contains(PROXY_IMAGE);
+    if missing.is_empty() && !proxy_present {
+        return Ok(got.difference(&want).cloned().collect());
+    }
+    let hint = if proxy_present {
         "the pods-only overlay was not applied or not understood: check STRATUM_NODE_OVERRIDES and the Compose version"
     } else {
         "check STRATUM_NODE_OVERRIDES in the instance file"
     };
     Err(format!(
-        "the node project would build {got:?}, not the {profile:?} profile's {want:?} (missing {missing:?}, unexpected {extra:?}); {hint}"
+        "the node project would build {got:?}, which does not fit the {profile:?} profile (missing {missing:?}{}); {hint}",
+        if proxy_present {
+            ", and the proxy's image must not be there"
+        } else {
+            ""
+        }
     ))
 }
 
@@ -219,8 +232,16 @@ pub fn check(env: &mut Env<'_, '_>) -> Result<String, DeployError> {
             last_line(&format!("{}\n{}", out.stdout, out.stderr))
         ));
     }
-    verify_node_images(env.opts.profile, &out.stdout).map_err(DeployError::failed)?;
-    Ok("the images this host holds cannot be listed through the release's scripts, so the stage is offered on every run; a repeat is a cached rebuild".to_owned())
+    let extra = verify_node_images(env.opts.profile, &out.stdout).map_err(DeployError::failed)?;
+    let also = if extra.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (the instance's other overlays also build: {})",
+            extra.join(", ")
+        )
+    };
+    Ok(format!("the images this host holds cannot be listed through the release's scripts, so the stage is offered on every run; a repeat is a cached rebuild{also}"))
 }
 
 fn failure_of(cmd: &Command, out: &Outcome) -> Failure {
@@ -341,18 +362,31 @@ mod tests {
     }
 
     #[test]
-    fn the_resolved_set_must_be_the_profiles_exactly() {
+    fn the_resolved_set_must_hold_the_profiles_images_and_for_pods_only_not_the_proxy() {
         let pods = "stratum-node:1\nstratum-signer:1\nstratum-gate:1\nstratum-pod:1\n";
-        assert_eq!(verify_node_images(Profile::PodsOnly, pods), Ok(()));
+        assert_eq!(verify_node_images(Profile::PodsOnly, pods), Ok(Vec::new()));
         assert!(verify_node_images(Profile::Full, pods)
             .unwrap_err()
             .contains("stratum-pod-proxy"));
         let full = format!("{pods}stratum-pod-proxy:1\n");
-        assert_eq!(verify_node_images(Profile::Full, &full), Ok(()));
+        assert_eq!(verify_node_images(Profile::Full, &full), Ok(Vec::new()));
         let why = verify_node_images(Profile::PodsOnly, &full).unwrap_err();
         assert!(
-            why.contains("unexpected") && why.contains("overlay was not applied"),
+            why.contains("must not be there") && why.contains("overlay was not applied"),
             "{why}"
+        );
+        // Other overlays (memory sidecar, egress) add images; they are allowed
+        // and reported, for either profile.
+        let more = format!("{full}stratum-egress:1\nruvnet/ruvector-postgres:2.0.5\n");
+        assert_eq!(
+            verify_node_images(Profile::Full, &more),
+            Ok(vec![
+                "ruvnet/ruvector-postgres".to_owned(),
+                "stratum-egress".to_owned()
+            ])
+        );
+        assert!(
+            verify_node_images(Profile::PodsOnly, &format!("{pods}stratum-egress:1\n")).is_ok()
         );
     }
 }

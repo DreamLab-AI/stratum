@@ -212,6 +212,13 @@ fn gd20_the_fake_hosts_compose_answers_what_the_files_resolve_to() {
         (true, default_images(Profile::PodsOnly)),
     ] {
         let host = FakeHost::healthy();
+        // Compose runs as the node account, which must exist.
+        host.with(|w| {
+            w.accounts.insert(
+                "stratum-node".into(),
+                stratum_deploy::testing::clean_account(900),
+            );
+        });
         if pods {
             host.with(|w| {
                 let text = stratum_deploy::testing::pods_only_instance_text_in(
