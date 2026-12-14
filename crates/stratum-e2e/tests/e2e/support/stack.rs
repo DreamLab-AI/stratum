@@ -341,6 +341,8 @@ pub(crate) struct Stack {
     proxy_port: u16,
     /// Extra flags for every `stratumd serve` of this stack.
     controller_args: Vec<OsString>,
+    /// The `--listen` value of every `stratumd serve` of this stack.
+    controller_listen: String,
     pub(crate) node_did: String,
     pub(crate) admin_key: PathBuf,
     pub(crate) gate_boot: String,
@@ -425,12 +427,32 @@ impl Stack {
         Self::start_unclaimed_inner(upstream, Vec::new())
     }
 
+    /// As [`Stack::start_unclaimed`], with `stratumd serve` given `listen`
+    /// as `--listen` and `--bind-private-network`, so that it can be bound
+    /// to a loopback address other than `127.0.0.1`.
+    pub(crate) fn start_unclaimed_listening_on(listen: &str) -> Self {
+        Self::start_unclaimed_listening(
+            Upstream::Direct,
+            vec![OsString::from("--bind-private-network")],
+            listen,
+        )
+    }
+
     fn start_unclaimed_inner(upstream: Upstream, controller_args: Vec<OsString>) -> Self {
+        Self::start_unclaimed_listening(upstream, controller_args, "127.0.0.1:0")
+    }
+
+    fn start_unclaimed_listening(
+        upstream: Upstream,
+        controller_args: Vec<OsString>,
+        listen: &str,
+    ) -> Self {
         let dirs = Dirs::new();
         let admin_key = dirs.work.join("admin.nsec");
         stratum(&["key", "generate", "--out", path_str(&admin_key)]).ok();
         let mut stack = Self::on(dirs, admin_key);
         stack.controller_args = controller_args;
+        listen.clone_into(&mut stack.controller_listen);
         if matches!(upstream, Upstream::Recorded | Upstream::RecordedBoth) {
             stack.recorder = Some(Recorder::start(stack.pod_addr()));
         }
@@ -460,6 +482,7 @@ impl Stack {
             pod_port: free_port(),
             proxy_port: free_port(),
             controller_args,
+            controller_listen: "127.0.0.1:0".to_owned(),
             node_did: String::new(),
             admin_key,
             gate_boot: String::new(),
@@ -575,7 +598,7 @@ impl Stack {
             .arg(&self.dirs.state)
             .arg("--signer-admin-socket")
             .arg(self.dirs.signer_admin_sock())
-            .args(["--listen", "127.0.0.1:0"])
+            .args(["--listen", &self.controller_listen])
             .arg("--run-dir")
             .arg(&self.dirs.run)
             .arg("--control-dir")
@@ -763,6 +786,11 @@ impl Stack {
         if self.signer.is_some() {
             self.stop_signer();
         }
+    }
+
+    /// The controller's process ID.
+    pub(crate) fn controller_pid(&self) -> u32 {
+        self.controller.as_ref().expect("controller running").pid()
     }
 
     /// The gate's process ID.

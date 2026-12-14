@@ -1083,6 +1083,12 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         .await
         .map_err(BootError::Bind)?;
     let addr = listener.local_addr().map_err(BootError::Bind)?;
+    if addr.ip().is_unspecified() {
+        tracing::warn!(
+            %addr,
+            "listening on every network of this namespace (unspecified address); bind the alias of the one network that carries the published port instead"
+        );
+    }
     if !addr.ip().is_loopback() {
         tracing::warn!(
             %addr,

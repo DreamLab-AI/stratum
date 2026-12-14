@@ -126,6 +126,37 @@ fn e1_1_private_network_flag_binds_non_loopback() {
     );
 }
 
+/// An unspecified address with `--bind-private-network` is warned about in a
+/// line of its own, which says every network is bound; a specific address
+/// is not.
+#[test]
+fn e1_1_unspecified_bind_gets_its_own_warning() {
+    let (_volume, server, _local) = private_network_server();
+    let log = String::from_utf8_lossy(&captured()).into_owned();
+    assert!(
+        log.lines().any(|line| line.contains("WARN")
+            && line.contains(&server.addr.to_string())
+            && line.contains("every network of this namespace")),
+        "unspecified-address warning logged for {}",
+        server.addr
+    );
+    drop(server);
+    let volume = Volume::new();
+    let options = ServeOptions::new(&volume.state, volume.signer_admin())
+        .with_listen("127.0.0.2:0".parse().expect("addr"))
+        .with_bind_private_network();
+    let specific = Server::try_start_with(options, &ManualClock::new(T0))
+        .unwrap_or_else(|err| panic!("server start: {err:?}"));
+    let log = String::from_utf8_lossy(&captured()).into_owned();
+    assert!(
+        !log.lines()
+            .any(|line| line.contains(&specific.addr.to_string())
+                && line.contains("every network of this namespace")),
+        "no unspecified-address warning for {}",
+        specific.addr
+    );
+}
+
 /// E1.1 with `--bind-private-network`: the `Host` and `Origin` rules are
 /// unchanged, so a non-loopback `Host` (such as the container's own address)
 /// is still refused.
