@@ -222,6 +222,43 @@ mod connect_tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
+    /// The hash the host prints is the hash the client derives: an operator who
+    /// copies it from the host's screen is signing what the host described.
+    #[test]
+    fn gd42_the_hash_the_host_prints_is_the_one_the_client_accepts_with_yes() {
+        let rig = rig();
+        // The host asks for the signature and gets none; its screen is all that is left.
+        let ran = host_run(&rig, || {});
+        let printed = ran
+            .out
+            .lines()
+            .find_map(|l| l.split("the configuration hash this claim binds: ").nth(1))
+            .expect("the host prints the hash")
+            .trim()
+            .parse::<Sha256Digest>()
+            .expect("it is a hash");
+        let bin = tempfile::tempdir().unwrap();
+        let ssh = stand_in_ssh(bin.path(), 0);
+        // The right hash signs (and then waits for a result that is not coming).
+        let mut options = options_for(&rig, &ssh);
+        options.expect_config_sha256 = Some(printed);
+        options.result_wait = Duration::ZERO;
+        let signed = session_for(&rig).connect_exchange(&options);
+        assert!(matches!(signed, Err(CliError::TimedOut(_))), "{signed:?}");
+        assert!(rig.exchange_dir().join(AUTHORIZATION_FILE).exists());
+        // One digit off does not.
+        std::fs::remove_file(rig.exchange_dir().join(AUTHORIZATION_FILE)).unwrap();
+        let mut wrong = options_for(&rig, &ssh);
+        let mut text = printed.to_string();
+        let last = text.pop().unwrap();
+        text.push(if last == '0' { '1' } else { '0' });
+        wrong.expect_config_sha256 = Some(text.parse().unwrap());
+        let outcome: Outcome = Rc::default();
+        *outcome.borrow_mut() = Some(session_for(&rig).connect_exchange(&wrong));
+        assert!(refused(&outcome).contains("not the"));
+        assert!(!rig.exchange_dir().join(AUTHORIZATION_FILE).exists());
+    }
+
     #[test]
     fn gd42_the_signed_value_is_never_on_a_command_line_and_is_written_by_a_rename() {
         let rig = rig();
@@ -301,10 +338,21 @@ mod connect_tests {
 
     #[test]
     fn gd42_a_challenge_with_an_unknown_member_or_another_version_is_refused() {
-        for (label, edit) in [
-            ("unknown member", "\"extra\": 1,"),
-            ("another version", "\"version\": 2,\n  \"x_\": 0,"),
-        ] {
+        // Each edit changes exactly one thing: an unknown member alone, a version alone.
+        type Edit = fn(&str) -> String;
+        let cases: [(&str, Edit, &str); 2] = [
+            (
+                "unknown member",
+                |t| t.replacen('{', "{\"extra\": 1,", 1),
+                "not a version 1",
+            ),
+            (
+                "another version",
+                |t| t.replacen("\"version\": 1", "\"version\": 2", 1),
+                "is version 2",
+            ),
+        ];
+        for (label, edit, expected) in cases {
             let rig = rig();
             let bin = tempfile::tempdir().unwrap();
             let ssh = stand_in_ssh(bin.path(), 0);
@@ -312,11 +360,13 @@ mod connect_tests {
             let (outcome, hook) = once(&rig, options_for(&rig, &ssh), move || {
                 let path = dir.join(CHALLENGE_FILE);
                 let text = std::fs::read_to_string(&path).unwrap();
-                std::fs::write(&path, text.replacen('{', &format!("{{{edit}"), 1)).unwrap();
+                let edited = edit(&text);
+                assert_ne!(edited, text, "{label}: the edit changed nothing");
+                std::fs::write(&path, edited).unwrap();
             });
             host_run(&rig, hook);
             let text = refused(&outcome);
-            assert!(text.contains("challenge.json"), "{label}: {text}");
+            assert!(text.contains(expected), "{label}: {text}");
             assert!(
                 !rig.exchange_dir().join(AUTHORIZATION_FILE).exists(),
                 "{label}"

@@ -206,6 +206,9 @@ pub struct World {
     /// When set, these are the owners of the listeners on the node's port,
     /// whatever the node project does (a squatter, or two owners).
     pub listener_override: Option<Vec<u32>>,
+    /// When set, these become the owners of the node's port as `node restart node`
+    /// runs (another local user took the port during the restart).
+    pub restart_listener: Option<Vec<u32>>,
     /// Called each time the flow waits (`sleep_secs`), after the clock moved.
     /// A test's stand-in operator acts here.
     pub sleep_hook: Hook,
@@ -356,6 +359,7 @@ impl FakeHost {
             token_archive: None,
             secret_hook: Hook::default(),
             listener_override: None,
+            restart_listener: None,
             token: None,
             signer_recipients: Vec::new(),
             sleep_hook: Hook::default(),
@@ -659,6 +663,9 @@ impl Executor for FakeHost {
             }
             ("stratum-instance", [_, "node", "restart", "node"]) => {
                 w.node_restarts += 1;
+                if let Some(owners) = w.restart_listener.take() {
+                    w.listener_override = Some(owners);
+                }
                 Outcome::ok("restarted\n")
             }
             ("stratum-instance", [_, "node", "run", "--rm", "-T", "signer-recipients", "recipients", "--keys", "/keys", "show"]) => {

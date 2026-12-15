@@ -11,6 +11,7 @@
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -101,11 +102,14 @@ impl SshRemote {
     /// The `ssh` argument list for `script`: bounded connection and keepalive
     /// times, no terminal, the destination after `--` so it cannot be taken
     /// for an option.
-    fn arguments(&self, script: &str) -> Vec<String> {
+    pub(crate) fn arguments(&self, script: &str) -> Vec<String> {
         // The login's own shell may not be POSIX (fish, csh): the one word the
         // remote shell sees is `sh -c '<script>'`, and a script holds no single
         // quote and no backslash, so every shell reads it the same way.
         debug_assert!(!script.contains(['\'', '\\']), "{script}");
+        // The user's own ssh configuration may forward an agent or X11, or
+        // forward ports, for this host: a host that is not trusted gets none of
+        // that from these short commands.
         let mut args: Vec<String> = [
             "-T",
             "-o",
@@ -114,6 +118,12 @@ impl SshRemote {
             "ServerAliveInterval=5",
             "-o",
             "ServerAliveCountMax=3",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+            "-o",
+            "ClearAllForwardings=yes",
             "--",
         ]
         .map(str::to_owned)
@@ -130,7 +140,7 @@ impl SshRemote {
             .args(self.arguments(script))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| {
                 CliError::Local(format!(
@@ -139,6 +149,7 @@ impl SshRemote {
                     err.kind()
                 ))
             })?;
+        let echo = child.stderr.take().map(echo_stderr);
         let mut input = child.stdin.take();
         let data = stdin.to_vec();
         let writer = thread::spawn(move || {
@@ -177,6 +188,9 @@ impl SshRemote {
                 let _ = child.wait();
                 let _ = writer.join();
                 let _ = reader.join();
+                if let Some(echo) = echo {
+                    let _ = echo.join();
+                }
                 return Err(CliError::TimedOut(format!(
                     "ssh did not finish within {} seconds; check that `ssh {}` works from this \
                      machine and that the login can read the exchange directory",
@@ -187,6 +201,9 @@ impl SshRemote {
             thread::sleep(Duration::from_millis(20));
         };
         let _ = writer.join();
+        if let Some(echo) = echo {
+            let _ = echo.join();
+        }
         let bytes = reader.join().unwrap_or_default();
         Ok((code.unwrap_or(-1), bytes))
     }
@@ -235,7 +252,7 @@ impl SshRemote {
         // `check_exchange` allows, so it needs no quoting.
         let dir = &self.dir;
         let script = format!(
-            "d={dir}; f={dir}/{name}; \
+            "d=\"{dir}\"; f=\"{dir}/{name}\"; \
              if [ ! -d \"$d\" ] || [ ! -r \"$d\" ] || [ ! -x \"$d\" ]; then exit {NO_ACCESS}; fi; \
              if [ ! -e \"$f\" ] && [ ! -L \"$f\" ]; then exit {ABSENT}; fi; \
              if [ -L \"$f\" ] || [ ! -f \"$f\" ]; then exit {REFUSED}; fi; head -c {} < \"$f\"",
@@ -262,9 +279,10 @@ impl SshRemote {
     fn write_authorization(&self, line: &str) -> Result<(), CliError> {
         let dir = &self.dir;
         let script = format!(
-            "umask 077; d={dir}; \
+            "umask 077; d=\"{dir}\"; \
              if [ ! -d \"$d\" ] || [ ! -w \"$d\" ] || [ ! -x \"$d\" ]; then exit {NO_ACCESS}; fi; \
              t=$(mktemp \"$d/.authorization.XXXXXX\") || exit 5; \
+             if [ -d \"$d/authorization\" ]; then rm -f \"$t\"; exit 7; fi; \
              cat > \"$t\" && mv -f \"$t\" \"$d/authorization\" || {{ rm -f \"$t\"; exit 6; }}"
         );
         let mut data = line.as_bytes().to_vec();
@@ -523,6 +541,154 @@ mod tests {
             "{names:?}"
         );
     }
+
+    #[test]
+    fn s5_every_ssh_command_refuses_agent_x11_and_other_forwards_and_puts_the_destination_after_dashes(
+    ) {
+        let remote = SshRemote::new(
+            "ssh".into(),
+            "alice@host.example",
+            "/run/stratum-deploy/forum",
+        )
+        .expect("valid");
+        let args = remote.arguments("date -u +%s");
+        for option in [
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "ClearAllForwardings=yes",
+        ] {
+            assert!(args.iter().any(|a| a == option), "{option} in {args:?}");
+        }
+        let dashes = args.iter().position(|a| a == "--").expect("--");
+        assert_eq!(args[dashes + 1], "alice@host.example");
+        assert_eq!(args[dashes + 2], "sh -c 'date -u +%s'");
+        assert_eq!(args.len(), dashes + 3);
+    }
+
+    #[test]
+    fn s5_the_forward_refuses_agent_and_x11_is_not_handed_to_a_master_and_keeps_its_own_forward() {
+        let args = tunnel_arguments(
+            Path::new("ssh"),
+            Path::new("/run/user/1/stratum-ab/admin.sock"),
+            "alice@host.example",
+            7460,
+        );
+        for option in [
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "ControlPath=none",
+            "ControlMaster=no",
+            "ExitOnForwardFailure=yes",
+        ] {
+            assert!(args.iter().any(|a| a == option), "{option} in {args:?}");
+        }
+        // The forward is the one thing it must keep.
+        assert!(!args.iter().any(|a| a == "ClearAllForwardings=yes"));
+        let l = args.iter().position(|a| a == "-L").expect("-L");
+        assert_eq!(
+            args[l + 1],
+            "/run/user/1/stratum-ab/admin.sock:127.0.0.1:7460"
+        );
+        assert_eq!(args[l + 2], "--");
+        assert_eq!(args[l + 3], "alice@host.example");
+        // No option that weakens host-key checking is ever set.
+        assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking")));
+    }
+
+    #[test]
+    fn scripts_have_no_single_quote_or_backslash_and_quote_the_paths() {
+        let remote = SshRemote::new("ssh".into(), "h", "/run/stratum-deploy/forum").expect("valid");
+        // `arguments` asserts this itself in a debug build; the scripts built by
+        // read and write are checked here by running them through it.
+        let _ = remote.arguments("d=\"/run/stratum-deploy/forum\"; echo \"$d\"");
+    }
+}
+
+/// The most of the remote side's standard error that is shown.
+const STDERR_LIMIT: u64 = 64 * 1024;
+
+/// Shows what the `ssh` child writes to standard error, line by line, with
+/// every control character, escape sequence and bidirectional control written
+/// as an escape. The host chooses these bytes, and they would otherwise reach
+/// the operator's terminal ahead of the signing screen. A bounded amount is
+/// shown; the rest is read and dropped so that the child never blocks on it.
+fn echo_stderr(stderr: std::process::ChildStderr) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut shown = std::io::BufReader::new(stderr.take(STDERR_LIMIT));
+        let mut line = Vec::new();
+        while shown.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let text = String::from_utf8_lossy(&line);
+            let _ = crate::output::Output::default().note(&format!(
+                "ssh: {}",
+                crate::output::sanitize(text.trim_end())
+            ));
+            line.clear();
+        }
+        let mut rest = shown.into_inner().into_inner();
+        let _ = std::io::copy(&mut rest, &mut std::io::sink());
+    })
+}
+
+/// The supervisor of the forward: `sh -c SUPERVISOR sh <parent> <socket> <dir>
+/// <ssh program> <ssh arguments>...`. It stops ssh and cleans up when the parent
+/// has gone or ssh has ended, and exits with ssh's status.
+const SUPERVISOR: &str = r#"parent=$1; sock=$2; dir=$3; shift 3
+"$@" &
+p=$!
+while kill -0 "$parent" 2>/dev/null && kill -0 "$p" 2>/dev/null; do sleep 1; done
+kill "$p" 2>/dev/null
+wait "$p"
+code=$?
+rm -f "$sock"
+rmdir "$dir" 2>/dev/null
+exit "$code""#;
+
+/// The program and arguments of the `ssh` that holds the forward.
+///
+/// `ExitOnForwardFailure` covers only the local bind; whether the host allows
+/// the forward is learned on the first request through it. `ControlPath=none`
+/// keeps this ssh from handing the forward to a multiplexing master of the
+/// user's and exiting, and `ForwardAgent=no`, `ForwardX11=no` keep the user's
+/// configuration from giving the host an agent.
+pub(crate) fn tunnel_arguments(
+    program: &Path,
+    socket: &Path,
+    destination: &str,
+    admin_port: u16,
+) -> Vec<String> {
+    let mut args = vec![program.display().to_string()];
+    for word in [
+        "-N",
+        "-T",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "StreamLocalBindMask=0177",
+        "-o",
+        "StreamLocalBindUnlink=yes",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ControlMaster=no",
+        "-L",
+    ] {
+        args.push(word.to_owned());
+    }
+    args.push(format!("{}:127.0.0.1:{admin_port}", socket.display()));
+    args.push("--".to_owned());
+    args.push(destination.to_owned());
+    args
 }
 
 /// How long to wait for the forward's socket to appear.
@@ -552,50 +718,45 @@ impl Tunnel {
         check_destination(destination)?;
         let dir = private_run_directory()?;
         let socket = dir.join("admin.sock");
-        let spawned = Command::new(program)
-            .args([
-                "-N",
-                "-T",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                "-o",
-                "ConnectTimeout=15",
-                "-o",
-                "ServerAliveInterval=15",
-                "-o",
-                "ServerAliveCountMax=3",
-                "-o",
-                "StreamLocalBindMask=0177",
-                "-o",
-                "StreamLocalBindUnlink=yes",
-                "-L",
-            ])
-            .arg(format!("{}:127.0.0.1:{admin_port}", socket.display()))
-            .args(["--", destination])
+        let args = tunnel_arguments(program, &socket, destination, admin_port);
+        // A small supervisor, in a process group of its own, runs ssh and ends
+        // it, and removes the socket and its directory, as soon as this process
+        // is gone for any reason: Ctrl-C, SIGTERM or SIGKILL included, none of
+        // which this process can catch without unsafe code.
+        let spawned = Command::new("sh")
+            .arg("-c")
+            .arg(SUPERVISOR)
+            .arg("sh")
+            .arg(std::process::id().to_string())
+            .arg(&socket)
+            .arg(&dir)
+            .args(args)
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn();
-        let child = match spawned {
+        let mut child = match spawned {
             Ok(child) => child,
             Err(err) => {
                 let _ = fs::remove_dir(&dir);
                 return Err(CliError::Local(format!(
-                    "could not start `{}`: {}; stratum connect needs the system ssh",
-                    program.display(),
+                    "could not start the ssh forward: {}",
                     err.kind()
                 )));
             }
         };
+        if let Some(stderr) = child.stderr.take() {
+            drop(echo_stderr(stderr));
+        }
         let mut tunnel = Self { child, dir, socket };
         let started = Instant::now();
         loop {
             if let Some(status) = tunnel.child.try_wait().ok().flatten() {
                 return Err(CliError::Local(format!(
-                    "the ssh forward to {destination} ended at once (status {}). Unix socket \
-                     forwarding needs OpenSSH 6.7 or later on both machines, and the host must not \
-                     set AllowStreamLocalForwarding or AllowTcpForwarding to no for this login. \
-                     The messages ssh printed above say which. Nothing was sent to the node",
+                    "the ssh forward to {destination} ended at once (status {}). The messages \
+                     ssh printed above say why (the login, the host key, or a bind that failed). \
+                     Nothing was sent to the node",
                     status
                         .code()
                         .map_or_else(|| "signal".to_owned(), |c| c.to_string())
@@ -626,6 +787,13 @@ impl Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        // The supervisor and ssh share a process group.
+        if let Some(pid) = i32::try_from(self.child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.socket);

@@ -14,8 +14,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use stratum_node_config::exchange::{
-    initial_config_sha256, ChallengeFile, ResultFile, AUTHORIZATION_FILE, CHALLENGE_FILE,
-    EXCHANGE_VERSION, RESULT_FILE,
+    initial_config_sha256, ChallengeFile, ResultFile, SettledFile, AUTHORIZATION_FILE,
+    CHALLENGE_FILE, EXCHANGE_VERSION, RESULT_FILE, SETTLED_FILE,
 };
 use stratum_node_config::{Change, ConfigDocument};
 use stratum_node_core::{ChallengeId, ClaimBody, ClaimFields, Revision, Sha256Digest, UnixTime};
@@ -86,12 +86,53 @@ impl Rig {
         let exchange = fx.path("run").join("forum");
         fs::create_dir_all(&exchange).expect("test step");
         fs::set_permissions(&exchange, fs::Permissions::from_mode(0o700)).expect("test step");
-        Self {
+        let rig = Self {
             fx,
             node,
             bin,
             exchange,
-        }
+        };
+        rig.settle();
+        rig
+    }
+
+    /// The host's statement that the restart is over and the port was checked.
+    fn settle(&self) {
+        let file = SettledFile {
+            version: EXCHANGE_VERSION,
+            node_did: self.node.did(),
+        };
+        fs::write(self.exchange.join(SETTLED_FILE), file.to_bytes()).expect("test step");
+    }
+
+    fn unsettle(&self) {
+        fs::remove_file(self.exchange.join(SETTLED_FILE)).expect("test step");
+    }
+
+    /// The library entry point, in this process, with short waits: for the
+    /// cases that depend on time.
+    fn connect_in_process(
+        &self,
+        tune: impl FnOnce(&mut stratum_node_cli::ConnectOptions),
+    ) -> Result<u8, stratum_node_cli::CliError> {
+        let mut options = stratum_node_cli::ConnectOptions::new(
+            stratum_node_cli::ConnectVia::Ssh("alice@host.example".into()),
+            self.exchange.to_str().expect("test step"),
+            self.node.did(),
+            self.node.port,
+        );
+        options.ssh_program = self.bin.join("ssh");
+        options.confirmation = stratum_node_cli::Confirmation::Assumed;
+        options.ready_wait = std::time::Duration::from_secs(3);
+        options.poll = std::time::Duration::from_millis(50);
+        options.result_wait = std::time::Duration::from_secs(20);
+        tune(&mut options);
+        let session = stratum_node_cli::Session::new(
+            "http://127.0.0.1:1".parse().expect("test step"),
+            Some(self.fx.key_file.clone()),
+            stratum_node_cli::Output::new(stratum_node_cli::OutputFormat::Human),
+        );
+        session.connect(&options)
     }
 
     fn connect(&self, extra: &[&str]) -> Run {
@@ -137,12 +178,20 @@ impl Rig {
 
     /// A challenge the way the host writes it, for the fake node and this key.
     fn write_challenge(&self, changes: Vec<Change>) -> Sha256Digest {
+        self.write_challenge_for(self.node.did(), changes)
+    }
+
+    fn write_challenge_for(
+        &self,
+        node: stratum_node_core::DidNostr,
+        changes: Vec<Change>,
+    ) -> Sha256Digest {
         let operator = key(OPERATOR_SECRET_HEX).public();
         let hash = initial_config_sha256(&changes).expect("test step");
         let now = support::now().as_secs();
         let body = ClaimBody::new(ClaimFields {
             nonce: ChallengeId::from_bytes([9; 16]),
-            node: self.node.did(),
+            node,
             claimant: operator,
             expires_at: UnixTime::from_secs(now + 280),
             base_revision: Revision::new(0),
@@ -151,7 +200,7 @@ impl Rig {
         let file = ChallengeFile {
             version: EXCHANGE_VERSION,
             instance: "forum".into(),
-            node: self.node.did(),
+            node,
             claimant: operator,
             challenge_id: ChallengeId::from_bytes([9; 16]),
             claim_body: String::from_utf8(body.as_bytes().to_vec()).expect("test step"),
@@ -194,8 +243,12 @@ fn changes() -> Vec<Change> {
 #[test]
 fn gd44_a_node_at_the_end_of_the_forward_that_is_not_expect_node_is_refused_before_signing() {
     let rig = Rig::new(FakeNode::start());
-    rig.write_challenge(changes());
-    let other = key(OTHER_SECRET_HEX).public().to_string();
+    // The challenge is for `other` and agrees with `--expect-node`; only the node
+    // at the end of the forward, which reports its real DID, is wrong. Without the
+    // pin the flow would sign.
+    let other_did = key(OTHER_SECRET_HEX).public();
+    let hash = rig.write_challenge_for(other_did, changes());
+    let other = other_did.to_string();
     let port = rig.node.port.to_string();
     let path = format!(
         "{}:{}",
@@ -217,6 +270,8 @@ fn gd44_a_node_at_the_end_of_the_forward_that_is_not_expect_node_is_refused_befo
             "--exchange",
             rig.exchange.to_str().expect("test step"),
             "--yes",
+            "--expect-config-sha256",
+            &hash.to_string(),
         ],
         &[
             ("PATH", &path),
@@ -304,14 +359,14 @@ fn gd44c_a_claimed_node_never_gets_a_challenge_and_the_administrator_continues_t
     assert!(run.stdout.contains("manifest: event"), "{}", run.stdout);
     assert!(
         run.stdout.contains(
-            "sudo stratum-instance forum node cp node:/var/lib/stratum/backups/backup-1-0a0b0c0d ./backup-1-0a0b0c0d"
+            "sudo stratum-instance forum node cp node:/var/lib/stratum/backups/backup-1-0a0b0c0d - > backup-1-0a0b0c0d.tar"
         ),
         "{}",
         run.stdout
     );
     assert!(
         run.stdout
-            .contains("scp -r -- 'alice@host.example:backup-1-0a0b0c0d' ."),
+            .contains("scp -- 'alice@host.example:backup-1-0a0b0c0d.tar' ."),
         "{}",
         run.stdout
     );
@@ -395,7 +450,7 @@ fn gd47_the_first_invitation_is_made_through_the_forward_and_the_join_line_print
     // No public name: the forward the member needs.
     assert!(
         run.stdout
-            .contains("ssh -N -L 7461:127.0.0.1:7461 -- <their-login>@host.example"),
+            .contains("ssh -N -L 7461:127.0.0.1:7461 -- MEMBER_LOGIN@host.example"),
         "{}",
         run.stdout
     );
@@ -529,7 +584,7 @@ fn an_unclaimed_node_with_no_challenge_yet_says_to_run_the_host_flow() {
 // ------------------------------------------------------------ ssh failures
 
 #[test]
-fn a_forward_that_ends_at_once_fails_with_a_remedy_and_does_not_hang() {
+fn a_forward_whose_ssh_ends_at_once_fails_naming_what_ssh_said_and_does_not_hang() {
     let rig = Rig::new(FakeNode::start_bound());
     fs::write(
         rig.bin.join("ssh"),
@@ -540,8 +595,9 @@ fn a_forward_that_ends_at_once_fails_with_a_remedy_and_does_not_hang() {
     let run = rig.connect(&["--yes"]);
     assert_ne!(run.code, 0);
     assert!(started.elapsed().as_secs() < 20);
+    assert!(run.stderr.contains("ended at once"), "{}", run.stderr);
     assert!(
-        run.stderr.contains("AllowStreamLocalForwarding"),
+        run.stderr.contains("forwarding is not allowed"),
         "{}",
         run.stderr
     );
@@ -797,6 +853,9 @@ fn a_claimed_node_that_reports_degraded_still_gets_its_first_backup() {
 
 #[test]
 fn gd42_a_login_that_cannot_enter_the_exchange_directory_is_told_so_not_that_the_file_is_missing() {
+    if rustix::process::geteuid().is_root() {
+        return; // root ignores directory modes
+    }
     let rig = Rig::new(FakeNode::start());
     rig.write_challenge(changes());
     fs::set_permissions(&rig.exchange, fs::Permissions::from_mode(0o000)).expect("chmod");
@@ -814,4 +873,391 @@ fn gd42_a_login_that_cannot_enter_the_exchange_directory_is_told_so_not_that_the
         "{}",
         run.stderr
     );
+}
+
+// ------------------------------------------------- the settled marker (S4)
+
+/// Every request a refused run made was an unsigned readiness read.
+fn only_readiness_reads(rig: &Rig) {
+    let requests = rig.requests();
+    assert!(
+        requests.iter().all(|r| r == "GET /readyz"),
+        "a signed request went out: {requests:?}"
+    );
+}
+
+#[test]
+fn s4_a_claimed_node_gets_no_signed_request_until_the_host_says_it_has_settled() {
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.unsettle();
+    let err = rig.connect_in_process(|_| {}).expect_err("no marker");
+    assert!(err.to_string().contains(SETTLED_FILE), "{err}");
+    only_readiness_reads(&rig);
+}
+
+#[test]
+fn s4_after_a_claim_nothing_signed_is_sent_until_settled_json_appears() {
+    let rig = Rig::new(FakeNode::start());
+    rig.unsettle();
+    let hash = rig.write_challenge(changes());
+    let host = host_after_signature(&rig, |dir, node| {
+        claim_node(node);
+        fs::write(dir.join(RESULT_FILE), claimed_result(node, None).to_bytes()).expect("test step");
+    });
+    let err = rig
+        .connect_in_process(|o| o.expect_config_sha256 = Some(hash))
+        .expect_err("no marker");
+    assert!(host.join().expect("test step"));
+    assert!(err.to_string().contains(SETTLED_FILE), "{err}");
+    only_readiness_reads(&rig);
+}
+
+#[test]
+fn s4_a_settled_file_for_another_node_is_refused_before_any_signed_request() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let file = SettledFile {
+        version: EXCHANGE_VERSION,
+        node_did: key(OTHER_SECRET_HEX).public(),
+    };
+    fs::write(rig.exchange.join(SETTLED_FILE), file.to_bytes()).expect("test step");
+    let err = rig.connect_in_process(|_| {}).expect_err("other node");
+    assert!(err.to_string().contains("names node"), "{err}");
+    only_readiness_reads(&rig);
+}
+
+#[test]
+fn s4_a_node_that_answers_with_another_did_after_the_marker_is_refused_before_a_signed_request() {
+    // The marker is right, then another node takes the port.
+    let rig = Rig::new(FakeNode::start_bound());
+    let other = key(OTHER_SECRET_HEX);
+    rig.node.with(|st| st.node_key = other);
+    let err = rig.connect_in_process(|_| {}).expect_err("another node");
+    assert!(err.to_string().contains("not the expected"), "{err}");
+    only_readiness_reads(&rig);
+}
+
+// ------------------------------------------- the restart after the claim (S2)
+
+#[test]
+fn s2_a_node_that_is_restarting_when_the_claim_ends_is_waited_for_not_an_error() {
+    let rig = Rig::new(FakeNode::start());
+    let hash = rig.write_challenge(changes());
+    let host = host_after_signature(&rig, |dir, node| {
+        // The claim commits and result.json is written; the node is then down
+        // for a moment (the restart for the canonical origin).
+        claim_node(node);
+        node.force("/readyz", 503, "{\"error\":\"restarting\"}");
+        fs::write(dir.join(RESULT_FILE), claimed_result(node, None).to_bytes()).expect("test step");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        node.with(|st| {
+            st.overrides.remove("/readyz");
+        });
+    });
+    let result = rig.connect_in_process(|o| o.expect_config_sha256 = Some(hash));
+    assert!(host.join().expect("test step"));
+    assert_eq!(result.expect("the claim ends well"), 0);
+    assert!(rig.requests().iter().any(|r| r == "POST /api/v1/backup"));
+}
+
+// ------------------------------------------- a host that refuses the forward (S3)
+
+const CLOSING_RELAY: &str = r#"#!/bin/sh
+tunnel=""
+while [ "$1" != "--" ]; do
+  case "$1" in -L) tunnel="$2"; shift ;; esac
+  shift
+done
+exec python3 -I -c '
+import os, socket, sys
+sock = sys.argv[1].rsplit(":", 2)[0]
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(sock)
+os.chmod(sock, 0o600)
+srv.listen(16)
+while True:
+    c, _ = srv.accept()
+    sys.stderr.write("channel 2: open failed: administratively prohibited: open failed\n")
+    c.close()
+' "$tunnel"
+"#;
+
+#[test]
+fn s3_a_host_that_accepts_the_forward_and_refuses_each_connection_gets_the_remedy() {
+    let rig = Rig::new(FakeNode::start_bound());
+    fs::write(rig.bin.join("ssh"), CLOSING_RELAY).expect("test step");
+    let run = rig.connect(&["--yes"]);
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains("AllowTcpForwarding"), "{}", run.stderr);
+    assert!(run.stderr.contains("PermitOpen"), "{}", run.stderr);
+    assert!(
+        !run.stderr.contains("AllowStreamLocalForwarding"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("administratively prohibited"),
+        "{}",
+        run.stderr
+    );
+}
+
+// ------------------------------------------------------------ the copy-off (S1)
+
+#[test]
+fn s1_the_printed_copy_off_works_with_a_wrapper_that_runs_in_its_own_directory() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let run = rig.connect(&["--yes"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let line = run
+        .stdout
+        .lines()
+        .find(|l| l.contains("stratum-instance") && l.contains("node cp"))
+        .expect("the host command is printed")
+        .trim()
+        .to_owned();
+    let scp = run
+        .stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("scp "))
+        .expect("the scp command is printed")
+        .trim()
+        .to_owned();
+    // A stand-in `stratum-instance` that behaves like the real wrapper: it
+    // changes into the release's deploy directory, which the login does not own,
+    // and `node cp node:<path> -` writes a tar stream of the path to standard
+    // output. `sudo` runs its arguments.
+    let stubs = rig.fx.path("stubs");
+    let deploy = rig.fx.path("release/deploy");
+    let home = rig.fx.path("home");
+    for dir in [&stubs, &deploy, &home] {
+        fs::create_dir_all(dir).expect("test step");
+    }
+    fs::write(stubs.join("sudo"), "#!/bin/sh\nexec \"$@\"\n").expect("test step");
+    fs::write(
+        stubs.join("stratum-instance"),
+        format!(
+            "#!/bin/sh\ncd {} || exit 1\nif [ \"$2\" = node ] && [ \"$3\" = cp ] && [ \"$5\" = - ]; then printf 'TAR-OF:%s' \"${{4#node:}}\"; else echo bad >&2; exit 2; fi\n",
+            deploy.display()
+        ),
+    )
+    .expect("test step");
+    for name in ["sudo", "stratum-instance"] {
+        fs::set_permissions(stubs.join(name), fs::Permissions::from_mode(0o755))
+            .expect("test step");
+    }
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&line)
+        .current_dir(&home)
+        .env("PATH", format!("{}:/usr/bin:/bin", stubs.display()))
+        .status()
+        .expect("test step");
+    assert!(status.success());
+    // The archive is in the login's directory, and nothing was left in the
+    // release directory.
+    let archive = fs::read_dir(&home)
+        .expect("test step")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| Path::new(n).extension().is_some_and(|e| e == "tar"))
+        .expect("an archive in the login's directory");
+    assert_eq!(
+        fs::read_to_string(home.join(&archive)).expect("test step"),
+        format!(
+            "TAR-OF:/var/lib/stratum/backups/{}",
+            archive.trim_end_matches(".tar")
+        )
+    );
+    assert_eq!(fs::read_dir(&deploy).expect("test step").count(), 0);
+    // The scp names that same file, relative to the login's home.
+    assert!(scp.contains(&format!("host.example:{archive}")), "{scp}");
+    assert!(!scp.contains(" -r "), "{scp}");
+}
+
+// ---------------------------------------------- hostile remote text, signals
+
+#[test]
+fn n1_control_sequences_from_the_remote_side_never_reach_the_terminal() {
+    let rig = Rig::new(FakeNode::start());
+    rig.write_challenge(changes());
+    let script = fs::read_to_string(rig.bin.join("ssh")).expect("test step");
+    let hostile = script.replacen(
+        "exec sh -c \"$1\"",
+        "printf '\\033[2J\\033[8mhidden\\n' >&2\nexec sh -c \"$1\"",
+        1,
+    );
+    fs::write(rig.bin.join("ssh"), hostile).expect("test step");
+    let run = rig.connect(&["--yes"]);
+    assert_ne!(run.code, 0);
+    assert!(!run.stderr.contains('\u{1b}'), "{:?}", run.stderr);
+    assert!(run.stderr.contains("ssh: "), "{}", run.stderr);
+    assert!(run.stderr.contains("\\u{1b}"), "{}", run.stderr);
+}
+
+#[test]
+fn n2_an_authorization_that_is_a_directory_is_an_error_not_a_silent_loss() {
+    let rig = Rig::new(FakeNode::start());
+    let hash = rig.write_challenge(changes());
+    fs::create_dir(rig.exchange.join(AUTHORIZATION_FILE)).expect("test step");
+    let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
+    assert_ne!(run.code, 0);
+    assert!(
+        run.stderr.contains("could not write the authorization"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        fs::read_dir(rig.exchange.join(AUTHORIZATION_FILE))
+            .expect("test step")
+            .count(),
+        0,
+        "nothing was moved into the directory"
+    );
+}
+
+const HANGING: &str = r#"#!/bin/sh
+tunnel=""
+while [ "$1" != "--" ]; do
+  case "$1" in -L) tunnel="$2"; shift ;; esac
+  shift
+done
+shift
+shift
+if [ -n "$tunnel" ]; then
+  exec python3 -I -c '
+import os, socket, sys, time
+sock = sys.argv[1].rsplit(":", 2)[0]
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(sock)
+os.chmod(sock, 0o600)
+srv.listen(16)
+time.sleep(600)
+' "$tunnel"
+fi
+exec sleep 20
+"#;
+
+fn run_dirs(runtime: &Path) -> Vec<PathBuf> {
+    fs::read_dir(runtime)
+        .expect("test step")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("stratum-"))
+        })
+        .collect()
+}
+
+fn process_mentions(needle: &str) -> bool {
+    fs::read_dir("/proc")
+        .expect("test step")
+        .flatten()
+        .any(|e| {
+            fs::read(e.path().join("cmdline"))
+                .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
+        })
+}
+
+fn gone_after_signal(signal: rustix::process::Signal) {
+    let rig = Rig::new(FakeNode::start());
+    fs::write(rig.bin.join("ssh"), HANGING).expect("test step");
+    let runtime = rig.fx.path("runtime");
+    fs::create_dir_all(&runtime).expect("test step");
+    let port = rig.node.port.to_string();
+    let node = rig.node.did().to_string();
+    let path = format!(
+        "{}:{}",
+        rig.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_stratum"))
+        .args([
+            "connect",
+            "--ssh",
+            "alice@host.example",
+            "--expect-node",
+            &node,
+            "--admin-port",
+            &port,
+            "--exchange",
+            rig.exchange.to_str().expect("test step"),
+            "--yes",
+        ])
+        .env_clear()
+        .env("PATH", path)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("STRATUM_KEY_FILE", &rig.fx.key_file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("test step");
+    let started = std::time::Instant::now();
+    let socket = loop {
+        if let Some(dir) = run_dirs(&runtime).first() {
+            let socket = dir.join("admin.sock");
+            if socket.exists() {
+                break socket;
+            }
+        }
+        assert!(
+            started.elapsed().as_secs() < 15,
+            "the forward never came up"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let needle = socket.display().to_string();
+    assert!(process_mentions(&needle), "the forward's ssh is running");
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).expect("test step"))
+        .expect("test step");
+    rustix::process::kill_process(pid, signal).expect("test step");
+    let _ = child.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while (!run_dirs(&runtime).is_empty() || process_mentions(&needle))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        run_dirs(&runtime).is_empty(),
+        "the socket directory was left behind"
+    );
+    assert!(!process_mentions(&needle), "ssh -N was left running");
+}
+
+#[test]
+fn n5_sigterm_removes_the_socket_directory_and_ends_the_forward() {
+    gone_after_signal(rustix::process::Signal::TERM);
+}
+
+#[test]
+fn n5_sigkill_removes_the_socket_directory_and_ends_the_forward() {
+    gone_after_signal(rustix::process::Signal::KILL);
+}
+
+#[test]
+fn n5_sigint_removes_the_socket_directory_and_ends_the_forward() {
+    gone_after_signal(rustix::process::Signal::INT);
+}
+
+// ---------------------------------------------------- exchange access (S6.5)
+
+#[test]
+fn gd42_a_login_that_cannot_write_the_exchange_directory_is_told_so_and_nothing_is_signed() {
+    if rustix::process::geteuid().is_root() {
+        return; // root ignores directory modes
+    }
+    let rig = Rig::new(FakeNode::start());
+    let hash = rig.write_challenge(changes());
+    fs::set_permissions(&rig.exchange, fs::Permissions::from_mode(0o500)).expect("chmod");
+    let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
+    fs::set_permissions(&rig.exchange, fs::Permissions::from_mode(0o700)).expect("chmod back");
+    assert_ne!(run.code, 0);
+    assert!(
+        run.stderr.contains("cannot use the exchange directory"),
+        "{}",
+        run.stderr
+    );
+    assert!(!rig.exchange.join(AUTHORIZATION_FILE).exists());
 }

@@ -20,7 +20,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use stratum_node_config::exchange::{
-    ChallengeFile, ResultFile, CHALLENGE_FILE, MAX_CHALLENGE_BYTES, MAX_RESULT_BYTES, RESULT_FILE,
+    ChallengeFile, ResultFile, SettledFile, CHALLENGE_FILE, MAX_CHALLENGE_BYTES, MAX_RESULT_BYTES,
+    MAX_SETTLED_BYTES, RESULT_FILE, SETTLED_FILE,
 };
 use stratum_node_core::{ClaimBody, DidNostr, Sha256Digest, UnixTime};
 
@@ -384,15 +385,18 @@ impl Session {
             ConnectVia::Local => (None, self.for_node(url, None)),
         };
         let client = node.client()?;
-        let ready = readyz(&client)?;
+        let ready = readyz(&client).map_err(|err| forward_error(options, &err))?;
         // Before anything is signed: the node at the end of the forward is the
         // one the operator named.
         check_expected_node(ready.node_did, Some(&options.expect_node))?;
         if is_claimed(&ready) {
+            Self::await_settled(&node, &remote, options)?;
             self.prove_administrator(&node, &remote, me)?;
         } else {
             let result = self.exchange(&remote, options)?;
-            let after = readyz(&client)?;
+            // The host restarts the node after the claim when an origin was set,
+            // so a refused connection here is waited out, not an error.
+            let after = Self::await_answer(&node, options)?;
             check_expected_node(after.node_did, Some(&options.expect_node))?;
             if !is_claimed(&after) || after.head_revision < result.revision {
                 return Err(CliError::Refused(
@@ -416,6 +420,7 @@ impl Session {
                 "claimed: {me} is the administrator of {} at revision {}",
                 result.node_did, result.revision
             ))?;
+            Self::await_settled(&node, &remote, options)?;
         }
         Self::wait_ready(&node, options)?;
         let backup = self.first_backup(&node, options);
@@ -429,6 +434,74 @@ impl Session {
                 Ok(err.exit_code())
             }
         }
+    }
+
+    /// Reads `/readyz` through the forward until it answers, for up to the
+    /// wait: a node that is restarting refuses connections for a while.
+    fn await_answer(node: &Session, options: &ConnectOptions) -> Result<Readyz, CliError> {
+        let started = Instant::now();
+        loop {
+            match node.client().and_then(|client| readyz(&client)) {
+                Ok(ready) => return Ok(ready),
+                Err(err) if started.elapsed() >= options.ready_wait => {
+                    return Err(CliError::TimedOut(format!(
+                        "the node did not answer through the forward within the wait ({err}). \
+                         Look at the host flow's screen, then run stratum connect again"
+                    )))
+                }
+                Err(_) => std::thread::sleep(options.poll),
+            }
+        }
+    }
+
+    /// Waits for `settled.json`, the host's statement that the claim and the
+    /// node's restart are over and that it has checked, then, that only the node
+    /// daemon account answers the node's port and that the node there is the
+    /// one it pinned. Until it is read, no signed request is sent through the
+    /// forward: while the node restarts, another local user on the host could
+    /// take its port, and the client cannot see who owns it. Then `/readyz` is
+    /// read again and the DID compared once more.
+    ///
+    /// The residual is a local user who takes the port after the file is
+    /// written and before the last of the signed requests; the replies that
+    /// matter are verified (the backup manifest is signed by the node, an
+    /// invitation must name the node), and a signed request is good for 60
+    /// seconds.
+    fn await_settled(
+        node: &Session,
+        remote: &Remote,
+        options: &ConnectOptions,
+    ) -> Result<(), CliError> {
+        let started = Instant::now();
+        loop {
+            if let Read::Bytes(bytes) = remote.read(SETTLED_FILE, MAX_SETTLED_BYTES)? {
+                let settled = SettledFile::from_bytes(&bytes)
+                    .map_err(|err| CliError::Refused(format!("{err}; nothing signed was sent")))?;
+                if settled.node_did != options.expect_node {
+                    return Err(CliError::Refused(format!(
+                        "{SETTLED_FILE} names node {}, not the expected {}. Nothing signed was sent",
+                        settled.node_did, options.expect_node
+                    )));
+                }
+                break;
+            }
+            if started.elapsed() >= options.ready_wait {
+                return Err(CliError::TimedOut(format!(
+                    "the host has not written {SETTLED_FILE}: its flow has not finished the restart \
+                     stage, or it is an older version. No signed request was sent. Let the host \
+                     flow finish (or run it again), then run stratum connect again"
+                )));
+            }
+            std::thread::sleep(options.poll);
+        }
+        let again = Self::await_answer(node, options)?;
+        check_expected_node(again.node_did, Some(&options.expect_node))?;
+        if !is_claimed(&again) {
+            return Err(CliError::Refused(
+                "the node no longer reports itself claimed. Nothing signed was sent".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// `stratum connect --local`: before generating or using any key on the
@@ -603,16 +676,22 @@ impl Session {
             ))?;
             return Ok(());
         }
-        let instance = instance_of(&options.exchange).unwrap_or("<instance>");
+        let instance = instance_of(&options.exchange).unwrap_or("INSTANCE");
+        // `stratum-instance ... node` runs `docker compose` as the node account in
+        // the release's deploy directory, so a destination path in its arguments
+        // would be resolved there. The stream form writes a tar archive to
+        // standard output instead, and the redirection is done by the login's own
+        // shell, in the login's own directory, as the login.
+        let copy =
+            format!("sudo stratum-instance {instance} node cp node:{ROOT}{name} - > {name}.tar");
         let ConnectVia::Ssh(destination) = &options.via else {
-            self.output().line(&format!(
-                "copy it off the volume, as root on this host:\n  stratum-instance {instance} node cp node:{ROOT}{name} ./{name}"
-            ))?;
+            self.output()
+                .line(&format!("copy it off the volume, on this host:\n  {copy}"))?;
             return Ok(());
         };
         self.output().line(&format!(
-            "the backup is inside the node's volume on the host, so copy it off in two steps. On the host, as root:\n  sudo stratum-instance {instance} node cp node:{ROOT}{name} ./{name}\nthen from your machine:\n  scp -r -- {} .",
-            quote(&format!("{destination}:{name}"))
+            "the backup is inside the node's volume on the host, so copy it off in two steps. On the host, as the login you gave --ssh:\n  {copy}\nthen from your machine:\n  scp -- {} .",
+            quote(&format!("{destination}:{name}.tar"))
         ))?;
         Ok(())
     }
@@ -643,7 +722,7 @@ impl Session {
         if let (ConnectVia::Ssh(destination), Some(port)) = (&options.via, options.gate_port) {
             self.output().line(&format!(
                 "if the node has no public name, the member reaches it through a forward of their \
-                 own, with the login they were given on the host, which stays open while they join:\n  ssh -N -L {port}:127.0.0.1:{port} -- <their-login>@{}",
+                 own, with the login they were given on the host, which stays open while they join:\n  ssh -N -L {port}:127.0.0.1:{port} -- MEMBER_LOGIN@{}",
                 destination.rsplit('@').next().unwrap_or(destination)
             ))?;
         }
@@ -685,6 +764,28 @@ impl Session {
              built in this release.",
         )?;
         Ok(())
+    }
+}
+
+/// What a failed first request through the forward most likely means. The
+/// forward comes up even when the host will not carry it: OpenSSH learns of a
+/// refusal when the first connection is opened, so the first request fails
+/// like any other and ssh's own message (`administratively prohibited`, `open
+/// failed`) is on standard error above.
+fn forward_error(options: &ConnectOptions, err: &CliError) -> CliError {
+    match &options.via {
+        ConnectVia::Ssh(destination) => CliError::Local(format!(
+            "no answer through the ssh forward to {destination} ({err}). If ssh printed \
+             \"administratively prohibited\" or \"open failed\", the host forbids this forward for \
+             this login: it needs AllowTcpForwarding to allow local forwarding and a PermitOpen \
+             that includes 127.0.0.1:{}. Otherwise the node is not answering on that port. \
+             Nothing was sent to the node",
+            options.admin_port
+        )),
+        ConnectVia::Local => CliError::Local(format!(
+            "the node does not answer on 127.0.0.1:{} ({err})",
+            options.admin_port
+        )),
     }
 }
 

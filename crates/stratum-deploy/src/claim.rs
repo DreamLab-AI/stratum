@@ -46,8 +46,8 @@
 use std::io::Read as _;
 
 use stratum_node_config::exchange::{
-    initial_config_sha256, parse_authorization, ChallengeFile, ResultFile, AUTHORIZATION_FILE,
-    CHALLENGE_FILE, EXCHANGE_VERSION, RESULT_FILE,
+    initial_config_sha256, parse_authorization, ChallengeFile, ResultFile, SettledFile,
+    AUTHORIZATION_FILE, CHALLENGE_FILE, EXCHANGE_VERSION, RESULT_FILE, SETTLED_FILE,
 };
 use stratum_node_config::{preview, schema, Change};
 use stratum_node_core::{
@@ -279,6 +279,71 @@ pub fn run(
     reason = "one runner step needs the whole environment; a wrapper struct would only rename these"
 )]
 fn run_stage(
+    stage: ClaimStage,
+    facts: &dyn Facts,
+    exec: &mut dyn Executor,
+    node: &dyn NodeApi,
+    ui: &mut Ui<'_>,
+    store: &Store,
+    opts: &Options,
+    copts: &ClaimOptions,
+    inst: &Instance,
+    rec: &mut Record,
+) -> Result<(), DeployError> {
+    run_stage_inner(stage, facts, exec, node, ui, store, opts, copts, inst, rec)?;
+    // The node has been claimed and restarted (or needed no restart): say so to
+    // the operator's machine, which waits for this before it sends a signed
+    // request through its forward.
+    if stage == ClaimStage::OriginRestart && !opts.dry_run && rec.input("claimed_by").is_some() {
+        let mut c = ClaimEnv {
+            env: Env {
+                facts,
+                exec,
+                ui,
+                inst,
+                opts,
+                rec,
+                store,
+            },
+            node,
+            copts,
+        };
+        write_settled(&mut c)?;
+    }
+    Ok(())
+}
+
+/// Writes [`SETTLED_FILE`], only after the port's owner and the node's DID
+/// have been checked now.
+fn write_settled(c: &mut ClaimEnv<'_, '_>) -> Result<(), DeployError> {
+    check_listener_owner(c)?;
+    let pinned = recorded_node(c.env.rec).ok_or_else(|| {
+        DeployError::failed("the node's DID is not recorded: stage S6 has not run")
+    })?;
+    let ready = c
+        .node
+        .readyz()
+        .map_err(|err| DeployError::failed(format!("the node did not answer: {err}")))?;
+    if ready.node_did != pinned {
+        return Err(another_node(c, pinned, ready.node_did));
+    }
+    let dir = open_exchange(c)?;
+    let file = SettledFile {
+        version: EXCHANGE_VERSION,
+        node_did: pinned,
+    };
+    dir.write(SETTLED_FILE, &file.to_bytes())?;
+    c.env.ui.line(&format!(
+        "  {SETTLED_FILE}: written in {} (the operator's machine waits for it)",
+        dir.path().display()
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one runner step needs the whole environment; a wrapper struct would only rename these"
+)]
+fn run_stage_inner(
     stage: ClaimStage,
     facts: &dyn Facts,
     exec: &mut dyn Executor,

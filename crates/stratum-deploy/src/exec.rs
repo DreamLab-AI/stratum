@@ -321,9 +321,23 @@ fn kill_group(child: &mut std::process::Child) {
         let _ = kill_process_group(pid, Signal::TERM);
         let _ = kill_process(pid, Signal::TERM);
     }
+    // The child is not reaped while it is waited for (`WNOWAIT`): once it is
+    // reaped its process ID, which is the group's, could in principle be handed
+    // to something else before the group is killed.
     let grace = Instant::now() + STOP_GRACE;
     while Instant::now() < grace {
-        if child.try_wait().ok().flatten().is_some() {
+        let exited = pid.is_some_and(|pid| {
+            matches!(
+                rustix::process::waitid(
+                    rustix::process::WaitId::Pid(pid),
+                    rustix::process::WaitIdOptions::EXITED
+                        | rustix::process::WaitIdOptions::NOHANG
+                        | rustix::process::WaitIdOptions::NOWAIT,
+                ),
+                Ok(Some(_))
+            )
+        });
+        if exited {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
