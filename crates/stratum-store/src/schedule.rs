@@ -351,6 +351,20 @@ fn set_cursor(tx: &Connection, id: &str, cursor: UnixTime) -> Result<(), Databas
     Ok(())
 }
 
+/// Sets an `active` installation's cursor and monotonically raises its
+/// `schedule_floor` (used on explicit boundary transitions such as member
+/// resume, so a backward clock step never re-opens suspended occurrences).
+fn set_cursor_and_floor(tx: &Connection, id: &str, cursor: UnixTime) -> Result<(), DatabaseError> {
+    let ts = time_to_sql(cursor)?;
+    tx.execute(
+        "UPDATE installation SET schedule_cursor = ?2, \
+         schedule_floor = CASE WHEN schedule_floor IS NULL THEN ?2 ELSE max(schedule_floor, ?2) END \
+         WHERE id = ?1 AND state = 'active' AND schedule_cron IS NOT NULL",
+        params![id, ts],
+    )?;
+    Ok(())
+}
+
 /// The cursor of an `active` calendar installation: the stored one, or its
 /// activation time for a row that has none.
 fn cursor_of(installation: &Installation) -> Option<UnixTime> {
@@ -462,15 +476,15 @@ pub(crate) fn after_owner_resumed(
                     Err(JobError::Database(err)) => return Err(err),
                     Err(_) => return Err(DatabaseError::corrupt("job")),
                 }
-                set_cursor(tx, installation.id(), found.latest)?;
+                set_cursor_and_floor(tx, installation.id(), found.latest)?;
             }
             // `last` is the occurrence before the one that would run.
             (Some(_), false) => {
                 if let Some(missed) = &passed {
-                    set_cursor(tx, installation.id(), missed.last)?;
+                    set_cursor_and_floor(tx, installation.id(), missed.last)?;
                 }
             }
-            (None, _) => set_cursor(tx, installation.id(), found.latest)?,
+            (None, _) => set_cursor_and_floor(tx, installation.id(), found.latest)?,
         }
     }
     Ok(())
@@ -530,10 +544,11 @@ fn key_enabled(conn: &Connection, installation: &Installation) -> Result<bool, D
 enum CalendarPlan {
     Idle,
     Waiting,
-    /// The cursor is too far past `now`: set it back.
+    /// The cursor is too far past `now`: set it back to `target` (`max(now, floor)`).
     Reset {
         installation: Box<Installation>,
         cursor: UnixTime,
+        target: UnixTime,
     },
     Move {
         installation: Box<Installation>,
@@ -562,10 +577,18 @@ fn plan_calendar(
         return Ok(CalendarPlan::Idle);
     };
     if cursor.as_secs() > now.as_secs().saturating_add(CLOCK_STEP_SLACK_SECS) {
-        return Ok(CalendarPlan::Reset {
-            installation: Box::new(found),
-            cursor,
-        });
+        let target = match found.schedule_floor().or_else(|| found.activated_at()) {
+            Some(floor) => now.max(floor),
+            None => now,
+        };
+        if target < cursor {
+            return Ok(CalendarPlan::Reset {
+                installation: Box::new(found),
+                cursor,
+                target,
+            });
+        }
+        return Ok(CalendarPlan::Idle);
     }
     let Some(considered) = consider(&schedule, found.missed(), cursor, now) else {
         return Ok(CalendarPlan::Idle);
@@ -748,11 +771,12 @@ impl Store {
             CalendarPlan::Reset {
                 installation: found,
                 cursor,
+                target,
             } => {
-                set_cursor(&tx, installation, now)?;
+                set_cursor(&tx, installation, target)?;
                 let mut detail = installation_detail(&AuditDetail::new(), &found);
                 detail.insert("from".to_owned(), cursor.as_secs().to_string());
-                detail.insert("to".to_owned(), now.as_secs().to_string());
+                detail.insert("to".to_owned(), target.as_secs().to_string());
                 audit::append(
                     &tx,
                     now,
@@ -763,7 +787,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(CalendarPass::Reset {
                     from: cursor,
-                    to: now,
+                    to: target,
                 });
             }
             CalendarPlan::Move {

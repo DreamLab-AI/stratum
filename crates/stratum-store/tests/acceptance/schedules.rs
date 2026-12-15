@@ -2498,6 +2498,86 @@ fn sj42_a_cursor_left_ahead_by_a_stepped_clock_is_set_back_and_recorded() {
     world.store.verify_audit().expect("audit chain valid");
 }
 
+/// Issue #46: a durable per-installation `schedule_floor` prevents a backward
+/// clock step from re-opening occurrences that fell while paused or before
+/// consent, while still allowing a forward-stepped cursor to reset down to
+/// `max(now, floor)` (SJ42).
+#[test]
+fn issue_46_backward_clock_step_never_reopens_paused_or_pre_consent_occurrences() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    let owner = did(OWNER);
+    // Consent happened at mark(0), so schedule_floor starts at mark(0).
+    let inst = installation(&world, INST);
+    assert_eq!(inst.schedule_floor(), inst.activated_at());
+
+    // Pause across mark(1) and mark(2), then resume at mark(3) (15 min later).
+    let pause_at = after(mark(0), 60);
+    let pause_m = world.mutation(owner, "pause-46", "p", pause_at);
+    world
+        .store
+        .change_installation_schedule(
+            &pause_m,
+            &hex_id(INST),
+            &ScheduleChange::Pause,
+            &ScheduleBounds::NONE,
+            ok,
+        )
+        .expect("pause");
+    let resume_at = after(mark(3), 10);
+    let resume_m = world.mutation(owner, "resume-46", "r", resume_at);
+    world
+        .store
+        .change_installation_schedule(
+            &resume_m,
+            &hex_id(INST),
+            &ScheduleChange::Resume,
+            &ScheduleBounds::NONE,
+            ok,
+        )
+        .expect("resume");
+    assert_eq!(
+        installation(&world, INST).schedule_floor(),
+        Some(resume_at),
+        "resume raises the durable floor"
+    );
+
+    // Step the clock back 10 minutes into the paused window (past CLOCK_STEP_SLACK_SECS):
+    // cursor must NOT reset below schedule_floor, so mark(1)..=mark(3) are never re-opened.
+    let stepped_back = after(mark(1), 30);
+    assert_eq!(
+        consider(&mut world, INST, 20, stepped_back),
+        CalendarPass::Idle,
+        "clock step below floor does not reset cursor"
+    );
+    assert_eq!(
+        installation(&world, INST).schedule_cursor(),
+        Some(resume_at),
+        "cursor stays at floor"
+    );
+    assert!(jobs(&world, INST).is_empty(), "no paused occurrence ran");
+
+    // Even if the clock later jumps forward to mark(10) and then steps back to
+    // before resume_at, the reset clamps at schedule_floor (resume_at), not now.
+    let jumped = mark(10);
+    let j = made(consider(&mut world, INST, 21, jumped));
+    run_to_success(&mut world, owner, j.id(), 60, jumped);
+    let reset = consider(&mut world, INST, 22, stepped_back);
+    assert_eq!(
+        reset,
+        CalendarPass::Reset {
+            from: jumped,
+            to: resume_at,
+        },
+        "reset clamps at schedule_floor"
+    );
+    assert_eq!(
+        installation(&world, INST).schedule_cursor(),
+        Some(resume_at),
+        "cursor clamped at floor"
+    );
+    world.store.verify_audit().expect("audit chain valid");
+}
+
 /// SJ42 (store), review B0b: an interval job whose period has not ended,
 /// made while the clock was ahead, does not stall the schedule until its
 /// time arrives; when it does arrive that job is the period's job.

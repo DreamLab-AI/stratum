@@ -44,7 +44,10 @@ use crate::error::OpenError;
 /// ([`OpenError::UnsupportedAuditEncoding`]). There is no downgrade: a
 /// Step 3a binary refuses a version 4 file without changing it, and a
 /// binary that knows version 9 refuses a version 10 file.
-pub const DB_SCHEMA_VERSION: u32 = 10;
+pub const DB_SCHEMA_VERSION: u32 = 11;
+
+/// The schema version Step 4f, slice 4b wrote: LAN egress and actuation.
+pub(crate) const STEP10_SCHEMA_VERSION: u32 = 10;
 
 /// The schema version Step 4f, slices 1 to 3, wrote at their last: the
 /// external class of egress and the tables around it.
@@ -563,6 +566,16 @@ ALTER TABLE installation_egress ADD COLUMN lan_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE installation_egress ADD COLUMN actuates INTEGER NOT NULL DEFAULT 0 CHECK (actuates IN (0, 1));
 ";
 
+/// Durable per-installation scheduler floor (issue #46): prevents a backward
+/// clock step from resetting `schedule_cursor` earlier than consent, the last
+/// schedule change, or the last pause/suspension resume.
+const MIGRATION_V11: &str = "
+ALTER TABLE installation ADD COLUMN schedule_floor INTEGER;
+UPDATE installation
+   SET schedule_floor = activated_at
+ WHERE schedule_cron IS NOT NULL AND activated_at IS NOT NULL;
+";
+
 /// Step 4f, slice 2: what the controller knows of each installation's
 /// secrets. The signer holds the values; this table holds the names, the
 /// state and the identifier of the request that set each, and never a
@@ -686,6 +699,8 @@ pub(crate) enum Probe {
     Step8,
     /// A Stratum store at version 9 (Step 4f, slice 3), likewise.
     Step9,
+    /// A Stratum store at version 10 (Step 4f, slice 4b), likewise.
+    Step10,
     /// A Stratum store at the supported version.
     Current,
 }
@@ -704,6 +719,7 @@ impl Probe {
             Self::Step7 => Some(STEP7_SCHEMA_VERSION),
             Self::Step8 => Some(STEP8_SCHEMA_VERSION),
             Self::Step9 => Some(STEP9_SCHEMA_VERSION),
+            Self::Step10 => Some(STEP10_SCHEMA_VERSION),
             Self::Current => Some(DB_SCHEMA_VERSION),
         }
     }
@@ -939,6 +955,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v7_to_v8(&tx)?;
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
         }
         Probe::Step1 => {
             migrate_v1_to_v2(&tx)?;
@@ -950,6 +967,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v7_to_v8(&tx)?;
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, BASE_SCHEMA_VERSION, migration)?;
         }
         Probe::Step2 => {
@@ -961,6 +979,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v7_to_v8(&tx)?;
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, STEP2_SCHEMA_VERSION, migration)?;
         }
         Probe::Step3 => {
@@ -971,6 +990,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v7_to_v8(&tx)?;
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, STEP3_SCHEMA_VERSION, migration)?;
         }
         Probe::Step4 => {
@@ -980,6 +1000,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v7_to_v8(&tx)?;
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, STEP4_SCHEMA_VERSION, migration)?;
         }
         Probe::Step5 => {
@@ -988,6 +1009,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v7_to_v8(&tx)?;
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, STEP5_SCHEMA_VERSION, migration)?;
         }
         Probe::Step6 => {
@@ -995,22 +1017,30 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v7_to_v8(&tx)?;
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, STEP6_SCHEMA_VERSION, migration)?;
         }
         Probe::Step7 => {
             migrate_v7_to_v8(&tx)?;
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, STEP7_SCHEMA_VERSION, migration)?;
         }
         Probe::Step8 => {
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, STEP8_SCHEMA_VERSION, migration)?;
         }
         Probe::Step9 => {
             migrate_v9_to_v10(&tx)?;
+            migrate_v10_to_v11(&tx)?;
             record_migration(&tx, STEP9_SCHEMA_VERSION, migration)?;
+        }
+        Probe::Step10 => {
+            migrate_v10_to_v11(&tx)?;
+            record_migration(&tx, STEP10_SCHEMA_VERSION, migration)?;
         }
         Probe::Current => {}
     }
@@ -1154,6 +1184,14 @@ fn migrate_v9_to_v10(conn: &Connection) -> Result<(), OpenError> {
     set_schema_version(conn, 9, 10)
 }
 
+/// Runs the version 11 migration inside the caller's transaction and
+/// writes version 11.
+fn migrate_v10_to_v11(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V11)
+        .map_err(DatabaseError::from)?;
+    set_schema_version(conn, 10, 11)
+}
+
 /// The time stamped on the migration record: the store has no clock, so it
 /// is the latest time already in the audit chain, which keeps the chain's
 /// times non-decreasing.
@@ -1201,6 +1239,8 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     };
     let probe = if version == i64::from(DB_SCHEMA_VERSION) {
         Probe::Current
+    } else if version == i64::from(STEP10_SCHEMA_VERSION) {
+        Probe::Step10
     } else if version == i64::from(STEP9_SCHEMA_VERSION) {
         Probe::Step9
     } else if version == i64::from(STEP8_SCHEMA_VERSION) {
