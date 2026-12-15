@@ -51,9 +51,13 @@ RUN set -eu; \
         && tar -xzf cargo-auditable.crate --no-same-owner \
         && test -f "cargo-auditable-${CARGO_AUDITABLE_VERSION}/Cargo.lock" \
         && cargo install --locked --path "cargo-auditable-${CARGO_AUDITABLE_VERSION}"); \
-      cargo auditable build --release --locked -p stratum-egress --bin stratum-ws-bridge; \
+      cargo auditable build --release --locked \
+        -p stratum-egress --bin stratum-ws-bridge \
+        -p stratum-sessions --bin stratum-sessions; \
       readelf -S -W target/release/stratum-ws-bridge | grep -q " \.dep-v0 "; \
+      readelf -S -W target/release/stratum-sessions | grep -q " \.dep-v0 "; \
       install -m 0755 target/release/stratum-ws-bridge /out/bin/stratum-ws-bridge; \
+      install -m 0755 target/release/stratum-sessions /out/bin/stratum-sessions; \
     fi
 
 

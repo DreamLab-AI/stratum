@@ -29,9 +29,9 @@
 # Environment: SYSTEMSCAPE_BIN overrides the systemscape found on PATH.
 set -euo pipefail
 
-OUT_DIR="${1:?usage: $0 <out_context_dir> <path_to_stratum_ws_bridge | -> [path_to_stratum_sessions]}"
+OUT_DIR="${1:?usage: $0 <out_context_dir> <path_to_stratum_ws_bridge | -> [path_to_stratum_sessions | -]}"
 BRIDGE_BIN="${2:?missing path to compiled stratum-ws-bridge binary, or - to build it in the image}"
-SESSIONS_BIN="${3:-}"
+SESSIONS_BIN="${3:--}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -41,7 +41,9 @@ elif [ ! -x "$BRIDGE_BIN" ]; then
   echo "error: stratum-ws-bridge not executable at $BRIDGE_BIN" >&2
   exit 1
 fi
-if [ -n "$SESSIONS_BIN" ] && [ ! -x "$SESSIONS_BIN" ]; then
+if [ "$SESSIONS_BIN" = "-" ]; then
+  SESSIONS_BIN=""
+elif [ -n "$SESSIONS_BIN" ] && [ ! -x "$SESSIONS_BIN" ]; then
   echo "error: stratum-sessions not executable at $SESSIONS_BIN" >&2
   exit 1
 fi
@@ -55,18 +57,17 @@ cp "$SCRIPT_DIR/workspace/sessions.toml" "$OUT_DIR/etc/sessions.toml"
 cp "$SCRIPT_DIR/workspace/check-binaries-load.sh" "$OUT_DIR/etc/check-binaries-load.sh"
 if [ -n "$BRIDGE_BIN" ]; then
   cp "$BRIDGE_BIN" "$OUT_DIR/bin/stratum-ws-bridge"
-else
-  # The source the image builds stratum-ws-bridge from: the deployment
-  # workspace (the internal crates, the published ones from crates.io), its
-  # lock, and the pinned cargo-auditable checksum.
-  sh "$SCRIPT_DIR/registry-workspace.sh" "$REPO_ROOT" "$OUT_DIR/src"
-  cp "$SCRIPT_DIR/Cargo.lock" "$OUT_DIR/src/Cargo.lock"
-  cp "$SCRIPT_DIR/cargo-auditable.sha256" "$OUT_DIR/pins/cargo-auditable.sha256"
 fi
 if [ -n "$SESSIONS_BIN" ]; then
   cp "$SESSIONS_BIN" "$OUT_DIR/bin/stratum-sessions"
-else
-  echo "note: no stratum-sessions binary given; the image will seed its tabs imperatively" >&2
+fi
+if [ -z "$BRIDGE_BIN" ] || [ -z "$SESSIONS_BIN" ]; then
+  # Stage the deployment workspace (internal crates, published crates from
+  # crates.io), its lock, and the pinned cargo-auditable checksum so the
+  # Dockerfile builds stratum-ws-bridge and stratum-sessions from source.
+  sh "$SCRIPT_DIR/registry-workspace.sh" "$REPO_ROOT" "$OUT_DIR/src"
+  cp "$SCRIPT_DIR/Cargo.lock" "$OUT_DIR/src/Cargo.lock"
+  cp "$SCRIPT_DIR/cargo-auditable.sha256" "$OUT_DIR/pins/cargo-auditable.sha256"
 fi
 
 # Copy pinned harness & TUI binaries and record any Nix runtime lib dirs they reference
