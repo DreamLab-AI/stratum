@@ -728,7 +728,10 @@ fn run_bounded(
                 err.kind()
             ))
         })?;
-    let echo = child.stderr.take().map(echo_stderr);
+    let echo = child
+        .stderr
+        .take()
+        .map(|stderr| echo_stderr(stderr, StderrSink::terminal()));
     let mut input = child.stdin.take();
     let data = stdin.to_vec();
     let writer = thread::spawn(move || {
@@ -806,12 +809,49 @@ impl Echo {
 /// The most of the remote side's standard error that is shown.
 const STDERR_LIMIT: u64 = 64 * 1024;
 
+/// Where the lines `ssh` writes to standard error go: the terminal (the
+/// default, and what `stratum connect` uses), or, while the TUI owns the
+/// screen, a channel the TUI shows in its status line.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StderrSink {
+    channel: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>>>,
+}
+
+impl StderrSink {
+    /// A sink that writes to the terminal.
+    pub(crate) fn terminal() -> Self {
+        Self::default()
+    }
+
+    /// From now on, sends each sanitised line to `lines` instead of the
+    /// terminal.
+    #[cfg(feature = "tui")]
+    pub(crate) fn route_to(&self, lines: std::sync::mpsc::Sender<String>) {
+        if let Ok(mut channel) = self.channel.lock() {
+            *channel = Some(lines);
+        }
+    }
+
+    /// Delivers one already sanitised line.
+    fn deliver(&self, text: &str) {
+        let channel = self.channel.lock().ok().and_then(|guard| guard.clone());
+        match channel {
+            Some(lines) => {
+                let _ = lines.send(text.to_owned());
+            }
+            None => {
+                let _ = crate::output::Output::default().note(&format!("ssh: {text}"));
+            }
+        }
+    }
+}
+
 /// Shows what the `ssh` child writes to standard error, line by line, with
 /// every control character, escape sequence and bidirectional control written
 /// as an escape. The host chooses these bytes, and they would otherwise reach
 /// the operator's terminal ahead of the signing screen. A bounded amount is
 /// shown; the rest is read and dropped so that the child never blocks on it.
-fn echo_stderr(stderr: std::process::ChildStderr) -> Echo {
+fn echo_stderr(stderr: std::process::ChildStderr, sink: StderrSink) -> Echo {
     let (sender, done) = mpsc::channel();
     let handle = thread::spawn(move || {
         use std::io::BufRead as _;
@@ -819,10 +859,7 @@ fn echo_stderr(stderr: std::process::ChildStderr) -> Echo {
         let mut line = Vec::new();
         while shown.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
             let text = String::from_utf8_lossy(&line);
-            let _ = crate::output::Output::default().note(&format!(
-                "ssh: {}",
-                crate::output::sanitize(text.trim_end())
-            ));
+            sink.deliver(&crate::output::sanitize(text.trim_end()));
             line.clear();
         }
         let mut rest = shown.into_inner().into_inner();
@@ -949,11 +986,22 @@ pub(crate) struct Tunnel {
 }
 
 impl Tunnel {
-    /// Opens the forward and waits until its socket exists and is ours.
+    /// Opens the forward and waits until its socket exists and is ours,
+    /// writing what `ssh` says to the terminal.
     pub(crate) fn open(
         program: &Path,
         destination: &str,
         admin_port: u16,
+    ) -> Result<Self, CliError> {
+        Self::open_routed(program, destination, admin_port, &StderrSink::terminal())
+    }
+
+    /// As [`open`](Self::open), sending what `ssh` says to `sink`.
+    pub(crate) fn open_routed(
+        program: &Path,
+        destination: &str,
+        admin_port: u16,
+        sink: &StderrSink,
     ) -> Result<Self, CliError> {
         check_destination(destination)?;
         let dir = private_run_directory()?;
@@ -986,7 +1034,10 @@ impl Tunnel {
                 )));
             }
         };
-        let stderr_thread = child.stderr.take().map(echo_stderr);
+        let stderr_thread = child
+            .stderr
+            .take()
+            .map(|stderr| echo_stderr(stderr, sink.clone()));
         let mut tunnel = Self {
             child,
             reaped: false,

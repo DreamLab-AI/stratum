@@ -37,6 +37,11 @@ The TLS transport uses `rustls` with the `aws-lc-rs` provider, which is
 built from C sources, so the build needs a C compiler (and, on targets
 without pre-generated bindings, CMake).
 
+The `tui` Cargo feature (the terminal interface, below) is on by default and
+pulls in `ratatui` and `crossterm`. To build the CLI without them, install with
+`--no-default-features`, or depend on the library as
+`stratum-node-cli = { version = "...", default-features = false }`.
+
 ## Global options
 
 | Option | Environment | Default | Meaning |
@@ -215,11 +220,47 @@ It uses the system `ssh` and your own ssh configuration (keys, agent, host keys,
 3. Until the host has written `settled.json`, no signed request is sent through the forward (see the crate page). On an unclaimed node it reads `challenge.json` (a regular file, at most 64 KiB, no unknown member, version 1), checks that it names this node, this key, this admin port and the host's own claim URL, re-derives the initial configuration from the change list with this client's own seed and compares the hash, then shows you the node, your key, the origin, the name, the backup recipient, the hash and the configuration diff, says there is no rebind, and asks. It signs only then, and writes `authorization` by a temporary name and a rename. It waits for `result.json`, compares it with your key and the node, and checks `/readyz` through the forward.
 4. `--yes` alone does not sign. A claim is signed without a question only if you also pass `--expect-config-sha256 <hash>` and the claim binds exactly that hash (the host flow prints it). Without a terminal the same applies.
 5. On a claimed node it never asks for a challenge. One signed read-only request shows whether this key is the administrator; if not it refuses and, when the host's `result.json` names the other DID, names both.
-6. It then waits for the node to answer as a claimed node (`ready`, or `degraded` when only the work plane is down), makes the first backup through the forward (the manifest is verified as `stratum backup` does it) and prints how to copy it off the host (the backup is inside the node's volume: `sudo stratum-instance <instance> node cp node:<path> - > <name>.tar` on the host, as your login, then `scp`), creates a first invitation with `--invite <DID>` (or asks for a DID at a terminal) and prints the `stratum join` line, and ends with the node's status and a pointer to `stratum guide`. `stratum tui` does not exist yet, so its command is not printed.
+6. It then waits for the node to answer as a claimed node (`ready`, or `degraded` when only the work plane is down), makes the first backup through the forward (the manifest is verified as `stratum backup` does it) and prints how to copy it off the host (the backup is inside the node's volume: `sudo stratum-instance <instance> node cp node:<path> - > <name>.tar` on the host, as your login, then `scp`), creates a first invitation with `--invite <DID>` (or asks for a DID at a terminal) and prints the `stratum join` line, and ends with the node's status and a pointer to `stratum guide`. `stratum tui` is a separate command and is not printed here.
 
 `--local` runs on the host itself. Before it generates or uses a key it warns that a key on the host can be read by root and by anyone with console access, and asks you to type a phrase; without a terminal it refuses.
 
 Not built: a TCP fallback for a host that forbids Unix socket forwarding (the command stops with the remedy), and an age identity made by `--prepare` (it tells you to make one with `age-keygen -pq` on your machine).
+
+## `stratum tui`
+
+```sh
+stratum tui --ssh alice@host.example --key-file ~/.config/stratum/operator.key
+stratum tui --expect-node did:nostr:<hex> --key-file operator.key   # node on this machine
+```
+
+A read-only terminal interface: eight screens (Status, Members, Invitations,
+Backups, Federation, Workspace, Audit, Upgrade) fed by the same read functions
+as `stratum status`, `member list` and the rest. No key writes to the node, and
+no screen takes text. Keys: `1` to `8` or Tab to change screen, `j`/`k` to
+scroll, `r` to refresh, `c` to reconnect the ssh forward and check the node
+again, `?` for help, `q` or Esc to quit. It needs a terminal of 80 by 24 and
+refuses `--json`, `TERM=dumb` and a pipe, naming the plain commands to use.
+Requests run on a worker thread, so a node that does not answer never stops
+`q` working; an unreachable node is retried after 5 s, doubling to 60 s.
+
+- **Trust.** Before the screen opens, the node's DID is pinned: by
+  `--expect-node`, by an earlier answer recorded in
+  `~/.config/stratum/known-nodes` (keyed by the ssh destination, or by the URL
+  without `--ssh`), or, on a first sighting, by your yes to a question showing
+  the destination and the DID. Without a terminal, or without a yes, it
+  refuses and records nothing. A recorded DID is never overwritten; a different
+  one is a refusal naming both. Before every signed request the unsigned
+  `/readyz` is read again, and a different DID sends nothing signed and shows
+  `DISCONNECTED`. The Status screen says how the DID was pinned and that this is
+  a label check: the ssh host key is what identifies the host. The `known-nodes`
+  directory must not be writable by group or other.
+- **`--debug-log FILE`.** Off by default, so the only file written without it
+  is the `known-nodes` record. With it, one line per request: time, method,
+  path, status or error class, duration. A signed request is marked
+  `authorization=<redacted>` and no header value is ever written. The file must
+  be a regular file of yours with mode 0600, and stops growing at 8 MiB.
+- **Signals.** SIGTERM, SIGHUP and SIGQUIT restore the terminal and close the
+  forward.
 
 ## Bootstrap walk-through
 

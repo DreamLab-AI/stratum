@@ -1,7 +1,9 @@
 //! A small blocking HTTP client for the node's loopback API.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "tui")]
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use stratum_node_core::{ExpectedRequest, NostrSecretKey, UnixTime};
@@ -31,6 +33,49 @@ const JSON: &str = "application/json";
 
 /// The header carrying the bootstrap token on the claim request.
 pub(crate) const BOOTSTRAP_TOKEN_HEADER: &str = "Stratum-Bootstrap-Token";
+
+/// How one request ended, for the `--debug-log` request line (TU13).
+#[cfg(feature = "tui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestOutcome {
+    /// The node answered with this HTTP status.
+    Status(u16),
+    /// No answer: the error class (`timed out`, `connection failed`, ...).
+    Failed(String),
+}
+
+/// One request as the debug log sees it. It carries no header value: only
+/// whether an `Authorization` or bootstrap-token header was sent.
+#[cfg(feature = "tui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestRecord {
+    pub(crate) method: String,
+    /// The path and query on the origin.
+    pub(crate) path: String,
+    pub(crate) outcome: RequestOutcome,
+    pub(crate) elapsed: Duration,
+    pub(crate) signed: bool,
+    pub(crate) bootstrap_token: bool,
+}
+
+/// A callback told about every request a [`Client`] makes (TU13).
+#[cfg(feature = "tui")]
+#[derive(Clone)]
+pub(crate) struct Observer(Arc<dyn Fn(&RequestRecord) + Send + Sync>);
+
+#[cfg(feature = "tui")]
+impl Observer {
+    pub(crate) fn new(callback: impl Fn(&RequestRecord) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+}
+
+#[cfg(feature = "tui")]
+impl std::fmt::Debug for Observer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Observer(..)")
+    }
+}
 
 /// A response: its status and at most [`MAX_RESPONSE_BYTES`] of body.
 #[derive(Debug)]
@@ -113,6 +158,8 @@ impl Response {
 pub(crate) struct Client {
     origin: LoopbackUrl,
     agent: ureq::Agent,
+    #[cfg(feature = "tui")]
+    observer: Option<Observer>,
 }
 
 impl Client {
@@ -132,7 +179,16 @@ impl Client {
         Self {
             origin,
             agent: ureq::Agent::new_with_config(config),
+            #[cfg(feature = "tui")]
+            observer: None,
         }
+    }
+
+    /// Tells `observer` about every request this client makes.
+    #[cfg(feature = "tui")]
+    pub(crate) fn observed_by(mut self, observer: Option<Observer>) -> Self {
+        self.observer = observer;
+        self
     }
 
     /// Builds a client for `origin` whose every request goes to the Unix
@@ -200,6 +256,7 @@ impl Client {
         timeout: Duration,
     ) -> Result<Response, CliError> {
         let url = self.url(path);
+        let started = Instant::now();
         let mut request = self
             .agent
             .get(connect_url(&self.origin, path))
@@ -212,7 +269,15 @@ impl Client {
             redact::register_text_secret(&authorization);
             request = request.header("Authorization", authorization);
         }
-        Self::finish(&url, request.call())
+        let result = Self::finish(&url, request.call());
+        let sent = Sent {
+            method: "GET",
+            url: &url,
+            signed: key.is_some(),
+            bootstrap_token: false,
+        };
+        self.observe(sent, started, &result);
+        result
     }
 
     /// Sends `POST path` with a JSON `body`, signed by `key` when given.
@@ -244,6 +309,7 @@ impl Client {
         timeout: Duration,
     ) -> Result<Response, CliError> {
         let url = self.url(path);
+        let started = Instant::now();
         let authorization = sign(key, "POST", &url, Some(body))?;
         redact::register_text_secret(&authorization);
         let request = self
@@ -255,7 +321,15 @@ impl Client {
             .header("Host", self.origin.authority())
             .header("Content-Type", JSON)
             .header("Authorization", &authorization);
-        Self::finish(&url, request.send(body))
+        let result = Self::finish(&url, request.send(body));
+        let sent = Sent {
+            method: "POST",
+            url: &url,
+            signed: true,
+            bootstrap_token: false,
+        };
+        self.observe(sent, started, &result);
+        result
     }
 
     /// Sends `POST url` with `body` and the given headers exactly; used for
@@ -267,6 +341,7 @@ impl Client {
         authorization: Option<&str>,
         bootstrap_token: Option<&str>,
     ) -> Result<Response, CliError> {
+        let started = Instant::now();
         let mut request = self
             .agent
             .post(self.connect_url(url)?)
@@ -278,7 +353,51 @@ impl Client {
         if let Some(value) = bootstrap_token {
             request = request.header(BOOTSTRAP_TOKEN_HEADER, value);
         }
-        Self::finish(url, request.send(body))
+        let result = Self::finish(url, request.send(body));
+        let sent = Sent {
+            method: "POST",
+            url,
+            signed: authorization.is_some(),
+            bootstrap_token: bootstrap_token.is_some(),
+        };
+        self.observe(sent, started, &result);
+        result
+    }
+
+    /// Reports one finished request to the observer, if there is one.
+    #[cfg(feature = "tui")]
+    fn observe(&self, sent: Sent<'_>, started: Instant, result: &Result<Response, CliError>) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let outcome = match result {
+            Ok(response) => RequestOutcome::Status(response.status),
+            Err(CliError::Unreachable { message, .. }) => RequestOutcome::Failed(message.clone()),
+            Err(CliError::Protocol(_)) => RequestOutcome::Failed("protocol error".to_owned()),
+            Err(_) => RequestOutcome::Failed("error".to_owned()),
+        };
+        let path = sent
+            .url
+            .strip_prefix(&self.origin.join(""))
+            .unwrap_or(sent.url);
+        (observer.0)(&RequestRecord {
+            method: sent.method.to_owned(),
+            path: path.to_owned(),
+            outcome,
+            elapsed: started.elapsed(),
+            signed: sent.signed,
+            bootstrap_token: sent.bootstrap_token,
+        });
+    }
+
+    /// Without the `tui` feature nothing observes a request.
+    #[cfg(not(feature = "tui"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the same call as the observed build, which reads the client's observer"
+    )]
+    fn observe(&self, sent: Sent<'_>, _started: Instant, _result: &Result<Response, CliError>) {
+        let _ = (sent.method, sent.url, sent.signed, sent.bootstrap_token);
     }
 
     /// Reads a capped body and maps transport errors.
@@ -301,6 +420,15 @@ impl Client {
             })?;
         Ok(Response { status, body })
     }
+}
+
+/// What a request carried, for [`Client::observe`].
+#[derive(Debug, Clone, Copy)]
+struct Sent<'a> {
+    method: &'a str,
+    url: &'a str,
+    signed: bool,
+    bootstrap_token: bool,
 }
 
 /// Returns `http://<connect host>:<port><path>` for `origin`.

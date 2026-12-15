@@ -26,9 +26,10 @@ path = "src/main.rs"
 
 [features]
 default = ["tui"]
-# Operator terminal UI (`stratum tui`, TU1). `--no-default-features` builds
-# the CLI without ratatui or crossterm.
-tui = ["dep:ratatui", "dep:crossterm"]
+# Operator terminal UI (`stratum tui`, TU1). On by default, so a library
+# consumer compiles ratatui and crossterm too: depend on this crate with
+# `default-features = false` to leave them out.
+tui = ["dep:ratatui", "dep:crossterm", "dep:signal-hook", "dep:semver"]
 
 [dependencies]
 # The client encrypts a secret to the signer's post-quantum recipient on
@@ -63,6 +64,8 @@ zstd.workspace = true
 oxttl = { version = "0.2.4", default-features = false }
 crossterm = { workspace = true, optional = true }
 ratatui = { workspace = true, optional = true }
+signal-hook = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

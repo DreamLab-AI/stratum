@@ -133,6 +133,9 @@ pub struct Session {
     key_file: Option<PathBuf>,
     output: Output,
     socket: Option<PathBuf>,
+    /// Told about every request this session makes (`--debug-log`, TU13).
+    #[cfg(feature = "tui")]
+    observer: Option<crate::client::Observer>,
 }
 
 impl Session {
@@ -144,6 +147,8 @@ impl Session {
             key_file,
             output,
             socket: None,
+            #[cfg(feature = "tui")]
+            observer: None,
         }
     }
 
@@ -155,7 +160,16 @@ impl Session {
             key_file: self.key_file.clone(),
             output: self.output,
             socket,
+            #[cfg(feature = "tui")]
+            observer: self.observer.clone(),
         }
+    }
+
+    /// This session, telling `observer` about every request it makes.
+    #[cfg(feature = "tui")]
+    pub(crate) fn observed_by(mut self, observer: crate::client::Observer) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// The loopback URL this session targets.
@@ -597,10 +611,13 @@ impl Session {
                 "--url must be an origin such as http://127.0.0.1:7460 for this command".to_owned(),
             ));
         }
-        Ok(match &self.socket {
+        let client = match &self.socket {
             Some(socket) => Client::over_socket(self.url.clone(), socket.clone()),
             None => Client::new(self.url.clone()),
-        })
+        };
+        #[cfg(feature = "tui")]
+        let client = client.observed_by(self.observer.clone());
+        Ok(client)
     }
 
     /// Returns the key file path.

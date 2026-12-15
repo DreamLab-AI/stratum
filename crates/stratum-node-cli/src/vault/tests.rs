@@ -2023,6 +2023,20 @@ fn tree_with_config(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// Whether `dir` is on a case-sensitive file system. When it is not (macOS
+/// by default), says so on standard error, so a skipped test is visible in
+/// the log instead of passing silently. `test` names the caller.
+fn case_sensitive_or_skip(dir: &Path, test: &str) -> bool {
+    if dir_is_case_sensitive(dir) {
+        return true;
+    }
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("SKIPPED {test}: this file system ignores case, which the test needs\n").as_bytes(),
+    );
+    false
+}
+
 fn dir_is_case_sensitive(dir: &Path) -> bool {
     let probe = dir.join(".stratum-case-probe-a");
     let upper = dir.join(".stratum-case-probe-A");
@@ -2038,7 +2052,10 @@ fn dir_is_case_sensitive(dir: &Path) -> bool {
 #[test]
 fn c1_a_file_beside_a_folder_of_the_same_name_is_not_published() {
     let (pod, a, b) = (MemPod::default(), dir(), dir());
-    if !dir_is_case_sensitive(a.path()) {
+    if !case_sensitive_or_skip(
+        a.path(),
+        "c1_a_file_beside_a_folder_of_the_same_name_is_not_published",
+    ) {
         return;
     }
     write(a.path(), "A/x.md", b"inside");
@@ -2105,7 +2122,10 @@ fn c1_a_name_that_differs_only_by_case_from_the_pods_is_not_published() {
 #[test]
 fn c1_a_push_of_only_clashing_names_publishes_nothing() {
     let (pod, a, b) = (MemPod::default(), dir(), dir());
-    if !dir_is_case_sensitive(b.path()) {
+    if !case_sensitive_or_skip(
+        b.path(),
+        "c1_a_push_of_only_clashing_names_publishes_nothing",
+    ) {
         return;
     }
     write(a.path(), "note.md", b"first");
@@ -2326,7 +2346,10 @@ fn s7_the_closing_line_names_a_vault_that_holds_no_revision() {
 #[test]
 fn t1_a_rename_to_a_clashing_name_does_not_lose_the_file() {
     let (pod, a) = (MemPod::default(), dir());
-    if !dir_is_case_sensitive(a.path()) {
+    if !case_sensitive_or_skip(
+        a.path(),
+        "t1_a_rename_to_a_clashing_name_does_not_lose_the_file",
+    ) {
         return;
     }
     write(a.path(), "note.md", b"note");

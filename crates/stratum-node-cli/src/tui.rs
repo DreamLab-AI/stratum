@@ -1,14 +1,29 @@
 //! Read-only operator terminal UI (`stratum tui`, guided deployment slice G4).
 //!
-//! Built behind the default-on `tui` Cargo feature (TU1). Every screen calls
-//! the shared read-only view functions in [`crate::views`] (TU6) and passes
-//! every node-supplied string through [`safe_text`] (TU23) before it reaches a
-//! `ratatui` `Span`.
+//! Built behind the default-on `tui` Cargo feature (TU1), which compiles
+//! `ratatui` and `crossterm` into the crate: a library consumer that does not
+//! want them depends on the crate with `default-features = false`.
+//!
+//! Every screen calls the shared read-only view functions in [`crate::views`]
+//! (TU6) from a worker thread ([`worker`]), so the input loop never waits on the
+//! network, and passes every node-supplied string through [`safe_text`] (TU23)
+//! before it reaches a `ratatui` `Span`. No key writes to the node.
+//!
+//! Trust in the node is a DID check (TU11): the DID is pinned before the
+//! screen opens (`--expect-node`, the `known-nodes` record, or the operator's
+//! answer to a question on the ordinary terminal), and checked again before
+//! every signed request.
 
-use std::fs::{self, File};
-use std::io::{self, IsTerminal as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-use std::path::{Path, PathBuf};
+mod known_nodes;
+#[cfg(test)]
+mod tests;
+mod worker;
+
+use std::io::{self, IsTerminal as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
@@ -17,28 +32,27 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use rustix::fs::{Mode, OFlags};
-use rustix::io::Errno;
+use serde::{Deserialize, Deserializer};
 use stratum_node_core::DidNostr;
 
+use self::known_nodes::{known_nodes_path, pin_known_node};
+use self::worker::{AuditPage, FetchJob, Fetched, Job, Msg, Outcome, ReconnectSpec};
+use crate::client::Observer;
+use crate::debug_log::DebugLog;
 use crate::error::CliError;
 use crate::exit;
-use crate::output::sanitize;
-use crate::private_file::{self, ModePolicy, PrivateFileError};
+use crate::output::{sanitize, Output};
 use crate::redact::redact;
 use crate::session::Session;
-use crate::ssh::Tunnel;
+use crate::ssh::{StderrSink, Tunnel};
 use crate::url::LoopbackUrl;
-use crate::views::{
-    audit_tail_lines, backup_list_lines, checkpoint_lines, invitation_list_lines,
-    member_list_lines, peer_list_lines, status_lines, workspace_slot_lines,
-};
+use crate::views::{status_lines, StatusView};
 use crate::wire::Readyz;
 
 /// Minimum terminal dimensions (TU4).
@@ -49,11 +63,14 @@ pub(crate) const MIN_HEIGHT: u16 = 24;
 /// How often the Status and Audit views refresh automatically.
 const STATUS_REFRESH: Duration = Duration::from_secs(5);
 
+/// The longest wait between automatic retries of a node that does not answer.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// How long the loop waits for a key before it checks for finished work.
+const TICK: Duration = Duration::from_millis(100);
+
 /// Maximum character width for a single sanitized display string (TU23).
 const MAX_LINE_CHARS: usize = 512;
-
-/// Maximum size of the `known-nodes` file (64 KiB).
-const MAX_KNOWN_NODES_BYTES: usize = 64 * 1024;
 
 /// Maximum number of audit tail records retained in memory in the TUI.
 const MAX_AUDIT_TAIL_LINES: usize = 500;
@@ -70,9 +87,10 @@ pub struct TuiOptions {
     /// Expected node DID to pin before any signed request (TU11).
     pub expect_node: Option<DidNostr>,
     /// Optional path to write redacted request debug lines (TU13). None by default.
-    pub debug_log: Option<PathBuf>,
-    /// Optional `ssh` program override (library/testing only).
-    pub ssh_program: Option<PathBuf>,
+    pub debug_log: Option<std::path::PathBuf>,
+    /// The `ssh` program to run instead of the one on `PATH`. For tests.
+    #[doc(hidden)]
+    pub ssh_program: Option<std::path::PathBuf>,
 }
 
 impl Default for TuiOptions {
@@ -181,11 +199,29 @@ pub(crate) fn safe_text(input: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
+/// Makes every line safe to draw (TU23).
+fn bounded(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| safe_text(&line, MAX_LINE_CHARS))
+        .collect()
+}
+
 /// Whether ANSI colours are enabled (honours `NO_COLOR`, TU20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColorMode {
     Color,
     NoColor,
+}
+
+/// Maps the value of the `NO_COLOR` environment variable to a colour mode:
+/// colour is off when the variable is set to anything but the empty string
+/// (<https://no-color.org>).
+pub(crate) fn color_mode_from_env(no_color: Option<&std::ffi::OsStr>) -> ColorMode {
+    match no_color {
+        Some(value) if !value.is_empty() => ColorMode::NoColor,
+        _ => ColorMode::Color,
+    }
 }
 
 /// Terminal capability probe for [`check_terminal_environment`] (TU5).
@@ -221,10 +257,33 @@ pub(crate) fn check_terminal_environment(env: TerminalEnv<'_>) -> Result<(), Cli
     Ok(())
 }
 
+/// Orders two release versions as semantic versioning does (a release is
+/// newer than its pre-releases, and numeric pre-release parts compare as
+/// numbers, so `alpha.9` is older than `alpha.10`), ignoring build metadata.
+/// `None` when either is not a version.
+pub(crate) fn compare_versions(node: &str, client: &str) -> Option<std::cmp::Ordering> {
+    let node = semver::Version::parse(node).ok()?;
+    let client = semver::Version::parse(client).ok()?;
+    Some((node.major, node.minor, node.patch, &node.pre).cmp(&(
+        client.major,
+        client.minor,
+        client.patch,
+        &client.pre,
+    )))
+}
+
 /// Computes the Upgrade screen lines by comparing the node's reported version
 /// with this client's version (TU22). Changes nothing.
+///
+/// A node older than the client points at the deploy guide's
+/// `Upgrading from <node version>` section; a node newer than the client says
+/// the client is the older side and points at no guide section.
 pub(crate) fn upgrade_lines(node_version: Option<&str>) -> Vec<String> {
-    let client_version = env!("CARGO_PKG_VERSION");
+    upgrade_lines_for(node_version, env!("CARGO_PKG_VERSION"))
+}
+
+/// [`upgrade_lines`] for a given client version.
+pub(crate) fn upgrade_lines_for(node_version: Option<&str>, client_version: &str) -> Vec<String> {
     let mut lines = vec![format!("client release: {client_version}")];
     match node_version {
         None => {
@@ -233,13 +292,35 @@ pub(crate) fn upgrade_lines(node_version: Option<&str>) -> Vec<String> {
         Some(raw) => {
             let safe_ver = safe_text(raw, 80);
             lines.push(format!("node build:     {safe_ver}"));
-            if raw == client_version {
-                lines.push("state:          UP TO DATE (node and client match)".to_owned());
-            } else {
-                lines.push("state:          VERSION GAP (upgrade is a host action)".to_owned());
-                lines.push(format!(
-                    "guide:          see deploy/README.md ('Upgrade' section) for {safe_ver} -> {client_version}"
-                ));
+            match compare_versions(raw, client_version) {
+                Some(order) => match order {
+                    std::cmp::Ordering::Equal => {
+                        lines.push("state:          UP TO DATE (node and client match)".to_owned());
+                    }
+                    std::cmp::Ordering::Less => {
+                        lines.push(
+                            "state:          NODE IS OLDER than this client (upgrading it is a host action)"
+                                .to_owned(),
+                        );
+                        lines.push(format!(
+                            "guide:          deploy/README.md, section 'Upgrading from {safe_ver}', then each later 'Upgrading from' section up to {client_version}"
+                        ));
+                    }
+                    std::cmp::Ordering::Greater => {
+                        lines.push(
+                            "state:          CLIENT IS OLDER than the node (update the stratum client on this machine)"
+                                .to_owned(),
+                        );
+                        lines.push(
+                            "guide:          none needed for the node; install a client release at or above the node's"
+                                .to_owned(),
+                        );
+                    }
+                },
+                None => lines.push(
+                    "state:          CANNOT COMPARE (a version is not MAJOR.MINOR.PATCH[-pre])"
+                        .to_owned(),
+                ),
             }
         }
     }
@@ -257,6 +338,108 @@ pub(crate) enum PinState {
     Mismatched(DidNostr),
 }
 
+/// How the pinned DID was established (TU11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinSource {
+    /// The operator passed `--expect-node`.
+    ExpectNode,
+    /// An entry from an earlier run in the `known-nodes` file.
+    KnownNodes,
+    /// The operator answered yes to the question at the start of this run,
+    /// and the DID was recorded.
+    Confirmed,
+}
+
+impl PinSource {
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::ExpectNode => "--expect-node",
+            Self::KnownNodes => "the known-nodes record from an earlier run",
+            Self::Confirmed => "your confirmation at the start of this run (now in known-nodes)",
+        }
+    }
+}
+
+/// The `signer` and `pod` members of `/readyz`, as the node sends them
+/// (`stratum-controller` `ReadyResponse`): `signer` is `{reachable, boot}`,
+/// and `pod` is `null` when the node runs without pods, else
+/// `{reachable, version, open_registrations, free_bytes}`.
+#[derive(Debug, Deserialize)]
+struct Subsystems {
+    #[serde(default)]
+    signer: Option<SignerStatus>,
+    #[serde(default, deserialize_with = "pod_field")]
+    pod: PodField,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignerStatus {
+    reachable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PodStatus {
+    reachable: bool,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// The `pod` member of `/readyz`: absent (an older node), `null` (a node
+/// without pods) or the pod server's status.
+#[derive(Debug, Default)]
+enum PodField {
+    #[default]
+    Absent,
+    NotConfigured,
+    Present(PodStatus),
+}
+
+/// Keeps a member that is present but `null` apart from one that is absent.
+fn pod_field<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PodField, D::Error> {
+    Option::<PodStatus>::deserialize(deserializer)
+        .map(|pod| pod.map_or(PodField::NotConfigured, PodField::Present))
+}
+
+impl SignerStatus {
+    const fn word(&self) -> &'static str {
+        if self.reachable {
+            "reachable"
+        } else {
+            "unreachable"
+        }
+    }
+}
+
+impl PodStatus {
+    const fn word(&self) -> &'static str {
+        if self.reachable {
+            "reachable"
+        } else {
+            "unreachable"
+        }
+    }
+}
+
+/// The signer and pod server lines of the Status screen (TU20), as words.
+fn subsystem_lines(raw: &serde_json::Value) -> Vec<String> {
+    let Ok(subsystems) = Subsystems::deserialize(raw) else {
+        return vec!["signer, pod: not readable in this /readyz answer".to_owned()];
+    };
+    let signer = match subsystems.signer {
+        Some(signer) => format!("signer: {}", signer.word()),
+        None => "signer: not reported by this node".to_owned(),
+    };
+    let pod = match subsystems.pod {
+        PodField::Absent => "pod: not reported by this node".to_owned(),
+        PodField::NotConfigured => "pod: not configured".to_owned(),
+        PodField::Present(pod) => match &pod.version {
+            Some(version) => format!("pod: {} (version {})", pod.word(), safe_text(version, 40)),
+            None => format!("pod: {}", pod.word()),
+        },
+    };
+    vec![signer, pod]
+}
+
 /// Complete render state of the TUI, decoupled from I/O so `TestBackend` tests
 /// can inspect every screen directly (TU4, TU20-TU24).
 #[derive(Debug, Clone)]
@@ -268,7 +451,10 @@ pub(crate) struct TuiState {
     pub(crate) disconnected: bool,
     pub(crate) target_label: String,
     pub(crate) pin_state: PinState,
+    pub(crate) pin_source: Option<PinSource>,
     pub(crate) last_error: Option<String>,
+    /// The latest line `ssh` wrote to standard error, sanitised.
+    pub(crate) ssh_note: Option<String>,
     pub(crate) node_version: Option<String>,
     pub(crate) status_word: String,
     pub(crate) restored_hold: bool,
@@ -293,7 +479,9 @@ impl TuiState {
             disconnected: false,
             target_label: safe_text(target_label, 80),
             pin_state: PinState::Unpinned,
+            pin_source: None,
             last_error: None,
+            ssh_note: None,
             node_version: None,
             status_word: "LOADING".to_owned(),
             restored_hold: false,
@@ -307,6 +495,12 @@ impl TuiState {
             audit_cursor: None,
             audit_records: Vec::new(),
         }
+    }
+
+    /// Pins the node DID for this session, and says how it was established.
+    pub(crate) fn pin(&mut self, did: DidNostr, source: PinSource) {
+        self.pin_state = PinState::Pinned(did);
+        self.pin_source = Some(source);
     }
 
     /// Applies `/readyz` to state. If a node DID is already pinned and the
@@ -330,6 +524,7 @@ impl TuiState {
                         ready.node_did
                     )));
                 }
+                self.pin_state = PinState::Pinned(pinned);
             }
         }
         self.disconnected = false;
@@ -354,25 +549,120 @@ impl TuiState {
         for line in status_lines(ready) {
             lines.push(safe_text(&line, MAX_LINE_CHARS));
         }
-        // Surface subsystem reachability words when present in /readyz JSON (TU20).
-        for key in ["signer", "pod", "proxy", "runner"] {
-            if let Some(val) = raw.get(key) {
-                let word = match val {
-                    serde_json::Value::Bool(true) => "reachable".to_owned(),
-                    serde_json::Value::Bool(false) => "unreachable".to_owned(),
-                    serde_json::Value::String(s) => safe_text(s, 40),
-                    other => safe_text(&other.to_string(), 40),
-                };
-                lines.push(format!("{key}: {word}"));
-            }
-        }
+        lines.extend(subsystem_lines(raw));
         self.status_lines = lines;
         Ok(())
     }
 
+    /// Applies a finished worker job. Returns whether the node answered as
+    /// the pinned node: `false` backs the automatic retries off.
+    fn apply_outcome(&mut self, screen: Screen, outcome: Outcome) -> bool {
+        match outcome {
+            Outcome::Fetched(fetched) => match self.apply_fetched(screen, fetched) {
+                Ok(()) => true,
+                Err(err) => {
+                    self.fail(&err);
+                    false
+                }
+            },
+            Outcome::Mismatch { pinned, observed } => {
+                self.pin_state = PinState::Mismatched(pinned);
+                self.disconnected = true;
+                self.last_error = Some(safe_text(
+                    &format!(
+                        "node DID changed: pinned {pinned}, the node now reports {observed}; \
+                         no signed request was sent. Press c to reconnect, or q to quit"
+                    ),
+                    MAX_LINE_CHARS,
+                ));
+                false
+            }
+            Outcome::Failed(err) => {
+                self.fail(&err);
+                false
+            }
+        }
+    }
+
+    /// Shows an error. A node that cannot be reached, or does not answer in
+    /// time, is `disconnected`.
+    fn fail(&mut self, err: &CliError) {
+        if matches!(err, CliError::Unreachable { .. } | CliError::TimedOut(_)) {
+            self.disconnected = true;
+        }
+        self.last_error = Some(safe_text(&err.to_string(), MAX_LINE_CHARS));
+    }
+
+    fn apply_fetched(&mut self, screen: Screen, fetched: Fetched) -> Result<(), CliError> {
+        match fetched {
+            Fetched::Ready { ready, raw } => self.apply_readyz(&ready, &raw)?,
+            Fetched::Lines(lines) => *self.lines_mut(screen) = lines,
+            Fetched::Audit(page) => self.apply_audit(page),
+        }
+        self.disconnected = false;
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// The stored lines of `screen`.
+    fn lines_mut(&mut self, screen: Screen) -> &mut Vec<String> {
+        match screen {
+            Screen::Status | Screen::Upgrade => &mut self.status_lines,
+            Screen::Members => &mut self.members_lines,
+            Screen::Invitations => &mut self.invitations_lines,
+            Screen::Backups => &mut self.backups_lines,
+            Screen::Federation => &mut self.federation_lines,
+            Screen::Workspace => &mut self.workspace_lines,
+            Screen::Audit => &mut self.audit_lines,
+        }
+    }
+
+    fn apply_audit(&mut self, page: AuditPage) {
+        if let Some(cursor) = page.cursor {
+            self.audit_cursor = Some(cursor);
+        }
+        if self.audit_records.is_empty() {
+            self.audit_records = page.tail;
+        } else if page.has_records {
+            self.audit_records.extend(page.tail);
+            if self.audit_records.len() > MAX_AUDIT_TAIL_LINES {
+                let drop_n = self.audit_records.len() - MAX_AUDIT_TAIL_LINES;
+                self.audit_records.drain(..drop_n);
+            }
+        }
+        let mut lines = page.checkpoint;
+        lines.push(String::new());
+        lines.extend(self.audit_records.iter().cloned());
+        self.audit_lines = lines;
+    }
+
+    /// What the Status screen says about trust in this node (TU11).
+    fn trust_lines(&self) -> Vec<String> {
+        let (PinState::Pinned(did) | PinState::Mismatched(did)) = self.pin_state else {
+            return Vec::new();
+        };
+        let mut lines = vec![String::new(), format!("pinned node DID: {did}")];
+        if let Some(source) = self.pin_source {
+            lines.push(format!("pinned by:       {}", source.describe()));
+        }
+        if matches!(self.pin_state, PinState::Mismatched(_)) {
+            lines.push("MISMATCH: the node now reports a different DID".to_owned());
+        }
+        lines.push(
+            "This is a label check: a node reports its own DID. The SSH host key is what \
+             identifies the host."
+                .to_owned(),
+        );
+        lines
+    }
+
     pub(crate) fn active_lines(&self) -> Vec<String> {
         match self.screen {
-            Screen::Status => self.status_lines.clone(),
+            Screen::Status => {
+                let mut lines = self.status_lines.clone();
+                lines.extend(self.trust_lines());
+                lines
+            }
             Screen::Members => self.members_lines.clone(),
             Screen::Invitations => self.invitations_lines.clone(),
             Screen::Backups => self.backups_lines.clone(),
@@ -403,6 +693,7 @@ impl TuiState {
                 Action::None
             }
             KeyCode::Char('r') => Action::Refresh,
+            KeyCode::Char('c') => Action::Reconnect,
             KeyCode::Char('1') => self.switch(Screen::Status),
             KeyCode::Char('2') => self.switch(Screen::Members),
             KeyCode::Char('3') => self.switch(Screen::Invitations),
@@ -439,12 +730,18 @@ impl TuiState {
     }
 }
 
+/// What a key asks the loop to do. None of them writes to the node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     None,
     Refresh,
+    Reconnect,
     Quit,
 }
+
+/// The footer: every action's key (TU24).
+const FOOTER_KEYS: &str = "1-8:screen  Tab/Shift-Tab:next/prev  j/k:scroll  r:refresh  \
+                           c:reconnect  ?:help  q/Esc:quit";
 
 fn style_accent(color_mode: ColorMode, color: Color) -> Style {
     match color_mode {
@@ -460,21 +757,21 @@ fn style_dim(color_mode: ColorMode) -> Style {
     }
 }
 
-fn draw_help(frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
+fn draw_help(frame: &mut Frame<'_>, area: Rect) {
     let popup = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(20),
-            Constraint::Percentage(60),
-            Constraint::Percentage(20),
+            Constraint::Percentage(15),
+            Constraint::Percentage(70),
+            Constraint::Percentage(15),
         ])
         .split(area)[1];
     let popup = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(15),
-            Constraint::Percentage(70),
-            Constraint::Percentage(15),
+            Constraint::Percentage(10),
+            Constraint::Percentage(80),
+            Constraint::Percentage(10),
         ])
         .split(popup)[1];
     let help_lines = vec![
@@ -484,9 +781,11 @@ fn draw_help(frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
         Line::raw("  Tab/Shift-Tab Next / previous screen"),
         Line::raw("  j/k, Up/Down  Scroll current screen"),
         Line::raw("  r             Refresh current screen"),
+        Line::raw("  c             Reconnect the ssh forward and re-check the node DID"),
         Line::raw("  ?             Toggle this help screen"),
         Line::raw("  q / Esc       Quit (or close help)"),
         Line::raw(""),
+        Line::raw("Nothing here changes the node: every key only reads or navigates."),
         Line::raw("DID pin note: /readyz DID is a label check; SSH host key is the trust anchor."),
     ];
     frame.render_widget(Clear, popup);
@@ -498,28 +797,7 @@ fn draw_help(frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
     );
 }
 
-/// Renders one frame of the TUI (TU4, TU20-TU24).
-pub(crate) fn draw(frame: &mut Frame<'_>, state: &TuiState) {
-    let area = frame.area();
-    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
-        let msg = format!(
-            "terminal too small: {MIN_WIDTH}x{MIN_HEIGHT} needed (current {}x{})",
-            area.width, area.height
-        );
-        frame.render_widget(Paragraph::new(msg).wrap(Wrap { trim: true }), area);
-        return;
-    }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(1),
-            Constraint::Length(2),
-        ])
-        .split(area);
-
-    // Header: tabs + connection word.
+fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let mut tab_spans: Vec<Span<'_>> = Vec::new();
     for screen in Screen::ALL {
         let style = if screen == state.screen {
@@ -540,15 +818,15 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &TuiState) {
     };
     tab_spans.push(Span::raw("| "));
     tab_spans.push(conn_word);
-
     let header = Paragraph::new(Line::from(tab_spans)).block(
         Block::default()
             .borders(Borders::ALL)
             .title(format!("Stratum TUI [{}]", state.target_label)),
     );
-    frame.render_widget(header, chunks[0]);
+    frame.render_widget(header, area);
+}
 
-    // Body: active screen lines + optional sanitized error banner.
+fn draw_body(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let mut body_lines: Vec<Line<'_>> = Vec::new();
     if let Some(err) = &state.last_error {
         body_lines.push(Line::from(Span::styled(
@@ -569,289 +847,92 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &TuiState) {
         )
         .scroll((scroll_u16, 0))
         .wrap(Wrap { trim: false });
-    frame.render_widget(body, chunks[1]);
+    frame.render_widget(body, area);
+}
 
-    // Footer: every action keybinding (TU24).
-    let footer = Paragraph::new(
-        "1-8:screen  Tab/Shift-Tab:next/prev  j/k:scroll  r:refresh  ?:help  q/Esc:quit",
-    )
-    .style(style_dim(state.color_mode));
-    frame.render_widget(footer, chunks[2]);
+/// The status line (the latest `ssh` message) above the key footer (TU24).
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+    let note = state
+        .ssh_note
+        .as_deref()
+        .map_or_else(String::new, |line| format!("ssh: {}", safe_text(line, 200)));
+    frame.render_widget(
+        Paragraph::new(note).style(style_dim(state.color_mode)),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(FOOTER_KEYS)
+            .style(style_dim(state.color_mode))
+            .wrap(Wrap { trim: true }),
+        rows[1],
+    );
+}
 
+/// Renders one frame of the TUI (TU4, TU20-TU24).
+pub(crate) fn draw(frame: &mut Frame<'_>, state: &TuiState) {
+    let area = frame.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let msg = format!(
+            "terminal too small: {MIN_WIDTH}x{MIN_HEIGHT} needed (current {}x{})",
+            area.width, area.height
+        );
+        frame.render_widget(Paragraph::new(msg).wrap(Wrap { trim: true }), area);
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(3),
+        ])
+        .split(area);
+    draw_header(frame, chunks[0], state);
+    draw_body(frame, chunks[1], state);
+    draw_footer(frame, chunks[2], state);
     if state.show_help {
         draw_help(frame, area);
     }
 }
 
-/// Opens and validates `--debug-log` once at startup (TU13).
-///
-/// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, checks that the open
-/// descriptor is a regular file owned by the effective user (or root) with no
-/// group/other permissions (`mode & 0o077 == 0`), and returns an error if not.
-pub(crate) fn open_debug_log(path: &Path) -> Result<File, CliError> {
-    let flags = OFlags::WRONLY
-        | OFlags::CREATE
-        | OFlags::APPEND
-        | OFlags::NOFOLLOW
-        | OFlags::NONBLOCK
-        | OFlags::CLOEXEC;
-    let mode = Mode::RUSR | Mode::WUSR;
-    let fd = rustix::fs::open(path, flags, mode).map_err(|errno| {
-        if errno == Errno::LOOP {
-            CliError::Refused(format!(
-                "debug log {} is a symbolic link; refusing to open",
-                path.display()
-            ))
-        } else {
-            CliError::Local(format!(
-                "cannot open debug log {}: {}",
-                path.display(),
-                io::Error::from(errno)
-            ))
-        }
-    })?;
-    let file = File::from(fd);
-    let meta = file
-        .metadata()
-        .map_err(|e| CliError::Local(format!("cannot stat debug log: {e}")))?;
-    if !meta.is_file() {
-        return Err(CliError::Refused(format!(
-            "debug log {} is not a regular file",
-            path.display()
-        )));
+/// How long to wait before the next automatic try: the usual refresh interval
+/// while the node answers, then 5 s, doubling to 60 s while it does not.
+pub(crate) fn retry_delay(failures: u32) -> Duration {
+    if failures == 0 {
+        return STATUS_REFRESH;
     }
-    let perm = meta.mode() & 0o7777;
-    if perm & 0o077 != 0 {
-        return Err(CliError::Refused(format!(
-            "debug log {} has mode {perm:04o}; tighten to 0600",
-            path.display()
-        )));
-    }
-    let euid = rustix::process::geteuid();
-    if !euid.is_root() && meta.uid() != euid.as_raw() {
-        return Err(CliError::Refused(format!(
-            "debug log {} is owned by uid {}, not the current user",
-            path.display(),
-            meta.uid()
-        )));
-    }
-    Ok(file)
+    let steps = failures.saturating_sub(1).min(4);
+    Duration::from_secs(5_u64.saturating_mul(1_u64 << steps)).min(MAX_RETRY_DELAY)
 }
 
-/// Appends one redacted debug line to the opened `--debug-log` file (TU13).
-pub(crate) fn log_debug(file: Option<&mut File>, message: &str) {
-    let Some(file) = file else {
-        return;
-    };
-    let line = safe_text(message, 400);
-    let _ = writeln!(file, "{line}");
+/// Restores the terminal and the panic hook when the interface returns, and
+/// on a panic (the release profile aborts on panic, so a hook, not `Drop`,
+/// does it there).
+struct TerminalGuard {
+    previous_hook: Arc<PanicHook>,
 }
 
-/// Known-nodes file path (`~/.config/stratum/known-nodes`).
-fn known_nodes_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() && Path::new(&xdg).is_absolute() {
-            return Some(PathBuf::from(xdg).join("stratum").join("known-nodes"));
-        }
-    }
-    let home = std::env::var("HOME").ok()?;
-    if home.is_empty() || !Path::new(&home).is_absolute() {
-        return None;
-    }
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("stratum")
-            .join("known-nodes"),
-    )
+type PanicHook = dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static;
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
 }
-
-/// Opens or creates the `known-nodes` parent directory with mode `0700`,
-/// checking that it is a real directory owned by the current user (or root).
-fn ensure_private_known_nodes_dir(parent: &Path) -> Result<(), CliError> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)
-        .map_err(|e| CliError::Local(format!("cannot create known-nodes dir: {e}")))?;
-    let meta = fs::symlink_metadata(parent)
-        .map_err(|e| CliError::Local(format!("cannot stat known-nodes dir: {e}")))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(CliError::Refused(
-            "known-nodes parent directory is a symlink or not a directory".to_owned(),
-        ));
-    }
-    let euid = rustix::process::geteuid();
-    if !euid.is_root() && meta.uid() != euid.as_raw() {
-        return Err(CliError::Refused(format!(
-            "known-nodes directory {} is owned by uid {}, not the current user",
-            parent.display(),
-            meta.uid()
-        )));
-    }
-    Ok(())
-}
-
-/// Checks or records `destination -> observed` in `path` (mode 0600, TU11).
-///
-/// Uses an advisory `flock` on a sibling `.known-nodes.lock`, reads existing
-/// entries via [`private_file::read`] (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
-/// owner-only, `<= 64 KiB`), and writes updates atomically via `O_CREAT |
-/// O_EXCL | O_NOFOLLOW` temp file + `sync_all` + `rename`.
-pub(crate) fn check_or_record_known_node(
-    path: &Path,
-    destination: &str,
-    observed: DidNostr,
-) -> Result<(), CliError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CliError::Local("known-nodes path has no parent directory".to_owned()))?;
-    ensure_private_known_nodes_dir(parent)?;
-
-    // Acquire an exclusive advisory lock so concurrent invocations cannot race.
-    let lock_path = parent.join(".known-nodes.lock");
-    let lock_fd = rustix::fs::open(
-        &lock_path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(|errno| {
-        CliError::Local(format!(
-            "cannot open known-nodes lock: {}",
-            io::Error::from(errno)
-        ))
-    })?;
-    let lock_file = File::from(lock_fd);
-    lock_file
-        .lock()
-        .map_err(|e| CliError::Local(format!("cannot lock known-nodes: {e}")))?;
-
-    let existing = match private_file::read(path, MAX_KNOWN_NODES_BYTES, ModePolicy::OwnerOnly) {
-        Ok(bytes) => {
-            let text = String::from_utf8(bytes.to_vec())
-                .map_err(|_| CliError::Refused("known-nodes file is not valid UTF-8".to_owned()))?;
-            Some(text)
-        }
-        Err(PrivateFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(PrivateFileError::Symlink | PrivateFileError::NotRegularFile) => {
-            return Err(CliError::Refused(
-                "known-nodes file is a symlink or not a regular file".to_owned(),
-            ));
-        }
-        Err(PrivateFileError::TooPermissive { mode }) => {
-            return Err(CliError::Refused(format!(
-                "known-nodes file has mode {mode:04o}; tighten to 0600"
-            )));
-        }
-        Err(PrivateFileError::WrongOwner { uid }) => {
-            return Err(CliError::Refused(format!(
-                "known-nodes file is owned by uid {uid}, not the current user"
-            )));
-        }
-        Err(PrivateFileError::TooLarge { limit }) => {
-            return Err(CliError::Refused(format!(
-                "known-nodes file exceeds {limit} bytes"
-            )));
-        }
-        Err(PrivateFileError::Io(e)) => {
-            return Err(CliError::Local(format!("cannot read known-nodes: {e}")));
-        }
-        Err(PrivateFileError::AlreadyExists) => {
-            return Err(CliError::Local(
-                "unexpected file-exists error reading known-nodes".to_owned(),
-            ));
-        }
-    };
-
-    if let Some(text) = &existing {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut parts = trimmed.split_whitespace();
-            let (Some(dest), Some(did_str), None) = (parts.next(), parts.next(), parts.next())
-            else {
-                return Err(CliError::Refused(
-                    "known-nodes file contains a malformed line".to_owned(),
-                ));
-            };
-            if dest == destination {
-                let recorded: DidNostr = did_str.parse().map_err(|_| {
-                    CliError::Refused(format!("known-nodes entry for {destination} is malformed"))
-                })?;
-                if recorded != observed {
-                    return Err(CliError::Refused(format!(
-                        "node DID mismatch for {destination}: known-nodes records {recorded}, \
-                         node reported {observed} (label check; SSH host key is the trust anchor)"
-                    )));
-                }
-                return Ok(());
-            }
-        }
-    }
-
-    let mut updated = existing.unwrap_or_default();
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    let _ = std::fmt::Write::write_fmt(&mut updated, format_args!("{destination} {observed}\n"));
-    if updated.len() > MAX_KNOWN_NODES_BYTES {
-        return Err(CliError::Refused(format!(
-            "known-nodes file would exceed {MAX_KNOWN_NODES_BYTES} bytes"
-        )));
-    }
-    write_known_nodes_atomic(parent, path, updated.as_bytes())?;
-    drop(lock_file);
-    Ok(())
-}
-
-/// Writes `bytes` to `path` atomically via an `O_CREAT | O_EXCL | O_NOFOLLOW`
-/// temp file in `parent`, `sync_all`, `rename`, and directory sync.
-fn write_known_nodes_atomic(parent: &Path, path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    let tmp_path = parent.join(format!(".known-nodes.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_path);
-    let tmp_fd = rustix::fs::open(
-        &tmp_path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(|errno| {
-        CliError::Local(format!(
-            "cannot create known-nodes temp file: {}",
-            io::Error::from(errno)
-        ))
-    })?;
-    let mut tmp_file = File::from(tmp_fd);
-    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::Local(format!("cannot write known-nodes: {e}")));
-    }
-    drop(tmp_file);
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        CliError::Local(format!("cannot replace known-nodes: {e}"))
-    })?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
-/// Restores terminal state on drop AND on release-mode panic (`panic = "abort"`).
-struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> Result<Self, CliError> {
-        let prev_hook = std::panic::take_hook();
+        let previous_hook: Arc<PanicHook> = Arc::from(std::panic::take_hook());
+        let for_hook = Arc::clone(&previous_hook);
         std::panic::set_hook(Box::new(move |info| {
-            let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
-            prev_hook(info);
+            restore_terminal();
+            for_hook(info);
         }));
+        let guard = Self { previous_hook };
         enable_raw_mode().map_err(|e| CliError::Local(format!("cannot enable raw mode: {e}")))?;
-        let guard = Self;
         execute!(io::stdout(), EnterAlternateScreen)
             .map_err(|e| CliError::Local(format!("cannot enter alternate screen: {e}")))?;
         Ok(guard)
@@ -860,135 +941,300 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+        restore_terminal();
+        let _ = std::panic::take_hook();
+        let previous = Arc::clone(&self.previous_hook);
+        std::panic::set_hook(Box::new(move |info| previous(info)));
     }
 }
 
-fn refresh_audit_screen(session: &Session, state: &mut TuiState) -> Result<(), CliError> {
-    let cp = session.audit_checkpoint_view()?;
-    let tail = if let Some(cursor) = state.audit_cursor {
-        session.audit_tail_view(Some(cursor), Some(50))?
+/// A flag set by SIGTERM, SIGHUP or SIGQUIT (S3). Raw mode switches off the
+/// keys that raise signals, so only `kill` and a closed terminal arrive here.
+/// The handlers are removed again when this is dropped.
+struct Signals {
+    flag: Arc<AtomicBool>,
+    ids: Vec<signal_hook::SigId>,
+}
+
+impl Signals {
+    fn install() -> Result<Self, CliError> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut ids = Vec::new();
+        for signal in [
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGHUP,
+            signal_hook::consts::SIGQUIT,
+        ] {
+            let id = signal_hook::flag::register(signal, Arc::clone(&flag))
+                .map_err(|e| CliError::Local(format!("cannot watch for signals: {e}")))?;
+            ids.push(id);
+        }
+        Ok(Self { flag, ids })
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for id in &self.ids {
+            signal_hook::low_level::unregister(*id);
+        }
+    }
+}
+
+/// The pieces the loop runs on.
+struct RunnerParts {
+    state: TuiState,
+    session: Session,
+    tunnel: Option<Tunnel>,
+    pinned: DidNostr,
+    reconnect: Option<ReconnectSpec>,
+    ssh_lines: Receiver<String>,
+    stop: Arc<AtomicBool>,
+    log: Option<Arc<DebugLog>>,
+}
+
+/// The interface's side of the work: what is shown, what is in flight, and
+/// when to ask again. It never touches the network itself.
+struct Runner {
+    state: TuiState,
+    session: Session,
+    /// Owns the `ssh` forward; replaced on reconnect.
+    tunnel: Option<Tunnel>,
+    pinned: DidNostr,
+    reconnect: Option<ReconnectSpec>,
+    jobs: Sender<Job>,
+    msgs: Receiver<Msg>,
+    ssh_lines: Receiver<String>,
+    in_flight: bool,
+    /// A refresh was asked for while another job was running.
+    queued: bool,
+    failures: u32,
+    last_done: Instant,
+    stop: Arc<AtomicBool>,
+    log: Option<Arc<DebugLog>>,
+}
+
+impl Runner {
+    fn new(parts: RunnerParts) -> Self {
+        let (jobs, job_rx) = mpsc::channel();
+        let (msg_tx, msgs) = mpsc::channel();
+        worker::spawn(job_rx, msg_tx);
+        Self {
+            state: parts.state,
+            session: parts.session,
+            tunnel: parts.tunnel,
+            pinned: parts.pinned,
+            reconnect: parts.reconnect,
+            jobs,
+            msgs,
+            ssh_lines: parts.ssh_lines,
+            in_flight: false,
+            queued: false,
+            failures: 0,
+            last_done: Instant::now(),
+            stop: parts.stop,
+            log: parts.log,
+        }
+    }
+
+    /// Asks for the active screen to be refreshed now.
+    fn refresh(&mut self) {
+        if self.in_flight {
+            self.queued = true;
+            return;
+        }
+        let job = Job::Fetch(FetchJob {
+            session: self.session.clone(),
+            screen: self.state.screen,
+            pinned: self.pinned,
+            audit_cursor: self.state.audit_cursor,
+        });
+        self.send(job);
+    }
+
+    /// Opens the forward again and checks the node DID on it, or, with no
+    /// forward, simply refreshes.
+    fn reconnect(&mut self) {
+        let Some(spec) = self.reconnect.clone() else {
+            self.refresh();
+            return;
+        };
+        if self.in_flight {
+            self.queued = true;
+            return;
+        }
+        self.note_log("reconnect requested");
+        self.send(Job::Reconnect {
+            base: self.session.clone(),
+            spec,
+            pinned: self.pinned,
+        });
+    }
+
+    fn send(&mut self, job: Job) {
+        self.queued = false;
+        if self.jobs.send(job).is_ok() {
+            self.in_flight = true;
+        }
+    }
+
+    fn note_log(&self, text: &str) {
+        if let Some(log) = &self.log {
+            log.line(text);
+        }
+    }
+
+    /// Applies what the worker has finished and what `ssh` has said.
+    fn pump(&mut self) {
+        while let Ok(line) = self.ssh_lines.try_recv() {
+            self.state.ssh_note = Some(safe_text(&line, 200));
+        }
+        while let Ok(msg) = self.msgs.try_recv() {
+            self.in_flight = false;
+            self.last_done = Instant::now();
+            let (screen, outcome) = match msg {
+                Msg::Done { screen, outcome } => (screen, outcome),
+                Msg::Reconnected { link, outcome } => {
+                    if let Some(link) = link {
+                        let (tunnel, session) = *link;
+                        self.tunnel = Some(tunnel);
+                        self.session = session;
+                        self.queued = true;
+                    }
+                    (Screen::Status, outcome)
+                }
+            };
+            if let Outcome::Mismatch { observed, .. } = &outcome {
+                self.note_log(&format!("node DID mismatch: node reported {observed}"));
+            }
+            if self.state.apply_outcome(screen, outcome) {
+                self.failures = 0;
+            } else {
+                self.failures = self.failures.saturating_add(1);
+            }
+        }
+    }
+
+    /// Whether an automatic refresh is due: the Status and Audit screens
+    /// follow the node, and a node that does not answer is retried on any
+    /// screen, backing off.
+    fn auto_due(&self) -> bool {
+        let follows =
+            matches!(self.state.screen, Screen::Status | Screen::Audit) || self.state.disconnected;
+        follows && self.last_done.elapsed() >= retry_delay(self.failures)
+    }
+
+    fn tick(&mut self) {
+        if self.in_flight {
+            return;
+        }
+        if self.queued || self.auto_due() {
+            self.refresh();
+        }
+    }
+}
+
+/// Reads the next terminal event, waiting at most `timeout`.
+fn terminal_event(timeout: Duration) -> io::Result<Option<Event>> {
+    if event::poll(timeout)? {
+        event::read().map(Some)
     } else {
-        let first = session.audit_tail_view(None, Some(50))?;
-        if first.value.has_more {
-            let start = first.value.latest_sequence.saturating_sub(50);
-            session.audit_tail_view(Some(start), Some(50))?
-        } else {
-            first
-        }
-    };
-    if let Some(last) = tail.value.records.last() {
-        state.audit_cursor = Some(last.sequence);
-    } else if state.audit_cursor.is_none() {
-        state.audit_cursor = Some(tail.value.latest_sequence);
+        Ok(None)
     }
-    let new_lines: Vec<String> = audit_tail_lines(&tail.value)
-        .into_iter()
-        .map(|l| safe_text(&l, MAX_LINE_CHARS))
-        .collect();
-    if state.audit_records.is_empty() {
-        state.audit_records = new_lines;
-    } else if !tail.value.records.is_empty() {
-        state.audit_records.extend(new_lines);
-        if state.audit_records.len() > MAX_AUDIT_TAIL_LINES {
-            let drop_n = state.audit_records.len() - MAX_AUDIT_TAIL_LINES;
-            state.audit_records.drain(..drop_n);
-        }
-    }
-    let mut lines: Vec<String> = checkpoint_lines(&cp.value)
-        .into_iter()
-        .map(|l| safe_text(&l, MAX_LINE_CHARS))
-        .collect();
-    lines.push(String::new());
-    lines.extend(state.audit_records.iter().cloned());
-    state.audit_lines = lines;
-    Ok(())
 }
 
-fn refresh_screen(session: &Session, state: &mut TuiState, mut debug_log: Option<&mut File>) {
-    log_debug(
-        debug_log.as_deref_mut(),
-        &format!("refresh {:?}", state.screen),
-    );
-    if matches!(state.pin_state, PinState::Mismatched(_)) {
-        state.last_error = Some(safe_text(
-            "node DID changed mid-session; refusing further signed requests (press q to quit)",
-            MAX_LINE_CHARS,
-        ));
-        return;
-    }
-    let res: Result<(), CliError> = match state.screen {
-        Screen::Status | Screen::Upgrade => match session.status_view() {
-            Ok(view) => state.apply_readyz(&view.ready, &view.raw),
-            Err(err) => Err(err),
-        },
-        Screen::Members => match session.member_list_view() {
-            Ok(view) => {
-                state.members_lines = member_list_lines(&view.value)
-                    .into_iter()
-                    .map(|l| safe_text(&l, MAX_LINE_CHARS))
-                    .collect();
-                Ok(())
-            }
-            Err(err) => Err(err),
-        },
-        Screen::Invitations => match session.invitation_list_view() {
-            Ok(view) => {
-                state.invitations_lines = invitation_list_lines(&view.value)
-                    .into_iter()
-                    .map(|l| safe_text(&l, MAX_LINE_CHARS))
-                    .collect();
-                Ok(())
-            }
-            Err(err) => Err(err),
-        },
-        Screen::Backups => match session.backup_list_view() {
-            Ok(view) => {
-                state.backups_lines = backup_list_lines(&view.value)
-                    .into_iter()
-                    .map(|l| safe_text(&l, MAX_LINE_CHARS))
-                    .collect();
-                Ok(())
-            }
-            Err(err) => Err(err),
-        },
-        Screen::Federation => match session.peer_list_view() {
-            Ok(view) => {
-                state.federation_lines = peer_list_lines(&view.value)
-                    .into_iter()
-                    .map(|l| safe_text(&l, MAX_LINE_CHARS))
-                    .collect();
-                Ok(())
-            }
-            Err(err) => Err(err),
-        },
-        Screen::Workspace => match session.workspace_slots_view() {
-            Ok(view) => {
-                state.workspace_lines = workspace_slot_lines(&view.value)
-                    .into_iter()
-                    .map(|l| safe_text(&l, MAX_LINE_CHARS))
-                    .collect();
-                Ok(())
-            }
-            Err(err) => Err(err),
-        },
-        Screen::Audit => refresh_audit_screen(session, state),
-    };
-    match res {
-        Ok(()) => {
-            state.disconnected = false;
-            state.last_error = None;
+/// The input loop: draw, take a key, apply finished work, ask for more. It
+/// returns `Ok(true)` on quit and `Ok(false)` when a signal asked it to stop.
+fn run_loop<B: Backend>(
+    terminal: &mut Terminal<B>,
+    runner: &mut Runner,
+    next_event: &mut dyn FnMut(Duration) -> io::Result<Option<Event>>,
+) -> Result<bool, CliError> {
+    loop {
+        terminal
+            .draw(|frame| draw(frame, &runner.state))
+            .map_err(|e| CliError::Local(format!("draw error: {e}")))?;
+        if runner.stop.load(Ordering::Relaxed) {
+            return Ok(false);
         }
-        Err(err) => {
-            if matches!(err, CliError::Unreachable { .. }) {
-                state.disconnected = true;
+        let event = next_event(TICK).map_err(|e| CliError::Local(format!("event error: {e}")))?;
+        if let Some(Event::Key(key)) = event {
+            match runner.state.handle_key(key) {
+                Action::Quit => return Ok(true),
+                Action::Refresh => runner.refresh(),
+                Action::Reconnect => runner.reconnect(),
+                Action::None => {}
             }
-            let msg = err.to_string();
-            log_debug(debug_log, &format!("error: {msg}"));
-            state.last_error = Some(safe_text(&msg, MAX_LINE_CHARS));
         }
+        runner.pump();
+        runner.tick();
     }
+}
+
+/// What `--ssh` or the local URL resolved to.
+struct Link {
+    tunnel: Option<Tunnel>,
+    session: Session,
+    /// What the screen calls the node.
+    label: String,
+    /// The `known-nodes` key: the SSH destination, or the node URL.
+    key: String,
+    reconnect: Option<ReconnectSpec>,
+}
+
+/// The question asked on the ordinary terminal at the first sighting of a
+/// node (TU11): where, and which DID, before anything is recorded.
+pub(crate) fn first_sighting_question(key: &str, observed: DidNostr) -> String {
+    format!(
+        "First connection to {}.\n\
+         The node there reports this DID: {observed}\n\
+         A node reports its own DID, so this is a label check, not proof of the host. \
+         Check the DID with the node's operator. Over SSH the host key is what identifies \
+         the host.\n\
+         Pin this DID for {} and record it in known-nodes?",
+        sanitize(key),
+        sanitize(key)
+    )
+}
+
+/// Pins the node DID before the screen opens (TU11): `--expect-node`, else the
+/// `known-nodes` record, else the operator's answer.
+fn establish_pin(
+    output: Output,
+    expect: Option<DidNostr>,
+    key: &str,
+    observed: DidNostr,
+) -> Result<PinSource, CliError> {
+    if let Some(expected) = expect {
+        if observed != expected {
+            return Err(CliError::Refused(format!(
+                "node DID mismatch: --expect-node is {expected}, node reported {observed} \
+                 (label check; SSH host key is the trust anchor)"
+            )));
+        }
+        return Ok(PinSource::ExpectNode);
+    }
+    let path = known_nodes_path().ok_or_else(|| {
+        CliError::Usage(
+            "cannot locate known-nodes file (neither XDG_CONFIG_HOME nor HOME is set \
+             to an absolute path); pass --expect-node <DID> to pin the node"
+                .to_owned(),
+        )
+    })?;
+    pin_known_node(&path, key, observed, || {
+        match output.confirm(&first_sighting_question(key, observed))? {
+            Some(answer) => Ok(answer),
+            None => Err(CliError::Refused(format!(
+                "first connection to {}: the node's DID cannot be confirmed without a \
+                 terminal on standard input; nothing was recorded. Pass --expect-node <DID>",
+                sanitize(key)
+            ))),
+        }
+    })
 }
 
 impl Session {
@@ -997,7 +1243,9 @@ impl Session {
     /// # Errors
     ///
     /// Refuses `--json`, `TERM=dumb`, or non-terminal stdin/stdout without
-    /// drawing; refuses DID pin mismatches before any signed request.
+    /// drawing; refuses a node DID that is not the pinned one before any
+    /// signed request; refuses a first sighting the operator does not
+    /// confirm, and records nothing then.
     pub fn tui(&self, options: &TuiOptions) -> Result<u8, CliError> {
         let term = std::env::var("TERM").ok();
         check_terminal_environment(TerminalEnv {
@@ -1006,302 +1254,117 @@ impl Session {
             stdin_tty: io::stdin().is_terminal(),
             stdout_tty: io::stdout().is_terminal(),
         })?;
-
-        let mut debug_log = match options.debug_log.as_deref() {
-            Some(path) => Some(open_debug_log(path)?),
+        let log = match options.debug_log.as_deref() {
+            Some(path) => Some(Arc::new(DebugLog::open(path)?)),
             None => None,
         };
-
-        // Open SSH Unix-socket forward when --ssh is given (TU10).
-        let (_tunnel, active_session, target_label) = if let Some(dest) = &options.ssh {
-            if options.admin_port == 0 {
-                return Err(CliError::Usage(
-                    "--admin-port must be between 1 and 65535".to_owned(),
-                ));
+        let base = match &log {
+            Some(log) => {
+                let log = Arc::clone(log);
+                self.clone()
+                    .observed_by(Observer::new(move |record| log.request(record)))
             }
-            let url: LoopbackUrl = format!("http://127.0.0.1:{}", options.admin_port)
-                .parse()
-                .map_err(|e| CliError::Local(format!("invalid admin port URL: {e}")))?;
-            let program = options
-                .ssh_program
-                .as_deref()
-                .unwrap_or_else(|| Path::new("ssh"));
-            let tunnel = Tunnel::open(program, dest, options.admin_port)?;
-            let forwarded = self.for_node(url, Some(tunnel.socket().to_path_buf()));
-            (Some(tunnel), forwarded, dest.clone())
-        } else {
-            let url = self.url().clone();
-            let label = url.to_string();
-            (None, self.for_node(url, None), label)
+            None => self.clone(),
         };
-
-        // TU11: read /readyz and verify DID pin BEFORE any signed request.
-        let initial = active_session.status_view()?;
-        let observed = initial.ready.node_did;
-        if let Some(expected) = options.expect_node {
-            if observed != expected {
-                return Err(CliError::Refused(format!(
-                    "node DID mismatch: --expect-node is {expected}, node reported {observed} \
-                     (label check; SSH host key is the trust anchor)"
-                )));
-            }
-        } else if let Some(dest) = &options.ssh {
-            let kn_path = known_nodes_path().ok_or_else(|| {
-                CliError::Usage(
-                    "cannot locate known-nodes file (neither XDG_CONFIG_HOME nor HOME is set \
-                     to an absolute path); pass --expect-node <DID> to pin the node"
-                        .to_owned(),
-                )
-            })?;
-            check_or_record_known_node(&kn_path, dest, observed)?;
+        let sink = StderrSink::terminal();
+        let link = open_link(&base, options, &sink)?;
+        // TU11: read /readyz and pin the DID before any signed request, and
+        // before the terminal leaves its ordinary mode.
+        let initial = link.session.status_view()?;
+        let source = establish_pin(
+            *self.output(),
+            options.expect_node,
+            &link.key,
+            initial.ready.node_did,
+        )?;
+        if let Some(log) = &log {
+            log.line(&format!("connected to {}", initial.ready.node_did));
         }
-
-        let color_mode = if std::env::var_os("NO_COLOR").is_some() {
-            ColorMode::NoColor
-        } else {
-            ColorMode::Color
-        };
-        let mut state = TuiState::new(&target_label, color_mode);
-        state.apply_readyz(&initial.ready, &initial.raw)?;
-        log_debug(debug_log.as_mut(), &format!("connected to {observed}"));
-
-        let _guard = TerminalGuard::enter()?;
-
-        let backend = CrosstermBackend::new(io::stdout());
-        let mut terminal = Terminal::new(backend)
-            .map_err(|e| CliError::Local(format!("cannot create terminal: {e}")))?;
-
-        let mut last_status = Instant::now();
-        loop {
-            terminal
-                .draw(|frame| draw(frame, &state))
-                .map_err(|e| CliError::Local(format!("draw error: {e}")))?;
-
-            if event::poll(Duration::from_millis(250))
-                .map_err(|e| CliError::Local(format!("event poll error: {e}")))?
-            {
-                if let Event::Key(key) =
-                    event::read().map_err(|e| CliError::Local(format!("event read error: {e}")))?
-                {
-                    match state.handle_key(key) {
-                        Action::Quit => break,
-                        Action::Refresh => {
-                            refresh_screen(&active_session, &mut state, debug_log.as_mut());
-                            if matches!(state.screen, Screen::Status | Screen::Audit) {
-                                last_status = Instant::now();
-                            }
-                        }
-                        Action::None => {}
-                    }
-                }
-            }
-            if matches!(state.screen, Screen::Status | Screen::Audit)
-                && last_status.elapsed() >= STATUS_REFRESH
-            {
-                refresh_screen(&active_session, &mut state, debug_log.as_mut());
-                last_status = Instant::now();
-            }
-        }
-        Ok(exit::OK)
+        run_interface(link, &initial, source, log, &sink)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-    use stratum_node_core::NostrSecretKey;
-
-    use super::*;
-
-    fn render_to_string(state: &TuiState, width: u16, height: u16) -> String {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|f| draw(f, state)).expect("draw");
-        let buf = terminal.backend().buffer();
-        let mut out = String::new();
-        for y in 0..height {
-            for x in 0..width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    #[test]
-    fn tu4_small_terminal_shows_only_required_size() {
-        let state = TuiState::new("127.0.0.1:7460", ColorMode::NoColor);
-        let small = render_to_string(&state, 79, 24);
-        assert!(
-            small.contains("terminal too small: 80x24 needed"),
-            "{small}"
-        );
-        assert!(!small.contains("1:Status"), "{small}");
-
-        let short = render_to_string(&state, 80, 23);
-        assert!(
-            short.contains("terminal too small: 80x24 needed"),
-            "{short}"
-        );
-    }
-
-    #[test]
-    fn tu5_refuses_json_dumb_and_non_tty_naming_cli_commands() {
-        for (is_json, term, stdin_tty, stdout_tty) in [
-            (true, Some("xterm-256color"), true, true),
-            (false, Some("dumb"), true, true),
-            (false, Some("xterm-256color"), false, true),
-            (false, Some("xterm-256color"), true, false),
-        ] {
-            let err = check_terminal_environment(TerminalEnv {
-                is_json,
-                term,
-                stdin_tty,
-                stdout_tty,
-            })
-            .unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("stratum status"), "{msg}");
-            assert!(msg.contains("stratum member list"), "{msg}");
-            assert!(!msg.contains('\x1b'), "no escape codes: {msg:?}");
-        }
-        assert!(check_terminal_environment(TerminalEnv {
-            is_json: false,
-            term: Some("xterm-256color"),
-            stdin_tty: true,
-            stdout_tty: true,
-        })
-        .is_ok());
-    }
-
-    #[test]
-    fn tu20_status_shows_words_and_honours_no_color() {
-        let mut state = TuiState::new("alice@host.example", ColorMode::NoColor);
-        let did = NostrSecretKey::from_bytes(&[7u8; 32]).unwrap().public();
-        let ready = Readyz {
-            status: "degraded".to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            head_revision: 3,
-            active_revision: 3,
-            public_config_hash: Some("aa".repeat(32)),
-            node_did: did,
-            api_version: 1,
-            restored: true,
-        };
-        let raw = serde_json::json!({
-            "signer": true,
-            "pod": false,
-            "proxy": true,
-            "runner": false
+/// Opens the `ssh` forward when `--ssh` is given, else points at the URL.
+fn open_link(base: &Session, options: &TuiOptions, sink: &StderrSink) -> Result<Link, CliError> {
+    let Some(destination) = &options.ssh else {
+        let url = base.url().clone();
+        let label = url.to_string();
+        return Ok(Link {
+            tunnel: None,
+            session: base.for_node(url, None),
+            key: label.clone(),
+            label,
+            reconnect: None,
         });
-        state.apply_readyz(&ready, &raw).expect("apply readyz");
-        let rendered = render_to_string(&state, 100, 28);
-        assert!(rendered.contains("DEGRADED"), "{rendered}");
-        assert!(rendered.contains("[RESTORE HOLD]"), "{rendered}");
-        assert!(rendered.contains("signer: reachable"), "{rendered}");
-        assert!(rendered.contains("pod: unreachable"), "{rendered}");
-
-        // Mid-session DID change is refused and does not overwrite pinned_did.
-        let mut swapped = ready;
-        swapped.node_did = NostrSecretKey::from_bytes(&[8u8; 32]).unwrap().public();
-        let err = state.apply_readyz(&swapped, &raw).unwrap_err();
-        assert!(err.to_string().contains("changed mid-session"), "{err}");
-        assert_eq!(state.pin_state, PinState::Mismatched(did));
+    };
+    if options.admin_port == 0 {
+        return Err(CliError::Usage(
+            "--admin-port must be between 1 and 65535".to_owned(),
+        ));
     }
+    let url: LoopbackUrl = format!("http://127.0.0.1:{}", options.admin_port)
+        .parse()
+        .map_err(|e| CliError::Local(format!("invalid admin port URL: {e}")))?;
+    let program = options
+        .ssh_program
+        .clone()
+        .unwrap_or_else(|| Path::new("ssh").to_path_buf());
+    let tunnel = Tunnel::open_routed(&program, destination, options.admin_port, sink)?;
+    let session = base.for_node(url.clone(), Some(tunnel.socket().to_path_buf()));
+    Ok(Link {
+        tunnel: Some(tunnel),
+        session,
+        label: destination.clone(),
+        key: destination.clone(),
+        reconnect: Some(ReconnectSpec {
+            program,
+            destination: destination.clone(),
+            admin_port: options.admin_port,
+            url,
+            sink: sink.clone(),
+        }),
+    })
+}
 
-    #[test]
-    fn tu22_upgrade_compares_versions_and_points_to_deploy_guide() {
-        let same = upgrade_lines(Some(env!("CARGO_PKG_VERSION"))).join("\n");
-        assert!(same.contains("UP TO DATE"), "{same}");
-
-        let gap = upgrade_lines(Some("0.1.0-alpha.20")).join("\n");
-        assert!(gap.contains("VERSION GAP"), "{gap}");
-        assert!(gap.contains("deploy/README.md"), "{gap}");
-    }
-
-    #[test]
-    fn tu23_escapes_esc_osc8_bidi_and_truncates_overlong_names() {
-        let mut state = TuiState::new("127.0.0.1:7460", ColorMode::NoColor);
-        state.screen = Screen::Members;
-        let long_name = "x".repeat(600);
-        state.members_lines = vec![
-            "alice\x1b[31mred\x1b]8;;https://evil.example\x07\u{202e}spoof".to_owned(),
-            long_name,
-        ];
-        state.last_error = Some("boom\x1b[2J\u{202e}err".to_owned());
-        let rendered = render_to_string(&state, 100, 28);
-        assert!(!rendered.contains('\x1b'), "ESC leaked: {rendered:?}");
-        assert!(!rendered.contains('\x07'), "BEL leaked: {rendered:?}");
-        assert!(
-            !rendered.contains('\u{202e}'),
-            "BiDi RLO leaked: {rendered:?}"
-        );
-        assert!(
-            rendered.contains("..."),
-            "overlong name truncated: {rendered}"
-        );
-    }
-
-    #[test]
-    fn tu24_footer_and_help_list_every_keybinding() {
-        let mut state = TuiState::new("127.0.0.1:7460", ColorMode::NoColor);
-        let base = render_to_string(&state, 100, 28);
-        assert!(base.contains("1-8:screen"), "{base}");
-        assert!(base.contains("?:help"), "{base}");
-        assert!(base.contains("q/Esc:quit"), "{base}");
-
-        state.show_help = true;
-        let help = render_to_string(&state, 100, 28);
-        assert!(help.contains("Keyboard controls"), "{help}");
-        assert!(help.contains("SSH host key"), "{help}");
-        assert!(help.contains("trust anchor"), "{help}");
-    }
-
-    #[test]
-    fn tu11_known_nodes_records_and_refuses_mismatch() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("known-nodes");
-        let did_a = NostrSecretKey::from_bytes(&[1u8; 32]).unwrap().public();
-        let did_b = NostrSecretKey::from_bytes(&[2u8; 32]).unwrap().public();
-        check_or_record_known_node(&path, "alice@host.example", did_a).expect("first record");
-        check_or_record_known_node(&path, "alice@host.example", did_a).expect("same did ok");
-        let err = check_or_record_known_node(&path, "alice@host.example", did_b).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains(&did_a.to_string()), "{msg}");
-        assert!(msg.contains(&did_b.to_string()), "{msg}");
-        assert!(msg.contains("SSH host key"), "{msg}");
-
-        // Loose permissions on known-nodes are refused.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
-        let err = check_or_record_known_node(&path, "alice@host.example", did_a).unwrap_err();
-        assert!(err.to_string().contains("0600"), "{err}");
-
-        // Dangling symlink at known-nodes is refused (no O_NOFOLLOW bypass).
-        let link_path = dir.path().join("known-nodes-link");
-        std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), &link_path)
-            .expect("symlink");
-        let err = check_or_record_known_node(&link_path, "alice@host.example", did_a).unwrap_err();
-        assert!(err.to_string().contains("symlink"), "{err}");
-    }
-
-    #[test]
-    fn tu13_debug_log_redacts_authorization_values() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("debug.log");
-        let secret = "Nostr eyJzaWciOiJzZWNyZXQtdG9rZW4taGVyZSJ9";
-        crate::redact::register_text_secret(secret);
-        let mut file = open_debug_log(&path).expect("open debug log");
-        log_debug(Some(&mut file), &format!("Authorization: {secret}"));
-        let text = fs::read_to_string(&path).expect("read log");
-        assert!(!text.contains("eyJzaWci"), "auth leaked: {text}");
-
-        // Symlink debug log is refused.
-        let link = dir.path().join("debug-link.log");
-        std::os::unix::fs::symlink(dir.path().join("other.log"), &link).expect("symlink");
-        let err = open_debug_log(&link).unwrap_err();
-        assert!(err.to_string().contains("symbolic link"), "{err}");
+/// Enters the alternate screen and runs the loop until quit or a signal.
+fn run_interface(
+    link: Link,
+    initial: &StatusView,
+    source: PinSource,
+    log: Option<Arc<DebugLog>>,
+    sink: &StderrSink,
+) -> Result<u8, CliError> {
+    let color_mode = color_mode_from_env(std::env::var_os("NO_COLOR").as_deref());
+    let mut state = TuiState::new(&link.label, color_mode);
+    state.pin(initial.ready.node_did, source);
+    state.apply_readyz(&initial.ready, &initial.raw)?;
+    let (ssh_tx, ssh_lines) = mpsc::channel();
+    sink.route_to(ssh_tx);
+    let signals = Signals::install()?;
+    let stop = signals.flag();
+    let guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
+        .map_err(|e| CliError::Local(format!("cannot create terminal: {e}")))?;
+    let mut runner = Runner::new(RunnerParts {
+        state,
+        session: link.session,
+        tunnel: link.tunnel,
+        pinned: initial.ready.node_did,
+        reconnect: link.reconnect,
+        ssh_lines,
+        stop,
+        log,
+    });
+    let result = run_loop(&mut terminal, &mut runner, &mut terminal_event);
+    drop(terminal);
+    drop(guard);
+    drop(runner);
+    drop(signals);
+    if result? {
+        Ok(exit::OK)
+    } else {
+        Err(CliError::Local(
+            "stopped by a signal; the terminal was restored and the forward closed".to_owned(),
+        ))
     }
 }

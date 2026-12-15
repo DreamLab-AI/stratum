@@ -12,6 +12,11 @@
 //! A tenant uses the same binary with their own key to join a node and to
 //! read, write and export their pod through the node's gate.
 //!
+//! - **Terminal interface.** `stratum tui` (type `TuiOptions`, method
+//!   `Session::tui`) is built by the `tui` Cargo feature, which is on by
+//!   default and compiles `ratatui` and `crossterm` into the crate. A library
+//!   user who does not want them depends on this crate with
+//!   `default-features = false`.
 //! - **URLs.** [`LoopbackUrl`] accepts `http://` URLs whose host is an
 //!   IPv4 address in `127.0.0.0/8`, `[::1]` or `localhost`, and nothing
 //!   else: Step 1 has no TLS. `localhost` is connected to `127.0.0.1`
@@ -140,6 +145,8 @@ mod changes;
 mod claim;
 mod client;
 mod connect;
+#[cfg(feature = "tui")]
+mod debug_log;
 mod error;
 pub mod exit;
 mod export;
