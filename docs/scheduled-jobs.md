@@ -78,6 +78,10 @@ A job reads its period from its environment, as before:
 
 For a run made up after downtime, these are the bounds of the one occurrence that runs, not of everything missed. An application that must cover a gap should work from what it finds in the pod, not from the bounds.
 
+### Very short jobs
+
+Keep the job running until the runner has verified its limits and the controller has opened the signing window. If the container exits before the runner reads its limits, even a successful exit can count as `limits_not_applied`. The controller discards the result and retries. After three failed attempts the job fails. A job that always exits too soon needs to stay running longer. Make operations safe to repeat because an attempt can have side effects before the result is lost. See the [host check](evidence/step-5/harness-and-fast-exit.md#how-long-the-cgroup-stays-readable-129).
+
 ### After a suspension or a restore
 
 - **Suspended, then resumed.** No job is made while you are suspended. At resume, the latest scheduled time that passed is run once (or not at all under `skip`, if it is more than 300 seconds old), and the rest are counted in one audit record. The job is made by the resume itself.
