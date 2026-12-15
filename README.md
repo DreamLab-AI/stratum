@@ -14,8 +14,8 @@ An operator invites members and approves software. Each member signs in with a N
 
 - **[Personal pods](docs/web-surface.md).** List, upload and download files from the CLI or a browser with a NIP-07 signing extension. The gate checks membership and signatures. Only the owner's validated profile card is public pod data.
 - **[Vault sync](docs/vault-sync.md).** Mirror a notes folder with `stratum vault`. A completed push publishes one manifest. If two editors change the same note, sync keeps a conflict copy. The pod stores content by hash, so you cannot share an individual note by name.
-- **[Scheduled jobs](docs/scheduled-jobs.md).** Run an approved image on demand or by cron in a named time zone. After downtime, Stratum makes up one missed run. Each installation runs one job at a time.
-- **[AI coding workspaces](docs/workspace-defaults.md).** Use `stratum attach` to open your own tmux session. One TOML profile configures Claude Code, Codex, agy and OpenCode. [Mount projects](docs/project-mounts.md) by name and reach tools, memory and a metered model gateway over host sockets.
+- **[Scheduled jobs](docs/scheduled-jobs.md).** Run an approved image on demand or by cron in a named time zone. After downtime, Stratum makes up at most the latest missed run, or skips it with `--missed skip`. Each installation runs one job at a time.
+- **[AI coding workspaces](docs/workspace-defaults.md).** Use `stratum attach` to open your own tmux session. One TOML profile configures Claude Code, Codex, agy and OpenCode. The host trial has yet to show agy loading the profile. [Mount projects](docs/project-mounts.md) by name and reach tools, memory and a metered model gateway over host sockets.
 - **[Federation](docs/memory-grants.md).** Administrators introduce two nodes. A member can then give one person on the peer read access to named memory namespaces until a chosen expiry. The nodes exchange wrapped Nostr messages over a hybrid TLS 1.3 link.
 - **[Operations](deploy/README.md#back-up).** Suspend access, trace administrative changes in a hash-chained audit log, verify [signed exports](docs/rvf-exports.md) offline and restore encrypted backups. You can run [several nodes on one host](deploy/host/README.md#several-nodes-on-one-host-stratum-instance).
 
@@ -25,7 +25,7 @@ Use `stratum tui` to check a node without changing it. Start on **Status** to se
 
 <a href="assets/tour/tui.svg"><img src="assets/tour/tui.svg" width="100%" alt="Read-only terminal demo. Status shows a ready node with a pinned DID and no exchange check. Help lists the keys. Upgrade compares the node and client."></a>
 
-[Open the animation at full size](assets/tour/tui.svg). The frames come from the terminal renderer with example data. The tour slows down the splash so you can read it.
+[Open the animation at full size](assets/tour/tui.svg). The frames come from the terminal renderer with example data. At release time, the TUI tests used a simulated terminal and SSH connection. The tour slows down the splash so you can read it.
 
 ### Connect to an existing node
 
@@ -35,10 +35,10 @@ Install the client on your own machine. Use a terminal at least 80 columns by 24
 cargo install stratum-node-cli --version 0.1.0-alpha.28 --locked
 stratum tui --ssh alice@host.example \
   --expect-node 'did:nostr:<node hex>' \
-  --key-file ~/.config/stratum/operator.key
+  --key-file ~/.config/stratum/operator.nsec
 ```
 
-SSH forwards the remote loopback admin port (default `7460`). The DID checks the label the node reports. SSH authenticates the host. This command skips the extra deployment check and says so on screen. If you have a settled exchange directory from the matching `stratum-deploy` flow, add `--exchange DIR` for that check. [Connection and trust checks](crates/stratum-node-cli/README.md#stratum-tui)
+SSH forwards the remote loopback admin port (default `7460`). The node reports its own DID. The pin checks that label, and the SSH host key identifies the host. This command skips the extra deployment check and says so on screen. If you have a settled exchange directory from the matching `stratum-deploy` flow, add `--exchange DIR` for that check. [Connection and trust checks](crates/stratum-node-cli/README.md#stratum-tui)
 
 | Keys | Action |
 | --- | --- |
@@ -48,7 +48,7 @@ SSH forwards the remote loopback admin port (default `7460`). The DID checks the
 | `r`, `c` | Refresh, reconnect and recheck identity |
 | `?`, `q` | Help, quit |
 
-Use `--no-splash` to go straight to the tabs. For a rolling view of events in a shell, use `stratum audit tail`.
+Use `--no-splash` to go straight to the tabs. For a bounded page of audit events in a shell, use `stratum audit tail`.
 
 ## How it works
 
@@ -70,9 +70,9 @@ The [quick start](docs/quick-start.md) walks through this example. Other apps ca
 
 | Result | How it was checked |
 | --- | --- |
-| **32 in-place upgrades** | Four nodes moved across eight version changes from alpha.19 to alpha.27 without a rollback. Operators checked audit continuity at each step, without re-hashing the chain. [Upgrade record](docs/evidence/step-5/alpha27-host-run.md) |
+| **32 in-place upgrades** | Four nodes moved across eight version changes from alpha.19 to alpha.27 without a rollback. The records cover audit continuity without re-hashing the chain. [Release history](docs/status.md#where-it-stands) |
 | **Pod access to the admin listener closed on all four nodes** | After alpha.27, the pod server's network namespace could no longer connect to the admin listener. Host loopback still worked. [Before and after](docs/evidence/step-5/alpha27-host-run.md#alpha27-listener) |
-| **A backup restored into fresh volumes** | The alpha.25 drill verified recovery separately from the running node. Replacing live volumes remains untested. [Restore drill](docs/evidence/step-5/alpha25-host-run.md) |
+| **A backup restored into fresh volumes** | The alpha.25 drill also caught two faults, one in memory restore and one in backup recipient recovery. Both have since been fixed. Replacing live volumes remains untested. [Restore drill](docs/evidence/step-5/alpha25-host-run.md) |
 | **Both edits survived a conflict** | Two folders on one machine edited the same note. Sync kept the other version alongside it. [Vault run](docs/evidence/step-5/alpha26-host-run.md#alpha26-vault) |
 | **Two hosts exchanged memory under a grant** | The trial used entries seeded by SQL and did not exercise `memory remote retrieve`. [Two-host trial](docs/evidence/step-4/step-4e-two-host-run.md) |
 
@@ -87,7 +87,7 @@ Shortened output from the host run, with names changed and comments added.
 
 ## Maturity
 
-Stratum is **alpha software**. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The browser trial used a test signer. The model gateway has yet to reach a provider in a host trial, and the vault trial covered a handful of notes on one machine. See the [external source review](docs/review/2026-12-external-review.md) for findings and their disposition.
+Stratum is **alpha software**. At publication, the new alpha.28 features still awaited their first live host run. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The browser trial used a test signer. The model gateway has yet to reach a provider in a host trial, and the vault trial covered a handful of notes on one machine. See the [external source review](docs/review/2026-12-external-review.md) for findings and their disposition.
 
 **Upgrading from alpha.27? Back up first.** Alpha.28 moves the store from schema 10 to 11. The change is one way. Rollback requires restoring the backup. Upgrade `stratum` and `stratum-deploy` together if you use both. Read the [upgrade guide](deploy/README.md) and [outstanding host checks](deploy/README.md#what-has-not-been-run-on-a-host-alpha28).
 
@@ -95,7 +95,7 @@ Stratum is **alpha software**. The [host ledger](docs/status.md#maturity) separa
 
 <a id="setting-up"></a>
 
-Start with a headless Linux host running systemd, cgroup v2 and Docker Compose. [Set up a node and run the report app](docs/quick-start.md) to claim the node, configure backups and invite your first member. For configuration help, [`stratum guide`](docs/guided-setup.md) lets a model propose changes for you to check. The experimental `stratum-deploy` flow stops after building images.
+Start with a headless Linux host running systemd, cgroup v2 and Docker Compose. [Set up a node and run the report app](docs/quick-start.md) to claim the node, configure backups and invite your first member. For configuration help, [`stratum guide`](docs/guided-setup.md) lets a model propose changes for you to check. The experimental [`stratum-deploy`](docs/crates/stratum-deploy.md) handles host preparation, image builds and the host side of a claim paired with `stratum connect`. It still awaits a real host trial.
 
 ## Who you trust
 
@@ -115,6 +115,6 @@ These limits apply even when the node is working as intended.
 
 - [Deployment and recovery guide](deploy/README.md) · [Command-line reference](crates/stratum-node-cli/README.md) · [Crate documentation](docs/crates/)
 - [Capabilities in full](docs/capabilities.md) · [Host status ledger](docs/status.md)
-- [Design decisions](docs/design/ADR.md) · [Domain model](docs/design/DDD.md) · [Architecture diagrams](https://github.com/DreamLab-AI/VisionFlow/tree/main/docs/diagrams/stratum)
-- [Releases](https://github.com/DreamLab-AI/stratum/tags) · [Security reporting](SECURITY.md) · [Licence](LICENSE)
+- [Design decisions](docs/design/ADR.md) · [Domain model](docs/design/DDD.md) · [Earlier architecture diagrams](https://github.com/DreamLab-AI/VisionFlow/tree/main/docs/diagrams/stratum)
+- [Releases](https://github.com/DreamLab-AI/stratum/releases) · [Security reporting](SECURITY.md) · [Licence](LICENSE)
 - [Roadmap](docs/design/roadmap.md) · [Feature contracts](docs/expectations/) · [Host evidence](docs/evidence/)
