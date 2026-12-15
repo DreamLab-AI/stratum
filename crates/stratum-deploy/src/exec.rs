@@ -4,6 +4,7 @@
 //! with a recording fake.
 
 use std::io;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -303,6 +304,19 @@ impl RealExecutor {
     }
 }
 
+/// Ends the child's whole process group, then the child itself, and reaps it.
+fn kill_group(child: &mut std::process::Child) {
+    if let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        // The group's ID is the child's, because it was started with `process_group(0)`.
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Executor for RealExecutor {
     fn run(&mut self, cmd: &Command) -> io::Result<Outcome> {
         let output = self.prepare(cmd)?.output()?;
@@ -316,10 +330,13 @@ impl Executor for RealExecutor {
     fn run_secret(&mut self, cmd: &Command) -> io::Result<SecretOutcome> {
         use std::io::Read as _;
         let deadline = Instant::now() + self.secret_timeout;
+        // Its own process group, so a deadline can end the command and whatever it
+        // started (`docker compose cp` under the wrapper), and so the pipe closes.
         let mut child = self
             .prepare(cmd)?
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()?;
         let mut pipe = child
             .stdout
@@ -348,8 +365,7 @@ impl Executor for RealExecutor {
         let Ok((read, mut out)) =
             rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         else {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_group(&mut child);
             return Err(timed_out());
         };
         // The output is complete; the process may still be running.
@@ -358,8 +374,7 @@ impl Executor for RealExecutor {
                 break status;
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(&mut child);
                 return Err(timed_out());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -469,6 +484,40 @@ mod tests {
         let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Whether a process is still running (a zombie nobody has reaped is not).
+    fn running(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|t| {
+                t.rsplit_once(") ")
+                    .map(|(_, rest)| rest.starts_with(['R', 'S', 'D']))
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn a_deadline_ends_the_commands_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let (mut exec, cmd) = executor_for(
+            dir.path(),
+            &format!("sleep 60 &\necho $! > {}\nwait", pidfile.display()),
+            Duration::from_millis(800),
+        );
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!running(pid), "the grandchild was left running");
     }
 
     #[test]

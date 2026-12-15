@@ -421,7 +421,7 @@ fn check(stage: ClaimStage, c: &mut ClaimEnv<'_, '_>) -> Result<Check, DeployErr
         ClaimStage::NodeUp => check_node_up(c),
         ClaimStage::Claim => check_claim(c),
         ClaimStage::OriginRestart => Ok(check_restart(c)),
-        ClaimStage::SignerRecipients => Ok(check_recipients(c)),
+        ClaimStage::SignerRecipients => check_recipients(c),
     }
 }
 
@@ -1329,7 +1329,8 @@ fn read_token(c: &mut ClaimEnv<'_, '_>) -> Result<Token, DeployError> {
         .map_err(|_| fixed())?
         .as_os_str()
         .to_str()
-        .is_some_and(|n| n == "bootstrap-token");
+        // One leading `./`, which a `tar` of a file may carry, and nothing else.
+        .is_some_and(|n| n.strip_prefix("./").unwrap_or(n) == "bootstrap-token");
     if !name_ok {
         return Err(fixed());
     }
@@ -1417,14 +1418,20 @@ fn recorded_recipient(c: &ClaimEnv<'_, '_>) -> Result<String, DeployError> {
     AgeRecipient::parse(text).map(|a| a.as_str().to_owned())
 }
 
-fn check_recipients(_c: &mut ClaimEnv<'_, '_>) -> Check {
+fn check_recipients(c: &mut ClaimEnv<'_, '_>) -> Result<Check, DeployError> {
+    // Once this stage has set or confirmed the list, it is the operator's: a
+    // later, different list (a deliberate rotation) is not this flow's business.
+    if c.env.rec.stage(ClaimStage::SignerRecipients.id()) == Some(Status::Done) {
+        c.env.ui.line("  recorded as done: the signer's list is not read again, and a list changed since is yours to manage")?;
+        return Ok(Check::Done);
+    }
     // Reading the list starts a one-off container (`compose run` of a service
     // that mounts the keys volume read-write, and creates the project's volumes
     // if they are missing), so a check, which runs before the question and in a
     // dry run, never does it. The stage reads the list when it runs.
-    Check::Unknown(
-        "the signer's list is read by a one-off container, which a check never starts: this stage reads it when it runs, and sets it only if it differs".to_owned(),
-    )
+    Ok(Check::Unknown(
+        "the signer's list is read by a one-off container, which a check never starts: this stage reads it when it runs, and sets it only if it is empty".to_owned(),
+    ))
 }
 
 fn execute_recipients(c: &mut ClaimEnv<'_, '_>) -> Result<(), DeployError> {
@@ -1479,7 +1486,7 @@ fn execute_recipients(c: &mut ClaimEnv<'_, '_>) -> Result<(), DeployError> {
         c.env.ui.line(&format!("    {recipient}"))?;
         if !c.copts.replace_signer_recipients {
             return Err(DeployError::refused(
-                "the signer's recipient list was left as it is. If the backup recipient is the one to use, run the flow again with --replace-signer-recipients (--yes does not answer this). If the signer's list is the newer one, keep it and update `backup.age_recipients` to match",
+                "the signer's recipient list was left as it is, and this stage is not recorded as done. To replace it with the backup recipient recorded at S1, run the flow again with --replace-signer-recipients (--yes does not answer this). This flow has no way to accept the list that is there in this slice: if it is the one you want, leave this stage and set `backup.age_recipients` on the node to match yourself",
             ));
         }
         c.env

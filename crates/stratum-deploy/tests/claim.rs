@@ -1100,7 +1100,7 @@ mod claim_tests {
         assert!(
             again
                 .out
-                .contains("exactly the backup recipient: nothing changed"),
+                .contains("recorded as done: the signer's list is not read again"),
             "{}",
             again.out
         );
@@ -1207,6 +1207,52 @@ mod claim_tests {
             ran.out
         );
         assert_eq!(sets(&rig), 1);
+        assert_eq!(
+            rig.host.0.borrow().signer_recipients,
+            vec![rig.recipient.clone()]
+        );
+    }
+
+    #[test]
+    fn gd45_once_the_stage_is_done_a_later_rotation_of_the_signers_list_is_left_alone() {
+        let rig = rig();
+        ran_ok(&rig);
+        assert_eq!(sets(&rig), 1);
+        // The operator rotates the signer's list on purpose.
+        let rotated = pq_recipient();
+        rig.host
+            .with(|w| w.signer_recipients = vec![rotated.clone()]);
+        let again = rig.run();
+        assert!(again.result.is_ok(), "{:?}\n{}", again.result, again.out);
+        assert!(
+            again
+                .out
+                .contains("a list changed since is yours to manage"),
+            "{}",
+            again.out
+        );
+        assert_eq!(sets(&rig), 1, "nothing was set again");
+        assert_eq!(rig.host.0.borrow().signer_recipients, vec![rotated]);
+        let shows = commands(&rig)
+            .iter()
+            .filter(|c| c.contains("recipients --keys /keys show"))
+            .count();
+        assert_eq!(shows, 1, "the list was not even read again");
+    }
+
+    #[test]
+    fn gd45_a_refusal_leaves_the_stage_open_so_the_flag_can_still_finish_it() {
+        let mut rig = rig();
+        let other = pq_recipient();
+        rig.host.with(|w| w.signer_recipients = vec![other]);
+        assert!(rig.run().result.is_err());
+        rig.copts.replace_signer_recipients = true;
+        let ran = ran_ok(&rig);
+        assert!(
+            ran.out.contains("--replace-signer-recipients was given"),
+            "{}",
+            ran.out
+        );
         assert_eq!(
             rig.host.0.borrow().signer_recipients,
             vec![rig.recipient.clone()]
@@ -1385,30 +1431,20 @@ mod claim_tests {
     fn a_flow_that_is_done_says_already_done_for_every_stage_and_changes_nothing() {
         let rig = rig();
         ran_ok(&rig);
-        // Reading the signer's list is a one-off container, marked as a change, but it
-        // changes nothing; every other change is counted.
-        let changes = |rig: &Rig| {
-            rig.host
-                .mutations()
-                .iter()
-                .filter(|c| !c.args.iter().any(|a| a == "show"))
-                .count()
-        };
-        let mutations = changes(&rig);
+        let mutations = rig.host.mutations().len();
         let again = rig.run();
         assert!(again.result.is_ok());
         assert_eq!(
             again.out.matches("already done").count(),
-            3,
+            4,
             "{}",
             again.out
         );
-        assert!(
-            again.out.contains("cannot be checked"),
-            "the signer's list cannot be read by a check: {}",
-            again.out
+        assert_eq!(
+            rig.host.mutations().len(),
+            mutations,
+            "a second run changes nothing, and does not start the signer's one-off container"
         );
-        assert_eq!(changes(&rig), mutations, "a second run changes nothing");
         assert_eq!(rig.node.claim_calls.borrow().len(), 1);
     }
 
@@ -1965,7 +2001,15 @@ mod claim_tests {
             header.set_link_name(link).unwrap();
         }
         let mut builder = tar::Builder::new(Vec::new());
-        builder.append_data(&mut header, name, data).unwrap();
+        if name.len() < 100 {
+            // The name goes into the header as it is, so names that `tar`'s own
+            // `set_path` refuses (`..`, an absolute path) can be written too.
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        } else {
+            builder.append_data(&mut header, name, data).unwrap();
+        }
         builder.into_inner().unwrap()
     }
 
@@ -1999,6 +2043,13 @@ mod claim_tests {
             .host
             .with(|w| w.token_archive = Some(regular("bootstrap-token")));
         assert!(control.run().result.is_ok(), "the control case is accepted");
+        // `./bootstrap-token` is how some `tar` writers name the same file.
+        let dotted = rig();
+        dotted
+            .host
+            .with(|w| w.token_archive = Some(regular("./bootstrap-token")));
+        let ran = dotted.run();
+        assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.out);
 
         let cases: Vec<(&str, Vec<u8>)> = vec![
             (
@@ -2032,6 +2083,10 @@ mod claim_tests {
                 ),
             ),
             ("another name", regular("other-file")),
+            ("two leading ./", regular("././bootstrap-token")),
+            ("a .. in the name", regular("../bootstrap-token")),
+            ("an absolute name", regular("/bootstrap-token")),
+            ("a trailing slash", regular("bootstrap-token/")),
             ("a directory in the name", regular("x/bootstrap-token")),
             (
                 "a long name that ends in the right one",
