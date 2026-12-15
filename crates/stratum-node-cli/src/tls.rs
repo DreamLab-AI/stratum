@@ -692,14 +692,12 @@ mod tests {
 
         // Nothing ever writes to this FIFO: a blocking open would not return.
         let fifo = dir.path().join("roots.fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            Mode::from_raw_mode(0o600),
-            0,
-        )
-        .expect("mkfifo");
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "0600"])
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success(), "mkfifo failed: {made}");
         let started = Instant::now();
         assert!(
             refusal(&fifo).contains("is not a regular file"),
