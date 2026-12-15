@@ -1252,7 +1252,7 @@ struct RunnerParts {
     log: Option<Arc<DebugLog>>,
 }
 
-/// A request that arrived while a job was running.
+/// The kind of request in flight or waiting for the current job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Queued {
     Refresh,
@@ -1455,8 +1455,10 @@ impl Runner {
                     self.session = session;
                     // The new forward always needs a fetch. It starts on
                     // the same tick and needs no pending indicator.
-                    self.queued = Some(Queued::Refresh);
-                    self.state.pending = None;
+                    if self.queued != Some(Queued::Reconnect) {
+                        self.queued = Some(Queued::Refresh);
+                        self.state.pending = None;
+                    }
                 }
                 (Screen::Status, outcome)
             }

@@ -2439,9 +2439,9 @@ fn t157_a_failed_check_is_never_a_silent_fall_back_to_the_weaker_mode() {
 
 #[test]
 fn repeated_reconnect_keys_share_the_running_reconnect() {
-    let node = hanging_node();
+    let node = node_answering(did(1), 0);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (program, _) = recording_ssh(dir.path());
+    let program = stand_in_ssh(dir.path());
     let spec = spec_for(program, &node, &StderrSink::terminal());
     let (mut runner, _ssh) = runner_for(
         session_for(&node, Some(operator_key(dir.path()))),
@@ -2453,4 +2453,17 @@ fn repeated_reconnect_keys_share_the_running_reconnect() {
     assert_eq!(runner.in_flight, Some(Queued::Reconnect));
     assert_eq!(runner.queued, None);
     assert_eq!(runner.state.pending, None);
+
+    runner.refresh();
+    assert_eq!(runner.queued, Some(Queued::Refresh));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while runner.in_flight.is_some() && Instant::now() < deadline {
+        runner.pump();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(runner.tunnel.is_some(), "the new forward opened");
+    assert_eq!(runner.state.pending, None);
+    runner.tick();
+    assert_eq!(runner.in_flight, Some(Queued::Refresh));
+    assert_eq!(runner.queued, None);
 }

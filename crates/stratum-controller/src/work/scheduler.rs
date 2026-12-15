@@ -20,6 +20,7 @@
 //!    one `schedule.missed` record for the rest. A pending or running
 //!    job defers new occurrences. The scheduler still clears an expired
 //!    hold so a later backwards clock step gets a fresh warning.
+//!    This process supplies the clock. `stratum-node-core` only does the arithmetic.
 //!    A cursor more than 300 s ahead resets to the later of now and
 //!    the schedule floor, or stays held if that would not move it back.
 //!    The first pass of each hold records and logs its end time. The

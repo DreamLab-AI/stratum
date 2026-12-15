@@ -843,7 +843,8 @@ impl Store {
     ///
     /// While a job of the installation is `pending` or `running` the
     /// answer is [`CalendarPass::Waiting`]: the cursor does not move, so
-    /// the occurrences are considered when that job ends.
+    /// the occurrences are considered when that job ends. An expired hold
+    /// note is cleared even while waiting, so a new hold is recorded.
     ///
     /// Otherwise the cursor moves to the latest occurrence and, in the same
     /// transaction:
