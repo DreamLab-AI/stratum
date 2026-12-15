@@ -1077,6 +1077,33 @@ async fn close_client<C: ClientIo>(client: &mut C) {
     let _ = write_timed(client, &close).await;
 }
 
+/// WebSocket close status for an end the runner reports with a reason:
+/// 1011, "the server hit an unexpected condition" (RFC 6455 section 7.4.1).
+const CLOSE_RUNNER_ERROR: u16 = 1011;
+
+/// The reasons the runner may give in an `EOF` frame, and the only text that
+/// reaches a client from one. Anything else, including a reason from a newer
+/// runner, is shown as [`RUNNER_ENDED_REASON`]. Never the runner's bytes
+/// themselves: they cross a trust boundary, and a client may show them.
+const RUNNER_END_REASONS: [&str; 3] = ["pty_write_timeout", "pty_write_failed", "protocol_error"];
+
+/// The close reason for an `EOF` payload not in [`RUNNER_END_REASONS`].
+const RUNNER_ENDED_REASON: &str = "runner_ended";
+
+/// Best-effort WebSocket close with a status code and a reason chosen from
+/// the fixed vocabulary above, within [`CLIENT_WRITE_TIMEOUT`]. The payload
+/// is at most 2 + 17 bytes, well inside the 125 a control frame may carry.
+async fn close_client_with_reason<C: ClientIo>(client: &mut C, runner_reason: &[u8]) {
+    let reason = RUNNER_END_REASONS
+        .into_iter()
+        .find(|known| known.as_bytes() == runner_reason)
+        .unwrap_or(RUNNER_ENDED_REASON);
+    let mut payload = CLOSE_RUNNER_ERROR.to_be_bytes().to_vec();
+    payload.extend_from_slice(reason.as_bytes());
+    let close = ws::encode_frame(ws::Opcode::Close, &payload, None);
+    let _ = write_timed(client, &close).await;
+}
+
 /// Bridges an upgraded client WebSocket connection with the runner's
 /// `stratum-pty` stream, closing immediately when `owner` is revoked or the
 /// server shuts down. Every write to the client is bounded by
@@ -1276,7 +1303,11 @@ async fn drain_runner_frames<C: ClientIo>(
                 }
             }
             pty_frame::EOF => {
-                close_client(client).await;
+                if payload.is_empty() {
+                    close_client(client).await;
+                } else {
+                    close_client_with_reason(client, &payload).await;
+                }
                 return Flow::Close(EndReason::RunnerEnded);
             }
             _ => return Flow::Close(EndReason::ProtocolError),
@@ -1864,6 +1895,72 @@ mod tests {
             let reason = task.await.expect("joined");
             drop(client);
             assert_eq!(reason, EndReason::RunnerEnded);
+        }
+
+        /// The bytes the client was sent after the runner's `EOF` frame
+        /// carrying `payload`: the whole stream, read to its end.
+        async fn client_bytes_after_runner_eof(payload: &[u8]) -> Vec<u8> {
+            let mut rig = rig(64 * 1024);
+            rig.runner
+                .write_all(&frame(pty_frame::EOF, payload))
+                .await
+                .expect("sent");
+            let Rig {
+                mut client, task, ..
+            } = rig;
+            assert_eq!(task.await.expect("joined"), EndReason::RunnerEnded);
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.expect("read");
+            got
+        }
+
+        /// A close frame as the server sends it: unmasked, code then reason.
+        fn close_frame(code: u16, reason: &str) -> Vec<u8> {
+            let mut payload = code.to_be_bytes().to_vec();
+            payload.extend_from_slice(reason.as_bytes());
+            ws::encode_frame(ws::Opcode::Close, &payload, None)
+        }
+
+        /// Issue #74: a reason the runner gives is told to the client as
+        /// close code 1011 and that reason, and an empty `EOF` keeps the
+        /// empty close.
+        #[tokio::test(start_paused = true)]
+        async fn a_runner_reason_closes_the_client_with_1011_and_that_reason() {
+            for reason in ["pty_write_timeout", "pty_write_failed", "protocol_error"] {
+                assert_eq!(
+                    client_bytes_after_runner_eof(reason.as_bytes()).await,
+                    close_frame(1011, reason),
+                    "{reason}"
+                );
+            }
+            assert_eq!(
+                client_bytes_after_runner_eof(&[]).await,
+                ws::encode_frame(ws::Opcode::Close, &[], None),
+                "an empty EOF closes with no code"
+            );
+        }
+
+        /// Issue #74: only the fixed vocabulary reaches a client. Free text,
+        /// control characters, an overlong payload and bytes that are not
+        /// UTF-8 are each shown as the generic reason.
+        #[tokio::test(start_paused = true)]
+        async fn any_other_runner_reason_is_the_generic_one() {
+            let long = "x".repeat(60_000);
+            let cases: [&[u8]; 5] = [
+                b"anything the runner likes",
+                b"\x1b[31mred\x07",
+                b"protocol_error and more",
+                &[0xff, 0xfe, 0x00],
+                long.as_bytes(),
+            ];
+            for payload in cases {
+                assert_eq!(
+                    client_bytes_after_runner_eof(payload).await,
+                    close_frame(1011, "runner_ended"),
+                    "payload of {} bytes",
+                    payload.len()
+                );
+            }
         }
 
         #[tokio::test(start_paused = true)]
