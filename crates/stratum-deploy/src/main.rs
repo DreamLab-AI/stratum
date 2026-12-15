@@ -242,8 +242,68 @@ fn any_secret_shaped(args: &[String]) -> bool {
         .any(|a| secret_shaped(a) || a.split_once('=').is_some_and(|(_, v)| secret_shaped(v)))
 }
 
+/// `stratum-deploy check-node`: exits 0 and prints one line when the checks
+/// pass, 10 when they ran and refused, 11 when they could not be made. Run as the operator's own login by
+/// `stratum connect`, over `ssh`, before it signs anything. It needs no root
+/// and reads no instance file; see [`stratum_deploy::check`].
+#[derive(Debug, Parser)]
+#[command(name = "stratum-deploy check-node", no_binary_name = true)]
+struct CheckCli {
+    /// The node's loopback admin port.
+    #[arg(long)]
+    admin_port: u16,
+    /// The node daemon account that must own that port.
+    #[arg(long)]
+    account: String,
+    /// The node DID that must answer there.
+    #[arg(long)]
+    expect_node: String,
+}
+
+fn check_node_main(args: &[String]) -> ExitCode {
+    if any_secret_shaped(args) {
+        let _written = writeln!(
+            std::io::stderr(),
+            "stratum-deploy check-node: an argument looks like a secret key, so no argument is repeated here. Give only a public DID"
+        );
+        return ExitCode::from(2);
+    }
+    let cli = match CheckCli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _written = err.print();
+            return ExitCode::from(if err.use_stderr() { 2 } else { 0 });
+        }
+    };
+    let Ok(expect) = cli.expect_node.parse() else {
+        let _written = writeln!(
+            std::io::stderr(),
+            "--expect-node is not a did:nostr identity"
+        );
+        return ExitCode::from(2);
+    };
+    let node = HttpNode::new(cli.admin_port);
+    match stratum_deploy::check::check_node(&HostFacts, &node, &cli.account, cli.admin_port, expect)
+    {
+        Ok(line) => {
+            let _written = write!(std::io::stdout(), "{line}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _written = writeln!(std::io::stderr(), "{}", err.message());
+            // 10 and 11 are this command's own, so that a host that has no
+            // `check-node` (clap's 2, or the shell's 127) is told from a
+            // check that ran and did not pass.
+            ExitCode::from(if err.exit_code() == 2 { 10 } else { 11 })
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(stratum_node_config::exchange::NODE_CHECK_COMMAND) {
+        return check_node_main(&args[2..]);
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {

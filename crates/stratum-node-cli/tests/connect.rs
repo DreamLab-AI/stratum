@@ -21,7 +21,29 @@ use stratum_node_config::{Change, ConfigDocument};
 use stratum_node_core::{ChallengeId, ClaimBody, ClaimFields, Revision, Sha256Digest, UnixTime};
 use support::{key, FakeNode, Fixture, Run, OPERATOR_SECRET_HEX, OTHER_SECRET_HEX};
 
+/// The host's `stratum-deploy`, as far as `check-node` goes: it answers as the
+/// file `check-mode` beside it says, and logs each call. No file, no command
+/// (an older host).
+const HOST_TOOL: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/check.log"
+[ "$1" = check-node ] || { echo "unknown subcommand" >&2; exit 2; }
+did=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --expect-node) did="$2" ;; esac
+  shift
+done
+case "$(cat "$here/check-mode" 2>/dev/null || echo ok)" in
+  ok) printf 'stratum-check-node 1 %s 900\n' "$did" ;;
+  squatter)
+    echo "127.0.0.1:7468 is answered by a socket of user ID [1001], not only by the node daemon account" >&2
+    exit 10 ;;
+  garbage) echo "fine" ;;
+esac
+"#;
+
 const SSH: &str = r#"#!/bin/sh
+PATH="$(dirname "$0"):$PATH"
 tunnel=""
 while [ "$1" != "--" ]; do
   case "$1" in -L) tunnel="$2"; shift ;; esac
@@ -83,6 +105,9 @@ impl Rig {
         let ssh = bin.join("ssh");
         fs::write(&ssh, SSH).expect("test step");
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("test step");
+        let tool = bin.join("stratum-deploy");
+        fs::write(&tool, HOST_TOOL).expect("test step");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("test step");
         let exchange = fx.path("run").join("forum");
         fs::create_dir_all(&exchange).expect("test step");
         fs::set_permissions(&exchange, fs::Permissions::from_mode(0o700)).expect("test step");
@@ -101,8 +126,24 @@ impl Rig {
         let file = SettledFile {
             version: EXCHANGE_VERSION,
             node_did: self.node.did(),
+            node_account: Some("stratum-node".to_owned()),
+            written_at: Some(UnixTime::from_secs(support::now().as_secs())),
         };
         fs::write(self.exchange.join(SETTLED_FILE), file.to_bytes()).expect("test step");
+    }
+
+    /// How the host's `check-node` answers from now on.
+    fn host_check(&self, mode: &str) {
+        fs::write(self.bin.join("check-mode"), mode).expect("test step");
+    }
+
+    /// What the host's `check-node` was asked, one line per call.
+    fn host_checks(&self) -> Vec<String> {
+        fs::read_to_string(self.bin.join("check.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     fn unsettle(&self) {
@@ -454,6 +495,30 @@ fn gd47_the_first_invitation_is_made_through_the_forward_and_the_join_line_print
         "{}",
         run.stdout
     );
+}
+
+#[test]
+fn f4_a_failed_first_backup_makes_no_invitation_and_stops_with_the_remedy() {
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.node.with(|st| st.backup_refused = true);
+    let member = key(OTHER_SECRET_HEX).public().to_string();
+    let run = rig.connect(&["--yes", "--invite", &member]);
+    assert_ne!(run.code, 0, "stdout: {}", run.stdout);
+    assert!(
+        run.stderr.contains("the first backup was not made"),
+        "{}",
+        run.stderr
+    );
+    let requests = rig.requests();
+    assert!(
+        requests.iter().any(|r| r == "POST /api/v1/backup"),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|r| r == "POST /api/v1/invitations"),
+        "an invitation was made after a failed backup: {requests:?}"
+    );
+    assert!(!run.stdout.contains("stratum join"), "{}", run.stdout);
 }
 
 #[test]
@@ -918,6 +983,8 @@ fn s4_a_settled_file_for_another_node_is_refused_before_any_signed_request() {
     let file = SettledFile {
         version: EXCHANGE_VERSION,
         node_did: key(OTHER_SECRET_HEX).public(),
+        node_account: Some("stratum-node".to_owned()),
+        written_at: None,
     };
     fs::write(rig.exchange.join(SETTLED_FILE), file.to_bytes()).expect("test step");
     let err = rig.connect_in_process(|_| {}).expect_err("other node");
@@ -945,6 +1012,8 @@ fn s4_a_node_that_changes_did_between_the_marker_and_the_read_after_it_is_refuse
     let settled = SettledFile {
         version: EXCHANGE_VERSION,
         node_did: rig.node.did(),
+        node_account: Some("stratum-node".to_owned()),
+        written_at: None,
     };
     let dir = rig.exchange.clone();
     let state = std::sync::Arc::clone(&rig.node.state);
@@ -957,6 +1026,125 @@ fn s4_a_node_that_changes_did_between_the_marker_and_the_read_after_it_is_refuse
     swap.join().expect("test step");
     assert!(err.to_string().contains("not the expected"), "{err}");
     only_readiness_reads(&rig);
+}
+
+// ----------------------------- the host's own check, every run (post-merge F1)
+
+#[test]
+fn f1_a_stale_settled_file_and_a_squatter_on_the_port_get_no_signed_request() {
+    // The host flow finished long ago, and its settled.json is still there. The
+    // node is down and another login has taken its port: the host's check,
+    // run in this run over ssh, says so.
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.host_check("squatter");
+    let err = rig.connect_in_process(|_| {}).expect_err("a squatter");
+    assert!(err.to_string().contains("did not pass"), "{err}");
+    assert!(!rig.host_checks().is_empty(), "the host was never asked");
+    only_readiness_reads(&rig);
+}
+
+#[test]
+fn f1_every_run_asks_the_host_before_each_group_of_signed_requests() {
+    let port = |rig: &Rig| rig.node.port.to_string();
+    // With an invitee: before the administrator proof, after the wait for
+    // readiness, and again after the invitee is known, just before the first
+    // signed invitation request.
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.connect_in_process(|o| o.invitee = Some(key(OTHER_SECRET_HEX).public()))
+        .expect("connects");
+    let checks = rig.host_checks();
+    assert_eq!(checks.len(), 3, "{checks:?}");
+    for line in &checks {
+        assert!(line.starts_with("check-node --admin-port "), "{line}");
+        assert!(
+            line.contains(&format!("--admin-port {} ", port(&rig))),
+            "{line}"
+        );
+        assert!(line.contains("--account stratum-node "), "{line}");
+        assert!(
+            line.contains(&format!("--expect-node {}", rig.node.did())),
+            "{line}"
+        );
+    }
+    // With no invitee nothing more is signed, so the host is not asked again.
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.connect_in_process(|o| o.invitee = None)
+        .expect("connects");
+    assert_eq!(rig.host_checks().len(), 2, "{:?}", rig.host_checks());
+}
+
+#[test]
+fn f1_an_older_host_with_no_check_command_is_refused_naming_the_remedy() {
+    let rig = Rig::new(FakeNode::start_bound());
+    fs::remove_file(rig.bin.join("stratum-deploy")).expect("test step");
+    let err = rig
+        .connect_in_process(|_| {})
+        .expect_err("no check command");
+    let text = err.to_string();
+    assert!(
+        text.contains("upgrade stratum-deploy on the host"),
+        "{text}"
+    );
+    only_readiness_reads(&rig);
+    // The same for a host tool that is there but does not know the command.
+    fs::write(
+        rig.bin.join("stratum-deploy"),
+        "#!/bin/sh\necho usage >&2\nexit 2\n",
+    )
+    .expect("test step");
+    let err = rig
+        .connect_in_process(|_| {})
+        .expect_err("unknown subcommand");
+    assert!(
+        err.to_string()
+            .contains("upgrade stratum-deploy on the host"),
+        "{err}"
+    );
+    only_readiness_reads(&rig);
+}
+
+#[test]
+fn f1_a_settled_file_without_the_account_is_an_older_host_and_is_refused_the_same_way() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let file = SettledFile {
+        version: EXCHANGE_VERSION,
+        node_did: rig.node.did(),
+        node_account: None,
+        written_at: None,
+    };
+    fs::write(rig.exchange.join(SETTLED_FILE), file.to_bytes()).expect("test step");
+    let err = rig.connect_in_process(|_| {}).expect_err("older host");
+    assert!(
+        err.to_string()
+            .contains("upgrade stratum-deploy on the host"),
+        "{err}"
+    );
+    assert_eq!(rig.host_checks(), Vec::<String>::new());
+    only_readiness_reads(&rig);
+}
+
+#[test]
+fn f1_a_reply_that_is_not_the_strict_line_is_a_refusal_never_a_pass() {
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.host_check("garbage");
+    let err = rig.connect_in_process(|_| {}).expect_err("garbage");
+    assert!(err.to_string().contains("did not give"), "{err}");
+    only_readiness_reads(&rig);
+}
+
+#[test]
+fn f1_an_account_name_in_settled_json_that_is_not_a_plain_name_is_refused_before_ssh_runs() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let file = SettledFile {
+        version: EXCHANGE_VERSION,
+        node_did: rig.node.did(),
+        node_account: Some("x; touch /tmp/owned".to_owned()),
+        written_at: None,
+    };
+    fs::write(rig.exchange.join(SETTLED_FILE), file.to_bytes()).expect("test step");
+    let err = rig.connect_in_process(|_| {}).expect_err("bad account");
+    assert!(err.to_string().contains("account"), "{err}");
+    assert_eq!(rig.host_checks(), Vec::<String>::new());
 }
 
 // ------------------------------------------- the restart after the claim (S2)
@@ -1213,9 +1401,10 @@ fn describe_processes(runtime: &Path) -> String {
     text
 }
 
-fn gone_after_signal(signal: rustix::process::Signal) {
-    let rig = Rig::new(FakeNode::start());
-    fs::write(rig.bin.join("ssh"), HANGING).expect("test step");
+/// Starts `stratum connect` against a stand-in `ssh` whose forward only
+/// hangs, and waits until the forward's socket exists.
+fn start_forward(rig: &Rig, script: &str) -> (std::process::Child, PathBuf, PathBuf) {
+    fs::write(rig.bin.join("ssh"), script).expect("test step");
     let runtime = rig.fx.path("runtime");
     fs::create_dir_all(&runtime).expect("test step");
     let port = rig.node.port.to_string();
@@ -1226,7 +1415,7 @@ fn gone_after_signal(signal: rustix::process::Signal) {
         std::env::var("PATH").unwrap_or_default()
     );
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_stratum"));
-    let mut child = command
+    let child = command
         .args([
             "connect",
             "--ssh",
@@ -1262,24 +1451,63 @@ fn gone_after_signal(signal: rustix::process::Signal) {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
+    (child, socket, runtime)
+}
+
+/// Waits until the socket directory and every process that mentions the socket
+/// are gone, and fails with what is left if they are not.
+fn assert_cleaned_up(runtime: &Path, needle: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while (!run_dirs(runtime).is_empty() || process_mentions(needle))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        run_dirs(runtime).is_empty(),
+        "the socket directory was left behind: {}",
+        describe_processes(runtime)
+    );
+    assert!(!process_mentions(needle), "ssh -N was left running");
+}
+
+fn gone_after_signal_with(signal: rustix::process::Signal, script: &str) {
+    let rig = Rig::new(FakeNode::start());
+    let (mut child, socket, runtime) = start_forward(&rig, script);
     let needle = socket.display().to_string();
     assert!(process_mentions(&needle), "the forward's ssh is running");
     let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).expect("test step"))
         .expect("test step");
     rustix::process::kill_process(pid, signal).expect("test step");
     let _ = child.wait();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while (!run_dirs(&runtime).is_empty() || process_mentions(&needle))
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(
-        run_dirs(&runtime).is_empty(),
-        "the socket directory was left behind: {}",
-        describe_processes(&runtime)
-    );
-    assert!(!process_mentions(&needle), "ssh -N was left running");
+    assert_cleaned_up(&runtime, &needle);
+}
+
+fn gone_after_signal(signal: rustix::process::Signal) {
+    gone_after_signal_with(signal, HANGING);
+}
+
+/// A forward whose ssh ignores SIGTERM, as a process started under a CI runner
+/// may: only the supervisor's KILL, a second after its TERM, ends it.
+fn deaf_to_term() -> String {
+    HANGING.replacen(
+        "import os, socket, sys, time",
+        "import os, signal, socket, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)",
+        1,
+    )
+}
+
+/// A forward that records the process group of ssh, of its supervisor and of
+/// the client that started them, one per line, in `pgids` beside the stand-in.
+fn recording_groups() -> String {
+    HANGING.replacen(
+        "if [ -n \"$tunnel\" ]; then\n",
+        "if [ -n \"$tunnel\" ]; then\n\
+         sup=$(ps -o ppid= -p $$ | tr -d ' ')\n\
+         cli=$(ps -o ppid= -p \"$sup\" | tr -d ' ')\n\
+         for p in $$ $sup $cli; do ps -o pgid= -p \"$p\" | tr -d ' '; done > \"$(dirname \"$0\")/pgids\"\n",
+        1,
+    )
 }
 
 #[test]
@@ -1295,6 +1523,124 @@ fn n5_sigkill_removes_the_socket_directory_and_ends_the_forward() {
 #[test]
 fn n5_sigint_removes_the_socket_directory_and_ends_the_forward() {
     gone_after_signal(rustix::process::Signal::INT);
+}
+
+#[test]
+fn f3_an_ssh_that_ignores_term_is_killed_a_second_later_and_nothing_is_left() {
+    // Whether the supervisor's `sh` is dash or bash depends on the machine; the
+    // escalation is the same. The test prints which `sh` is first on PATH.
+    let sh = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("sh"))
+                .find(|candidate| candidate.exists())
+        })
+        .and_then(|found| fs::canonicalize(found).ok());
+    println!("the supervisor's sh is {sh:?}");
+    for signal in [
+        rustix::process::Signal::KILL,
+        rustix::process::Signal::TERM,
+        rustix::process::Signal::INT,
+    ] {
+        gone_after_signal_with(signal, &deaf_to_term());
+    }
+}
+
+#[test]
+fn f3_a_forward_that_is_dropped_normally_is_cleaned_up_even_when_sigterm_is_ignored() {
+    // A CI runner starts its processes with SIGTERM ignored, and a shell cannot
+    // trap a signal that was ignored when it started. The supervisor `sh` here
+    // is such a shell, so the drop of the forward cannot rely on a TERM: it
+    // removes the directory first, and the supervisor, which polls for it,
+    // ends ssh and itself. The client ends with an error (nothing answers the
+    // port), so it is the `Drop` path that runs, not a signal to the client.
+    let rig = Rig::new(FakeNode::start());
+    // An ssh that stays up and closes every connection at once: the client gets
+    // an error, and the forward is still running when it is dropped.
+    fs::write(
+        rig.bin.join("ssh"),
+        HANGING.replacen(
+            "time.sleep(600)",
+            "while True:\n    srv.accept()[0].close()",
+            1,
+        ),
+    )
+    .expect("test step");
+    let shim = rig.bin.join("sh");
+    fs::write(&shim, "#!/bin/sh\ntrap '' TERM\nexec /bin/sh \"$@\"\n").expect("test step");
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("test step");
+    let runtime = rig.fx.path("runtime");
+    fs::create_dir_all(&runtime).expect("test step");
+    let node = rig.node.did().to_string();
+    let path = format!(
+        "{}:{}",
+        rig.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_stratum"));
+    let mut child = command
+        .args([
+            "connect",
+            "--ssh",
+            "alice@host.example",
+            "--expect-node",
+            &node,
+            "--admin-port",
+            "9",
+            "--exchange",
+            rig.exchange.to_str().expect("test step"),
+            "--yes",
+        ])
+        .env_clear()
+        .env("PATH", path)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("STRATUM_KEY_FILE", &rig.fx.key_file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("test step");
+    let started = std::time::Instant::now();
+    let status = child.wait().expect("test step");
+    assert!(!status.success(), "nothing answers port 9");
+    // The drop must not wait out its bound (six seconds) for a TERM the
+    // supervisor cannot receive: the missing directory ends the supervisor.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the client waited for the supervisor for {:?}",
+        started.elapsed()
+    );
+    assert_cleaned_up(&runtime, &runtime.display().to_string());
+}
+
+#[test]
+fn f2_the_forwards_ssh_stays_in_the_foreground_group_of_the_client_so_it_can_prompt() {
+    // A process in a background group is stopped by the terminal when it
+    // prompts (SIGTTIN, SIGTTOU), so a passphrase, a password or a host-key
+    // question could never be answered. ssh, its supervisor and the client must
+    // share one group.
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", "1"])
+        .output();
+    if !ps.is_ok_and(|o| o.status.success()) {
+        println!("skipped: no usable ps on this machine");
+        return;
+    }
+    let rig = Rig::new(FakeNode::start());
+    let (mut child, socket, runtime) = start_forward(&rig, &recording_groups());
+    let needle = socket.display().to_string();
+    let groups = fs::read_to_string(rig.bin.join("pgids")).expect("the stand-in wrote the groups");
+    let groups: Vec<&str> = groups.lines().collect();
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    assert!(
+        groups.iter().all(|g| *g == groups[0]),
+        "ssh, its supervisor and the client are not in one process group: {groups:?}"
+    );
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).expect("test step"))
+        .expect("test step");
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("test step");
+    let _ = child.wait();
+    assert_cleaned_up(&runtime, &needle);
 }
 
 // ---------------------------------------------------- exchange access (S6.5)

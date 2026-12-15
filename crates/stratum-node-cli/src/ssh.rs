@@ -9,9 +9,8 @@
 //! standard input, never in an argument list.
 
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -20,6 +19,10 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::OFlags;
 use rustix::process::geteuid;
+use stratum_node_config::exchange::{
+    parse_node_check_reply, MAX_NODE_CHECK_BYTES, NODE_CHECK_COMMAND,
+};
+use stratum_node_core::DidNostr;
 
 use crate::error::CliError;
 
@@ -78,6 +81,131 @@ impl Remote {
             Self::Local(local) => local.write_authorization(line),
         }
     }
+
+    /// Asks the host, now, over the authenticated channel of this run, whether
+    /// the node account alone owns the loopback admin port and the node there
+    /// reports `expect`: runs the host's own `stratum-deploy check-node` and
+    /// reads its reply from that command's output. A file left on disk is
+    /// never consulted.
+    ///
+    /// # Errors
+    /// A refusal for anything but a strict, matching reply, naming the remedy
+    /// when the host has no such command.
+    pub(crate) fn check_node(
+        &self,
+        port: u16,
+        account: &str,
+        expect: DidNostr,
+    ) -> Result<(), CliError> {
+        check_account(account)?;
+        let script = host_check_script(port, account, expect);
+        let (code, bytes) = match self {
+            Self::Ssh(ssh) => ssh.run(&script, b"", MAX_NODE_CHECK_BYTES)?,
+            Self::Local(_) => run_local(&script)?,
+        };
+        let destination = match self {
+            Self::Ssh(ssh) => ssh.destination.as_str(),
+            Self::Local(_) => "this host",
+        };
+        interpret_check(code, &bytes, expect, destination)
+    }
+}
+
+/// The remote exit status of the host's check when it ran and did not pass.
+const CHECK_REFUSED: i32 = 10;
+/// The remote exit status of the host's check when it could not be made.
+const CHECK_FAILED: i32 = 11;
+
+/// The one remote word that runs the host's check. `stratum-deploy` may be on
+/// the login's `PATH` or in one of the places an administrator installs it.
+/// The account and the DID are checked against narrow alphabets first, so the
+/// script holds no quote, no space and no shell metacharacter of theirs.
+fn host_check_script(port: u16, account: &str, expect: DidNostr) -> String {
+    format!(
+        "for p in stratum-deploy /usr/local/bin/stratum-deploy /usr/local/sbin/stratum-deploy \
+         /usr/bin/stratum-deploy /usr/sbin/stratum-deploy; do \
+         q=$(command -v \"$p\") && exec \"$q\" {NODE_CHECK_COMMAND} --admin-port {port} \
+         --account {account} --expect-node {expect}; done; exit 127"
+    )
+}
+
+/// The remedy for a host that has no `check-node`.
+pub(crate) fn old_host(destination: &str) -> CliError {
+    CliError::Refused(format!(
+        "the host {destination} cannot check who owns the node's port for this run: its \
+         stratum-deploy has no `{NODE_CHECK_COMMAND}` command, or is not installed where this \
+         login can run it. To fix this, upgrade stratum-deploy on the host (to the release that \
+         matches this stratum), run the host flow again, then run stratum connect again. Nothing signed was sent"
+    ))
+}
+
+/// Reads the host check's outcome: a pass only for exit 0 and the strict reply
+/// that names `expect`.
+fn interpret_check(
+    code: i32,
+    bytes: &[u8],
+    expect: DidNostr,
+    destination: &str,
+) -> Result<(), CliError> {
+    match code {
+        0 => match parse_node_check_reply(bytes) {
+            Some((did, uid)) if did == expect && uid != 0 => Ok(()),
+            Some(_) => Err(CliError::Refused(
+                "the host's check named another node, or the root account, as the owner of the \
+                 node's port. Nothing signed was sent"
+                    .to_owned(),
+            )),
+            None => Err(CliError::Refused(format!(
+                "the host {destination} did not give the strict one-line reply its check command \
+                 prints, so it is not taken as a pass (its stratum-deploy may be of another \
+                 version: upgrade it on the host). Nothing signed was sent"
+            ))),
+        },
+        255 => Err(CliError::Local(format!(
+            "ssh to {destination} failed (exit 255) while the node's port was being checked. \
+             Nothing signed was sent"
+        ))),
+        CHECK_REFUSED | CHECK_FAILED => Err(CliError::Refused(
+            "the host's check of the node's port did not pass (its message is shown above): \
+             something other than the node account may answer it, or the node is not answering. \
+             Nothing signed was sent. Run the host flow again, then stratum connect again"
+                .to_owned(),
+        )),
+        _ => Err(old_host(destination)),
+    }
+}
+
+/// Runs `script` on this machine, as `--local` has no ssh.
+fn run_local(script: &str) -> Result<(i32, Vec<u8>), CliError> {
+    run_bounded(
+        Path::new("sh"),
+        &["-c".to_owned(), script.to_owned()],
+        b"",
+        MAX_NODE_CHECK_BYTES,
+        "sh",
+        CliError::TimedOut("the host check did not finish within the time allowed".to_owned()),
+    )
+}
+
+/// A node daemon account name as the host flow records it: a plain account name.
+pub(crate) fn check_account(account: &str) -> Result<(), CliError> {
+    let mut chars = account.chars();
+    let ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && account.len() <= 32
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::Refused(
+            "settled.json names a node account that is not a plain account name. Nothing signed \
+             was sent"
+                .to_owned(),
+        ))
+    }
 }
 
 /// `ssh`, a destination and the remote exchange directory.
@@ -102,11 +230,20 @@ impl SshRemote {
     /// The `ssh` argument list for `script`: bounded connection and keepalive
     /// times, no terminal, the destination after `--` so it cannot be taken
     /// for an option.
-    pub(crate) fn arguments(&self, script: &str) -> Vec<String> {
+    ///
+    /// # Errors
+    /// [`CliError::Local`] if `script` holds a single quote or a backslash.
+    pub(crate) fn arguments(&self, script: &str) -> Result<Vec<String>, CliError> {
         // The login's own shell may not be POSIX (fish, csh): the one word the
         // remote shell sees is `sh -c '<script>'`, and a script holds no single
-        // quote and no backslash, so every shell reads it the same way.
-        debug_assert!(!script.contains(['\'', '\\']), "{script}");
+        // quote and no backslash, so every shell reads it the same way. This is
+        // checked in every build, not asserted.
+        if script.contains(['\'', '\\']) {
+            return Err(CliError::Local(
+                "internal error: a remote script held a quote or a backslash; nothing was run"
+                    .to_owned(),
+            ));
+        }
         // The user's own ssh configuration may forward an agent or X11, or
         // forward ports, for this host: a host that is not trusted gets none of
         // that from these short commands.
@@ -124,88 +261,37 @@ impl SshRemote {
             "ForwardX11=no",
             "-o",
             "ClearAllForwardings=yes",
+            // A user's `ControlMaster auto` with `ControlPersist` would leave a
+            // connection to the host running after this command has ended.
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ControlMaster=no",
             "--",
         ]
         .map(str::to_owned)
         .into();
         args.push(self.destination.clone());
         args.push(format!("sh -c '{script}'"));
-        args
+        Ok(args)
     }
 
     /// Runs `script` remotely with `stdin`, reading at most `max_out + 1`
     /// bytes of its output and waiting at most [`COMMAND_LIMIT`].
     fn run(&self, script: &str, stdin: &[u8], max_out: usize) -> Result<(i32, Vec<u8>), CliError> {
-        let mut child = Command::new(&self.program)
-            .args(self.arguments(script))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                CliError::Local(format!(
-                    "could not start `{}`: {}; stratum connect needs the system ssh",
-                    self.program.display(),
-                    err.kind()
-                ))
-            })?;
-        let echo = child.stderr.take().map(echo_stderr);
-        let mut input = child.stdin.take();
-        let data = stdin.to_vec();
-        let writer = thread::spawn(move || {
-            if let Some(input) = input.as_mut() {
-                let _ = input.write_all(&data);
-            }
-            drop(input);
-        });
-        let limit = u64::try_from(max_out).unwrap_or(u64::MAX).saturating_add(1);
-        let mut output = child.stdout.take();
-        let (sender, receiver) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(output) = output.as_mut() {
-                let _ = output.take(limit).read_to_end(&mut bytes);
-            }
-            let _ = sender.send(bytes.len() > max_out);
-            bytes
-        });
-        let started = Instant::now();
-        let mut over = false;
-        let code = loop {
-            if let Ok(exceeded) = receiver.try_recv() {
-                // The output ended or passed its bound; a command that is
-                // over the bound is stopped, any other is awaited to its end.
-                if exceeded {
-                    over = true;
-                    let _ = child.kill();
-                }
-            }
-            if let Some(status) = child.try_wait().ok().flatten() {
-                break if over { None } else { status.code() };
-            }
-            if started.elapsed() >= COMMAND_LIMIT {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = writer.join();
-                let _ = reader.join();
-                if let Some(echo) = echo {
-                    let _ = echo.join();
-                }
-                return Err(CliError::TimedOut(format!(
-                    "ssh did not finish within {} seconds; check that `ssh {}` works from this \
-                     machine and that the login can read the exchange directory",
-                    COMMAND_LIMIT.as_secs(),
-                    self.destination
-                )));
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        let _ = writer.join();
-        if let Some(echo) = echo {
-            let _ = echo.join();
-        }
-        let bytes = reader.join().unwrap_or_default();
-        Ok((code.unwrap_or(-1), bytes))
+        run_bounded(
+            &self.program,
+            &self.arguments(script)?,
+            stdin,
+            max_out,
+            "ssh",
+            CliError::TimedOut(format!(
+                "ssh did not finish within {} seconds; check that `ssh {}` works from this \
+                 machine and that the login can read the exchange directory",
+                COMMAND_LIMIT.as_secs(),
+                self.destination
+            )),
+        )
     }
 
     fn unreachable(&self) -> CliError {
@@ -551,11 +637,13 @@ mod tests {
             "/run/stratum-deploy/forum",
         )
         .expect("valid");
-        let args = remote.arguments("date -u +%s");
+        let args = remote.arguments("date -u +%s").expect("plain");
         for option in [
             "ForwardAgent=no",
             "ForwardX11=no",
             "ClearAllForwardings=yes",
+            "ControlPath=none",
+            "ControlMaster=no",
         ] {
             assert!(args.iter().any(|a| a == option), "{option} in {args:?}");
         }
@@ -598,9 +686,111 @@ mod tests {
     #[test]
     fn scripts_have_no_single_quote_or_backslash_and_quote_the_paths() {
         let remote = SshRemote::new("ssh".into(), "h", "/run/stratum-deploy/forum").expect("valid");
-        // `arguments` asserts this itself in a debug build; the scripts built by
-        // read and write are checked here by running them through it.
-        let _ = remote.arguments("d=\"/run/stratum-deploy/forum\"; echo \"$d\"");
+        // `arguments` refuses a quote or a backslash in every build.
+        assert!(remote
+            .arguments("d=\"/run/stratum-deploy/forum\"; echo \"$d\"")
+            .is_ok());
+        assert!(remote.arguments("echo 'x'").is_err());
+        assert!(remote.arguments("echo \\x").is_err());
+    }
+}
+
+/// Runs `program` with `args` and `stdin`, reads at most `max_out + 1` bytes of
+/// its output and waits at most [`COMMAND_LIMIT`]; `timed_out` is the error for
+/// a command that does not finish. Standard error is shown, sanitised.
+fn run_bounded(
+    program: &Path,
+    args: &[String],
+    stdin: &[u8],
+    max_out: usize,
+    what: &str,
+    timed_out: CliError,
+) -> Result<(i32, Vec<u8>), CliError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            CliError::Local(format!(
+                "could not start `{}`: {}; stratum connect needs the system {what}",
+                program.display(),
+                err.kind()
+            ))
+        })?;
+    let echo = child.stderr.take().map(echo_stderr);
+    let mut input = child.stdin.take();
+    let data = stdin.to_vec();
+    let writer = thread::spawn(move || {
+        if let Some(input) = input.as_mut() {
+            let _ = input.write_all(&data);
+        }
+        drop(input);
+    });
+    let limit = u64::try_from(max_out).unwrap_or(u64::MAX).saturating_add(1);
+    let mut output = child.stdout.take();
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(output) = output.as_mut() {
+            let _ = output.take(limit).read_to_end(&mut bytes);
+        }
+        let _ = sender.send(bytes.len() > max_out);
+        bytes
+    });
+    let started = Instant::now();
+    let mut over = false;
+    let code = loop {
+        if let Ok(exceeded) = receiver.try_recv() {
+            // The output ended or passed its bound; a command that is
+            // over the bound is stopped, any other is awaited to its end.
+            if exceeded {
+                over = true;
+                let _ = child.kill();
+            }
+        }
+        if let Some(status) = child.try_wait().ok().flatten() {
+            break if over { None } else { status.code() };
+        }
+        if started.elapsed() >= COMMAND_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            let _ = reader.join();
+            if let Some(echo) = echo {
+                echo.finish(ECHO_JOIN);
+            }
+            return Err(timed_out);
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let _ = writer.join();
+    if let Some(echo) = echo {
+        echo.finish(ECHO_JOIN);
+    }
+    let bytes = reader.join().unwrap_or_default();
+    Ok((code.unwrap_or(-1), bytes))
+}
+
+/// How long to wait for the thread that shows standard error to finish once
+/// its child is gone. A process that inherited the pipe can hold it open; the
+/// thread is then left to end by itself.
+const ECHO_JOIN: Duration = Duration::from_secs(2);
+
+/// The thread that shows a child's standard error, and a signal that it ended.
+#[derive(Debug)]
+struct Echo {
+    handle: thread::JoinHandle<()>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Echo {
+    /// Waits at most `within` for the thread to end, and joins it if it did.
+    fn finish(self, within: Duration) {
+        if self.done.recv_timeout(within).is_ok() || self.handle.is_finished() {
+            let _ = self.handle.join();
+        }
     }
 }
 
@@ -612,8 +802,9 @@ const STDERR_LIMIT: u64 = 64 * 1024;
 /// as an escape. The host chooses these bytes, and they would otherwise reach
 /// the operator's terminal ahead of the signing screen. A bounded amount is
 /// shown; the rest is read and dropped so that the child never blocks on it.
-fn echo_stderr(stderr: std::process::ChildStderr) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+fn echo_stderr(stderr: std::process::ChildStderr) -> Echo {
+    let (sender, done) = mpsc::channel();
+    let handle = thread::spawn(move || {
         use std::io::BufRead as _;
         let mut shown = std::io::BufReader::new(stderr.take(STDERR_LIMIT));
         let mut line = Vec::new();
@@ -627,22 +818,50 @@ fn echo_stderr(stderr: std::process::ChildStderr) -> thread::JoinHandle<()> {
         }
         let mut rest = shown.into_inner().into_inner();
         let _ = std::io::copy(&mut rest, &mut std::io::sink());
-    })
+        let _ = sender.send(());
+    });
+    Echo { handle, done }
 }
 
 /// The supervisor of the forward: `sh -c SUPERVISOR sh <parent> <socket> <dir>
-/// <ssh program> <ssh arguments>...`. It stops ssh and cleans up when the parent
-/// has gone or ssh has ended, and exits with ssh's status. The stop is a TERM and,
-/// a second later, a KILL: a process may have inherited an ignored SIGTERM from
-/// whatever started this one (a CI runner does).
+/// <ssh program> <ssh arguments>...`.
+///
+/// It runs ssh in the same process group as this client, so that ssh can ask
+/// for a passphrase, a password or a host-key decision on the terminal, which
+/// a background group may not do. It stops ssh and cleans up when the parent
+/// has gone, when the socket directory has been removed, when it is sent TERM
+/// (what [`Tunnel`]'s drop does), or when ssh has ended, and exits with ssh's
+/// status. The stop is a TERM and, a second later, a KILL: a process may have
+/// inherited an ignored SIGTERM from whatever started this one (a CI runner
+/// does).
+///
+/// Three things keep the clean-up alive when the client is gone: `PIPE`, `HUP`
+/// and `INT` are ignored (a Ctrl-C reaches this group too, and the supervisor
+/// must outlive it to remove the socket); its own standard error goes to
+/// `/dev/null` once ssh holds the pipe (a write to a pipe nobody reads would
+/// otherwise end it before the clean-up, and Rust starts children with `SIGPIPE`
+/// at its default); and it waits on `wait`, which a trapped TERM interrupts, not
+/// on a foreground `sleep`.
 const SUPERVISOR: &str = r#"parent=$1; sock=$2; dir=$3; shift 3
-"$@" &
+trap '' PIPE HUP INT
+stop=
+trap 'stop=1' TERM
+exec 3>&2
+exec 2>/dev/null
+"$@" 2>&3 3>&- &
 p=$!
-while kill -0 "$parent" 2>/dev/null && kill -0 "$p" 2>/dev/null; do sleep 1; done
+exec 3>&-
+s=
+while [ -z "$stop" ] && [ -d "$dir" ] && kill -0 "$parent" 2>/dev/null && kill -0 "$p" 2>/dev/null; do
+  sleep 1 &
+  s=$!
+  wait "$s"
+done
+[ -n "$s" ] && kill "$s" 2>/dev/null
 if kill -0 "$p" 2>/dev/null; then
   kill "$p" 2>/dev/null
   sleep 1
-  kill -9 "$p" 2>/dev/null
+  if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null; fi
 fi
 wait "$p"
 code=$?
@@ -697,8 +916,12 @@ pub(crate) fn tunnel_arguments(
     args
 }
 
-/// How long to wait for the forward's socket to appear.
+/// How long to wait for the forward's socket to appear when nobody can answer a
+/// prompt.
 const FORWARD_WAIT: Duration = Duration::from_secs(25);
+/// The same at a terminal: ssh may be asking for a passphrase, a password or a
+/// host-key decision, and the forward is not dropped in the middle of an answer.
+const FORWARD_WAIT_PROMPTING: Duration = Duration::from_secs(180);
 
 /// An `ssh -L` forward from a Unix socket in a private directory on this
 /// machine to the node's loopback admin port on the host.
@@ -711,7 +934,7 @@ const FORWARD_WAIT: Duration = Duration::from_secs(25);
 pub(crate) struct Tunnel {
     child: std::process::Child,
     reaped: bool,
-    stderr_thread: Option<thread::JoinHandle<()>>,
+    stderr_thread: Option<Echo>,
     dir: PathBuf,
     socket: PathBuf,
 }
@@ -727,10 +950,11 @@ impl Tunnel {
         let dir = private_run_directory()?;
         let socket = dir.join("admin.sock");
         let args = tunnel_arguments(program, &socket, destination, admin_port);
-        // A small supervisor, in a process group of its own, runs ssh and ends
-        // it, and removes the socket and its directory, as soon as this process
-        // is gone for any reason: Ctrl-C, SIGTERM or SIGKILL included, none of
-        // which this process can catch without unsafe code.
+        // A small supervisor runs ssh and ends it, and removes the socket and
+        // its directory, as soon as this process is gone for any reason:
+        // Ctrl-C, SIGTERM or SIGKILL included, none of which this process can
+        // catch without unsafe code. It stays in this process's group, the
+        // terminal's foreground group, so that ssh can prompt.
         let spawned = Command::new("sh")
             .arg("-c")
             .arg(SUPERVISOR)
@@ -739,7 +963,6 @@ impl Tunnel {
             .arg(&socket)
             .arg(&dir)
             .args(args)
-            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -763,6 +986,11 @@ impl Tunnel {
             socket,
         };
         let started = Instant::now();
+        let wait = if std::io::stdin().is_terminal() {
+            FORWARD_WAIT_PROMPTING
+        } else {
+            FORWARD_WAIT
+        };
         loop {
             if let Some(status) = tunnel.child.try_wait().ok().flatten() {
                 tunnel.reaped = true;
@@ -782,10 +1010,10 @@ impl Tunnel {
             if ours {
                 return Ok(tunnel);
             }
-            if started.elapsed() >= FORWARD_WAIT {
+            if started.elapsed() >= wait {
                 return Err(CliError::TimedOut(format!(
                     "the ssh forward to {destination} did not come up within {} seconds",
-                    FORWARD_WAIT.as_secs()
+                    wait.as_secs()
                 )));
             }
             thread::sleep(Duration::from_millis(50));
@@ -800,25 +1028,51 @@ impl Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        if !self.reaped {
-            // The supervisor and ssh share a process group.
-            if let Some(pid) = i32::try_from(self.child.id())
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.reaped = true;
-        }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
+        // The socket and its directory go first. The supervisor polls for its
+        // directory, so this ends it whatever signals it was started with: a
+        // CI runner starts processes with SIGTERM ignored, and a shell cannot
+        // trap a signal that was ignored when it started. Nothing that waits
+        // can then leave them behind, either.
         let _ = fs::remove_file(&self.socket);
         let _ = fs::remove_dir(&self.dir);
+        if !self.reaped {
+            self.stop_supervisor();
+            self.reaped = true;
+        }
+        if let Some(echo) = self.stderr_thread.take() {
+            echo.finish(ECHO_JOIN);
+        }
     }
 }
+
+impl Tunnel {
+    /// Hints TERM to the supervisor (it then sends ssh TERM and, a second
+    /// later, KILL) and waits for it a bounded time; the supervisor also ends by
+    /// itself, within a second, now that its directory is gone. Only a
+    /// supervisor that has not ended in that time is killed outright. That is
+    /// the one path that can leave an ssh running, because the clean-up that
+    /// would have ended it is the supervisor's own.
+    fn stop_supervisor(&mut self) {
+        let pid = i32::try_from(self.child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw);
+        if let Some(pid) = pid {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let started = Instant::now();
+        while started.elapsed() < SUPERVISOR_STOP_WAIT {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How long [`Tunnel`]'s drop waits for the supervisor to stop ssh and clean up.
+const SUPERVISOR_STOP_WAIT: Duration = Duration::from_secs(6);
 
 /// Makes a fresh directory for the forward's socket: mode 0700, owned by this
 /// user, with a random name, under `$XDG_RUNTIME_DIR` when that is set to an

@@ -290,6 +290,12 @@ fn run_stage(
     inst: &Instance,
     rec: &mut Record,
 ) -> Result<(), DeployError> {
+    // A `settled.json` left by an earlier run is not evidence about this one:
+    // the first stage of a run takes it away, and only the end of the run
+    // writes a new one.
+    if stage == ClaimStage::NodeUp && !opts.dry_run {
+        forget_settled(copts, inst, rec)?;
+    }
     run_stage_inner(stage, facts, exec, node, ui, store, opts, copts, inst, rec)?;
     // The node has been claimed and restarted (or needed no restart): say so to
     // the operator's machine, which waits for this before it sends a signed
@@ -313,6 +319,17 @@ fn run_stage(
     Ok(())
 }
 
+/// Removes the [`SETTLED_FILE`] of an earlier run, if the exchange directory
+/// this flow made is still there.
+fn forget_settled(copts: &ClaimOptions, inst: &Instance, rec: &Record) -> Result<(), DeployError> {
+    if let Some(identity) = rec.input("exchange_dir") {
+        if let Some(dir) = copts.exchange.adopt(&inst.name, identity)? {
+            dir.remove(SETTLED_FILE)?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes [`SETTLED_FILE`], only after the port's owner and the node's DID
 /// have been checked now.
 fn write_settled(c: &mut ClaimEnv<'_, '_>) -> Result<(), DeployError> {
@@ -331,6 +348,8 @@ fn write_settled(c: &mut ClaimEnv<'_, '_>) -> Result<(), DeployError> {
     let file = SettledFile {
         version: EXCHANGE_VERSION,
         node_did: pinned,
+        node_account: Some(c.env.inst.node_user.clone()),
+        written_at: Some(UnixTime::from_secs(c.env.facts.now_unix())),
     };
     dir.write(SETTLED_FILE, &file.to_bytes())?;
     c.env.ui.line(&format!(
@@ -584,11 +603,19 @@ fn another_node(c: &ClaimEnv<'_, '_>, recorded: DidNostr, found: DidNostr) -> De
 /// root-owned proxy is one of them. Nothing is sent, and the token is not
 /// read, when this fails.
 fn check_listener_owner(c: &ClaimEnv<'_, '_>) -> Result<(), DeployError> {
-    let port = c.env.inst.node_port;
-    let user = &c.env.inst.node_user;
-    let expected = c
-        .env
-        .facts
+    listener_owner(c.env.facts, &c.env.inst.node_user, c.env.inst.node_port).map(|_| ())
+}
+
+/// The check behind [`check_listener_owner`], with the account and port given:
+/// it is also what `stratum-deploy check-node` runs for the operator's machine.
+/// Returns the node account's user ID.
+///
+/// # Errors
+/// A refusal when the account is not an unprivileged one or a socket of another
+/// user answers the port; a failure when the table cannot be read or nothing
+/// listens.
+pub(crate) fn listener_owner(facts: &dyn Facts, user: &str, port: u16) -> Result<u32, DeployError> {
+    let expected = facts
         .account(user)
         .map(|a| a.uid)
         .filter(|uid| *uid != 0)
@@ -597,14 +624,14 @@ fn check_listener_owner(c: &ClaimEnv<'_, '_>) -> Result<(), DeployError> {
                 "the node daemon account {user} is not an unprivileged account on this host, so the owner of the node's port cannot be checked. Nothing was sent"
             ))
         })?;
-    match c.env.facts.loopback_listener_uids(port) {
+    match facts.loopback_listener_uids(port) {
         None => Err(DeployError::failed(
             "the kernel's table of listening sockets could not be read, so the owner of the node's port cannot be checked. Nothing was sent",
         )),
         Some(uids) if uids.is_empty() => Err(DeployError::failed(format!(
             "nothing is listening on 127.0.0.1:{port}, so the node is not answering there. Nothing was sent"
         ))),
-        Some(uids) if uids.iter().all(|uid| *uid == expected) => Ok(()),
+        Some(uids) if uids.iter().all(|uid| *uid == expected) => Ok(expected),
         Some(uids) => {
             let mut owners = uids;
             owners.sort_unstable();
