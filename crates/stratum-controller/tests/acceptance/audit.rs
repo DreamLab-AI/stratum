@@ -364,13 +364,28 @@ fn tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets()
         "planted-reason",
     ];
     let conn = rusqlite::Connection::open(volume.state.join("stratum.db")).expect("sqlite");
-    conn.execute_batch(&format!(
-        "UPDATE audit SET record = CAST(json_set(CAST(record AS TEXT), \
+    let changed = conn
+        .execute(
+            &format!(
+                "UPDATE audit SET record = CAST(json_set(CAST(record AS TEXT), \
          '$.detail.secret', '{}', '$.detail.token', '{}', '$.detail.reason', '{}', \
          '$.detail.outcome', '{}') AS BLOB) WHERE seq >= 1",
-        planted[0], planted[1], planted[2], planted[0]
-    ))
-    .expect("plant");
+                planted[0], planted[1], planted[2], planted[0]
+            ),
+            [],
+        )
+        .expect("plant");
+    let after_genesis: i64 = conn
+        .query_row("SELECT COUNT(*) FROM audit WHERE seq >= 1", [], |row| {
+            row.get(0)
+        })
+        .expect("count");
+    assert!(changed >= 2, "the edit reached the records: {changed}");
+    assert_eq!(
+        i64::try_from(changed).expect("count"),
+        after_genesis,
+        "every record after genesis was planted"
+    );
     drop(conn);
     let ok = server.send(&server.signed_get(&admin(), "/api/v1/audit/records"));
     assert_eq!(

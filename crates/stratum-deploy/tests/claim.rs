@@ -1440,7 +1440,7 @@ mod claim_tests {
     }
 
     #[test]
-    fn f1_check_node_refuses_a_squatter_another_did_root_and_a_bad_account_name() {
+    fn f1_check_node_refuses_a_squatter_another_did_and_a_bad_account_name() {
         let rig = rig();
         rig.host.with(|w| w.node_started = true);
         assert!(check_with(&rig, "stratum-node", rig.node.did()).is_ok());

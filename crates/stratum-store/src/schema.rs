@@ -574,7 +574,10 @@ ALTER TABLE installation_egress ADD COLUMN actuates INTEGER NOT NULL DEFAULT 0 C
 /// step does not reset `schedule_cursor` below it. It is raised at consent,
 /// at every schedule change (set, pause, resume), at a member's resume and
 /// at the owner's resume after a restore, and protects only occurrences
-/// that actually ran or were passed over by one of those events.
+/// that were passed over by one of those events. An occurrence that ran is
+/// protected by its job, never by the floor. `schedule_hold_noted` holds the
+/// end of the hold that was last recorded, so one hold episode writes one
+/// audit record, across a restart too.
 const MIGRATION_V11: &str = "
 ALTER TABLE installation ADD COLUMN schedule_floor INTEGER;
 ALTER TABLE installation ADD COLUMN schedule_hold_noted INTEGER;

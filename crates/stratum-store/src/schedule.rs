@@ -366,6 +366,12 @@ fn set_cursor(tx: &Connection, id: &str, cursor: UnixTime) -> Result<(), Databas
 /// Sets an `active` installation's cursor and monotonically raises its
 /// `schedule_floor` (used on explicit boundary transitions such as member
 /// resume, so a backward clock step never re-opens suspended occurrences).
+///
+/// The floor only ever rises here: a floor already far ahead of `cursor`
+/// (set while the clock was stepped forward) is kept, not replaced, so a
+/// later backward step holds the schedule again instead of resetting it.
+/// Only an owner's schedule change replaces a far floor. The hold note is
+/// cleared, so the next hold is a new episode with its own record.
 fn set_cursor_and_floor(tx: &Connection, id: &str, cursor: UnixTime) -> Result<(), DatabaseError> {
     let ts = time_to_sql(cursor)?;
     tx.execute(

@@ -908,6 +908,11 @@ fn echo_stderr(stderr: std::process::ChildStderr, sink: StderrSink) -> Echo {
 /// inherited an ignored SIGTERM from whatever started this one (a CI runner
 /// does).
 ///
+/// The ignored `PIPE`, `HUP` and `INT` are inherited by ssh (an ignored signal
+/// stays ignored across `exec`), so a Ctrl-C does not stop ssh directly: it
+/// stops when the supervisor ends it, a second or two after the client has
+/// gone.
+///
 /// Three things keep the clean-up alive when the client is gone: `PIPE`, `HUP`
 /// and `INT` are ignored (a Ctrl-C reaches this group too, and the supervisor
 /// must outlive it to remove the socket); its own standard error goes to

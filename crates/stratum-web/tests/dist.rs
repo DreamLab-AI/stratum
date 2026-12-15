@@ -114,7 +114,20 @@ fn the_ci_job_installs_the_tool_versions_the_build_pins() {
     }
 }
 
-/// Issue #70: `crates/stratum-web/src` must not use raw HTML/script injection
+/// Every `.rs` file under `dir`, in subdirectories too, so a module added
+/// as `src/ui/` is scanned as well.
+fn rust_sources(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read a source directory") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            rust_sources(&path, found);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            found.push(path);
+        }
+    }
+}
+
+/// Issue #70: `crates/stratum-web/src` (and every directory below it) must not use raw HTML/script injection
 /// sinks (`innerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or
 /// inline `style` / `on*` event-handler attributes) outside comments.
 #[test]
@@ -131,11 +144,10 @@ fn web_sources_contain_no_forbidden_dom_sinks() {
         "set_attribute(\"style\"",
         "set_attribute(\"on",
     ];
-    for entry in fs::read_dir(&src_dir).expect("read stratum-web/src") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
+    let mut files = Vec::new();
+    rust_sources(&src_dir, &mut files);
+    assert!(!files.is_empty(), "the scan found no source files");
+    for path in files {
         let content = text(&path);
         for (idx, raw_line) in content.lines().enumerate() {
             let trimmed = raw_line.trim_start();

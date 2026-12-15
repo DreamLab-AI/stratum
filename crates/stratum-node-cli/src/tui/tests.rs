@@ -1112,11 +1112,6 @@ fn tu13_no_debug_log_is_opened_without_the_option_and_one_is_with_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let none = open_debug_log(&TuiOptions::default()).expect("no option");
     assert!(none.is_none(), "no log without --debug-log");
-    assert_eq!(
-        fs::read_dir(dir.path()).expect("dir").count(),
-        0,
-        "and nothing is written"
-    );
     let path = dir.path().join("tui.log");
     let options = TuiOptions {
         debug_log: Some(path.clone()),
@@ -1589,6 +1584,66 @@ fn sa_each_signed_request_of_the_audit_screen_is_preceded_by_its_own_did_check()
         "the swap between the two signed reads is caught: {outcome:?}"
     );
     assert_eq!(signed, 1, "only the checkpoint was signed, not the tail");
+}
+
+/// The Audit screen's second tail request (made when the first page has
+/// more) is preceded by its own DID check: the node answers as the pinned
+/// node until it has served the first tail, then as another. Deleting the
+/// `read_pinned` before the second tail makes this fail (a third signed
+/// request is sent and the outcome is not a mismatch).
+#[test]
+fn sa2_the_second_tail_request_of_the_audit_screen_is_preceded_by_its_own_did_check() {
+    let (first, second) = (did(1), did(2));
+    let swapped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&swapped);
+    let node = StandIn::start(
+        0,
+        Box::new(move |target| {
+            let tail_hash = "cd".repeat(32);
+            let body = if target == "/readyz" {
+                let who = if flag.load(Ordering::SeqCst) {
+                    second
+                } else {
+                    first
+                };
+                readyz_body(who, Health::SignerUpPodUp)
+            } else if target.starts_with("/api/v1/audit/checkpoint") {
+                json!({"sequence": 9, "tail_hash": tail_hash,
+                       "checkpoint": format!("9:{tail_hash}"), "node_did": first.to_string()})
+                .to_string()
+            } else if target.starts_with("/api/v1/audit/records") {
+                flag.store(true, Ordering::SeqCst);
+                json!({"node_did": first.to_string(), "latest_sequence": 9, "has_more": true,
+                       "records": [{"sequence": 9, "time": 5, "kind": "k",
+                                    "actor": "a", "subject": "s"}]})
+                .to_string()
+            } else {
+                return Some((404, "{}".to_owned()));
+            };
+            Some((200, body))
+        }),
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let job = FetchJob {
+        session: session_for(&node, Some(operator_key(dir.path()))),
+        screen: Screen::Audit,
+        pinned: first,
+        audit_cursor: None,
+    };
+    let outcome = worker::fetch(&job);
+    let signed = node
+        .requests()
+        .iter()
+        .filter(|r| r.authorization.is_some())
+        .count();
+    assert!(
+        matches!(outcome, Outcome::Mismatch { observed, .. } if observed == second),
+        "the swap before the second tail is caught: {outcome:?}"
+    );
+    assert_eq!(
+        signed, 2,
+        "the checkpoint and the first tail, not the second"
+    );
 }
 
 /// A stand-in `ssh` that records its arguments and then fails.

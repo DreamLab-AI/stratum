@@ -305,6 +305,11 @@ pub(crate) const RATE_LIMIT_RETRIES: u32 = 5;
 /// started (503 `busy` with `Retry-After` from the session routes): a request
 /// dated a minute ahead and a client clock a minute slow, with room to spare.
 /// The node's own wait is at most about two minutes.
+///
+/// This equals the controller's `CEILING_FAR_AHEAD_SECS` on purpose (the two
+/// crates cannot share the constant): a `Retry-After` above it is the
+/// controller's far-ahead ceiling, which is not waited for. Change one and
+/// change the other.
 const NODE_START_BUDGET: Duration = Duration::from_secs(180);
 
 /// The longest wait honoured from a `Retry-After`.

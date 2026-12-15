@@ -247,7 +247,12 @@ mod tests {
         header.extend_from_slice(&oversized.to_be_bytes());
         header.extend_from_slice(&[0u8; 4]);
         client_io.write_all(&header).await.expect("write");
-        let err = server.recv().await.expect_err("oversized frame refused");
+        // Bounded: were the limit removed, `recv` would wait for 64 MiB that
+        // never comes, and the test would hang instead of failing.
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), server.recv())
+            .await
+            .expect("the oversized frame is refused at its header, not waited for");
+        let err = answer.expect_err("oversized frame refused");
         assert!(matches!(err, WsIoError::Frame(_)), "{err:?}");
     }
 }
