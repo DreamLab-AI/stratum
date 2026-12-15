@@ -274,11 +274,15 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 **What you must do.**
 
-1. **Check the Compose version first**, as the node account: `docker compose version`. `compose.federation.yml` and `compose.pods-only.yml` now use the `!override` tag, which needs **Docker Compose 2.24.4 or later**. On an older Compose the result is undefined, so do not upgrade there.
+1. **Check the Compose version first**, as the node account: `docker compose version`. `compose.federation.yml` now uses the `!override` tag for the node's networks (`compose.pods-only.yml` already used it for other keys), which needs **Docker Compose 2.24.4 or later**. On an older Compose the result is undefined, so do not upgrade there when you use the federation overlay.
 2. **Find every local override that sets the node `command`** and copy-and-edit it as described under "To upgrade" below. This is the one step that can leave a node with the old, wide listener, and it is why the section below keeps its own order.
 3. Rebuild the images at the new tag (every image is tagged with the version, so the Compose files name `0.1.0-alpha.27`). `cargo install stratum-node-cli --version 0.1.0-alpha.27 --locked` for the client, which is unchanged apart from the version.
 4. **On a node that federates, rebuild and reinstall `stratum-relay` from the tag and restart `stratum-relay.service`**, although its source has not changed. `stratum-host.sh check` compares the relay binary's version with `deploy/host/RELEASE_VERSION` and fails on any difference, so a relay left at alpha.26 reports a failed item.
 5. Nothing in your settings, manifests or consents needs changing. In the instance file, `STRATUM_ALLOW_ADMIN_LISTEN` is new and is to be left unset (see below).
+
+**Library changes.** None to any public item. `stratum-node-core`, `stratum-node-config` and `stratum-node-cli` have no source change since alpha.26 and are republished at alpha.27 anyway, because `stratum-node-cli` depends on both at the exact workspace version. `stratum-hub` depends on no sibling crate and stays on crates.io at `0.1.0-alpha.23`. The controller (`stratum-controller`) and `stratum-deploy` are never published.
+
+**Still open.** [Issue #117](https://github.com/DreamLab-AI/stratum/issues/117) (a restored node's signer has no backup recipients) and [issue #118](https://github.com/DreamLab-AI/stratum/issues/118) (a resumed schedule does not make up missed runs, a refused replay leaves no trace, and `start` removes a stale staging directory) are still open at alpha.27.
 
 ### The administrator listener binds one network (issue 123)
 
