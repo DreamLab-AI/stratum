@@ -27,6 +27,7 @@ bech32.workspace = true
 # stratum-node-core does; no signature is made or checked here.
 k256.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 similar.workspace = true
 # The origin rule shared with the gate (`check_https_origin`,
@@ -37,7 +38,6 @@ toml_edit.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

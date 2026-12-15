@@ -33,6 +33,11 @@
 //!   [`PUBLIC_HASH_VERSION`]. Changing a secret reference leaves the hash
 //!   unchanged; changing anything else changes it.
 //!
+//! - **Claim exchange.** [`exchange`] holds the versioned files the host and
+//!   the operator's machine pass to each other in a split claim, and the one
+//!   derivation both repeat ([`exchange::initial_config_sha256`]). It adds no
+//!   signature or token format and reads no file.
+//!
 //! The crate is pure: it performs no filesystem, network, clock or
 //! environment access and never resolves a secret reference. Text longer
 //! than [`MAX_DOCUMENT_BYTES`] (256 KiB) is refused before it is parsed. A
@@ -75,6 +80,7 @@ mod config;
 mod document;
 mod edit;
 mod error;
+pub mod exchange;
 mod public;
 mod recipient;
 mod rules;

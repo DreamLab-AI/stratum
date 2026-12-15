@@ -7,6 +7,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use zeroize::Zeroizing;
+
 /// The search path every command runs with, as `stratum-host.sh` sets its own.
 pub const DEFAULT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -122,6 +124,25 @@ impl Outcome {
     }
 }
 
+/// What a command that writes a secret to its standard output left behind.
+///
+/// Unlike [`Outcome`], it keeps the bytes in memory that is overwritten on
+/// drop, has no `Debug` that prints them, and keeps no standard error.
+pub struct SecretOutcome {
+    /// The exit status; `-1` when a signal ended the process.
+    pub code: i32,
+    /// Standard output, overwritten when dropped.
+    pub stdout: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SecretOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretOutcome")
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Runs commands. A failure to start is an `Err`; a command that ran and
 /// failed is an [`Outcome`] with a non-zero code.
 pub trait Executor {
@@ -130,6 +151,22 @@ pub trait Executor {
     /// # Errors
     /// When the command could not be started, or was refused.
     fn run(&mut self, cmd: &Command) -> io::Result<Outcome>;
+
+    /// Runs `cmd` whose standard output is a secret (the bootstrap token's
+    /// archive), under the same rules as [`run`](Self::run). The output is
+    /// returned as [`SecretOutcome`] and is never turned into text, shown or
+    /// put in an error; standard error is discarded.
+    ///
+    /// # Errors
+    /// When the command could not be started, or was refused. An executor that
+    /// does not implement this refuses every secret read.
+    fn run_secret(&mut self, cmd: &Command) -> io::Result<SecretOutcome> {
+        let _ = cmd;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "this executor does not read secrets",
+        ))
+    }
 }
 
 /// Proof that the `stratum-instance` script at one full path was checked:
@@ -207,8 +244,10 @@ impl Default for RealExecutor {
     }
 }
 
-impl Executor for RealExecutor {
-    fn run(&mut self, cmd: &Command) -> io::Result<Outcome> {
+impl RealExecutor {
+    /// The checks every command passes before it is spawned, and the process
+    /// ready to run.
+    fn prepare(&self, cmd: &Command) -> io::Result<std::process::Command> {
         let permitted = if cmd.program.contains('/') {
             self.scripts.contains(&cmd.program)
         } else {
@@ -247,11 +286,45 @@ impl Executor for RealExecutor {
             .env("LC_ALL", "C")
             .envs(cmd.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null());
-        let output = process.output()?;
+        Ok(process)
+    }
+}
+
+impl Executor for RealExecutor {
+    fn run(&mut self, cmd: &Command) -> io::Result<Outcome> {
+        let output = self.prepare(cmd)?.output()?;
         Ok(Outcome {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    fn run_secret(&mut self, cmd: &Command) -> io::Result<SecretOutcome> {
+        use std::io::Read as _;
+        let mut child = self
+            .prepare(cmd)?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // Sized once, so growing never leaves an unzeroised copy behind.
+        let mut out = Zeroizing::new(Vec::with_capacity(64 * 1024 + 1));
+        let mut pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("no standard output pipe"))?;
+        // The archive of a 65-byte file is a few KiB; anything larger is not it.
+        let read = (&mut pipe).take(64 * 1024 + 1).read_to_end(&mut out);
+        drop(pipe);
+        let status = child.wait()?;
+        read?;
+        if out.len() > 64 * 1024 {
+            out.clear();
+            return Err(io::Error::other("the command wrote more than 64 KiB"));
+        }
+        Ok(SecretOutcome {
+            code: status.code().unwrap_or(-1),
+            stdout: out,
         })
     }
 }

@@ -12,12 +12,15 @@
 //! through [`exec::Executor`], and everything it asks through
 //! [`ui::Prompter`], so [`testing`] can replace all three with a fake host.
 
+pub mod claim;
 pub mod error;
+pub mod exchange;
 pub mod exec;
 pub mod facts;
 pub mod images;
 pub mod instance;
 pub mod names;
+pub mod node;
 pub mod preflight;
 pub mod resolved;
 pub mod runner;

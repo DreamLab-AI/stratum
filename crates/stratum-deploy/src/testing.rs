@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::exec::{Command, Executor, Outcome};
+use crate::exec::{Command, Executor, Outcome, SecretOutcome};
 use crate::facts::{Account, Facts, Listener, MountSuid};
 use crate::preflight::Profile;
 use crate::ui::Prompter;
@@ -185,6 +185,34 @@ pub struct World {
     mutations: usize,
     /// The clock reading.
     pub now: u64,
+    /// `node up -d` has started the node project.
+    pub node_started: bool,
+    /// How many times `node restart node` has run.
+    pub node_restarts: u32,
+    /// The bootstrap token the node's state volume holds (64 hex characters),
+    /// as `node cp node:<path> -` would stream it; `None` once the claim
+    /// removed it or before the node wrote it.
+    pub token: Option<String>,
+    /// The signer's recipients, as `signer-recipients ... show` prints them.
+    pub signer_recipients: Vec<String>,
+    /// Called each time the flow waits (`sleep_secs`), after the clock moved.
+    /// A test's stand-in operator acts here.
+    pub sleep_hook: Hook,
+}
+
+/// A callback a test installs on the fake host. It is shared by clones of the
+/// world and has no useful `Debug`.
+#[derive(Clone, Default)]
+pub struct Hook(pub Option<Rc<RefCell<dyn FnMut()>>>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Hook(set)"
+        } else {
+            "Hook(none)"
+        })
+    }
 }
 
 /// A cheap handle on a shared [`World`].
@@ -311,6 +339,11 @@ impl FakeHost {
             fail_mutation: None,
             mutations: 0,
             now: 1_000,
+            node_started: false,
+            node_restarts: 0,
+            token: None,
+            signer_recipients: Vec::new(),
+            sleep_hook: Hook::default(),
         })))
     }
 
@@ -442,9 +475,58 @@ impl Facts for FakeHost {
     fn now_unix(&self) -> u64 {
         self.0.borrow().now
     }
+    fn sleep_secs(&self, secs: u64) {
+        let hook = {
+            let mut w = self.0.borrow_mut();
+            w.now += secs;
+            w.sleep_hook.0.clone()
+        };
+        if let Some(hook) = hook {
+            (hook.borrow_mut())();
+        }
+    }
 }
 
 impl Executor for FakeHost {
+    fn run_secret(&mut self, cmd: &Command) -> io::Result<SecretOutcome> {
+        let mut w = self.0.borrow_mut();
+        // The argument vector is logged, the output never is.
+        w.log.push(cmd.clone());
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        match (cmd.program_name(), args.as_slice()) {
+            (
+                "stratum-instance",
+                [_, "node", "cp", "node:/var/lib/stratum/state/bootstrap-token", "-"],
+            ) => {
+                let Some(token) = w.token.clone() else {
+                    return Ok(SecretOutcome {
+                        code: 1,
+                        stdout: zeroize::Zeroizing::new(Vec::new()),
+                    });
+                };
+                let mut builder = tar::Builder::new(Vec::new());
+                let mut header = tar::Header::new_gnu();
+                header.set_size(u64::try_from(token.len()).unwrap_or(0) + 1);
+                header.set_mode(0o600);
+                header.set_cksum();
+                let mut data = token.into_bytes();
+                data.push(b'\n');
+                builder
+                    .append_data(&mut header, "bootstrap-token", &data[..])
+                    .map_err(io::Error::other)?;
+                let bytes = builder.into_inner().map_err(io::Error::other)?;
+                Ok(SecretOutcome {
+                    code: 0,
+                    stdout: zeroize::Zeroizing::new(bytes),
+                })
+            }
+            _ => Ok(SecretOutcome {
+                code: 127,
+                stdout: zeroize::Zeroizing::new(Vec::new()),
+            }),
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one arm per command the fake host answers"
@@ -534,6 +616,25 @@ impl Executor for FakeHost {
                     stdout: String::new(),
                     stderr: "stratum-instance: user stratum-jobs does not exist\n".into(),
                 }
+            }
+            ("stratum-instance", [_, "node", "up", "-d"]) => {
+                w.node_started = true;
+                Outcome::ok("started\n")
+            }
+            ("stratum-instance", [_, "node", "restart", "node"]) => {
+                w.node_restarts += 1;
+                Outcome::ok("restarted\n")
+            }
+            ("stratum-instance", [_, "node", "run", "--rm", "-T", "signer-recipients", "recipients", "--keys", "/keys", "show"]) => {
+                let mut text = w.signer_recipients.join("\n");
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                Outcome::ok(&text)
+            }
+            ("stratum-instance", [_, "node", "run", "--rm", "-T", "signer-recipients", "recipients", "--keys", "/keys", "set", recipient]) => {
+                w.signer_recipients = vec![(*recipient).to_owned()];
+                Outcome::ok("set 1 recipient(s)\n")
             }
             ("stratum-instance", [_, "node", "version", "--short"]) => {
                 // `docker compose version --short` as the node account.

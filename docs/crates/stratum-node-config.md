@@ -121,3 +121,7 @@ Two settings, both `live` and public (the pinned default hash was recomputed out
 
 Accessors: `Config::stewards`, `Config::is_steward`, `Config::steward_invitation_ttl_secs`. The crate now depends on `k256` (already in the workspace).
 
+
+## G3a addition: the claim exchange formats
+
+`stratum_node_config::exchange` holds the plain data the host half and the operator's half of the split claim pass through a directory on the host: `ChallengeFile` (`challenge.json`), `ResultFile` (`result.json`) and `parse_authorization` (the one-line `authorization` file), each versioned, parsed strictly (unknown members refused) and bounded in size; and `initial_config_sha256`, the one derivation both halves repeat (this crate's seed text with the change list applied, hashed). The module reads and writes no file, so the crate stays pure. It adds no signature, token or envelope format: the claim body is `stratum_node_core::ClaimBody` and the authorisation is the existing NIP-98 header. Used by `stratum-deploy` (the host half, G3a); the client's half is the next slice. `serde_json` is now a normal dependency, not only a dev-dependency. Nothing here has been run on a host.

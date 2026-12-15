@@ -304,10 +304,129 @@ impl Store {
     }
 }
 
+/// The most bytes of an auxiliary file that are read.
+const AUX_LIMIT: u64 = 64 * 1024;
+
+impl Store {
+    /// The path of the auxiliary file `name` in the state directory.
+    #[must_use]
+    pub fn aux_path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// Writes `bytes` as the auxiliary file `name` in the state directory:
+    /// mode 0600, owned by the state's owner, to a new temporary name created
+    /// exclusively, synced, then moved into place. The directory is checked
+    /// as for the state file.
+    ///
+    /// Auxiliary files hold public material only (the saved claim request,
+    /// which carries no token).
+    ///
+    /// # Errors
+    /// When the directory is unsafe or the write fails.
+    pub fn write_aux(&self, name: &str, bytes: &[u8]) -> Result<(), DeployError> {
+        if !self.check_dir()? {
+            fs::DirBuilder::new().mode(0o700).create(&self.dir)?;
+            self.check_dir()?;
+        }
+        let tmp = self.dir.join(format!("{name}.{}.tmp", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&tmp, self.aux_path(name)));
+        if let Err(err) = written {
+            let _removed = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Reads the auxiliary file `name`, or `None` when it is absent. It must
+    /// be a regular file owned by the state's owner at mode 0600, of at most
+    /// 64 KiB, opened without following a link.
+    ///
+    /// # Errors
+    /// When the file is there but is not safe to read.
+    pub fn read_aux(&self, name: &str) -> Result<Option<Vec<u8>>, DeployError> {
+        if !self.check_dir()? {
+            return Ok(None);
+        }
+        let path = self.aux_path(name);
+        let nofollow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
+            .map_err(|_| DeployError::failed("O_NOFOLLOW does not fit"))?;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(DeployError::failed(format!(
+                    "{} cannot be opened safely (a link there is refused); it was not read",
+                    path.display()
+                )))
+            }
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != self.owner
+            || meta.mode() & 0o077 != 0
+            || meta.len() > AUX_LIMIT
+        {
+            return Err(DeployError::failed(format!(
+                "{} is not a regular file owned by root with mode 0600 and a sane size; it was not read",
+                path.display()
+            )));
+        }
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut io::Read::take(file, AUX_LIMIT + 1), &mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// Removes the auxiliary file `name`; absent is not an error.
+    ///
+    /// # Errors
+    /// When the removal fails for another reason.
+    pub fn remove_aux(&self, name: &str) -> Result<(), DeployError> {
+        match fs::remove_file(self.aux_path(name)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn an_auxiliary_file_is_private_replaced_on_write_and_a_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store(tmp.path());
+        assert_eq!(store.read_aux("x").unwrap(), None);
+        store.write_aux("x", b"one").unwrap();
+        store.write_aux("x", b"two").unwrap();
+        assert_eq!(store.read_aux("x").unwrap().unwrap(), b"two");
+        assert_eq!(
+            fs::metadata(store.aux_path("x")).unwrap().mode() & 0o777,
+            0o600
+        );
+        store.remove_aux("x").unwrap();
+        store.remove_aux("x").unwrap();
+        let target = tmp.path().join("target");
+        fs::write(&target, "keep").unwrap();
+        symlink(&target, store.aux_path("x")).unwrap();
+        assert!(store.read_aux("x").is_err());
+    }
 
     fn me() -> u32 {
         rustix::process::geteuid().as_raw()

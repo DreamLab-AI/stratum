@@ -18,6 +18,7 @@
 
 use std::fmt;
 
+use stratum_node_config::exchange::initial_config_sha256;
 use stratum_node_config::Change;
 use stratum_node_core::{ClaimBody, DidNostr, Sha256Digest, UnixTime};
 
@@ -317,7 +318,14 @@ pub fn claim_check_at(
             details: derived.errors.iter().map(validation_line).collect(),
         });
     }
-    let derived_hash = Sha256Digest::of(derived.text.as_bytes());
+    // The hash is the one derivation the host half of a split claim also calls
+    // (`stratum_node_config::exchange::initial_config_sha256`), so the two halves
+    // cannot disagree about what a change list derives. `derive_initial` above
+    // stays for what is shown, and for its validation errors.
+    let derived_hash =
+        initial_config_sha256(changes).map_err(|err| ClaimRefusal::InvalidChanges {
+            details: vec![sanitize(&err.to_string())],
+        })?;
     if body.config_sha256() != derived_hash {
         return Err(ClaimRefusal::ConfigHashDiffers {
             derived: derived_hash,

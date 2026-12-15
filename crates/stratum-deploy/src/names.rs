@@ -150,11 +150,14 @@ impl AgeRecipient {
             return Err(secret_refusal("age recipient"));
         }
         let text = input.trim();
-        let ok = text.starts_with("age1")
-            && (59..=4096).contains(&text.len())
-            && text["age1".len()..]
-                .chars()
-                .all(|c| BECH32_CHARSET.contains(c));
+        // `age1` + data, or `age1pq1` + data: the post-quantum form the node
+        // requires has its own human-readable part, `age1pq`, and the `1` that
+        // ends it is not a data character.
+        let data = text
+            .strip_prefix("age1pq1")
+            .or_else(|| text.strip_prefix("age1"));
+        let ok = (59..=4096).contains(&text.len())
+            && data.is_some_and(|d| d.chars().all(|c| BECH32_CHARSET.contains(c)));
         if ok {
             Ok(Self(text.to_owned()))
         } else {
@@ -242,6 +245,15 @@ mod tests {
         assert!(
             OperatorKey::parse("did:nostr:xyz").is_err() && OperatorKey::parse("npub1zzz").is_err()
         );
+    }
+
+    #[test]
+    fn a_post_quantum_recipient_is_accepted_though_its_prefix_has_a_one_in_it() {
+        // The node accepts only `age1pq1...` recipients, so the flow must too.
+        let pq = format!("age1pq1{}", "q".repeat(1952));
+        assert_eq!(AgeRecipient::parse(&pq).unwrap().as_str(), pq);
+        assert!(AgeRecipient::parse(&format!("age1pq1{}", "b".repeat(100))).is_err());
+        assert!(AgeRecipient::parse(&format!("age1p1{}", "q".repeat(100))).is_err());
     }
 
     #[test]

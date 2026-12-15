@@ -18,9 +18,23 @@ serde.workspace = true
 serde_json.workspace = true
 rustix.workspace = true
 sha2.workspace = true
+# The split claim's host half: the node's own types and request verifier (the
+# host reimplements neither), the shared exchange formats, the in-process HTTP
+# client for the loopback admin API (no `curl`, so the token is never in an
+# argument list), zeroising for the token, and `tar` to read the one-entry
+# archive `docker compose cp ... -` writes. Nothing here depends on the client
+# crate: that is a dev-dependency below, for the stand-in operator.
+stratum-node-core.workspace = true
+stratum-node-config.workspace = true
+tar.workspace = true
+ureq.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+stratum-node-cli = { path = "../stratum-node-cli" }
+stratum-store.workspace = true
+age.workspace = true
 yaml-rust2 = { version = "=0.13.2", default-features = false }
 
 [lints]

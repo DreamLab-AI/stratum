@@ -119,7 +119,7 @@ pub fn stages_for(profile: Profile) -> &'static [Stage] {
 }
 
 /// The stages of the design that are not built yet, named in the closing text.
-pub const NOT_BUILT: &str = "an undo for the node account's daemon (stratum-host.sh undo never touches it), loading image archives into the tenant account's daemon, S6 node start, S7 work plane, S8 claim, S9 restart for the origin, S10 signer recipients, S11 and S12 on the operator's machine, S13 public name; the small-host profile's settings";
+pub const NOT_BUILT: &str = "an undo for the node account's daemon (stratum-host.sh undo never touches it), loading image archives into the tenant account's daemon, S7 work plane, S11 and S12 on the operator's machine (S6 node start and the host half of S8 claim, S9 restart for the origin and S10 signer recipients run only with --claim), S13 public name; the small-host profile's settings";
 
 /// The items of `stratum-host.sh` that `prepare` owns and `check` reports as
 /// PASS or FAIL: 0 (the node account it reads) and 1 to 6. Item 8 is

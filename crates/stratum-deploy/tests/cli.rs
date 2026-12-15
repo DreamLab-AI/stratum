@@ -29,3 +29,20 @@ fn n13_an_ordinary_parse_error_is_still_explained() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("stray"));
 }
+
+#[test]
+fn g3a_the_claim_cannot_be_combined_with_a_preflight_only_run() {
+    // `--preflight-only` means nothing past preflight runs: the claim starts the
+    // node and asks it for a challenge, so the two are refused together, by the
+    // parser, before anything is read.
+    let out = Command::new(env!("CARGO_BIN_EXE_stratum-deploy"))
+        .args(["--instance", "forum", "--preflight-only", "--claim"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

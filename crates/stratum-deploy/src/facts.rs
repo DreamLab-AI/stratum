@@ -126,6 +126,10 @@ pub trait Facts {
     fn read_trusted(&self, path: &Path) -> io::Result<String>;
     /// Seconds since the epoch.
     fn now_unix(&self) -> u64;
+    /// Waits `secs` seconds. The claim stage's waits (for the node to answer,
+    /// for the operator's signature, for a challenge to expire) all go through
+    /// here, so the tests never sleep: the fake host advances its clock.
+    fn sleep_secs(&self, secs: u64);
 }
 
 /// Parses the output of `ss -H -ltn` into listeners.
@@ -541,6 +545,10 @@ impl Facts for HostFacts {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
+    }
+
+    fn sleep_secs(&self, secs: u64) {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
     }
 }
 

@@ -1,5 +1,10 @@
 //! Shared set-up: a fake host whose state directory is a temporary directory.
 
+#![allow(dead_code, reason = "each test binary uses part of this shared set-up")]
+
+#[cfg(test)]
+pub(crate) mod claim_rig;
+
 use std::path::{Path, PathBuf};
 
 use stratum_deploy::error::DeployError;
