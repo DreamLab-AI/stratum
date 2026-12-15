@@ -1781,7 +1781,9 @@ async fn sj171_host_address_in_range_is_refused() {
     let mut client = begin_connect(&rig, 1, "192.168.10.7:80").await;
     let mut answer = Vec::new();
     client.read_to_end(&mut answer).await.unwrap();
-    assert!(String::from_utf8_lossy(&answer).contains("lan_host_address"));
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.contains("address_class"), "{text}");
+    assert!(!text.contains("lan_host_address"), "{text}");
     assert_eq!(reason_count(&rig, 1, "lan_host_address"), 1);
     // A name that answers with the host address, alone or among others.
     for answer in [vec!["192.168.10.7"], vec!["192.168.10.8", "192.168.10.7"]] {
@@ -1804,7 +1806,9 @@ async fn sj171_host_address_in_range_is_refused() {
     let mut client = begin_connect(&rig, 1, "[fd12:3456::7]:80").await;
     let mut answer = Vec::new();
     client.read_to_end(&mut answer).await.unwrap();
-    assert!(String::from_utf8_lossy(&answer).contains("lan_host_address"));
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.contains("address_class"), "{text}");
+    assert!(!text.contains("lan_host_address"), "{text}");
     assert_eq!(reason_count(&rig, 1, "lan_host_address"), 5);
     // The IPv6 host address among others in an answer.
     for answer in [
@@ -1905,7 +1909,8 @@ async fn a_kill_for_a_host_address_before_the_200_is_recorded_under_its_cause() 
     client.read_to_end(&mut answer).await.unwrap();
     let text = String::from_utf8_lossy(&answer);
     assert!(text.starts_with("HTTP/1.1 403"), "{text}");
-    assert!(text.contains("lan_host_address"), "{text}");
+    assert!(text.contains("address_class"), "{text}");
+    assert!(!text.contains("lan_host_address"), "{text}");
     assert_eq!(reason_count(&rig, 1, "lan_host_address"), 1);
 }
 

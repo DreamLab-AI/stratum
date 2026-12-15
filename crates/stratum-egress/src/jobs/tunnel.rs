@@ -213,7 +213,7 @@ async fn refuse_and_answer<S: AsyncWrite + Unpin>(
     refusal: Refusal,
 ) {
     slot.refuse(&recorded(&destination.0, destination.1), refusal.reason);
-    answer(client, refusal.status, refusal.reason).await;
+    answer(client, refusal.status, refusal.client_reason()).await;
 }
 
 async fn answer<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, text: &str) {

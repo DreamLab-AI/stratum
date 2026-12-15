@@ -359,7 +359,9 @@ fn hold_delay(
 
 /// How long to wait when the answer is the controller's 503 `busy` with a
 /// `Retry-After` in seconds (a node that has only just started), at least one
-/// second and at most [`MAX_RETRY_DELAY`]; `None` for any other answer.
+/// second and at most [`MAX_RETRY_DELAY`]; `None` for any other answer or when
+/// the declared `Retry-After` already exceeds [`NODE_START_BUDGET`] (for
+/// example a session ceiling far ahead of the clock, #105).
 fn node_start_delay(head: &Head, body: &[u8]) -> Option<Duration> {
     if head.status != 503 {
         return None;
@@ -370,7 +372,11 @@ fn node_start_delay(head: &Head, body: &[u8]) -> Option<Duration> {
         return None;
     }
     let seconds = head.retry_after.as_deref()?.trim().parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds.max(1)).min(MAX_RETRY_DELAY))
+    let requested = Duration::from_secs(seconds.max(1));
+    if requested > NODE_START_BUDGET {
+        return None;
+    }
+    Some(requested.min(MAX_RETRY_DELAY))
 }
 
 impl GateClient {
@@ -920,5 +926,23 @@ mod tests {
         );
         assert_eq!(err.code(), "gate_unavailable");
         assert_eq!(err.to_string(), "gate_unavailable: paused (retry after 5)");
+    }
+
+    #[test]
+    fn node_start_delay_stops_when_retry_after_exceeds_budget() {
+        let body = br#"{"error":{"code":"busy","message":"session ceiling ahead of clock"}}"#;
+        let short = Head {
+            status: 503,
+            retry_after: Some("5".to_owned()),
+            ..Head::default()
+        };
+        assert_eq!(node_start_delay(&short, body), Some(Duration::from_secs(5)));
+
+        let far_ahead = Head {
+            status: 503,
+            retry_after: Some((NODE_START_BUDGET.as_secs() + 1).to_string()),
+            ..Head::default()
+        };
+        assert_eq!(node_start_delay(&far_ahead, body), None);
     }
 }
