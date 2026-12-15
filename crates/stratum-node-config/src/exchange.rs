@@ -4,13 +4,14 @@
 //! A guided deployment claims a node in two halves. The host flow holds the
 //! bootstrap token and asks the node for a claim challenge; the operator's
 //! machine holds the key and signs. They meet in a directory on the host (the
-//! *exchange directory*) that holds three public files:
+//! *exchange directory*) that holds four public files:
 //!
 //! | File | Written by | Type |
 //! |---|---|---|
 //! | [`CHALLENGE_FILE`] | the host | [`ChallengeFile`] |
 //! | [`AUTHORIZATION_FILE`] | the operator's machine | one line, see [`parse_authorization`] |
 //! | [`RESULT_FILE`] | the host | [`ResultFile`] |
+//! | [`SETTLED_FILE`] | the host | [`SettledFile`] |
 //!
 //! Nothing here is a new signature, token or envelope format. The claim body
 //! is [`stratum_node_core::ClaimBody`], and the authorisation is the NIP-98 `Authorization`
@@ -410,6 +411,11 @@ mod tests {
             Err(ExchangeError::Version { found: 2, .. })
         ));
         assert!(SettledFile::from_bytes(b"{\"version\":1}").is_err());
+        let with_extra = format!(
+            "{{\"version\":1,\"node_did\":\"{}\",\"extra\":true}}",
+            did(6)
+        );
+        assert!(SettledFile::from_bytes(with_extra.as_bytes()).is_err());
         assert!(matches!(
             SettledFile::from_bytes(&vec![b' '; MAX_SETTLED_BYTES + 1]),
             Err(ExchangeError::TooLarge { .. })

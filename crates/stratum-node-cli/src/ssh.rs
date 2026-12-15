@@ -5,7 +5,7 @@
 //! operation, runs the operator's own `ssh` with it, and bounds what comes
 //! back in size and in time. Every remote command runs as the operator's login
 //! and needs no root. Every path put on a command line is checked against a
-//! narrow alphabet first and then single-quoted. The signed value travels on
+//! narrow alphabet first and double-quoted inside the remote script. The signed value travels on
 //! standard input, never in an argument list.
 
 use std::fs::{self, File};
@@ -249,7 +249,7 @@ impl SshRemote {
         // exchange directory already trusts as far as the host does.
         // The directory is tested first, so a login that cannot enter it is told
         // so rather than that the file is absent. The path is within the alphabet
-        // `check_exchange` allows, so it needs no quoting.
+        // `check_exchange` allows and is double-quoted inside the script.
         let dir = &self.dir;
         let script = format!(
             "d=\"{dir}\"; f=\"{dir}/{name}\"; \
@@ -710,6 +710,8 @@ const FORWARD_WAIT: Duration = Duration::from_secs(25);
 #[derive(Debug)]
 pub(crate) struct Tunnel {
     child: std::process::Child,
+    reaped: bool,
+    stderr_thread: Option<thread::JoinHandle<()>>,
     dir: PathBuf,
     socket: PathBuf,
 }
@@ -752,13 +754,18 @@ impl Tunnel {
                 )));
             }
         };
-        if let Some(stderr) = child.stderr.take() {
-            drop(echo_stderr(stderr));
-        }
-        let mut tunnel = Self { child, dir, socket };
+        let stderr_thread = child.stderr.take().map(echo_stderr);
+        let mut tunnel = Self {
+            child,
+            reaped: false,
+            stderr_thread,
+            dir,
+            socket,
+        };
         let started = Instant::now();
         loop {
             if let Some(status) = tunnel.child.try_wait().ok().flatten() {
+                tunnel.reaped = true;
                 return Err(CliError::Local(format!(
                     "the ssh forward to {destination} ended at once (status {}). The messages \
                      ssh printed above say why (the login, the host key, or a bind that failed). \
@@ -793,15 +800,21 @@ impl Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        // The supervisor and ssh share a process group.
-        if let Some(pid) = i32::try_from(self.child.id())
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        if !self.reaped {
+            // The supervisor and ssh share a process group.
+            if let Some(pid) = i32::try_from(self.child.id())
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
         let _ = fs::remove_file(&self.socket);
         let _ = fs::remove_dir(&self.dir);
     }
