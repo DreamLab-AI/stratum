@@ -32,8 +32,8 @@ use crate::session::Session;
 use crate::ssh::Tunnel;
 use crate::url::LoopbackUrl;
 use crate::views::{
-    backup_list_lines, checkpoint_lines, invitation_list_lines, member_list_lines, peer_list_lines,
-    status_lines, workspace_slot_lines,
+    audit_tail_lines, backup_list_lines, checkpoint_lines, invitation_list_lines,
+    member_list_lines, peer_list_lines, status_lines, workspace_slot_lines,
 };
 use crate::wire::Readyz;
 
@@ -697,15 +697,25 @@ fn refresh_screen(session: &Session, state: &mut TuiState, debug_log: Option<&Pa
             }
             Err(err) => Err(err),
         },
-        Screen::Audit => match session.audit_checkpoint_view() {
-            Ok(view) => {
-                state.audit_lines = checkpoint_lines(&view.value)
+        Screen::Audit => match (
+            session.audit_checkpoint_view(),
+            session.audit_tail_view(None, Some(50)),
+        ) {
+            (Ok(cp), Ok(tail)) => {
+                let mut lines: Vec<String> = checkpoint_lines(&cp.value)
                     .into_iter()
                     .map(|l| safe_text(&l, MAX_LINE_CHARS))
                     .collect();
+                lines.push(String::new());
+                lines.extend(
+                    audit_tail_lines(&tail.value)
+                        .into_iter()
+                        .map(|l| safe_text(&l, MAX_LINE_CHARS)),
+                );
+                state.audit_lines = lines;
                 Ok(())
             }
-            Err(err) => Err(err),
+            (Err(err), _) | (_, Err(err)) => Err(err),
         },
     };
     match res {
@@ -823,7 +833,9 @@ impl Session {
                     }
                 }
             }
-            if state.screen == Screen::Status && last_status.elapsed() >= STATUS_REFRESH {
+            if matches!(state.screen, Screen::Status | Screen::Audit)
+                && last_status.elapsed() >= STATUS_REFRESH
+            {
                 refresh_screen(&active_session, &mut state, options.debug_log.as_deref());
                 last_status = Instant::now();
             }
