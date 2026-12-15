@@ -577,6 +577,7 @@ ALTER TABLE installation_egress ADD COLUMN actuates INTEGER NOT NULL DEFAULT 0 C
 /// that actually ran or were passed over by one of those events.
 const MIGRATION_V11: &str = "
 ALTER TABLE installation ADD COLUMN schedule_floor INTEGER;
+ALTER TABLE installation ADD COLUMN schedule_hold_noted INTEGER;
 UPDATE installation
    SET schedule_floor = activated_at
  WHERE schedule_cron IS NOT NULL AND activated_at IS NOT NULL;

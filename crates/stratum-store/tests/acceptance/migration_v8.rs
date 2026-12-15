@@ -103,9 +103,9 @@ fn sj66_a_schema_7_database_opens_at_schema_8_in_one_transaction() {
         .iter()
         .map(|t| rows(&path, t).join("\n"))
         .collect();
-    // Schema 11 adds one nullable `schedule_floor` column to `installation`.
+    // Schema 11 adds two nullable columns, `schedule_floor` and `schedule_hold_noted`, to `installation`.
     assert_eq!(
-        tables_after[0].strip_suffix("|Null"),
+        tables_after[0].strip_suffix("|Null|Null"),
         Some(tables_before[0].as_str()),
         "installation row kept with new trailing schedule_floor"
     );

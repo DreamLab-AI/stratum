@@ -199,7 +199,8 @@ pub(crate) fn state(store: &Store) -> State {
 /// Only for a file that holds no secret row.
 pub(crate) fn back_to_schema_7(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "ALTER TABLE installation DROP COLUMN schedule_floor;
+        "ALTER TABLE installation DROP COLUMN schedule_hold_noted;
+         ALTER TABLE installation DROP COLUMN schedule_floor;
          DROP TABLE egress_day; DROP TABLE egress_usage; DROP TABLE installation_egress;
          DROP TABLE application_egress;
          DROP TABLE installation_secret; DROP TABLE secret_release;
@@ -213,7 +214,8 @@ pub(crate) fn back_to_schema_7(conn: &rusqlite::Connection) {
 /// version 10. The rows stay, as the schema 10 store left them.
 pub(crate) fn back_to_schema_10(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "ALTER TABLE installation DROP COLUMN schedule_floor;
+        "ALTER TABLE installation DROP COLUMN schedule_hold_noted;
+         ALTER TABLE installation DROP COLUMN schedule_floor;
          UPDATE meta SET value = 10 WHERE key = 'schema_version';",
     )
     .expect("back to schema 10");
@@ -224,7 +226,8 @@ pub(crate) fn back_to_schema_10(conn: &rusqlite::Connection) {
 /// version 9. The rows stay, as the slice 3 store left them.
 pub(crate) fn back_to_schema_9(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "ALTER TABLE installation DROP COLUMN schedule_floor;
+        "ALTER TABLE installation DROP COLUMN schedule_hold_noted;
+         ALTER TABLE installation DROP COLUMN schedule_floor;
          ALTER TABLE installation_egress DROP COLUMN actuates;
          ALTER TABLE installation_egress DROP COLUMN lan_json;
          ALTER TABLE application_egress DROP COLUMN actuation;
@@ -239,7 +242,8 @@ pub(crate) fn back_to_schema_9(conn: &rusqlite::Connection) {
 /// Only for a file that holds no egress row.
 pub(crate) fn back_to_schema_8(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "ALTER TABLE installation DROP COLUMN schedule_floor;
+        "ALTER TABLE installation DROP COLUMN schedule_hold_noted;
+         ALTER TABLE installation DROP COLUMN schedule_floor;
          DROP TABLE egress_day; DROP TABLE egress_usage; DROP TABLE installation_egress;
          DROP TABLE application_egress;
          UPDATE meta SET value = 8 WHERE key = 'schema_version';",
@@ -252,7 +256,8 @@ pub(crate) fn back_to_schema_8(conn: &rusqlite::Connection) {
 /// version 6. Only for a file that holds no Step 4f data.
 pub(crate) fn back_to_schema_6(conn: &rusqlite::Connection) {
     conn.execute_batch(
-        "ALTER TABLE installation DROP COLUMN schedule_floor;
+        "ALTER TABLE installation DROP COLUMN schedule_hold_noted;
+         ALTER TABLE installation DROP COLUMN schedule_floor;
          DROP TABLE egress_day; DROP TABLE egress_usage; DROP TABLE installation_egress;
          DROP TABLE application_egress;
          DROP TABLE installation_secret; DROP TABLE secret_release;

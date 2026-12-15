@@ -132,16 +132,18 @@ fn occurrences(store: &mut Store, now: UnixTime) -> Result<(), JobError> {
                     "calendar occurrences considered"
                 );
             }
-            Ok(CalendarPass::Reset {
-                from,
-                to,
-                floor_reset,
-            }) => {
+            Ok(CalendarPass::Held { until }) => {
+                tracing::warn!(
+                    installation = installation.id(),
+                    until = until.as_secs(),
+                    "a calendar schedule is held: its floor lies ahead of the clock (stepped forward during a schedule change); no job is made until the clock reaches it"
+                );
+            }
+            Ok(CalendarPass::Reset { from, to }) => {
                 tracing::warn!(
                     installation = installation.id(),
                     from = from.as_secs(),
                     to = to.as_secs(),
-                    floor_reset,
                     "a calendar cursor lay ahead of the clock, which was stepped; set back to now"
                 );
             }
