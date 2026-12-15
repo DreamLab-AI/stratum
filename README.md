@@ -2,22 +2,29 @@
 
 # Stratum
 
-**Share a Linux machine with a team. Give each person their own data pod, scheduled jobs and coding workspace.**
+**One machine. Many people. Everyone keeps their own data.**
 
-An operator invites members and approves software. Each member signs in with a Nostr key that stays on their device. They choose which folders an app can use in their [Solid pod](https://solidproject.org/) and can withdraw access while a job is running. The operator has root and can read stored data. [Who you trust](#who-you-trust) explains the limits.
+Stratum turns a Linux host into a shared home for personal data, scheduled jobs and AI coding workspaces. The operator invites members and approves software. Each member signs in with a Nostr key that stays on their device. They choose which folders an app can use in their [Solid pod](https://solidproject.org/) and can withdraw access while a job is running. The operator has root and can read stored data. [Who you trust](#who-you-trust) explains the limits.
 
-**Rust** · **AGPL-3.0-only** · [Alpha.28 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.28) · [Set up a node](docs/quick-start.md) · [Open the TUI](#operator-tui) · [Host results](#where-it-stands)
+**Rust** · **AGPL-3.0-only** · [Alpha.28 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.28) · [Set up a node](docs/quick-start.md) · [Open the TUI](#operator-tui) · [Host results](#wins-on-real-hosts)
 
 ## At a glance
 
 <img src="assets/tour/at-a-glance.svg" width="100%" alt="Six features on one host, from personal data and scheduled work to federation and recovery.">
 
-- **[Personal pods](docs/web-surface.md).** List, upload and download files from the CLI or a browser with a NIP-07 signing extension. The gate checks membership and signatures. Only the owner's validated profile card is public pod data.
-- **[Vault sync](docs/vault-sync.md).** Mirror a notes folder with `stratum vault`. A completed push publishes one manifest. If two editors change the same note, sync keeps a conflict copy. The pod stores content by hash, so you cannot share an individual note by name.
-- **[Scheduled jobs](docs/scheduled-jobs.md).** Run an approved image on demand or by cron in a named time zone. After downtime, Stratum makes up at most the latest missed run, or skips it with `--missed skip`. Each installation runs one job at a time.
-- **[AI coding workspaces](docs/workspace-defaults.md).** Use `stratum attach` to open your own tmux session. One TOML profile configures Claude Code, Codex, agy and OpenCode. The host trial has yet to show agy loading the profile. [Mount projects](docs/project-mounts.md) by name and reach tools, memory and a metered model gateway over host sockets.
-- **[Federation](docs/memory-grants.md).** Administrators introduce two nodes. A member can then give one person on the peer read access to named memory namespaces until a chosen expiry. The nodes exchange wrapped Nostr messages over a hybrid TLS 1.3 link.
-- **[Operations](deploy/README.md#back-up).** Suspend access, trace administrative changes in a hash-chained audit log, verify [signed exports](docs/rvf-exports.md) offline and restore encrypted backups. You can run [several nodes on one host](deploy/host/README.md#several-nodes-on-one-host-stratum-instance).
+[Your pod](#your-pod-under-your-key) · [Vault sync](#notes-that-follow-you) · [Sealed jobs](#applications-as-sealed-jobs) · [AI workspaces](#ai-coding-workspaces) · [Federation](#nodes-that-talk-to-each-other) · [Operations](#operations-you-can-account-for)
+
+<a id="where-it-stands"></a>
+
+## Wins on real hosts
+
+| Result | How it was checked |
+| --- | --- |
+| **32 in-place upgrades** | Four nodes moved across eight version changes from alpha.19 to alpha.27 without a rollback. The records cover audit continuity without re-hashing the chain. [Release history](docs/status.md#where-it-stands) |
+| **Pod access to the admin listener closed on all four nodes** | After alpha.27, the pod server's network namespace could no longer connect to the admin listener. Host loopback still worked. [Before and after](docs/evidence/step-5/alpha27-host-run.md#alpha27-listener) |
+| **A backup restored into fresh volumes** | The alpha.25 drill also caught two faults, one in memory restore and one in backup recipient recovery. Both have since been fixed. Replacing live volumes remains untested. [Restore drill](docs/evidence/step-5/alpha25-host-run.md) |
+| **Both edits survived a conflict** | Two folders on one machine edited the same note. Sync kept the other version alongside it. [Vault run](docs/evidence/step-5/alpha26-host-run.md#alpha26-vault) |
+| **Two hosts exchanged memory under a grant** | The trial used entries seeded by SQL and did not exercise `memory remote retrieve`. [Two-host trial](docs/evidence/step-4/step-4e-two-host-run.md) |
 
 ## Operator TUI
 
@@ -52,7 +59,36 @@ Use `--no-splash` to go straight to the tabs. For a bounded page of audit events
 
 ## How it works
 
-### One report, two folders
+### Your pod, under your key
+
+Open the [front page](docs/web-surface.md) to upload a note, fetch a report or manage an application. A NIP-07 browser extension signs each request, just as the CLI signs with your local key file. The gate checks membership and the signature. The pod server enforces the folder permissions.
+
+<p align="center"><img src="assets/tour/pod.svg" width="800" alt="Signed requests from your computer or browser pass through the gate. A visitor without a key can only fetch a validated public profile card."></p>
+
+The public exception is `profile/card.jsonld`. The gate serves it unsigned only while it names the owner and nobody else. The [browser trial](docs/evidence/web-surface/host-run.md) used a test signing provider. PodKey itself still awaits a host trial.
+
+### Notes that follow you
+
+Edit a folder in Obsidian or another editor. [`stratum vault`](docs/vault-sync.md) mirrors it into your pod. A push writes the manifest last, so an interrupted upload leaves the previous revision readable. The pod stores files by hash, which means you cannot share a single note by name.
+
+<p align="center"><img src="assets/tour/vault-sync.svg" width="800" alt="Two copies of a notes folder sync through a pod. When both edit Plan.md, the local edit survives in a separate conflict file."></p>
+
+If both copies change the same note, sync keeps both versions and exits with code `69`. Merge the edits by hand, delete the conflict file and sync again.
+
+<details>
+<summary>Watch the vault conflict play out in a terminal</summary>
+
+<img src="assets/tour/vault-terminal.svg" width="100%" alt="Two folders sync three notes, make competing edits to One.md and keep a conflict copy at revision 3.">
+
+Shortened output from the host run, with names changed and comments added.
+
+</details>
+
+### Applications as sealed jobs
+
+Run an approved image on demand or [schedule it](docs/scheduled-jobs.md) with a cron expression such as `30 6 * * *` and `--tz Europe/London`. After downtime, Stratum makes up at most the latest missed run, or skips it with `--missed skip`. Each installation runs one job at a time.
+
+#### One report, two folders
 
 Suppose you want a daily inventory of files. The bundled [report application](crates/stratum-report/manifests/report.json) lists one folder and writes a JSON digest into another. It needs no access to your private notes.
 
@@ -64,30 +100,40 @@ Suppose you want a daily inventory of files. The bundled [report application](cr
 
 The [quick start](docs/quick-start.md) walks through this example. Other apps can request [secrets](docs/scheduled-jobs.md#secrets) once per run. [Outbound access](docs/scheduled-jobs.md#approved-egress) defaults to off and requires a manifest declaration, operator approval, an enabled node and member consent.
 
-## Where it stands
-
-### Wins on real hosts
-
-| Result | How it was checked |
-| --- | --- |
-| **32 in-place upgrades** | Four nodes moved across eight version changes from alpha.19 to alpha.27 without a rollback. The records cover audit continuity without re-hashing the chain. [Release history](docs/status.md#where-it-stands) |
-| **Pod access to the admin listener closed on all four nodes** | After alpha.27, the pod server's network namespace could no longer connect to the admin listener. Host loopback still worked. [Before and after](docs/evidence/step-5/alpha27-host-run.md#alpha27-listener) |
-| **A backup restored into fresh volumes** | The alpha.25 drill also caught two faults, one in memory restore and one in backup recipient recovery. Both have since been fixed. Replacing live volumes remains untested. [Restore drill](docs/evidence/step-5/alpha25-host-run.md) |
-| **Both edits survived a conflict** | Two folders on one machine edited the same note. Sync kept the other version alongside it. [Vault run](docs/evidence/step-5/alpha26-host-run.md#alpha26-vault) |
-| **Two hosts exchanged memory under a grant** | The trial used entries seeded by SQL and did not exercise `memory remote retrieve`. [Two-host trial](docs/evidence/step-4/step-4e-two-host-run.md) |
-
 <details>
-<summary>Watch the vault conflict play out in a terminal</summary>
+<summary>Follow the lease, secret and egress sockets through a run</summary>
 
-<img src="assets/tour/vault-terminal.svg" width="100%" alt="Two folders sync three notes, make competing edits to One.md and keep a conflict copy at revision 3.">
-
-Shortened output from the host run, with names changed and comments added.
+<p align="center"><img src="assets/tour/job-anatomy.svg" width="800" alt="A scheduled job reaches its granted folders through a lease socket and a signing proxy. Only approved destinations can be reached through a separate egress service."></p>
 
 </details>
 
+### AI coding workspaces
+
+Run `stratum attach` to open your own tmux session. A single [TOML profile](docs/workspace-defaults.md) supplies tools and instructions to Claude Code, Codex, agy and OpenCode. The operator can [mount named projects](docs/project-mounts.md) into the workspace.
+
+<p align="center"><img src="assets/tour/workspace.svg" width="800" alt="Four coding tools share one profile. Unix sockets connect the workspace to the egress proxy, sidecars, MCP hub, personal memory and model gateway."></p>
+
+The workspace has no network interface. The MCP hub runs tools on the host, and the model gateway holds provider keys and meters use per member. The [host trial](docs/evidence/step-4f/alpha20-host-run.md) saw three tools list the configured servers. It did not show agy doing so or a request reaching a model provider.
+
+### Nodes that talk to each other
+
+Each administrator signs an introduction naming the peer, direction and message kinds. Nodes accept messages only from introduced peers. Each message is wrapped for its recipient and travels over TLS 1.3 with hybrid post-quantum key exchange.
+
+<p align="center"><img src="assets/tour/nodes.svg" width="800" alt="A named person on node B signs a request. Node A checks the memory grant and sends a wrapped answer through the relay. Node B deletes the answer after it is read."></p>
+
+With a [memory grant](docs/memory-grants.md), you choose one person, the namespaces they may read and an expiry. The asking node holds the answer in plaintext until it is read. Share only material you would entrust to that operator.
+
+### Operations you can account for
+
+Stewards can invite people. Operators can also suspend access and free a departed member’s workspace slot. A hash-chained audit log records administrative changes, secret releases and egress use. Check [signed RVF exports](docs/rvf-exports.md) offline.
+
+<p align="center"><img src="assets/tour/operations.svg" width="800" alt="The audit chain links each administrative change to the previous one. Encrypted backups include pods but exclude workspaces. An upgrade compares state before and after recreating the runner and node."></p>
+
+[Back up and restore](deploy/README.md#back-up) with age encryption. Restore runs offline, with verification before startup. To run [several nodes on one host](deploy/host/README.md#several-nodes-on-one-host-stratum-instance), give each its own instance file.
+
 ## Maturity
 
-Stratum is **alpha software**. At publication, the new alpha.28 features still awaited their first live host run. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The browser trial used a test signer. The model gateway has yet to reach a provider in a host trial, and the vault trial covered a handful of notes on one machine. See the [external source review](docs/review/2026-12-external-review.md) for findings and their disposition.
+Stratum is **alpha software**. At publication, the new alpha.28 features still awaited their first live host run. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The vault trial covered a handful of notes on one machine. The time-zone trial awaits the 2027 clock changes. See the [external source review](docs/review/2026-12-external-review.md) for findings and their disposition.
 
 **Upgrading from alpha.27? Back up first.** Alpha.28 moves the store from schema 10 to 11. The change is one way. Rollback requires restoring the backup. Upgrade `stratum` and `stratum-deploy` together if you use both. Read the [upgrade guide](deploy/README.md) and [outstanding host checks](deploy/README.md#what-has-not-been-run-on-a-host-alpha28).
 

@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 520" width="800" height="520" role="img" aria-labelledby="t d">
+  <title id="t">Notes that follow you</title>
+  <desc id="d">stratum vault mirrors a folder that a note editor such as Obsidian edits into the member's own pod, and back. Computer A pushes its folder, ~/Notes, to the pod under vault/main/: one file per distinct content in blobs/, each named by the SHA-256 of its bytes, and a manifest.json, written last, that maps the real note names to those blobs. Readers and other computers see only complete revisions. Computer B pulls the revision into its own folder. Every request is signed with the member's own key. If both computers changed the same note, the pod's copy keeps the name and the local version is saved beside it as, for example, Plan.conflict-3fa9c12e.md; both are kept, in the folder and in the pod, and the command exits with status 69.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#100c26"/>
+      <stop offset="1" stop-color="#1c133a"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#ffffff" opacity="0.05"/>
+    </pattern>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d0c9ef"/>
+    </marker>
+    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#ff9bde"/>
+    </marker>
+    <marker id="aht" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#57efdc"/>
+    </marker>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.4" stop-color="#ffc1e9" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffc1e9" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <style>
+    .sans { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .box { fill: #1c1637; stroke: #57efdc; stroke-width: 1.5; }
+    .boxw { fill: #311830; stroke: #ff75ce; stroke-width: 1.5; }
+    .boxb { fill: #1c1637; stroke: #83adff; stroke-width: 1.5; }
+    .boxv { fill: #241b44; stroke: #bc9aff; stroke-width: 1.5; }
+    .h { font-size: 16px; font-weight: 700; fill: #faf9ff; }
+    .s { font-size: 13px; fill: #c8c2e1; }
+    .k { font-size: 13px; font-weight: 700; fill: #ff9bde; }
+    .flow { stroke: #d0c9ef; stroke-width: 1.6; fill: none; }
+    .anim { opacity: 0; }
+    .file { fill: #292044; stroke: #83adff; stroke-width: 1; }
+    @media (prefers-reduced-motion: no-preference) {
+      .tok { animation: tok 10s linear infinite; }
+      .tok2 { animation: tok2 10s linear infinite; }
+      @keyframes tok {
+        0% { transform: translateX(0); opacity: 0; }
+        4% { opacity: 1; }
+        30% { transform: translateX(84px); opacity: 1; }
+        34%, 100% { transform: translateX(84px); opacity: 0; }
+      }
+      @keyframes tok2 {
+        0%, 50% { transform: translateX(0); opacity: 0; }
+        54% { opacity: 1; }
+        80% { transform: translateX(84px); opacity: 1; }
+        84%, 100% { transform: translateX(84px); opacity: 0; }
+      }
+    }
+  </style>
+
+  <rect width="800" height="520" rx="18" fill="url(#bg)"/>
+  <rect width="800" height="520" rx="18" fill="url(#dots)"/>
+  <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#ff9bde">Notes that follow you</text>
+  <text x="24" y="62" class="sans" font-size="14" fill="#c8c2e1"><tspan class="mono">stratum vault</tspan> mirrors a note folder into your own pod, and back</text>
+
+  <!-- computer A -->
+  <rect x="24" y="90" width="196" height="206" rx="10" class="boxv"/>
+  <text x="40" y="115" class="sans h">Computer A</text>
+  <text x="40" y="137" class="mono s">~/Notes</text>
+  <g class="mono" font-size="13" fill="#faf9ff">
+    <text x="48" y="170">Plan.md</text>
+    <text x="48" y="192">Ideas.md</text>
+    <text x="48" y="214">trips/Rome.md</text>
+  </g>
+  <text x="40" y="262" class="sans" font-size="12" fill="#c8c2e1">edited in Obsidian,</text>
+  <text x="40" y="278" class="sans" font-size="12" fill="#c8c2e1">or any editor</text>
+
+  <!-- pod -->
+  <rect x="304" y="90" width="192" height="206" rx="10" class="box"/>
+  <text x="320" y="115" class="sans h">Your pod</text>
+  <text x="320" y="137" class="mono s">vault/main/</text>
+  <rect x="320" y="152" width="160" height="50" rx="6" fill="#14393f" stroke="#57efdc"/>
+  <text x="332" y="173" class="mono" font-size="13" fill="#9fe6d6">manifest.json</text>
+  <text x="332" y="192" class="sans" font-size="12" fill="#c8c2e1">names, written last</text>
+  <text x="320" y="226" class="mono s">blobs/</text>
+  <rect x="332" y="236" width="34" height="40" rx="4" class="file"/>
+  <rect x="376" y="236" width="34" height="40" rx="4" class="file"/>
+  <rect x="420" y="236" width="34" height="40" rx="4" class="file"/>
+  <text x="320" y="290" class="sans" font-size="11" fill="#c8c2e1">named by SHA-256</text>
+
+  <!-- computer B -->
+  <rect x="580" y="90" width="196" height="206" rx="10" class="boxv"/>
+  <text x="596" y="115" class="sans h">Computer B</text>
+  <text x="596" y="137" class="mono s">~/Notes</text>
+  <g class="mono" font-size="13" fill="#faf9ff">
+    <text x="604" y="170">Plan.md</text>
+    <text x="604" y="192">Ideas.md</text>
+    <text x="604" y="214">trips/Rome.md</text>
+  </g>
+  <text x="596" y="262" class="sans" font-size="12" fill="#c8c2e1">a second copy, pulled</text>
+  <text x="596" y="278" class="sans" font-size="12" fill="#c8c2e1">from the pod</text>
+
+  <path d="M220 160 H300" class="flow" marker-end="url(#ah)"/>
+  <text x="236" y="150" class="mono" font-size="12" fill="#ff9bde">push</text>
+  <path d="M496 160 H576" class="flow" marker-end="url(#ah)"/>
+  <text x="512" y="150" class="mono" font-size="12" fill="#ff9bde">pull</text>
+  <path d="M576 232 H500" class="flow" stroke-dasharray="4 4" marker-start="url(#ah)" marker-end="url(#ah)"/>
+  <path d="M300 232 H224" class="flow" stroke-dasharray="4 4" marker-start="url(#ah)" marker-end="url(#ah)"/>
+  <text x="510" y="224" class="mono" font-size="12" fill="#c8c2e1">sync</text>
+  <text x="236" y="224" class="mono" font-size="12" fill="#c8c2e1">sync</text>
+  <text x="400" y="322" class="sans" font-size="12" fill="#c8c2e1" text-anchor="middle">Your key signs each request. Readers see only complete revisions.</text>
+
+  <g class="anim tok"><circle cx="216" cy="160" r="10" fill="url(#glow)"/><circle cx="216" cy="160" r="3" fill="#fff"/></g>
+  <g class="anim tok2"><circle cx="492" cy="160" r="10" fill="url(#glow)"/><circle cx="492" cy="160" r="3" fill="#fff"/></g>
+
+  <!-- conflict -->
+  <rect x="24" y="344" width="752" height="156" rx="12" fill="#ff75ce" fill-opacity=".07" stroke="#ff75ce" stroke-opacity=".7"/>
+  <text x="44" y="369" class="sans" font-size="14" font-weight="700" fill="#ff9bde">Both computers changed Plan.md? Nothing is overwritten.</text>
+  <rect x="44" y="384" width="300" height="40" rx="6" class="file"/>
+  <text x="58" y="409" class="mono" font-size="13" fill="#faf9ff">Plan.md</text>
+  <text x="140" y="409" class="sans" font-size="12" fill="#c8c2e1">the pod's version</text>
+  <rect x="44" y="432" width="300" height="40" rx="6" fill="#311830" stroke="#ff75ce"/>
+  <text x="58" y="457" class="mono" font-size="13" fill="#ff9bde">Plan.conflict-3fa9c12e.md</text>
+  <text x="380" y="404" class="sans s">Your version is saved beside the note, named</text>
+  <text x="380" y="422" class="sans s">from its content. Both are kept, in the folder</text>
+  <text x="380" y="440" class="sans s">and in the pod. Merge them by hand, then</text>
+  <text x="380" y="458" class="sans s">delete the conflict file.</text>
+  <text x="44" y="490" class="sans" font-size="12" fill="#c8c2e1">The command finishes the rest and exits with status 69 when something needs your attention.</text>
+</svg>
