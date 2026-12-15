@@ -201,6 +201,7 @@ fn run_local(script: &str) -> Result<(i32, Vec<u8>), CliError> {
         MAX_NODE_CHECK_BYTES,
         "sh",
         CliError::TimedOut("the host check did not finish within the time allowed".to_owned()),
+        &StderrSink::terminal(),
     )
 }
 
@@ -223,6 +224,10 @@ pub(crate) struct SshRemote {
     program: PathBuf,
     destination: String,
     dir: String,
+    /// Whether ssh may ask a question (`BatchMode=yes` when it may not).
+    prompting: Prompting,
+    /// Where what ssh writes to standard error goes.
+    sink: StderrSink,
 }
 
 impl SshRemote {
@@ -233,7 +238,19 @@ impl SshRemote {
             program,
             destination: destination.to_owned(),
             dir: dir.to_owned(),
+            prompting: Prompting::Allowed,
+            sink: StderrSink::terminal(),
         })
+    }
+
+    /// The same remote with its ssh's standard error sent to `sink` and its
+    /// prompting set to `prompting`: for the TUI, which must never let ssh
+    /// write over the screen or ask a question on it.
+    #[cfg(feature = "tui")]
+    pub(crate) fn on_screen(mut self, sink: StderrSink, prompting: Prompting) -> Self {
+        self.sink = sink;
+        self.prompting = prompting;
+        self
     }
 
     /// The `ssh` argument list for `script`: bounded connection and keepalive
@@ -280,6 +297,16 @@ impl SshRemote {
         ]
         .map(str::to_owned)
         .into();
+        // Before `--`, so it is an option and never the destination. With
+        // `Never`, ssh fails instead of asking for a password, a passphrase or
+        // a host-key decision, which nobody could answer over the screen.
+        if self.prompting == Prompting::Never {
+            let dashes = args.len() - 1;
+            args.splice(
+                dashes..dashes,
+                ["-o".to_owned(), "BatchMode=yes".to_owned()],
+            );
+        }
         args.push(self.destination.clone());
         args.push(format!("sh -c '{script}'"));
         Ok(args)
@@ -300,6 +327,7 @@ impl SshRemote {
                 COMMAND_LIMIT.as_secs(),
                 self.destination
             )),
+            &self.sink,
         )
     }
 
@@ -741,6 +769,7 @@ fn run_bounded(
     max_out: usize,
     what: &str,
     timed_out: CliError,
+    sink: &StderrSink,
 ) -> Result<(i32, Vec<u8>), CliError> {
     let mut child = Command::new(program)
         .args(args)
@@ -758,7 +787,7 @@ fn run_bounded(
     let echo = child
         .stderr
         .take()
-        .map(|stderr| echo_stderr(stderr, StderrSink::terminal()));
+        .map(|stderr| echo_stderr(stderr, sink.clone()));
     let mut input = child.stdin.take();
     let data = stdin.to_vec();
     let writer = thread::spawn(move || {

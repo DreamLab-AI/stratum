@@ -54,6 +54,9 @@ pub(super) struct ReconnectSpec {
     pub(super) admin_port: u16,
     pub(super) url: LoopbackUrl,
     pub(super) sink: StderrSink,
+    /// The host-side check (#157), made on every reconnect; `None` when the
+    /// TUI was not given an exchange directory (no `--ssh` check).
+    pub(super) check: Option<Box<super::host_check::HostCheck>>,
 }
 
 /// Work for the worker.
@@ -267,6 +270,19 @@ fn reconnect(base: &Session, spec: &ReconnectSpec, pinned: DidNostr) -> Msg {
             }
         }
     };
+    // The host's own check first (#157): a refusal ends the forward, and no
+    // signed request is sent through it. The reason is shown on the screen.
+    if let Some(check) = &spec.check {
+        if let Err(err) = check.run(pinned) {
+            drop(tunnel);
+            return Msg::Reconnected {
+                link: None,
+                outcome: Outcome::Failed(CliError::Refused(format!(
+                    "reconnect refused by the host check: {err}"
+                ))),
+            };
+        }
+    }
     let session = base.for_node(spec.url.clone(), Some(tunnel.socket().to_path_buf()));
     match read_pinned(&session, pinned) {
         Ok(view) => Msg::Reconnected {

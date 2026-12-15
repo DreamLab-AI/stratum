@@ -1401,6 +1401,7 @@ fn spec_for(program: PathBuf, node: &StandIn, sink: &StderrSink) -> ReconnectSpe
         admin_port: node.port,
         url: node.url(),
         sink: sink.clone(),
+        check: None,
     }
 }
 
@@ -1878,4 +1879,323 @@ fn n4_a_node_that_is_the_pinned_one_again_clears_the_mismatch_on_any_screen() {
     ));
     assert_eq!(state.pin_state, PinState::Pinned(did(1)));
     assert!(!state.trust_lines().iter().any(|l| l.contains("MISMATCH")));
+}
+
+// ------------------------------------------------------------ #157: host check
+
+/// A stand-in `ssh` for the host check. It records every call (`calls`), then
+/// by its last argument: `check-node` answers with the contents of `reply` and
+/// exits with the number in `code` (after writing a line to standard error),
+/// any other remote command prints `settled`, and a forward becomes the relay
+/// of this test binary, as `stand_in_ssh` does.
+fn host_ssh(dir: &Path, settled: DidNostr, code: i32, reply: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("test binary");
+    let name = format!(
+        "{}::s2_relay_helper",
+        module_path!().split_once("::").map_or("", |(_, rest)| rest)
+    );
+    let file = stratum_node_config::exchange::SettledFile {
+        version: stratum_node_config::exchange::EXCHANGE_VERSION,
+        node_did: settled,
+        node_account: Some("stratum-node".to_owned()),
+        written_at: None,
+    };
+    fs::write(dir.join("settled"), file.to_bytes()).expect("settled");
+    fs::write(dir.join("code"), code.to_string()).expect("code");
+    fs::write(dir.join("reply"), reply).expect("reply");
+    let script = format!(
+        "#!/bin/sh\nd='{d}'\necho \"$*\" >> \"$d/calls\"\nfor last; do :; done\n\
+         case \"$last\" in\n\
+         \"sh -c \"*check-node*) printf 'debug1: the check ran\\n' >&2; cat \"$d/reply\"; exit \"$(cat \"$d/code\")\" ;;\n\
+         \"sh -c \"*) cat \"$d/settled\"; exit 0 ;;\n\
+         esac\n\
+         tunnel=\"\"\nwhile [ \"$1\" != \"--\" ]; do\n  case \"$1\" in -L) tunnel=\"$2\"; shift ;; esac\n  shift\ndone\n\
+         {RELAY}=\"$tunnel\" exec '{exe}' '{name}' --exact --nocapture --test-threads=1 >/dev/null\n",
+        d = dir.display(),
+        exe = exe.display(),
+    );
+    let program = dir.join("ssh");
+    fs::write(&program, script).expect("script");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod");
+    program
+}
+
+/// The calls the stand-in `ssh` was given, one line each.
+fn host_calls(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn good_reply(node: DidNostr) -> String {
+    stratum_node_config::exchange::node_check_reply(node, 1001)
+}
+
+fn signed_count(node: &StandIn) -> usize {
+    node.requests()
+        .iter()
+        .filter(|r| r.authorization.is_some())
+        .count()
+}
+
+/// The options of a TUI reached with `--ssh` and `--exchange` to `node`.
+fn host_options(program: PathBuf, node: &StandIn) -> TuiOptions {
+    TuiOptions {
+        ssh: Some("alice@host.example".to_owned()),
+        admin_port: node.port,
+        exchange: Some("/run/stratum-deploy/forum".to_owned()),
+        ssh_program: Some(program),
+        ..TuiOptions::default()
+    }
+}
+
+/// What `Session::tui` does between opening the forward and opening the
+/// screen, then, only if that let it through, the first signed request the
+/// screen would make (the Audit screen's checkpoint). Returns the verdict.
+fn connect_then_first_signed_request(
+    node: &StandIn,
+    options: &TuiOptions,
+    sink: &StderrSink,
+    key_dir: &Path,
+) -> Result<(), CliError> {
+    let base = session_for(node, Some(operator_key(key_dir)));
+    let mut link = open_link(&base, options, sink)?;
+    let initial = link.session.status_view()?;
+    host_check_on_connect(&mut link, options, sink, initial.ready.node_did)?;
+    // The stand-in node answers only `/readyz`: the request is what counts,
+    // and the caller counts the signed ones it received.
+    let _ = worker::fetch(&FetchJob {
+        session: link.session.clone(),
+        screen: Screen::Audit,
+        pinned: initial.ready.node_did,
+        audit_cursor: None,
+    });
+    Ok(())
+}
+
+#[test]
+fn t157_a_passing_check_on_connect_lets_the_screen_sign_and_asks_for_the_account_from_settled_json()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_answering(did(1), 0);
+    let program = host_ssh(dir.path(), did(1), 0, &good_reply(did(1)));
+    let sink = StderrSink::terminal();
+    let keys = tempfile::tempdir().expect("keys");
+    connect_then_first_signed_request(&node, &host_options(program, &node), &sink, keys.path())
+        .expect("the check passes");
+    assert!(signed_count(&node) > 0, "the harness does sign when let");
+    let calls = host_calls(dir.path());
+    let check = calls
+        .iter()
+        .find(|c| c.contains("check-node"))
+        .expect("the host check ran");
+    assert!(check.contains("--account stratum-node"), "{check}");
+    assert!(check.contains("--admin-port"), "{check}");
+    assert!(check.contains(&did(1).to_string()), "{check}");
+    assert!(
+        !check.contains("BatchMode"),
+        "on the ordinary terminal ssh may ask, as connect's does: {check}"
+    );
+}
+
+#[test]
+fn t157_a_refused_check_on_connect_sends_no_signed_request() {
+    // Every status but 0 with the exact reply is a refusal: refused (10),
+    // could not check (11), its own arguments (12), not installed (127), the
+    // clap usage error (2), ssh's own failure (255), and an exit 0 whose reply
+    // is empty, names another node, or names the root account.
+    let cases: Vec<(i32, String)> = vec![
+        (10, good_reply(did(1))),
+        (11, String::new()),
+        (12, String::new()),
+        (127, String::new()),
+        (2, String::new()),
+        (255, String::new()),
+        (0, String::new()),
+        (0, "ok\n".to_owned()),
+        (0, good_reply(did(2))),
+        (
+            0,
+            stratum_node_config::exchange::node_check_reply(did(1), 0),
+        ),
+    ];
+    for (code, reply) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = node_answering(did(1), 0);
+        let program = host_ssh(dir.path(), did(1), code, &reply);
+        let sink = StderrSink::terminal();
+        let keys = tempfile::tempdir().expect("keys");
+        let verdict = connect_then_first_signed_request(
+            &node,
+            &host_options(program, &node),
+            &sink,
+            keys.path(),
+        );
+        assert!(
+            verdict.is_err(),
+            "status {code} with reply {reply:?} is a refusal"
+        );
+        assert_eq!(signed_count(&node), 0, "status {code}: nothing was signed");
+    }
+}
+
+#[test]
+fn t157_a_host_without_check_node_gets_the_clear_message_connect_gives() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_answering(did(1), 0);
+    let program = host_ssh(dir.path(), did(1), 127, "");
+    let sink = StderrSink::terminal();
+    let keys = tempfile::tempdir().expect("keys");
+    let err =
+        connect_then_first_signed_request(&node, &host_options(program, &node), &sink, keys.path())
+            .expect_err("an older host");
+    let text = err.to_string();
+    assert!(
+        text.contains("upgrade stratum-deploy on the host"),
+        "{text}"
+    );
+    assert!(text.contains("Nothing signed was sent"), "{text}");
+    assert_eq!(signed_count(&node), 0);
+}
+
+#[test]
+fn t157_a_settled_file_that_names_another_node_is_refused_before_anything_is_signed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_answering(did(1), 0);
+    let program = host_ssh(dir.path(), did(2), 0, &good_reply(did(1)));
+    let sink = StderrSink::terminal();
+    let keys = tempfile::tempdir().expect("keys");
+    let err =
+        connect_then_first_signed_request(&node, &host_options(program, &node), &sink, keys.path())
+            .expect_err("another node");
+    assert!(err.to_string().contains("settled.json names node"), "{err}");
+    assert_eq!(signed_count(&node), 0);
+}
+
+#[test]
+fn t157_ssh_and_exchange_go_together_and_without_ssh_nothing_changes() {
+    let mut options = TuiOptions {
+        ssh: Some("alice@host.example".to_owned()),
+        ..TuiOptions::default()
+    };
+    assert!(
+        check_exchange_option(&options).is_err(),
+        "--ssh alone cannot make the check"
+    );
+    options.exchange = Some("/run/stratum-deploy/forum".to_owned());
+    assert!(check_exchange_option(&options).is_ok());
+    options.ssh = None;
+    assert!(
+        check_exchange_option(&options).is_err(),
+        "--exchange alone has no host"
+    );
+    assert!(check_exchange_option(&TuiOptions::default()).is_ok());
+
+    // Without --ssh no host check is made and no ssh is run.
+    let node = node_answering(did(1), 0);
+    let base = session_for(&node, None);
+    let sink = StderrSink::terminal();
+    let mut link = open_link(&base, &TuiOptions::default(), &sink).expect("a plain link");
+    host_check_on_connect(&mut link, &TuiOptions::default(), &sink, did(1)).expect("nothing to do");
+    assert!(link.reconnect.is_none(), "no spec, so no reconnect check");
+}
+
+/// A reconnect spec with the host check established, then made to answer
+/// differently.
+fn spec_with_check(dir: &Path, node: &StandIn, sink: &StderrSink, program: &Path) -> ReconnectSpec {
+    let options = host_options(program.to_path_buf(), node);
+    let mut spec = spec_for(program.to_path_buf(), node, sink);
+    let remote = crate::ssh::SshRemote::new(
+        program.to_path_buf(),
+        &spec.destination,
+        options.exchange.as_deref().expect("exchange"),
+    )
+    .expect("remote");
+    let check =
+        super::host_check::HostCheck::establish(remote, sink, node.port, &spec.destination, did(1))
+            .expect("the first check passes");
+    spec.check = Some(Box::new(check.for_screen(sink)));
+    let _ = dir;
+    spec
+}
+
+#[test]
+fn t157_a_refused_check_on_reconnect_keeps_no_forward_shows_why_and_sends_nothing_signed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_answering(did(1), 0);
+    let program = host_ssh(dir.path(), did(1), 0, &good_reply(did(1)));
+    let sink = StderrSink::terminal();
+    let (tx, lines) = mpsc::channel();
+    let keys = tempfile::tempdir().expect("keys");
+    let spec = spec_with_check(dir.path(), &node, &sink, &program);
+    sink.route_to(tx);
+    // From now the host refuses: something else owns the port.
+    fs::write(dir.path().join("code"), "10").expect("code");
+    let (mut runner, _ssh) = runner_for(
+        session_for(&node, Some(operator_key(keys.path()))),
+        did(1),
+        Some(spec),
+    );
+    runner.ssh_lines = lines;
+    runner.state.screen = Screen::Audit;
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let started = Instant::now();
+    let mut asked = false;
+    let mut next = |_: Duration| {
+        if !asked {
+            asked = true;
+            return Ok(Some(key('c')));
+        }
+        thread::sleep(Duration::from_millis(20));
+        Ok((started.elapsed() > Duration::from_secs(3)).then(|| key('q')))
+    };
+    run_loop(&mut terminal, &mut runner, &mut next).expect("loop");
+    assert!(runner.tunnel.is_none(), "no forward is kept");
+    let shown = runner
+        .state
+        .last_error
+        .clone()
+        .expect("the reason is shown");
+    assert!(shown.contains("host check"), "{shown}");
+    assert_eq!(signed_count(&node), 0, "no signed request was sent");
+    // ssh's line from the check went to the sink, not to the screen.
+    let said = runner.state.ssh_note.clone().expect("ssh said something");
+    assert!(said.contains("the check ran"), "{said}");
+    let rendered = render_to_string(&runner.state, 100, 30);
+    assert!(!rendered.contains('\x1b'));
+}
+
+#[test]
+fn t157_a_passing_check_on_reconnect_hands_the_forward_back_and_runs_with_batchmode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_answering(did(1), 0);
+    let program = host_ssh(dir.path(), did(1), 0, &good_reply(did(1)));
+    let sink = StderrSink::terminal();
+    let (tx, _lines) = mpsc::channel();
+    let spec = spec_with_check(dir.path(), &node, &sink, &program);
+    sink.route_to(tx);
+    let before = host_calls(dir.path()).len();
+    let msg = worker::run(Job::Reconnect {
+        base: session_for(&node, None),
+        spec,
+        pinned: did(1),
+    });
+    let Msg::Reconnected { link, outcome } = msg else {
+        panic!("a reconnect answers with Reconnected");
+    };
+    assert!(link.is_some(), "the forward is handed back: {outcome:?}");
+    let calls = host_calls(dir.path());
+    let check = calls[before..]
+        .iter()
+        .find(|c| c.contains("check-node"))
+        .expect("the check ran on the reconnect");
+    let dashes = check.split(' ').position(|a| a == "--").expect("--");
+    let batch = check
+        .split(' ')
+        .position(|a| a == "BatchMode=yes")
+        .expect("BatchMode=yes on the check from the screen");
+    assert!(batch < dashes, "an option, before the destination: {check}");
 }

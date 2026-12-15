@@ -19,6 +19,7 @@
 //! detected for that one request, and a signed read that reached it could be
 //! replayed within its validity window (reads skip the replay table).
 
+mod host_check;
 mod known_nodes;
 #[cfg(test)]
 mod tests;
@@ -46,6 +47,7 @@ use ratatui::{Frame, Terminal};
 use serde::{Deserialize, Deserializer};
 use stratum_node_core::DidNostr;
 
+use self::host_check::HostCheck;
 use self::known_nodes::{known_nodes_path, pin_known_node};
 use self::worker::{AuditPage, FetchJob, Fetched, Job, Msg, Outcome, ReconnectSpec};
 use crate::client::Observer;
@@ -55,7 +57,7 @@ use crate::exit;
 use crate::output::{sanitize, Output};
 use crate::redact::redact;
 use crate::session::Session;
-use crate::ssh::{Prompting, StderrSink, Tunnel};
+use crate::ssh::{Prompting, SshRemote, StderrSink, Tunnel};
 use crate::url::LoopbackUrl;
 use crate::views::{status_lines, StatusView};
 use crate::wire::Readyz;
@@ -89,6 +91,11 @@ pub struct TuiOptions {
     pub ssh: Option<String>,
     /// Remote loopback admin port forwarded when `ssh` is set (default 7460).
     pub admin_port: u16,
+    /// The exchange directory the host flow printed, the same as
+    /// `stratum connect --exchange`. Required with `ssh`: the node account
+    /// the host check needs is read from its `settled.json`. Without `ssh`
+    /// it is refused, since there is no host to check.
+    pub exchange: Option<String>,
     /// Expected node DID to pin before any signed request (TU11).
     pub expect_node: Option<DidNostr>,
     /// Optional path to write redacted request debug lines (TU13). None by default.
@@ -103,6 +110,7 @@ impl Default for TuiOptions {
         Self {
             ssh: None,
             admin_port: 7460,
+            exchange: None,
             expect_node: None,
             debug_log: None,
             ssh_program: None,
@@ -1476,10 +1484,11 @@ impl Session {
             stdin_tty: io::stdin().is_terminal(),
             stdout_tty: io::stdout().is_terminal(),
         })?;
+        check_exchange_option(options)?;
         let log = open_debug_log(options)?;
         let base = observed_session(self, log.as_ref());
         let sink = StderrSink::terminal();
-        let link = open_link(&base, options, &sink)?;
+        let mut link = open_link(&base, options, &sink)?;
         // TU11: read /readyz and pin the DID before any signed request, and
         // before the terminal leaves its ordinary mode.
         let initial = link.session.status_view()?;
@@ -1489,11 +1498,57 @@ impl Session {
             &link.key,
             initial.ready.node_did,
         )?;
+        host_check_on_connect(&mut link, options, &sink, initial.ready.node_did)?;
         if let Some(log) = &log {
             log.line(&format!("connected to {}", initial.ready.node_did));
         }
         run_interface(link, &initial, source, log, &sink)
     }
+}
+
+/// `--ssh` and `--exchange` go together (#157): the host check reads the node
+/// account from the exchange directory, and there is no host without `--ssh`.
+fn check_exchange_option(options: &TuiOptions) -> Result<(), CliError> {
+    match (&options.ssh, &options.exchange) {
+        (Some(_), None) => {
+            return Err(CliError::Usage(
+                "--ssh needs --exchange <DIR>, the exchange directory the host flow printed: \
+                 the host check (stratum-deploy check-node) reads the node account from its \
+                 settled.json, as stratum connect does"
+                    .to_owned(),
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(CliError::Usage(
+                "--exchange is for the host check made over --ssh; give --ssh too, or drop it"
+                    .to_owned(),
+            ))
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// #157: the host-side check `stratum connect` makes, for a TUI reached with
+/// `--ssh`: before the screen opens, so before any signed request, and kept
+/// in the link for each reconnect from the screen. Without `--ssh` it does
+/// nothing.
+///
+/// # Errors
+/// A refusal when the check does not pass: the TUI does not open.
+fn host_check_on_connect(
+    link: &mut Link,
+    options: &TuiOptions,
+    sink: &StderrSink,
+    pinned: DidNostr,
+) -> Result<(), CliError> {
+    let (Some(spec), Some(dir)) = (link.reconnect.as_mut(), options.exchange.as_deref()) else {
+        return Ok(());
+    };
+    let remote = SshRemote::new(spec.program.clone(), &spec.destination, dir)?;
+    let check = HostCheck::establish(remote, sink, spec.admin_port, &spec.destination, pinned)?;
+    spec.check = Some(Box::new(check.for_screen(sink)));
+    Ok(())
 }
 
 /// Opens the debug log when `--debug-log` is given, and only then (TU13).
@@ -1561,6 +1616,7 @@ fn open_link(base: &Session, options: &TuiOptions, sink: &StderrSink) -> Result<
             admin_port: options.admin_port,
             url,
             sink: sink.clone(),
+            check: None,
         }),
     })
 }
