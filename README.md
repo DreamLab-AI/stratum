@@ -22,7 +22,7 @@ Stratum turns a Linux host into a shared home for personal data, scheduled jobs 
 | --- | --- |
 | **32 in-place upgrades** | Four nodes moved across eight version changes from alpha.19 to alpha.27 without a rollback. The records cover audit continuity without re-hashing the chain. [Release history](docs/status.md#where-it-stands) |
 | **Pod access to the admin listener closed on all four nodes** | After alpha.27, the pod server's network namespace could no longer connect to the admin listener. Host loopback still worked. [Before and after](docs/evidence/step-5/alpha27-host-run.md#alpha27-listener) |
-| **A backup restored into fresh volumes** | The alpha.25 drill also caught two faults, one in memory restore and one in backup recipient recovery. Both have since been fixed. Replacing live volumes remains untested. [Restore drill](docs/evidence/step-5/alpha25-host-run.md) |
+| **A backup restored into fresh volumes** | The memory restore passed on rerun with the fix for #115. Operators must still set backup recipients again on the restored signer. Alpha.28 names the command if a backup is refused. Replacing live volumes remains untested. [Restore drill](docs/evidence/step-5/alpha25-host-run.md) |
 | **Both edits survived a conflict** | Two folders on one machine edited the same note. Sync kept the other version alongside it. [Vault run](docs/evidence/step-5/alpha26-host-run.md#alpha26-vault) |
 | **Two hosts exchanged memory under a grant** | The trial used entries seeded by SQL and did not exercise `memory remote retrieve`. [Two-host trial](docs/evidence/step-4/step-4e-two-host-run.md) |
 
