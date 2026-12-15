@@ -134,7 +134,6 @@ pub struct Session {
     output: Output,
     socket: Option<PathBuf>,
     /// Told about every request this session makes (`--debug-log`, TU13).
-    #[cfg(feature = "tui")]
     observer: Option<crate::client::Observer>,
 }
 
@@ -147,7 +146,6 @@ impl Session {
             key_file,
             output,
             socket: None,
-            #[cfg(feature = "tui")]
             observer: None,
         }
     }
@@ -160,7 +158,6 @@ impl Session {
             key_file: self.key_file.clone(),
             output: self.output,
             socket,
-            #[cfg(feature = "tui")]
             observer: self.observer.clone(),
         }
     }
@@ -615,7 +612,6 @@ impl Session {
             Some(socket) => Client::over_socket(self.url.clone(), socket.clone()),
             None => Client::new(self.url.clone()),
         };
-        #[cfg(feature = "tui")]
         let client = client.observed_by(self.observer.clone());
         Ok(client)
     }

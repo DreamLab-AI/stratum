@@ -8,8 +8,9 @@ use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -342,6 +343,7 @@ fn tu20_a_node_that_does_not_report_signer_or_pod_is_said_not_to() {
     });
     let ready: Readyz = serde_json::from_value(raw.clone()).expect("readyz");
     let mut state = TuiState::new("x", ColorMode::NoColor);
+    state.pin(node, PinSource::ExpectNode);
     state.apply_readyz(&ready, &raw).expect("apply");
     let text = state.status_lines.join("\n");
     assert!(text.contains("signer: not reported by this node"), "{text}");
@@ -358,6 +360,7 @@ fn tu20_restore_hold_and_degraded_are_words() {
     });
     let ready: Readyz = serde_json::from_value(raw.clone()).expect("readyz");
     let mut state = TuiState::new("x", ColorMode::NoColor);
+    state.pin(node, PinSource::ExpectNode);
     state.apply_readyz(&ready, &raw).expect("apply");
     let rendered = render_to_string(&state, 100, 28);
     assert!(rendered.contains("DEGRADED"), "{rendered}");
@@ -451,7 +454,7 @@ fn tu22_equal_and_unreadable_versions_are_said_so() {
 }
 
 #[test]
-fn tu22_every_upgrade_section_the_screen_can_name_exists_in_the_deploy_guide() {
+fn tu22_every_upgrade_section_the_screen_names_exists_in_the_deploy_guide() {
     let guide =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/README.md"));
     let Ok(guide) = guide else {
@@ -462,10 +465,37 @@ fn tu22_every_upgrade_section_the_screen_can_name_exists_in_the_deploy_guide() {
         );
         return;
     };
+    let mut named = 0;
+    for patch in 1..=60 {
+        for build in ["", "+build5"] {
+            let node = format!("0.1.0-alpha.{patch}{build}");
+            let text = upgrade_lines(Some(&node)).join("\n");
+            let release = format!("0.1.0-alpha.{patch}");
+            if !text.contains("NODE IS OLDER") {
+                continue;
+            }
+            if text.contains(&format!("section 'Upgrading from {release}'")) {
+                named += 1;
+                assert!(
+                    guide.contains(&format!("## Upgrading from `{release}`")),
+                    "the screen names a section the guide lacks for {node}: {text}"
+                );
+            } else {
+                assert!(
+                    text.contains("no per-release section"),
+                    "an unnamed section is said so for {node}: {text}"
+                );
+            }
+        }
+    }
+    assert!(named > 0, "the screen names sections for some releases");
+    let plain = upgrade_lines(Some("0.1.0-alpha.9+build5")).join("\n");
     assert!(
-        guide.contains("## Upgrading from `0.1.0-alpha.26`"),
-        "the section the Upgrade screen names has this heading form"
+        plain.contains("section 'Upgrading from 0.1.0-alpha.9'"),
+        "{plain}"
     );
+    let too_old = upgrade_lines(Some("0.1.0-alpha.3")).join("\n");
+    assert!(!too_old.contains("section 'Upgrading from"), "{too_old}");
 }
 
 // ---------------------------------------------------------------------- TU23
@@ -580,54 +610,114 @@ fn tu23_members_peers_and_audit_fields_are_escaped_through_the_refresh_path() {
 // ---------------------------------------------------------------------- TU24
 
 #[test]
-fn tu24_every_key_is_in_the_footer_and_in_the_help() {
+fn tu24_the_footer_and_the_help_show_every_binding_of_the_table() {
     let mut state = TuiState::new("127.0.0.1:7460", ColorMode::NoColor);
-    let footer = render_to_string(&state, 100, 28);
-    for key in [
-        "1-8:screen",
-        "Tab/Shift-Tab:next/prev",
-        "j/k:scroll",
-        "r:refresh",
-        "c:reconnect",
-        "?:help",
-        "q/Esc:quit",
-    ] {
-        assert!(footer.contains(key), "footer names {key}: {footer}");
+    let footer = render_to_string(&state, 120, 28);
+    for binding in BINDINGS {
+        assert!(
+            footer.contains(binding.footer),
+            "footer names {}: {footer}",
+            binding.footer
+        );
     }
     state.show_help = true;
-    let help = render_to_string(&state, 100, 28);
-    for key in [
-        "1..8",
-        "Tab/Shift-Tab",
-        "j/k, Up/Down",
-        "  r ",
-        "  c ",
-        "  ? ",
-        "q / Esc",
-        "SSH host key",
-        "trust anchor",
-    ] {
-        assert!(help.contains(key), "help names {key}: {help}");
+    let help = render_to_string(&state, 120, 40);
+    for binding in BINDINGS {
+        assert!(
+            help.contains(binding.help_keys)
+                && help.contains(&binding.help_text.chars().take(20).collect::<String>()),
+            "help names {}: {help}",
+            binding.help_keys
+        );
+    }
+    assert!(help.contains("trust anchor"), "{help}");
+}
+
+/// A state in which each key that does anything changes something visible.
+fn state_for_key_probe(code: KeyCode) -> TuiState {
+    let mut state = TuiState::new("x", ColorMode::NoColor);
+    state.screen = if code == KeyCode::Char('8') {
+        Screen::Status
+    } else {
+        Screen::Upgrade
+    };
+    state.node_version = Some("0.1.0-alpha.9".to_owned());
+    state.scroll = 1;
+    state
+}
+
+#[test]
+fn tu24_a_key_does_something_exactly_when_the_table_lists_it() {
+    let mut candidates: Vec<KeyCode> = (0x20_u8..0x7f)
+        .map(|b| KeyCode::Char(char::from(b)))
+        .collect();
+    candidates.extend([
+        KeyCode::Tab,
+        KeyCode::BackTab,
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Esc,
+        KeyCode::Enter,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::Backspace,
+    ]);
+    let listed: Vec<KeyCode> = BINDINGS
+        .iter()
+        .flat_map(|b| b.keys.iter().copied())
+        .collect();
+    for code in &listed {
+        assert!(candidates.contains(code), "the probe covers {code:?}");
+    }
+    for code in candidates {
+        let mut state = state_for_key_probe(code);
+        let (screen, scroll) = (state.screen, state.scroll);
+        let action = state.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let acted = action != Action::None
+            || state.screen != screen
+            || state.scroll != scroll
+            || state.show_help;
+        assert_eq!(
+            acted,
+            listed.contains(&code),
+            "{code:?}: acted {acted}, listed {}",
+            listed.contains(&code)
+        );
     }
 }
 
 #[test]
-fn tu24_no_key_does_more_than_navigate_refresh_reconnect_or_quit() {
-    let mut state = TuiState::new("x", ColorMode::NoColor);
-    for code in "abcdefghijklmnopqrstuvwxyz0123456789?".chars() {
-        let key = KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE);
-        let action = state.handle_key(key);
-        assert!(
-            matches!(
-                action,
-                Action::None | Action::Refresh | Action::Reconnect | Action::Quit
-            ),
-            "{code}: {action:?}"
-        );
-        state.show_help = false;
-    }
-    let reconnect = state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-    assert_eq!(reconnect, Action::Reconnect, "c asks to reconnect");
+fn tu24_no_key_makes_the_loop_send_anything_but_a_get() {
+    let node = node_answering(did(1), 0);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let session = session_for(&node, Some(operator_key(dir.path())));
+    let (mut runner, _ssh) = runner_for(session, did(1), None);
+    let mut script: Vec<KeyCode> = BINDINGS
+        .iter()
+        .flat_map(|b| b.keys.iter().copied())
+        .filter(|code| !matches!(code, KeyCode::Char('q') | KeyCode::Esc))
+        .collect();
+    script.reverse();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let mut next = |_: Duration| {
+        thread::sleep(Duration::from_millis(40));
+        Ok(Some(Event::Key(KeyEvent::new(
+            script.pop().unwrap_or(KeyCode::Char('q')),
+            KeyModifiers::NONE,
+        ))))
+    };
+    let quit = run_loop(&mut terminal, &mut runner, &mut next).expect("loop");
+    assert!(quit, "the script ended with q");
+    let seen = node.requests();
+    assert!(!seen.is_empty(), "the keys made the interface ask the node");
+    assert!(
+        seen.iter().all(|r| r.request_line.starts_with("GET ")),
+        "only reads were sent: {seen:?}"
+    );
 }
 
 // ---------------------------------------------------------------------- TU11
@@ -1018,14 +1108,32 @@ fn tu13_the_log_path_is_checked_before_it_is_opened() {
 }
 
 #[test]
-fn tu13_no_file_is_written_without_the_option() {
-    let (_dir, path) = tmp_known_nodes();
-    // A TUI run without `--debug-log` opens no log: the only file it may
-    // write is TU11's known-nodes record, and only after a yes.
-    assert!(!path.exists(), "nothing exists before a record");
-    let outcome = pin_known_node(&path, "n", did(1), || Ok(false));
-    assert!(outcome.is_err(), "a no");
-    assert!(!path.exists(), "and nothing was written");
+fn tu13_no_debug_log_is_opened_without_the_option_and_one_is_with_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let none = open_debug_log(&TuiOptions::default()).expect("no option");
+    assert!(none.is_none(), "no log without --debug-log");
+    assert_eq!(
+        fs::read_dir(dir.path()).expect("dir").count(),
+        0,
+        "and nothing is written"
+    );
+    let path = dir.path().join("tui.log");
+    let options = TuiOptions {
+        debug_log: Some(path.clone()),
+        ..TuiOptions::default()
+    };
+    assert!(open_debug_log(&options).expect("log").is_some());
+    assert!(path.exists(), "the option is what makes the file");
+}
+
+#[test]
+fn tu13_a_log_with_a_second_name_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("a.log");
+    drop(DebugLog::open(&path).expect("first open"));
+    fs::hard_link(&path, dir.path().join("b.log")).expect("link");
+    let err = DebugLog::open(&path).expect_err("two names");
+    assert!(err.to_string().contains("hard links"), "{err}");
 }
 
 // ------------------------------------------------------------------------ S1
@@ -1045,7 +1153,7 @@ fn runner_for(
         pinned,
         reconnect: spec,
         ssh_lines,
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(AtomicUsize::new(0)),
         log: None,
     });
     (runner, ssh_tx)
@@ -1181,104 +1289,114 @@ fn s1_a_result_applies_to_the_screen_it_was_fetched_for() {
 fn s3_a_signal_flag_ends_the_loop_and_the_loop_is_not_a_quit() {
     let node = node_answering(did(1), 0);
     let (mut runner, _ssh) = runner_for(session_for(&node, None), did(1), None);
-    runner.stop.store(true, Ordering::SeqCst);
+    runner.stop.store(
+        usize::try_from(signal_hook::consts::SIGTERM).expect("positive"),
+        Ordering::SeqCst,
+    );
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
     let quit = run_loop(&mut terminal, &mut runner, &mut |_| Ok(None)).expect("loop");
     assert!(!quit, "a signal is not a quit");
 }
 
-#[test]
-fn s3_sighup_sets_the_flag_and_dropping_removes_the_handler() {
-    let signals = Signals::install().expect("install");
-    let flag = signals.flag();
-    assert!(!flag.load(Ordering::SeqCst), "clear at the start");
-    signal_hook::low_level::raise(signal_hook::consts::SIGHUP).expect("raise");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !flag.load(Ordering::SeqCst) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(flag.load(Ordering::SeqCst), "SIGHUP sets the flag");
-    drop(signals);
-}
+static HOOK_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn s3_the_previous_panic_hook_is_back_after_the_guard() {
-    // The guard puts the hook it replaced back when it is dropped. The terminal
-    // calls it makes need a terminal, so exercise the hook swap alone.
-    let calls = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&calls);
-    let outer = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |_| seen.store(true, Ordering::SeqCst)));
-    let previous: Arc<PanicHook> = Arc::from(std::panic::take_hook());
+    // The panic hook is process-wide: tests that swap it take this lock, and
+    // a panic that is not this test's probe goes to the hook that was there.
+    let _serial = HOOK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let outer: Arc<PanicHook> = Arc::from(std::panic::take_hook());
+    let probed = Arc::new(AtomicBool::new(false));
+    let previous: Arc<PanicHook> = {
+        let (seen, outer) = (Arc::clone(&probed), Arc::clone(&outer));
+        Arc::new(move |info| {
+            if info.payload().downcast_ref::<&str>() == Some(&"probe") {
+                seen.store(true, Ordering::SeqCst);
+            } else {
+                outer(info);
+            }
+        })
+    };
     let guard = TerminalGuard {
         previous_hook: Arc::clone(&previous),
     };
-    std::panic::set_hook(Box::new(|_| {}));
+    // What `enter` installs in its place meanwhile.
+    let meanwhile = Arc::clone(&outer);
+    std::panic::set_hook(Box::new(move |info| meanwhile(info)));
     drop(guard);
     let result = std::panic::catch_unwind(|| panic!("probe"));
-    let _ = std::panic::take_hook();
-    std::panic::set_hook(outer);
+    std::panic::set_hook(Box::new(move |info| outer(info)));
     assert!(result.is_err(), "the probe panicked");
-    assert!(calls.load(Ordering::SeqCst), "the previous hook ran again");
+    assert!(
+        probed.load(Ordering::SeqCst),
+        "the previous hook ran again after the guard"
+    );
 }
 
 // ------------------------------------------------------------------------ S2
 
-const STAND_IN_SSH: &str = r#"#!/bin/sh
-tunnel=""
-while [ "$1" != "--" ]; do
-  case "$1" in -L) tunnel="$2"; shift ;; esac
-  shift
-done
-printf 'debug1: forward is up \033[31mred\n' >&2
-exec python3 -I -c '
-import os, socket, sys, threading
-sock, host, port = sys.argv[1].rsplit(":", 2)
-srv = socket.socket(socket.AF_UNIX)
-srv.bind(sock)
-os.chmod(sock, 0o600)
-srv.listen(16)
-def pipe(a, b):
-    try:
-        while True:
-            d = a.recv(65536)
-            if not d:
-                break
-            b.sendall(d)
-    except OSError:
-        pass
-    finally:
-        try:
-            b.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-while True:
-    c, _ = srv.accept()
-    t = socket.create_connection((host, int(port)))
-    threading.Thread(target=pipe, args=(c, t), daemon=True).start()
-    threading.Thread(target=pipe, args=(t, c), daemon=True).start()
-' "$tunnel"
-"#;
+/// The environment variable that tells the relay helper where to listen and
+/// what to forward to: the `-L` argument, `socket:host:port`.
+const RELAY: &str = "STRATUM_TUI_RELAY";
+
+/// The relay of the stand-in `ssh`: listens on a Unix socket and copies each
+/// connection to a TCP address, as `ssh -L` does. It does nothing unless the
+/// stand-in `ssh` started it, so it passes at once in an ordinary run.
+#[test]
+fn s2_relay_helper() {
+    let Some(spec) = std::env::var_os(RELAY) else {
+        return;
+    };
+    let spec = spec.to_string_lossy().into_owned();
+    let mut parts = spec.rsplitn(3, ':');
+    let (port, host, socket) = (
+        parts.next().expect("port").to_owned(),
+        parts.next().expect("host").to_owned(),
+        parts.next().expect("socket").to_owned(),
+    );
+    let listener = UnixListener::bind(&socket).expect("bind");
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("chmod");
+    for client in listener.incoming().flatten() {
+        let Ok(target) = TcpStream::connect(format!("{host}:{port}")) else {
+            continue;
+        };
+        let (mut from, mut to) = (client, target);
+        let (mut from_back, mut to_back) = (
+            from.try_clone().expect("clone"),
+            to.try_clone().expect("clone"),
+        );
+        thread::spawn(move || {
+            let _ = io::copy(&mut from, &mut to);
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+        thread::spawn(move || {
+            let _ = io::copy(&mut to_back, &mut from_back);
+            let _ = from_back.shutdown(std::net::Shutdown::Write);
+        });
+    }
+}
 
 /// A stand-in `ssh` in `dir`: it writes a line with an escape to standard
-/// error, then relays the socket to the stand-in node, as the connect tests'
-/// stand-in does. `None` when `python3` is not there to relay.
-fn stand_in_ssh(dir: &Path) -> Option<PathBuf> {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        let _ = writeln!(
-            io::stderr(),
-            "SKIPPED the stand-in ssh test: python3 is not available"
-        );
-        return None;
-    }
+/// error, then becomes the relay of this test binary, which serves the forward
+/// to the stand-in node. No other program is needed.
+fn stand_in_ssh(dir: &Path) -> PathBuf {
+    let exe = std::env::current_exe().expect("test binary");
+    let name = format!(
+        "{}::s2_relay_helper",
+        module_path!().split_once("::").map_or("", |(_, rest)| rest)
+    );
+    let script = format!(
+        "#!/bin/sh\ntunnel=\"\"\nwhile [ \"$1\" != \"--\" ]; do\n  case \"$1\" in -L) tunnel=\"$2\"; shift ;; esac\n  shift\ndone\n\
+         printf 'debug1: forward is up \\033[31mred\\n' >&2\n\
+         {RELAY}=\"$tunnel\" exec '{}' '{name}' --exact --nocapture --test-threads=1 >/dev/null\n",
+        exe.display()
+    );
     let program = dir.join("ssh");
-    fs::write(&program, STAND_IN_SSH).expect("script");
+    fs::write(&program, script).expect("script");
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod");
-    Some(program)
+    program
 }
 
 fn spec_for(program: PathBuf, node: &StandIn, sink: &StderrSink) -> ReconnectSpec {
@@ -1294,9 +1412,7 @@ fn spec_for(program: PathBuf, node: &StandIn, sink: &StderrSink) -> ReconnectSpe
 #[test]
 fn s2_reconnect_reopens_the_forward_and_routes_ssh_stderr_away_from_the_screen() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let Some(program) = stand_in_ssh(dir.path()) else {
-        return;
-    };
+    let program = stand_in_ssh(dir.path());
     let node = node_answering(did(1), 0);
     let sink = StderrSink::terminal();
     let (tx, lines) = mpsc::channel();
@@ -1361,9 +1477,7 @@ fn s2_reconnect_reopens_the_forward_and_routes_ssh_stderr_away_from_the_screen()
 #[test]
 fn s2_a_reconnect_to_a_node_with_another_did_keeps_no_forward() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let Some(program) = stand_in_ssh(dir.path()) else {
-        return;
-    };
+    let program = stand_in_ssh(dir.path());
     let impostor = node_answering(did(2), 0);
     let sink = StderrSink::terminal();
     let (tx, _lines) = mpsc::channel();
@@ -1418,4 +1532,295 @@ fn s2_a_stand_in_ssh_that_ends_at_once_is_an_error_not_a_forward() {
         .recv_timeout(Duration::from_secs(2))
         .expect("ssh's line");
     assert!(said.contains("Permission denied"), "{said}");
+}
+
+// ------------------------------------------------- pass 2: S-A, S-B, S-C, S-D
+
+#[test]
+fn sa_each_signed_request_of_the_audit_screen_is_preceded_by_its_own_did_check() {
+    // The node answers as the pinned node until it has served the checkpoint,
+    // then as another: a swap between the Audit screen's first and second
+    // signed request.
+    let (first, second) = (did(1), did(2));
+    let swapped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&swapped);
+    let node = StandIn::start(
+        0,
+        Box::new(move |target| {
+            let tail_hash = "cd".repeat(32);
+            let body = if target == "/readyz" {
+                let who = if flag.load(Ordering::SeqCst) {
+                    second
+                } else {
+                    first
+                };
+                readyz_body(who, Health::SignerUpPodUp)
+            } else if target.starts_with("/api/v1/audit/checkpoint") {
+                flag.store(true, Ordering::SeqCst);
+                json!({"sequence": 1, "tail_hash": tail_hash,
+                       "checkpoint": format!("1:{tail_hash}"), "node_did": first.to_string()})
+                .to_string()
+            } else if target.starts_with("/api/v1/audit/records") {
+                json!({"node_did": first.to_string(), "latest_sequence": 1, "has_more": false,
+                       "records": [{"sequence": 1, "time": 5, "kind": "k",
+                                    "actor": "a", "subject": "s"}]})
+                .to_string()
+            } else {
+                return Some((404, "{}".to_owned()));
+            };
+            Some((200, body))
+        }),
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let job = FetchJob {
+        session: session_for(&node, Some(operator_key(dir.path()))),
+        screen: Screen::Audit,
+        pinned: first,
+        audit_cursor: None,
+    };
+    let outcome = worker::fetch(&job);
+    let signed = node
+        .requests()
+        .iter()
+        .filter(|r| r.authorization.is_some())
+        .count();
+    assert!(
+        matches!(outcome, Outcome::Mismatch { observed, .. } if observed == second),
+        "the swap between the two signed reads is caught: {outcome:?}"
+    );
+    assert_eq!(signed, 1, "only the checkpoint was signed, not the tail");
+}
+
+/// A stand-in `ssh` that records its arguments and then fails.
+fn recording_ssh(dir: &Path) -> (PathBuf, PathBuf) {
+    let argv = dir.join("argv");
+    let program = dir.join("ssh");
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n\
+         echo 'Permission denied' >&2\nexit 255\n",
+        argv.display()
+    );
+    fs::write(&program, script).expect("script");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod");
+    (program, argv)
+}
+
+#[test]
+fn sd_a_reconnect_from_the_screen_never_lets_ssh_prompt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (program, argv) = recording_ssh(dir.path());
+    let node = node_answering(did(1), 0);
+    let sink = StderrSink::terminal();
+    let (tx, _lines) = mpsc::channel();
+    sink.route_to(tx);
+    let _ = worker::run(Job::Reconnect {
+        base: session_for(&node, None),
+        spec: spec_for(program, &node, &sink),
+        pinned: did(1),
+    });
+    let given: Vec<String> = fs::read_to_string(&argv)
+        .expect("ssh ran")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let dashes = given.iter().position(|a| a == "--").expect("--");
+    assert!(
+        given[..dashes].iter().any(|a| a == "BatchMode=yes"),
+        "BatchMode=yes is an option, before the destination: {given:?}"
+    );
+}
+
+#[test]
+fn sb_a_reconnect_asked_while_a_job_is_in_flight_runs_when_it_ends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (program, argv) = recording_ssh(dir.path());
+    let release = Arc::new(AtomicBool::new(false));
+    let hold = Arc::clone(&release);
+    let node = StandIn::start(
+        0,
+        Box::new(move |target| {
+            let waited = Instant::now();
+            while !hold.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(10) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Some(if target == "/readyz" {
+                (200, readyz_body(did(1), Health::SignerUpPodUp))
+            } else {
+                (200, empty_members())
+            })
+        }),
+    );
+    let sink = StderrSink::terminal();
+    let (tx, lines) = mpsc::channel();
+    sink.route_to(tx);
+    let spec = spec_for(program, &node, &sink);
+    let key_file = operator_key(dir.path());
+    let (mut runner, _ssh) = runner_for(session_for(&node, Some(key_file)), did(1), Some(spec));
+    runner.ssh_lines = lines;
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let started = Instant::now();
+    let mut step = 0_u8;
+    let mut next = |_: Duration| {
+        thread::sleep(Duration::from_millis(10));
+        match step {
+            0 => {
+                step = 1;
+                Ok(Some(key('2')))
+            }
+            1 if !node.requests().is_empty() => {
+                step = 2;
+                Ok(Some(key('c')))
+            }
+            2 => {
+                step = 3;
+                release.store(true, Ordering::SeqCst);
+                Ok(None)
+            }
+            3 if argv.exists() || started.elapsed() > Duration::from_secs(15) => Ok(Some(key('q'))),
+            _ => Ok(None),
+        }
+    };
+    let quit = run_loop(&mut terminal, &mut runner, &mut next).expect("loop");
+    release.store(true, Ordering::SeqCst);
+    assert!(quit, "the script ended with q");
+    assert!(
+        argv.exists(),
+        "the reconnect asked while the job was in flight was run, not turned into a refresh"
+    );
+}
+
+const S3_CHILD: &str = "STRATUM_TUI_S3_CHILD";
+
+/// The body of the child process of the signal test: it does nothing unless
+/// the parent test started it.
+#[test]
+fn s3_child_helper() {
+    if std::env::var_os(S3_CHILD).is_none() {
+        return;
+    }
+    let signals = Signals::install().expect("install");
+    let which = signals.which();
+    assert_eq!(which.load(Ordering::SeqCst), 0, "clear at the start");
+    signal_hook::low_level::raise(signal_hook::consts::SIGHUP).expect("raise");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while which.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        which.load(Ordering::SeqCst),
+        usize::try_from(signal_hook::consts::SIGHUP).expect("positive"),
+        "SIGHUP is recorded as SIGHUP"
+    );
+    drop(signals);
+    // A second interface in the same process is not ended by the first one's
+    // hooks: SIGHUP is recorded again and the process lives.
+    let again = Signals::install().expect("install again");
+    let which = again.which();
+    signal_hook::low_level::raise(signal_hook::consts::SIGHUP).expect("raise");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while which.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_ne!(
+        which.load(Ordering::SeqCst),
+        0,
+        "recorded in the second session"
+    );
+    drop(again);
+    // With the handlers gone SIGTERM must act as it does in any other
+    // process: end this one. Reaching the next line is the failure.
+    signal_hook::low_level::raise(signal_hook::consts::SIGTERM).expect("raise");
+    thread::sleep(Duration::from_millis(200));
+    let _ = writeln!(io::stdout(), "S3-STILL-ALIVE");
+}
+
+#[test]
+fn s3_after_the_interface_sigterm_ends_the_process_by_that_signal_and_sighup_was_recorded() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let name = format!(
+        "{}::s3_child_helper",
+        module_path!().split_once("::").map_or("", |(_, rest)| rest)
+    );
+    let output = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env(S3_CHILD, "1")
+        .output()
+        .expect("child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("S3-STILL-ALIVE"),
+        "SIGTERM was ignored after the interface returned: {stdout}"
+    );
+    assert_eq!(
+        output.status.signal(),
+        Some(signal_hook::consts::SIGTERM),
+        "the child ended by SIGTERM: {:?}",
+        output.status
+    );
+}
+
+#[test]
+fn sb_a_queued_reconnect_is_shown_as_pending_and_a_refresh_does_not_replace_it() {
+    let node = hanging_node();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = spec_for(PathBuf::from("ssh"), &node, &StderrSink::terminal());
+    let (mut runner, _ssh) = runner_for(
+        session_for(&node, Some(operator_key(dir.path()))),
+        did(1),
+        Some(spec),
+    );
+    runner.refresh();
+    assert!(runner.in_flight, "a job is running");
+    runner.reconnect();
+    assert_eq!(runner.queued, Some(Queued::Reconnect));
+    runner.refresh();
+    assert_eq!(runner.queued, Some(Queued::Reconnect), "not replaced");
+    let rendered = render_to_string(&runner.state, 100, 30);
+    assert!(rendered.contains("reconnect pending"), "{rendered}");
+}
+
+#[test]
+fn a_worker_that_has_died_is_said_so_and_asked_nothing_more() {
+    let node = node_answering(did(1), 0);
+    let (mut runner, _ssh) = runner_for(session_for(&node, None), did(1), None);
+    let (jobs, dead_jobs) = mpsc::channel();
+    drop(dead_jobs);
+    runner.jobs = jobs;
+    runner.refresh();
+    assert!(runner.worker_lost && !runner.in_flight);
+    let banner = runner.state.last_error.clone().unwrap_or_default();
+    assert!(banner.contains("background worker has stopped"), "{banner}");
+    let (msg_tx, msgs) = mpsc::channel::<Msg>();
+    drop(msg_tx);
+    runner.msgs = msgs;
+    runner.worker_lost = false;
+    runner.state.last_error = None;
+    runner.pump();
+    assert!(runner.worker_lost, "a closed result channel is noticed too");
+    assert!(runner.state.last_error.is_some());
+}
+
+#[test]
+fn n5_an_unpinned_state_refuses_a_nodes_answer() {
+    let raw: serde_json::Value =
+        serde_json::from_str(&readyz_body(did(1), Health::SignerUpPodUp)).expect("json");
+    let ready: Readyz = serde_json::from_value(raw.clone()).expect("readyz");
+    let mut state = TuiState::new("x", ColorMode::NoColor);
+    let err = state.apply_readyz(&ready, &raw).expect_err("unpinned");
+    assert!(err.to_string().contains("no node DID is pinned"), "{err}");
+    assert_eq!(state.pin_state, PinState::Unpinned, "nothing was pinned");
+}
+
+#[test]
+fn n4_a_node_that_is_the_pinned_one_again_clears_the_mismatch_on_any_screen() {
+    let mut state = TuiState::new("x", ColorMode::NoColor);
+    state.pin(did(1), PinSource::ExpectNode);
+    state.pin_state = PinState::Mismatched(did(1));
+    state.screen = Screen::Members;
+    assert!(state.apply_outcome(
+        Screen::Members,
+        Outcome::Fetched(Fetched::Lines(vec!["m".to_owned()]))
+    ));
+    assert_eq!(state.pin_state, PinState::Pinned(did(1)));
+    assert!(!state.trust_lines().iter().any(|l| l.contains("MISMATCH")));
 }

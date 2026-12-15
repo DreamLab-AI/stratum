@@ -12,7 +12,12 @@
 //! Trust in the node is a DID check (TU11): the DID is pinned before the
 //! screen opens (`--expect-node`, the `known-nodes` record, or the operator's
 //! answer to a question on the ordinary terminal), and checked again before
-//! every signed request.
+//! every signed request, including each of the Audit screen's requests.
+//!
+//! The check is a label check, and it has a window: each request is a fresh
+//! connection, so a node swapped in between the check and the request is not
+//! detected for that one request, and a signed read that reached it could be
+//! replayed within its validity window (reads skip the replay table).
 
 mod known_nodes;
 #[cfg(test)]
@@ -21,8 +26,8 @@ mod worker;
 
 use std::io::{self, IsTerminal as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,7 +55,7 @@ use crate::exit;
 use crate::output::{sanitize, Output};
 use crate::redact::redact;
 use crate::session::Session;
-use crate::ssh::{StderrSink, Tunnel};
+use crate::ssh::{Prompting, StderrSink, Tunnel};
 use crate::url::LoopbackUrl;
 use crate::views::{status_lines, StatusView};
 use crate::wire::Readyz;
@@ -272,6 +277,29 @@ pub(crate) fn compare_versions(node: &str, client: &str) -> Option<std::cmp::Ord
     )))
 }
 
+/// The oldest release the deploy guide has an `Upgrading from` section for.
+const OLDEST_GUIDE_SECTION: &str = "0.1.0-alpha.6";
+
+/// The Upgrade screen's pointer into the deploy guide for a node older than
+/// the client. The section is named by the release without build metadata, and
+/// only when the guide has one for it.
+fn guide_line(node: &str, client_version: &str) -> String {
+    let release = semver::Version::parse(node).ok().map(|mut v| {
+        v.build = semver::BuildMetadata::EMPTY;
+        v
+    });
+    let has_section = compare_versions(node, OLDEST_GUIDE_SECTION)
+        .is_some_and(|order| order != std::cmp::Ordering::Less);
+    match release {
+        Some(release) if has_section => format!(
+            "guide:          deploy/README.md, section 'Upgrading from {release}', then each later 'Upgrading from' section up to {client_version}"
+        ),
+        _ => format!(
+            "guide:          deploy/README.md has no per-release section for this build (the oldest is 'Upgrading from {OLDEST_GUIDE_SECTION}'); read its Upgrade chapter"
+        ),
+    }
+}
+
 /// Computes the Upgrade screen lines by comparing the node's reported version
 /// with this client's version (TU22). Changes nothing.
 ///
@@ -302,9 +330,7 @@ pub(crate) fn upgrade_lines_for(node_version: Option<&str>, client_version: &str
                             "state:          NODE IS OLDER than this client (upgrading it is a host action)"
                                 .to_owned(),
                         );
-                        lines.push(format!(
-                            "guide:          deploy/README.md, section 'Upgrading from {safe_ver}', then each later 'Upgrading from' section up to {client_version}"
-                        ));
+                        lines.push(guide_line(raw, client_version));
                     }
                     std::cmp::Ordering::Greater => {
                         lines.push(
@@ -455,6 +481,8 @@ pub(crate) struct TuiState {
     pub(crate) last_error: Option<String>,
     /// The latest line `ssh` wrote to standard error, sanitised.
     pub(crate) ssh_note: Option<String>,
+    /// What was asked for while a job was running and waits for it to end.
+    pub(crate) pending: Option<&'static str>,
     pub(crate) node_version: Option<String>,
     pub(crate) status_word: String,
     pub(crate) restored_hold: bool,
@@ -482,6 +510,7 @@ impl TuiState {
             pin_source: None,
             last_error: None,
             ssh_note: None,
+            pending: None,
             node_version: None,
             status_word: "LOADING".to_owned(),
             restored_hold: false,
@@ -513,7 +542,9 @@ impl TuiState {
     ) -> Result<(), CliError> {
         match self.pin_state {
             PinState::Unpinned => {
-                self.pin_state = PinState::Pinned(ready.node_did);
+                return Err(CliError::Local(
+                    "no node DID is pinned; refusing to take a node's own word for it".to_owned(),
+                ));
             }
             PinState::Pinned(pinned) | PinState::Mismatched(pinned) => {
                 if ready.node_did != pinned {
@@ -598,6 +629,11 @@ impl TuiState {
             Fetched::Ready { ready, raw } => self.apply_readyz(&ready, &raw)?,
             Fetched::Lines(lines) => *self.lines_mut(screen) = lines,
             Fetched::Audit(page) => self.apply_audit(page),
+        }
+        // The worker checked the DID before this answer: a node that is the
+        // pinned one again is no longer a mismatch, on whichever screen.
+        if let PinState::Mismatched(did) = self.pin_state {
+            self.pin_state = PinState::Pinned(did);
         }
         self.disconnected = false;
         self.last_error = None;
@@ -739,9 +775,90 @@ pub(crate) enum Action {
     Quit,
 }
 
-/// The footer: every action's key (TU24).
-const FOOTER_KEYS: &str = "1-8:screen  Tab/Shift-Tab:next/prev  j/k:scroll  r:refresh  \
-                           c:reconnect  ?:help  q/Esc:quit";
+/// One key binding (TU24): what the footer and the help screen show for it,
+/// and the keys themselves. Both screens are drawn from this table.
+pub(crate) struct Binding {
+    pub(crate) footer: &'static str,
+    pub(crate) help_keys: &'static str,
+    pub(crate) help_text: &'static str,
+    /// The keys, for the tests that check the table against `handle_key`.
+    #[cfg(test)]
+    pub(crate) keys: &'static [KeyCode],
+}
+
+/// Every key the interface acts on. Ctrl-C quits as well.
+pub(crate) const BINDINGS: &[Binding] = &[
+    Binding {
+        footer: "1-8:screen",
+        help_keys: "1..8",
+        help_text: "Switch screen (Status, Members, Invites, Backups, Federation, Workspace, \
+                    Audit, Upgrade)",
+        #[cfg(test)]
+        keys: &[
+            KeyCode::Char('1'),
+            KeyCode::Char('2'),
+            KeyCode::Char('3'),
+            KeyCode::Char('4'),
+            KeyCode::Char('5'),
+            KeyCode::Char('6'),
+            KeyCode::Char('7'),
+            KeyCode::Char('8'),
+        ],
+    },
+    Binding {
+        footer: "Tab/Shift-Tab:next/prev",
+        help_keys: "Tab/Shift-Tab",
+        help_text: "Next / previous screen",
+        #[cfg(test)]
+        keys: &[KeyCode::Tab, KeyCode::BackTab],
+    },
+    Binding {
+        footer: "j/k:scroll",
+        help_keys: "j/k, Up/Down",
+        help_text: "Scroll current screen",
+        #[cfg(test)]
+        keys: &[
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Up,
+            KeyCode::Down,
+        ],
+    },
+    Binding {
+        footer: "r:refresh",
+        help_keys: "r",
+        help_text: "Refresh current screen",
+        #[cfg(test)]
+        keys: &[KeyCode::Char('r')],
+    },
+    Binding {
+        footer: "c:reconnect",
+        help_keys: "c",
+        help_text: "Reconnect the ssh forward and re-check the node DID",
+        #[cfg(test)]
+        keys: &[KeyCode::Char('c')],
+    },
+    Binding {
+        footer: "?:help",
+        help_keys: "?",
+        help_text: "Toggle this help screen",
+        #[cfg(test)]
+        keys: &[KeyCode::Char('?')],
+    },
+    Binding {
+        footer: "q/Esc:quit",
+        help_keys: "q / Esc",
+        help_text: "Quit (or close help)",
+        #[cfg(test)]
+        keys: &[KeyCode::Char('q'), KeyCode::Esc],
+    },
+];
+
+/// The footer: every binding's key (TU24).
+fn footer_text() -> String {
+    let words: Vec<&str> = BINDINGS.iter().map(|b| b.footer).collect();
+    words.join("  ")
+}
 
 fn style_accent(color_mode: ColorMode, color: Color) -> Style {
     match color_mode {
@@ -774,20 +891,18 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
             Constraint::Percentage(10),
         ])
         .split(popup)[1];
-    let help_lines = vec![
-        Line::raw("Keyboard controls (no mouse required):"),
-        Line::raw("  1..8          Switch screen (Status, Members, Invites, Backups,"),
-        Line::raw("                Federation, Workspace, Audit, Upgrade)"),
-        Line::raw("  Tab/Shift-Tab Next / previous screen"),
-        Line::raw("  j/k, Up/Down  Scroll current screen"),
-        Line::raw("  r             Refresh current screen"),
-        Line::raw("  c             Reconnect the ssh forward and re-check the node DID"),
-        Line::raw("  ?             Toggle this help screen"),
-        Line::raw("  q / Esc       Quit (or close help)"),
+    let mut help_lines = vec![Line::raw("Keyboard controls (no mouse required):")];
+    for binding in BINDINGS {
+        help_lines.push(Line::raw(format!(
+            "  {:<14}{}",
+            binding.help_keys, binding.help_text
+        )));
+    }
+    help_lines.extend([
         Line::raw(""),
         Line::raw("Nothing here changes the node: every key only reads or navigates."),
         Line::raw("DID pin note: /readyz DID is a label check; SSH host key is the trust anchor."),
-    ];
+    ]);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(help_lines)
@@ -856,16 +971,20 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(area);
-    let note = state
+    let pending = state
+        .pending
+        .map_or_else(String::new, |what| format!("{what}  "));
+    let ssh = state
         .ssh_note
         .as_deref()
         .map_or_else(String::new, |line| format!("ssh: {}", safe_text(line, 200)));
+    let note = format!("{pending}{ssh}");
     frame.render_widget(
         Paragraph::new(note).style(style_dim(state.color_mode)),
         rows[0],
     );
     frame.render_widget(
-        Paragraph::new(FOOTER_KEYS)
+        Paragraph::new(footer_text())
             .style(style_dim(state.color_mode))
             .wrap(Wrap { trim: true }),
         rows[1],
@@ -948,32 +1067,71 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// A flag set by SIGTERM, SIGHUP or SIGQUIT (S3). Raw mode switches off the
+/// The signals the interface stops for (S3).
+const STOP_SIGNALS: [i32; 3] = [
+    signal_hook::consts::SIGTERM,
+    signal_hook::consts::SIGHUP,
+    signal_hook::consts::SIGQUIT,
+];
+
+/// The flag of the default-action hooks, which are registered once per
+/// process, the first time it is asked for.
+fn default_action_hooks() -> Result<Arc<AtomicBool>, CliError> {
+    static HOOKS: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
+    let mut hooks = HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(armed) = hooks.as_ref() {
+        return Ok(Arc::clone(armed));
+    }
+    let armed = Arc::new(AtomicBool::new(false));
+    for signal in STOP_SIGNALS {
+        signal_hook::flag::register_conditional_default(signal, Arc::clone(&armed))
+            .map_err(|e| CliError::Local(format!("cannot watch for signals: {e}")))?;
+    }
+    *hooks = Some(Arc::clone(&armed));
+    Ok(armed)
+}
+
+/// Records which of SIGTERM, SIGHUP or SIGQUIT arrived (S3), so that the
+/// terminal can be restored before the process ends. Raw mode switches off the
 /// keys that raise signals, so only `kill` and a closed terminal arrive here.
-/// The handlers are removed again when this is dropped.
+///
+/// When this is dropped the recording hooks are removed and the signals act as
+/// their default action again: one hook per signal, registered the first time
+/// and never removed (`signal-hook` cannot put the old disposition back),
+/// carries out the default action (it ends the process) while the shared
+/// `armed` flag is set. The flag is set on drop and cleared by the next
+/// [`install`](Self::install), so a second interface in the same process is
+/// not ended by the first one's hook.
+/// `signal-hook` cannot read the disposition a signal had before, so a signal
+/// that was ignored (under `nohup`, say) or handled by the caller before the
+/// interface started comes back as the default, not as it was.
 struct Signals {
-    flag: Arc<AtomicBool>,
+    /// The number of the signal that arrived, or 0.
+    which: Arc<AtomicUsize>,
+    /// Set when the interface is over: the default action applies.
+    armed: Arc<AtomicBool>,
     ids: Vec<signal_hook::SigId>,
 }
 
 impl Signals {
     fn install() -> Result<Self, CliError> {
-        let flag = Arc::new(AtomicBool::new(false));
+        let which = Arc::new(AtomicUsize::new(0));
+        let armed = default_action_hooks()?;
+        armed.store(false, Ordering::SeqCst);
         let mut ids = Vec::new();
-        for signal in [
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGHUP,
-            signal_hook::consts::SIGQUIT,
-        ] {
-            let id = signal_hook::flag::register(signal, Arc::clone(&flag))
+        for signal in STOP_SIGNALS {
+            let number = usize::try_from(signal).unwrap_or(0);
+            let id = signal_hook::flag::register_usize(signal, Arc::clone(&which), number)
                 .map_err(|e| CliError::Local(format!("cannot watch for signals: {e}")))?;
             ids.push(id);
         }
-        Ok(Self { flag, ids })
+        Ok(Self { which, armed, ids })
     }
 
-    fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.flag)
+    fn which(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.which)
     }
 }
 
@@ -982,6 +1140,7 @@ impl Drop for Signals {
         for id in &self.ids {
             signal_hook::low_level::unregister(*id);
         }
+        self.armed.store(true, Ordering::SeqCst);
     }
 }
 
@@ -993,8 +1152,15 @@ struct RunnerParts {
     pinned: DidNostr,
     reconnect: Option<ReconnectSpec>,
     ssh_lines: Receiver<String>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<AtomicUsize>,
     log: Option<Arc<DebugLog>>,
+}
+
+/// A request that arrived while a job was running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    Refresh,
+    Reconnect,
 }
 
 /// The interface's side of the work: what is shown, what is in flight, and
@@ -1010,11 +1176,14 @@ struct Runner {
     msgs: Receiver<Msg>,
     ssh_lines: Receiver<String>,
     in_flight: bool,
-    /// A refresh was asked for while another job was running.
-    queued: bool,
+    /// What was asked for while another job was running: it runs when that
+    /// job ends. A reconnect is not replaced by a refresh.
+    queued: Option<Queued>,
+    /// The worker is gone: nothing more can be asked of it.
+    worker_lost: bool,
     failures: u32,
     last_done: Instant,
-    stop: Arc<AtomicBool>,
+    stop: Arc<AtomicUsize>,
     log: Option<Arc<DebugLog>>,
 }
 
@@ -1033,7 +1202,8 @@ impl Runner {
             msgs,
             ssh_lines: parts.ssh_lines,
             in_flight: false,
-            queued: false,
+            queued: None,
+            worker_lost: false,
             failures: 0,
             last_done: Instant::now(),
             stop: parts.stop,
@@ -1044,7 +1214,7 @@ impl Runner {
     /// Asks for the active screen to be refreshed now.
     fn refresh(&mut self) {
         if self.in_flight {
-            self.queued = true;
+            self.queue(Queued::Refresh);
             return;
         }
         let job = Job::Fetch(FetchJob {
@@ -1064,7 +1234,7 @@ impl Runner {
             return;
         };
         if self.in_flight {
-            self.queued = true;
+            self.queue(Queued::Reconnect);
             return;
         }
         self.note_log("reconnect requested");
@@ -1075,11 +1245,41 @@ impl Runner {
         });
     }
 
+    /// Keeps a request for when the running job ends. A reconnect stays
+    /// queued until it runs; a later refresh does not replace it.
+    fn queue(&mut self, what: Queued) {
+        if self.queued != Some(Queued::Reconnect) {
+            self.queued = Some(what);
+        }
+        self.state.pending = Some(match self.queued {
+            Some(Queued::Reconnect) => "reconnect pending",
+            _ => "refresh pending",
+        });
+    }
+
     fn send(&mut self, job: Job) {
-        self.queued = false;
+        self.queued = None;
+        self.state.pending = None;
+        if self.worker_lost {
+            return;
+        }
         if self.jobs.send(job).is_ok() {
             self.in_flight = true;
+        } else {
+            self.lose_worker();
         }
+    }
+
+    /// The worker thread has ended (it panicked): say so once and stop asking.
+    fn lose_worker(&mut self) {
+        self.worker_lost = true;
+        self.in_flight = false;
+        self.state.disconnected = true;
+        self.state.last_error = Some(
+            "the background worker has stopped; nothing more can be fetched. Press q to quit and \
+             start the interface again"
+                .to_owned(),
+        );
     }
 
     fn note_log(&self, text: &str) {
@@ -1093,29 +1293,44 @@ impl Runner {
         while let Ok(line) = self.ssh_lines.try_recv() {
             self.state.ssh_note = Some(safe_text(&line, 200));
         }
-        while let Ok(msg) = self.msgs.try_recv() {
-            self.in_flight = false;
-            self.last_done = Instant::now();
-            let (screen, outcome) = match msg {
-                Msg::Done { screen, outcome } => (screen, outcome),
-                Msg::Reconnected { link, outcome } => {
-                    if let Some(link) = link {
-                        let (tunnel, session) = *link;
-                        self.tunnel = Some(tunnel);
-                        self.session = session;
-                        self.queued = true;
+        loop {
+            match self.msgs.try_recv() {
+                Ok(msg) => self.apply_msg(msg),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if !self.worker_lost {
+                        self.lose_worker();
                     }
-                    (Screen::Status, outcome)
+                    break;
                 }
-            };
-            if let Outcome::Mismatch { observed, .. } = &outcome {
-                self.note_log(&format!("node DID mismatch: node reported {observed}"));
             }
-            if self.state.apply_outcome(screen, outcome) {
-                self.failures = 0;
-            } else {
-                self.failures = self.failures.saturating_add(1);
+        }
+    }
+
+    fn apply_msg(&mut self, msg: Msg) {
+        self.in_flight = false;
+        self.last_done = Instant::now();
+        let (screen, outcome) = match msg {
+            Msg::Done { screen, outcome } => (screen, outcome),
+            Msg::Reconnected { link, outcome } => {
+                if let Some(link) = link {
+                    let (tunnel, session) = *link;
+                    self.tunnel = Some(tunnel);
+                    self.session = session;
+                    if self.queued.is_none() {
+                        self.queue(Queued::Refresh);
+                    }
+                }
+                (Screen::Status, outcome)
             }
+        };
+        if let Outcome::Mismatch { observed, .. } = &outcome {
+            self.note_log(&format!("node DID mismatch: node reported {observed}"));
+        }
+        if self.state.apply_outcome(screen, outcome) {
+            self.failures = 0;
+        } else {
+            self.failures = self.failures.saturating_add(1);
         }
     }
 
@@ -1132,8 +1347,11 @@ impl Runner {
         if self.in_flight {
             return;
         }
-        if self.queued || self.auto_due() {
-            self.refresh();
+        match self.queued {
+            Some(Queued::Reconnect) => self.reconnect(),
+            Some(Queued::Refresh) => self.refresh(),
+            None if self.auto_due() && !self.worker_lost => self.refresh(),
+            None => {}
         }
     }
 }
@@ -1158,7 +1376,7 @@ fn run_loop<B: Backend>(
         terminal
             .draw(|frame| draw(frame, &runner.state))
             .map_err(|e| CliError::Local(format!("draw error: {e}")))?;
-        if runner.stop.load(Ordering::Relaxed) {
+        if runner.stop.load(Ordering::Relaxed) != 0 {
             return Ok(false);
         }
         let event = next_event(TICK).map_err(|e| CliError::Local(format!("event error: {e}")))?;
@@ -1246,6 +1464,10 @@ impl Session {
     /// drawing; refuses a node DID that is not the pinned one before any
     /// signed request; refuses a first sighting the operator does not
     /// confirm, and records nothing then.
+    ///
+    /// On SIGTERM, SIGHUP or SIGQUIT it restores the terminal, closes the
+    /// forward and ends the process as that signal's default action would, so
+    /// it does not return. Where that is not possible it returns `128 + n`.
     pub fn tui(&self, options: &TuiOptions) -> Result<u8, CliError> {
         let term = std::env::var("TERM").ok();
         check_terminal_environment(TerminalEnv {
@@ -1254,18 +1476,8 @@ impl Session {
             stdin_tty: io::stdin().is_terminal(),
             stdout_tty: io::stdout().is_terminal(),
         })?;
-        let log = match options.debug_log.as_deref() {
-            Some(path) => Some(Arc::new(DebugLog::open(path)?)),
-            None => None,
-        };
-        let base = match &log {
-            Some(log) => {
-                let log = Arc::clone(log);
-                self.clone()
-                    .observed_by(Observer::new(move |record| log.request(record)))
-            }
-            None => self.clone(),
-        };
+        let log = open_debug_log(options)?;
+        let base = observed_session(self, log.as_ref());
         let sink = StderrSink::terminal();
         let link = open_link(&base, options, &sink)?;
         // TU11: read /readyz and pin the DID before any signed request, and
@@ -1281,6 +1493,27 @@ impl Session {
             log.line(&format!("connected to {}", initial.ready.node_did));
         }
         run_interface(link, &initial, source, log, &sink)
+    }
+}
+
+/// Opens the debug log when `--debug-log` is given, and only then (TU13).
+fn open_debug_log(options: &TuiOptions) -> Result<Option<Arc<DebugLog>>, CliError> {
+    match options.debug_log.as_deref() {
+        Some(path) => Ok(Some(Arc::new(DebugLog::open(path)?))),
+        None => Ok(None),
+    }
+}
+
+/// `session`, telling `log` about every request it makes, if there is a log.
+fn observed_session(session: &Session, log: Option<&Arc<DebugLog>>) -> Session {
+    match log {
+        Some(log) => {
+            let log = Arc::clone(log);
+            session
+                .clone()
+                .observed_by(Observer::new(move |record| log.request(record)))
+        }
+        None => session.clone(),
     }
 }
 
@@ -1309,7 +1542,13 @@ fn open_link(base: &Session, options: &TuiOptions, sink: &StderrSink) -> Result<
         .ssh_program
         .clone()
         .unwrap_or_else(|| Path::new("ssh").to_path_buf());
-    let tunnel = Tunnel::open_routed(&program, destination, options.admin_port, sink)?;
+    let tunnel = Tunnel::open_routed(
+        &program,
+        destination,
+        options.admin_port,
+        sink,
+        Prompting::Allowed,
+    )?;
     let session = base.for_node(url.clone(), Some(tunnel.socket().to_path_buf()));
     Ok(Link {
         tunnel: Some(tunnel),
@@ -1341,7 +1580,7 @@ fn run_interface(
     let (ssh_tx, ssh_lines) = mpsc::channel();
     sink.route_to(ssh_tx);
     let signals = Signals::install()?;
-    let stop = signals.flag();
+    let stop = signals.which();
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .map_err(|e| CliError::Local(format!("cannot create terminal: {e}")))?;
@@ -1356,15 +1595,18 @@ fn run_interface(
         log,
     });
     let result = run_loop(&mut terminal, &mut runner, &mut terminal_event);
+    let signal = runner.stop.load(Ordering::SeqCst);
     drop(terminal);
     drop(guard);
     drop(runner);
     drop(signals);
     if result? {
-        Ok(exit::OK)
-    } else {
-        Err(CliError::Local(
-            "stopped by a signal; the terminal was restored and the forward closed".to_owned(),
-        ))
+        return Ok(exit::OK);
     }
+    // Stopped by a signal: the terminal is back and the forward is closed.
+    // End as the default action of that signal does, so the status is the
+    // signal's; where that is not possible, exit as a shell reports it.
+    let number = i32::try_from(signal).unwrap_or(0);
+    let _ = signal_hook::low_level::emulate_default_handler(number);
+    Ok(u8::try_from(128_usize.saturating_add(signal)).unwrap_or(u8::MAX))
 }

@@ -669,6 +669,11 @@ mod tests {
             Path::new("/run/user/1/stratum-ab/admin.sock"),
             "alice@host.example",
             7460,
+            Prompting::Allowed,
+        );
+        assert!(
+            !args.iter().any(|a| a.starts_with("BatchMode")),
+            "stratum connect may still prompt on its own terminal: {args:?}"
         );
         for option in [
             "ForwardAgent=no",
@@ -690,6 +695,28 @@ mod tests {
         assert_eq!(args[l + 3], "alice@host.example");
         // No option that weakens host-key checking is ever set.
         assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking")));
+    }
+
+    #[test]
+    fn sd_a_forward_opened_under_a_full_screen_interface_fails_instead_of_prompting() {
+        let args = tunnel_arguments(
+            Path::new("ssh"),
+            Path::new("/run/user/1/stratum-ab/admin.sock"),
+            "alice@host.example",
+            7460,
+            Prompting::Never,
+        );
+        let dashes = args.iter().position(|a| a == "--").expect("--");
+        let batch = args
+            .iter()
+            .position(|a| a == "BatchMode=yes")
+            .expect("BatchMode");
+        assert!(
+            batch < dashes,
+            "an option, not part of the destination: {args:?}"
+        );
+        assert_eq!(args[batch - 1], "-o");
+        assert_eq!(args[dashes + 1], "alice@host.example");
     }
 
     #[test]
@@ -915,6 +942,16 @@ rm -f "$sock"
 rmdir "$dir" 2>/dev/null
 exit "$code""#;
 
+/// Whether the `ssh` that holds a forward may ask the operator something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prompting {
+    /// On an ordinary terminal: a password, a passphrase, a host key question.
+    Allowed,
+    /// `BatchMode=yes`: ssh fails instead of asking. For a forward opened
+    /// while a full-screen interface owns the terminal and its keys.
+    Never,
+}
+
 /// The program and arguments of the `ssh` that holds the forward.
 ///
 /// `ExitOnForwardFailure` covers only the local bind; whether the host allows
@@ -927,6 +964,7 @@ pub(crate) fn tunnel_arguments(
     socket: &Path,
     destination: &str,
     admin_port: u16,
+    prompting: Prompting,
 ) -> Vec<String> {
     let mut args = vec![program.display().to_string()];
     for word in [
@@ -952,10 +990,14 @@ pub(crate) fn tunnel_arguments(
         "ControlPath=none",
         "-o",
         "ControlMaster=no",
-        "-L",
     ] {
         args.push(word.to_owned());
     }
+    if prompting == Prompting::Never {
+        args.push("-o".to_owned());
+        args.push("BatchMode=yes".to_owned());
+    }
+    args.push("-L".to_owned());
     args.push(format!("{}:127.0.0.1:{admin_port}", socket.display()));
     args.push("--".to_owned());
     args.push(destination.to_owned());
@@ -993,7 +1035,13 @@ impl Tunnel {
         destination: &str,
         admin_port: u16,
     ) -> Result<Self, CliError> {
-        Self::open_routed(program, destination, admin_port, &StderrSink::terminal())
+        Self::open_routed(
+            program,
+            destination,
+            admin_port,
+            &StderrSink::terminal(),
+            Prompting::Allowed,
+        )
     }
 
     /// As [`open`](Self::open), sending what `ssh` says to `sink`.
@@ -1002,11 +1050,12 @@ impl Tunnel {
         destination: &str,
         admin_port: u16,
         sink: &StderrSink,
+        prompting: Prompting,
     ) -> Result<Self, CliError> {
         check_destination(destination)?;
         let dir = private_run_directory()?;
         let socket = dir.join("admin.sock");
-        let args = tunnel_arguments(program, &socket, destination, admin_port);
+        let args = tunnel_arguments(program, &socket, destination, admin_port, prompting);
         // A small supervisor runs ssh and ends it, and removes the socket and
         // its directory, as soon as this process is gone for any reason:
         // Ctrl-C, SIGTERM or SIGKILL included, none of which this process can

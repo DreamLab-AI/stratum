@@ -1,7 +1,6 @@
 //! A small blocking HTTP client for the node's loopback API.
 
 use std::path::PathBuf;
-#[cfg(feature = "tui")]
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,7 +34,6 @@ const JSON: &str = "application/json";
 pub(crate) const BOOTSTRAP_TOKEN_HEADER: &str = "Stratum-Bootstrap-Token";
 
 /// How one request ended, for the `--debug-log` request line (TU13).
-#[cfg(feature = "tui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestOutcome {
     /// The node answered with this HTTP status.
@@ -46,7 +44,6 @@ pub(crate) enum RequestOutcome {
 
 /// One request as the debug log sees it. It carries no header value: only
 /// whether an `Authorization` or bootstrap-token header was sent.
-#[cfg(feature = "tui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RequestRecord {
     pub(crate) method: String,
@@ -59,18 +56,16 @@ pub(crate) struct RequestRecord {
 }
 
 /// A callback told about every request a [`Client`] makes (TU13).
-#[cfg(feature = "tui")]
 #[derive(Clone)]
 pub(crate) struct Observer(Arc<dyn Fn(&RequestRecord) + Send + Sync>);
 
-#[cfg(feature = "tui")]
 impl Observer {
+    #[cfg(feature = "tui")]
     pub(crate) fn new(callback: impl Fn(&RequestRecord) + Send + Sync + 'static) -> Self {
         Self(Arc::new(callback))
     }
 }
 
-#[cfg(feature = "tui")]
 impl std::fmt::Debug for Observer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Observer(..)")
@@ -158,7 +153,6 @@ impl Response {
 pub(crate) struct Client {
     origin: LoopbackUrl,
     agent: ureq::Agent,
-    #[cfg(feature = "tui")]
     observer: Option<Observer>,
 }
 
@@ -179,13 +173,11 @@ impl Client {
         Self {
             origin,
             agent: ureq::Agent::new_with_config(config),
-            #[cfg(feature = "tui")]
             observer: None,
         }
     }
 
     /// Tells `observer` about every request this client makes.
-    #[cfg(feature = "tui")]
     pub(crate) fn observed_by(mut self, observer: Option<Observer>) -> Self {
         self.observer = observer;
         self
@@ -365,7 +357,6 @@ impl Client {
     }
 
     /// Reports one finished request to the observer, if there is one.
-    #[cfg(feature = "tui")]
     fn observe(&self, sent: Sent<'_>, started: Instant, result: &Result<Response, CliError>) {
         let Some(observer) = &self.observer else {
             return;
@@ -388,16 +379,6 @@ impl Client {
             signed: sent.signed,
             bootstrap_token: sent.bootstrap_token,
         });
-    }
-
-    /// Without the `tui` feature nothing observes a request.
-    #[cfg(not(feature = "tui"))]
-    #[expect(
-        clippy::unused_self,
-        reason = "the same call as the observed build, which reads the client's observer"
-    )]
-    fn observe(&self, sent: Sent<'_>, _started: Instant, _result: &Result<Response, CliError>) {
-        let _ = (sent.method, sent.url, sent.signed, sent.bootstrap_token);
     }
 
     /// Reads a capped body and maps transport errors.

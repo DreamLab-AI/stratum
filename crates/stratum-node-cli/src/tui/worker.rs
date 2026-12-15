@@ -5,8 +5,16 @@
 //! interface only ever applies finished answers.
 //!
 //! Before every signed request the worker reads the unsigned `/readyz` and
-//! compares the node DID with the pinned one (TU11). A different DID ends the
-//! job with [`Outcome::Mismatch`] and no signed request is sent.
+//! compares the node DID with the pinned one (TU11), including each of the
+//! Audit screen's two or three requests. A different DID ends the job with
+//! [`Outcome::Mismatch`] and no further signed request is sent.
+//!
+//! The check and the request are separate connections (each request builds
+//! its own client), so a node swapped in between the two is not noticed by
+//! that one request. A signed read that reached such a node could be replayed
+//! within its validity window, because reads skip the replay table. The DID
+//! is also only what the node says of itself, so the check guards against an
+//! accidental swap, not against an impostor that repeats the public DID.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -18,7 +26,7 @@ use stratum_node_core::DidNostr;
 use super::{bounded, Screen};
 use crate::error::CliError;
 use crate::session::Session;
-use crate::ssh::{StderrSink, Tunnel};
+use crate::ssh::{Prompting, StderrSink, Tunnel};
 use crate::url::LoopbackUrl;
 use crate::views::{
     audit_tail_lines, backup_list_lines, checkpoint_lines, invitation_list_lines,
@@ -152,48 +160,73 @@ pub(super) fn fetch(job: &FetchJob) -> Outcome {
             raw: view.raw,
         });
     }
-    match fetch_signed(&job.session, job.screen, job.audit_cursor) {
+    match fetch_signed(&job.session, job.screen, job.pinned, job.audit_cursor) {
         Ok(fetched) => Outcome::Fetched(fetched),
-        Err(err) => Outcome::Failed(err),
+        Err(outcome) => outcome,
     }
 }
 
-/// The signed read behind one screen. Only called after the pin check.
+/// The signed read behind one screen. Only called right after the pin check.
 fn fetch_signed(
     session: &Session,
     screen: Screen,
+    pinned: DidNostr,
     cursor: Option<u64>,
-) -> Result<Fetched, CliError> {
-    let lines = match screen {
+) -> Result<Fetched, Outcome> {
+    if screen == Screen::Audit {
+        return fetch_audit(session, pinned, cursor).map(Fetched::Audit);
+    }
+    fetch_lines(session, screen)
+        .map(|lines| Fetched::Lines(bounded(lines)))
+        .map_err(Outcome::Failed)
+}
+
+/// The signed list behind a screen that shows one.
+fn fetch_lines(session: &Session, screen: Screen) -> Result<Vec<String>, CliError> {
+    Ok(match screen {
         Screen::Members => member_list_lines(&session.member_list_view()?.value),
         Screen::Invitations => invitation_list_lines(&session.invitation_list_view()?.value),
         Screen::Backups => backup_list_lines(&session.backup_list_view()?.value),
         Screen::Federation => peer_list_lines(&session.peer_list_view()?.value),
         Screen::Workspace => workspace_slot_lines(&session.workspace_slots_view()?.value),
-        Screen::Audit => return fetch_audit(session, cursor).map(Fetched::Audit),
-        Screen::Status | Screen::Upgrade => {
+        Screen::Audit | Screen::Status | Screen::Upgrade => {
             return Err(CliError::Local(
-                "the status and upgrade screens read /readyz only".to_owned(),
+                "this screen has no signed list to read".to_owned(),
             ))
         }
-    };
-    Ok(Fetched::Lines(bounded(lines)))
+    })
 }
 
 /// The audit checkpoint and the next page of the tail (TU32): the newest
 /// records on the first call, the records after `cursor` on later ones.
-fn fetch_audit(session: &Session, cursor: Option<u64>) -> Result<AuditPage, CliError> {
-    let checkpoint = session.audit_checkpoint_view()?;
+///
+/// The caller has just checked the DID for the checkpoint; the check is made
+/// again before each further signed request.
+fn fetch_audit(
+    session: &Session,
+    pinned: DidNostr,
+    cursor: Option<u64>,
+) -> Result<AuditPage, Outcome> {
+    let failed = Outcome::Failed;
+    let checkpoint = session.audit_checkpoint_view().map_err(failed)?;
+    read_pinned(session, pinned)?;
     let tail = if let Some(cursor) = cursor {
-        session.audit_tail_view(Some(cursor), Some(AUDIT_PAGE))?
+        session
+            .audit_tail_view(Some(cursor), Some(AUDIT_PAGE))
+            .map_err(failed)?
     } else {
-        let first = session.audit_tail_view(None, Some(AUDIT_PAGE))?;
+        let first = session
+            .audit_tail_view(None, Some(AUDIT_PAGE))
+            .map_err(failed)?;
         if first.value.has_more {
             let start = first
                 .value
                 .latest_sequence
                 .saturating_sub(u64::try_from(AUDIT_PAGE).unwrap_or(u64::MAX));
-            session.audit_tail_view(Some(start), Some(AUDIT_PAGE))?
+            read_pinned(session, pinned)?;
+            session
+                .audit_tail_view(Some(start), Some(AUDIT_PAGE))
+                .map_err(failed)?
         } else {
             first
         }
@@ -221,12 +254,16 @@ fn reconnect(base: &Session, spec: &ReconnectSpec, pinned: DidNostr) -> Msg {
         &spec.destination,
         spec.admin_port,
         &spec.sink,
+        Prompting::Never,
     ) {
         Ok(tunnel) => tunnel,
         Err(err) => {
             return Msg::Reconnected {
                 link: None,
-                outcome: Outcome::Failed(err),
+                outcome: Outcome::Failed(CliError::Local(format!(
+                    "reconnect failed: {err}. If ssh needed a password or a passphrase, it \
+                     cannot ask here: quit and reconnect from the shell, where it can"
+                ))),
             }
         }
     };

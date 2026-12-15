@@ -162,7 +162,8 @@ impl DebugLog {
     }
 }
 
-/// Checks the open descriptor: a regular file, no group or other access, ours.
+/// Checks the open descriptor: a regular file, no group or other access, one
+/// name only (a link into a shared directory is refused), ours.
 fn check_descriptor(path: &Path, meta: &fs::Metadata) -> Result<(), CliError> {
     if !meta.is_file() {
         return Err(CliError::Refused(format!(
@@ -175,6 +176,13 @@ fn check_descriptor(path: &Path, meta: &fs::Metadata) -> Result<(), CliError> {
         return Err(CliError::Refused(format!(
             "debug log {} has mode {perm:04o}; tighten to 0600",
             path.display()
+        )));
+    }
+    if meta.nlink() != 1 {
+        return Err(CliError::Refused(format!(
+            "debug log {} has {} hard links; it must have exactly one",
+            path.display(),
+            meta.nlink()
         )));
     }
     let euid = rustix::process::geteuid();
