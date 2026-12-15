@@ -1,113 +1,227 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="t d">
-  <title id="t">Stratum: personal data pods on a shared host</title>
-  <desc id="d">One machine, many people, everyone keeps their own data. Three promises: your pod under your own key, applications that run with no network by default and reach named destinations only where approved, and nodes that federate over post-quantum TLS. Five coloured layers: members, gate, pods, signer and workers, with a request descending through them. Open source, written in Rust, in alpha.</desc>
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0a0f1e"/>
-      <stop offset="1" stop-color="#131c33"/>
-    </linearGradient>
-    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#f4d9a0"/>
-      <stop offset="0.5" stop-color="#e8a86b"/>
-      <stop offset="1" stop-color="#7fd4c1"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
-      <stop offset="0.35" stop-color="#ffe2a8" stop-opacity="0.6"/>
-      <stop offset="1" stop-color="#ffe2a8" stop-opacity="0"/>
-    </radialGradient>
-    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="1" fill="#ffffff" opacity="0.05"/>
-    </pattern>
-    <clipPath id="card"><rect width="1200" height="420" rx="22"/></clipPath>
-    <!-- one isometric slab, centred on 0,0; colour comes from currentColor -->
-    <g id="slab">
-      <polygon points="-140,0 0,38 0,52 -140,14" fill="currentColor"/>
-      <polygon points="-140,0 0,38 0,52 -140,14" fill="#000" opacity="0.42"/>
-      <polygon points="0,38 140,0 140,14 0,52" fill="currentColor"/>
-      <polygon points="0,38 140,0 140,14 0,52" fill="#000" opacity="0.24"/>
-      <polygon points="-140,0 0,-38 140,0 0,38" fill="currentColor"/>
-      <polygon points="-140,0 0,-38 140,0 0,38" fill="none" stroke="#fff" stroke-opacity="0.35" stroke-width="1"/>
-    </g>
-  </defs>
-  <style>
-    .sans { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .seam { stroke-dasharray: 6 10; }
-    .packet { opacity: 0; }
-    @media (prefers-reduced-motion: no-preference) {
-      .layer { animation: bob 7s ease-in-out infinite; }
-      .l2 { animation-delay: -1.2s; } .l3 { animation-delay: -2.4s; }
-      .l4 { animation-delay: -3.6s; } .l5 { animation-delay: -4.8s; }
-      .packet { animation: fall 6s cubic-bezier(.45,.05,.55,.95) infinite; }
-      .seam { animation: drift 9s linear infinite; }
-      @keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
-      @keyframes fall { 0% { transform: translateY(0); opacity: 0; } 8% { opacity: 1; } 88% { opacity: 1; } 100% { transform: translateY(256px); opacity: 0; } }
-      @keyframes drift { to { stroke-dashoffset: -160; } }
-    }
-  </style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="title desc">
+<title id="title">Stratum</title>
+<desc id="desc">Personal pods and shared compute. Four illuminated layers rise over a perspective grid.</desc>
+<defs>
+<linearGradient id="night" x2="1" y2=".75"><stop stop-color="#0d0b22"/><stop offset="1" stop-color="#140e32"/></linearGradient>
+<linearGradient id="ice"><stop stop-color="#55f1e5"/><stop offset=".55" stop-color="#9091ff"/><stop offset="1" stop-color="#ff62d8"/></linearGradient>
+<radialGradient id="halo"><stop stop-color="#8a43ff" stop-opacity=".42"/><stop offset="1" stop-color="#702cff" stop-opacity="0"/></radialGradient>
+<filter id="glow" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="5"/></filter>
+<clipPath id="clip"><rect width="1200" height="440" rx="18"/></clipPath>
+<clipPath id="word"><path transform="translate(0 0)" d="M14 0H82V19H23V29H69L82 42V70L68 84H0V65H59V55H13L0 42V14Z"/>
+<path transform="translate(89 0)" d="M0 0H82V20H52V84H30V20H0Z"/>
+<path transform="translate(178 0)" d="M0 0H68L82 14V43L69 56L85 84H60L44 56H23V84H0ZM23 19V37H59V19Z"/>
+<path transform="translate(267 0)" d="M0 14L14 0H68L82 14V84H59V57H23V84H0ZM23 19V38H59V19Z"/>
+<path transform="translate(356 0)" d="M0 0H82V20H52V84H30V20H0Z"/>
+<path transform="translate(445 0)" d="M0 0H23V64H59V0H82V70L68 84H14L0 70Z"/>
+<path transform="translate(534 0)" d="M0 0H22L47 34L72 0H94V84H72V35L47 69L22 35V84H0Z"/></clipPath>
+<linearGradient id="type" x2="0" y2="1"><stop stop-color="#fff6ff"/><stop offset=".41" stop-color="#ff97ea"/><stop offset=".48" stop-color="#ee6ae8"/><stop offset=".49" stop-color="#9f80ff"/><stop offset="1" stop-color="#64edff"/></linearGradient>
+<linearGradient id="plane" x1=".2" x2=".8" y2="1"><stop stop-color="#8c45ed"/><stop offset=".55" stop-color="#492585"/><stop offset="1" stop-color="#271e5d"/></linearGradient>
+<linearGradient id="floor" x2="0" y2="1"><stop stop-color="#43217c" stop-opacity=".45"/><stop offset="1" stop-color="#120f30"/></linearGradient>
+</defs>
+<style>
+text{font-family:Arial,Helvetica,sans-serif}
+.mono{font-family:"DejaVu Sans Mono","Liberation Mono",monospace}
+@media (prefers-reduced-motion:no-preference){
 
-  <g clip-path="url(#card)">
-    <rect width="1200" height="420" fill="url(#bg)"/>
-    <rect width="1200" height="420" fill="url(#dots)"/>
+.float{animation:float 6s ease-in-out infinite}
+.trace{animation:trace 5s linear infinite}
+.stars{animation:star 5s ease-in-out infinite}
+.glint{animation:glint 8s ease-in-out infinite}
+@keyframes float{50%{transform:translateY(-10px)}}
+@keyframes trace{0%{stroke-dashoffset:56}70%,100%{stroke-dashoffset:-570}}
+@keyframes star{50%{opacity:.1}}
+@keyframes glint{0%,56%{transform:translateX(0)}81%,100%{transform:translateX(900px)}}
+}
+</style>
+<rect width="1200" height="440" rx="18" fill="url(#night)"/>
+<ellipse cx="912" cy="210" rx="440" ry="360" fill="url(#halo)"/>
+<circle class="stars" style="animation-delay:-0s" cx="97" cy="10" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="668" cy="249" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="68" cy="212" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="639" cy="175" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="39" cy="138" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="610" cy="101" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="1181" cy="64" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="581" cy="27" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="1152" cy="266" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="552" cy="229" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="1123" cy="192" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="523" cy="155" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="1094" cy="118" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="494" cy="81" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="1065" cy="44" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="465" cy="283" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="1036" cy="246" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="436" cy="209" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="1007" cy="172" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="407" cy="135" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="978" cy="98" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="378" cy="61" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="949" cy="24" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="349" cy="263" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="920" cy="226" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="320" cy="189" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="891" cy="152" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="291" cy="115" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="862" cy="78" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="262" cy="41" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="833" cy="280" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="233" cy="243" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="804" cy="206" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="204" cy="169" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="775" cy="132" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="175" cy="95" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="746" cy="58" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="146" cy="21" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="717" cy="260" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="117" cy="223" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="688" cy="186" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="88" cy="149" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="659" cy="112" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="59" cy="75" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="630" cy="38" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="30" cy="277" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="601" cy="240" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="1172" cy="203" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="572" cy="166" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="1143" cy="129" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="543" cy="92" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="1114" cy="55" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="514" cy="18" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="1085" cy="257" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="485" cy="220" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="1056" cy="183" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="456" cy="146" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="1027" cy="109" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="427" cy="72" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="998" cy="35" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="398" cy="274" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="969" cy="237" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="369" cy="200" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="940" cy="163" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="340" cy="126" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="911" cy="89" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="311" cy="52" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="882" cy="15" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="282" cy="254" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="853" cy="217" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="253" cy="180" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="824" cy="143" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="224" cy="106" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="795" cy="69" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="195" cy="32" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-5s" cx="766" cy="271" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-6s" cx="166" cy="234" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-0s" cx="737" cy="197" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-1s" cx="137" cy="160" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-2s" cx="708" cy="123" r="1" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-3s" cx="108" cy="86" r="1.8" fill="#e8e1ff" opacity=".43"/>
+<circle class="stars" style="animation-delay:-4s" cx="679" cy="49" r="1" fill="#e8e1ff" opacity=".43"/>
+<g clip-path="url(#clip)"><path d="M0 300H1200V450H0Z" fill="url(#floor)"/>
+<g stroke="#a77aff" stroke-opacity=".18" stroke-width="1.3">
+<path d="M535 300L-1535 454"/>
+<path d="M562 300L-1370 454"/>
+<path d="M589 300L-1205 454"/>
+<path d="M616 300L-1040 454"/>
+<path d="M643 300L-875 454"/>
+<path d="M670 300L-710 454"/>
+<path d="M697 300L-545 454"/>
+<path d="M724 300L-380 454"/>
+<path d="M751 300L-215 454"/>
+<path d="M778 300L-50 454"/>
+<path d="M805 300L115 454"/>
+<path d="M832 300L280 454"/>
+<path d="M859 300L445 454"/>
+<path d="M886 300L610 454"/>
+<path d="M913 300L775 454"/>
+<path d="M940 300L940 454"/>
+<path d="M967 300L1105 454"/>
+<path d="M994 300L1270 454"/>
+<path d="M1021 300L1435 454"/>
+<path d="M1048 300L1600 454"/>
+<path d="M1075 300L1765 454"/>
+<path d="M1102 300L1930 454"/>
+<path d="M1129 300L2095 454"/>
+<path d="M1156 300L2260 454"/>
+<path d="M1183 300L2425 454"/>
+<path d="M1210 300L2590 454"/>
+<path d="M1237 300L2755 454"/>
+<path d="M1264 300L2920 454"/>
+<path d="M1291 300L3085 454"/>
+<path d="M1318 300L3250 454"/>
+<path d="M1345 300L3415 454"/>
+<path d="M0 300h1200"/>
+<path d="M0 303h1200"/>
+<path d="M0 312h1200"/>
+<path d="M0 327h1200"/>
+<path d="M0 348h1200"/>
+<path d="M0 375h1200"/>
+<path d="M0 408h1200"/>
+<path d="M0 447h1200"/>
+</g><path d="M0 300H1200" stroke="url(#ice)" opacity=".65"/></g>
+<g transform="translate(933 304)"><g class="float" style="animation-delay:-0s">
+<path d="M-186 0 0 82 186 0V15L0 97 -186 15Z" fill="#151138" stroke="#46e9fc" stroke-width="2"/>
+<path d="M-186 0 0-82 186 0 0 82Z" fill="url(#plane)" stroke="#46e9fc" stroke-width="2"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#46e9fc" stroke-width="6" filter="url(#glow)"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#46e9fc" stroke-width="2.5"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#fff" stroke-width="4" stroke-dasharray="42 800" class="trace" style="animation-delay:-0s"/>
+<circle cx="-165" cy="17" r="2.5" fill="#46e9fc"/>
+<circle cx="-155" cy="21.5" r="2.5" fill="#46e9fc"/>
+<circle cx="-145" cy="26" r="2.5" fill="#46e9fc"/>
 
-    <!-- rock seams behind the wordmark -->
-    <g fill="none" stroke-width="1.4" stroke-linecap="round">
-      <path class="seam" stroke="#e8a86b" stroke-opacity=".22" d="M-20 408 C 140 398, 300 416, 470 406 S 640 402, 700 408"/>
-      <path class="seam" stroke="#7fd4c1" stroke-opacity=".18" d="M-20 416 C 160 408, 320 422, 480 414 S 650 410, 700 416" style="animation-duration:12s"/>
-    </g>
+</g></g>
+<g transform="translate(933 250)"><g class="float" style="animation-delay:-0.38s">
+<path d="M-186 0 0 82 186 0V15L0 97 -186 15Z" fill="#151138" stroke="#8098ff" stroke-width="2"/>
+<path d="M-186 0 0-82 186 0 0 82Z" fill="url(#plane)" stroke="#8098ff" stroke-width="2"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#8098ff" stroke-width="6" filter="url(#glow)"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#8098ff" stroke-width="2.5"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#fff" stroke-width="4" stroke-dasharray="42 800" class="trace" style="animation-delay:-0.65s"/>
+<circle cx="-165" cy="17" r="2.5" fill="#8098ff"/>
+<circle cx="-155" cy="21.5" r="2.5" fill="#8098ff"/>
+<circle cx="-145" cy="26" r="2.5" fill="#8098ff"/>
 
-    <text x="62" y="128" class="sans" font-size="96" font-weight="800" letter-spacing="8" fill="url(#word)">STRATUM</text>
-    <text x="66" y="178" class="sans" font-size="30" font-weight="600" fill="#e6eaf4">One machine. Many people.</text>
-    <text x="66" y="216" class="sans" font-size="30" font-weight="600" fill="#f4d9a0">Everyone keeps their own data.</text>
+</g></g>
+<g transform="translate(933 196)"><g class="float" style="animation-delay:-0.76s">
+<path d="M-186 0 0 82 186 0V15L0 97 -186 15Z" fill="#151138" stroke="#b786ff" stroke-width="2"/>
+<path d="M-186 0 0-82 186 0 0 82Z" fill="url(#plane)" stroke="#b786ff" stroke-width="2"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#b786ff" stroke-width="6" filter="url(#glow)"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#b786ff" stroke-width="2.5"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#fff" stroke-width="4" stroke-dasharray="42 800" class="trace" style="animation-delay:-1.3s"/>
+<circle cx="-165" cy="17" r="2.5" fill="#b786ff"/>
+<circle cx="-155" cy="21.5" r="2.5" fill="#b786ff"/>
+<circle cx="-145" cy="26" r="2.5" fill="#b786ff"/>
 
-    <!-- three promises, one per accent colour -->
-    <g class="sans" font-size="21">
-      <circle cx="76" cy="266" r="7" fill="#f4d9a0"/>
-      <text x="98" y="273" fill="#e6eaf4"><tspan font-weight="700" fill="#f4d9a0">Your pod, your key.</tspan> You sign every grant.</text>
-      <circle cx="76" cy="304" r="7" fill="#3fb8a5"/>
-      <text x="98" y="311" fill="#e6eaf4"><tspan font-weight="700" fill="#9fe6d6">Sealed by default.</tspan> Scheduled apps, no network.</text>
-      <circle cx="76" cy="342" r="7" fill="#8fa0f0"/>
-      <text x="98" y="349" fill="#e6eaf4"><tspan font-weight="700" fill="#b9c4f7">Nodes that federate.</tspan> Over post-quantum TLS.</text>
-    </g>
-
-    <!-- what it is, in one quiet line -->
-    <g class="mono" font-size="16" letter-spacing="1.5" fill="#a9b6d3">
-      <rect x="64" y="370" width="74" height="26" rx="13" fill="#e8a86b" fill-opacity=".14" stroke="#e8a86b" stroke-opacity=".8"/>
-      <text x="101" y="388" text-anchor="middle" font-weight="700" fill="#f4d9a0">ALPHA</text>
-      <text x="152" y="388">OPEN SOURCE · RUST · SOLID · NOSTR</text>
-    </g>
-
-    <!-- the stack -->
-    <g transform="translate(830 0)">
-      <g class="layer l5" color="#5b6fd6"><use xlink:href="#slab" href="#slab" y="334"/></g>
-      <g class="layer l4" color="#4f9fd1"><use xlink:href="#slab" href="#slab" y="270"/></g>
-      <g class="layer l3" color="#3fb8a5"><use xlink:href="#slab" href="#slab" y="206"/></g>
-      <g class="layer l2" color="#e8a86b"><use xlink:href="#slab" href="#slab" y="142"/></g>
-      <g class="layer"    color="#f4d9a0"><use xlink:href="#slab" href="#slab" y="78"/></g>
-      <!-- a request descending through the layers -->
-      <g class="packet">
-        <circle cx="0" cy="60" r="20" fill="url(#glow)"/>
-        <circle cx="0" cy="60" r="4" fill="#fff"/>
-      </g>
-    </g>
-
-    <!-- layer labels -->
-    <g class="mono" font-size="20" font-weight="700" letter-spacing="1">
-      <circle cx="990" cy="64" r="4" fill="#f4d9a0"/><text x="1002" y="71" fill="#f4d9a0">MEMBERS</text>
-      <circle cx="990" cy="128" r="4" fill="#e8a86b"/><text x="1002" y="135" fill="#e8a86b">GATE</text>
-      <circle cx="990" cy="192" r="4" fill="#3fb8a5"/><text x="1002" y="199" fill="#3fb8a5">PODS</text>
-      <circle cx="990" cy="256" r="4" fill="#4f9fd1"/><text x="1002" y="263" fill="#4f9fd1">SIGNER</text>
-      <circle cx="990" cy="320" r="4" fill="#8fa0f0"/><text x="1002" y="327" fill="#8fa0f0">WORKERS</text>
-    </g>
-    <g class="sans" font-size="20" fill="#a9b6d3">
-      <text x="1002" y="95">Nostr keys</text>
-      <text x="1002" y="159">membership</text>
-      <text x="1002" y="223">Solid · WAC</text>
-      <text x="1002" y="287">app keys</text>
-      <text x="1002" y="351">jobs · tmux</text>
-    </g>
-
-    <rect x=".5" y=".5" width="1199" height="419" rx="22" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
-  </g>
+</g></g>
+<g transform="translate(933 142)"><g class="float" style="animation-delay:-1.1400000000000001s">
+<path d="M-186 0 0 82 186 0V15L0 97 -186 15Z" fill="#151138" stroke="#ff83e9" stroke-width="2"/>
+<path d="M-186 0 0-82 186 0 0 82Z" fill="url(#plane)" stroke="#ff83e9" stroke-width="2"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#ff83e9" stroke-width="6" filter="url(#glow)"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#ff83e9" stroke-width="2.5"/>
+<path d="M-186 0 0 82 186 0" fill="none" stroke="#fff" stroke-width="4" stroke-dasharray="42 800" class="trace" style="animation-delay:-1.9500000000000002s"/>
+<circle cx="-165" cy="17" r="2.5" fill="#ff83e9"/>
+<circle cx="-155" cy="21.5" r="2.5" fill="#ff83e9"/>
+<circle cx="-145" cy="26" r="2.5" fill="#ff83e9"/>
+<path d="M-144 0 0-63 144 0 0 63Z M-110 0 0-48 110 0 0 48Z M-74 0 0-32 74 0 0 32Z M-36 0 0-16 36 0 0 16Z" fill="none" stroke="url(#ice)" stroke-width="3"/><path d="M-20 0 0-9 20 0 0 9Z" fill="#fff"/><path d="M-36 0 0-16 36 0 0 16Z" fill="#fff" stroke="#ffa3eb" stroke-width="9" filter="url(#glow)"/>
+</g></g>
+<g transform="translate(63 110) skewX(-9)" fill-rule="evenodd">
+<g fill="#4d2587" transform="translate(0 10)"><path transform="translate(0 0)" d="M14 0H82V19H23V29H69L82 42V70L68 84H0V65H59V55H13L0 42V14Z"/>
+<path transform="translate(89 0)" d="M0 0H82V20H52V84H30V20H0Z"/>
+<path transform="translate(178 0)" d="M0 0H68L82 14V43L69 56L85 84H60L44 56H23V84H0ZM23 19V37H59V19Z"/>
+<path transform="translate(267 0)" d="M0 14L14 0H68L82 14V84H59V57H23V84H0ZM23 19V38H59V19Z"/>
+<path transform="translate(356 0)" d="M0 0H82V20H52V84H30V20H0Z"/>
+<path transform="translate(445 0)" d="M0 0H23V64H59V0H82V70L68 84H14L0 70Z"/>
+<path transform="translate(534 0)" d="M0 0H22L47 34L72 0H94V84H72V35L47 69L22 35V84H0Z"/></g>
+<g fill="url(#type)" stroke="#b5cbff" stroke-width="1.2"><path transform="translate(0 0)" d="M14 0H82V19H23V29H69L82 42V70L68 84H0V65H59V55H13L0 42V14Z"/>
+<path transform="translate(89 0)" d="M0 0H82V20H52V84H30V20H0Z"/>
+<path transform="translate(178 0)" d="M0 0H68L82 14V43L69 56L85 84H60L44 56H23V84H0ZM23 19V37H59V19Z"/>
+<path transform="translate(267 0)" d="M0 14L14 0H68L82 14V84H59V57H23V84H0ZM23 19V38H59V19Z"/>
+<path transform="translate(356 0)" d="M0 0H82V20H52V84H30V20H0Z"/>
+<path transform="translate(445 0)" d="M0 0H23V64H59V0H82V70L68 84H14L0 70Z"/>
+<path transform="translate(534 0)" d="M0 0H22L47 34L72 0H94V84H72V35L47 69L22 35V84H0Z"/></g>
+<g clip-path="url(#word)"><path class="glint" d="M-140 -10H-78L-125 96H-187Z" fill="#fff" opacity=".7"/></g>
+</g>
+<text x="57" y="72" font-size="29" fill="#c7aaff" font-weight="bold" letter-spacing="1.8">dreamlab</text>
+<text x="54" y="259" font-size="36" fill="#f4f2ff" font-weight="bold">Personal pods. Shared compute.</text>
+<text x="55" y="370" font-size="19" fill="#e0ddff" class="mono" letter-spacing="3" xml:space="preserve">SOLID   /   NOSTR   /   RUST</text>
+<path d="M55 392H462" stroke="url(#ice)" stroke-width="3"/>
 </svg>

@@ -1,104 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 416" width="800" height="416" role="img" aria-labelledby="t d">
-  <title id="t">Stratum at a glance</title>
-  <desc id="d">A map of six capabilities on one Linux host. Your pod: a Solid pod per member, every request signed by the member, a web front page and a public profile card. Sealed jobs: approved applications with no network, on a schedule, with secrets, reaching named destinations only where approved. AI workspaces: claude, codex, agy and opencode in a private container, one profile for all four, Unix sockets as the only way out. Vault sync: a note folder mirrored into the member's pod, conflicts keeping both copies, new in alpha.26. Federation: nodes introduced by their administrators, a post-quantum TLS relay, memory shared under a grant. Operations: a hash-chained audit trail, encrypted backup and restore, upgrades in place. Underneath, the operator invites members, approves software and holds root on the host.</desc>
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0a0f1e"/>
-      <stop offset="1" stop-color="#131c33"/>
-    </linearGradient>
-    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="1" fill="#ffffff" opacity="0.05"/>
-    </pattern>
-    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 z" fill="#c9d3ea"/>
-    </marker>
-    <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 z" fill="#f4d9a0"/>
-    </marker>
-    <marker id="aht" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 z" fill="#3fb8a5"/>
-    </marker>
-    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
-      <stop offset="0.4" stop-color="#ffe2a8" stop-opacity="0.55"/>
-      <stop offset="1" stop-color="#ffe2a8" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <style>
-    .sans { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .box { fill: #111a30; stroke: #3fb8a5; stroke-width: 1.5; }
-    .boxw { fill: #2a2418; stroke: #e8a86b; stroke-width: 1.5; }
-    .boxb { fill: #111a30; stroke: #4f9fd1; stroke-width: 1.5; }
-    .boxv { fill: #161a33; stroke: #8fa0f0; stroke-width: 1.5; }
-    .h { font-size: 16px; font-weight: 700; fill: #e6eaf4; }
-    .s { font-size: 13px; fill: #a9b6d3; }
-    .k { font-size: 13px; font-weight: 700; fill: #f4d9a0; }
-    .flow { stroke: #c9d3ea; stroke-width: 1.6; fill: none; }
-    .anim { opacity: 0; }
-    .tile { fill: #111a30; stroke-width: 1.5; }
-    .tt { font-size: 16px; font-weight: 700; }
-    .tl { font-size: 13px; fill: #a9b6d3; }
-    @media (prefers-reduced-motion: no-preference) {
-      .glow { animation: glow 8s ease-in-out infinite; }
-      .g2 { animation-delay: -1.3s; } .g3 { animation-delay: -2.6s; }
-      .g4 { animation-delay: -4s; } .g5 { animation-delay: -5.3s; } .g6 { animation-delay: -6.6s; }
-      @keyframes glow { 0%, 100% { opacity: .55; } 50% { opacity: 1; } }
-    }
-  </style>
-
-  <rect width="800" height="416" rx="18" fill="url(#bg)"/>
-  <rect width="800" height="416" rx="18" fill="url(#dots)"/>
-  <text x="24" y="40" class="sans" font-size="22" font-weight="800" fill="#f4d9a0">Stratum at a glance</text>
-  <text x="24" y="62" class="sans" font-size="14" fill="#a9b6d3">One Linux host, many members, each pod under its owner's key</text>
-
-  <g class="sans">
-    <!-- row 1 -->
-    <rect x="24" y="86" width="240" height="120" rx="12" class="tile" stroke="#f4d9a0"/>
-    <circle cx="46" cy="112" r="7" fill="#f4d9a0" class="glow"/>
-    <text x="62" y="118" class="tt" fill="#f4d9a0">Your pod</text>
-    <text x="40" y="148" class="tl">a Solid pod per member</text>
-    <text x="40" y="170" class="tl">every request signed by you</text>
-    <text x="40" y="192" class="tl">front page, profile card</text>
-
-    <rect x="280" y="86" width="240" height="120" rx="12" class="tile" stroke="#3fb8a5"/>
-    <circle cx="302" cy="112" r="7" fill="#3fb8a5" class="glow g2"/>
-    <text x="318" y="118" class="tt" fill="#9fe6d6">Sealed jobs</text>
-    <text x="296" y="148" class="tl">approved apps, no network</text>
-    <text x="296" y="170" class="tl">on a schedule, with secrets</text>
-    <text x="296" y="192" class="tl">egress only where approved</text>
-
-    <rect x="536" y="86" width="240" height="120" rx="12" class="tile" stroke="#4f9fd1"/>
-    <circle cx="558" cy="112" r="7" fill="#4f9fd1" class="glow g3"/>
-    <text x="574" y="118" class="tt" fill="#9fd0ee">AI workspaces</text>
-    <text x="552" y="148" class="tl">claude, codex, agy, opencode</text>
-    <text x="552" y="170" class="tl">one profile for all four</text>
-    <text x="552" y="192" class="tl">sockets the only way out</text>
-
-    <!-- row 2 -->
-    <rect x="24" y="222" width="240" height="120" rx="12" class="tile" stroke="#e8a86b"/>
-    <circle cx="46" cy="248" r="7" fill="#e8a86b" class="glow g4"/>
-    <text x="62" y="254" class="tt" fill="#f4d9a0">Vault sync</text>
-    <text x="40" y="284" class="tl">a note folder in your pod</text>
-    <text x="40" y="306" class="tl">conflicts keep both copies</text>
-    <text x="40" y="328" class="tl">new in alpha.26</text>
-
-    <rect x="280" y="222" width="240" height="120" rx="12" class="tile" stroke="#8fa0f0"/>
-    <circle cx="302" cy="248" r="7" fill="#8fa0f0" class="glow g5"/>
-    <text x="318" y="254" class="tt" fill="#b9c4f7">Federation</text>
-    <text x="296" y="284" class="tl">nodes introduced by admins</text>
-    <text x="296" y="306" class="tl">post-quantum TLS relay</text>
-    <text x="296" y="328" class="tl">memory under a grant</text>
-
-    <rect x="536" y="222" width="240" height="120" rx="12" class="tile" stroke="#3fb8a5"/>
-    <circle cx="558" cy="248" r="7" fill="#3fb8a5" class="glow g6"/>
-    <text x="574" y="254" class="tt" fill="#9fe6d6">Operations</text>
-    <text x="552" y="284" class="tl">hash-chained audit trail</text>
-    <text x="552" y="306" class="tl">encrypted backup, restore</text>
-    <text x="552" y="328" class="tl">upgrades in place</text>
-  </g>
-
-  <!-- foundation -->
-  <rect x="24" y="358" width="752" height="40" rx="10" fill="#e8a86b" fill-opacity=".08" stroke="#e8a86b" stroke-opacity=".5"/>
-  <text x="400" y="383" class="sans" font-size="13" fill="#e6eaf4" text-anchor="middle">The operator invites members, approves software and holds root on the host</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="400" viewBox="0 0 960 400" role="img" aria-labelledby="title desc">
+<title id="title">Six things you can do with Stratum</title><desc id="desc">Sign in to your pod, sync notes, schedule applications, attach a coding workspace, share memory with a peer and inspect the node.</desc>
+<style>text{font-family:Arial,Helvetica,sans-serif;text-anchor:middle} @media (prefers-reduced-motion:no-preference){.wire{animation:flow 3s linear infinite}.signal{animation:signal 6s ease-in-out infinite}@keyframes flow{to{stroke-dashoffset:-80}}@keyframes signal{0%,33%,100%{opacity:.08}12%,21%{opacity:.42}}}</style>
+<rect width="960" height="400" rx="20" fill="#100c26"/>
+<g transform="translate(170 104)">
+<rect x="-147" y="-88" width="294" height="176" rx="16" fill="#1c1637" stroke="#433868"/><g transform="translate(0 -34)"><circle class="signal" r="38" fill="#57efdc" opacity=".14" style="animation-delay:0s"/><path d="M-22 -14h17l5 6h22v24h-44z M-21 -3h42" fill="none" stroke="#57efdc" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/></g>
+<text x="0" y="35" fill="#57efdc" font-size="27" font-weight="700">Solid pods</text><text x="0" y="65" fill="#faf9ff" font-size="21" font-weight="400">Sign with Nostr</text></g>
+<g transform="translate(480 104)">
+<rect x="-147" y="-88" width="294" height="176" rx="16" fill="#1c1637" stroke="#433868"/><g transform="translate(0 -34)"><circle class="signal" r="38" fill="#bc9aff" opacity=".14" style="animation-delay:1s"/><path d="M-16 -10a19 19 0 0 1 34 3M18 -18v12H6M16 10a19 19 0 0 1 -34 -3M-18 18v-12h12" fill="none" stroke="#bc9aff" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/></g>
+<text x="0" y="35" fill="#bc9aff" font-size="27" font-weight="700">Vault sync</text><text x="0" y="65" fill="#faf9ff" font-size="21" font-weight="400">Keep both edits</text></g>
+<g transform="translate(790 104)">
+<rect x="-147" y="-88" width="294" height="176" rx="16" fill="#1c1637" stroke="#433868"/><g transform="translate(0 -34)"><circle class="signal" r="38" fill="#ff75ce" opacity=".14" style="animation-delay:2s"/><path d="M0 -21a21 21 0 1 1 0 42a21 21 0 1 1 0 -42M0 -12v13l9 6" fill="none" stroke="#ff75ce" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/></g>
+<text x="0" y="35" fill="#ff75ce" font-size="27" font-weight="700">Scheduled jobs</text><text x="0" y="65" fill="#faf9ff" font-size="21" font-weight="400">Grant folder access</text></g>
+<g transform="translate(170 296)">
+<rect x="-147" y="-88" width="294" height="176" rx="16" fill="#1c1637" stroke="#433868"/><g transform="translate(0 -34)"><circle class="signal" r="38" fill="#57efdc" opacity=".14" style="animation-delay:3s"/><path d="M-10 -12l-13 12 13 12M10 -12l13 12 -13 12M5 -20l-10 40" fill="none" stroke="#57efdc" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/></g>
+<text x="0" y="35" fill="#57efdc" font-size="27" font-weight="700">AI workspaces</text><text x="0" y="65" fill="#faf9ff" font-size="21" font-weight="400">Attach with tmux</text></g>
+<g transform="translate(480 296)">
+<rect x="-147" y="-88" width="294" height="176" rx="16" fill="#1c1637" stroke="#433868"/><g transform="translate(0 -34)"><circle class="signal" r="38" fill="#bc9aff" opacity=".14" style="animation-delay:4s"/><path d="M-6 -13a6 6 0 1 0 12 0a6 6 0 1 0 -12 0M-23 13a6 6 0 1 0 12 0a6 6 0 1 0 -12 0M11 13a6 6 0 1 0 12 0a6 6 0 1 0 -12 0M-4 -8l-10 15M4 -8l10 15M-10 13h20" fill="none" stroke="#bc9aff" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/></g>
+<text x="0" y="35" fill="#bc9aff" font-size="27" font-weight="700">Federation</text><text x="0" y="65" fill="#faf9ff" font-size="21" font-weight="400">Introduce a peer</text></g>
+<g transform="translate(790 296)">
+<rect x="-147" y="-88" width="294" height="176" rx="16" fill="#1c1637" stroke="#433868"/><g transform="translate(0 -34)"><circle class="signal" r="38" fill="#ff75ce" opacity=".14" style="animation-delay:5s"/><path d="M-21 -17h42v34h-42zM-13 0h6l5 -9 6 18 4 -9h6" fill="none" stroke="#ff75ce" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/></g>
+<text x="0" y="35" fill="#ff75ce" font-size="27" font-weight="700">Operations</text><text x="0" y="65" fill="#faf9ff" font-size="21" font-weight="400">Inspect and restore</text></g>
 </svg>
