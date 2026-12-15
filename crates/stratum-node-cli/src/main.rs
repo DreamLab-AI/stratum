@@ -2745,6 +2745,12 @@ struct TuiArgs {
     /// by default).
     #[arg(long, value_name = "FILE")]
     debug_log: Option<PathBuf>,
+
+    /// Skip the start-up splash. It is also skipped when standard output is not
+    /// a terminal, when `STRATUM_NO_SPLASH` or `NO_COLOR` is set and not empty,
+    /// when `TERM=dumb`, and on a terminal smaller than 64 by 18.
+    #[arg(long)]
+    no_splash: bool,
 }
 
 #[cfg(feature = "tui")]
@@ -2755,5 +2761,6 @@ fn run_tui(session: &Session, args: &TuiArgs) -> Result<u8, CliError> {
     options.exchange.clone_from(&args.exchange);
     options.expect_node = args.expect_node;
     options.debug_log.clone_from(&args.debug_log);
+    options.no_splash = args.no_splash;
     session.tui(&options)
 }

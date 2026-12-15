@@ -17,6 +17,9 @@
 //!   default and compiles `ratatui` and `crossterm` into the crate. A library
 //!   user who does not want them depends on this crate with
 //!   `default-features = false`.
+//!   It opens with a short splash, which `--no-splash`, `STRATUM_NO_SPLASH`,
+//!   `NO_COLOR`, `TERM=dumb`, a non-terminal standard output or a terminal
+//!   smaller than 64 by 18 skips (`TuiOptions::no_splash`).
 //! - **URLs.** [`LoopbackUrl`] accepts `http://` URLs whose host is an
 //!   IPv4 address in `127.0.0.0/8`, `[::1]` or `localhost`, and nothing
 //!   else: Step 1 has no TLS. `localhost` is connected to `127.0.0.1`
