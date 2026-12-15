@@ -8,7 +8,7 @@
 
 Stratum turns a single Linux host into a shared home for applications and AI coding workspaces, where each member holds the keys to their own data. The operator invites people and approves the software. Each member brings a Nostr key, gets a personal [Solid pod](https://solidproject.org/), and decides which applications may read or write which parts of it; the node never holds a member's key.
 
-Written in Rust, with `unsafe` forbidden · Licensed AGPL-3.0-only · Alpha: current pre-release `0.1.0-alpha.26` ([where it stands](#where-it-stands))
+Written in Rust, with `unsafe` forbidden · Licensed AGPL-3.0-only · Alpha: current pre-release `0.1.0-alpha.27` ([where it stands](#where-it-stands))
 
 ## At a glance
 
@@ -141,7 +141,7 @@ Five limits of the current release are worth knowing:
 
 ## Where it stands
 
-`0.1.0-alpha.26` is the current pre-release, on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.26), with its client and library crates (`stratum-node-core`, `stratum-node-config`, `stratum-node-cli`) on crates.io at the same version.
+`0.1.0-alpha.27` is the current pre-release, on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.27), with its client and library crates (`stratum-node-core`, `stratum-node-config`, `stratum-node-cli`) on crates.io at the same version.
 
 - **Upgraded in place, release after release.** Four live nodes have been upgraded in place seven times, release by release from `0.1.0-alpha.19` through `0.1.0-alpha.26`, and none was rolled back. At every upgrade the records show the schema at 10 and no break in the audit chain's continuity (a check of continuity, not a re-hash); the public configuration hash was the same wherever it was recorded (on all four nodes at five of the upgrades, on one node at alpha.23, and not at alpha.24). [Latest record](docs/evidence/step-5/alpha26-host-run.md)
 - **Reviewed from outside.** Three outside model families reviewed the source, and every finding was checked against the code before it was accepted; none of the reviewers built or ran anything. [Review record](docs/review/2026-12-external-review.md)

@@ -2415,7 +2415,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stratum-controller"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "age",
  "anyhow",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-egress"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-federation"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "anyhow",
  "base64",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-gate"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "anyhow",
  "axum",
@@ -2514,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-instance-lock"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "rustix",
  "tempfile",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-memory"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -2539,9 +2539,9 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-config"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94e139d888277cdd7b5e90521c89f98fd0691125e46de23b4ce632db110577fa"
+checksum = "5d548a2ce4d22fd33fb08b8d657ec0585c9ef6c2e137d6ee20716acb407169b7"
 dependencies = [
  "bech32",
  "k256",
@@ -2555,9 +2555,9 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-core"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29141af0b239fa731cd3bf735f02d595c938e798cd4b553ea16ff7bfe974e276"
+checksum = "3c83c623459402175dfe3ccb4ff6ee2f3e0833b50dcbf305ded691396170edf7"
 dependencies = [
  "base64",
  "bech32",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-sdk"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "hex",
  "serde",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-pod-launch"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "clap",
  "rustix",
@@ -2601,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-pod-proxy"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "clap",
  "rustix",
@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-report"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-runner"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "anyhow",
  "axum",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-signer"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "age",
  "anyhow",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-store"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "hex",
  "rusqlite",
@@ -2711,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-work-wire"
-version = "0.1.0-alpha.26"
+version = "0.1.0-alpha.27"
 dependencies = [
  "getrandom 0.3.4",
  "hex",
