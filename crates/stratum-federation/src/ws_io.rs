@@ -217,3 +217,37 @@ async fn read_http_head<S: AsyncRead + Unpin>(
         buf.extend_from_slice(&chunk[..n]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::{WsIoError, WsStream};
+
+    #[tokio::test]
+    async fn server_refuses_unmasked_client_frame() {
+        let (server_io, mut client_io) = tokio::io::duplex(256);
+        let mut server = WsStream::server_over(server_io);
+        // FIN=1, opcode=Text(1), MASK=0 (forbidden from client), len=2, "hi"
+        client_io
+            .write_all(&[0x81, 0x02, b'h', b'i'])
+            .await
+            .expect("write");
+        let err = server.recv().await.expect_err("unmasked frame refused");
+        assert!(matches!(err, WsIoError::Frame(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn server_refuses_oversized_frame() {
+        let (server_io, mut client_io) = tokio::io::duplex(256);
+        let mut server = WsStream::server_over(server_io);
+        // FIN=1, opcode=Text(1), MASK=1, 64-bit length = 64 MiB (above relay limit)
+        let oversized: u64 = 64 * 1024 * 1024;
+        let mut header = vec![0x81, 0x80 | 127];
+        header.extend_from_slice(&oversized.to_be_bytes());
+        header.extend_from_slice(&[0u8; 4]);
+        client_io.write_all(&header).await.expect("write");
+        let err = server.recv().await.expect_err("oversized frame refused");
+        assert!(matches!(err, WsIoError::Frame(_)), "{err:?}");
+    }
+}
