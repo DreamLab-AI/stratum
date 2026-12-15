@@ -934,7 +934,11 @@ where
             }
             Some(Ok(_)) => {}
             Some(Err(_)) | None => {
+                // The empty `EOF` is a frame too: a header left part-written
+                // here must not be followed by a reason frame either.
+                mid_frame.store(true, Ordering::SeqCst);
                 let _ = within(limit, write_pty_frame(sock_write, pty_frame::EOF, &[])).await;
+                mid_frame.store(false, Ordering::SeqCst);
                 return RelayEnd::PtyEnded;
             }
         }
@@ -1349,30 +1353,122 @@ mod tests {
             assert_eq!(got, frame(pty_frame::EOF, &[]));
         }
 
+        /// A writer that takes `accept` bytes, then stalls until `until`,
+        /// and writes normally after that. A stand-in for a controller that
+        /// stops reading part-way through a frame, and then has room again.
+        struct Stalling {
+            inner: tokio::io::DuplexStream,
+            accept: usize,
+            taken: usize,
+            until: tokio::time::Instant,
+        }
+
+        impl tokio::io::AsyncRead for Stalling {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for Stalling {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                let this = &mut *self;
+                let room = this.accept.saturating_sub(this.taken);
+                let buf = if room > 0 {
+                    &buf[..buf.len().min(room)]
+                } else if tokio::time::Instant::now() < this.until {
+                    let (waker, until) = (cx.waker().clone(), this.until);
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(until).await;
+                        waker.wake();
+                    });
+                    return std::task::Poll::Pending;
+                } else {
+                    buf
+                };
+                let done = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+                if let std::task::Poll::Ready(Ok(n)) = &done {
+                    this.taken += n;
+                }
+                done
+            }
+
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        /// The relay writes `accept` bytes of a frame, stalls, and the input
+        /// side ends the relay meanwhile. The writer has room again before the
+        /// reason write's limit, so only the guard keeps the reason out.
+        async fn what_follows_a_stalled_frame(
+            accept: usize,
+            output: Option<Vec<u8>>,
+        ) -> (RelayEnd, Vec<u8>) {
+            let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+            let stalled = Stalling {
+                inner: relay_side,
+                accept,
+                taken: 0,
+                until: tokio::time::Instant::now() + Duration::from_millis(600),
+            };
+            let (pty, out_tx, _input) = session(1 << 16);
+            match output {
+                Some(bytes) => out_tx.send(bytes).unwrap(),
+                None => drop(out_tx),
+            }
+            let relay = tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    relay_frames(&FakeBackend::new(), stalled, pty, Duration::from_secs(5)),
+                )
+                .await
+                .expect("the relay ended")
+            });
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            // The input side ends the relay while the output write is stalled.
+            client.write_all(&frame(0x7f, &[1])).await.unwrap();
+            let end = relay.await.unwrap();
+            (end, everything_written(client).await)
+        }
+
         /// Issue #74: a reason frame is never written into the middle of an
         /// output frame. The controller would read it as output bytes and the
         /// next header from the wrong place.
         #[tokio::test]
         async fn no_reason_frame_is_written_while_an_output_frame_is_half_written() {
-            // Room for 64 bytes: the header and 59 bytes of a 4096-byte frame.
-            let (mut client, relay_side) = tokio::io::duplex(64);
-            let (pty, out_tx, _input) = session(1 << 16);
-            out_tx.send(vec![b'o'; 4096]).unwrap();
-            let relay = tokio::spawn(run(relay_side, pty, Duration::from_secs(5)));
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            // The input side now ends the relay while the output write waits.
-            client.write_all(&frame(0x7f, &[1])).await.unwrap();
-            // Nothing is read until the relay is over, so the output write
-            // stays stuck half-way until the input side has ended it.
-            assert_eq!(relay.await.unwrap(), RelayEnd::ProtocolError);
-            let got = everything_written(client).await;
+            let (end, got) = what_follows_a_stalled_frame(20, Some(vec![b'o'; 4096])).await;
+            assert_eq!(end, RelayEnd::ProtocolError);
+            // The header and 15 bytes of a 4096-byte frame, and no reason.
             let mut want = vec![pty_frame::DATA, 0, 0, 16, 0];
-            want.extend(vec![b'o'; 59]);
-            assert_eq!(
-                (got.len(), &got[got.len().min(64)..]),
-                (want.len(), &[][..]),
-                "only the part of the output frame, no reason"
-            );
+            want.extend(vec![b'o'; 15]);
+            assert_eq!(got, want);
+        }
+
+        /// Issue #74: the same for the empty `EOF` the PTY ending writes. A
+        /// part-written header must not be followed by a reason frame.
+        #[tokio::test]
+        async fn no_reason_frame_follows_a_half_written_eof_header_when_the_pty_ends() {
+            let (end, got) = what_follows_a_stalled_frame(3, None).await;
+            assert_eq!(end, RelayEnd::ProtocolError);
+            assert_eq!(got, vec![pty_frame::EOF, 0, 0]);
         }
     }
 }
