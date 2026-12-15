@@ -3438,7 +3438,14 @@ fn issue_46_a_schema_10_store_with_an_armed_calendar_migrates_and_keeps_firing()
 
     // A second open is a no-op.
     drop(store);
-    let again = Store::open(&path).expect("reopens");
+    let mut again = Store::open(&path).expect("reopens");
+    assert_eq!(
+        again
+            .consider_calendar(&hex_id(INST), &hex_id(21), mark(1))
+            .expect("repeat pass"),
+        CalendarPass::Idle
+    );
+    assert_eq!(again.jobs_of(&hex_id(INST)).expect("jobs").len(), 1);
     assert_eq!(migrated_records(&again).len(), migrated.len());
     assert_eq!(schema_version_of(&path), 11);
 }
@@ -3745,4 +3752,25 @@ fn issue_46_a_reset_to_a_far_floor_is_followed_by_one_hold_record() {
     assert_eq!(records(&world.store, action::SCHEDULE_CURSOR_HELD).len(), 1);
     assert_eq!(jobs(&world, INST).len(), 1, "only the job made at the jump");
     world.store.verify_audit().expect("audit chain valid");
+}
+
+#[test]
+fn a_pending_job_does_not_merge_two_separate_clock_holds() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    let cursor = installation(&world, INST).activated_at().expect("active");
+    run_manual(&mut world, INST, "manual", 14, period(cursor), cursor).expect("run");
+    let back = before(cursor, CLOCK_STEP_SLACK_SECS + 1);
+    let held = CalendarPass::Held {
+        until: before(cursor, CLOCK_STEP_SLACK_SECS),
+    };
+    assert_eq!(consider(&mut world, INST, 20, back), held);
+    assert_eq!(
+        consider(&mut world, INST, 21, mark(1)),
+        CalendarPass::Waiting
+    );
+    assert_eq!(installation(&world, INST).schedule_held_until(), None);
+    assert_eq!(consider(&mut world, INST, 22, back), held);
+    assert_eq!(records(&world.store, action::SCHEDULE_CURSOR_HELD).len(), 2);
+    assert_eq!(jobs(&world, INST).len(), 1);
+    world.store.verify_audit().expect("valid audit");
 }

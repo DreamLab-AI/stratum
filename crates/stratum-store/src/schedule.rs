@@ -571,8 +571,10 @@ enum CalendarPlan {
         cursor: UnixTime,
         target: UnixTime,
     },
-    /// A hold that has ended with nothing to run: clear its note.
-    EndHold(Box<Installation>),
+    /// Clear an expired note even if an earlier job blocks the cursor.
+    EndHold {
+        waiting: bool,
+    },
     /// The cursor and the floor are both too far past `now`: nothing runs
     /// until the clock reaches `until`. `record` is `true` when this hold
     /// has not been written to the audit log yet.
@@ -632,13 +634,17 @@ fn plan_calendar(
     let Some(considered) = consider(&schedule, found.missed(), cursor, now) else {
         // Nothing falls: a hold that has ended leaves its note behind.
         return Ok(if found.schedule_held_until().is_some() {
-            CalendarPlan::EndHold(Box::new(found))
+            CalendarPlan::EndHold { waiting: false }
         } else {
             CalendarPlan::Idle
         });
     };
     if has_job_in_progress(conn, installation)? {
-        return Ok(CalendarPlan::Waiting);
+        return Ok(if found.schedule_held_until().is_some() {
+            CalendarPlan::EndHold { waiting: true }
+        } else {
+            CalendarPlan::Waiting
+        });
     }
     Ok(CalendarPlan::Move {
         installation: Box::new(found),
@@ -837,7 +843,8 @@ impl Store {
     ///
     /// While a job of the installation is `pending` or `running` the
     /// answer is [`CalendarPass::Waiting`]: the cursor does not move, so
-    /// the occurrences are considered when that job ends.
+    /// the occurrences are considered when that job ends. An expired hold
+    /// note is cleared even while waiting, so a new hold is recorded.
     ///
     /// Otherwise the cursor moves to the latest occurrence and, in the same
     /// transaction:
@@ -875,7 +882,7 @@ impl Store {
             CalendarPlan::Waiting => return Ok(CalendarPass::Waiting),
             CalendarPlan::Reset { .. }
             | CalendarPlan::Hold { .. }
-            | CalendarPlan::EndHold(_)
+            | CalendarPlan::EndHold { .. }
             | CalendarPlan::Move { .. } => {}
         }
         let tx = self.write()?;
@@ -891,13 +898,17 @@ impl Store {
                 tx.commit()?;
                 return Ok(pass);
             }
-            CalendarPlan::EndHold(found) => {
+            CalendarPlan::EndHold { waiting } => {
                 tx.execute(
                     "UPDATE installation SET schedule_hold_noted = NULL WHERE id = ?1",
-                    params![found.id()],
+                    params![installation],
                 )?;
                 tx.commit()?;
-                return Ok(CalendarPass::Idle);
+                return Ok(if waiting {
+                    CalendarPass::Waiting
+                } else {
+                    CalendarPass::Idle
+                });
             }
             CalendarPlan::Hold {
                 installation: found,
