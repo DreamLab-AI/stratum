@@ -134,6 +134,7 @@ mod backups;
 mod changes;
 mod claim;
 mod client;
+mod connect;
 mod error;
 pub mod exit;
 mod export;
@@ -155,11 +156,13 @@ mod redact;
 mod resume;
 mod session;
 mod setup;
+mod ssh;
 mod steward;
 mod tls;
 mod token;
 #[cfg(test)]
 mod tui_map;
+mod unix;
 mod url;
 mod vault;
 mod views;
@@ -176,6 +179,7 @@ pub use application::ApplicationAction;
 pub use attach::AttachOptions;
 pub use changes::{parse_changes, ParseChangeError};
 pub use claim::{claim_check, claim_check_at, CheckedClaim, ClaimRefusal};
+pub use connect::{ConnectOptions, ConnectVia};
 pub use error::CliError;
 pub use export::{
     ExportOptions, MANIFEST_FORMAT, MANIFEST_FORMAT_VERSION, MANIFEST_SUFFIX, MAX_EXPORT_BYTES,

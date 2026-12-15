@@ -132,6 +132,7 @@ pub struct Session {
     url: LoopbackUrl,
     key_file: Option<PathBuf>,
     output: Output,
+    socket: Option<PathBuf>,
 }
 
 impl Session {
@@ -142,6 +143,18 @@ impl Session {
             url,
             key_file,
             output,
+            socket: None,
+        }
+    }
+
+    /// A session for the node at `url` (and, with `socket`, reached through
+    /// the forward that ends there), with this session's key file and output.
+    pub(crate) fn for_node(&self, url: LoopbackUrl, socket: Option<PathBuf>) -> Self {
+        Self {
+            url,
+            key_file: self.key_file.clone(),
+            output: self.output,
+            socket,
         }
     }
 
@@ -393,6 +406,17 @@ impl Session {
         operation_id_arg: Option<&str>,
         expect_node: Option<&DidNostr>,
     ) -> Result<u8, CliError> {
+        self.backup_in(operation_id_arg, expect_node)
+            .map(|(code, _)| code)
+    }
+
+    /// [`backup`](Self::backup), also returning the directory the node says
+    /// it wrote the backup to (the node's own unsigned statement).
+    pub(crate) fn backup_in(
+        &self,
+        operation_id_arg: Option<&str>,
+        expect_node: Option<&DidNostr>,
+    ) -> Result<(u8, String), CliError> {
         let operation_id = operation_id(operation_id_arg)?;
         let key = self.key()?;
         let client = self.client()?;
@@ -464,7 +488,7 @@ impl Session {
             manifest.id(),
             manifest.author()
         ))?;
-        Ok(exit::OK)
+        Ok((exit::OK, backup.directory))
     }
 
     /// `stratum sign-challenge --claim-body-file <file> --expect-node <did>`:
@@ -555,7 +579,10 @@ impl Session {
                 "--url must be an origin such as http://127.0.0.1:7460 for this command".to_owned(),
             ));
         }
-        Ok(Client::new(self.url.clone()))
+        Ok(match &self.socket {
+            Some(socket) => Client::over_socket(self.url.clone(), socket.clone()),
+            None => Client::new(self.url.clone()),
+        })
     }
 
     /// Returns the key file path.

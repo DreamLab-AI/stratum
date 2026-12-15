@@ -1,0 +1,590 @@
+//! The way `stratum connect` reaches the exchange directory on the host: the
+//! system `ssh`, or, with `--local`, the directory itself.
+//!
+//! Stratum implements no SSH. It builds one remote shell command per
+//! operation, runs the operator's own `ssh` with it, and bounds what comes
+//! back in size and in time. Every remote command runs as the operator's login
+//! and needs no root. Every path put on a command line is checked against a
+//! narrow alphabet first and then single-quoted. The signed value travels on
+//! standard input, never in an argument list.
+
+use std::fs::{self, File};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::fs::OFlags;
+use rustix::process::geteuid;
+
+use crate::error::CliError;
+
+/// The most seconds one remote command may take, connection included.
+pub(crate) const COMMAND_LIMIT: Duration = Duration::from_secs(60);
+
+/// The remote exit status for "no such file".
+const ABSENT: i32 = 3;
+/// The remote exit status for "present but a link or not a regular file".
+const REFUSED: i32 = 4;
+
+/// What a bounded read of one exchange file found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Read {
+    /// The file does not exist.
+    Absent,
+    /// The file's bytes, at most `max + 1` of them (so a caller can tell an
+    /// over-long file from one of exactly `max`).
+    Bytes(Vec<u8>),
+}
+
+/// Where the exchange directory is, and how to reach it.
+#[derive(Debug, Clone)]
+pub(crate) enum Remote {
+    /// Over the system `ssh`.
+    Ssh(SshRemote),
+    /// On this machine (`--local`).
+    Local(LocalRemote),
+}
+
+impl Remote {
+    /// The host's clock in Unix seconds.
+    pub(crate) fn clock(&self) -> Result<u64, CliError> {
+        match self {
+            Self::Ssh(ssh) => ssh.clock(),
+            Self::Local(_) => crate::client::now().map(stratum_node_core::UnixTime::as_secs),
+        }
+    }
+
+    /// Reads one file of the exchange directory, at most `max + 1` bytes of
+    /// it, refusing a link or anything that is not a regular file.
+    pub(crate) fn read(&self, name: &str, max: usize) -> Result<Read, CliError> {
+        match self {
+            Self::Ssh(ssh) => ssh.read(name, max),
+            Self::Local(local) => local.read(name, max),
+        }
+    }
+
+    /// Writes `authorization` by a temporary name in the directory and a
+    /// rename.
+    pub(crate) fn write_authorization(&self, line: &str) -> Result<(), CliError> {
+        match self {
+            Self::Ssh(ssh) => ssh.write_authorization(line),
+            Self::Local(local) => local.write_authorization(line),
+        }
+    }
+}
+
+/// `ssh`, a destination and the remote exchange directory.
+#[derive(Debug, Clone)]
+pub(crate) struct SshRemote {
+    program: PathBuf,
+    destination: String,
+    dir: String,
+}
+
+impl SshRemote {
+    pub(crate) fn new(program: PathBuf, destination: &str, dir: &str) -> Result<Self, CliError> {
+        check_destination(destination)?;
+        check_exchange(dir)?;
+        Ok(Self {
+            program,
+            destination: destination.to_owned(),
+            dir: dir.to_owned(),
+        })
+    }
+
+    /// The `ssh` argument list for `script`: bounded connection and keepalive
+    /// times, no terminal, the destination after `--` so it cannot be taken
+    /// for an option.
+    fn arguments(&self, script: &str) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "-T",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=3",
+            "--",
+        ]
+        .map(str::to_owned)
+        .into();
+        args.push(self.destination.clone());
+        args.push(script.to_owned());
+        args
+    }
+
+    /// Runs `script` remotely with `stdin`, reading at most `max_out + 1`
+    /// bytes of its output and waiting at most [`COMMAND_LIMIT`].
+    fn run(&self, script: &str, stdin: &[u8], max_out: usize) -> Result<(i32, Vec<u8>), CliError> {
+        let mut child = Command::new(&self.program)
+            .args(self.arguments(script))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|err| {
+                CliError::Local(format!(
+                    "could not start `{}`: {}; stratum connect needs the system ssh",
+                    self.program.display(),
+                    err.kind()
+                ))
+            })?;
+        let mut input = child.stdin.take();
+        let data = stdin.to_vec();
+        let writer = thread::spawn(move || {
+            if let Some(input) = input.as_mut() {
+                let _ = input.write_all(&data);
+            }
+            drop(input);
+        });
+        let limit = u64::try_from(max_out).unwrap_or(u64::MAX).saturating_add(1);
+        let mut output = child.stdout.take();
+        let (sender, receiver) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(output) = output.as_mut() {
+                let _ = output.take(limit).read_to_end(&mut bytes);
+            }
+            let _ = sender.send(bytes.len() > max_out);
+            bytes
+        });
+        let started = Instant::now();
+        let mut over = false;
+        let code = loop {
+            if let Ok(exceeded) = receiver.try_recv() {
+                // The output ended or passed its bound; a command that is
+                // over the bound is stopped, any other is awaited to its end.
+                if exceeded {
+                    over = true;
+                    let _ = child.kill();
+                }
+            }
+            if let Some(status) = child.try_wait().ok().flatten() {
+                break if over { None } else { status.code() };
+            }
+            if started.elapsed() >= COMMAND_LIMIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer.join();
+                let _ = reader.join();
+                return Err(CliError::TimedOut(format!(
+                    "ssh did not finish within {} seconds; check that `ssh {}` works from this \
+                     machine and that the login can read the exchange directory",
+                    COMMAND_LIMIT.as_secs(),
+                    self.destination
+                )));
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let _ = writer.join();
+        let bytes = reader.join().unwrap_or_default();
+        Ok((code.unwrap_or(-1), bytes))
+    }
+
+    fn unreachable(&self) -> CliError {
+        CliError::Local(format!(
+            "ssh to {} failed (exit 255): the connection or the login was refused. Check that \
+             `ssh {} true` works from this machine, that the host key is accepted, and that the \
+             host allows the login the host flow printed. Nothing needs root",
+            self.destination, self.destination
+        ))
+    }
+
+    fn clock(&self) -> Result<u64, CliError> {
+        let (code, bytes) = self.run("date -u +%s", b"", 32)?;
+        if code == 255 {
+            return Err(self.unreachable());
+        }
+        let text = std::str::from_utf8(&bytes).unwrap_or("").trim();
+        if code != 0 || text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CliError::Protocol(
+                "the host did not report its clock as seconds".to_owned(),
+            ));
+        }
+        text.parse()
+            .map_err(|_| CliError::Protocol("the host's clock reading is out of range".to_owned()))
+    }
+
+    fn read(&self, name: &str, max: usize) -> Result<Read, CliError> {
+        // The client cannot open the file with `O_NOFOLLOW` from here; the
+        // remote test refuses a link and a non-regular file, and what comes
+        // back is bounded again on this side. A link swapped in between the
+        // test and the read needs the login's own account or root, which the
+        // exchange directory already trusts as far as the host does.
+        let file = format!("{}/{}", self.dir, name);
+        let q = quote(&file);
+        let script = format!(
+            "f={q}; if [ ! -e \"$f\" ] && [ ! -L \"$f\" ]; then exit {ABSENT}; fi; \
+             if [ -L \"$f\" ] || [ ! -f \"$f\" ]; then exit {REFUSED}; fi; head -c {} < \"$f\"",
+            max + 1
+        );
+        let (code, bytes) = self.run(&script, b"", max)?;
+        match code {
+            255 => Err(self.unreachable()),
+            ABSENT => Ok(Read::Absent),
+            REFUSED => Err(CliError::Refused(format!(
+                "{name} in the exchange directory is a link or not a regular file; nothing was read"
+            ))),
+            0 => Ok(Read::Bytes(bytes)),
+            // `head` stopped by the kill after the bound: status unknown.
+            -1 if bytes.len() > max => Ok(Read::Bytes(bytes)),
+            _ => Err(CliError::Local(format!(
+                "could not read {name} from the exchange directory (remote status {code}); the \
+                 login needs read access to the directory the host flow created"
+            ))),
+        }
+    }
+
+    fn write_authorization(&self, line: &str) -> Result<(), CliError> {
+        let d = quote(&self.dir);
+        let target = quote(&format!("{}/{}", self.dir, "authorization"));
+        let script = format!(
+            "umask 077; d={d}; t=$(mktemp \"$d/.authorization.XXXXXX\") || exit 5; \
+             trap 'rm -f \"$t\"' EXIT; cat > \"$t\" || exit 6; mv -f \"$t\" {target} || exit 7; \
+             trap - EXIT"
+        );
+        let mut data = line.as_bytes().to_vec();
+        data.push(b'\n');
+        let (code, _) = self.run(&script, &data, 0)?;
+        match code {
+            0 => Ok(()),
+            255 => Err(self.unreachable()),
+            _ => Err(CliError::Local(format!(
+                "could not write the authorization into the exchange directory (remote status \
+                 {code}); the login needs write access to it. Nothing was sent to the node"
+            ))),
+        }
+    }
+}
+
+/// The exchange directory on this machine, for `--local`.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalRemote {
+    dir: PathBuf,
+}
+
+impl LocalRemote {
+    pub(crate) fn new(dir: &str) -> Result<Self, CliError> {
+        check_exchange(dir)?;
+        Ok(Self { dir: dir.into() })
+    }
+
+    fn read(&self, name: &str, max: usize) -> Result<Read, CliError> {
+        let path = self.dir.join(name);
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = match rustix::fs::open(&path, flags, rustix::fs::Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(errno) if errno == rustix::io::Errno::NOENT => return Ok(Read::Absent),
+            Err(_) => {
+                return Err(CliError::Refused(format!(
+                    "{name} in the exchange directory could not be opened without following a link"
+                )))
+            }
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(CliError::Refused(format!(
+                "{name} in the exchange directory is not a regular file; nothing was read"
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.take(u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| CliError::Local(format!("reading {name} failed: {}", err.kind())))?;
+        Ok(Read::Bytes(bytes))
+    }
+
+    fn write_authorization(&self, line: &str) -> Result<(), CliError> {
+        let temporary = self
+            .dir
+            .join(format!(".authorization.{}", std::process::id()));
+        let result = (|| {
+            let mut file = File::from(rustix::fs::open(
+                &temporary,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )?);
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            fs::rename(&temporary, self.dir.join("authorization"))
+        })();
+        if let Err(err) = result {
+            let _ = fs::remove_file(&temporary);
+            return Err(CliError::Local(format!(
+                "could not write the authorization into the exchange directory: {}",
+                err.kind()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Checks that `dir` is a directory this client made and owns and that it is
+/// private: used for the tunnel's socket directory.
+pub(crate) fn private_directory_ok(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.is_dir() && m.uid() == geteuid().as_raw() && m.permissions().mode() & 0o777 == 0o700
+    })
+}
+
+/// Single-quotes `text` for a POSIX shell.
+pub(crate) fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// An ssh destination: a host, `user@host`, or a name from the operator's
+/// own ssh configuration. It must not begin with `-` and may use only a
+/// narrow alphabet, so it cannot carry an option or a second word.
+pub(crate) fn check_destination(destination: &str) -> Result<(), CliError> {
+    let ok = !destination.is_empty()
+        && destination.len() <= 255
+        && !destination.starts_with('-')
+        && destination
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._:%[]+-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::Usage(
+            "--ssh must be a host, user@host or a name from your ssh configuration, with no \
+             spaces and not beginning with a dash"
+                .to_owned(),
+        ))
+    }
+}
+
+/// The exchange directory: an absolute path of plain components whose last
+/// component is an instance name (`[a-z0-9-]{1,32}`), as the host flow makes it.
+pub(crate) fn check_exchange(dir: &str) -> Result<(), CliError> {
+    let bad = || {
+        CliError::Usage(
+            "--exchange must be the absolute directory the host flow printed, such as \
+             /run/stratum-deploy/<instance>"
+                .to_owned(),
+        )
+    };
+    if !dir.starts_with('/')
+        || dir.len() > 200
+        || !dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+    {
+        return Err(bad());
+    }
+    let parts: Vec<&str> = dir[1..].split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return Err(bad());
+    }
+    if instance_of(dir).is_none() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// The instance name: the last component of the exchange directory.
+pub(crate) fn instance_of(dir: &str) -> Option<&str> {
+    let name = dir.rsplit('/').next()?;
+    let ok = (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    ok.then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting_survives_a_quote() {
+        assert_eq!(quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn destinations_that_could_be_options_or_words_are_refused() {
+        for bad in ["", "-oProxyCommand=x", "a b", "a;b", "a$(b)", "host\nx"] {
+            assert!(check_destination(bad).is_err(), "{bad:?}");
+        }
+        for good in [
+            "me@host.example",
+            "stratum-host",
+            "[2001:db8::1]",
+            "10.0.0.1",
+        ] {
+            assert!(check_destination(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn exchange_directories_must_have_the_hosts_shape() {
+        for bad in [
+            "run/x",
+            "/run/../x",
+            "/run//x",
+            "/run/stratum-deploy/Up",
+            "/run/it's/x",
+            "/run/x y/z",
+            "/",
+            "/run/stratum-deploy/",
+        ] {
+            assert!(check_exchange(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_exchange("/run/stratum-deploy/node-1").is_ok());
+        assert_eq!(instance_of("/run/stratum-deploy/node-1"), Some("node-1"));
+    }
+}
+
+/// How long to wait for the forward's socket to appear.
+const FORWARD_WAIT: Duration = Duration::from_secs(25);
+
+/// An `ssh -L` forward from a Unix socket in a private directory on this
+/// machine to the node's loopback admin port on the host.
+///
+/// A TCP port on this machine's loopback can be bound first by any local user,
+/// and once bound it is reachable by all of them. A socket inside a directory
+/// this client made with mode 0700 is neither. The `ssh` child lives as long
+/// as the value: dropping it kills the child and removes the directory.
+#[derive(Debug)]
+pub(crate) struct Tunnel {
+    child: std::process::Child,
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl Tunnel {
+    /// Opens the forward and waits until its socket exists and is ours.
+    pub(crate) fn open(
+        program: &Path,
+        destination: &str,
+        admin_port: u16,
+    ) -> Result<Self, CliError> {
+        check_destination(destination)?;
+        let dir = private_run_directory()?;
+        let socket = dir.join("admin.sock");
+        let spawned = Command::new(program)
+            .args([
+                "-N",
+                "-T",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "StreamLocalBindMask=0177",
+                "-o",
+                "StreamLocalBindUnlink=yes",
+                "-L",
+            ])
+            .arg(format!("{}:127.0.0.1:{admin_port}", socket.display()))
+            .args(["--", destination])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn();
+        let child = match spawned {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = fs::remove_dir(&dir);
+                return Err(CliError::Local(format!(
+                    "could not start `{}`: {}; stratum connect needs the system ssh",
+                    program.display(),
+                    err.kind()
+                )));
+            }
+        };
+        let mut tunnel = Self { child, dir, socket };
+        let started = Instant::now();
+        loop {
+            if let Some(status) = tunnel.child.try_wait().ok().flatten() {
+                return Err(CliError::Local(format!(
+                    "the ssh forward to {destination} ended at once (status {}). Unix socket \
+                     forwarding needs OpenSSH 6.7 or later on both machines, and the host must not \
+                     set AllowStreamLocalForwarding or AllowTcpForwarding to no for this login. \
+                     The messages ssh printed above say which. Nothing was sent to the node",
+                    status
+                        .code()
+                        .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+                )));
+            }
+            let ours = fs::symlink_metadata(&tunnel.socket).is_ok_and(|m| {
+                use std::os::unix::fs::FileTypeExt as _;
+                m.file_type().is_socket() && m.uid() == geteuid().as_raw()
+            });
+            if ours {
+                return Ok(tunnel);
+            }
+            if started.elapsed() >= FORWARD_WAIT {
+                return Err(CliError::TimedOut(format!(
+                    "the ssh forward to {destination} did not come up within {} seconds",
+                    FORWARD_WAIT.as_secs()
+                )));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The socket at the end of the forward.
+    pub(crate) fn socket(&self) -> &Path {
+        &self.socket
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.socket);
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+/// Makes a fresh directory for the forward's socket: mode 0700, owned by this
+/// user, with a random name, under `$XDG_RUNTIME_DIR` when that is set to an
+/// absolute directory, else under `$TMPDIR` or `/tmp`. The creation fails if
+/// the name exists, as `mkdtemp` does, and the result is checked.
+fn private_run_directory() -> Result<PathBuf, CliError> {
+    let base = ["XDG_RUNTIME_DIR", "TMPDIR"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let mut random = [0u8; 6];
+    getrandom::fill(&mut random)
+        .map_err(|_| CliError::Local("no random bytes for the socket directory".to_owned()))?;
+    let name = hex::encode(random);
+    let dir = base.join(format!("stratum-{name}"));
+    // A socket path must fit in sun_path (104 bytes on macOS).
+    if dir.join("admin.sock").as_os_str().len() > 100 {
+        return Err(CliError::Local(
+            "the socket path would be too long; set XDG_RUNTIME_DIR or TMPDIR to a shorter directory"
+                .to_owned(),
+        ));
+    }
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(&dir)
+        .map_err(|err| {
+            CliError::Local(format!(
+                "could not make the socket directory: {}",
+                err.kind()
+            ))
+        })?;
+    if !private_directory_ok(&dir) {
+        let _ = fs::remove_dir(&dir);
+        return Err(CliError::Local(
+            "the socket directory is not private to this user; nothing was forwarded".to_owned(),
+        ));
+    }
+    Ok(dir)
+}
