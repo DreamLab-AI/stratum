@@ -230,7 +230,8 @@ Not built: a TCP fallback for a host that forbids Unix socket forwarding (the co
 
 ```sh
 stratum tui --ssh alice@host.example --exchange /run/stratum-deploy/<instance> \
-    --key-file ~/.config/stratum/operator.key       # the exchange line the host flow prints
+    --key-file ~/.config/stratum/operator.key       # with the host check (exchange line from the host flow)
+stratum tui --ssh alice@host.example --key-file ~/.config/stratum/operator.key   # no host check; the screen says so
 stratum tui --expect-node did:nostr:<hex> --key-file operator.key   # node on this machine
 ```
 
@@ -255,23 +256,30 @@ Requests run on a worker thread, so a node that does not answer never stops
   `DISCONNECTED`. The Status screen says how the DID was pinned and that this is
   a label check: the ssh host key is what identifies the host. The `known-nodes`
   directory must not be writable by group or other.
-- **The host check (`--ssh` only).** With `--ssh`, `--exchange DIR` (the same
-  option and value as `stratum connect`) is required. The TUI takes the node
-  account from `settled.json` in that directory, as `connect` does, and runs
-  `stratum-deploy check-node` on the host over ssh, with `--admin-port` (default
-  7460), before the screen opens and again on every reconnect with `c`. It
-  confirms that only the node account answers the admin port and that the node
-  there is the pinned one. Any outcome but exit status 0 with the exact reply is
-  a refusal: at the start the TUI does not open. On a reconnect the forward that
-  was open is dropped, the header shows `REFUSED` with the reason, and nothing
-  signed is sent (the automatic refresh and `r` do nothing) until a later `c`
-  whose check passes. A reconnect that fails before the check, because ssh
-  could not connect, keeps the old forward, unless a check has refused. From the
-  screen the check runs with `BatchMode=yes` and what ssh writes goes to the
-  status line, never over the screen. A host whose `stratum-deploy` has no
-  `check-node` gets the same message `connect` gives. The check is made at
-  connect and at each reconnect, not before every request: between them only the
-  DID read above covers a swap. Without `--ssh` there is no host check.
+- **The host check (`--ssh` only), two modes.**
+  - With `--ssh --exchange DIR` (the option and value `stratum connect` takes)
+    the TUI takes the node account from `settled.json` in that directory and
+    runs `stratum-deploy check-node` on the host over ssh, with `--admin-port`
+    (default 7460), before the screen opens and again on every reconnect with
+    `c`. It confirms that only the node account answers the admin port and that
+    the node there is the pinned one. Any outcome but exit status 0 with the
+    exact reply is a refusal: at the start the TUI does not open. On a
+    reconnect the forward that was open is dropped, the header shows `REFUSED`
+    with the reason, and nothing signed is sent (the automatic refresh and `r`
+    do nothing) until a later `c` whose check passes. A reconnect that fails
+    before the check, because ssh could not connect, keeps the old forward,
+    unless a check has refused. From the screen the check runs with
+    `BatchMode=yes` and what ssh writes goes to the status line, never over the
+    screen. The Status screen shows `host check: passed at <time>`. The check
+    is made at connect and at each reconnect, not before every request: between
+    them only the DID read above covers a swap.
+  - With `--ssh` and no `--exchange`, for a node that was not deployed by the
+    host flow, no host check is made. The node is identified only by its DID,
+    read again before every signed request. The TUI says so before the screen
+    opens and on the Status screen (`host check: not made (no --exchange)`). A
+    check that was asked for and failed is never turned into this mode.
+  - Without `--ssh` there is no host check and no such line; `--exchange`
+    without `--ssh` is refused.
 - **`--debug-log FILE`.** Off by default, so the only file written without it
   is the `known-nodes` record. With it, one line per request: time, method,
   path, status or error class, duration. A signed request is marked

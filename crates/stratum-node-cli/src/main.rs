@@ -2728,10 +2728,12 @@ struct TuiArgs {
     #[arg(long, default_value_t = 7460, value_name = "PORT")]
     admin_port: u16,
 
-    /// The exchange directory the host flow printed. Required with `--ssh`:
-    /// the node account for the host check (`stratum-deploy check-node`, made
-    /// on connect and on each reconnect) is read from its `settled.json`, as
-    /// `stratum connect` does.
+    /// The exchange directory the host flow printed, as for `stratum connect`.
+    /// With `--ssh`, the TUI then also makes the host check
+    /// (`stratum-deploy check-node`, on connect and on each reconnect), taking
+    /// the node account from its `settled.json`. Without it the host check is
+    /// not made and the screen says so; for a node not deployed by the host
+    /// flow.
     #[arg(long, value_name = "DIR", requires = "ssh")]
     exchange: Option<String>,
 

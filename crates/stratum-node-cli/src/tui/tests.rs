@@ -2081,14 +2081,14 @@ fn t157_a_settled_file_that_names_another_node_is_refused_before_anything_is_sig
 }
 
 #[test]
-fn t157_ssh_and_exchange_go_together_and_without_ssh_nothing_changes() {
+fn t157_exchange_needs_ssh_and_nothing_else_is_required() {
     let mut options = TuiOptions {
         ssh: Some("alice@host.example".to_owned()),
         ..TuiOptions::default()
     };
     assert!(
-        check_exchange_option(&options).is_err(),
-        "--ssh alone cannot make the check"
+        check_exchange_option(&options).is_ok(),
+        "--ssh alone is the weaker mode the operator may choose"
     );
     options.exchange = Some("/run/stratum-deploy/forum".to_owned());
     assert!(check_exchange_option(&options).is_ok());
@@ -2106,6 +2106,50 @@ fn t157_ssh_and_exchange_go_together_and_without_ssh_nothing_changes() {
     let mut link = open_link(&base, &TuiOptions::default(), &sink).expect("a plain link");
     host_check_on_connect(&mut link, &TuiOptions::default(), &sink, did(1)).expect("nothing to do");
     assert!(link.reconnect.is_none(), "no spec, so no reconnect check");
+    assert_eq!(host_check_note(&link), None, "no line without --ssh");
+}
+
+/// The Status screen's host check line, in both modes, through the real call
+/// site and the real drawing: `--ssh` alone says the check was not made and
+/// runs no `check-node`; `--ssh --exchange` says when it passed.
+#[test]
+fn t157_the_status_screen_says_whether_the_host_check_was_made() {
+    for with_exchange in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = node_answering(did(1), 0);
+        let program = host_ssh(dir.path(), did(1), 0, &good_reply(did(1)));
+        let sink = StderrSink::terminal();
+        let session = session_for(&node, None);
+        let mut options = host_options(program, &node);
+        options.expect_node = Some(did(1));
+        if !with_exchange {
+            options.exchange = None;
+        }
+        let (link, initial, source) = session
+            .before_the_screen(&options, None, &sink)
+            .expect("connects");
+        let ran_check = host_calls(dir.path())
+            .iter()
+            .any(|c| c.contains("check-node"));
+        assert_eq!(
+            ran_check, with_exchange,
+            "the check runs only with --exchange"
+        );
+        let mut state = TuiState::new("node", ColorMode::NoColor);
+        state.pin(initial.ready.node_did, source);
+        state.host_note = host_check_note(&link);
+        let shown = render_to_string(&state, 120, 30);
+        if with_exchange {
+            assert!(shown.contains("host check:      passed at "), "{shown}");
+            assert!(!shown.contains("not made"), "{shown}");
+        } else {
+            assert!(
+                shown.contains("host check:      not made (no --exchange)"),
+                "{shown}"
+            );
+            assert!(!shown.contains("passed"), "{shown}");
+        }
+    }
 }
 
 /// A reconnect spec with the host check established, then made to answer
@@ -2214,6 +2258,10 @@ fn t157_after_a_refused_check_on_reconnect_nothing_signed_is_sent_by_auto_refres
     let rendered = render_to_string(&runner.state, 100, 30);
     assert!(rendered.contains("REFUSED"), "{rendered}");
     assert!(rendered.contains("host check"), "{rendered}");
+    assert_eq!(
+        runner.state.host_note.as_deref(),
+        Some("REFUSED (see the error line)")
+    );
 
     // 4. Only a reconnect whose check passes leaves the state.
     fs::write(dir.path().join("code"), "0").expect("code");
@@ -2292,22 +2340,33 @@ fn t157_a_passing_check_on_reconnect_hands_the_forward_back_and_runs_with_batchm
 }
 
 #[test]
-fn t157_the_real_call_site_refuses_ssh_without_exchange_and_runs_no_ssh() {
+fn t157_the_real_call_site_refuses_exchange_without_ssh_and_runs_no_ssh() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = node_answering(did(1), 0);
     let program = host_ssh(dir.path(), did(1), 0, &good_reply(did(1)));
     let sink = StderrSink::terminal();
     let session = session_for(&node, None);
     let mut options = host_options(program, &node);
-    options.exchange = None;
+    options.ssh = None;
     options.expect_node = Some(did(1));
     let err = session
         .before_the_screen(&options, None, &sink)
         .err()
-        .expect("--ssh alone is refused");
-    assert!(err.to_string().contains("--exchange"), "{err}");
+        .expect("--exchange alone is refused");
+    assert!(err.to_string().contains("--ssh"), "{err}");
     assert!(host_calls(dir.path()).is_empty(), "no ssh was run");
-    options.ssh = None;
-    options.exchange = Some("/run/stratum-deploy/forum".to_owned());
+}
+
+#[test]
+fn t157_a_failed_check_is_never_a_silent_fall_back_to_the_weaker_mode() {
+    // --exchange was given and the host refuses: the TUI does not open, it
+    // does not carry on as if --exchange had been left out.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_answering(did(1), 0);
+    let program = host_ssh(dir.path(), did(1), 10, &good_reply(did(1)));
+    let sink = StderrSink::terminal();
+    let session = session_for(&node, None);
+    let mut options = host_options(program, &node);
+    options.expect_node = Some(did(1));
     assert!(session.before_the_screen(&options, None, &sink).is_err());
 }

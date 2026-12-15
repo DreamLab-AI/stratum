@@ -45,7 +45,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use serde::{Deserialize, Deserializer};
-use stratum_node_core::DidNostr;
+use stratum_node_core::{DidNostr, UnixTime};
 
 use self::host_check::HostCheck;
 use self::known_nodes::{known_nodes_path, pin_known_node};
@@ -92,9 +92,10 @@ pub struct TuiOptions {
     /// Remote loopback admin port forwarded when `ssh` is set (default 7460).
     pub admin_port: u16,
     /// The exchange directory the host flow printed, the same as
-    /// `stratum connect --exchange`. Required with `ssh`: the node account
-    /// the host check needs is read from its `settled.json`. Without `ssh`
-    /// it is refused, since there is no host to check.
+    /// `stratum connect --exchange`. With `ssh` it turns the host check on:
+    /// the node account is read from its `settled.json`. Without it the check
+    /// is not made, and the Status screen says so. Without `ssh` it is refused,
+    /// since there is no host to check.
     pub exchange: Option<String>,
     /// Expected node DID to pin before any signed request (TU11).
     pub expect_node: Option<DidNostr>,
@@ -496,6 +497,9 @@ pub(crate) struct TuiState {
     /// The host check refused on a reconnect (#157): nothing signed is sent
     /// until a later reconnect's check passes.
     pub(crate) host: HostState,
+    /// The Status screen's line about the host check (#157): `None` without
+    /// `--ssh`, where there is no host to check.
+    pub(crate) host_note: Option<String>,
     pub(crate) target_label: String,
     pub(crate) pin_state: PinState,
     pub(crate) pin_source: Option<PinSource>,
@@ -527,6 +531,7 @@ impl TuiState {
             color_mode,
             disconnected: false,
             host: HostState::Unrefused,
+            host_note: None,
             target_label: safe_text(target_label, 80),
             pin_state: PinState::Unpinned,
             pin_source: None,
@@ -714,6 +719,9 @@ impl TuiState {
         let mut lines = vec![String::new(), format!("pinned node DID: {did}")];
         if let Some(source) = self.pin_source {
             lines.push(format!("pinned by:       {}", source.describe()));
+        }
+        if let Some(note) = &self.host_note {
+            lines.push(format!("host check:      {note}"));
         }
         if matches!(self.pin_state, PinState::Mismatched(_)) {
             lines.push("MISMATCH: the node now reports a different DID".to_owned());
@@ -1356,11 +1364,19 @@ impl Runner {
             Msg::Done { screen, outcome } => (screen, outcome),
             Msg::Reconnected { link, outcome } => {
                 if matches!(outcome, Outcome::HostRefused(_)) {
+                    self.state.host_note = Some("REFUSED (see the error line)".to_owned());
                     // The forward that was open goes to the port the host
                     // just rejected: drop it, so nothing can sign through it.
                     self.tunnel = None;
                 } else if link.is_some() {
                     self.state.host = HostState::Unrefused;
+                    if self
+                        .reconnect
+                        .as_ref()
+                        .is_some_and(|spec| spec.check.is_some())
+                    {
+                        self.state.host_note = Some(format!("passed at {}", utc_clock()));
+                    }
                 }
                 if let Some(link) = link {
                     let (tunnel, session) = *link;
@@ -1528,6 +1544,9 @@ impl Session {
         let log = open_debug_log(options)?;
         let sink = StderrSink::terminal();
         let (link, initial, source) = self.before_the_screen(options, log.as_ref(), &sink)?;
+        if let Some(note) = host_check_note(&link).filter(|_| options.exchange.is_none()) {
+            self.output().note(&format!("host check: {note}"))?;
+        }
         if let Some(log) = &log {
             log.line(&format!("connected to {}", initial.ready.node_did));
         }
@@ -1563,24 +1582,41 @@ impl Session {
 /// `--ssh` and `--exchange` go together (#157): the host check reads the node
 /// account from the exchange directory, and there is no host without `--ssh`.
 fn check_exchange_option(options: &TuiOptions) -> Result<(), CliError> {
-    match (&options.ssh, &options.exchange) {
-        (Some(_), None) => {
-            return Err(CliError::Usage(
-                "--ssh needs --exchange <DIR>, the exchange directory the host flow printed: \
-                 the host check (stratum-deploy check-node) reads the node account from its \
-                 settled.json, as stratum connect does"
-                    .to_owned(),
-            ))
-        }
-        (None, Some(_)) => {
-            return Err(CliError::Usage(
-                "--exchange is for the host check made over --ssh; give --ssh too, or drop it"
-                    .to_owned(),
-            ))
-        }
-        _ => {}
+    if options.ssh.is_none() && options.exchange.is_some() {
+        return Err(CliError::Usage(
+            "--exchange is for the host check made over --ssh; give --ssh too, or drop it"
+                .to_owned(),
+        ));
     }
     Ok(())
+}
+
+/// The words of the Status screen's host check line (and, for the not-made
+/// case, of the line printed before the screen opens): `None` without `--ssh`.
+///
+/// The weaker mode is only ever the operator's choice, by leaving `--exchange`
+/// out; a check that was asked for and failed ends the command or leaves the
+/// `REFUSED` state, and never becomes "not made".
+fn host_check_note(link: &Link) -> Option<String> {
+    let spec = link.reconnect.as_ref()?;
+    Some(if spec.check.is_some() {
+        format!("passed at {}", utc_clock())
+    } else {
+        "not made (no --exchange): the node is identified only by its DID, read again \
+         before every signed request"
+            .to_owned()
+    })
+}
+
+/// The time of day in UTC, `HH:MM:SS UTC`.
+fn utc_clock() -> String {
+    let secs = crate::client::now().map_or(0, UnixTime::as_secs) % 86_400;
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
 }
 
 /// #157: the host-side check `stratum connect` makes, for a TUI reached with
@@ -1686,6 +1722,7 @@ fn run_interface(
     let color_mode = color_mode_from_env(std::env::var_os("NO_COLOR").as_deref());
     let mut state = TuiState::new(&link.label, color_mode);
     state.pin(initial.ready.node_did, source);
+    state.host_note = host_check_note(&link);
     state.apply_readyz(&initial.ready, &initial.raw)?;
     let (ssh_tx, ssh_lines) = mpsc::channel();
     sink.route_to(ssh_tx);
