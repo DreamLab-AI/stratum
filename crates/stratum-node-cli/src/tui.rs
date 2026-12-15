@@ -9,6 +9,10 @@
 //! network, and passes every node-supplied string through [`safe_text`] (TU23)
 //! before it reaches a `ratatui` `Span`. No key writes to the node.
 //!
+//! The interface opens with a start-up splash ([`splash`], TU50 to TU57) that
+//! runs inside the terminal guard and gives way to any key, to an error and to
+//! `--no-splash`, `STRATUM_NO_SPLASH`, `NO_COLOR` and a small terminal.
+//!
 //! Trust in the node is a DID check (TU11): the DID is pinned before the
 //! screen opens (`--expect-node`, the `known-nodes` record, or the operator's
 //! answer to a question on the ordinary terminal), and checked again before
@@ -21,6 +25,10 @@
 
 mod host_check;
 mod known_nodes;
+mod palette;
+mod splash;
+#[cfg(test)]
+mod splash_tests;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -49,6 +57,7 @@ use stratum_node_core::{DidNostr, UnixTime};
 
 use self::host_check::HostCheck;
 use self::known_nodes::{known_nodes_path, pin_known_node};
+use self::palette::ColorDepth;
 use self::worker::{AuditPage, FetchJob, Fetched, Job, Msg, Outcome, ReconnectSpec};
 use crate::client::Observer;
 use crate::debug_log::DebugLog;
@@ -104,6 +113,8 @@ pub struct TuiOptions {
     /// The `ssh` program to run instead of the one on `PATH`. For tests.
     #[doc(hidden)]
     pub ssh_program: Option<std::path::PathBuf>,
+    /// Skip the start-up splash (`--no-splash`, TU50).
+    pub no_splash: bool,
 }
 
 impl Default for TuiOptions {
@@ -115,6 +126,7 @@ impl Default for TuiOptions {
             expect_node: None,
             debug_log: None,
             ssh_program: None,
+            no_splash: false,
         }
     }
 }
@@ -493,6 +505,8 @@ pub(crate) struct TuiState {
     pub(crate) scroll: usize,
     pub(crate) show_help: bool,
     pub(crate) color_mode: ColorMode,
+    /// What the terminal can show of the palette (TU57).
+    pub(crate) depth: ColorDepth,
     pub(crate) disconnected: bool,
     /// The host check refused on a reconnect (#157): nothing signed is sent
     /// until a later reconnect's check passes.
@@ -529,6 +543,10 @@ impl TuiState {
             scroll: 0,
             show_help: false,
             color_mode,
+            depth: match color_mode {
+                ColorMode::Color => ColorDepth::True,
+                ColorMode::NoColor => ColorDepth::None,
+            },
             disconnected: false,
             host: HostState::Unrefused,
             host_note: None,
@@ -961,9 +979,20 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let mut tab_spans: Vec<Span<'_>> = Vec::new();
     for screen in Screen::ALL {
         let style = if screen == state.screen {
-            style_accent(state.color_mode, Color::Cyan)
+            match state.color_mode {
+                ColorMode::NoColor => {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                }
+                ColorMode::Color => state
+                    .depth
+                    .fg(palette::DREAMLAB_PURPLE)
+                    .add_modifier(Modifier::BOLD),
+            }
         } else {
-            style_dim(state.color_mode)
+            match state.color_mode {
+                ColorMode::NoColor => Style::default(),
+                ColorMode::Color => state.depth.fg(palette::MUTED),
+            }
         };
         tab_spans.push(Span::styled(screen.label(), style));
         tab_spans.push(Span::raw(" "));
@@ -980,10 +1009,30 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     };
     tab_spans.push(Span::raw("| "));
     tab_spans.push(conn_word);
+    // The name, one stratum colour a letter, then the target.
+    let name = "STRATUM";
+    let mut title: Vec<Span<'_>> = name
+        .chars()
+        .enumerate()
+        .map(|(i, ch)| {
+            let rgb = palette::stratum(u32::try_from(i).unwrap_or(0), 7);
+            let style = match state.color_mode {
+                ColorMode::NoColor => Style::default().add_modifier(Modifier::BOLD),
+                ColorMode::Color => state.depth.fg(rgb).add_modifier(Modifier::BOLD),
+            };
+            Span::styled(ch.to_string(), style)
+        })
+        .collect();
+    title.push(Span::raw(format!(" TUI [{}]", state.target_label)));
+    let rule = match state.color_mode {
+        ColorMode::NoColor => Style::default(),
+        ColorMode::Color => state.depth.fg(palette::RULE),
+    };
     let header = Paragraph::new(Line::from(tab_spans)).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(format!("Stratum TUI [{}]", state.target_label)),
+            .border_style(rule)
+            .title(Line::from(title)),
     );
     frame.render_widget(header, area);
 }
@@ -1565,7 +1614,7 @@ impl Session {
         if let Some(log) = &log {
             log.line(&format!("connected to {}", initial.ready.node_did));
         }
-        run_interface(link, &initial, source, log, &sink)
+        run_interface(link, &initial, source, log, &sink, options)
     }
 
     /// Everything `tui` does before the screen opens, in order: the option
@@ -1748,6 +1797,20 @@ fn first_state(
     Ok(state)
 }
 
+/// What the interface does once the splash has ended: leave on a quit key
+/// (`Ok(true)`) or a stop signal (`Ok(false)`), else run the loop `run`.
+fn after_splash(
+    played: Result<splash::End, CliError>,
+    run: impl FnOnce() -> Result<bool, CliError>,
+) -> Result<bool, CliError> {
+    match played {
+        Ok(splash::End::Quit) => Ok(true),
+        Ok(splash::End::Stopped) => Ok(false),
+        Ok(_) => run(),
+        Err(e) => Err(e),
+    }
+}
+
 /// Enters the alternate screen and runs the loop until quit or a signal.
 fn run_interface(
     link: Link,
@@ -1755,6 +1818,7 @@ fn run_interface(
     source: PinSource,
     log: Option<Arc<DebugLog>>,
     sink: &StderrSink,
+    options: &TuiOptions,
 ) -> Result<u8, CliError> {
     let color_mode = color_mode_from_env(std::env::var_os("NO_COLOR").as_deref());
     let state = first_state(&link, initial, source, color_mode)?;
@@ -1775,7 +1839,34 @@ fn run_interface(
         stop,
         log,
     });
-    let result = run_loop(&mut terminal, &mut runner, &mut terminal_event);
+    // The splash runs inside the guard, so the restore, the panic hook and the
+    // signal flags cover it (TU56).
+    let env_str = |name: &str| std::env::var(name).ok();
+    let term = env_str("TERM");
+    let colorterm = env_str("COLORTERM");
+    let strat_no_splash = std::env::var_os("STRATUM_NO_SPLASH");
+    let no_color = std::env::var_os("NO_COLOR");
+    let size = terminal.size().map_or((0, 0), |s| (s.width, s.height));
+    let depth = splash::splash_depth(&splash::SplashEnv {
+        stdout_tty: io::stdout().is_terminal(),
+        no_splash_flag: options.no_splash,
+        strat_no_splash: strat_no_splash.as_deref(),
+        no_color: no_color.as_deref(),
+        term: term.as_deref(),
+        colorterm: colorterm.as_deref(),
+        size,
+    });
+    runner.state.depth = match runner.state.color_mode {
+        ColorMode::NoColor => ColorDepth::None,
+        ColorMode::Color => ColorDepth::from_env(colorterm.as_deref(), term.as_deref()),
+    };
+    let played = match depth {
+        Some(depth) => splash::play(&mut terminal, &mut runner, &mut terminal_event, depth),
+        None => Ok(splash::End::Skipped),
+    };
+    let result = after_splash(played, || {
+        run_loop(&mut terminal, &mut runner, &mut terminal_event)
+    });
     let signal = runner.stop.load(Ordering::SeqCst);
     drop(terminal);
     drop(guard);

@@ -285,6 +285,15 @@ Requests run on a worker thread, so a node that does not answer never stops
   path, status or error class, duration. A signed request is marked
   `authorization=<redacted>` and no header value is ever written. The file must
   be a regular file of yours with mode 0600, and stops growing at 8 MiB.
+- **Splash (`--no-splash`).** A start-up splash of about 700 ms plays inside
+  the terminal guard, after the node DID is pinned and `/readyz` read, and then
+  clears into the tabs. Any key skips it and `q`, Esc or Ctrl-C quit; an error
+  or a DID mismatch ends it at once. It is skipped when standard output is not a
+  terminal, with `--no-splash`, when `STRATUM_NO_SPLASH` or `NO_COLOR` is set and
+  not empty, when `TERM=dumb`, and on a terminal smaller than 64 by 18. Colour
+  is 24-bit when `COLORTERM` is `truecolor` or `24bit`, else 256 colours when
+  `TERM` names them, else the 16 basic colours; `NO_COLOR` gives bold and
+  reverse only.
 - **Signals.** SIGTERM, SIGHUP and SIGQUIT restore the terminal and close the
   forward.
 
