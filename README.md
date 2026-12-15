@@ -99,7 +99,7 @@ What the operator does is recorded, can be backed up and restored, and is upgrad
 - **Suspension that takes effect at once**, stewards who may invite and nothing more, and a departed member's workspace slot freed by the administrator at once.
 - **Several nodes on one host**, one instance file each ([guide](deploy/host/README.md#several-nodes-on-one-host-stratum-instance)), and **signed RVF exports** you can check offline ([guide](docs/rvf-exports.md)).
 
-**Shown on a host:** in part. Four live nodes have been upgraded in place at every release from `0.1.0-alpha.19` through `0.1.0-alpha.26`. A restore into fresh volumes is verified, but a restore into a live node's volumes has not been run, and no run on rootful Docker is recorded. [Ledger](docs/status.md#maturity)
+**Shown on a host:** in part. Four live nodes have been upgraded in place at every release from `0.1.0-alpha.19` through `0.1.0-alpha.26`. A restore into fresh volumes is verified, but a restore into a live node's volumes has not been run, and no run on rootful Docker is recorded. **Nothing new in `0.1.0-alpha.27` has been run on a host yet.** [Ledger](docs/status.md#maturity)
 
 ## Setting up
 
@@ -145,7 +145,7 @@ Five limits of the current release are worth knowing:
 
 - **Upgraded in place, release after release.** Four live nodes have been upgraded in place seven times, release by release from `0.1.0-alpha.19` through `0.1.0-alpha.26`, and none was rolled back. At every upgrade the records show the schema at 10 and no break in the audit chain's continuity (a check of continuity, not a re-hash); the public configuration hash was the same wherever it was recorded (on all four nodes at five of the upgrades, on one node at alpha.23, and not at alpha.24). [Latest record](docs/evidence/step-5/alpha26-host-run.md)
 - **Reviewed from outside.** Three outside model families reviewed the source, and every finding was checked against the code before it was accepted; none of the reviewers built or ran anything. [Review record](docs/review/2026-12-external-review.md)
-- **Not shown on a host yet:** a run on rootful Docker, any node on arm64, a request through the model gateway to a model provider, `agy` reading the profile, a harness finishing a decline end to end, the time-zone case (it waits for the clock changes of 2027), a restore into a live node's volumes, `stratum vault` at scale or on two machines, and `stratum-deploy` at all.
+- **Not shown on a host yet:** anything new in `0.1.0-alpha.27` (the administrator listener bound through an alias on one network, the controller's `--listen HOST:PORT`, the Compose 2.24.4 floor for the federation overlay, `stratum-host.sh node-daemon` and stage S3 of `stratum-deploy`; [what is not run](deploy/README.md#what-has-not-been-run-on-a-host-alpha27)), a run on rootful Docker, any node on arm64, a request through the model gateway to a model provider, `agy` reading the profile, a harness finishing a decline end to end, the time-zone case (it waits for the clock changes of 2027), a restore into a live node's volumes, `stratum vault` at scale or on two machines, and `stratum-deploy` at all.
 
 The release-by-release detail, with every run and every gap, is in the [host status ledger](docs/status.md).
 
