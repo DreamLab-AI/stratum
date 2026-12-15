@@ -158,6 +158,12 @@ impl Session {
         }
     }
 
+    /// The loopback URL this session targets.
+    #[cfg(feature = "tui")]
+    pub(crate) fn url(&self) -> &LoopbackUrl {
+        &self.url
+    }
+
     /// `stratum key generate --out <file>`: creates a new operator key file
     /// and prints the operator's DID and `npub`.
     ///

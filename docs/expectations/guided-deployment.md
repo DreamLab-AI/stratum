@@ -167,11 +167,11 @@ Open. Each row gives the recommendation the design makes.
 
 | # | Expectation | Checked by |
 |---|---|---|
-| TU1 | (D4) `stratum tui` is built with the default-on `tui` feature. `--no-default-features` builds a client without it, and every other command is unchanged | tests (CI: both feature sets) |
-| TU2 | The TUI's dependencies pass `cargo deny check` under the repository's policy, and the client builds on the workspace's minimum Rust version | tests (CI) |
-| TU3 | (D5) The client builds and its tests pass on Linux and macOS. Windows is through WSL2. A native Windows build is refused at compile time, with the reason, until a Windows key-file check exists | tests (CI) |
-| TU4 | On a terminal smaller than 80 by 24, the TUI shows only the size it needs | tests (cli: test backend) |
-| TU5 | With `TERM=dumb`, with no terminal on standard input or standard output, or with `--json`, `stratum tui` exits 1 without drawing, and names the commands that show the same information | tests (cli: pty) |
+| TU1 | (D4) `stratum tui` is built with the default-on `tui` feature. `--no-default-features` builds a client without it, and every other command is unchanged | tests (CI: both feature sets, G4): `cargo check -p stratum-node-cli --no-default-features --all-targets --locked` in `check` and `macos-client` |
+| TU2 | The TUI's dependencies pass `cargo deny check` under the repository's policy, and the client builds on the workspace's minimum Rust version | tests (CI, G4): `supply-chain` and `msrv` jobs |
+| TU3 | (D5) The client builds and its tests pass on Linux and macOS. Windows is through WSL2. A native Windows build is refused at compile time, with the reason, until a Windows key-file check exists | tests (CI, G4): `macos-client` job + `#[cfg(windows)] compile_error!` in `crates/stratum-node-cli/src/lib.rs` |
+| TU4 | On a terminal smaller than 80 by 24, the TUI shows only the size it needs | tests (cli: test backend, G4): `tu4_small_terminal_shows_only_required_size` |
+| TU5 | With `TERM=dumb`, with no terminal on standard input or standard output, or with `--json`, `stratum tui` exits 1 without drawing, and names the commands that show the same information | tests (cli, G4): `tu5_refuses_json_dumb_and_non_tty_naming_cli_commands` |
 
 ### One implementation
 
@@ -195,11 +195,11 @@ Open. Each row gives the recommendation the design makes.
 
 | # | Expectation | Checked by |
 |---|---|---|
-| TU20 | Status shows readiness, node DID, signer, pod server, proxy and runner reachability, the restore hold and the build. Each state is a word, not only a colour, and `NO_COLOR` is honoured | tests (cli: test backend) |
-| TU21 | Members, invitations, backups (with whether each manifest verifies), federation peers, workspace slots and the audit checkpoint are shown from the same responses as their CLI commands | tests (cli) |
-| TU22 | Upgrade state compares the node's reported build with the client's own release and shows the deploy guide's section for the gap. It changes nothing | tests (cli) |
-| TU23 | Every string that came from the node passes through the client's sanitiser before it is drawn. Control characters, escape sequences, format characters (including bidirectional overrides) and separators are shown escaped, and long values are cut with a marker | tests (cli): ESC, OSC 8, U+202E and over-long names in a member name, a peer name, an error message and an audit field |
-| TU24 | Every action has a key shown in the footer and in the help screen. No action needs a mouse | tests (cli) |
+| TU20 | Status shows readiness, node DID, signer, pod server, proxy and runner reachability, the restore hold and the build. Each state is a word, not only a colour, and `NO_COLOR` is honoured | tests (cli: test backend, G4): `tu20_status_shows_words_and_honours_no_color` |
+| TU21 | Members, invitations, backups (with whether each manifest verifies), federation peers, workspace slots and the audit checkpoint are shown from the same responses as their CLI commands | tests (cli, G4): `tui.rs` calls `Session::*_view` and `views::*_lines` |
+| TU22 | Upgrade state compares the node's reported build with the client's own release and shows the deploy guide's section for the gap. It changes nothing | tests (cli, G4): `tu22_upgrade_compares_versions_and_points_to_deploy_guide` |
+| TU23 | Every string that came from the node passes through the client's sanitiser before it is drawn. Control characters, escape sequences, format characters (including bidirectional overrides) and separators are shown escaped, and long values are cut with a marker | tests (cli, G4): `tu23_escapes_esc_osc8_bidi_and_truncates_overlong_names` |
+| TU24 | Every action has a key shown in the footer and in the help screen. No action needs a mouse | tests (cli, G4): `tu24_footer_and_help_list_every_keybinding` |
 
 ### Audit tail (G5)
 

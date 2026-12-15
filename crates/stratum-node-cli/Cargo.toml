@@ -24,6 +24,12 @@ path = "src/lib.rs"
 name = "stratum"
 path = "src/main.rs"
 
+[features]
+default = ["tui"]
+# Operator terminal UI (`stratum tui`, TU1). `--no-default-features` builds
+# the CLI without ratatui or crossterm.
+tui = ["dep:ratatui", "dep:crossterm"]
+
 [dependencies]
 # The client encrypts a secret to the signer's post-quantum recipient on
 # this machine (`age::pq`, ML-KEM-768 with X25519). The same crate and
@@ -55,6 +61,8 @@ zstd.workspace = true
 # Q10: rust-version 1.87, at or below the MSRV). The tests also use it to
 # compare RDF statements rather than bytes (E3a.11).
 oxttl = { version = "0.2.4", default-features = false }
+crossterm = { workspace = true, optional = true }
+ratatui = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

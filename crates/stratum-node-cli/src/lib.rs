@@ -125,6 +125,11 @@
 #[cfg(not(unix))]
 compile_error!("stratum-node-cli supports Unix only: key files rely on Unix permission bits");
 
+#[cfg(windows)]
+compile_error!(
+    "stratum-node-cli does not support native Windows yet (key-file custody checks require POSIX permissions); use WSL2"
+);
+
 mod acl;
 mod admin;
 mod app;
@@ -160,6 +165,8 @@ mod ssh;
 mod steward;
 mod tls;
 mod token;
+#[cfg(feature = "tui")]
+mod tui;
 #[cfg(test)]
 mod tui_map;
 mod unix;
@@ -205,6 +212,8 @@ pub use session::{ApplyOptions, Confirmation, Session, SetupOptions};
 pub use steward::{StewardInviteOptions, MAX_STEWARD_INVITATION_LIFETIME, STEWARD_INVITATIONS};
 pub use tls::{KeyExchange, TlsOptions};
 pub use token::{BootstrapToken, TokenFileError};
+#[cfg(feature = "tui")]
+pub use tui::TuiOptions;
 pub use url::{LoopbackUrl, ParseUrlError};
 pub use vault::{VaultOptions, DEFAULT_VAULT_NAME};
 pub use workspace::{ReleaseWorkspaceOptions, WipeWorkspaceOptions, WIPE_REQUEST_TIMEOUT};

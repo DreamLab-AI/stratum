@@ -157,6 +157,9 @@ enum Command {
     /// needs root. The key never leaves this machine and the bootstrap token
     /// never reaches it.
     Connect(ConnectArgs),
+    /// Open the read-only operator terminal UI (requires the `tui` feature).
+    #[cfg(feature = "tui")]
+    Tui(TuiArgs),
     /// Sign a claim body offline and print the Authorization header value.
     ///
     /// Refuses a body that names another claimant, another node than
@@ -2046,6 +2049,8 @@ fn main() -> ExitCode {
             show_text: args.show_text,
         }),
         Command::Connect(args) => run_connect(&session, &args),
+        #[cfg(feature = "tui")]
+        Command::Tui(args) => run_tui(&session, &args),
         Command::Guide { command } => run_guide(&session, command),
         Command::SignChallenge {
             claim_body_file,
@@ -2709,4 +2714,36 @@ fn run_audit(session: &Session, command: &AuditCommand) -> Result<u8, CliError> 
         AuditCommand::Checkpoint => session.audit_checkpoint(),
         AuditCommand::Tail { after, limit } => session.audit_tail(after, limit),
     }
+}
+
+#[cfg(feature = "tui")]
+#[derive(Debug, Args)]
+struct TuiArgs {
+    /// SSH destination (`user@host` or SSH config alias) to forward the node's
+    /// loopback admin port over a private Unix socket.
+    #[arg(long, value_name = "DESTINATION")]
+    ssh: Option<String>,
+
+    /// Remote loopback admin port forwarded when `--ssh` is given.
+    #[arg(long, default_value_t = 7460, value_name = "PORT")]
+    admin_port: u16,
+
+    /// Expected node DID to pin before any signed request.
+    #[arg(long, value_name = "DID")]
+    expect_node: Option<DidNostr>,
+
+    /// Optional file to append redacted request debug lines to (none written
+    /// by default).
+    #[arg(long, value_name = "FILE")]
+    debug_log: Option<PathBuf>,
+}
+
+#[cfg(feature = "tui")]
+fn run_tui(session: &Session, args: &TuiArgs) -> Result<u8, CliError> {
+    let mut options = stratum_node_cli::TuiOptions::default();
+    options.ssh.clone_from(&args.ssh);
+    options.admin_port = args.admin_port;
+    options.expect_node = args.expect_node;
+    options.debug_log.clone_from(&args.debug_log);
+    session.tui(&options)
 }
