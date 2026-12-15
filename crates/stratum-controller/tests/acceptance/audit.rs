@@ -204,6 +204,20 @@ fn tu30_audit_records_returns_bounded_page_oldest_first_and_changes_nothing() {
         assert!(rec.get("subject").is_some(), "subject field present: {rec}");
     }
 
+    // The subject is the allowlisted detail value itself, not just a member
+    // that is present: each applied change names the revision it committed.
+    let all = server
+        .send(&server.signed_get(&admin(), "/api/v1/audit/records?after=0&limit=200"))
+        .json();
+    let applied: Vec<String> = all["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter(|r| r["kind"].as_str() == Some("config.applied"))
+        .map(|r| r["subject"].as_str().unwrap_or("<not a string>").to_owned())
+        .collect();
+    assert_eq!(applied, ["2", "3", "4"], "{all}");
+
     let page2 = server.send(&server.signed_get(&admin(), "/api/v1/audit/records?after=2&limit=50"));
     assert_eq!(
         page2.status,
@@ -314,7 +328,50 @@ fn tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets()
         String::from_utf8_lossy(&resp.body)
     );
 
-    // No record carries the bootstrap token or raw secret fields.
+    // A signature over the path alone does not cover a query added afterwards,
+    // on this route and on another signed admin route -> 401.
+    for (signed, sent) in [
+        ("/api/v1/audit/records", "/api/v1/audit/records?limit=5"),
+        ("/api/v1/audit/checkpoint", "/api/v1/audit/checkpoint?x=1"),
+    ] {
+        let mut path_only = server.signed_get(&admin(), signed);
+        path_only.path = sent.to_owned();
+        let resp = server.send(&path_only);
+        assert_eq!(
+            resp.status,
+            401,
+            "path-only signature for {sent}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+    // Signing the whole URL, query included, is accepted.
+    let whole = server.send(&server.signed_get(&admin(), "/api/v1/audit/records?limit=5"));
+    assert_eq!(
+        whole.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&whole.body)
+    );
+
+    // No record carries the bootstrap token or raw secret fields. The test
+    // plants values outside the allowlist in a record's detail, under keys such
+    // as `secret`, `token`, `reason` and `outcome`, and shows that none of them
+    // is returned and that each record has exactly the five public members. The
+    // chain is not valid after this edit; the route does not verify it.
+    let planted = [
+        "hunter2-planted-secret",
+        "planted-token-value",
+        "planted-reason",
+    ];
+    let conn = rusqlite::Connection::open(volume.state.join("stratum.db")).expect("sqlite");
+    conn.execute_batch(&format!(
+        "UPDATE audit SET record = CAST(json_set(CAST(record AS TEXT), \
+         '$.detail.secret', '{}', '$.detail.token', '{}', '$.detail.reason', '{}', \
+         '$.detail.outcome', '{}') AS BLOB) WHERE seq >= 1",
+        planted[0], planted[1], planted[2], planted[0]
+    ))
+    .expect("plant");
+    drop(conn);
     let ok = server.send(&server.signed_get(&admin(), "/api/v1/audit/records"));
     assert_eq!(
         ok.status,
@@ -324,4 +381,26 @@ fn tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets()
     );
     let text = String::from_utf8_lossy(&ok.body);
     assert!(!text.contains(&token), "bootstrap token leaked: {text}");
+    for value in planted {
+        assert!(
+            !text.contains(value),
+            "a planted detail value leaked: {text}"
+        );
+    }
+    let records = ok.json()["records"].as_array().expect("records").clone();
+    assert!(records.len() >= 2, "the planted records are on the page");
+    for rec in records {
+        let mut members: Vec<&str> = rec
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            ["actor", "kind", "sequence", "subject", "time"],
+            "{rec}"
+        );
+    }
 }

@@ -467,7 +467,11 @@ mod connect_tests {
 
     #[test]
     fn gd43a_a_host_clock_more_than_thirty_seconds_away_is_refused_with_both_times() {
-        for skew in [31, -31, 600] {
+        // Well clear of the 30 second limit: the host's clock is read by the
+        // stand-in ssh and this machine's a moment later, and a second that ticks
+        // between the two readings moves a 31 second skew to 30, which is
+        // accepted. The boundary itself is tested on the pure comparison.
+        for skew in [45, -45, 600] {
             let rig = rig();
             let bin = tempfile::tempdir().unwrap();
             let ssh = stand_in_ssh(bin.path(), skew);

@@ -34,8 +34,10 @@ use crate::origin::ConnectAddress;
 use crate::output::sanitize;
 use crate::session::{check_expected_node, readyz, CONFIG};
 use crate::session::{Confirmation, Session, CLAIM};
+use crate::ssh;
 use crate::ssh::{
-    check_destination, instance_of, quote, LocalRemote, Read, Remote, SshRemote, Tunnel,
+    check_account, check_destination, instance_of, quote, LocalRemote, Read, Remote, SshRemote,
+    Tunnel,
 };
 use crate::url::LoopbackUrl;
 use crate::wire::Readyz;
@@ -56,6 +58,26 @@ pub(crate) const NO_REBIND_STATEMENT: &str =
     "There is no rebind: the key that signs this claim becomes the node's only \
      administrator for good. If the key file is lost, or the wrong key claims the node, the \
      only remedy is a new node. Keep a copy of the key file under your own custody.";
+
+/// Whether the host's clock reading and this machine's differ by more than
+/// [`MAX_CLOCK_SKEW_SECS`]: exactly the limit is accepted.
+pub(crate) fn clock_skew_exceeded(host: u64, ours: u64) -> bool {
+    host.abs_diff(ours) > MAX_CLOCK_SKEW_SECS
+}
+
+#[cfg(test)]
+mod skew_tests {
+    use super::clock_skew_exceeded;
+
+    #[test]
+    fn the_limit_itself_is_accepted_and_one_second_more_is_refused() {
+        assert!(!clock_skew_exceeded(1_000, 1_000));
+        assert!(!clock_skew_exceeded(1_030, 1_000));
+        assert!(!clock_skew_exceeded(1_000, 1_030));
+        assert!(clock_skew_exceeded(1_031, 1_000));
+        assert!(clock_skew_exceeded(1_000, 1_031));
+    }
+}
 
 /// How `stratum connect` reaches the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +208,7 @@ impl Session {
         let claimant = key.public();
         let host = remote.clock()?;
         let ours = client::now()?.as_secs();
-        if host.abs_diff(ours) > MAX_CLOCK_SKEW_SECS {
+        if clock_skew_exceeded(host, ours) {
             return Err(CliError::Refused(format!(
                 "the host's clock reads {host} and this machine's reads {ours} (Unix seconds): \
                  they differ by more than {MAX_CLOCK_SKEW_SECS} seconds, and the node accepts a \
@@ -361,10 +383,19 @@ impl Session {
     ///   signed read-only request that this key is the administrator, and
     ///   refuses, naming both DIDs when it can, if it is not;
     ///
-    /// and then makes the first backup through the forward (verifying its
-    /// signed manifest and printing the command that copies it off the host),
-    /// issues a first invitation for [`ConnectOptions::invitee`], and prints
-    /// the last screen.
+    /// Before the first signed request of a run, and again after each wait that
+    /// can span a node restart, it runs the host's own check over the same
+    /// authenticated channel (`stratum-deploy check-node`: only the node's
+    /// account owns the admin port, and the node there is the one named) and
+    /// reads the answer from that command's output. `settled.json` is only the
+    /// signal that the host has finished; a host with no such command is
+    /// refused with the remedy, before anything is signed.
+    ///
+    /// It then makes the first backup through the forward (verifying its
+    /// signed manifest and printing the command that copies it off the host).
+    /// If the backup fails it stops there, with the backup's remedy and no
+    /// invitation. Otherwise it issues a first invitation for
+    /// [`ConnectOptions::invitee`] and prints the last screen.
     ///
     /// # Errors
     ///
@@ -394,51 +425,68 @@ impl Session {
         // Before anything is signed: the node at the end of the forward is the
         // one the operator named.
         check_expected_node(ready.node_did, Some(&options.expect_node))?;
-        if is_claimed(&ready) {
-            Self::await_settled(&node, &remote, options)?;
+        let vouch = if is_claimed(&ready) {
+            let vouch = Self::await_settled(&node, &remote, options)?;
+            vouch.check(&node)?;
             self.prove_administrator(&node, &remote, me)?;
+            vouch
         } else {
-            let result = self.exchange(&remote, options)?;
-            // The host restarts the node after the claim when an origin was set,
-            // so a refused connection here is waited out, not an error.
-            let after = Self::await_answer(&node, options)?;
-            check_expected_node(after.node_did, Some(&options.expect_node))?;
-            if !is_claimed(&after) || after.head_revision < result.revision {
-                return Err(CliError::Refused(
-                    "the host reports the claim as done but the node does not: it still reports \
-                     itself unclaimed. Nothing further was done"
-                        .to_owned(),
-                ));
-            }
-            if after.head_revision == result.revision
-                && after
-                    .public_config_hash
-                    .as_deref()
-                    .is_some_and(|hash| hash != result.public_config_hash.to_string())
-            {
-                return Err(CliError::Refused(
-                    "the node's public configuration hash is not the one the host reported"
-                        .to_owned(),
-                ));
-            }
-            self.output().line(&format!(
-                "claimed: {me} is the administrator of {} at revision {}",
-                result.node_did, result.revision
-            ))?;
-            Self::await_settled(&node, &remote, options)?;
-        }
+            self.claim_over_the_forward(&node, &remote, options, me)?
+        };
         Self::wait_ready(&node, options)?;
-        let backup = self.first_backup(&node, options);
-        self.first_invitation(&node, options)?;
+        // The node may have restarted while it was waited for.
+        vouch.check(&node)?;
+        // Without a backup there is nothing the operator can rely on yet, and
+        // nothing about this node that the manifest's signature has vouched for:
+        // stop here, with the backup's own remedy, and make no invitation.
+        if let Err(err) = self.first_backup(&node, options) {
+            drop(tunnel);
+            self.output().error(&err);
+            return Ok(err.exit_code());
+        }
+        self.first_invitation(&node, options, &vouch)?;
         self.last_screen(&node)?;
         drop(tunnel);
-        match backup {
-            Ok(()) => Ok(exit::OK),
-            Err(err) => {
-                self.output().error(&err);
-                Ok(err.exit_code())
-            }
+        Ok(exit::OK)
+    }
+
+    /// The unclaimed half of [`connect`](Self::connect): the exchange, then the
+    /// checks of what the host reports against the node's own `/readyz`, then
+    /// the wait for the host's `settled.json`.
+    fn claim_over_the_forward<'a>(
+        &self,
+        node: &Session,
+        remote: &'a Remote,
+        options: &'a ConnectOptions,
+        me: DidNostr,
+    ) -> Result<HostVouch<'a>, CliError> {
+        let result = self.exchange(remote, options)?;
+        // The host restarts the node after the claim when an origin was set,
+        // so a refused connection here is waited out, not an error.
+        let after = Self::await_answer(node, options)?;
+        check_expected_node(after.node_did, Some(&options.expect_node))?;
+        if !is_claimed(&after) || after.head_revision < result.revision {
+            return Err(CliError::Refused(
+                "the host reports the claim as done but the node does not: it still reports \
+                 itself unclaimed. Nothing further was done"
+                    .to_owned(),
+            ));
         }
+        if after.head_revision == result.revision
+            && after
+                .public_config_hash
+                .as_deref()
+                .is_some_and(|hash| hash != result.public_config_hash.to_string())
+        {
+            return Err(CliError::Refused(
+                "the node's public configuration hash is not the one the host reported".to_owned(),
+            ));
+        }
+        self.output().line(&format!(
+            "claimed: {me} is the administrator of {} at revision {}",
+            result.node_did, result.revision
+        ))?;
+        Self::await_settled(node, remote, options)
     }
 
     /// Reads `/readyz` through the forward until it answers, for up to the
@@ -460,25 +508,29 @@ impl Session {
     }
 
     /// Waits for `settled.json`, the host's statement that the claim and the
-    /// node's restart are over and that it has checked, then, that only the node
-    /// daemon account answers the node's port and that the node there is the
-    /// one it pinned. Until it is read, no signed request is sent through the
-    /// forward: while the node restarts, another local user on the host could
-    /// take its port, and the client cannot see who owns it. Then `/readyz` is
-    /// read again and the DID compared once more.
+    /// node's restart are over, and reads from it the node account the host
+    /// will check. The file is only that signal. It is written once, in a
+    /// directory the operator's login can write, and a copy from an earlier run
+    /// says nothing about who answers the port now, so it is never taken as
+    /// proof: the returned [`HostVouch`] asks the host, in this run, over the
+    /// authenticated ssh channel, and reads the answer from that command's own
+    /// output. A host whose file names no account (an older host) is refused
+    /// with the remedy. Then `/readyz` is read again and the DID compared once
+    /// more.
     ///
-    /// The residual is a local user who takes the port after the file is
-    /// written and before the last of the signed requests; the replies that
-    /// matter are verified (the backup manifest is signed by the node, an
-    /// invitation must name the node), and a signed request is good for 60
-    /// seconds.
-    fn await_settled(
+    /// The residual is a local user who takes the port in the milliseconds
+    /// between the host's last check and the next signed request. The reply
+    /// that matters most is verified (the backup manifest is signed by the
+    /// node); the invitation's origin and token are not, and the node field of
+    /// an invitation proves nothing against a squatter, which echoes the public
+    /// DID it reads from `/readyz`. A signed request is good for 60 seconds.
+    fn await_settled<'a>(
         node: &Session,
-        remote: &Remote,
-        options: &ConnectOptions,
-    ) -> Result<(), CliError> {
+        remote: &'a Remote,
+        options: &'a ConnectOptions,
+    ) -> Result<HostVouch<'a>, CliError> {
         let started = Instant::now();
-        loop {
+        let account = loop {
             if let Read::Bytes(bytes) = remote.read(SETTLED_FILE, MAX_SETTLED_BYTES)? {
                 let settled = SettledFile::from_bytes(&bytes)
                     .map_err(|err| CliError::Refused(format!("{err}; nothing signed was sent")))?;
@@ -488,7 +540,15 @@ impl Session {
                         settled.node_did, options.expect_node
                     )));
                 }
-                break;
+                let Some(account) = settled.node_account else {
+                    let label = match &options.via {
+                        ConnectVia::Ssh(destination) => destination.as_str(),
+                        ConnectVia::Local => "this host",
+                    };
+                    return Err(ssh::old_host(label));
+                };
+                check_account(&account)?;
+                break account;
             }
             if started.elapsed() >= options.ready_wait {
                 return Err(CliError::TimedOut(format!(
@@ -498,7 +558,7 @@ impl Session {
                 )));
             }
             std::thread::sleep(options.poll);
-        }
+        };
         let again = Self::await_answer(node, options)?;
         check_expected_node(again.node_did, Some(&options.expect_node))?;
         if !is_claimed(&again) {
@@ -506,7 +566,11 @@ impl Session {
                 "the node no longer reports itself claimed. Nothing signed was sent".to_owned(),
             ));
         }
-        Ok(())
+        Ok(HostVouch {
+            remote,
+            options,
+            account,
+        })
     }
 
     /// `stratum connect --local`: before generating or using any key on the
@@ -701,7 +765,16 @@ impl Session {
         Ok(())
     }
 
-    fn first_invitation(&self, node: &Session, options: &ConnectOptions) -> Result<(), CliError> {
+    /// The first invitation. The question for the invitee can wait for a person
+    /// for any length of time, so the host is asked after the answer, immediately
+    /// before the first signed request; with no invitee nothing is signed and
+    /// the host is not asked.
+    fn first_invitation(
+        &self,
+        node: &Session,
+        options: &ConnectOptions,
+        vouch: &HostVouch<'_>,
+    ) -> Result<(), CliError> {
         let asked = if options.invitee.is_none() {
             Self::ask_invitee()?
         } else {
@@ -714,6 +787,7 @@ impl Session {
             )?;
             return Ok(());
         };
+        vouch.check(node)?;
         let gate = options
             .gate_port
             .and_then(|port| format!("127.0.0.1:{port}").parse::<ConnectAddress>().ok());
@@ -769,6 +843,30 @@ impl Session {
              built in this release.",
         )?;
         Ok(())
+    }
+}
+
+/// The host's own, fresh evidence that the node account owns the node's port
+/// and that the node there is the one pinned, obtained over the authenticated
+/// channel in this run. See [`Remote::check_node`].
+struct HostVouch<'a> {
+    remote: &'a Remote,
+    options: &'a ConnectOptions,
+    account: String,
+}
+
+impl HostVouch<'_> {
+    /// Asks the host now.
+    fn check(&self, node: &Session) -> Result<(), CliError> {
+        self.remote.check_node(
+            self.options.admin_port,
+            &self.account,
+            self.options.expect_node,
+        )?;
+        node.output().note(
+            "the host confirms that only the node's own account answers the admin port, and that \
+             the node there is the one you named",
+        )
     }
 }
 

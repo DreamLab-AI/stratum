@@ -266,6 +266,10 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
 
+### `stratum connect` and the host's `check-node` command
+
+`stratum connect` runs `stratum-deploy check-node` on the host over `ssh` before each group of signed requests. It runs as the operator's own login, so `stratum-deploy` must be executable by that login and on its non-interactive `PATH`, or in `/usr/local/bin`, `/usr/local/sbin`, `/usr/bin` or `/usr/sbin` (mode 0755). Upgrade `stratum` and `stratum-deploy` together: an older client refuses a newer host's `settled.json`, and a newer client refuses an older host. See [`docs/crates/stratum-deploy.md`](../docs/crates/stratum-deploy.md).
+
 ## Schema 11, one way (issue #46, the release after `0.1.0-alpha.27`)
 
 The store moves from schema 10 to **schema 11**, one way. The controller migrates `stratum.db` at its first start, in one transaction, with one `store.migrated` record (from 10 to 11). An `0.1.0-alpha.27` or older controller refuses a schema 11 file: it reports an unsupported schema and changes nothing, so **take a backup first** (`stratum backup`). **Rollback** means restoring that backup with the older images. A backup taken at schema 10 and restored by the new controller is migrated on open, the same way.
