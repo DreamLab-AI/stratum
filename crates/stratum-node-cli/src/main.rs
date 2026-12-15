@@ -2747,10 +2747,3 @@ fn run_tui(session: &Session, args: &TuiArgs) -> Result<u8, CliError> {
     options.debug_log.clone_from(&args.debug_log);
     session.tui(&options)
 }
-
-fn run_audit(session: &Session, command: &AuditCommand) -> Result<u8, CliError> {
-    match *command {
-        AuditCommand::Checkpoint => session.audit_checkpoint(),
-        AuditCommand::Tail { after, limit } => session.audit_tail(after, limit),
-    }
-}
