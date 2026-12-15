@@ -19,7 +19,7 @@ use crate::app_keys::admit_active_member;
 use crate::catalogue::{
     assert_unchanged, claim, hex_id, offered, ok, records, resume, snapshot, suspend, World, ORIGIN,
 };
-use crate::common::{admin, at, did, raw};
+use crate::common::{admin, at, back_to_schema_10, back_to_schema_9, did, raw};
 
 const FIVE: &str = "*/5 * * * *";
 const APP: u32 = 1;
@@ -1889,6 +1889,28 @@ fn sj22_a_disabled_key_makes_no_calendar_job_and_resume_starts_from_now() {
     assert_eq!(missed_records(&world).len(), 1, "and no further record");
 }
 
+/// Issue #46 (S2): the owner's resume after a restore raises the durable
+/// floor to the moment of the resume, as the other boundary transitions do.
+#[test]
+fn issue_46_resume_after_a_restore_raises_the_floor() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    world
+        .store
+        .mark_all_app_keys_restored_with_operation(at(300), "restore-1")
+        .expect("restore");
+    let resumed = UnixTime::from_secs(mark(3).as_secs() + 10);
+    let mutation = world.mutation(did(OWNER), "resume-inst-46", "r", resumed);
+    world
+        .store
+        .resume_installation_after_restore(&mutation, &hex_id(INST), ok)
+        .expect("resume");
+    assert_eq!(
+        installation(&world, INST).schedule_floor(),
+        Some(resumed),
+        "the resume raises the floor to its own time"
+    );
+}
+
 /// SJ23 (store): a withdrawn or removed installation, and one whose
 /// application is disabled, has no further occurrence; one whose
 /// application is merely withdrawn continues.
@@ -2434,7 +2456,8 @@ fn sj42_a_cursor_left_ahead_by_a_stepped_clock_is_set_back_and_recorded() {
         reset,
         CalendarPass::Reset {
             from: ahead,
-            to: mark(2)
+            to: mark(2),
+            floor_reset: false,
         },
         "the cursor is set back"
     );
@@ -2541,39 +2564,39 @@ fn issue_46_backward_clock_step_never_reopens_paused_or_pre_consent_occurrences(
         "resume raises the durable floor"
     );
 
-    // Step the clock back 10 minutes into the paused window (past CLOCK_STEP_SLACK_SECS):
-    // cursor must NOT reset below schedule_floor, so mark(1)..=mark(3) are never re-opened.
-    let stepped_back = after(mark(1), 30);
-    assert_eq!(
-        consider(&mut world, INST, 20, stepped_back),
-        CalendarPass::Idle,
-        "clock step below floor does not reset cursor"
-    );
-    assert_eq!(
-        installation(&world, INST).schedule_cursor(),
-        Some(resume_at),
-        "cursor stays at floor"
-    );
-    assert!(jobs(&world, INST).is_empty(), "no paused occurrence ran");
-
-    // Even if the clock later jumps forward to mark(10) and then steps back to
-    // before resume_at, the reset clamps at schedule_floor (resume_at), not now.
+    // The clock runs on to mark(10) (a job is made and the cursor moves
+    // there), then is set back to 90 s before mark(3): more than 300 s
+    // behind the cursor, and less than 300 s behind the floor. The reset
+    // stops at the floor, so mark(3) is not an occurrence again.
     let jumped = mark(10);
     let j = made(consider(&mut world, INST, 21, jumped));
     run_to_success(&mut world, owner, j.id(), 60, jumped);
-    let reset = consider(&mut world, INST, 22, stepped_back);
+    let stepped_back = UnixTime::from_secs(mark(3).as_secs() - 90);
     assert_eq!(
-        reset,
+        consider(&mut world, INST, 22, stepped_back),
         CalendarPass::Reset {
             from: jumped,
             to: resume_at,
+            floor_reset: false,
         },
-        "reset clamps at schedule_floor"
+        "the reset stops at the floor"
     );
     assert_eq!(
         installation(&world, INST).schedule_cursor(),
         Some(resume_at),
         "cursor clamped at floor"
+    );
+    assert_eq!(
+        installation(&world, INST).schedule_floor(),
+        Some(resume_at),
+        "floor untouched"
+    );
+    assert_eq!(jobs(&world, INST).len(), 1, "no paused occurrence ran");
+    let next = made(consider(&mut world, INST, 23, mark(4)));
+    assert_eq!(
+        next.scheduled_for(),
+        Some(mark(4)),
+        "mark(3) is not re-opened"
     );
     world.store.verify_audit().expect("audit chain valid");
 }
@@ -3295,4 +3318,203 @@ fn sj218_the_gap_search_runs_after_the_cheap_refusals() {
         ),
         "the limit, not the gap"
     );
+}
+
+/// Every `installation` column of every row except `schedule_floor`, as
+/// SQLite stores it (`quote` shows type and value, so a cursor that changed
+/// from an integer to text would show).
+fn installation_rows_without_floor(path: &std::path::Path) -> Vec<String> {
+    let conn = raw(path);
+    let columns: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM pragma_table_info('installation') WHERE name <> 'schedule_floor'",
+        )
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("columns")
+        .collect::<Result<_, _>>()
+        .expect("collect");
+    let quoted: Vec<String> = columns.iter().map(|c| format!("quote({c})")).collect();
+    let sql = format!(
+        "SELECT {} FROM installation ORDER BY rowid",
+        quoted.join(" || '|' || ")
+    );
+    let mut stmt = conn.prepare(&sql).expect("prepare rows");
+    let rows = stmt
+        .query_map([], |row| row.get(0))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("collect rows");
+    rows
+}
+
+fn schema_version_of(path: &std::path::Path) -> i64 {
+    raw(path)
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("version")
+}
+
+fn migrated_records(store: &Store) -> Vec<(String, String)> {
+    store
+        .audit_entries(0, 10_000)
+        .expect("entries")
+        .into_iter()
+        .map(|e| e.record().clone())
+        .filter(|r| r.action() == action::STORE_MIGRATED)
+        .map(|r| (r.detail()["from"].clone(), r.detail()["to"].clone()))
+        .collect()
+}
+
+/// Issue #46, schema 10 to 11 on a node with an armed calendar
+/// installation: one step, the cursor untouched byte for byte, the floor
+/// the activation time, the next occurrence as before, and nothing again on
+/// a second open.
+#[test]
+fn issue_46_a_schema_10_store_with_an_armed_calendar_migrates_and_keeps_firing() {
+    let world = world_with(MissedPolicy::RunLatest);
+    let path = world.store.path().to_path_buf();
+    let consent = installation(&world, INST).activated_at().expect("consent");
+    back_to_schema_10(&raw(&path));
+    assert_eq!(schema_version_of(&path), 10);
+    let before = installation_rows_without_floor(&path);
+    assert!(
+        before[0].contains(&format!("{}", consent.as_secs())),
+        "the cursor is set before the migration"
+    );
+    let records_before = {
+        let store = Store::open_read_only(&path).expect("read-only");
+        store.audit_entries(0, 10_000).expect("entries").len()
+    };
+    assert_eq!(schema_version_of(&path), 10, "read-only did not migrate");
+
+    let mut store = Store::open(&path).expect("migrates");
+    assert_eq!(store.schema_version(), 11);
+    assert_eq!(schema_version_of(&path), 11);
+    assert_eq!(
+        installation_rows_without_floor(&path),
+        before,
+        "every column, the cursor included, is as it was"
+    );
+    let floor: Option<i64> = raw(&path)
+        .query_row("SELECT schedule_floor FROM installation", [], |r| r.get(0))
+        .expect("floor");
+    assert_eq!(floor, Some(i64::try_from(consent.as_secs()).expect("fits")));
+    let migrated = migrated_records(&store);
+    assert_eq!(
+        migrated.last(),
+        Some(&("10".to_owned(), "11".to_owned())),
+        "one record, from 10 to 11"
+    );
+    assert_eq!(
+        store.audit_entries(0, 10_000).expect("entries").len(),
+        records_before + 1,
+        "and no other record"
+    );
+
+    // The next occurrence still makes its job, as it would have before.
+    let job = made(
+        store
+            .consider_calendar(&hex_id(INST), &hex_id(20), mark(1))
+            .expect("consider"),
+    );
+    assert_eq!(job.scheduled_for(), Some(mark(1)));
+    store.verify_audit().expect("chain");
+
+    // A second open is a no-op.
+    drop(store);
+    let again = Store::open(&path).expect("reopens");
+    assert_eq!(migrated_records(&again).len(), migrated.len());
+    assert_eq!(schema_version_of(&path), 11);
+}
+
+/// Issue #46: the schema 10 step runs only from version 10. A version 11
+/// file reopens without a second `ALTER` (which would fail on the
+/// duplicate column) and without a record; a version 9 file takes the
+/// earlier step first and is recorded as from 9; a newer file is refused
+/// and left as it was.
+#[test]
+fn issue_46_the_schema_11_step_runs_only_from_version_10() {
+    let world = world_with(MissedPolicy::RunLatest);
+    let path = world.store.path().to_path_buf();
+    let records_at_11 = migrated_records(&Store::open(&path).expect("open at 11")).len();
+    let reopened = Store::open(&path).expect("a version 11 file reopens");
+    assert_eq!(migrated_records(&reopened).len(), records_at_11);
+    drop(reopened);
+
+    back_to_schema_9(&raw(&path));
+    let from_9 = Store::open(&path).expect("migrates from 9");
+    assert_eq!(from_9.schema_version(), 11);
+    assert_eq!(
+        migrated_records(&from_9).last(),
+        Some(&("9".to_owned(), "11".to_owned())),
+        "recorded from 9, not from 10"
+    );
+    drop(from_9);
+
+    raw(&path)
+        .execute(
+            "UPDATE meta SET value = 12 WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("newer");
+    let rows = installation_rows_without_floor(&path);
+    assert!(Store::open(&path).is_err(), "a newer file is refused");
+    assert_eq!(schema_version_of(&path), 12, "and not changed");
+    assert_eq!(installation_rows_without_floor(&path), rows);
+}
+
+/// Issue #46, S1: a floor raised while the clock was stepped forward is
+/// reset with the cursor when the clock is corrected, with a record that
+/// says so, instead of leaving the schedule idle without a word.
+#[test]
+fn issue_46_a_floor_raised_during_a_forward_step_is_reset_and_recorded() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    let owner = did(OWNER);
+    // The clock is stepped far forward; the owner pauses and resumes there.
+    let ahead = mark(10);
+    for (key, change) in [
+        ("pause-s1", ScheduleChange::Pause),
+        ("resume-s1", ScheduleChange::Resume),
+    ] {
+        let m = world.mutation(owner, key, key, after(ahead, 60));
+        world
+            .store
+            .change_installation_schedule(&m, &hex_id(INST), &change, &ScheduleBounds::NONE, ok)
+            .expect("change");
+    }
+    let held = after(ahead, 60);
+    assert_eq!(installation(&world, INST).schedule_floor(), Some(held));
+    assert_eq!(installation(&world, INST).schedule_cursor(), Some(held));
+
+    // The clock is corrected to mark(1).
+    let reset = consider(&mut world, INST, 30, mark(1));
+    assert_eq!(
+        reset,
+        CalendarPass::Reset {
+            from: held,
+            to: mark(1),
+            floor_reset: true,
+        },
+        "not a silent idle"
+    );
+    let inst = installation(&world, INST);
+    assert_eq!(inst.schedule_cursor(), Some(mark(1)));
+    assert_eq!(inst.schedule_floor(), Some(mark(1)), "the floor came down");
+    let resets = records(&world.store, action::SCHEDULE_CURSOR_RESET);
+    assert_eq!(resets.len(), 1, "one record");
+    assert_eq!(resets[0].detail()["floor_from"], held.as_secs().to_string());
+    assert_eq!(
+        resets[0].detail()["floor_to"],
+        mark(1).as_secs().to_string()
+    );
+    assert_eq!(resets[0].detail()["detail"], "floor was reset");
+
+    // And the schedule fires at its next occurrence.
+    let job = made(consider(&mut world, INST, 31, mark(2)));
+    assert_eq!(job.scheduled_for(), Some(mark(2)));
+    world.store.verify_audit().expect("audit chain valid");
 }

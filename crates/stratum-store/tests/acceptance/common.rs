@@ -208,6 +208,17 @@ pub(crate) fn back_to_schema_7(conn: &rusqlite::Connection) {
     .expect("back to schema 7");
 }
 
+/// Takes a current file back to what the schema 10 (Step 4f, slice 4b)
+/// store wrote: drops the column the schema 11 migration added and writes
+/// version 10. The rows stay, as the schema 10 store left them.
+pub(crate) fn back_to_schema_10(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "ALTER TABLE installation DROP COLUMN schedule_floor;
+         UPDATE meta SET value = 10 WHERE key = 'schema_version';",
+    )
+    .expect("back to schema 10");
+}
+
 /// Takes a current file back to what the schema 9 (Step 4f, slice 3) store
 /// wrote: drops the four columns the schema 10 migration added and writes
 /// version 9. The rows stay, as the slice 3 store left them.

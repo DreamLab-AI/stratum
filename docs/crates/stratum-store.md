@@ -13,7 +13,7 @@ The crate is a synchronous library with no clock, no network, no key material an
 ## Public surface
 
 - **`Store`**: a handle on one store file, one SQLite connection each. Several handles, in one process or several, may open the same file.
-  - `open` creates or opens a store for reading and writing, migrating an older file (schema 1 to 9) to the current schema, 10 (`DB_SCHEMA_VERSION`); `open_with_grace` does the same with a given grace for rows already `cancelled`; `open_read_only` opens an existing one (for example a snapshot) for verification and migrates nothing.
+  - `open` creates or opens a store for reading and writing, migrating an older file (schema 1 to 10) to the current schema, 11 (`DB_SCHEMA_VERSION`); `open_with_grace` does the same with a given grace for rows already `cancelled`; `open_read_only` opens an existing one (for example a snapshot) for verification and migrates nothing.
   - Node identity and bootstrap: `node_did`, `set_node_did_if_absent`, `install_bootstrap_token`, `has_bootstrap_token`, `administrator`.
   - Challenges: `create_challenge`, `challenge`, `outstanding_challenges`, `purge_expired_challenges`, `expire_all_challenges`.
   - Request-driven mutations: `claim` (binds the administrator and commits revision 1), `apply_config` (commits a new revision guarded by its base revision), `record_operation` (audits and makes replayable an operation whose effect lies outside the store, such as a backup).

@@ -29,9 +29,9 @@
 //! | The same, policy `skip` | the latest | one, if the latest is at most 300 s old | as above; the latest counts as passed over when stale |
 //! | Occurrences passed while a job is `pending` or `running` | unchanged | none | none; the rule above applies when the job ends, reason `overlap` |
 //! | The owner is resumed after a suspension ([`after_owner_resumed`]) | the latest | one, for the latest, when the policy lets it run | `job.created`; `schedule.missed`, reason `suspended`, when others were passed over |
-//! | The owner resumes the installation after a restore ([`restart_cursor`]) | the request's time | none | `schedule.missed`, reason `key_disabled` |
+//! | The owner resumes the installation after a restore ([`restart_cursor`]) | the request's time (the floor is raised to it) | none | `schedule.missed`, reason `key_disabled` |
 //! | A `skip` job waits more than 300 s for its first lease | — | `skipped`, outcome `late` | `job.skipped` |
-//! | The cursor is more than 300 s after the node's time (the clock was stepped forward and back) | the node's time | none | `schedule.cursor_reset` |
+//! | The cursor is more than 300 s after the node's time (the clock was stepped forward and back) | the node's time, or the floor when that is later and within 300 s of it; a floor further ahead is lowered to the node's time too | none | `schedule.cursor_reset` (with `floor_from`, `floor_to` and `detail: floor was reset` when the floor was lowered) |
 //!
 //! One `schedule.missed` record carries the first, the last and the count,
 //! counted to [`MISSED_COUNT_CAP`] and then marked `more`.
@@ -167,8 +167,13 @@ pub enum CalendarPass {
     Reset {
         /// The cursor as it was.
         from: UnixTime,
-        /// The cursor now: the node's time.
+        /// The cursor now: the node's time, or the floor when that is
+        /// later and within the tolerance.
         to: UnixTime,
+        /// The durable floor lay further ahead than the tolerance and was
+        /// lowered to `to` as well (`floor_from` and `floor_to` are in
+        /// the record).
+        floor_reset: bool,
     },
 }
 
@@ -365,6 +370,23 @@ fn set_cursor_and_floor(tx: &Connection, id: &str, cursor: UnixTime) -> Result<(
     Ok(())
 }
 
+/// Sets an `active` installation's cursor and its floor to exactly the
+/// given times, lowering the floor if need be. Used only when the floor
+/// lies further ahead of the clock than a stepped clock explains (SJ42).
+fn reset_cursor_and_floor(
+    tx: &Connection,
+    id: &str,
+    cursor: UnixTime,
+    floor: UnixTime,
+) -> Result<(), DatabaseError> {
+    tx.execute(
+        "UPDATE installation SET schedule_cursor = ?2, schedule_floor = ?3 \
+         WHERE id = ?1 AND state = 'active' AND schedule_cron IS NOT NULL",
+        params![id, time_to_sql(cursor)?, time_to_sql(floor)?],
+    )?;
+    Ok(())
+}
+
 /// The cursor of an `active` calendar installation: the stored one, or its
 /// activation time for a row that has none.
 fn cursor_of(installation: &Installation) -> Option<UnixTime> {
@@ -377,9 +399,11 @@ fn cursor_of(installation: &Installation) -> Option<UnixTime> {
 /// caller's transaction: every occurrence since the cursor is passed over
 /// (one `schedule.missed` with `reason`, unless the schedule is paused or
 /// none fell) and the cursor becomes `now`, so nothing earlier runs, whatever
-/// the policy, unless a later clock step back of more than
-/// `CLOCK_STEP_SLACK_SECS` resets the cursor below it (SJ39). Does nothing for an installation without a
-/// calendar schedule or one that is not `active`.
+/// the policy, and the durable floor is raised to `now` too. A later clock
+/// step back of more than `CLOCK_STEP_SLACK_SECS` resets the cursor no
+/// lower than the floor, unless the floor is itself that far ahead of the
+/// clock (SJ39, SJ42). Does nothing for an installation without a calendar
+/// schedule or one that is not `active`.
 pub(crate) fn restart_cursor(
     tx: &Connection,
     installation: &Installation,
@@ -406,7 +430,7 @@ pub(crate) fn restart_cursor(
             append_missed(tx, installation, &missed, None, now)?;
         }
     }
-    set_cursor(tx, installation.id(), now)
+    set_cursor_and_floor(tx, installation.id(), now)
 }
 
 /// Brings the calendar schedules of `(owner, generation)` up to `now` after
@@ -544,11 +568,15 @@ fn key_enabled(conn: &Connection, installation: &Installation) -> Result<bool, D
 enum CalendarPlan {
     Idle,
     Waiting,
-    /// The cursor is too far past `now`: set it back to `target` (`max(now, floor)`).
+    /// The cursor is too far past `now`: set it back to `target`
+    /// (`max(now, floor)`), or to `now` with the floor too when the floor
+    /// is itself further ahead than a stepped clock explains.
     Reset {
         installation: Box<Installation>,
         cursor: UnixTime,
         target: UnixTime,
+        /// The floor as it was, when it is to be lowered to `target`.
+        floor_from: Option<UnixTime>,
     },
     Move {
         installation: Box<Installation>,
@@ -577,18 +605,21 @@ fn plan_calendar(
         return Ok(CalendarPlan::Idle);
     };
     if cursor.as_secs() > now.as_secs().saturating_add(CLOCK_STEP_SLACK_SECS) {
-        let target = match found.schedule_floor().or_else(|| found.activated_at()) {
-            Some(floor) => now.max(floor),
-            None => now,
+        let floor = found.schedule_floor().or_else(|| found.activated_at());
+        // A floor further ahead than the cursor's own tolerance is what a
+        // clock stepped forward leaves, as the cursor is (SJ42): lower it.
+        let floor_from = floor
+            .filter(|floor| floor.as_secs() > now.as_secs().saturating_add(CLOCK_STEP_SLACK_SECS));
+        let target = match (floor, floor_from) {
+            (Some(floor), None) => now.max(floor),
+            _ => now,
         };
-        if target < cursor {
-            return Ok(CalendarPlan::Reset {
-                installation: Box::new(found),
-                cursor,
-                target,
-            });
-        }
-        return Ok(CalendarPlan::Idle);
+        return Ok(CalendarPlan::Reset {
+            installation: Box::new(found),
+            cursor,
+            target,
+            floor_from,
+        });
     }
     let Some(considered) = consider(&schedule, found.missed(), cursor, now) else {
         return Ok(CalendarPlan::Idle);
@@ -703,6 +734,41 @@ pub(crate) const SKIP_LATE_JOB_SQL: &str =
      updated_at = ?3 WHERE id = ?1 AND state = 'pending' \
        AND NOT EXISTS (SELECT 1 FROM lease INDEXED BY lease_job WHERE lease.job_id = job.id)";
 
+/// Applies a [`CalendarPlan::Reset`] inside the caller's transaction: sets
+/// the cursor (and the floor, when it is lowered) and appends one
+/// `schedule.cursor_reset` record that names the floor when it was reset.
+fn apply_reset(
+    tx: &Connection,
+    found: &Installation,
+    now: UnixTime,
+    (cursor, target): (UnixTime, UnixTime),
+    floor_from: Option<UnixTime>,
+) -> Result<CalendarPass, DatabaseError> {
+    let mut detail = installation_detail(&AuditDetail::new(), found);
+    detail.insert("from".to_owned(), cursor.as_secs().to_string());
+    detail.insert("to".to_owned(), target.as_secs().to_string());
+    if let Some(floor) = floor_from {
+        reset_cursor_and_floor(tx, found.id(), target, target)?;
+        detail.insert("floor_from".to_owned(), floor.as_secs().to_string());
+        detail.insert("floor_to".to_owned(), target.as_secs().to_string());
+        detail.insert("detail".to_owned(), "floor was reset".to_owned());
+    } else {
+        set_cursor(tx, found.id(), target)?;
+    }
+    audit::append(
+        tx,
+        now,
+        Actor::System,
+        action::SCHEDULE_CURSOR_RESET,
+        &detail,
+    )?;
+    Ok(CalendarPass::Reset {
+        from: cursor,
+        to: target,
+        floor_reset: floor_from.is_some(),
+    })
+}
+
 impl Store {
     /// Considers a calendar installation's occurrences up to `now`
     /// (scheduler; Step 4f). Decided from a read; one immediate
@@ -721,8 +787,12 @@ impl Store {
     /// A cursor more than [`CLOCK_STEP_SLACK_SECS`] after `now` is what a
     /// clock stepped forward and then corrected leaves behind; left there
     /// it would stall the schedule until the clock reached it. It is set to
-    /// `now` with one `schedule.cursor_reset` record (actor `system`, `from`
-    /// and `to`), and the answer is [`CalendarPass::Reset`]. No job is
+    /// `max(now, floor)`, where `floor` is the installation's durable
+    /// `schedule_floor`, with one `schedule.cursor_reset` record (actor
+    /// `system`, `from` and `to`). A floor itself more than
+    /// [`CLOCK_STEP_SLACK_SECS`] after `now` is lowered to `now` as well, and
+    /// the record then also holds `floor_from`, `floor_to` and `detail`
+    /// `floor was reset`. The answer is [`CalendarPass::Reset`]. No job is
     /// made, and an occurrence that already has a job gets no second one
     /// when its time comes again.
     ///
@@ -772,23 +842,11 @@ impl Store {
                 installation: found,
                 cursor,
                 target,
+                floor_from,
             } => {
-                set_cursor(&tx, installation, target)?;
-                let mut detail = installation_detail(&AuditDetail::new(), &found);
-                detail.insert("from".to_owned(), cursor.as_secs().to_string());
-                detail.insert("to".to_owned(), target.as_secs().to_string());
-                audit::append(
-                    &tx,
-                    now,
-                    Actor::System,
-                    action::SCHEDULE_CURSOR_RESET,
-                    &detail,
-                )?;
+                let pass = apply_reset(&tx, &found, now, (cursor, target), floor_from)?;
                 tx.commit()?;
-                return Ok(CalendarPass::Reset {
-                    from: cursor,
-                    to: target,
-                });
+                return Ok(pass);
             }
             CalendarPlan::Move {
                 installation: found,

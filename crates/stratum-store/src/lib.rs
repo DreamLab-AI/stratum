@@ -47,10 +47,14 @@
 //! calendar schedules and the scheduler's indexes; version 8 adds
 //! `installation_secret`, the names and states of the secrets the signer
 //! holds (never a value), and `secret_release`, the leases and names
-//! already released; version 9 ([`DB_SCHEMA_VERSION`]) adds approved
+//! already released; version 9 adds approved
 //! egress (Step 4f, slice 3): `application_egress`, `installation_egress`
 //! (what a member consented to, as the node computed it), `egress_usage`
-//! and `egress_day`, and changes no existing table. [`Store::open`]
+//! and `egress_day`, and changes no existing table; version 10 adds the LAN
+//! and actuation columns of the two egress tables; version 11
+//! ([`DB_SCHEMA_VERSION`]) adds `installation.schedule_floor`, the durable
+//! floor under a calendar schedule's cursor (issue #46). A binary that
+//! knows version 10 refuses a version 11 file. [`Store::open`]
 //! (or [`Store::open_with_grace`]) migrates an older file in one immediate
 //! transaction that also appends one `store.migrated` audit record, leaving
 //! every earlier audit

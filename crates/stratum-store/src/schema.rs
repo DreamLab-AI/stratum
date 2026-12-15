@@ -43,7 +43,11 @@ use crate::error::OpenError;
 /// `audit_encoding_version` is not [`AUDIT_ENCODING_VERSION`]
 /// ([`OpenError::UnsupportedAuditEncoding`]). There is no downgrade: a
 /// Step 3a binary refuses a version 4 file without changing it, and a
-/// binary that knows version 9 refuses a version 10 file.
+/// binary that knows version 9 refuses a version 10 file. Version 11 adds
+/// the nullable `installation.schedule_floor` (issue #46) and touches no
+/// cursor; a binary that knows version 10 refuses a version 11 file, and the
+/// way back is a restore of a schema 10 backup, which the new binary migrates
+/// on open.
 pub const DB_SCHEMA_VERSION: u32 = 11;
 
 /// The schema version Step 4f, slice 4b wrote: LAN egress and actuation.
@@ -566,9 +570,11 @@ ALTER TABLE installation_egress ADD COLUMN lan_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE installation_egress ADD COLUMN actuates INTEGER NOT NULL DEFAULT 0 CHECK (actuates IN (0, 1));
 ";
 
-/// Durable per-installation scheduler floor (issue #46): prevents a backward
-/// clock step from resetting `schedule_cursor` earlier than consent, the last
-/// schedule change, or the last pause/suspension resume.
+/// Durable per-installation scheduler floor (issue #46): a backward clock
+/// step does not reset `schedule_cursor` below it. It is raised at consent,
+/// at every schedule change (set, pause, resume), at a member's resume and
+/// at the owner's resume after a restore, and protects only occurrences
+/// that actually ran or were passed over by one of those events.
 const MIGRATION_V11: &str = "
 ALTER TABLE installation ADD COLUMN schedule_floor INTEGER;
 UPDATE installation
