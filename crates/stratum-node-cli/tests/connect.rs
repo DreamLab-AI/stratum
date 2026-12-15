@@ -221,6 +221,46 @@ fn gd44_a_node_at_the_end_of_the_forward_that_is_not_expect_node_is_refused_befo
     assert!(!rig.requests().iter().any(|r| r.contains("bootstrap")));
 }
 
+#[test]
+fn gd44_a_claimed_node_that_is_not_expect_node_gets_no_signed_request_at_all() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let other = key(OTHER_SECRET_HEX).public().to_string();
+    let port = rig.node.port.to_string();
+    let path = format!(
+        "{}:{}",
+        rig.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let runtime = rig.fx.path("rt");
+    fs::create_dir_all(&runtime).unwrap();
+    let run = rig.fx.run_env(
+        "http://127.0.0.1:1",
+        &[
+            "connect",
+            "--ssh",
+            "alice@host.example",
+            "--expect-node",
+            &other,
+            "--admin-port",
+            &port,
+            "--exchange",
+            rig.exchange.to_str().unwrap(),
+            "--yes",
+        ],
+        &[
+            ("PATH", &path),
+            ("XDG_RUNTIME_DIR", runtime.to_str().unwrap()),
+        ],
+    );
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains(&other), "{}", run.stderr);
+    assert_eq!(
+        rig.requests(),
+        ["GET /readyz"],
+        "only the unsigned readiness read"
+    );
+}
+
 // ------------------------------------------------------------------ GD44c
 
 #[test]

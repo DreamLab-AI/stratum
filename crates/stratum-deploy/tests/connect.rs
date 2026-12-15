@@ -485,4 +485,28 @@ mod connect_tests {
         let text = refused(&outcome);
         assert!(text.contains("administrator"), "{text}");
     }
+
+    #[test]
+    fn gd44_a_result_for_another_node_is_not_reported_as_done() {
+        // The host's result file is output the operator's login could replace.
+        let rig = rig();
+        let bin = tempfile::tempdir().unwrap();
+        let ssh = stand_in_ssh(bin.path(), 0);
+        let hook = operator_thread(&rig, options_for(&rig, &ssh));
+        let dir = rig.exchange_dir();
+        let ran = host_run(&rig, hook);
+        assert!(ran.result.is_ok());
+        let mut forged = finished().unwrap();
+        forged.node_did = NostrSecretKey::from_hex(&"0c".repeat(32)).unwrap().public();
+        std::fs::write(dir.join("result.json"), forged.to_bytes()).unwrap();
+        // A second run of the exchange reads the forged file and refuses it.
+        let (outcome, _) = (Outcome::default(), ());
+        let mut options = options_for(&rig, &ssh);
+        options.result_wait = Duration::from_secs(5);
+        options.expect_config_sha256 = Some(shown_hash(&challenge_in(&rig)));
+        // The challenge is the claimed one; it still checks, and the result does not.
+        *outcome.borrow_mut() = Some(session_for(&rig).connect_exchange(&options));
+        let text = refused(&outcome);
+        assert!(text.contains("names node"), "{text}");
+    }
 }
