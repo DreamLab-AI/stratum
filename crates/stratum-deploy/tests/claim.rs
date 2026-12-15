@@ -1456,6 +1456,18 @@ mod claim_tests {
     }
 
     #[test]
+    fn f1_check_node_refuses_an_owner_that_changes_between_the_did_read_and_the_second_look() {
+        let rig = rig();
+        rig.host.with(|w| w.node_started = true);
+        // The first look finds only the node account; another user's socket
+        // appears while `/readyz` is answered, and the second look sees it.
+        rig.node.squat_during_readyz.set(true);
+        let err = check_with(&rig, "stratum-node", rig.node.did()).expect_err("a late squatter");
+        assert_eq!(err.exit_code(), 2, "a refusal: {}", err.message());
+        assert!(err.message().contains("1001"), "{}", err.message());
+    }
+
+    #[test]
     fn gd46_with_no_origin_there_is_no_warning_and_no_restart() {
         let mut rig = rig();
         rig.copts.canonical_origin = None;

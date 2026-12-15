@@ -328,6 +328,31 @@ fn tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets()
         String::from_utf8_lossy(&resp.body)
     );
 
+    // A signature over the path alone does not cover a query added afterwards,
+    // on this route and on another signed admin route -> 401.
+    for (signed, sent) in [
+        ("/api/v1/audit/records", "/api/v1/audit/records?limit=5"),
+        ("/api/v1/audit/checkpoint", "/api/v1/audit/checkpoint?x=1"),
+    ] {
+        let mut path_only = server.signed_get(&admin(), signed);
+        path_only.path = sent.to_owned();
+        let resp = server.send(&path_only);
+        assert_eq!(
+            resp.status,
+            401,
+            "path-only signature for {sent}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+    // Signing the whole URL, query included, is accepted.
+    let whole = server.send(&server.signed_get(&admin(), "/api/v1/audit/records?limit=5"));
+    assert_eq!(
+        whole.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&whole.body)
+    );
+
     // No record carries the bootstrap token or raw secret fields. The test
     // plants values outside the allowlist in a record's detail, under keys such
     // as `secret`, `token`, `reason` and `outcome`, and shows that none of them

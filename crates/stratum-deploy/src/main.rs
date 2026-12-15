@@ -260,19 +260,29 @@ struct CheckCli {
     expect_node: String,
 }
 
+/// The status of `check-node` when its own arguments are refused (a usage error,
+/// a secret-shaped argument, a DID that does not parse). Not 2: a host that has
+/// no `check-node` at all answers 2 (clap's unknown subcommand), and the client
+/// must tell the two apart. A client that does not know 12 still fails closed.
+const CHECK_BAD_ARGUMENTS: u8 = 12;
+
 fn check_node_main(args: &[String]) -> ExitCode {
     if any_secret_shaped(args) {
         let _written = writeln!(
             std::io::stderr(),
             "stratum-deploy check-node: an argument looks like a secret key, so no argument is repeated here. Give only a public DID"
         );
-        return ExitCode::from(2);
+        return ExitCode::from(CHECK_BAD_ARGUMENTS);
     }
     let cli = match CheckCli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(err) => {
             let _written = err.print();
-            return ExitCode::from(if err.use_stderr() { 2 } else { 0 });
+            return ExitCode::from(if err.use_stderr() {
+                CHECK_BAD_ARGUMENTS
+            } else {
+                0
+            });
         }
     };
     let Ok(expect) = cli.expect_node.parse() else {
@@ -280,7 +290,7 @@ fn check_node_main(args: &[String]) -> ExitCode {
             std::io::stderr(),
             "--expect-node is not a did:nostr identity"
         );
-        return ExitCode::from(2);
+        return ExitCode::from(CHECK_BAD_ARGUMENTS);
     };
     let node = HttpNode::new(cli.admin_port);
     match stratum_deploy::check::check_node(&HostFacts, &node, &cli.account, cli.admin_port, expect)

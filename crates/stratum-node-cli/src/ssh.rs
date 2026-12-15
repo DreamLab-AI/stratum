@@ -115,6 +115,9 @@ impl Remote {
 const CHECK_REFUSED: i32 = 10;
 /// The remote exit status of the host's check when it could not be made.
 const CHECK_FAILED: i32 = 11;
+/// The remote exit status of the host's check when it refused its own
+/// arguments: a `stratum-deploy` that has the command but not this client's form of it.
+const CHECK_BAD_ARGUMENTS: i32 = 12;
 
 /// The one remote word that runs the host's check. `stratum-deploy` may be on
 /// the login's `PATH` or in one of the places an administrator installs it.
@@ -131,10 +134,18 @@ fn host_check_script(port: u16, account: &str, expect: DidNostr) -> String {
 
 /// The remedy for a host that has no `check-node`.
 pub(crate) fn old_host(destination: &str) -> CliError {
+    old_host_with(destination, None)
+}
+
+/// The same remedy, naming the exit status the host's command ended with.
+fn old_host_with(destination: &str, code: Option<i32>) -> CliError {
+    let status = code.map_or_else(String::new, |code| {
+        format!(" (it ended with status {code})")
+    });
     CliError::Refused(format!(
         "the host {destination} cannot check who owns the node's port for this run: its \
          stratum-deploy has no `{NODE_CHECK_COMMAND}` command, or is not installed where this \
-         login can run it. To fix this, upgrade stratum-deploy on the host (to the release that \
+         login can run it{status}. To fix this, upgrade stratum-deploy on the host (to the release that \
          matches this stratum), run the host flow again, then run stratum connect again. Nothing signed was sent"
     ))
 }
@@ -171,7 +182,13 @@ fn interpret_check(
              Nothing signed was sent. Run the host flow again, then stratum connect again"
                 .to_owned(),
         )),
-        _ => Err(old_host(destination)),
+        CHECK_BAD_ARGUMENTS => Err(CliError::Refused(format!(
+            "the host {destination} has a `{NODE_CHECK_COMMAND}` command that refused the \
+             arguments this client gave it (its message is shown above), so its stratum-deploy is \
+             of another version than this stratum. Upgrade the older of the two to match the \
+             other. Nothing signed was sent"
+        ))),
+        other => Err(old_host_with(destination, Some(other))),
     }
 }
 
@@ -189,15 +206,7 @@ fn run_local(script: &str) -> Result<(i32, Vec<u8>), CliError> {
 
 /// A node daemon account name as the host flow records it: a plain account name.
 pub(crate) fn check_account(account: &str) -> Result<(), CliError> {
-    let mut chars = account.chars();
-    let ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && account.len() <= 32
-        && account
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
-    if ok {
+    if stratum_node_config::exchange::is_plain_account_name(account) {
         Ok(())
     } else {
         Err(CliError::Refused(

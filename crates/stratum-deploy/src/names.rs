@@ -14,13 +14,12 @@ pub fn valid_instance(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// `^[a-z_][a-z0-9_-]{0,31}$`, the account name `stratum-host.sh` accepts.
+/// `^[a-z_][a-z0-9_-]{0,31}$`, the account name `stratum-host.sh` accepts. The
+/// operator's machine applies the same rule through
+/// [`stratum_node_config::exchange::is_plain_account_name`].
 #[must_use]
 pub fn valid_account(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
-        && name.len() <= 32
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    stratum_node_config::exchange::is_plain_account_name(name)
 }
 
 /// An absolute path of safe characters with no `.` or `..` component and no

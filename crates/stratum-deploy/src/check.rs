@@ -9,7 +9,7 @@
 //! are readable by any user, and the account is looked up in `/etc/passwd`.
 //!
 //! The order is owner, then DID, then owner again, so that a socket that
-//! appears while `/readyz` is being read is seen. The milliseconds between the
+//! appears while `/readyz` is being read is seen. The time between the
 //! last of these checks and the operator's next request remain; the signed
 //! request is good for 60 seconds, and no secret travels in it.
 

@@ -88,6 +88,17 @@ pub fn node_check_reply(node: DidNostr, uid: u32) -> String {
     format!("stratum-check-node {EXCHANGE_VERSION} {node} {uid}\n")
 }
 
+/// Whether `name` is a plain account name, `^[a-z_][a-z0-9_-]{0,31}$`: the one
+/// alphabet the host flow records in [`SettledFile`] and the operator's machine
+/// accepts, so that a name one side writes is never refused by the other.
+#[must_use]
+pub fn is_plain_account_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && name.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
 /// Parses [`node_check_reply`] strictly: exactly that line, of this version,
 /// with nothing before or after it. `None` for anything else.
 #[must_use]

@@ -67,11 +67,16 @@ fn text(bytes: &[u8]) -> String {
 
 #[test]
 fn f1_check_node_is_dispatched_before_the_root_guard_and_the_instance_option() {
-    // No `--instance`, no root: it still runs, and a missing option is the
-    // parser's usage error (2), which a client reads as "an older host".
+    // No `--instance`, no root: the subcommand still runs, and its own missing
+    // option is the parser's usage error. An unknown subcommand would also exit
+    // 2 (and a host without the command does), so the status must be 12 and the
+    // message must name the subcommand's option, not the subcommand.
     let out = check_node(&[]);
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
     assert_eq!(text(&out.stdout), "");
+    let err = text(&out.stderr);
+    assert!(err.contains("--admin-port"), "{err}");
+    assert!(!err.contains("unrecognized subcommand"), "{err}");
 }
 
 #[test]
@@ -131,7 +136,7 @@ fn f1_check_node_never_echoes_a_secret_shaped_argument() {
         "--expect-node",
         secret,
     ]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(12));
     let all = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
