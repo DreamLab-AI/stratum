@@ -321,7 +321,7 @@ After the identity and any requested host checks pass, a short splash shows STRA
 
 ### What has not been run on a host (alpha.28)
 
-The [alpha.28 run](../docs/evidence/step-5/alpha28-host-run.md) covered two store migrations, one unchanged running worker, audit reads and the operator TUI over SSH without `--exchange`. The [workspace image trial](../docs/evidence/step-5/harness-and-fast-exit.md) used a separate source revision.
+The [alpha.28 run](../docs/evidence/step-5/alpha28-host-run.md) covered two store migrations, one unchanged running worker, audit reads and the operator TUI over SSH without `--exchange`. The [workspace image trial](../docs/evidence/step-5/harness-and-fast-exit.md) used a separate source revision and the alpha.27 deployment lock. The tagged alpha.28 harness image has yet to be built in a host trial. The two-node run did not reinstall the relay, run `stratum-host.sh check` or test a federated exchange.
 
 Still untested on a host are a migrated active calendar reaching its next occurrence, the clock hold and reset paths, an ensure that recreates a mismatched worker or keeps one with unreadable limits, a client displaying the runner’s end reason, `stratum connect`, `stratum-deploy check-node`, the TUI with `--exchange` and the new egress proxy unit. The base layout without federation, pods-only profile, `stratum-host.sh node-daemon`, rollback and an arm64 deployment also remain open. See the [earlier gaps](#what-has-been-run-on-a-host-alpha27-and-what-has-not).
 

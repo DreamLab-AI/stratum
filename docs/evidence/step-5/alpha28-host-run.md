@@ -4,13 +4,13 @@ On 15 December 2026 UTC, two of the four nodes in the [alpha.27 run](alpha27-hos
 
 ## Scope and recovery
 
-Both hosts built the node, gate, signer, pod proxy, pod server and runner images from a checksum-checked archive of tag `v0.1.0-alpha.28` (commit `b1f4a898`). The runner image was loaded into each separate tenant daemon. The local Compose override on the first node was copied into its new release directory. The checks below cover the node projects and runners. They do not establish that separate host services match this release.
+Both hosts built the node, gate, signer, pod proxy, pod server and runner images from a checksum-checked archive of tag `v0.1.0-alpha.28` (commit `b1f4a898`). The runner image was loaded into each separate tenant daemon. The local Compose override on the first node was copied into its new release directory. Only the node projects and runners were upgraded. Separate host services were left in place. The relay was not reinstalled, and neither `stratum-host.sh check` nor a federated message exchange was run. The peer counts below measure stored trust only.
 
 Before changing either node, the operator client checked the node identity and requested a backup. The signed manifest verified and the backup list went from one entry to two on each node, with no invalid signatures. Each runner was recreated first. With the old controller and signer stopped, the operator also copied the state and keys volumes into a restricted backup directory before starting the new project on the existing volumes.
 
 **The migration is one way.** Recovery requires restoring the pre-upgrade backup. No rollback or restore was attempted in this run.
 
-Two other nodes stayed on alpha.27. One refused a backup because no recipient was configured. Its upgrade stopped before any service change. The fourth host was offline.
+Two nodes were not upgraded. One shared a host with the first upgraded node and refused a backup because no recipient was configured. It stayed on alpha.27. The fourth node’s host was offline. That node was last seen on alpha.27 with two armed calendar installations, so neither was part of this migration.
 
 ## Store and runtime checks
 
