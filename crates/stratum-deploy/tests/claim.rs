@@ -13,7 +13,7 @@ mod claim_tests {
     use std::os::unix::fs::{symlink, MetadataExt};
     use std::rc::Rc;
 
-    use common::claim_rig::{all_files, contains, rig, ClaimCall, Rig, TOKEN};
+    use common::claim_rig::{all_files, contains, pq_recipient, rig, ClaimCall, Rig, TOKEN};
     use stratum_deploy::claim::{verify_signed_claim, Refusal, SAVED_REQUEST};
     use stratum_deploy::exec::Command;
     use stratum_deploy::facts::Facts;
@@ -228,7 +228,17 @@ mod claim_tests {
         assert_eq!(err.exit_code(), 2);
         assert!(
             err.message()
-                .contains("claimed by someone else and is not the operator's"),
+                .contains("records no claim made by this deployment"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            !err.message().contains("someone else"),
+            "the flow cannot know who administers the node: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("with your own key"),
             "{}",
             err.message()
         );
@@ -266,7 +276,8 @@ mod claim_tests {
         let err = ran.result.unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(
-            err.message().contains("claimed by someone else"),
+            err.message()
+                .contains("records no claim made by this deployment"),
             "{}",
             err.message()
         );
@@ -288,7 +299,7 @@ mod claim_tests {
             .result
             .unwrap_err()
             .message()
-            .contains("claimed by someone else"));
+            .contains("records no claim made by this deployment"));
         assert!(
             rig.record().input("node_did").is_none(),
             "an identity seen only after a claim is no pin"
@@ -346,6 +357,21 @@ mod claim_tests {
             format!("{:?}", rig.copts),
             format!("{:?}", rig.inst),
             format!("{:?}", rig.record()),
+            // The two types that do hold it in memory.
+            format!(
+                "{:?}",
+                stratum_deploy::node::Token::from_bytes(zeroize::Zeroizing::new(
+                    TOKEN.as_bytes().to_vec()
+                ))
+                .unwrap()
+            ),
+            format!(
+                "{:?}",
+                stratum_deploy::exec::SecretOutcome {
+                    code: 0,
+                    stdout: zeroize::Zeroizing::new(TOKEN.as_bytes().to_vec()),
+                }
+            ),
         ] {
             assert!(!debug.contains(TOKEN), "{what}: a Debug text");
         }
@@ -1072,7 +1098,9 @@ mod claim_tests {
         assert!(again.result.is_ok());
         assert_eq!(sets(&rig), 1, "already present: nothing is set again");
         assert!(
-            again.out.contains("already present, nothing changed"),
+            again
+                .out
+                .contains("exactly the backup recipient: nothing changed"),
             "{}",
             again.out
         );
@@ -1127,20 +1155,102 @@ mod claim_tests {
         );
     }
 
+    fn sets(rig: &Rig) -> usize {
+        commands(rig)
+            .iter()
+            .filter(|c| c.contains("recipients --keys /keys set"))
+            .count()
+    }
+
     #[test]
-    fn gd45_a_signer_that_holds_another_recipient_is_shown_as_not_matching_and_set() {
+    fn gd45_a_different_list_is_shown_and_left_alone_unless_the_flag_is_given() {
         let rig = rig();
-        rig.host
-            .with(|w| w.signer_recipients = vec!["age1pq1other".into()]);
-        let ran = ran_ok(&rig);
+        let other = pq_recipient();
+        rig.host.with(|w| w.signer_recipients = vec![other.clone()]);
+        let ran = rig.run();
+        let err = ran.result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{}", err.message());
         assert!(
-            ran.out.contains("is now the backup recipient: set"),
+            err.message().contains("--replace-signer-recipients"),
+            "{}",
+            err.message()
+        );
+        // Both lists are on the screen: what is there, and what would replace it.
+        assert!(ran.out.contains("It holds:"), "{}", ran.out);
+        assert!(ran.out.contains(&other), "{}", ran.out);
+        assert!(
+            ran.out.contains("would replace that list with:"),
             "{}",
             ran.out
         );
+        assert!(ran.out.contains(&rig.recipient), "{}", ran.out);
+        assert_eq!(sets(&rig), 0, "nothing was set");
+        assert_eq!(rig.host.0.borrow().signer_recipients, vec![other]);
+        assert_eq!(
+            rig.store().load().unwrap().stage("signer_recipients"),
+            Some(stratum_deploy::state::Status::Failed),
+            "the stage did not complete"
+        );
+    }
+
+    #[test]
+    fn gd45_the_flag_replaces_a_different_list_and_both_lists_were_shown_first() {
+        let mut rig = rig();
+        rig.copts.replace_signer_recipients = true;
+        let other = pq_recipient();
+        rig.host.with(|w| w.signer_recipients = vec![other.clone()]);
+        let ran = ran_ok(&rig);
+        assert!(ran.out.contains(&other), "{}", ran.out);
+        assert!(
+            ran.out.contains("--replace-signer-recipients was given"),
+            "{}",
+            ran.out
+        );
+        assert_eq!(sets(&rig), 1);
         assert_eq!(
             rig.host.0.borrow().signer_recipients,
             vec![rig.recipient.clone()]
+        );
+    }
+
+    #[test]
+    fn gd45_a_list_that_holds_the_recipient_and_another_is_not_a_match() {
+        // "Set to" is equality: a list with an extra recipient is a different list.
+        let rig = rig();
+        let other = pq_recipient();
+        rig.host
+            .with(|w| w.signer_recipients = vec![rig.recipient.clone(), other.clone()]);
+        let ran = rig.run();
+        assert_eq!(ran.result.unwrap_err().exit_code(), 2);
+        assert_eq!(sets(&rig), 0);
+        assert!(ran.out.contains(&other), "{}", ran.out);
+    }
+
+    #[test]
+    fn gd45_a_list_the_flow_cannot_read_is_never_set_over() {
+        let mut rig = rig();
+        rig.copts.replace_signer_recipients = true;
+        rig.host
+            .with(|w| w.signer_recipients = vec!["Pulling image signer ...".into()]);
+        let ran = rig.run();
+        assert_eq!(ran.result.unwrap_err().exit_code(), 1);
+        assert_eq!(sets(&rig), 0);
+    }
+
+    #[test]
+    fn gd45_the_plan_shows_the_set_command_and_what_stops_it() {
+        let mut rig = rig();
+        let ran = rig.dry();
+        assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.out);
+        assert!(
+            ran.out.contains("recipients --keys /keys set "),
+            "the plan names the command that replaces the list: {}",
+            ran.out
+        );
+        assert!(
+            ran.out.contains("--replace-signer-recipients"),
+            "{}",
+            ran.out
         );
     }
 
@@ -1457,17 +1567,495 @@ mod claim_tests {
     }
 
     #[test]
-    fn gd43c_a_server_error_keeps_the_saved_request_because_it_says_nothing_about_the_claim() {
+    fn gd43c_a_server_error_keeps_the_saved_request_and_the_next_run_resends_exactly_it() {
         let rig = rig();
         rig.node.server_error_once.set(true);
         let err = rig.run().result.unwrap_err();
         assert!(err.message().contains("HTTP 500"), "{}", err.message());
+        let kept = std::fs::read(rig.state_dir().join(SAVED_REQUEST)).unwrap();
+        // The next run resends those bytes, without the token. The node never
+        // stored that claim (it failed before looking at it), so it refuses a
+        // resend that has no token, and the flow says what that means.
+        let again = rig.run();
+        let err = again.result.unwrap_err();
+        assert!(
+            err.message().contains("never stored this claim"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(
+            *rig.node.claim_calls.borrow(),
+            vec![
+                ClaimCall { had_token: true },
+                ClaimCall { had_token: false }
+            ],
+            "the resend carried no token"
+        );
+        assert!(
+            again.out.contains("resending the saved claim request"),
+            "{}",
+            again.out
+        );
+        assert_ne!(kept.len(), 0);
+        assert!(
+            !rig.state_dir().join(SAVED_REQUEST).exists(),
+            "a refusal is an answer: the saved request is removed"
+        );
+        // A third run asks for a fresh challenge and claims.
+        let third = rig.run();
+        assert!(third.result.is_ok(), "{:?}\n{}", third.result, third.out);
+        assert_eq!(rig.node.administrator(), Some(rig.operator.did()));
+    }
+
+    #[test]
+    fn gd43_a_half_written_value_is_removed_and_one_written_by_rename_is_used() {
+        // Why the operator's side writes to a temporary name and renames: the
+        // host takes a value it cannot parse out of the directory, so a value
+        // written in place can be unlinked half written.
+        let rig = rig();
+        let operator = Rc::clone(&rig.operator);
+        let step = std::cell::Cell::new(0_u32);
+        let person = rig.person(move || {
+            let Some(good) = operator.sign() else { return };
+            match step.get() {
+                0 => operator.write(&good[..good.len() / 2]),
+                1 => operator.write_by_rename(&good),
+                _ => {}
+            }
+            step.set(step.get() + 1);
+        });
+        let ran = rig.run_with(person);
+        assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.out);
+        assert!(ran.out.contains("refused, and not sent"), "{}", ran.out);
+        assert_eq!(rig.node.administrator(), Some(rig.operator.did()));
+        let names: Vec<_> = std::fs::read_dir(rig.exchange_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains("partial")),
+            "no temporary file is left: {names:?}"
+        );
+    }
+
+    // ------------------------------------------- the review of PR 143 (B1, B2, S1 to S5)
+
+    fn squatter_appears(rig: &Rig, owners: Vec<u32>) {
+        rig.host.with(|w| w.listener_override = Some(owners));
+    }
+
+    fn cp_ran(rig: &Rig) -> usize {
+        commands(rig)
+            .iter()
+            .filter(|c| c.contains(" node cp "))
+            .count()
+    }
+
+    #[test]
+    fn gd41_a_port_that_the_node_account_does_not_alone_hold_gets_nothing_at_all() {
+        // Another user, two owners (one of them the node), root's proxy, and no
+        // listener at all.
+        for owners in [vec![1001], vec![900, 1001], vec![0], vec![]] {
+            let rig = rig();
+            squatter_appears(&rig, owners.clone());
+            let ran = rig.run();
+            let err = ran.result.unwrap_err();
+            let exit = if owners.is_empty() { 1 } else { 2 };
+            assert_eq!(err.exit_code(), exit, "{owners:?}: {}", err.message());
+            assert_eq!(rig.node.challenge_requests.get(), 0, "{owners:?}");
+            assert!(rig.node.claim_calls.borrow().is_empty(), "{owners:?}");
+            assert_eq!(cp_ran(&rig), 0, "the token was not read: {owners:?}");
+            assert!(
+                rig.record().input("node_did").is_none(),
+                "an identity is pinned only from the node's own socket: {owners:?}"
+            );
+            assert!(!rig.exchange_dir().exists(), "{owners:?}");
+        }
+    }
+
+    #[test]
+    fn gd41_a_squatter_who_appears_after_the_challenge_is_found_before_the_token_is_read() {
+        let rig = rig();
+        let _ = until_challenge(&rig);
+        squatter_appears(&rig, vec![1001]);
+        let ran = rig.run();
+        let err = ran.result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{}", err.message());
+        assert!(
+            err.message().contains("user ID [1001]"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(cp_ran(&rig), 0, "the token was not read");
+        assert!(rig.node.claim_calls.borrow().is_empty());
+        assert!(rig.store().read_aux(SAVED_REQUEST).unwrap().is_none());
+    }
+
+    #[test]
+    fn gd41_a_squatter_who_appears_while_the_token_is_being_read_gets_no_token() {
+        let rig = rig();
+        let host = rig.host.clone();
+        rig.host.with(|w| {
+            w.secret_hook =
+                stratum_deploy::testing::Hook(Some(Rc::new(std::cell::RefCell::new(move || {
+                    host.with(|w| w.listener_override = Some(vec![1001]));
+                }))));
+        });
+        let ran = rig.run();
+        let err = ran.result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{}", err.message());
+        assert_eq!(cp_ran(&rig), 1, "the token was read once");
+        assert!(
+            rig.node.claim_calls.borrow().is_empty(),
+            "and sent to no one"
+        );
+        assert!(rig.store().read_aux(SAVED_REQUEST).unwrap().is_none());
+        assert_no_token(&rig, &ran.out, "squatter at the send");
+    }
+
+    #[test]
+    fn gd41_the_resend_after_a_lost_answer_also_checks_who_answers() {
+        let rig = rig();
+        rig.node.drop_answer_after_commit.set(true);
+        assert!(rig.run().result.is_err());
+        squatter_appears(&rig, vec![1001]);
+        let again = rig.run();
+        assert_eq!(again.result.unwrap_err().exit_code(), 2);
+        assert_eq!(rig.node.claim_calls.borrow().len(), 1, "nothing was resent");
         assert!(rig.state_dir().join(SAVED_REQUEST).exists());
     }
 
     #[test]
-    fn gd43_the_operators_side_is_told_to_write_by_renaming() {
-        // The next slice depends on this: the host removes a value it cannot parse.
-        assert!(stratum_node_config::exchange::AUTHORIZATION_WRITE_RULE.contains("rename"));
+    fn gd41_an_account_that_is_root_or_unknown_cannot_vouch_for_the_port() {
+        let rig = rig();
+        rig.host
+            .with(|w| w.accounts.get_mut("stratum-node").unwrap().uid = 0);
+        let err = rig.run().result.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.message().contains("not an unprivileged account"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(rig.node.challenge_requests.get(), 0);
+    }
+
+    #[test]
+    fn gd43b_the_retry_after_the_wait_checks_the_port_again_before_asking() {
+        let rig = rig();
+        rig.node.cap.set(1);
+        rig.node.challenge(&other_key().public(), 0, &[]).unwrap();
+        let host = rig.host.clone();
+        rig.host.with(|w| {
+            w.sleep_hook =
+                stratum_deploy::testing::Hook(Some(Rc::new(std::cell::RefCell::new(move || {
+                    host.with(|w| w.listener_override = Some(vec![1001]));
+                }))));
+        });
+        let err = rig.run().result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{}", err.message());
+        assert_eq!(
+            rig.node.challenge_requests.get(),
+            2,
+            "the pre-fill and the refused attempt: the retry was not sent"
+        );
+    }
+
+    #[test]
+    fn gd43b_a_node_claimed_during_the_wait_is_reported_as_claimed_not_as_a_conflict() {
+        let rig = rig();
+        rig.node.cap.set(1);
+        rig.node.challenge(&other_key().public(), 0, &[]).unwrap();
+        let node = Rc::clone(&rig.node);
+        let host = rig.host.clone();
+        let start = rig.host.now_unix();
+        let done = std::cell::Cell::new(false);
+        rig.host.with(|w| {
+            w.sleep_hook =
+                stratum_deploy::testing::Hook(Some(Rc::new(std::cell::RefCell::new(move || {
+                    if host.now_unix() >= start + 305 && !done.replace(true) {
+                        node.claim_as_other(&other_key());
+                    }
+                }))));
+        });
+        let err = rig.run().result.unwrap_err();
+        assert!(
+            err.message()
+                .contains("records no claim made by this deployment"),
+            "{}",
+            err.message()
+        );
+        assert!(!err.message().contains("HTTP 409"), "{}", err.message());
+    }
+
+    #[test]
+    fn gd40a_a_recorded_identity_is_never_overwritten_by_a_node_that_comes_up_with_another() {
+        let rig = rig();
+        let mut rec = rig.record();
+        rec.set_input("node_did", &other_key().public().to_string());
+        rig.store().save(&rec).unwrap();
+        // The node is down at the check, so the stage runs `node up -d`.
+        let err = rig.run().result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{}", err.message());
+        assert!(err.message().contains("another node"), "{}", err.message());
+        assert_eq!(
+            rig.record().input("node_did"),
+            Some(other_key().public().to_string().as_str()),
+            "the pin is what it was"
+        );
+        assert_eq!(rig.node.challenge_requests.get(), 0);
+    }
+
+    #[test]
+    fn gd40a_a_node_that_was_down_at_the_check_keeps_its_pin_and_the_claim_goes_on() {
+        let rig = rig();
+        let _ = until_challenge(&rig);
+        let pinned = rig.record().input("node_did").unwrap().to_owned();
+        assert_eq!(pinned, rig.node.did().to_string());
+        // A reboot: the node is down when the flow looks again.
+        rig.host.with(|w| w.node_started = false);
+        let ran = rig.run();
+        assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.out);
+        assert_eq!(rig.record().input("node_did"), Some(pinned.as_str()));
+        assert_eq!(rig.node.administrator(), Some(rig.operator.did()));
+    }
+
+    #[test]
+    fn gd40a_after_the_operators_own_claim_a_down_node_is_never_called_claimed_by_someone_else() {
+        let rig = rig();
+        ran_ok(&rig);
+        // A reboot after the claim: the node is down at the check, and comes up
+        // claimed. Its pod server reads the origin at start.
+        rig.host.with(|w| w.node_started = false);
+        let ran = rig.run();
+        assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.out);
+        assert!(!ran.out.contains("someone else"), "{}", ran.out);
+        assert!(!ran.out.contains("down --volumes"), "{}", ran.out);
+        assert!(
+            !commands(&rig).iter().any(|c| c.contains(" down")),
+            "nothing destructive was run"
+        );
+        assert_eq!(
+            rig.record().input("claimed_by"),
+            Some(rig.operator.did().to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn gd40a_a_claimed_node_with_our_pin_and_no_claim_of_ours_is_not_adopted_when_it_was_down() {
+        let rig = rig();
+        let _ = until_challenge(&rig);
+        // The node is down; while it is, someone else claims it.
+        rig.host.with(|w| w.node_started = false);
+        rig.node.claim_as_other(&other_key());
+        let err = rig.run().result.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.message()
+                .contains("records no claim made by this deployment"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("with your own key"),
+            "the node's own administrator is not assumed: {}",
+            err.message()
+        );
+        assert!(rig.record().input("claimed_by").is_none());
+        assert!(rig.node.claim_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn gd40a_a_node_that_forgot_our_claim_is_left_alone_with_no_advice_to_delete_anything() {
+        let rig = rig();
+        ran_ok(&rig);
+        // Down at the check, and back with an empty state under the same identity.
+        rig.host.with(|w| w.node_started = false);
+        let fresh = stratum_store::Store::open(rig.tmp.path().join("fresh.db")).unwrap();
+        *rig.node.store.borrow_mut() = fresh;
+        let err = rig.run().result.unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{}", err.message());
+        assert!(
+            err.message().contains("recorded the claim of this node"),
+            "{}",
+            err.message()
+        );
+        assert!(!err.message().contains("volumes"), "{}", err.message());
+        assert!(rig.record().input("claimed_by").is_some());
+    }
+
+    #[test]
+    fn gd43_at_a_terminal_the_flow_looks_for_the_file_without_a_key_being_pressed() {
+        /// A terminal where nobody types: the wait for the file must be a timed
+        /// read, and the operator's machine writes the file meanwhile.
+        struct Patient {
+            inner: common::claim_rig::Person,
+            operator: Rc<common::claim_rig::Operator>,
+            waited: Rc<std::cell::Cell<u64>>,
+        }
+        impl stratum_deploy::ui::Prompter for Patient {
+            fn is_terminal(&self) -> bool {
+                true
+            }
+            fn read_line(&mut self, question: &str) -> std::io::Result<Option<String>> {
+                if question.contains("press Enter") {
+                    return Err(std::io::Error::other(
+                        "the wait for the signature blocked on a read",
+                    ));
+                }
+                self.inner.read_line(question)
+            }
+            fn read_line_within(
+                &mut self,
+                question: &str,
+                secs: u64,
+            ) -> std::io::Result<stratum_deploy::ui::Read> {
+                if question.contains("press Enter") {
+                    self.waited.set(self.waited.get().max(secs));
+                    self.operator.act();
+                    return Ok(stratum_deploy::ui::Read::TimedOut);
+                }
+                self.inner.read_line_within(question, secs)
+            }
+        }
+        let rig = rig();
+        let waited = Rc::new(std::cell::Cell::new(0));
+        let patient = Patient {
+            inner: rig.person(|| ()),
+            operator: Rc::clone(&rig.operator),
+            waited: Rc::clone(&waited),
+        };
+        let ran = rig.run_with(patient);
+        assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.out);
+        assert!(
+            (1..=10).contains(&waited.get()),
+            "the file is looked at every few seconds, not once a keypress: {}",
+            waited.get()
+        );
+    }
+
+    // The bootstrap token's archive: only the one shape is accepted.
+
+    fn token_entry(
+        name: &str,
+        kind: tar::EntryType,
+        size: u64,
+        data: &[u8],
+        link: Option<&str>,
+    ) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(size);
+        header.set_mode(0o600);
+        if let Some(link) = link {
+            header.set_link_name(link).unwrap();
+        }
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append_data(&mut header, name, data).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn valid_token_line() -> Vec<u8> {
+        format!("{TOKEN}\n").into_bytes()
+    }
+
+    fn archive_of(entries: &[Vec<u8>]) -> Vec<u8> {
+        // Each entry above is a complete archive with its end blocks: drop the
+        // 1024-byte end marker of all but the last.
+        let mut all = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let keep = if i + 1 == entries.len() {
+                entry.len()
+            } else {
+                entry.len() - 1024
+            };
+            all.extend_from_slice(&entry[..keep]);
+        }
+        all
+    }
+
+    #[test]
+    fn gd41_the_archive_of_the_token_is_accepted_in_one_shape_only() {
+        let line = valid_token_line();
+        let size = u64::try_from(line.len()).unwrap();
+        let regular = |name: &str| token_entry(name, tar::EntryType::Regular, size, &line, None);
+        // The control: exactly the shape `docker cp` makes.
+        let control = rig();
+        control
+            .host
+            .with(|w| w.token_archive = Some(regular("bootstrap-token")));
+        assert!(control.run().result.is_ok(), "the control case is accepted");
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "a hard link of the right size",
+                token_entry(
+                    "bootstrap-token",
+                    tar::EntryType::Link,
+                    size,
+                    &line,
+                    Some("/etc/passwd"),
+                ),
+            ),
+            (
+                "a symbolic link of the right size",
+                token_entry(
+                    "bootstrap-token",
+                    tar::EntryType::Symlink,
+                    size,
+                    &line,
+                    Some("/etc/shadow"),
+                ),
+            ),
+            (
+                "a directory of the right size",
+                token_entry(
+                    "bootstrap-token",
+                    tar::EntryType::Directory,
+                    size,
+                    &line,
+                    None,
+                ),
+            ),
+            ("another name", regular("other-file")),
+            ("a directory in the name", regular("x/bootstrap-token")),
+            (
+                "a long name that ends in the right one",
+                regular(&format!("{}/bootstrap-token", "d".repeat(150))),
+            ),
+            (
+                "a second entry",
+                archive_of(&[regular("bootstrap-token"), regular("second")]),
+            ),
+            (
+                "a much larger file",
+                token_entry(
+                    "bootstrap-token",
+                    tar::EntryType::Regular,
+                    4096,
+                    &vec![b'a'; 4096],
+                    None,
+                ),
+            ),
+            ("an empty archive", vec![0; 1024]),
+        ];
+        for (what, archive) in cases {
+            let rig = rig();
+            rig.host.with(|w| w.token_archive = Some(archive));
+            let ran = rig.run();
+            let err = ran.result.unwrap_err();
+            assert!(
+                err.message()
+                    .contains("not a single small file named bootstrap-token"),
+                "{what}: {}",
+                err.message()
+            );
+            assert!(!err.message().contains(TOKEN), "{what}");
+            assert!(
+                rig.node.claim_calls.borrow().is_empty(),
+                "{what}: nothing was sent"
+            );
+        }
     }
 }

@@ -6,6 +6,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
@@ -197,7 +198,11 @@ pub struct RealExecutor {
     path: String,
     scripts: Vec<String>,
     dry_run: bool,
+    secret_timeout: Duration,
 }
+
+/// How long a command that writes a secret may run before it is killed.
+pub const SECRET_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl RealExecutor {
     /// An executor that looks bare program names up in `path` (colon-separated).
@@ -207,7 +212,15 @@ impl RealExecutor {
             path: path.to_owned(),
             scripts: Vec::new(),
             dry_run: false,
+            secret_timeout: SECRET_TIMEOUT,
         }
+    }
+
+    /// Sets how long [`Executor::run_secret`] waits before it kills the command.
+    #[must_use]
+    pub fn with_secret_timeout(mut self, timeout: Duration) -> Self {
+        self.secret_timeout = timeout;
+        self
     }
 
     /// Lets the executor run the program at exactly the full path a
@@ -302,21 +315,55 @@ impl Executor for RealExecutor {
 
     fn run_secret(&mut self, cmd: &Command) -> io::Result<SecretOutcome> {
         use std::io::Read as _;
+        let deadline = Instant::now() + self.secret_timeout;
         let mut child = self
             .prepare(cmd)?
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        // Sized once, so growing never leaves an unzeroised copy behind.
-        let mut out = Zeroizing::new(Vec::with_capacity(64 * 1024 + 1));
         let mut pipe = child
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("no standard output pipe"))?;
-        // The archive of a 65-byte file is a few KiB; anything larger is not it.
-        let read = (&mut pipe).take(64 * 1024 + 1).read_to_end(&mut out);
-        drop(pipe);
-        let status = child.wait()?;
+        // The read happens on its own thread so that a command that never writes,
+        // or never closes its output, cannot hold the flow (and the state lock it
+        // runs under) for ever. The buffer is sized once, so growing never leaves
+        // an unzeroised copy behind, and it is overwritten when it is dropped
+        // wherever that happens, including after a timeout.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The archive of a 65-byte file is a few KiB; anything larger is not it.
+            let mut out = Zeroizing::new(Vec::with_capacity(64 * 1024 + 1));
+            let read = (&mut pipe).take(64 * 1024 + 1).read_to_end(&mut out);
+            drop(pipe);
+            // A send to a flow that gave up fails and drops the buffer, zeroised.
+            let _ = tx.send((read, out));
+        });
+        let timed_out = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the command did not finish in time",
+            )
+        };
+        let Ok((read, mut out)) =
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(timed_out());
+        };
+        // The output is complete; the process may still be running.
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(timed_out());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         read?;
         if out.len() > 64 * 1024 {
             out.clear();
@@ -381,6 +428,67 @@ mod tests {
             ))
             .unwrap_err();
         assert_ne!(own.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// Writes an executable script into `dir` and returns an executor that
+    /// trusts it, as the runner would trust the one checked script.
+    fn executor_for(dir: &Path, body: &str, timeout: Duration) -> (RealExecutor, Command) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("stratum-instance");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let text = path.to_str().unwrap().to_owned();
+        (
+            // The test's own search path, so `sleep` and `head` are found on any host.
+            RealExecutor::new(&std::env::var("PATH").unwrap())
+                .trusting_script(&CheckedScript::new(text.clone()))
+                .with_secret_timeout(timeout),
+            Command::reading(&text, &["x"]),
+        )
+    }
+
+    #[test]
+    fn a_secret_command_that_never_finishes_is_killed_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut exec, cmd) = executor_for(dir.path(), "sleep 30", Duration::from_millis(300));
+        let started = Instant::now();
+        let err = exec.run_secret(&cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_secret_command_that_closes_its_output_but_keeps_running_is_killed_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut exec, cmd) = executor_for(
+            dir.path(),
+            "echo secret; exec 1>&-; sleep 30",
+            Duration::from_millis(500),
+        );
+        let err = exec.run_secret(&cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_secret_command_returns_its_output_and_code_and_drops_its_error_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut exec, cmd) = executor_for(
+            dir.path(),
+            "printf 'abc'; echo 'to-stderr' >&2; exit 3",
+            SECRET_TIMEOUT,
+        );
+        let out = exec.run_secret(&cmd).unwrap();
+        assert_eq!(out.code, 3);
+        assert_eq!(&out.stdout[..], b"abc");
+        assert!(!format!("{out:?}").contains("abc"));
+    }
+
+    #[test]
+    fn a_secret_command_that_writes_more_than_64_kib_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut exec, cmd) = executor_for(dir.path(), "head -c 70000 /dev/zero", SECRET_TIMEOUT);
+        let err = exec.run_secret(&cmd).unwrap_err();
+        assert!(err.to_string().contains("64 KiB"), "{err}");
     }
 
     #[test]

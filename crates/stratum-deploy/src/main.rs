@@ -115,6 +115,11 @@ struct Cli {
     /// out when there is no public name yet.
     #[arg(long, value_name = "ORIGIN", requires = "claim")]
     canonical_origin: Option<String>,
+    /// Let stage S10 replace a signer recipient list that is not empty and is
+    /// not the backup recipient. Without this the list is shown and left as it
+    /// is; `--yes` does not stand in for it.
+    #[arg(long, requires = "claim")]
+    replace_signer_recipients: bool,
 }
 
 fn artifact(
@@ -251,9 +256,13 @@ fn main() -> ExitCode {
         }
     };
     let assume_yes = cli.yes;
-    let claim = cli
-        .claim
-        .then(|| (cli.node_name.clone(), cli.canonical_origin.clone()));
+    let claim = cli.claim.then(|| {
+        (
+            cli.node_name.clone(),
+            cli.canonical_origin.clone(),
+            cli.replace_signer_recipients,
+        )
+    });
     let facts = HostFacts;
     let mut stdout = std::io::stdout();
     let mut prompter = StdinPrompter;
@@ -274,13 +283,14 @@ fn main() -> ExitCode {
             exec = exec.in_dry_run();
         }
         runner::run(&facts, &mut exec, &mut ui, &store, &opts, &inst)?;
-        let Some((node_name, canonical_origin)) = claim else {
+        let Some((node_name, canonical_origin, replace_signer_recipients)) = claim else {
             return Ok(());
         };
         let (login, uid, gid) = operator_login()?;
         let copts = ClaimOptions {
             node_name,
             canonical_origin,
+            replace_signer_recipients,
             exchange: ExchangeRoot::new(Path::new(exchange::DEFAULT_BASE), 0, uid, gid),
             operator_login: login,
         };

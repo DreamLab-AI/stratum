@@ -420,6 +420,14 @@ impl Operator {
         .unwrap();
     }
 
+    /// Writes as the exchange directory's rule says: to a temporary name in the
+    /// directory, then renamed into place.
+    pub(crate) fn write_by_rename(&self, authorization: &str) {
+        let temporary = self.dir.join(".authorization.partial");
+        std::fs::write(&temporary, format!("{authorization}\n")).unwrap();
+        std::fs::rename(&temporary, self.dir.join(AUTHORIZATION_FILE)).unwrap();
+    }
+
     /// Signs and writes, once per challenge.
     pub(crate) fn act(&self) {
         if self.dir.join(AUTHORIZATION_FILE).exists() || self.challenge().is_none() {
@@ -525,7 +533,7 @@ impl Rig {
         }
     }
 
-    pub(crate) fn run_with(&self, mut person: Person) -> Ran {
+    pub(crate) fn run_with(&self, mut person: impl Prompter) -> Ran {
         let _serial = super::one_flow_at_a_time();
         let mut out = Vec::new();
         let mut exec = self.host.clone();
@@ -621,6 +629,7 @@ pub(crate) fn rig() -> Rig {
     let copts = ClaimOptions {
         node_name: Some("alpha".into()),
         canonical_origin: Some("https://stratum.example".into()),
+        replace_signer_recipients: false,
         exchange: ExchangeRoot::new(&tmp.path().join("run"), me(), me(), gid),
         operator_login: "alice".into(),
     };

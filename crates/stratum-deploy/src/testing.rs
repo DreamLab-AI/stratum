@@ -195,6 +195,17 @@ pub struct World {
     pub token: Option<String>,
     /// The signer's recipients, as `signer-recipients ... show` prints them.
     pub signer_recipients: Vec<String>,
+    /// The owner of the node's published port while the node project runs.
+    pub node_listener_uid: u32,
+    /// When set, `node cp` of the token streams exactly these bytes (a
+    /// malformed archive, to see what the flow refuses).
+    pub token_archive: Option<Vec<u8>>,
+    /// Called once the token has been read, before the flow goes on: a test's
+    /// way to change the host between reading the token and sending it.
+    pub secret_hook: Hook,
+    /// When set, these are the owners of the listeners on the node's port,
+    /// whatever the node project does (a squatter, or two owners).
+    pub listener_override: Option<Vec<u32>>,
     /// Called each time the flow waits (`sleep_secs`), after the clock moved.
     /// A test's stand-in operator acts here.
     pub sleep_hook: Hook,
@@ -341,6 +352,10 @@ impl FakeHost {
             now: 1_000,
             node_started: false,
             node_restarts: 0,
+            node_listener_uid: 900,
+            token_archive: None,
+            secret_hook: Hook::default(),
+            listener_override: None,
             token: None,
             signer_recipients: Vec::new(),
             sleep_hook: Hook::default(),
@@ -475,6 +490,16 @@ impl Facts for FakeHost {
     fn now_unix(&self) -> u64 {
         self.0.borrow().now
     }
+    fn loopback_listener_uids(&self, _port: u16) -> Option<Vec<u32>> {
+        let w = self.0.borrow();
+        Some(w.listener_override.clone().unwrap_or_else(|| {
+            if w.node_started {
+                vec![w.node_listener_uid]
+            } else {
+                Vec::new()
+            }
+        }))
+    }
     fn sleep_secs(&self, secs: u64) {
         let hook = {
             let mut w = self.0.borrow_mut();
@@ -498,6 +523,12 @@ impl Executor for FakeHost {
                 "stratum-instance",
                 [_, "node", "cp", "node:/var/lib/stratum/state/bootstrap-token", "-"],
             ) => {
+                if let Some(archive) = w.token_archive.clone() {
+                    return Ok(SecretOutcome {
+                        code: 0,
+                        stdout: zeroize::Zeroizing::new(archive),
+                    });
+                }
                 let Some(token) = w.token.clone() else {
                     return Ok(SecretOutcome {
                         code: 1,
@@ -515,6 +546,11 @@ impl Executor for FakeHost {
                     .append_data(&mut header, "bootstrap-token", &data[..])
                     .map_err(io::Error::other)?;
                 let bytes = builder.into_inner().map_err(io::Error::other)?;
+                let hook = w.secret_hook.0.clone();
+                drop(w);
+                if let Some(hook) = hook {
+                    (hook.borrow_mut())();
+                }
                 Ok(SecretOutcome {
                     code: 0,
                     stdout: zeroize::Zeroizing::new(bytes),

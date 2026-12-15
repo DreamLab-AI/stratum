@@ -21,10 +21,27 @@
 //!   canonical origin, and waits until `/readyz` shows the pod server
 //!   reachable (GD46).
 //! - **S10 signer recipients** sets the signer's recipient list to the public
-//!   recipient already named in `backup.age_recipients` (GD45).
+//!   recipient already named in `backup.age_recipients` (GD45). A list equal
+//!   to it is left alone, an empty one is set, and a different one is shown
+//!   and left alone unless `--replace-signer-recipients` is given.
 //!
 //! Every stage is resumable and checks before it acts. The token appears in
 //! this module only inside `read_token` and the one [`NodeApi::claim`] call.
+//!
+//! **Who answers on the port.** The node's identity and its state come from
+//! `/readyz`, which any process that holds the port can fake. So before the
+//! flow asks for a challenge, before it reads the token and again just before
+//! it sends the token, a check reads the kernel's table of
+//! listening sockets and requires that every socket that could answer
+//! `127.0.0.1:<port>` belongs to the node daemon account (the node's rootless
+//! daemon publishes the port as that account). Nothing is sent otherwise. The
+//! check cannot close the gap between the check and the connect: a process
+//! that takes the port in those milliseconds, after the node's own socket is
+//! gone, is not seen. A rootful engine, whose published port belongs to root,
+//! is refused. No public identity file of the node exists on its state volume
+//! (its DID is held by the signer), so the DID the host pinned at S6 is
+//! compared with what `/readyz` says, and the socket owner is what ties that
+//! answer to the node.
 
 use std::io::Read as _;
 
@@ -79,6 +96,10 @@ pub struct ClaimOptions {
     pub canonical_origin: Option<String>,
     /// Where the exchange directory is made, and for whom.
     pub exchange: ExchangeRoot,
+    /// Allows stage S10 to replace a signer recipient list that is not empty
+    /// and differs from the backup recipient (`--replace-signer-recipients`).
+    /// `--yes` never does.
+    pub replace_signer_recipients: bool,
     /// The operator's login, for the command printed for their machine.
     pub operator_login: String,
 }
@@ -132,10 +153,10 @@ impl ClaimStage {
     #[must_use]
     pub fn what(self) -> &'static str {
         match self {
-            Self::NodeUp => "Starts the node project and waits until the node answers. It must report `unconfigured` at revision 0; its DID is then written to the state file. Every later check compares the node with that DID, so a node that someone else claimed in between is noticed. From this stage until the claim, whoever can read the bootstrap token (root, and the node daemon account) can claim the node, so the claim follows at once.",
+            Self::NodeUp => "Starts the node project and waits until the node answers. It must report `unconfigured` at revision 0; its DID is then written to the state file. Every later check compares the node with that DID, so a different node, or a node claimed in between, is noticed. From this stage until the claim, whoever can read the bootstrap token (root, and the node daemon account) can claim the node, so the claim follows at once.",
             Self::Claim => "Asks the node for a claim challenge for your public key, with the initial node name, canonical origin and backup recipient. The challenge and the change list go to the exchange directory, a directory this flow creates for your own login. Your machine checks them against its own derivation of the configuration and signs the claim there; your key never comes to this host. This flow then checks the signature with the node's own request verifier, for exactly the request it will send, and submits it with the bootstrap token, which it reads into its own memory and sends only to the node's loopback API. The token is never written to a file, a command line or the screen. The operator seat cannot be moved to another key: a lost key, or a claim made with the wrong key, means a new node.",
             Self::OriginRestart => "The canonical origin is read when the node starts, so the node is restarted after the claim and the flow waits until `/readyz` shows the pod server reachable.",
-            Self::SignerRecipients => "Sets the signer's export recipient list to the same public recipient as `backup.age_recipients`, by the signer's one-off recipients command, as the node account. Without it a backup is refused.",
+            Self::SignerRecipients => "Reads the signer's export recipient list and, when it is empty, sets it to the same public recipient as `backup.age_recipients`, by the signer's one-off recipients command, as the node account. A list that already is exactly that recipient is left alone. A different, non-empty list is shown and left alone: replacing it needs --replace-signer-recipients, which --yes does not imply. Without a list a backup is refused.",
         }
     }
 }
@@ -377,7 +398,21 @@ fn preview_lines(stage: ClaimStage, c: &ClaimEnv<'_, '_>) -> Vec<String> {
         ClaimStage::OriginRestart => {
             vec![wrapper(&c.env, &["node", "restart", "node"], Effect::Changes).display()]
         }
-        ClaimStage::SignerRecipients => vec![signer_command(c, "show", None).display()],
+        ClaimStage::SignerRecipients => {
+            let mut lines = vec![signer_command(c, "show", None).display()];
+            if let Ok(recipient) = recorded_recipient(c) {
+                lines.push(format!(
+                    "{}   (only if the list is empty{})",
+                    signer_command(c, "set", Some(&recipient)).display(),
+                    if c.copts.replace_signer_recipients {
+                        ", or differs: --replace-signer-recipients was given"
+                    } else {
+                        "; a different list is shown and left alone unless --replace-signer-recipients is given"
+                    }
+                ));
+            }
+            lines
+        }
     }
 }
 
@@ -407,11 +442,10 @@ fn check_node_up(c: &mut ClaimEnv<'_, '_>) -> Result<Check, DeployError> {
     };
     match c.node.readyz() {
         Ok(ready) if ready.node_did == recorded => Ok(Check::Done),
-        Ok(ready) => Err(DeployError::refused(format!(
-            "the node at 127.0.0.1:{} reports {}, not {recorded}, the node this flow started. It is another node, or the state volume was replaced. Nothing was changed. If the volume was replaced on purpose, move the state file aside and run the flow again",
-            c.env.inst.node_port, ready.node_did
+        Ok(ready) => Err(another_node(c, recorded, ready.node_did)),
+        Err(err) => Ok(Check::Pending(format!(
+            "the node's identity is recorded, but {err}"
         ))),
-        Err(err) => Ok(Check::Pending(format!("the node's identity is recorded, but {err}"))),
     }
 }
 
@@ -435,6 +469,27 @@ fn execute_node_up(c: &mut ClaimEnv<'_, '_>) -> Result<(), DeployError> {
     // Not `unconfigured` is not the same as claimed: a node whose signer has not
     // answered yet reports `degraded` at revision 0. Wait for one or the other.
     let ready = wait_ready(c, |r| r.status == "unconfigured" || is_claimed(r))?;
+    // What `/readyz` says counts only when the node itself said it.
+    check_listener_owner(c)?;
+    if let Some(recorded) = recorded_node(c.env.rec) {
+        // The pin is made once. A resume compares and never overwrites it.
+        if ready.node_did != recorded {
+            return Err(another_node(c, recorded, ready.node_did));
+        }
+        let ours = c.env.rec.input("claimed_by").is_some() || saved_claim(c.env.store)?.is_some();
+        if is_claimed(&ready) && !ours {
+            return Err(already_claimed(c));
+        }
+        if !is_claimed(&ready) && c.env.rec.input("claimed_by").is_some() {
+            return Err(DeployError::failed(
+                "this flow recorded the claim of this node, but it now reports `unconfigured` at revision 0 with the same identity. The state it keeps may have been replaced. Nothing was changed and nothing was sent; do not delete anything, and check the node's state volume",
+            ));
+        }
+        return c
+            .env
+            .ui
+            .line("  the node is up and is the node recorded at the start; its recorded identity was kept");
+    }
     if is_claimed(&ready) {
         return Err(already_claimed(c));
     }
@@ -443,6 +498,57 @@ fn execute_node_up(c: &mut ClaimEnv<'_, '_>) -> Result<(), DeployError> {
     c.env
         .ui
         .line(&format!("  recorded the node's DID: {}", ready.node_did))
+}
+
+/// The refusal for a node whose identity is not the recorded one.
+fn another_node(c: &ClaimEnv<'_, '_>, recorded: DidNostr, found: DidNostr) -> DeployError {
+    DeployError::refused(format!(
+        "the node at 127.0.0.1:{} reports {found}, not {recorded}, the node this flow started. It is another node, or the state volume was replaced. Nothing was sent and nothing was changed. If the volume was replaced on purpose, move the state file aside and run the flow again",
+        c.env.inst.node_port
+    ))
+}
+
+/// Refuses unless every listening socket that could answer
+/// `127.0.0.1:<node port>` belongs to the node daemon account (GD41).
+///
+/// The bootstrap token is the only secret a local process could use to take the
+/// node, and it goes to whatever answers on that port. The owner column of the
+/// kernel's socket table is the one fact about the listener that the listener
+/// cannot choose, so it is the one that is checked: no listener, a listener of
+/// another user, or two owners are all refusals, and a rootful engine's
+/// root-owned proxy is one of them. Nothing is sent, and the token is not
+/// read, when this fails.
+fn check_listener_owner(c: &ClaimEnv<'_, '_>) -> Result<(), DeployError> {
+    let port = c.env.inst.node_port;
+    let user = &c.env.inst.node_user;
+    let expected = c
+        .env
+        .facts
+        .account(user)
+        .map(|a| a.uid)
+        .filter(|uid| *uid != 0)
+        .ok_or_else(|| {
+            DeployError::refused(format!(
+                "the node daemon account {user} is not an unprivileged account on this host, so the owner of the node's port cannot be checked. Nothing was sent"
+            ))
+        })?;
+    match c.env.facts.loopback_listener_uids(port) {
+        None => Err(DeployError::failed(
+            "the kernel's table of listening sockets could not be read, so the owner of the node's port cannot be checked. Nothing was sent",
+        )),
+        Some(uids) if uids.is_empty() => Err(DeployError::failed(format!(
+            "nothing is listening on 127.0.0.1:{port}, so the node is not answering there. Nothing was sent"
+        ))),
+        Some(uids) if uids.iter().all(|uid| *uid == expected) => Ok(()),
+        Some(uids) => {
+            let mut owners = uids;
+            owners.sort_unstable();
+            owners.dedup();
+            Err(DeployError::refused(format!(
+                "127.0.0.1:{port} is answered by a socket of user ID {owners:?}, not only by the node daemon account {user} (user ID {expected}). It may be another process that took the port, or an engine that is not the node account's rootless one, which this flow does not support. Nothing was sent and the bootstrap token was not read. See what holds the port with: ss -ltnp"
+            )))
+        }
+    }
 }
 
 /// Whether `/readyz` shows a claimed node: `ready`, or any revision beyond the
@@ -477,12 +583,22 @@ fn wait_ready(
 
 // ---------------------------------------------------------------- S8
 
-/// The refusal for a node someone else claimed (GD40a): the commands that
-/// start again from a fresh state volume are printed, none is run.
+/// The refusal for a node that reports itself claimed when this flow's own
+/// state holds no claim of this deployment (`GD40a`).
+///
+/// `/readyz` cannot say who administers the node, so this never says "someone
+/// else": it says what is known. When the state file records this
+/// deployment's own claim the start-again commands are not printed at all,
+/// because following them would delete the operator's own node.
 fn already_claimed(c: &ClaimEnv<'_, '_>) -> DeployError {
+    if c.env.rec.input("claimed_by").is_some() {
+        return DeployError::failed(
+            "the node does not report the state this flow left it in, although this deployment's own claim is recorded. Nothing was sent and nothing was changed. Do not remove its volumes: look at its logs and its state first",
+        );
+    }
     let down = wrapper(&c.env, &["node", "down", "--volumes"], Effect::Changes).display();
     DeployError::refused(format!(
-        "the node no longer reports `unconfigured` at revision 0, so it has been claimed by someone else and is not the operator's. Nothing was sent. The only way on is a node from a fresh state volume. These commands start again; none was run: (1) {down}   (this deletes the node's volumes, the claimed state included), (2) mv {} {}.old   (so the recorded node identity is forgotten), then run stratum-deploy again",
+        "the node no longer reports `unconfigured` at revision 0, so it is claimed, and this flow's state records no claim made by this deployment. Nothing was sent. The node's health report cannot say who administers it: if it is your node (a state file that was lost, a claim made by hand), check its administrator with your own key before anything else. If it is not yours, the only way on is a node from a fresh state volume. These commands start again; none was run, and the first deletes the node's volumes, the claimed state included: (1) {down}, (2) mv {} {}.old   (so the recorded node identity is forgotten), then run stratum-deploy again",
         c.env.store.path().display(),
         c.env.store.path().display()
     ))
@@ -541,10 +657,7 @@ fn check_claim(c: &mut ClaimEnv<'_, '_>) -> Result<Check, DeployError> {
     }
     match c.node.readyz() {
         Err(err) => Ok(Check::Pending(format!("{err}"))),
-        Ok(ready) if ready.node_did != node_did => Err(DeployError::refused(format!(
-            "the node reports {}, not the recorded {node_did}; it is another node",
-            ready.node_did
-        ))),
+        Ok(ready) if ready.node_did != node_did => Err(another_node(c, node_did, ready.node_did)),
         Ok(ready) if is_claimed(&ready) => Err(already_claimed(c)),
         Ok(ready) if ready.status != "unconfigured" => Ok(Check::Pending(format!(
             "the node is not claimed, but reports `{}`, not `unconfigured`: it must be well before a claim is asked for",
@@ -586,15 +699,13 @@ fn open_exchange(c: &mut ClaimEnv<'_, '_>) -> Result<ExchangeDir, DeployError> {
 
 /// The re-check of row `GD40a`: unconfigured, revision 0, the recorded node.
 fn recheck_unclaimed(c: &mut ClaimEnv<'_, '_>, node_did: DidNostr) -> Result<(), DeployError> {
+    check_listener_owner(c)?;
     let ready = c
         .node
         .readyz()
         .map_err(|err| DeployError::failed(format!("{err}")))?;
     if ready.node_did != node_did {
-        return Err(DeployError::refused(format!(
-            "the node now reports {}, not the recorded {node_did}; it is another node. Nothing was sent",
-            ready.node_did
-        )));
+        return Err(another_node(c, node_did, ready.node_did));
     }
     if is_claimed(&ready) {
         return Err(already_claimed(c));
@@ -727,9 +838,10 @@ fn obtain_challenge(
             }
         }
     }
-    recheck_unclaimed(c, node_did)?;
     let mut retried = false;
     let reply = loop {
+        // Immediately before each request, the first and the one after a wait.
+        recheck_unclaimed(c, node_did)?;
         match c.node.challenge(&operator, 0, changes) {
             Ok(reply) => break reply,
             Err(NodeError::TooManyChallenges) if !retried => {
@@ -927,7 +1039,7 @@ fn wait_for_signature(
     let body = ClaimBody::parse(challenge.claim_body.as_bytes())
         .map_err(|_| DeployError::failed("the challenge file's claim body is malformed"))?;
     c.env.ui.line(&format!(
-        "  waiting for the signed request: {AUTHORIZATION_FILE} in {}, or paste the Authorization value below. It must arrive within 60 seconds of signing; the challenge lives until {}.",
+        "  waiting for the signed request: {AUTHORIZATION_FILE} in {}. The file is looked at every {POLL_SECS} seconds; press Enter to look at once, or paste the Authorization value. It must arrive within 60 seconds of signing; the challenge lives until {}.",
         dir.path().display(),
         challenge.expires_at
     ))?;
@@ -939,19 +1051,23 @@ fn wait_for_signature(
         let value = match dir.read_authorization()? {
             Some(bytes) => Some((bytes, true)),
             None if c.env.ui.interactive() => {
-                let line = c.env.ui.text(
-                    "  press Enter to look for the file again, or paste the Authorization value:",
+                // The file is looked at every few seconds whether or not anyone
+                // types, so a signature that arrives is used inside its 60
+                // second window and not when someone next presses Enter.
+                let line = c.env.ui.text_within(
+                    "  press Enter to look for the file now, or paste the Authorization value:",
+                    POLL_SECS,
                 )?;
-                let line = line.trim();
-                if line.is_empty() {
-                    // Time must move between two empty answers, so the
-                    // challenge's expiry is always reached.
-                    c.env.facts.sleep_secs(1);
-                    None
-                } else {
-                    Some((line.as_bytes().to_vec(), false))
+                // Time must move between two empty answers, so the challenge's
+                // expiry is always reached.
+                c.env.facts.sleep_secs(1);
+                match line.as_deref().map(str::trim) {
+                    Some(text) if !text.is_empty() => Some((text.as_bytes().to_vec(), false)),
+                    _ => None,
                 }
             }
+            // Reached only by a caller that has no terminal; `execute_claim`
+            // asks its strict questions first and so never gets here without one.
             None => {
                 c.env.facts.sleep_secs(POLL_SECS);
                 None
@@ -1018,6 +1134,10 @@ fn submit(
         ))
     })?;
     let token = read_token(c)?;
+    // The last look, after the token is in memory and before it leaves: the
+    // owner of the port is checked again, so the token is not sent to a
+    // process that took the port while the token was being read.
+    check_listener_owner(c)?;
     let saved = SavedClaim {
         version: SAVED_VERSION,
         url: url.to_owned(),
@@ -1056,6 +1176,7 @@ fn resend(c: &mut ClaimEnv<'_, '_>, saved: &SavedClaim) -> Result<(), DeployErro
         .ui
         .line("  resending the saved claim request, byte for byte, without the token")?;
     let dir = open_exchange(c)?;
+    check_listener_owner(c)?;
     let result = c.node.claim(
         &saved.url,
         saved.claim_body.as_bytes(),
@@ -1200,10 +1321,14 @@ fn read_token(c: &mut ClaimEnv<'_, '_>) -> Result<Token, DeployError> {
     if entry.header().entry_type() != tar::EntryType::Regular || !matches!(entry.size(), 64 | 65) {
         return Err(fixed());
     }
+    // `docker cp` of one file to `-` names the entry by the file's own name. A
+    // path with a directory in it, a long-name extension or any other name is
+    // not that file.
     let name_ok = entry
         .path()
         .map_err(|_| fixed())?
-        .file_name()
+        .as_os_str()
+        .to_str()
         .is_some_and(|n| n == "bootstrap-token");
     if !name_ok {
         return Err(fixed());
@@ -1320,8 +1445,46 @@ fn execute_recipients(c: &mut ClaimEnv<'_, '_>) -> Result<(), DeployError> {
             shown.code
         )));
     }
-    if shown.stdout.lines().any(|l| l.trim() == recipient) {
-        return c.env.ui.line("  the signer's recipient list already holds the backup recipient: already present, nothing changed");
+    // `show` prints one recipient per line. Anything else is not understood, and
+    // nothing is set on a list that was not understood.
+    let mut current: Vec<&str> = Vec::new();
+    for line in shown
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        if AgeRecipient::parse(line).is_err() {
+            return Err(DeployError::failed(
+                "the signer's recipients command printed something that is not a list of recipients, one per line. Nothing was set",
+            ));
+        }
+        current.push(line);
+    }
+    if current == [recipient.as_str()] {
+        return c.env.ui.line(
+            "  the signer's recipient list is exactly the backup recipient: nothing changed",
+        );
+    }
+    if !current.is_empty() {
+        c.env
+            .ui
+            .line("  the signer's recipient list is not the backup recipient. It holds:")?;
+        for line in &current {
+            c.env.ui.line(&format!("    {line}"))?;
+        }
+        c.env
+            .ui
+            .line("  setting it would replace that list with:")?;
+        c.env.ui.line(&format!("    {recipient}"))?;
+        if !c.copts.replace_signer_recipients {
+            return Err(DeployError::refused(
+                "the signer's recipient list was left as it is. If the backup recipient is the one to use, run the flow again with --replace-signer-recipients (--yes does not answer this). If the signer's list is the newer one, keep it and update `backup.age_recipients` to match",
+            ));
+        }
+        c.env
+            .ui
+            .line("  --replace-signer-recipients was given: replacing it")?;
     }
     let cmd = signer_command(c, "set", Some(&recipient));
     let out = c

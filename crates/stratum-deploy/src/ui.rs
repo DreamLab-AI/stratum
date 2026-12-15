@@ -8,6 +8,18 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use crate::error::DeployError;
 use crate::sanitize::escape;
 
+/// What a bounded wait for input came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Read {
+    /// A line, without its line ending.
+    Line(String),
+    /// Nothing was typed in the time given.
+    TimedOut,
+    /// Input ended.
+    End,
+}
+
 /// Where answers come from.
 pub trait Prompter {
     /// `true` when a person can answer.
@@ -18,6 +30,17 @@ pub trait Prompter {
     /// # Errors
     /// When reading fails.
     fn read_line(&mut self, question: &str) -> io::Result<Option<String>>;
+    /// Like [`read_line`](Self::read_line), but gives up after `secs` seconds
+    /// without a line, so the caller can look at something else (a file the
+    /// operator's machine writes) while a person is, or is not, typing. The
+    /// default waits without a limit; a prompter on a real terminal overrides it.
+    ///
+    /// # Errors
+    /// When reading fails.
+    fn read_line_within(&mut self, question: &str, secs: u64) -> io::Result<Read> {
+        let _ = secs;
+        Ok(self.read_line(question)?.map_or(Read::End, Read::Line))
+    }
 }
 
 /// Reads standard input. It is a terminal only when standard input and
@@ -36,6 +59,23 @@ impl Prompter for StdinPrompter {
             return Ok(None);
         }
         Ok(Some(line.trim_end_matches(['\n', '\r']).to_owned()))
+    }
+
+    fn read_line_within(&mut self, question: &str, secs: u64) -> io::Result<Read> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let stdin = io::stdin();
+        let timeout = Timespec {
+            tv_sec: i64::try_from(secs).unwrap_or(i64::MAX),
+            tv_nsec: 0,
+        };
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        // `poll` is interrupted by a signal and says so: that is a timeout here,
+        // and the caller simply looks again.
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => Ok(Read::TimedOut),
+            Ok(_) => Ok(self.read_line(question)?.map_or(Read::End, Read::Line)),
+            Err(err) => Err(io::Error::from(err)),
+        }
     }
 }
 
@@ -171,6 +211,32 @@ impl<'a> Ui<'a> {
             )));
         }
         Ok(self.ask(prompt)?.trim() == expected)
+    }
+
+    /// Waits up to `secs` seconds for one line, without printing a prompt (the
+    /// caller has printed it once): `None` when nothing was typed in the
+    /// time. It needs a terminal even with `--yes`.
+    ///
+    /// # Errors
+    /// When there is no terminal, or input ended.
+    pub fn text_within(
+        &mut self,
+        question: &str,
+        secs: u64,
+    ) -> Result<Option<String>, DeployError> {
+        if !self.prompter.is_terminal() {
+            return Err(DeployError::stopped(format!(
+                "{question} Run the flow at a terminal"
+            )));
+        }
+        self.out.flush()?;
+        match self.prompter.read_line_within(question, secs)? {
+            Read::Line(line) => Ok(Some(line)),
+            Read::TimedOut => Ok(None),
+            Read::End => Err(DeployError::stopped(
+                "input ended before the question was answered; nothing further was done",
+            )),
+        }
     }
 
     /// Asks for one free-text value (a public key). It needs a terminal even

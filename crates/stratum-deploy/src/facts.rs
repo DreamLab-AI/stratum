@@ -130,6 +130,58 @@ pub trait Facts {
     /// for the operator's signature, for a challenge to expire) all go through
     /// here, so the tests never sleep: the fake host advances its clock.
     fn sleep_secs(&self, secs: u64);
+    /// The owner (numeric user ID) of every socket that is listening and could
+    /// answer a connection to `127.0.0.1:<port>`: a listener on that address,
+    /// on `0.0.0.0` or on `::` (which also takes IPv4 connections). Read from
+    /// the kernel's own table, `/proc/net/tcp` and `/proc/net/tcp6`, which the
+    /// listener cannot forge. An empty list means nothing is listening;
+    /// `None` means the table could not be read.
+    fn loopback_listener_uids(&self, port: u16) -> Option<Vec<u32>>;
+}
+
+/// The owners of the listening sockets in `/proc/net/tcp` that could answer a
+/// connection to `127.0.0.1:port`: listeners on that address or on `0.0.0.0`.
+///
+/// A line reads `sl local_address rem_address st tx:rx tr:when retrnsmt uid
+/// timeout inode ...`. The state `0A` is `LISTEN`. An IPv4 address is one
+/// little-endian word. Lines that do not parse are skipped, so a damaged line
+/// can only hide a listener from the list the caller then finds empty, never
+/// add a fake owner.
+#[must_use]
+pub fn parse_proc_net_tcp(text: &str, port: u16) -> Vec<u32> {
+    listener_uids(text, port, &["0100007F", "00000000"])
+}
+
+/// The same for `/proc/net/tcp6`: listeners on `::`, which also takes IPv4
+/// connections, and on `::ffff:127.0.0.1`. A listener on `::1` is not
+/// included, because an IPv4 connection never reaches it.
+#[must_use]
+pub fn parse_proc_net_tcp6(text: &str, port: u16) -> Vec<u32> {
+    listener_uids(
+        text,
+        port,
+        &[
+            "00000000000000000000000000000000",
+            "0000000000000000FFFF00000100007F",
+        ],
+    )
+}
+
+fn listener_uids(text: &str, port: u16, wanted: &[&str]) -> Vec<u32> {
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (addr, local_port) = fields.get(1)?.split_once(':')?;
+            if fields.get(3)? != &"0A"
+                || u16::from_str_radix(local_port, 16).ok()? != port
+                || !wanted.iter().any(|w| w.eq_ignore_ascii_case(addr))
+            {
+                return None;
+            }
+            fields.get(7)?.parse::<u32>().ok()
+        })
+        .collect()
 }
 
 /// Parses the output of `ss -H -ltn` into listeners.
@@ -550,11 +602,53 @@ impl Facts for HostFacts {
     fn sleep_secs(&self, secs: u64) {
         std::thread::sleep(std::time::Duration::from_secs(secs));
     }
+
+    fn loopback_listener_uids(&self, port: u16) -> Option<Vec<u32>> {
+        let v4 = std::fs::read_to_string("/proc/net/tcp").ok()?;
+        let mut uids = parse_proc_net_tcp(&v4, port);
+        // A host without IPv6 has no second table; that is not an error.
+        if let Ok(v6) = std::fs::read_to_string("/proc/net/tcp6") {
+            uids.extend(parse_proc_net_tcp6(&v6, port));
+        }
+        Some(uids)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TCP4: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:1D2C 00000000:0000 0A 00000000:00000000 00:00000000 00000000   900        0 111 1 0000000000000000 100 0 0 10 0\n\
+   1: 00000000:1D2C 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 112 1 0000000000000000 100 0 0 10 0\n\
+   2: 0100007F:1D2C 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1002        0 113 1 0000000000000000 100 0 0 10 0\n\
+   3: 0100007F:1D2D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1003        0 114 1 0000000000000000 100 0 0 10 0\n\
+   4: 0200A8C0:1D2C 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1004        0 115 1 0000000000000000 100 0 0 10 0\n";
+
+    #[test]
+    fn proc_net_tcp_lists_the_owners_of_listeners_that_can_answer_loopback() {
+        // 0x1D2C is 7468. Line 0 is the loopback listener, line 1 a wildcard one
+        // (which also answers loopback). Line 2 is an established connection,
+        // line 3 another port, line 4 another address.
+        assert_eq!(parse_proc_net_tcp(TCP4, 7468), vec![900, 1001]);
+        assert_eq!(parse_proc_net_tcp(TCP4, 7469), vec![1003]);
+        assert_eq!(parse_proc_net_tcp(TCP4, 7470), Vec::<u32>::new());
+        assert_eq!(parse_proc_net_tcp("", 7468), Vec::<u32>::new());
+        assert_eq!(
+            parse_proc_net_tcp("header\ngarbage line\n", 7468),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn proc_net_tcp6_takes_the_wildcard_and_the_mapped_loopback_only() {
+        let text = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000000000000000000000000000:1D2C 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 1 1 0\n\
+   1: 0000000000000000FFFF00000100007F:1D2C 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000   900        0 2 1 0\n\
+   2: 00000000000000000000000001000000:1D2C 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1002        0 3 1 0\n";
+        // Line 2 is `::1`, which an IPv4 connection never reaches.
+        assert_eq!(parse_proc_net_tcp6(text, 7468), vec![1001, 900]);
+    }
 
     #[test]
     fn hashing_opens_once_and_takes_only_a_regular_file() {

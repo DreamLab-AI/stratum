@@ -13,7 +13,7 @@
 //! | [`RESULT_FILE`] | the host | [`ResultFile`] |
 //!
 //! Nothing here is a new signature, token or envelope format. The claim body
-//! is [`ClaimBody`], and the authorisation is the NIP-98 `Authorization`
+//! is [`stratum_node_core::ClaimBody`], and the authorisation is the NIP-98 `Authorization`
 //! header value every signed Stratum request already carries. These types are
 //! plain data with a version number, and each is parsed strictly: an unknown
 //! member, a wrong version or an over-long file is refused. The module is
@@ -32,7 +32,7 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use stratum_node_core::{ChallengeId, ClaimBody, DidNostr, Sha256Digest, UnixTime};
+use stratum_node_core::{ChallengeId, DidNostr, Sha256Digest, UnixTime};
 
 use crate::{preview, schema, Change};
 
@@ -277,17 +277,6 @@ pub fn initial_config_sha256(changes: &[Change]) -> Result<Sha256Digest, Initial
         return Err(InitialConfigError::Invalid(details.join("; ")));
     }
     Ok(Sha256Digest::of(result.text().as_bytes()))
-}
-
-/// Whether `body` binds the configuration `changes` derive.
-///
-/// # Errors
-/// [`InitialConfigError`] when the changes are not valid.
-pub fn body_binds_changes(
-    body: &ClaimBody,
-    changes: &[Change],
-) -> Result<bool, InitialConfigError> {
-    Ok(body.config_sha256() == initial_config_sha256(changes)?)
 }
 
 #[cfg(test)]
