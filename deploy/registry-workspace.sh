@@ -25,6 +25,12 @@ for crate in $internal; do
     members="$members${members:+, }\"crates/$crate\""
 done
 
+# stratum-sessions embeds the node's default tab file at build time with
+# include_str!("../../../deploy/workspace/sessions.toml"), a path outside its
+# own directory: carry the file at the same relative place.
+mkdir -p "$out/deploy/workspace"
+cp "$src/deploy/workspace/sessions.toml" "$out/deploy/workspace/sessions.toml"
+
 # Same manifest as the repository's, with two changes: only the internal
 # crates are members, and the two published libraries lose their `path`, so
 # cargo resolves them from the registry.

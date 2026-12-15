@@ -185,7 +185,7 @@ Two differences from the old seeding, both in what a tab's command line is, not 
 
 `/usr/local/bin/stratum-workspace-attach` calls `stratum-sessions apply` when the session does not exist. When the binary is absent (an older image, or the slim `deploy/Dockerfile.workspace`, which carries no Stratum binary), or an apply leaves no session, the script seeds the same eight tabs as before. The output of the apply is in `/tmp/stratum-sessions-apply.log`.
 
-The images that carry the binary: `deploy/Dockerfile.workspace.workhorse` (`stratum-skills bundle --binary <stratum-sessions> --etc deploy/workspace/sessions.toml`) and `deploy/Dockerfile.workspace.harnesses` (`deploy/workspace-bundle.sh <ctx> <bridge> <stratum-sessions>`). Neither has been built with it.
+The images that carry the binary: `deploy/Dockerfile.workspace.workhorse` (`stratum-skills bundle --binary <stratum-sessions> --etc deploy/workspace/sessions.toml`) and `deploy/Dockerfile.workspace.harnesses` (`deploy/workspace-bundle.sh <ctx> - -` builds `stratum-sessions` in the image from source, with cargo-auditable and the deployment lock; a path in the third argument stages a prebuilt one). Neither has been built with it.
 
 ## What is left out
 

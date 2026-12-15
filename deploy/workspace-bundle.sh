@@ -4,18 +4,14 @@
 # `deploy/Dockerfile.workspace.harnesses`.
 #
 # Usage:
-#   deploy/workspace-bundle.sh <out_context_dir> <path_to_stratum_ws_bridge | -> [path_to_stratum_sessions]
+#   deploy/workspace-bundle.sh <out_context_dir> <path_to_stratum_ws_bridge | -> [path_to_stratum_sessions | -]
 #
-# `stratum-ws-bridge` is built in the image from this repository's source
-# (the `bridge` stage of the Dockerfile, with cargo-auditable and the
-# deployment lock, as deploy/Dockerfile builds it) unless a prebuilt binary is
-# given: pass `-` to build it, or a path to override the build.
-#
-# With the third argument the image carries `stratum-sessions`, and the
-# attach script opens the declared tabs (etc/sessions.toml) with it. Without
-# it the image is as before: the attach script seeds the same eight tabs
-# imperatively. (The deployment lock does not cover `stratum-sessions` yet, so
-# it is not built in the image; give a binary built with cargo-auditable.)
+# `stratum-ws-bridge` and `stratum-sessions` are built in the image from this
+# repository's source (the `bridge` stage of the Dockerfile, with
+# cargo-auditable and the deployment lock, as deploy/Dockerfile builds them)
+# unless a prebuilt binary is given: pass `-` (the default for the third
+# argument) to build one, or a path to override the build. The attach script
+# opens the declared tabs (etc/sessions.toml) with stratum-sessions.
 #
 # Harness binaries (claude, codex, agy, opencode, systemscape,
 # agentbox-sessions) are taken from PATH. When `nix-store` is there, each

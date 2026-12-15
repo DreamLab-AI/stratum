@@ -4,18 +4,18 @@
 # Full default Stratum interactive workspace image with pinned coding harnesses
 # (claude, codex, agy, opencode), monitoring TUIs (systemscape,
 # agentbox-sessions), the in-container Unix-socket bridge
-# (stratum-ws-bridge) and, when the bundle was given it, `stratum-sessions`
-# with the declared tabs it applies (/etc/stratum/sessions.toml).
+# (stratum-ws-bridge) and `stratum-sessions` with the declared tabs it applies
+# (/etc/stratum/sessions.toml).
 #
 # Build context is staged by `deploy/workspace-bundle.sh`:
-#   deploy/workspace-bundle.sh /tmp/ws-ctx - /path/to/stratum-sessions
+#   deploy/workspace-bundle.sh /tmp/ws-ctx - -
 #   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:0.1.0-alpha.27 /tmp/ws-ctx
 #
-# `stratum-ws-bridge` is built here, in the `bridge` stage, from the source the
-# bundle staged under src/ (`-` as the second argument): cargo-auditable, the
-# deployment lock and the pinned cargo-auditable checksum, as deploy/Dockerfile
-# builds it. A path in that argument stages a prebuilt binary instead, which
-# wins over the built one. The stage needs the network (crates.io) even when a
+# `stratum-ws-bridge` and `stratum-sessions` are built here, in the `bridge`
+# stage, from the source the bundle staged under src/ (`-` as the second and
+# third arguments): cargo-auditable, the deployment lock and the pinned
+# cargo-auditable checksum, as deploy/Dockerfile builds them. A path in either
+# argument stages a prebuilt binary instead, which wins over the built one. The stage needs the network (crates.io) even when a
 # prebuilt binary is staged, because the ADD of the cargo-auditable archive
 # always runs. The image as a whole never built offline: the final stage runs
 # apt-get update. Only the binary-load check below runs with no network.
@@ -29,7 +29,7 @@
 # read-only rootfs, network_mode: none, zero declared VOLUMEs.
 
 # --- stratum-ws-bridge, from the source in the bundle (src/). Empty src/ means
-# a prebuilt binary was bundled, and nothing is built. The toolchain image and
+# both binaries were bundled prebuilt, and nothing is built. The toolchain image and
 # the cargo-auditable version are the same as deploy/Dockerfile's: change them
 # together.
 FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS bridge
@@ -83,9 +83,9 @@ RUN apt-get update \
  && install -d -m 0700 -o 65532 -g 65532 /run/tmux /run/egress /run/memory /run/telemetry /home/stratum
 
 COPY nix-store/ /nix/store/
-# The built stratum-ws-bridge first, then the bundle's bin/: a binary the
-# bundle carries (a prebuilt stratum-ws-bridge, stratum-sessions, the
-# harnesses) wins.
+# The built binaries first, then the bundle's bin/: a binary the bundle
+# carries (a prebuilt stratum-ws-bridge or stratum-sessions, the harnesses)
+# wins.
 COPY --from=bridge /out/bin/ /usr/local/bin/
 COPY bin/ /usr/local/bin/
 COPY etc/tmux.conf /etc/stratum/tmux.conf
