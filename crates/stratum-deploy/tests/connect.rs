@@ -35,6 +35,7 @@ mod connect_tests {
         let path = dir.join("ssh");
         let script = format!(
             "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nshift\n\
+             printf '%s\\n--\\n' \"$1\" >> \"$(dirname \"$0\")/commands.log\"\n\
              if [ \"$1\" = \"date -u +%s\" ]; then echo $(( $(date +%s) + ({skew_secs}) )); exit 0; fi\n\
              exec sh -c \"$1\"\n"
         );
@@ -175,6 +176,34 @@ mod connect_tests {
         assert!(rig.node.claim_calls.borrow().iter().all(|c| c.had_token));
     }
 
+    /// The flags the host prints for the operator are the flags `stratum connect`
+    /// accepts (the other side of this pin is in the client's own tests).
+    #[test]
+    fn gd42_the_command_the_host_prints_uses_the_flags_connect_has() {
+        let rig = rig();
+        let ran = host_run(&rig, || {});
+        let line = ran
+            .out
+            .lines()
+            .find(|l| l.contains("stratum connect --ssh"))
+            .expect("the host prints the command");
+        for flag in [
+            "--ssh",
+            "--expect-node",
+            "--admin-port",
+            "--gate-port",
+            "--exchange",
+        ] {
+            assert!(line.contains(flag), "{flag} in {line}");
+        }
+        assert!(ran.out.contains("--expect-config-sha256"), "{}", ran.out);
+        assert!(
+            ran.out.contains("the configuration hash this claim binds:"),
+            "{}",
+            ran.out
+        );
+    }
+
     #[test]
     fn gd42_the_signed_value_is_written_by_a_rename_and_no_temporary_name_is_left() {
         let rig = rig();
@@ -191,6 +220,28 @@ mod connect_tests {
             .filter(|n| n.starts_with(".authorization."))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn gd42_the_signed_value_is_never_on_a_command_line_and_is_written_by_a_rename() {
+        let rig = rig();
+        let bin = tempfile::tempdir().unwrap();
+        let ssh = stand_in_ssh(bin.path(), 0);
+        let hook = operator_thread(&rig, options_for(&rig, &ssh));
+        let ran = host_run(&rig, hook);
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        finished().unwrap();
+        let log = std::fs::read_to_string(bin.path().join("commands.log")).unwrap();
+        assert!(
+            !log.contains("Nostr "),
+            "the value was on a command line:\n{log}"
+        );
+        let write = log
+            .split("\n--\n")
+            .find(|c| c.contains("mktemp"))
+            .expect("the write command");
+        assert!(write.contains("mv -f"), "{write}");
+        assert!(write.contains("umask 077"), "{write}");
     }
 
     #[test]

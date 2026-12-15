@@ -197,6 +197,30 @@ A plan applies only to the configuration it was checked against. `guide apply` w
 
 The description holds the node's name, membership settings and limits, and no secret. The current values of the reserved fields describe your host (addresses, directories, backup recipient keys) and are included only with `--include-reserved`. Run against a live node in part: no model was involved, and the cases the host run did not show are listed in the repository's roadmap.
 
+## `stratum connect`
+
+`stratum connect` is the operator's half of a guided deployment (the host half is `stratum-deploy`, run as root on the host). **Pre-release: nothing here has been run over a real `ssh` or on a host.** It never sees the bootstrap token, and your key never leaves your machine.
+
+```console
+$ stratum connect --prepare                      # before the host flow: make the key file here
+$ stratum connect --ssh me@host.example \
+    --expect-node did:nostr:<node> --admin-port 7460 --gate-port 7461 \
+    --exchange /run/stratum-deploy/<instance>    # the line the host flow prints
+```
+
+It uses the system `ssh` and your own ssh configuration (keys, agent, host keys, jump hosts); stratum implements no SSH and there is no `--ssh-option`, so nothing here can switch host-key checking off. Every remote command runs as your login and needs no root.
+
+1. It compares its clock with the host's (`ssh ... date -u +%s`) and refuses beyond 30 seconds, printing both times.
+2. It opens an `ssh -L` forward from a Unix socket in a private directory (mode 0700, made for this run) to the node's loopback admin port, and reads `/readyz`. A node other than `--expect-node` is refused before anything is signed. The pin is a label check, not authentication: the trust anchor is the ssh host key.
+3. On an unclaimed node it reads `challenge.json` (a regular file, at most 64 KiB, no unknown member, version 1), checks that it names this node, this key, this admin port and the host's own claim URL, re-derives the initial configuration from the change list with this client's own seed and compares the hash, then shows you the node, your key, the origin, the name, the backup recipient, the hash and the configuration diff, says there is no rebind, and asks. It signs only then, and writes `authorization` by a temporary name and a rename. It waits for `result.json`, compares it with your key and the node, and checks `/readyz` through the forward.
+4. `--yes` alone does not sign. A claim is signed without a question only if you also pass `--expect-config-sha256 <hash>` and the claim binds exactly that hash (the host flow prints it). Without a terminal the same applies.
+5. On a claimed node it never asks for a challenge. One signed read-only request shows whether this key is the administrator; if not it refuses and, when the host's `result.json` names the other DID, names both.
+6. It then waits for the node to report `ready`, makes the first backup through the forward (the manifest is verified as `stratum backup` does it) and prints the `scp` command that copies it off the host, creates a first invitation with `--invite <DID>` (or asks for a DID at a terminal) and prints the `stratum join` line, and ends with the node's status and a pointer to `stratum guide`. `stratum tui` does not exist yet, so its command is not printed.
+
+`--local` runs on the host itself. Before it generates or uses a key it warns that a key on the host can be read by root and by anyone with console access, and asks you to type a phrase; without a terminal it refuses.
+
+Not built: a TCP fallback for a host that forbids Unix socket forwarding (the command stops with the remedy), and an age identity made by `--prepare` (it tells you to make one with `age-keygen -pq` on your machine).
+
 ## Bootstrap walk-through
 
 A fresh node boots `unconfigured` and writes a single-use token to

@@ -1,0 +1,711 @@
+//! `stratum connect` against the fake node, through a stand-in `ssh`: the
+//! forward half of rows GD44, GD44c, GD45, GD47, GD48 and GD49 of
+//! `docs/expectations/guided-deployment.md`, and the claim exchange end to end.
+//!
+//! The stand-in `ssh` is a script on `PATH`. With `-L <socket>:127.0.0.1:<port>`
+//! it listens on the socket and relays to the fake node's port; otherwise it
+//! runs the remote command with the local shell, as ssh would on the host.
+//! Nothing here has run over a real ssh.
+
+mod support;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use stratum_node_config::exchange::{
+    initial_config_sha256, ChallengeFile, ResultFile, AUTHORIZATION_FILE, CHALLENGE_FILE,
+    EXCHANGE_VERSION, RESULT_FILE,
+};
+use stratum_node_config::{Change, ConfigDocument};
+use stratum_node_core::{ChallengeId, ClaimBody, ClaimFields, Revision, Sha256Digest, UnixTime};
+use support::{key, FakeNode, Fixture, Run, OPERATOR_SECRET_HEX, OTHER_SECRET_HEX};
+
+const SSH: &str = r#"#!/bin/sh
+tunnel=""
+while [ "$1" != "--" ]; do
+  case "$1" in -L) tunnel="$2"; shift ;; esac
+  shift
+done
+shift
+shift
+if [ -n "$tunnel" ]; then
+  exec python3 -I -c '
+import os, socket, sys, threading
+sock, host, port = sys.argv[1].rsplit(":", 2)
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(sock)
+os.chmod(sock, 0o600)
+srv.listen(16)
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            b.sendall(d)
+    except OSError:
+        pass
+    finally:
+        try:
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+while True:
+    c, _ = srv.accept()
+    t = socket.create_connection((host, int(port)))
+    threading.Thread(target=pipe, args=(c, t), daemon=True).start()
+    threading.Thread(target=pipe, args=(t, c), daemon=True).start()
+' "$tunnel"
+fi
+exec sh -c "$1"
+"#;
+
+struct Rig {
+    fx: Fixture,
+    node: FakeNode,
+    bin: PathBuf,
+    exchange: PathBuf,
+}
+
+impl Rig {
+    fn new(node: FakeNode) -> Self {
+        let fx = Fixture::new();
+        let bin = fx.path("bin");
+        fs::create_dir(&bin).unwrap();
+        let ssh = bin.join("ssh");
+        fs::write(&ssh, SSH).unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        let exchange = fx.path("run").join("forum");
+        fs::create_dir_all(&exchange).unwrap();
+        fs::set_permissions(&exchange, fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            fx,
+            node,
+            bin,
+            exchange,
+        }
+    }
+
+    fn connect(&self, extra: &[&str]) -> Run {
+        self.connect_with(&self.fx.key_file, extra)
+    }
+
+    fn connect_with(&self, key_file: &Path, extra: &[&str]) -> Run {
+        let port = self.node.port.to_string();
+        let exchange = self.exchange.to_str().unwrap();
+        let node = self.node.did().to_string();
+        let mut args = vec![
+            "connect",
+            "--ssh",
+            "alice@host.example",
+            "--expect-node",
+            &node,
+            "--admin-port",
+            &port,
+            "--gate-port",
+            "7461",
+            "--exchange",
+            exchange,
+        ];
+        args.extend_from_slice(extra);
+        let path = format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let tmp = self.fx.path("runtime");
+        fs::create_dir_all(&tmp).unwrap();
+        let runtime = tmp.to_str().unwrap().to_owned();
+        self.fx.run_env(
+            "http://127.0.0.1:1",
+            &args,
+            &[
+                ("PATH", &path),
+                ("XDG_RUNTIME_DIR", &runtime),
+                ("STRATUM_KEY_FILE", key_file.to_str().unwrap()),
+            ],
+        )
+    }
+
+    /// A challenge the way the host writes it, for the fake node and this key.
+    fn write_challenge(&self, changes: Vec<Change>) -> Sha256Digest {
+        let operator = key(OPERATOR_SECRET_HEX).public();
+        let hash = initial_config_sha256(&changes).unwrap();
+        let now = support::now().as_secs();
+        let body = ClaimBody::new(ClaimFields {
+            nonce: ChallengeId::from_bytes([9; 16]),
+            node: self.node.did(),
+            claimant: operator,
+            expires_at: UnixTime::from_secs(now + 280),
+            base_revision: Revision::new(0),
+            config_sha256: hash,
+        });
+        let file = ChallengeFile {
+            version: EXCHANGE_VERSION,
+            instance: "forum".into(),
+            node: self.node.did(),
+            claimant: operator,
+            challenge_id: ChallengeId::from_bytes([9; 16]),
+            claim_body: String::from_utf8(body.as_bytes().to_vec()).unwrap(),
+            url: format!("http://127.0.0.1:{}/api/v1/bootstrap/claim", self.node.port),
+            method: "POST".into(),
+            expires_at: UnixTime::from_secs(now + 280),
+            host_time: UnixTime::from_secs(now),
+            admin_port: self.node.port,
+            base_revision: 0,
+            changes,
+        };
+        fs::write(self.exchange.join(CHALLENGE_FILE), file.to_bytes()).unwrap();
+        hash
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.node
+            .take()
+            .into_iter()
+            .map(|r| format!("{} {}", r.request_line.split(' ').next().unwrap(), r.path))
+            .collect()
+    }
+}
+
+fn changes() -> Vec<Change> {
+    vec![
+        Change::new("node.name", "alpha"),
+        Change::new("node.canonical_origin", "https://stratum.example"),
+    ]
+}
+
+// ------------------------------------------------------------------- GD44
+
+#[test]
+fn gd44_a_node_at_the_end_of_the_forward_that_is_not_expect_node_is_refused_before_signing() {
+    let rig = Rig::new(FakeNode::start());
+    rig.write_challenge(changes());
+    let other = key(OTHER_SECRET_HEX).public().to_string();
+    let port = rig.node.port.to_string();
+    let path = format!(
+        "{}:{}",
+        rig.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let runtime = rig.fx.path("rt");
+    fs::create_dir_all(&runtime).unwrap();
+    let run = rig.fx.run_env(
+        "http://127.0.0.1:1",
+        &[
+            "connect",
+            "--ssh",
+            "alice@host.example",
+            "--expect-node",
+            &other,
+            "--admin-port",
+            &port,
+            "--exchange",
+            rig.exchange.to_str().unwrap(),
+            "--yes",
+        ],
+        &[
+            ("PATH", &path),
+            ("XDG_RUNTIME_DIR", runtime.to_str().unwrap()),
+        ],
+    );
+    assert_ne!(run.code, 0, "{}", run.stderr);
+    assert!(run.stderr.contains(&other), "{}", run.stderr);
+    assert!(
+        run.stderr.contains(&rig.node.did().to_string()),
+        "{}",
+        run.stderr
+    );
+    assert!(!rig.exchange.join(AUTHORIZATION_FILE).exists());
+    assert!(!rig.requests().iter().any(|r| r.contains("bootstrap")));
+}
+
+// ------------------------------------------------------------------ GD44c
+
+#[test]
+fn gd44c_a_claimed_node_never_gets_a_challenge_and_the_administrator_continues_to_the_backup() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let run = rig.connect(&[
+        "--yes",
+        "--invite",
+        &key(OTHER_SECRET_HEX).public().to_string(),
+    ]);
+    assert_eq!(
+        run.code, 0,
+        "stderr: {}\nstdout: {}",
+        run.stderr, run.stdout
+    );
+    let requests = rig.requests();
+    assert!(
+        !requests.iter().any(|r| r.contains("/bootstrap/")),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().any(|r| r == "POST /api/v1/backup"),
+        "{requests:?}"
+    );
+    assert!(!rig.exchange.join(AUTHORIZATION_FILE).exists());
+    // GD45 (operator): the manifest was verified by the client's own check, and
+    // the command that copies the backup off the host is printed.
+    assert!(run.stdout.contains("manifest: event"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains(
+            "scp -r -- 'alice@host.example:/var/lib/stratum/backups/backup-1-0a0b0c0d' ."
+        ),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn gd44c_a_claimed_node_whose_administrator_is_another_key_is_refused_naming_both() {
+    let rig = Rig::new(FakeNode::start_bound());
+    // The host's own report names the administrator; the node's refusal of this
+    // key's signed read is the proof.
+    let other = key(OTHER_SECRET_HEX).public();
+    rig.node.with(|st| st.admin = Some(other));
+    let result = ResultFile {
+        version: EXCHANGE_VERSION,
+        administrator: other,
+        node_did: rig.node.did(),
+        revision: 1,
+        public_config_hash: Sha256Digest::of(b"x"),
+    };
+    fs::write(rig.exchange.join(RESULT_FILE), result.to_bytes()).unwrap();
+    let run = rig.connect(&["--yes"]);
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains(&other.to_string()), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains(&key(OPERATOR_SECRET_HEX).public().to_string()),
+        "{}",
+        run.stderr
+    );
+    let requests = rig.requests();
+    assert!(
+        !requests.iter().any(|r| r.contains("/bootstrap/")),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|r| r == "POST /api/v1/backup"),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn gd44c_a_forged_result_file_does_not_make_a_stranger_the_administrator() {
+    // result.json says this key administers the node; the node says otherwise.
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.node
+        .with(|st| st.admin = Some(key(OTHER_SECRET_HEX).public()));
+    let result = ResultFile {
+        version: EXCHANGE_VERSION,
+        administrator: key(OPERATOR_SECRET_HEX).public(),
+        node_did: rig.node.did(),
+        revision: 1,
+        public_config_hash: Sha256Digest::of(b"x"),
+    };
+    fs::write(rig.exchange.join(RESULT_FILE), result.to_bytes()).unwrap();
+    let run = rig.connect(&["--yes"]);
+    assert_ne!(run.code, 0);
+    assert!(
+        !rig.requests().iter().any(|r| r == "POST /api/v1/backup"),
+        "no backup on a forged report"
+    );
+}
+
+// ------------------------------------------------------------ GD47 and GD49
+
+#[test]
+fn gd47_the_first_invitation_is_made_through_the_forward_and_the_join_line_printed() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let member = key(OTHER_SECRET_HEX).public().to_string();
+    let run = rig.connect(&["--yes", "--invite", &member]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(rig
+        .requests()
+        .iter()
+        .any(|r| r == "POST /api/v1/invitations"));
+    assert!(
+        run.stdout.contains("stratum join --invitation"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("--origin"), "{}", run.stdout);
+    // No public name: the forward the member needs.
+    assert!(
+        run.stdout
+            .contains("ssh -N -L 7461:127.0.0.1:7461 -- 'alice@host.example'"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn gd49_the_last_screen_points_at_guide_and_does_not_print_a_command_that_does_not_exist() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let run = rig.connect(&["--yes"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("stratum guide"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("is not built in this release"),
+        "{}",
+        run.stdout
+    );
+}
+
+// -------------------------------------------------------------- the claim
+
+#[test]
+fn the_claim_over_the_forward_signs_after_the_hash_is_given_and_reports_from_the_node() {
+    let rig = Rig::new(FakeNode::start());
+    let hash = rig.write_challenge(changes());
+    // The host stand-in: when the signed value appears, the node is claimed and
+    // result.json is written, as the host flow does after it sends the claim.
+    let exchange = rig.exchange.clone();
+    let state = std::sync::Arc::clone(&rig.node.state);
+    let node_did = rig.node.did();
+    let host = std::thread::spawn(move || {
+        for _ in 0..600 {
+            if exchange.join(AUTHORIZATION_FILE).exists() {
+                let mut st = state.lock().unwrap();
+                st.admin = Some(key(OPERATOR_SECRET_HEX).public());
+                "ready".clone_into(&mut st.status);
+                st.head_revision = 1;
+                let public = ConfigDocument::parse(&st.text).unwrap().public_hash();
+                drop(st);
+                let result = ResultFile {
+                    version: EXCHANGE_VERSION,
+                    administrator: key(OPERATOR_SECRET_HEX).public(),
+                    node_did,
+                    revision: 1,
+                    public_config_hash: public.to_string().parse().unwrap(),
+                };
+                fs::write(exchange.join(RESULT_FILE), result.to_bytes()).unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    });
+    let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
+    assert!(host.join().unwrap(), "an authorization was written");
+    assert_eq!(
+        run.code, 0,
+        "stderr: {}\nstdout: {}",
+        run.stderr, run.stdout
+    );
+    // What the operator was shown before the signature (to the error stream).
+    for needed in [
+        "You are about to sign the claim",
+        &rig.node.did().to_string(),
+        "https://stratum.example",
+        &hash.to_string(),
+        "There is no rebind",
+    ] {
+        assert!(run.stderr.contains(needed), "{needed}\n{}", run.stderr);
+    }
+    // The authorization was written by a rename: the file is one line and no
+    // temporary name is left.
+    let text = fs::read_to_string(rig.exchange.join(AUTHORIZATION_FILE)).unwrap();
+    assert!(text.starts_with("Nostr ") && text.ends_with('\n'));
+    assert!(fs::read_dir(&rig.exchange).unwrap().flatten().all(|e| !e
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".authorization.")));
+    assert!(run.stdout.contains("claimed:"), "{}", run.stdout);
+}
+
+#[test]
+fn a_yes_without_the_hash_shows_the_claim_and_signs_nothing() {
+    let rig = Rig::new(FakeNode::start());
+    rig.write_challenge(changes());
+    let run = rig.connect(&["--yes"]);
+    assert_ne!(run.code, 0);
+    assert!(
+        run.stderr.contains("You are about to sign the claim"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("--yes alone does not sign"),
+        "{}",
+        run.stderr
+    );
+    assert!(!rig.exchange.join(AUTHORIZATION_FILE).exists());
+}
+
+#[test]
+fn without_a_terminal_and_without_yes_nothing_is_signed() {
+    let rig = Rig::new(FakeNode::start());
+    let hash = rig.write_challenge(changes());
+    let run = rig.connect(&[]);
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains("not a terminal"), "{}", run.stderr);
+    assert!(run.stderr.contains(&hash.to_string()), "{}", run.stderr);
+    assert!(!rig.exchange.join(AUTHORIZATION_FILE).exists());
+}
+
+#[test]
+fn an_unclaimed_node_with_no_challenge_yet_says_to_run_the_host_flow() {
+    let rig = Rig::new(FakeNode::start());
+    let run = rig.connect(&["--yes"]);
+    assert_ne!(run.code, 0);
+    assert!(
+        run.stderr.contains("stratum-deploy --claim"),
+        "{}",
+        run.stderr
+    );
+}
+
+// ------------------------------------------------------------ ssh failures
+
+#[test]
+fn a_forward_that_ends_at_once_fails_with_a_remedy_and_does_not_hang() {
+    let rig = Rig::new(FakeNode::start_bound());
+    fs::write(
+        rig.bin.join("ssh"),
+        "#!/bin/sh\necho 'forwarding is not allowed' >&2\nexit 255\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let run = rig.connect(&["--yes"]);
+    assert_ne!(run.code, 0);
+    assert!(started.elapsed().as_secs() < 20);
+    assert!(
+        run.stderr.contains("AllowStreamLocalForwarding"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_destination_that_looks_like_an_option_is_refused_before_ssh_runs() {
+    let rig = Rig::new(FakeNode::start_bound());
+    let marker = rig.fx.path("ran");
+    fs::write(
+        rig.bin.join("ssh"),
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    let port = rig.node.port.to_string();
+    let node = rig.node.did().to_string();
+    let path = format!(
+        "{}:{}",
+        rig.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = rig.fx.run_env(
+        "http://127.0.0.1:1",
+        &[
+            "connect",
+            "--ssh=-oProxyCommand=touch-x",
+            "--expect-node",
+            &node,
+            "--admin-port",
+            &port,
+            "--exchange",
+            rig.exchange.to_str().unwrap(),
+        ],
+        &[("PATH", &path)],
+    );
+    assert_ne!(run.code, 0);
+    assert!(!marker.exists(), "ssh must not run");
+}
+
+// ------------------------------------------------------------ GD44a, GD48
+
+#[test]
+fn gd44a_prepare_makes_the_key_says_there_is_no_rebind_and_to_keep_a_copy() {
+    let fx = Fixture::new();
+    let file = fx.path("fresh.nsec");
+    let run = fx.run_env(
+        "http://127.0.0.1:1",
+        &["connect", "--prepare"],
+        &[("STRATUM_KEY_FILE", file.to_str().unwrap())],
+    );
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(file.exists(), "the key file was made");
+    assert!(run.stderr.contains("There is no rebind"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("under your own custody"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("age-keygen -pq"), "{}", run.stderr);
+    assert!(run.stdout.contains("did:nostr:"), "{}", run.stdout);
+}
+
+#[test]
+fn gd44a_the_signing_screen_says_there_is_no_rebind() {
+    let rig = Rig::new(FakeNode::start());
+    rig.write_challenge(changes());
+    let run = rig.connect(&["--yes"]);
+    assert!(run.stderr.contains("There is no rebind"), "{}", run.stderr);
+}
+
+#[test]
+fn gd48_local_warns_before_generating_anything_and_a_missing_confirmation_generates_nothing() {
+    let fx = Fixture::new();
+    let file = fx.path("host.nsec");
+    let run = fx.run_env(
+        "http://127.0.0.1:1",
+        &[
+            "connect",
+            "--local",
+            "--expect-node",
+            &key(OPERATOR_SECRET_HEX).public().to_string(),
+            "--admin-port",
+            "7460",
+            "--exchange",
+            fx.path("run/forum").to_str().unwrap(),
+        ],
+        &[("STRATUM_KEY_FILE", file.to_str().unwrap())],
+    );
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains("read by root"), "{}", run.stderr);
+    assert!(
+        !file.exists(),
+        "no key was generated without the typed confirmation"
+    );
+}
+
+#[test]
+fn the_flags_the_host_flow_prints_are_flags_of_connect() {
+    let fx = Fixture::new();
+    let run = fx.run("http://127.0.0.1:1", &["connect", "--help"]);
+    assert_eq!(run.code, 0);
+    for flag in [
+        "--ssh",
+        "--local",
+        "--prepare",
+        "--expect-node",
+        "--admin-port",
+        "--gate-port",
+        "--exchange",
+        "--expect-config-sha256",
+        "--yes",
+        "--invite",
+    ] {
+        assert!(run.stdout.contains(flag), "{flag}\n{}", run.stdout);
+    }
+    // Options that switch off host-key checking are not offered at all.
+    assert!(!run.stdout.contains("--ssh-option"), "{}", run.stdout);
+}
+
+/// A host stand-in that waits for the signed value and then does `act`.
+fn host_after_signature(
+    rig: &Rig,
+    act: impl FnOnce(&Path, &FakeNode) + Send + 'static,
+) -> std::thread::JoinHandle<bool> {
+    let exchange = rig.exchange.clone();
+    let state = std::sync::Arc::clone(&rig.node.state);
+    let port = rig.node.port;
+    let requests = std::sync::Arc::clone(&rig.node.requests);
+    std::thread::spawn(move || {
+        for _ in 0..600 {
+            if exchange.join(AUTHORIZATION_FILE).exists() {
+                let node = FakeNode {
+                    port,
+                    requests,
+                    state,
+                };
+                act(&exchange, &node);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    })
+}
+
+fn claimed_result(node: &FakeNode, hash: Option<Sha256Digest>) -> ResultFile {
+    let public = ConfigDocument::parse(&node.with(|st| st.text.clone()))
+        .unwrap()
+        .public_hash()
+        .to_string()
+        .parse()
+        .unwrap();
+    ResultFile {
+        version: EXCHANGE_VERSION,
+        administrator: key(OPERATOR_SECRET_HEX).public(),
+        node_did: node.did(),
+        revision: 1,
+        public_config_hash: hash.unwrap_or(public),
+    }
+}
+
+fn claim_node(node: &FakeNode) {
+    node.with(|st| {
+        st.admin = Some(key(OPERATOR_SECRET_HEX).public());
+        "ready".clone_into(&mut st.status);
+        st.head_revision = 1;
+    });
+}
+
+#[test]
+fn a_result_for_a_node_that_still_reports_itself_unclaimed_is_not_a_claim() {
+    let rig = Rig::new(FakeNode::start());
+    let hash = rig.write_challenge(changes());
+    let host = host_after_signature(&rig, |dir, node| {
+        // result.json is written, but the node was never claimed.
+        fs::write(dir.join(RESULT_FILE), claimed_result(node, None).to_bytes()).unwrap();
+    });
+    let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
+    assert!(host.join().unwrap());
+    assert_ne!(run.code, 0, "{}", run.stdout);
+    assert!(run.stderr.contains("the node does not"), "{}", run.stderr);
+    assert!(!rig.requests().iter().any(|r| r == "POST /api/v1/backup"));
+}
+
+#[test]
+fn a_result_whose_public_hash_is_not_the_nodes_is_not_reported_as_done() {
+    let rig = Rig::new(FakeNode::start());
+    let hash = rig.write_challenge(changes());
+    let host = host_after_signature(&rig, |dir, node| {
+        claim_node(node);
+        let forged = claimed_result(node, Some(Sha256Digest::of(b"another")));
+        fs::write(dir.join(RESULT_FILE), forged.to_bytes()).unwrap();
+    });
+    let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
+    assert!(host.join().unwrap());
+    assert_ne!(run.code, 0);
+    assert!(
+        run.stderr.contains("public configuration hash"),
+        "{}",
+        run.stderr
+    );
+    assert!(!rig.requests().iter().any(|r| r == "POST /api/v1/backup"));
+}
+
+#[test]
+fn a_new_challenge_while_waiting_is_not_signed_unasked() {
+    let rig = Rig::new(FakeNode::start());
+    let hash = rig.write_challenge(changes());
+    let host = host_after_signature(&rig, |dir, _| {
+        let path = dir.join(CHALLENGE_FILE);
+        let mut file = ChallengeFile::from_bytes(&fs::read(&path).unwrap()).unwrap();
+        file.challenge_id = ChallengeId::from_bytes([7; 16]);
+        fs::write(&path, file.to_bytes()).unwrap();
+    });
+    let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
+    assert!(host.join().unwrap());
+    assert_ne!(run.code, 0);
+    assert!(run.stderr.contains("new challenge"), "{}", run.stderr);
+}
+
+#[test]
+fn an_unclaimed_node_that_reports_degraded_is_not_taken_for_a_claimed_one() {
+    // A node whose signer has not answered is `degraded` at revision 0.
+    let rig = Rig::new(FakeNode::start());
+    rig.node.with(|st| "degraded".clone_into(&mut st.status));
+    let run = rig.connect(&["--yes"]);
+    assert_ne!(run.code, 0);
+    assert!(
+        run.stderr.contains("stratum-deploy --claim"),
+        "{}",
+        run.stderr
+    );
+    assert!(!rig.requests().iter().any(|r| r == "POST /api/v1/backup"));
+}

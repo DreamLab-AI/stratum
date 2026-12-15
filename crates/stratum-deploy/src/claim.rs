@@ -270,7 +270,7 @@ pub fn run(
         )?;
     }
     ui.line("")?;
-    ui.line("The host half of the claim is done. Not built yet: the operator-machine commands (`stratum connect`), the first backup, the first invitation and the TUI.")?;
+    ui.line("The host half of the claim is done. The first backup and the first invitation are made from your machine by `stratum connect`; the terminal interface is not built yet.")?;
     Ok(())
 }
 
@@ -901,7 +901,13 @@ fn obtain_challenge(
         "  {CHALLENGE_FILE}: created in {}",
         dir.path().display()
     ))?;
-    c.env.ui.line("  on your own machine, run (this flow cannot run it for you; `stratum connect` is the next slice):")?;
+    if let Ok(body) = stratum_node_core::ClaimBody::parse(file.claim_body.as_bytes()) {
+        c.env.ui.line(&format!(
+            "  the configuration hash this claim binds: {}",
+            body.config_sha256()
+        ))?;
+    }
+    c.env.ui.line("  on your own machine, run (this flow cannot run it for you). `stratum connect` shows you what it is about to sign and asks; to run it without being asked, add --yes --expect-config-sha256 <the hash above>:")?;
     c.env.ui.line(&format!(
         "    stratum connect --ssh {}@<this-host> --expect-node {node_did} --admin-port {} --gate-port {} --exchange {}",
         c.copts.operator_login,

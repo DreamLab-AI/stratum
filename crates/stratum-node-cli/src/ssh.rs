@@ -439,6 +439,61 @@ mod tests {
         assert!(check_exchange("/run/stratum-deploy/node-1").is_ok());
         assert_eq!(instance_of("/run/stratum-deploy/node-1"), Some("node-1"));
     }
+
+    fn local(dir: &Path) -> LocalRemote {
+        LocalRemote {
+            dir: dir.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_local_read_refuses_a_link_and_a_directory_and_bounds_the_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = local(tmp.path());
+        assert_eq!(remote.read("challenge.json", 10).unwrap(), Read::Absent);
+        fs::write(tmp.path().join("challenge.json"), b"0123456789abcdef").unwrap();
+        // One byte more than the bound, so an over-long file is told from an exact one.
+        assert_eq!(
+            remote.read("challenge.json", 10).unwrap(),
+            Read::Bytes(b"0123456789a".to_vec())
+        );
+        fs::rename(tmp.path().join("challenge.json"), tmp.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real"), tmp.path().join("challenge.json"))
+            .unwrap();
+        assert!(matches!(
+            remote.read("challenge.json", 10),
+            Err(CliError::Refused(_))
+        ));
+        fs::create_dir(tmp.path().join("result.json")).unwrap();
+        assert!(matches!(
+            remote.read("result.json", 10),
+            Err(CliError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_local_write_replaces_the_name_by_a_rename_and_leaves_no_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = local(tmp.path());
+        // A planted link at the name is replaced, never followed.
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, tmp.path().join("authorization")).unwrap();
+        remote.write_authorization("Nostr abc").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        let written = tmp.path().join("authorization");
+        assert!(fs::symlink_metadata(&written).unwrap().is_file());
+        assert_eq!(fs::read(&written).unwrap(), b"Nostr abc\n");
+        let names: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.starts_with(".authorization.")),
+            "{names:?}"
+        );
+    }
 }
 
 /// How long to wait for the forward's socket to appear.
