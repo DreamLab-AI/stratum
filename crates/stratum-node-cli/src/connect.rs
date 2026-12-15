@@ -59,6 +59,26 @@ pub(crate) const NO_REBIND_STATEMENT: &str =
      administrator for good. If the key file is lost, or the wrong key claims the node, the \
      only remedy is a new node. Keep a copy of the key file under your own custody.";
 
+/// Whether the host's clock reading and this machine's differ by more than
+/// [`MAX_CLOCK_SKEW_SECS`]: exactly the limit is accepted.
+pub(crate) fn clock_skew_exceeded(host: u64, ours: u64) -> bool {
+    host.abs_diff(ours) > MAX_CLOCK_SKEW_SECS
+}
+
+#[cfg(test)]
+mod skew_tests {
+    use super::clock_skew_exceeded;
+
+    #[test]
+    fn the_limit_itself_is_accepted_and_one_second_more_is_refused() {
+        assert!(!clock_skew_exceeded(1_000, 1_000));
+        assert!(!clock_skew_exceeded(1_030, 1_000));
+        assert!(!clock_skew_exceeded(1_000, 1_030));
+        assert!(clock_skew_exceeded(1_031, 1_000));
+        assert!(clock_skew_exceeded(1_000, 1_031));
+    }
+}
+
 /// How `stratum connect` reaches the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -188,7 +208,7 @@ impl Session {
         let claimant = key.public();
         let host = remote.clock()?;
         let ours = client::now()?.as_secs();
-        if host.abs_diff(ours) > MAX_CLOCK_SKEW_SECS {
+        if clock_skew_exceeded(host, ours) {
             return Err(CliError::Refused(format!(
                 "the host's clock reads {host} and this machine's reads {ours} (Unix seconds): \
                  they differ by more than {MAX_CLOCK_SKEW_SECS} seconds, and the node accepts a \
