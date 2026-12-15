@@ -138,6 +138,7 @@ async fn admit(app: &App, request: Request) -> Result<Request, ApiError> {
         host,
         method: parts.method.clone(),
         path: parts.uri.path().to_owned(),
+        query: parts.uri.query().map(str::to_owned),
         body,
         authorization,
         bootstrap_token,

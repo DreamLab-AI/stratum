@@ -16,7 +16,7 @@ use crate::key::{generate_key_file, load_key_file};
 use crate::output::{sanitize, Output};
 use crate::private_file::{self, ModePolicy};
 use crate::url::LoopbackUrl;
-use crate::views::{checkpoint_lines, status_lines};
+use crate::views::{audit_tail_lines, checkpoint_lines, status_lines};
 use crate::wire::{
     ApplyRequest, ApplyResponse, BackupManifest, BackupRequest, BackupResponse, ConfigResponse,
     PreviewRequest, PreviewResponse, Readyz, BACKUP_FILES, BACKUP_FILES_SEALED, BACKUP_FORMAT,
@@ -379,6 +379,18 @@ impl Session {
     pub fn audit_checkpoint(&self) -> Result<u8, CliError> {
         let view = self.audit_checkpoint_view()?;
         self.emit(&view.raw, &checkpoint_lines(&view.value))?;
+        Ok(exit::OK)
+    }
+
+    /// `stratum audit tail [--after <seq>] [--limit <n>]`: reads a bounded
+    /// page of audit records oldest first (TU30, TU32). Signed.
+    ///
+    /// # Errors
+    ///
+    /// Key, transport, protocol and server errors.
+    pub fn audit_tail(&self, after: Option<u64>, limit: Option<usize>) -> Result<u8, CliError> {
+        let view = self.audit_tail_view(after, limit)?;
+        self.emit(&view.raw, &audit_tail_lines(&view.value))?;
         Ok(exit::OK)
     }
 

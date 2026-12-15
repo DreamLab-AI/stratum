@@ -134,6 +134,25 @@ pub(crate) struct CheckpointResponse {
     pub(crate) node_did: DidNostr,
 }
 
+/// One record in `GET /api/v1/audit/records`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct AuditRecordView {
+    pub(crate) sequence: u64,
+    pub(crate) time: u64,
+    pub(crate) kind: String,
+    pub(crate) actor: String,
+    pub(crate) subject: Option<String>,
+}
+
+/// `GET /api/v1/audit/records` response.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct AuditRecordsResponse {
+    pub(crate) node_did: DidNostr,
+    pub(crate) latest_sequence: u64,
+    pub(crate) has_more: bool,
+    pub(crate) records: Vec<AuditRecordView>,
+}
+
 /// `POST /api/v1/backup` response.
 #[derive(Debug, Deserialize)]
 pub(crate) struct BackupResponse {

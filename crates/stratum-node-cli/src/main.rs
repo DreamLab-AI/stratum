@@ -1703,6 +1703,15 @@ enum BackupCommand {
 enum AuditCommand {
     /// Print the audit checkpoint `<seq>:<hex>` and the node DID.
     Checkpoint,
+    /// Print a bounded page of audit records oldest first.
+    Tail {
+        /// Return records strictly after this sequence number.
+        #[arg(long, value_name = "SEQ")]
+        after: Option<u64>,
+        /// Maximum number of records to return (bounded by the node).
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
 }
 
 /// `--set` and `--base-revision`, shared by preview and apply.
@@ -2045,6 +2054,9 @@ fn main() -> ExitCode {
         Command::Audit {
             command: AuditCommand::Checkpoint,
         } => session.audit_checkpoint(),
+        Command::Audit {
+            command: AuditCommand::Tail { after, limit },
+        } => session.audit_tail(after, limit),
         Command::Backup {
             command,
             operation_id,

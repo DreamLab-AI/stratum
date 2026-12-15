@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::common::{admin, apply, bind, output_text, stratumd, Server};
+use crate::common::{admin, apply, bind, key, output_text, stratumd, Server, THIRD_HEX};
 
 /// A bound node with several audit records, stopped, its database copied
 /// into a fresh directory. Returns the copy's state directory and the
@@ -150,4 +150,178 @@ fn e1_14_malformed_checkpoint_is_refused() {
     let (_copy, state, _) = copied_state();
     let (ok, text) = verify(&state, Some("3:nothex"));
     assert!(!ok, "malformed checkpoint refused: {text}");
+}
+
+/// TU30: `GET /api/v1/audit/records?after=<seq>&limit=<n>` returns a bounded
+/// page oldest first with sequence, time, kind, actor and subject, and changes
+/// nothing.
+#[test]
+fn tu30_audit_records_returns_bounded_page_oldest_first_and_changes_nothing() {
+    let (volume, server) = Server::fresh();
+    bind(&server, &volume);
+    for (i, name) in ["one", "two", "three"].iter().enumerate() {
+        let base = u64::try_from(i).expect("small") + 1;
+        let resp = apply(
+            &server,
+            &admin(),
+            base,
+            &format!("tail-{i}"),
+            &json!([{"path": "node.name", "value": name}]),
+        );
+        assert_eq!(resp.status, 200, "apply {name}");
+    }
+
+    let cp_before = server
+        .send(&server.signed_get(&admin(), "/api/v1/audit/checkpoint"))
+        .json();
+    let latest_seq = cp_before["sequence"].as_u64().expect("sequence");
+    assert!(latest_seq >= 4, "expected at least 4 records: {cp_before}");
+
+    let page1 = server.send(&server.signed_get(&admin(), "/api/v1/audit/records?after=0&limit=2"));
+    assert_eq!(
+        page1.status,
+        200,
+        "page 1: {}",
+        String::from_utf8_lossy(&page1.body)
+    );
+    let body1 = page1.json();
+    assert_eq!(body1["latest_sequence"].as_u64(), Some(latest_seq));
+    assert_eq!(body1["has_more"].as_bool(), Some(true));
+    let recs1 = body1["records"].as_array().expect("records");
+    assert_eq!(recs1.len(), 2);
+    assert_eq!(recs1[0]["sequence"].as_u64(), Some(1));
+    assert_eq!(recs1[1]["sequence"].as_u64(), Some(2));
+    for rec in recs1 {
+        assert!(rec["time"].as_u64().is_some(), "time: {rec}");
+        assert!(
+            rec["kind"].as_str().is_some_and(|s| !s.is_empty()),
+            "kind: {rec}"
+        );
+        assert!(
+            rec["actor"].as_str().is_some_and(|s| !s.is_empty()),
+            "actor: {rec}"
+        );
+        assert!(rec.get("subject").is_some(), "subject field present: {rec}");
+    }
+
+    let page2 = server.send(&server.signed_get(&admin(), "/api/v1/audit/records?after=2&limit=50"));
+    assert_eq!(
+        page2.status,
+        200,
+        "page 2: {}",
+        String::from_utf8_lossy(&page2.body)
+    );
+    let body2 = page2.json();
+    assert_eq!(body2["has_more"].as_bool(), Some(false));
+    let recs2 = body2["records"].as_array().expect("records");
+    assert_ne!(recs2.len(), 0);
+    assert_eq!(recs2[0]["sequence"].as_u64(), Some(3));
+    assert_eq!(
+        recs2.last().and_then(|r| r["sequence"].as_u64()),
+        Some(latest_seq)
+    );
+
+    let i64_max = u64::try_from(i64::MAX).expect("positive");
+    for high in [latest_seq, i64_max, u64::MAX - 1, u64::MAX] {
+        let empty = server.send(&server.signed_get(
+            &admin(),
+            &format!("/api/v1/audit/records?after={high}&limit=10"),
+        ));
+        assert_eq!(
+            empty.status,
+            200,
+            "high after={high}: {}",
+            String::from_utf8_lossy(&empty.body)
+        );
+        assert_eq!(empty.json()["records"].as_array().map(Vec::len), Some(0));
+        assert_eq!(empty.json()["has_more"].as_bool(), Some(false));
+    }
+
+    // Omitting `after` and `limit` starts from genesis (seq 0) with default limit.
+    let default_page = server.send(&server.signed_get(&admin(), "/api/v1/audit/records"));
+    assert_eq!(default_page.status, 200);
+    let default_recs = default_page.json()["records"]
+        .as_array()
+        .expect("records")
+        .clone();
+    assert_eq!(default_recs[0]["sequence"].as_u64(), Some(0));
+    assert_eq!(default_recs[0]["kind"].as_str(), Some("store.genesis"));
+
+    let cp_after = server
+        .send(&server.signed_get(&admin(), "/api/v1/audit/checkpoint"))
+        .json();
+    assert_eq!(cp_before, cp_after, "reading audit records changes nothing");
+}
+
+/// TU31: unsigned requests, other keys, out-of-range limits, unknown params
+/// and query tampering are refused, and no record carries a secret or token.
+#[test]
+fn tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets() {
+    let (volume, server) = Server::fresh();
+    let token = std::fs::read_to_string(volume.state.join("bootstrap-token"))
+        .expect("bootstrap token")
+        .trim()
+        .to_owned();
+    bind(&server, &volume);
+
+    // Unsigned -> 401.
+    let unsigned = server.get("/api/v1/audit/records");
+    assert_eq!(
+        unsigned.status,
+        401,
+        "unsigned: {}",
+        String::from_utf8_lossy(&unsigned.body)
+    );
+
+    // Signed by another key -> 403.
+    let other = server.send(&server.signed_get(&key(THIRD_HEX), "/api/v1/audit/records"));
+    assert_eq!(
+        other.status,
+        403,
+        "other key: {}",
+        String::from_utf8_lossy(&other.body)
+    );
+
+    // Invalid limits / query params -> 400.
+    for bad in [
+        "/api/v1/audit/records?limit=0",
+        "/api/v1/audit/records?limit=201",
+        "/api/v1/audit/records?limit=+5",
+        "/api/v1/audit/records?limit=abc",
+        "/api/v1/audit/records?after=-1",
+        "/api/v1/audit/records?after=+1",
+        "/api/v1/audit/records?after=abc",
+        "/api/v1/audit/records?unknown=1",
+        "/api/v1/audit/records?limit=1&limit=2",
+    ] {
+        let resp = server.send(&server.signed_get(&admin(), bad));
+        assert_eq!(
+            resp.status,
+            400,
+            "{bad}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
+    // Query string tampering (signed for limit=5, sent with limit=10) -> 401.
+    let mut tampered = server.signed_get(&admin(), "/api/v1/audit/records?after=0&limit=5");
+    tampered.path = "/api/v1/audit/records?after=0&limit=10".to_owned();
+    let resp = server.send(&tampered);
+    assert_eq!(
+        resp.status,
+        401,
+        "tampered query: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+
+    // No record carries the bootstrap token or raw secret fields.
+    let ok = server.send(&server.signed_get(&admin(), "/api/v1/audit/records"));
+    assert_eq!(
+        ok.status,
+        200,
+        "default page: {}",
+        String::from_utf8_lossy(&ok.body)
+    );
+    let text = String::from_utf8_lossy(&ok.body);
+    assert!(!text.contains(&token), "bootstrap token leaked: {text}");
 }

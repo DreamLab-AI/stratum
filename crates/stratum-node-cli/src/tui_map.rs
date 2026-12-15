@@ -130,6 +130,12 @@ const ACTIONS: &[Action] = &[
         ("checkpoint_lines", "views.rs"),
         ("audit_checkpoint", "session.rs"),
     ),
+    view(
+        "audit tail",
+        "audit_tail_view",
+        ("audit_tail_lines", "views.rs"),
+        ("audit_tail", "session.rs"),
+    ),
     // TU40. The CLI asks no question for invitation create, invitation
     // revoke and backup make, so there is no text to share.
     op(
