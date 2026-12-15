@@ -360,6 +360,15 @@ impl SignerBridge {
         self.lock().last_boot.is_some()
     }
 
+    /// Actively probes the signer with `GET /v1/keys` when it has not yet
+    /// answered, recording its boot identifier on success (issue #104).
+    pub(crate) fn probe_answered(&self) -> bool {
+        if self.has_answered() {
+            return true;
+        }
+        self.list_keys().is_ok()
+    }
+
     /// Queries `GET /v1/keys` and records the boot identifier it carries.
     pub(crate) fn list_keys(&self) -> Result<KeyListResponse, SignerBridgeError> {
         let list = self.client.list_keys()?;

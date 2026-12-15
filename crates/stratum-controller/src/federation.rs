@@ -109,7 +109,7 @@ pub(crate) async fn run(app: App) {
     let sub_task = tokio::spawn(async move {
         let probe = sub_app.clone();
         let waited = wait_until(
-            move || probe.signer.has_answered(),
+            move || probe.signer.probe_answered(),
             SIGNER_WAIT,
             SIGNER_WAIT_TICK,
             sub_app.shutdown.subscribe(),
@@ -785,9 +785,14 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
             }
         }
         Ok(InboxCommit::Duplicate) => {
+            static DUPLICATE_WRAP_COUNT: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let duplicates =
+                DUPLICATE_WRAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             tracing::debug!(
                 sender = %msg.sender,
                 rumor_id = %msg.rumor_id,
+                duplicates,
                 "deduplicated inbound federation message"
             );
         }
