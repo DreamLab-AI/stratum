@@ -463,7 +463,9 @@ fn e3b_18_a_job_runs_in_its_own_group_with_only_its_environment_and_the_lease_di
         "nothing inherited: {names:?}"
     );
     let args = eventually("the job's arguments", || {
-        std::fs::read_to_string(record.with_extension("args")).ok()
+        std::fs::read_to_string(record.with_extension("args"))
+            .ok()
+            .filter(|a| !a.is_empty())
     });
     assert_eq!(
         args.lines().collect::<Vec<_>>(),

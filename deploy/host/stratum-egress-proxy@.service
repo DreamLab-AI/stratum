@@ -60,7 +60,10 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LimitCORE=0
 # One descriptor a member connection and one an upstream connection.
 LimitNOFILE=4096
-TasksMax=512
+# The 1024 connections are async tasks, not OS tasks. Threads come from
+# the runtime workers and the blocking pool that name lookups use (512 by
+# default), so 512 left no room for the workers beside a full pool.
+TasksMax=1536
 MemoryMax=1G
 
 [Install]

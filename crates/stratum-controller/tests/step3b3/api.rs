@@ -200,6 +200,49 @@ fn e3b_22_a_restart_stops_a_removed_members_workspace_worker() {
     drop(node);
 }
 
+/// #76: a finished purge is not proof that a removed member's containers
+/// are stopped (the purge runs offline and deletes pod data only), so a
+/// restart sweeps a purged removed member too. Its worker is still found
+/// and stopped.
+#[test]
+fn e3b_22_a_restart_stops_the_worker_of_a_removed_member_whose_purge_is_done() {
+    let work = slot_node(vec![slot("slot0"), slot("slot1")]);
+    let application = approved(&work, 0xab, "write");
+    installed_on(&work.node, &tenant_a(), &application, "write", "slot0");
+    let a = tenant_a().public();
+    let (generation, not_before) = removed(&work.node, &tenant_a());
+    work.runner.fail_owner_stops();
+    work.runner.insert_workspace(a, generation, "slot0");
+    work.node.clock.set(not_before + 1);
+    let now = UnixTime::from_secs(work.node.now());
+    {
+        let mut store = work.node.store();
+        store
+            .begin_purge(a, now, Actor::Operator)
+            .expect("begin the purge");
+        store
+            .finish_purge(a, generation, now, Actor::Operator)
+            .expect("finish the purge");
+    }
+    let done = work.node.store().member(a).expect("read").expect("member");
+    assert!(
+        matches!(done.purge(), stratum_store::PurgeProgress::Done { .. }),
+        "the purge is done"
+    );
+
+    let (node, runner, _pod, _volume) = crate::slots::restarted_with_the_runner_down(work);
+    runner.allow_owner_stops();
+    runner.come_up();
+    wait_for("the purged member's worker to be stopped", || {
+        runner.workspaces().is_empty()
+    });
+    assert!(
+        runner.calls().contains(&RunnerCall::StopOwner(a)),
+        "the sweep stopped the owner although its purge was done"
+    );
+    drop(node);
+}
+
 /// Finding 4 of the alpha.22 external review: a failed full scan at start
 /// (a transient store read error) must not lose the sweep. One scan fails,
 /// reads then succeed, and with no further administrative mutation the
@@ -562,7 +605,25 @@ fn e3b_38_an_operation_id_finished_for_one_members_slot_is_a_conflict_for_the_ne
         "B's slot did not move"
     );
     assert_eq!(wipes(&work.runner).len(), 1, "nothing more was wiped");
-    assert_eq!(node.audit_len(), audit, "the refusal wrote nothing");
+    // `audit_len()` is already the next sequence number, so `from = audit`
+    // is the first record written after the snapshot. Every record since
+    // then is a failure except `key.*`. The one background task that
+    // records anything for the members removed above is the key sync worker
+    // (`keysync.rs` `pass`, through `reconcile_keys`, which writes `key.*`
+    // records); it is the suspected source of the stray record in #130, not
+    // an observed one. The refusal route (`release_workspace`) never writes
+    // a key record, so the exclusion cannot hide the refusal's own write.
+    let new_audit: Vec<_> = node
+        .store()
+        .audit_entries(audit, 50)
+        .expect("audit entries")
+        .into_iter()
+        .filter(|e| !e.record().action().starts_with("key."))
+        .collect();
+    assert!(
+        new_audit.is_empty(),
+        "the refusal wrote an audit record: {new_audit:?}"
+    );
 
     // The wipe route: B purged, its slot waiting for a wipe.
     let not_before = node
