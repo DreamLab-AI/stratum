@@ -167,6 +167,21 @@ pub(super) fn preview(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
     let changes = wire::changes(request.changes);
     let result = preview_changes(&base_text, &changes)
         .map_err(|err| ApiError::invalid(wire::preview_error_list(&err)))?;
+    let mut errors = wire::validation_error_list(result.errors());
+    if let (Some(doc), Some(list)) = (result.document(), errors.as_array_mut()) {
+        // Same check and message as `apply` and `claim`: the host's own
+        // addresses are known here, not in the pure rules. The entry is built
+        // by hand, as `admin.rs` does, with the shape of a `ValidationError`.
+        if let Some(index) =
+            stratum_node_core::first_overlap(doc.config().egress_lan_cidrs(), &app.host_addresses)
+        {
+            list.push(serde_json::json!({
+                "kind": "conflict",
+                "path": "egress.lan_cidrs",
+                "message": format!("entry {} holds an address of the node's host", index + 1),
+            }));
+        }
+    }
     Ok(json(
         StatusCode::OK,
         &PreviewResponse {
@@ -175,7 +190,7 @@ pub(super) fn preview(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Resp
             diff: result.diff(),
             changes: result.changes(),
             strictest_apply_class: result.strictest_apply_class(),
-            errors: result.errors(),
+            errors,
         },
     ))
 }

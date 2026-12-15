@@ -477,3 +477,31 @@ fn a_claim_whose_lan_cidrs_cover_a_host_address_is_refused() {
     );
     assert_eq!(head_revision(&server.state), 0, "still nothing claimed");
 }
+
+/// Issue #57: `POST /api/v1/config/preview` checks `egress.lan_cidrs` against
+/// the host's own addresses, matching `apply` and `claim`.
+#[test]
+fn preview_reports_lan_cidrs_overlapping_a_host_address() {
+    let volume = crate::common::Volume::new();
+    let options = stratum_controller::ServeOptions::new(&volume.state, volume.signer_admin())
+        .with_listen(crate::common::loopback0())
+        .with_host_addresses(vec![
+            stratum_node_core::Cidr::parse("192.168.10.7/32").unwrap()
+        ]);
+    let server = Server::try_start_with(options, &ManualClock::new(T0)).expect("starts");
+    let body = json!({
+        "base_revision": 0,
+        "changes": [{"path": "egress.lan_cidrs", "value": ["192.168.10.0/24"]}],
+    })
+    .to_string();
+    let resp = server.post("/api/v1/config/preview", body.as_bytes());
+    assert_eq!(resp.status, 200, "preview: {}", resp.text());
+    let errors = resp.json()["errors"].as_array().unwrap().clone();
+    assert_eq!(errors.len(), 1, "errors: {errors:?}");
+    assert_eq!(errors[0]["kind"], "conflict");
+    assert_eq!(errors[0]["path"], "egress.lan_cidrs");
+    assert_eq!(
+        errors[0]["message"],
+        "entry 1 holds an address of the node's host"
+    );
+}

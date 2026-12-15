@@ -34,7 +34,7 @@ pub(crate) struct PreviewResponse<'a> {
     pub(crate) diff: &'a str,
     pub(crate) changes: &'a [FieldChange],
     pub(crate) strictest_apply_class: Option<ApplyClass>,
-    pub(crate) errors: &'a [ValidationError],
+    pub(crate) errors: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
