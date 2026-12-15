@@ -78,6 +78,9 @@ pub enum Stage {
     Accounts,
     /// Optional downloads of the extras archive and `slirp4netns`.
     Download,
+    /// S3: the node account's own rootless Docker daemon, by
+    /// `stratum-host.sh node-daemon`, through `stratum-instance`.
+    NodeDaemon,
     /// S4: `stratum-host.sh prepare`, through `stratum-instance`.
     HostPrepare,
     /// S5: the images, built on the host.
@@ -85,21 +88,24 @@ pub enum Stage {
 }
 
 /// Every implemented stage of the full profile, in order.
-pub const BUILT: [Stage; 5] = [
+pub const BUILT: [Stage; 6] = [
     Stage::Inputs,
     Stage::Accounts,
     Stage::Download,
+    Stage::NodeDaemon,
     Stage::HostPrepare,
     Stage::Images,
 ];
 
 /// The stages of the pods-only profile: no host preparation, because
 /// `stratum-host.sh prepare` makes the tenant account, its daemon and the
-/// bridge directories, none of which a node without a work plane has.
-pub const BUILT_PODS_ONLY: [Stage; 4] = [
+/// bridge directories, none of which a node without a work plane has. The
+/// node account's own daemon (S3) is the one thing both profiles need.
+pub const BUILT_PODS_ONLY: [Stage; 5] = [
     Stage::Inputs,
     Stage::Accounts,
     Stage::Download,
+    Stage::NodeDaemon,
     Stage::Images,
 ];
 
@@ -113,7 +119,7 @@ pub fn stages_for(profile: Profile) -> &'static [Stage] {
 }
 
 /// The stages of the design that are not built yet, named in the closing text.
-pub const NOT_BUILT: &str = "S3 rootless Docker for the node account (needs a new host script item: make that daemon by hand until then), loading image archives into it (the same missing entry), S6 node start, S7 work plane, S8 claim, S9 restart for the origin, S10 signer recipients, S11 and S12 on the operator's machine, S13 public name; the small-host profile's settings";
+pub const NOT_BUILT: &str = "an undo for the node account's daemon (stratum-host.sh undo never touches it), loading image archives into the tenant account's daemon, S6 node start, S7 work plane, S8 claim, S9 restart for the origin, S10 signer recipients, S11 and S12 on the operator's machine, S13 public name; the small-host profile's settings";
 
 /// The items of `stratum-host.sh` that `prepare` owns and `check` reports as
 /// PASS or FAIL: 0 (the node account it reads) and 1 to 6. Item 8 is
@@ -166,6 +172,60 @@ pub fn owned_items_ok(code: i32, output: &str) -> Result<(), String> {
     } else {
         Err(format!(
             "the check printed no PASS line for item(s) {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// The checks of `stratum-host.sh node-daemon check` that must each print a
+/// `PASS` line before the node account's daemon counts as ready.
+const NODE_DAEMON_ITEMS: [&str; 4] = ["linger", "cgroups", "files", "daemon"];
+
+/// Reads the `PASS  node-daemon <item>: ...` and `FAIL  node-daemon <item>: ...`
+/// lines of `host node-daemon check` and says whether every item has a `PASS`
+/// line and none has a `FAIL`. The verdict is the lines and the exit status,
+/// together: `check` exits 0 or 1, and any other status is a script error. A
+/// `WARN` line (a file that differs on a daemon someone else made) is not a
+/// failure.
+///
+/// # Errors
+/// The first failing line, or the items that have no `PASS` line.
+pub fn node_daemon_ok(code: i32, output: &str) -> Result<(), String> {
+    if code != 0 && code != 1 {
+        return Err(format!(
+            "the check exited with status {code}, which is an error and not a verdict (it exits 0 or 1)"
+        ));
+    }
+    let mut passed = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(verdict), Some("node-daemon"), Some(item)) =
+            (words.next(), words.next(), words.next())
+        else {
+            continue;
+        };
+        let item = item.trim_end_matches(':');
+        match verdict {
+            "FAIL" => return Err(line.trim().to_owned()),
+            "PASS" => {
+                passed.insert(item.to_owned());
+            }
+            _ => {}
+        }
+    }
+    let missing: Vec<&str> = NODE_DAEMON_ITEMS
+        .iter()
+        .copied()
+        .filter(|i| !passed.contains(*i))
+        .collect();
+    if code == 1 && missing.is_empty() {
+        return Err("the check exited 1 though no line failed".to_owned());
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the check printed no PASS line for: {}",
             missing.join(", ")
         ))
     }
@@ -234,6 +294,37 @@ fn host_command(env: &Env<'_, '_>, sub: &str, extra: &[&str], effect: Effect) ->
     wrapper(env, &refs, effect)
 }
 
+/// `stratum-instance <instance> host node-daemon <sub> [the two inputs] [extra...]`.
+/// The wrapper passes the script only the instance's node user, state
+/// directory and socket; the flow adds the two inputs and what the call needs.
+pub(crate) fn node_daemon_command(
+    env: &Env<'_, '_>,
+    sub: &str,
+    extra: &[&str],
+    effect: Effect,
+) -> Command {
+    let mut args: Vec<String> = vec!["host".into(), "node-daemon".into(), sub.into()];
+    // `load-image` is given its file and digest, and needs no installer input.
+    if sub != "load-image" {
+        for (flag, art) in [
+            ("--rootless-extras", &env.opts.extras),
+            ("--slirp4netns", &env.opts.slirp),
+        ] {
+            if let Some(art) = art {
+                args.extend([
+                    flag.to_owned(),
+                    art.path.to_string_lossy().into_owned(),
+                    format!("{flag}-sha256"),
+                    art.sha256.clone(),
+                ]);
+            }
+        }
+    }
+    args.extend(extra.iter().map(|e| (*e).to_owned()));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    wrapper(env, &refs, effect)
+}
+
 pub(crate) fn run(env: &mut Env<'_, '_>, cmd: &Command) -> Result<Outcome, Failure> {
     env.exec.run(cmd).map_err(|err| Failure {
         what: cmd.display(),
@@ -261,6 +352,7 @@ impl Stage {
             Self::Inputs => "inputs",
             Self::Accounts => "accounts",
             Self::Download => "download",
+            Self::NodeDaemon => "node_daemon",
             Self::HostPrepare => "host_prepare",
             Self::Images => "images",
         }
@@ -273,8 +365,9 @@ impl Stage {
             Self::Inputs => "S1 inputs: the operator's public key and age recipient",
             Self::Accounts => "S2 accounts: the node daemon account",
             Self::Download => "Downloads: the rootless extras archive and slirp4netns",
+            Self::NodeDaemon => "S3 rootless Docker for the node account",
             Self::HostPrepare => "S4 host preparation: stratum-host.sh prepare",
-            Self::Images => "S5 images: build them on this host",
+            Self::Images => "S5 images: build them on this host, or load archives",
         }
     }
 
@@ -285,8 +378,9 @@ impl Stage {
             Self::Inputs => "Takes your public key and your public age recipient. Both are public. A secret key (`nsec1...`, `AGE-SECRET-KEY-...`) is refused and not echoed. The claim, in a later stage, is made for that key, and the first backups are encrypted to that recipient. The operator seat cannot be moved to another key: a lost key, or a claim made with the wrong key, means a new node.",
             Self::Accounts => "Creates the node daemon account if it does not exist, as an ordinary account (so that it gets subordinate ID ranges, which `prepare` needs and never adds) with no login shell, a locked password and no authorized_keys, because until the node is claimed this account can read the bootstrap token. An account that already exists is never changed: it is checked, and any exposure is shown for you to acknowledge.",
             Self::Download => "Downloads the files you named with --rootless-extras-url or --slirp4netns-url, after showing each URL and the SHA-256 you gave and asking. A file whose digest differs is deleted and the stage stops.",
+            Self::NodeDaemon => "Gives the node account (not the tenant account) a rootless Docker daemon, by `stratum-host.sh node-daemon`: lingering, so its user manager and /run/user/<id> stay up with no login, the rootless extras and slirp4netns installed into the account's own bin directory by the account itself, and Docker's own setup tool run as that account. **A daemon the account already has is never reinstalled, reconfigured, enabled or restarted**: if it works the stage is already done (with warnings for what it cannot fix), and if it does not the stage refuses and says why. The one exception is the command's own unfinished install, which it finishes. It reads the user manager's cgroup and the daemon's live-restore setting and changes neither. It writes what it made into its own record, `stratum-node-daemon.state`; there is no undo for it (`host undo` does not know it).",
             Self::HostPrepare => "Runs `stratum-host.sh prepare` through `stratum-instance`: the tenant daemon account, subordinate ID ranges, lingering, the rootless daemon files, the bridge directories and the state directory. It creates only what is missing, and `undo` reverses what it records.",
-            Self::Images => "Builds the images from the release's checksummed sources, by `stratum-instance <instance> node build` (and `tenant build` for the full profile's runner), as the node and tenant accounts. First it asks Compose which images the node project resolves to and refuses a set that lacks one of the profile's images or, for pods-only, still holds the proxy's, which is what shows that the pods-only overlay took effect (other overlays may add images; they are listed). The build downloads pinned inputs, listed first, and takes a long time. Nothing caps its memory.",
+            Self::Images => "With `--images archive`, loads each verified archive into the node account's daemon (`stratum-instance <instance> host node-daemon load-image`), and the script copies each file once into a root-private file, checks the digest of the copy and loads that copy (the copy needs the archive's size free beside its state file), reports any tag the load moved, and fails a tag outside the images the node project resolves to. Otherwise builds the images from the release's checksummed sources, by `stratum-instance <instance> node build` (and `tenant build` for the full profile's runner), as the node and tenant accounts. First it asks Compose which images the node project resolves to and refuses a set that lacks one of the profile's images or, for pods-only, still holds the proxy's, which is what shows that the pods-only overlay took effect (other overlays may add images; they are listed). The build downloads pinned inputs, listed first, and takes a long time. Nothing caps its memory.",
         }
     }
 
@@ -343,6 +437,26 @@ impl Stage {
                 Ok(Check::Done)
             }
             Self::Images => images::check(env).map(Check::Unknown),
+            Self::NodeDaemon => {
+                let name = env.inst.node_user.clone();
+                // On a dry run of a fresh host the node account is not made yet (S2
+                // only shows its command), and the script cannot look at an account
+                // that is not there.
+                if env.facts.account(&name).is_none() {
+                    return Ok(Check::Pending(format!(
+                        "the node account {name} does not exist yet, so it has no daemon"
+                    )));
+                }
+                let out = run(env, &node_daemon_command(env, "check", &[], Effect::Reads))
+                    .map_err(|f| DeployError::failed(format!("{}: {}", f.what, f.output)))?;
+                Ok(match node_daemon_ok(out.code, &out.stdout) {
+                    Ok(()) => Check::Done,
+                    Err(why) => Check::Pending(format!(
+                        "stratum-host.sh node-daemon check: {}",
+                        last_line(&why)
+                    )),
+                })
+            }
             Self::HostPrepare => {
                 let out = run(env, &host_command(env, "check", &[], Effect::Reads))
                     .map_err(|f| DeployError::failed(format!("{}: {}", f.what, f.output)))?;
@@ -372,6 +486,11 @@ impl Stage {
                 lines.extend(images::commands(env).iter().map(Command::display));
                 lines
             }
+            Self::NodeDaemon => vec![
+                node_daemon_command(env, "prepare", &["--dry-run"], Effect::Reads).display(),
+                node_daemon_command(env, "prepare", &[], Effect::Changes).display(),
+                node_daemon_command(env, "check", &[], Effect::Reads).display(),
+            ],
             Self::HostPrepare => vec![
                 host_command(env, "prepare", &["--dry-run"], Effect::Reads).display(),
                 host_command(env, "prepare", &[], Effect::Changes).display(),
@@ -422,10 +541,15 @@ impl Stage {
                 }
                 Ok(true)
             }
+            Self::Images if env.opts.images == ImageSource::Archive => {
+                env.ui.line("Each archive is copied once into a root-private file by the script, which checks the digest of the copy and loads only that copy into the node account's daemon.")?;
+                env.ui.yes_no("Load those archives?")
+            }
             Self::Images => {
                 env.ui.line("This build runs for a long time, fetches the inputs listed above, and nothing limits its memory.")?;
                 env.ui.yes_no("Fetch those inputs and build?")
             }
+            Self::NodeDaemon => confirm_node_daemon(env),
             Self::HostPrepare => {
                 let tenant = env.inst.tenant_user.clone();
                 if env.opts.profile != Profile::Full {
@@ -528,6 +652,7 @@ impl Stage {
             }
             Self::Download => download_all(env),
             Self::Images => images::execute(env),
+            Self::NodeDaemon => execute_node_daemon(env),
             Self::HostPrepare => {
                 let dry = run_ok(
                     env,
@@ -554,6 +679,115 @@ impl Stage {
             }
         }
     }
+}
+
+/// S3: the dry run, the change, then the check that judges it.
+fn execute_node_daemon(env: &mut Env<'_, '_>) -> Result<(), Failure> {
+    let node = env.inst.node_user.clone();
+    let dry = run_ok(
+        env,
+        &node_daemon_command(env, "prepare", &["--dry-run"], Effect::Reads),
+    )
+    .map_err(|f| with_linger_hint(f, &node))?;
+    env.ui.external(4, &dry.stdout).map_err(|e| Failure {
+        what: "output".into(),
+        output: e.to_string(),
+    })?;
+    let done = run_ok(
+        env,
+        &node_daemon_command(env, "prepare", &[], Effect::Changes),
+    )
+    .map_err(|f| with_linger_hint(f, &node))?;
+    env.ui.external(4, &done.stdout).map_err(|e| Failure {
+        what: "output".into(),
+        output: e.to_string(),
+    })?;
+    let check = node_daemon_command(env, "check", &[], Effect::Reads);
+    let after = run(env, &check)?;
+    node_daemon_ok(after.code, &after.stdout).map_err(|why| Failure {
+        what: format!("{} (exit {})", check.display(), after.code),
+        output: format!("{why}\n{}{}", after.stdout, after.stderr),
+    })
+}
+
+/// What to do when `prepare` refused a daemon this command made because lingering
+/// is off for the node account: it never turns lingering back on for a daemon that
+/// is already there, so without this the stage would only say it refused. Empty
+/// when the output has no such line.
+fn linger_hint(output: &str, node: &str) -> String {
+    // Only for "lingering is off": "lingering is on but user@N.service is not running" is
+    // not cured by enabling lingering.
+    if output.contains("FAIL  node-daemon linger: lingering is off") {
+        format!("\nLingering is off for `{node}`, so its user manager and rootless daemon stop with its last session. `node-daemon prepare` does not change a daemon that is there. As root run `loginctl enable-linger {node}` (it changes the logind state of that account only), then run the flow again.")
+    } else {
+        String::new()
+    }
+}
+
+fn with_linger_hint(mut f: Failure, node: &str) -> Failure {
+    let hint = linger_hint(&f.output, node);
+    f.output.push_str(&hint);
+    f
+}
+
+/// S3's confirmation: the script's own dry run says what it would do on this
+/// host, and the node account's name is typed when it would change lingering.
+fn confirm_node_daemon(env: &mut Env<'_, '_>) -> Result<bool, DeployError> {
+    let node = env.inst.node_user.clone();
+    // The script's own dry run says what it would do on this host, and
+    // refuses (exit 1) a daemon that is there and not as it should be.
+    let dry = env
+        .exec
+        .run(&node_daemon_command(
+            env,
+            "prepare",
+            &["--dry-run"],
+            Effect::Reads,
+        ))
+        .map_err(|e| {
+            DeployError::failed(format!(
+                "the dry run of node-daemon prepare could not start: {e}"
+            ))
+        })?;
+    if !dry.success() {
+        // The refusal's reason is in the lines before the last one, which only
+        // says that nothing was changed: show it all, escaped.
+        env.ui
+            .external(4, &format!("{}\n{}", dry.stdout, dry.stderr))?;
+        let reason = dry
+            .stdout
+            .lines()
+            .find(|l| l.contains("REFUSED"))
+            .or_else(|| dry.stdout.lines().find(|l| l.starts_with("FAIL")))
+            .map_or_else(
+                || last_line(&format!("{}\n{}", dry.stdout, dry.stderr)),
+                last_line,
+            );
+        let hint = linger_hint(&dry.stdout, &node);
+        return Err(DeployError::failed(format!(
+            "the dry run of node-daemon prepare failed (exit {}): {reason}{hint}",
+            dry.code
+        )));
+    }
+    // Lingering changes the account's logind state (it keeps a user manager
+    // running for an account that never logs in), so it is typed, like an
+    // account change.
+    let changes: Vec<&str> = dry
+        .stdout
+        .lines()
+        .filter(|l| changes_an_account(l))
+        .map(str::trim)
+        .collect();
+    if changes.is_empty() {
+        return Ok(true);
+    }
+    env.ui.line(&format!("`node-daemon prepare` would change the logind state of the node account `{node}` (the account itself is not modified):"))?;
+    env.ui.external(4, &changes.join("\n"))?;
+    env.ui.line("  Lingering keeps this account's user manager and its /run/user directory running with no login, which is what a rootless daemon needs. It does not give the account a shell: the account stays nologin.")?;
+    env.ui.typed(
+        &format!("Type the account name `{node}` to allow that:"),
+        &node,
+    )
 }
 
 /// Fetches each pending download into the flow's own directory, checks its
@@ -839,7 +1073,74 @@ pub fn check_digest(text: &str) -> Result<String, DeployError> {
 
 #[cfg(test)]
 mod tests {
-    use super::owned_items_ok;
+    use super::{linger_hint, node_daemon_ok, owned_items_ok};
+
+    #[test]
+    fn the_enable_linger_hint_is_only_for_lingering_that_is_off() {
+        let off = "FAIL  node-daemon linger: lingering is off for stratum-node: the daemon stops\n";
+        assert!(linger_hint(off, "stratum-node").contains("loginctl enable-linger stratum-node"));
+        let not_running =
+            "FAIL  node-daemon linger: lingering is on but user@901.service is not running\n";
+        assert_eq!(linger_hint(not_running, "stratum-node"), "");
+        assert_eq!(linger_hint("PASS  node-daemon linger: ok\n", "n"), "");
+    }
+
+    fn nd(lines: &[(&str, &str)]) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for (v, i) in lines {
+            let _ = writeln!(text, "{v}  node-daemon {i}: detail");
+        }
+        text
+    }
+
+    #[test]
+    fn the_node_daemon_verdict_needs_every_item_to_pass_and_the_exit_status_to_agree() {
+        let all = [
+            ("PASS", "linger"),
+            ("PASS", "cgroups"),
+            ("PASS", "files"),
+            ("PASS", "daemon"),
+        ];
+        assert_eq!(node_daemon_ok(0, &nd(&all)), Ok(()));
+        // A WARN line (files that differ on a daemon someone else made) is not a failure.
+        let mut warned = nd(&all);
+        warned.push_str("WARN  node-daemon files: differs\n");
+        assert_eq!(node_daemon_ok(0, &warned), Ok(()));
+        // A FAIL line is named, whatever the exit status says.
+        let failing = nd(&[("PASS", "linger"), ("FAIL", "daemon")]);
+        assert_eq!(
+            node_daemon_ok(1, &failing),
+            Err("FAIL  node-daemon daemon: detail".to_owned())
+        );
+        assert!(node_daemon_ok(0, &failing).is_err());
+        // A missing item is not a pass: four lines are not four items.
+        let two_files = nd(&[
+            ("PASS", "linger"),
+            ("PASS", "cgroups"),
+            ("PASS", "files"),
+            ("PASS", "files"),
+        ]);
+        assert!(node_daemon_ok(0, &two_files)
+            .unwrap_err()
+            .contains("daemon"));
+        // A name the flow does not know does not stand in for one it does.
+        let other = nd(&[
+            ("PASS", "linger"),
+            ("PASS", "cgroups"),
+            ("PASS", "files"),
+            ("PASS", "tenant-daemon"),
+        ]);
+        assert!(node_daemon_ok(0, &other).is_err());
+        // Exit 1 with nothing failing, and any other status, are errors and not verdicts.
+        assert!(node_daemon_ok(1, &nd(&all)).is_err());
+        for code in [2, 127, -1] {
+            assert!(node_daemon_ok(code, &nd(&all))
+                .unwrap_err()
+                .contains("error"));
+        }
+        assert!(node_daemon_ok(0, "").is_err());
+    }
 
     fn lines(items: &[(&str, u8)]) -> String {
         items

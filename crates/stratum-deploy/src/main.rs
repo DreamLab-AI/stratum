@@ -46,11 +46,14 @@ struct Cli {
     #[arg(long, value_enum, default_value = "full")]
     profile: ProfileArg,
     /// Where the images come from. `build` is the default. `pull` is refused
-    /// (no image is published) and `archive` only checks digests.
+    /// (no image is published). `archive` loads each `--image-archive` into
+    /// the node account's daemon (pods-only profile only) after checking its
+    /// digest.
     #[arg(long, value_enum, default_value = "build")]
     images: ImagesArg,
-    /// An image archive (`docker save` output) to check, repeatable; each
-    /// needs an `--image-archive-sha256` in the same order.
+    /// An image archive (`docker save` output) to load, repeatable; each
+    /// needs an `--image-archive-sha256` in the same order. It must sit in a
+    /// directory that root owns and no one else can write.
     #[arg(long, value_name = "FILE")]
     image_archive: Vec<String>,
     /// The SHA-256 of the archive given at the same position.

@@ -90,8 +90,9 @@ fn gd20_a_pods_only_run_creates_no_tenant_account_and_runs_no_host_preparation()
     assert!(
         calls
             .iter()
-            .all(|c| !c.starts_with("host ") && !c.starts_with("tenant ")),
-        "no host script item and no tenant project command ran: {calls:?}"
+            .all(|c| (!c.starts_with("host ") || c.starts_with("host node-daemon "))
+                && !c.starts_with("tenant ")),
+        "no tenant host script item and no tenant project command ran (only the node account's own daemon check): {calls:?}"
     );
     assert!(
         !h.0.borrow().accounts.contains_key("stratum-jobs"),
@@ -499,7 +500,7 @@ fn gd30_the_build_text_lists_the_pinned_inputs_the_estimate_and_the_missing_cap_
         "30 to 90 minutes",
         "not measured",
         "nothing caps the build's memory",
-        "must already be running",
+        "made by stage S3 before this one",
         "forum node build",
     ] {
         let at = stage
@@ -533,11 +534,19 @@ fn gd30_a_dry_run_reads_the_configuration_and_builds_nothing() {
 }
 
 #[test]
-fn gd30_without_a_daemon_for_the_node_account_the_build_fails_with_a_remedy_and_nothing_else_runs()
-{
+fn gd30_a_build_that_cannot_reach_the_daemon_fails_with_a_remedy_and_nothing_else_runs() {
+    // The daemon exists (S3 finds it healthy) but the instance file names a socket that
+    // is not the account's: Docker's own refusal, modelled from the client's message.
     let tmp = tempfile::tempdir().unwrap();
     let h = host(tmp.path());
-    h.with(|w| w.node_daemon = false);
+    h.with(|w| {
+        let key = std::path::PathBuf::from("/etc/stratum/instances/forum.env");
+        let text = w.texts[&key].clone();
+        w.texts.insert(
+            key,
+            format!("{text}STRATUM_NODE_DOCKER_SOCKET=/run/user/1234/docker.sock\n"),
+        );
+    });
     let run = run_agreeing(&h, tmp.path(), &options());
     let err = run.result.unwrap_err();
     assert_eq!(err.exit_code(), 1);
@@ -547,9 +556,8 @@ fn gd30_without_a_daemon_for_the_node_account_the_build_fails_with_a_remedy_and_
         run.out
     );
     assert!(
-        run.out
-            .contains("no running rootless Docker daemon, which this flow does not make yet"),
-        "{}",
+        run.out.contains("STRATUM_NODE_DOCKER_SOCKET"),
+        "the remedy names the key: {}",
         run.out
     );
     let calls = wrapper_calls(&h);
@@ -609,25 +617,42 @@ fn gd31_pulled_images_are_refused_before_anything_is_fetched() {
     );
 }
 
-#[test]
-fn gd32_archives_are_loaded_only_if_their_digest_matches_and_loading_is_not_built() {
-    let tmp = tempfile::tempdir().unwrap();
-    let h = host(tmp.path());
+/// The pods-only options for `--images archive` with one archive of digest `sha`.
+fn archive_options(sha: &str) -> Options {
+    let mut opts = pods_options();
+    opts.images = ImageSource::Archive;
+    opts.archives = vec![stratum_deploy::preflight::Artifact {
+        path: "/srv/in/node-images.tar".into(),
+        sha256: sha.to_owned(),
+    }];
+    opts
+}
+
+fn archive_host(root: &Path) -> FakeHost {
+    let h = pods_host(root);
     h.with(|w| {
         w.files
             .insert("/srv/in/node-images.tar".into(), ("cc".repeat(32), None));
     });
-    let mut opts = options();
-    opts.images = ImageSource::Archive;
+    h
+}
+
+#[test]
+fn gd32_archives_are_checked_before_anything_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
     // No archive given.
-    let err = run_agreeing(&h, tmp.path(), &opts).result.unwrap_err();
-    assert_eq!(err.exit_code(), 2);
-    // A wrong digest names both and is never loaded.
-    opts.archives = vec![stratum_deploy::preflight::Artifact {
-        path: "/srv/in/node-images.tar".into(),
-        sha256: "dd".repeat(32),
-    }];
-    let bad = run_agreeing(&h, tmp.path(), &opts);
+    let mut none = pods_options();
+    none.images = ImageSource::Archive;
+    assert_eq!(
+        run_agreeing(&h, tmp.path(), &none)
+            .result
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    // A wrong digest names both and loads nothing.
+    let bad = run_agreeing(&h, tmp.path(), &archive_options(&"dd".repeat(32)));
     let err = bad.result.unwrap_err();
     assert_eq!(err.exit_code(), 1);
     assert!(
@@ -636,27 +661,173 @@ fn gd32_archives_are_loaded_only_if_their_digest_matches_and_loading_is_not_buil
         err.message()
     );
     // A missing file.
-    opts.archives[0].path = "/srv/in/absent.tar".into();
+    let mut missing = archive_options(&"cc".repeat(32));
+    missing.archives[0].path = "/srv/in/absent.tar".into();
     assert_eq!(
-        run_agreeing(&h, tmp.path(), &opts)
+        run_agreeing(&h, tmp.path(), &missing)
             .result
             .unwrap_err()
             .exit_code(),
         1
     );
-    // A matching digest is confirmed, and then the flow says it cannot load.
-    opts.archives[0] = stratum_deploy::preflight::Artifact {
-        path: "/srv/in/node-images.tar".into(),
-        sha256: "cc".repeat(32),
-    };
-    let ok = run_agreeing(&h, tmp.path(), &opts);
-    assert_eq!(ok.result.unwrap_err().exit_code(), 3);
+    // A directory anyone else can write: refused before the file is hashed.
+    h.with(|w| {
+        w.untrusted
+            .insert("/srv/in".into(), "is writable by group or others".into());
+    });
+    let open_dir = run_agreeing(&h, tmp.path(), &archive_options(&"cc".repeat(32)));
+    let err = open_dir.result.unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{}", open_dir.out);
+    assert!(err.message().contains("will not open"), "{}", err.message());
+    assert_eq!(h.mutations(), Vec::new(), "no command changed the host");
+    assert_eq!(h.0.borrow().loaded_archives, Vec::<String>::new());
+}
+
+#[test]
+fn gd32_the_full_profile_refuses_archives_because_the_runner_image_is_the_tenant_daemons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
+    let mut opts = archive_options(&"cc".repeat(32));
+    opts.profile = Profile::Full;
+    let run = run_agreeing(&h, tmp.path(), &opts);
+    let err = run.result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.message().contains("pods-only"), "{}", err.message());
+    assert_eq!(h.mutations(), Vec::new());
+}
+
+#[test]
+fn gd32_a_matching_archive_is_loaded_into_the_node_daemon_by_the_script_and_a_repeat_adds_nothing()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
+    let opts = archive_options(&"cc".repeat(32));
+    let run = run_agreeing(&h, tmp.path(), &opts);
+    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+    assert_eq!(h.0.borrow().loaded_archives, vec!["cc".repeat(32)]);
+    // Loaded through the wrapper, with the digest and the path, and nothing was built.
+    let calls = wrapper_calls(&h);
+    let load = calls
+        .iter()
+        .find(|c| c.starts_with("host node-daemon load-image "))
+        .unwrap_or_else(|| panic!("{calls:?}"));
     assert!(
-        ok.out.contains("matches") && ok.out.contains("Nothing was loaded"),
-        "{}",
-        ok.out
+        load.starts_with(&format!(
+            "host node-daemon load-image --image-sha256 {} --expect-image ",
+            "cc".repeat(32)
+        )) && load.ends_with(" /srv/in/node-images.tar"),
+        "the load is given the digest, the images the profile resolves to and the path: {load}"
     );
-    assert!(h.mutations().is_empty(), "no command changed the host");
+    assert!(calls
+        .iter()
+        .all(|c| !c.ends_with(" build") && *c != "node build"));
+    assert!(!h.0.borrow().node_images_built);
+    assert!(run.out.contains("created: loaded"), "{}", run.out);
+    // Run again: the stage is offered again, the script says nothing was added.
+    let again = run_agreeing(&h, tmp.path(), &opts);
+    again.result.unwrap();
+    assert!(again.out.contains("already present"), "{}", again.out);
+    assert_eq!(h.0.borrow().loaded_archives.len(), 1);
+}
+
+#[test]
+fn gd32_the_script_is_the_judge_of_the_digest_a_file_that_changed_after_the_flows_own_check_is_not_loaded(
+) {
+    // The flow's check by path passes; then the file is replaced; the script, which opens
+    // the file once and hashes the bytes it pipes, refuses. The flow must report that
+    // refusal and not its own earlier look.
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
+    h.with(|w| {
+        w.archive_changes_before_load
+            .insert("/srv/in/node-images.tar".into(), "ee".repeat(32));
+    });
+    let run = run_agreeing(&h, tmp.path(), &archive_options(&"cc".repeat(32)));
+    let err = run.result.unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert!(run.out.contains("nothing was loaded"), "{}", run.out);
+    assert_eq!(h.0.borrow().loaded_archives, Vec::<String>::new());
+    assert!(state_text(tmp.path()).contains("stage images failed"));
+}
+
+#[test]
+fn gd32_a_load_that_fails_part_way_says_images_may_already_be_loaded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
+    h.with(|w| w.load_fails_midway = true);
+    let run = run_agreeing(&h, tmp.path(), &archive_options(&"cc".repeat(32)));
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(
+        run.out.contains("images may already be loaded"),
+        "the script's own words reach the operator: {}",
+        run.out
+    );
+    assert!(
+        run.out.contains("cannot unload them"),
+        "and the remedy says the flow cannot undo it: {}",
+        run.out
+    );
+    assert!(state_text(tmp.path()).contains("stage images failed"));
+}
+
+#[test]
+fn gd32_a_load_that_stopped_before_its_tag_check_is_refused_on_a_rerun_until_someone_looks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
+    h.with(|w| w.load_fails_midway = true);
+    let opts = archive_options(&"cc".repeat(32));
+    run_agreeing(&h, tmp.path(), &opts).result.unwrap_err();
+    // The cause is fixed, but the tag check never ran, so the rerun is not allowed to pass.
+    h.with(|w| w.load_fails_midway = false);
+    let again = run_agreeing(&h, tmp.path(), &opts);
+    assert_eq!(again.result.unwrap_err().exit_code(), 1, "{}", again.out);
+    assert!(again.out.contains("did not finish"), "{}", again.out);
+}
+
+#[test]
+fn gd32_a_load_that_moves_a_tag_is_not_reported_as_nothing_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
+    let opts = archive_options(&"cc".repeat(32));
+    run_agreeing(&h, tmp.path(), &opts).result.unwrap();
+    h.with(|w| w.load_moves_tags = true);
+    let again = run_agreeing(&h, tmp.path(), &opts);
+    again.result.unwrap();
+    assert!(again.out.contains("tag MOVED"), "{}", again.out);
+    assert!(!again.out.contains("already present"), "{}", again.out);
+}
+
+#[test]
+fn gd32_a_tag_outside_the_profiles_images_fails_the_stage_after_the_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
+    h.with(|w| w.load_adds_tag_outside_profile = true);
+    let run = run_agreeing(&h, tmp.path(), &archive_options(&"cc".repeat(32)));
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(
+        run.out.contains("outside the profile's images"),
+        "{}",
+        run.out
+    );
+    // Running it again must not pass: the images are still in the daemon, and the
+    // stage must not be marked done with them there.
+    let again = run_agreeing(&h, tmp.path(), &archive_options(&"cc".repeat(32)));
+    assert_eq!(again.result.unwrap_err().exit_code(), 1, "{}", again.out);
+    assert!(again.out.contains("added tags outside"), "{}", again.out);
+    assert!(!state_text(tmp.path()).contains("stage images done"));
+}
+
+#[test]
+fn gd32_a_dry_run_verifies_the_archive_and_loads_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = archive_host(tmp.path());
+    let mut opts = archive_options(&"cc".repeat(32));
+    opts.dry_run = true;
+    let run = run_agreeing(&h, tmp.path(), &opts);
+    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+    assert_eq!(h.0.borrow().loaded_archives, Vec::<String>::new());
+    assert_eq!(h.mutations(), Vec::new());
+    assert!(run.out.contains("load-image"), "{}", run.out);
 }
 
 #[test]
@@ -665,8 +836,7 @@ fn gd24_a_host_below_the_full_minimum_is_told_which_profile_fits_and_that_it_can
     let tmp = tempfile::tempdir().unwrap();
     let h = host(tmp.path());
     h.with(|w| w.memory = 2 * 1024 * 1024 * 1024);
-    let mut opts = options();
-    opts.images = ImageSource::Archive;
+    let opts = options();
     let run = run_agreeing(&h, tmp.path(), &opts);
     assert_eq!(run.result.unwrap_err().exit_code(), 1);
     assert!(
@@ -766,26 +936,20 @@ fn gd30_a_daemon_socket_that_is_not_the_accounts_stops_the_build_with_a_remedy()
 }
 
 #[test]
-fn gd20_a_pods_only_run_needs_no_extras_archive_or_slirp4netns_yet_and_still_checks_them_when_given(
-) {
+fn gd20_a_pods_only_run_needs_the_extras_archive_and_slirp4netns_for_the_node_daemon() {
+    // Both profiles install the node account's own daemon from the same two inputs.
     let tmp = tempfile::tempdir().unwrap();
     let h = pods_host(tmp.path());
     let mut opts = pods_options();
     opts.extras = None;
     opts.slirp = None;
     opts.preflight_only = true;
-    run_agreeing(&h, tmp.path(), &opts).result.unwrap();
-    // The full profile still demands them.
-    let mut full = options();
-    full.extras = None;
-    full.slirp = None;
-    full.preflight_only = true;
-    assert_eq!(
-        run_agreeing(&host(tmp.path()), tmp.path(), &full)
-            .result
-            .unwrap_err()
-            .exit_code(),
-        1
+    let run = run_agreeing(&h, tmp.path(), &opts);
+    assert_eq!(run.result.unwrap_err().exit_code(), 1);
+    assert!(
+        run.out.contains("extras-missing") && run.out.contains("slirp-missing"),
+        "{}",
+        run.out
     );
     // Given with a wrong digest, a pods-only run refuses them.
     let mut wrong = pods_options();

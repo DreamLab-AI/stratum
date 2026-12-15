@@ -2442,8 +2442,802 @@ do_remove_slots() {
 }
 
 # ---------------------------------------------------------------------------
+# node-daemon: a rootless Docker daemon for the NODE account.
+#
+#   node-daemon check                      read-only; one PASS/WARN/FAIL line per fact; exit 1 on any FAIL
+#   node-daemon prepare [--dry-run]        make the daemon only when the account has none
+#   node-daemon load-image [--dry-run] --image-sha256 HEX FILE
+#
+# Everything here is new code. It calls the shared helpers above (as_user,
+# load_node, daemon_node, verify_inputs, state_init_rw, ...) and edits none of
+# them, and `check`, `prepare` and `undo` never reach it: main() hands over
+# before parse_args and only for the word node-daemon.
+#
+# Rules this block keeps (the first four are the ones the tenant code keeps):
+#  - Root never reads, hashes or executes a file under the node home. Every
+#    probe, hash, copy and run there is the node user's own, through as_node
+#    (runuser with a clean environment and a constant PATH), and each tool that
+#    answers a question root acts on is named by absolute path, because the
+#    node user's own bin comes first on that PATH.
+#  - The node account stays nologin. XDG_RUNTIME_DIR is as_user's explicit
+#    /run/user/<uid>, which exists because lingering keeps the user manager up.
+#  - A daemon this command did not make is never reinstalled, reconfigured or
+#    restarted: prepare reports "already present, nothing changed" (when it
+#    passes the checks) or refuses (when it does not).
+#  - What this command made is recorded in its own file,
+#    $STATE_DIR/stratum-node-daemon.state, not in stratum-host.state, so that
+#    `undo` (which reads only the latter) never acts on it. Each record is
+#    written BEFORE the thing it names is made: a record for something absent
+#    is harmless, a thing with no record would look like someone else's.
+#  - There is no node-daemon undo. Removing a daemon safely means stopping it,
+#    which must never happen while it has running containers, and removing the
+#    unit, the data root and lingering only if they were made here. That is not
+#    small, so it is left out; deploy/host/README.md says how to do it by hand.
+
+ND_STATE_NAME=stratum-node-daemon.state
+ND_FILES=(dockerd-rootless-setuptool.sh dockerd-rootless.sh rootlesskit slirp4netns docker)
+ND_SUB='' ND_FILE='' ND_IMAGE_SHA=''
+ND_EXPECT=()
+ND_IMGS=() ND_BEFORE=()
+ND_FAILS=0
+ND_MSG=''
+# 1 when the node account has a daemon this command did not make: its problems are
+# reported as warnings and nothing about it is ever changed or refused for them.
+ND_ADOPTED=0
+
+nd_usage() {
+    cat <<EOF
+Usage: $PROG node-daemon <check|prepare|load-image> [options] [FILE]
+
+  check       Read-only: lingering, cgroup v2 delegation, the installed files and the
+              daemon (user unit, docker info). Exit 1 if any line is FAIL.
+  prepare     Give the node account a rootless Docker daemon, only when it has none.
+              A daemon that is already there is never changed.
+  load-image  Load one verified image archive (FILE) into the node account's daemon.
+
+Options:
+  --node-user NAME            the node account [STRATUM_NODE_USER]
+  --state-dir PATH            root-owned directory for stratum-node-daemon.state [STRATUM_STATE_DIR]
+  --node-socket PATH          the daemon's socket (default /run/user/<uid>/docker.sock)
+  --rootful-socket PATH       the host's rootful Docker socket (default /var/run/docker.sock)
+  --rootless-extras FILE, --rootless-extras-sha256 HEX
+  --slirp4netns FILE, --slirp4netns-sha256 HEX
+  --image-sha256 HEX          load-image: the SHA-256 FILE must have
+  --expect-image REPO:TAG     load-image: an image the archive may tag (repeatable); a tag outside the list fails the run
+  --dry-run                   prepare, load-image: change nothing
+EOF
+}
+
+nd_parse() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --node-user) need_val "$@"; NODE_USER=$2; shift 2 ;;
+            --state-dir) need_val "$@"; STATE_DIR=$2; shift 2 ;;
+            --node-socket) need_val "$@"; NODE_SOCKET=$2; shift 2 ;;
+            --rootful-socket) need_val "$@"; ROOTFUL_SOCKET=$2; shift 2 ;;
+            --rootless-extras) need_val "$@"; EXTRAS=$2; shift 2 ;;
+            --rootless-extras-sha256) need_val "$@"; EXTRAS_SHA=$2; shift 2 ;;
+            --slirp4netns) need_val "$@"; SLIRP=$2; shift 2 ;;
+            --slirp4netns-sha256) need_val "$@"; SLIRP_SHA=$2; shift 2 ;;
+            --image-sha256) need_val "$@"; ND_IMAGE_SHA=$2; shift 2 ;;
+            --expect-image) need_val "$@"; ND_EXPECT+=("$2"); shift 2 ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            -h|--help) nd_usage; exit 0 ;;
+            -*) die "node-daemon: unknown option '$1' (see node-daemon --help)" ;;
+            *)
+                if [[ -z $ND_SUB ]]; then ND_SUB=$1
+                elif [[ -z $ND_FILE ]]; then ND_FILE=$1
+                else die "node-daemon: unexpected argument '$1'"
+                fi
+                shift ;;
+        esac
+    done
+}
+
+nd_validate() {
+    case $ND_SUB in
+        check|prepare|load-image) ;;
+        '') die "node-daemon needs a command: check, prepare or load-image" ;;
+        *) die "unknown node-daemon command '$ND_SUB' (check, prepare, load-image)" ;;
+    esac
+    CMD="node-daemon $ND_SUB"
+    [[ -n $NODE_USER ]] || die "$CMD needs --node-user"
+    valid_user "$NODE_USER" || die "invalid --node-user"
+    if [[ -n $STATE_DIR ]]; then
+        valid_path "$STATE_DIR" || die "invalid --state-dir: must be absolute and canonical (no symlinks, '..' or trailing '/')"
+    fi
+    local v
+    for v in NODE_SOCKET ROOTFUL_SOCKET EXTRAS SLIRP; do
+        if [[ -n ${!v} ]]; then valid_abs "${!v}" || die "invalid path for $v: must be absolute"; fi
+    done
+    if [[ -n $EXTRAS_SHA ]]; then valid_sha "$EXTRAS_SHA" || die "invalid --rootless-extras-sha256"; fi
+    if [[ -n $SLIRP_SHA ]]; then valid_sha "$SLIRP_SHA" || die "invalid --slirp4netns-sha256"; fi
+    if [[ -n $EXTRAS && -z $EXTRAS_SHA ]] || [[ -z $EXTRAS && -n $EXTRAS_SHA ]]; then
+        die "--rootless-extras and --rootless-extras-sha256 go together"
+    fi
+    if [[ -n $SLIRP && -z $SLIRP_SHA ]] || [[ -z $SLIRP && -n $SLIRP_SHA ]]; then
+        die "--slirp4netns and --slirp4netns-sha256 go together"
+    fi
+    if [[ $DRY_RUN == 1 && $ND_SUB == check ]]; then die "--dry-run does not apply to node-daemon check (it changes nothing)"; fi
+    if [[ $ND_SUB == load-image ]]; then
+        [[ -n $ND_FILE ]] || die "node-daemon load-image needs the archive FILE"
+        valid_abs "$ND_FILE" || die "invalid archive path: must be absolute"
+        [[ -n $ND_IMAGE_SHA ]] || die "node-daemon load-image needs --image-sha256"
+        valid_sha "$ND_IMAGE_SHA" || die "invalid --image-sha256"
+        [[ -n $STATE_DIR ]] || die "$CMD needs --state-dir"
+        for v in "${ND_EXPECT[@]}"; do
+            [[ $v =~ ^[A-Za-z0-9._/:-]+$ ]] || die "invalid --expect-image: a repository name and a tag, nothing else"
+        done
+    else
+        [[ -z $ND_FILE ]] || die "node-daemon $ND_SUB takes no file argument"
+        [[ -z $ND_IMAGE_SHA && ${#ND_EXPECT[@]} -eq 0 ]] || die "--image-sha256 and --expect-image apply only to node-daemon load-image"
+    fi
+    if [[ $ND_SUB == prepare ]]; then [[ -n $STATE_DIR ]] || die "$CMD needs --state-dir"; fi
+}
+
+nd_pass() { printf 'PASS  node-daemon %s: %s\n' "$1" "$2"; }
+nd_warn() { printf 'WARN  node-daemon %s: %s\n' "$1" "$2"; }
+nd_fail() { printf 'FAIL  node-daemon %s: %s\n' "$1" "$2"; ND_FAILS=$((ND_FAILS + 1)); }
+# Stop the run: something this command must not go past.
+nd_stop() { printf 'FAIL  node-daemon %s: %s\n' "$1" "$2"; out "$PROG $CMD: stopped; nothing after it was done."; exit 1; }
+
+# Seams the tests replace.
+nd_mode_of() { stat -c %a -- "$1"; }
+nd_node_test() { as_node /usr/bin/test "$@"; }
+nd_systemctl() { as_node /usr/bin/systemctl --user "$@"; }
+# The SHA-256 of a file under the node home, computed by the node user: root
+# must not follow a link or open a FIFO the node user swapped in.
+nd_sha_of() { as_node /usr/bin/timeout 60 /usr/bin/sha256sum -- "$1" | awk '{print $1}'; }
+nd_sock() { printf '%s\n' "${NODE_SOCKET:-/run/user/$NU/docker.sock}"; }
+nd_is_socket() { [[ -S $1 && ! -L $1 ]]; }
+nd_uid_of() { stat -c %u -- "$1"; }
+# The open archive, copied by root from its descriptor: never more than the size that
+# was checked, and not for ever (a writer that keeps appending, a source that never ends).
+nd_copy_fd() { # FD SIZE DEST
+    (umask 077; timeout 300 head -c "$2" <&"$1" >"$3")
+}
+# Free space, in KiB, on the file system that holds a directory.
+nd_avail_kib() { df -Pk -- "$1" | awk 'NR == 2 {print $4}'; }
+# Text the node's daemon or the node user's files supplied, made safe for root's
+# terminal: everything but printable ASCII becomes '?', so no escape sequence passes.
+nd_clean() { local LC_ALL=C s=$1; printf '%s' "${s//[^ -~]/?}"; }
+nd_is_root_uid() { [[ $1 == 0 ]]; }
+
+# The state file is its own (see the header); the host state file's helpers
+# are reused by pointing STATE_NAME at it before they run.
+nd_state_rw() { STATE_NAME=$ND_STATE_NAME; state_init_rw; }
+nd_state_ro() {
+    STATE_NAME=$ND_STATE_NAME
+    STATE_FILE=''
+    [[ -n $STATE_DIR && -e $STATE_DIR ]] || return 0
+    state_dir_safe
+    STATE_FILE=$STATE_DIR/$STATE_NAME
+}
+nd_recorded() { state_has "nd-rootless $NODE_USER"; }
+nd_provenance() {
+    if nd_recorded; then printf 'recorded in %s as made by node-daemon prepare' "$ND_STATE_NAME"
+    else printf 'not recorded by node-daemon prepare: made by hand or by something else'; fi
+}
+# Whether this command's own half-made install can be finished: it is recorded
+# as ours, and its unit is neither enabled nor running. Docker's setup tool
+# starts the service and enables it last, so a run that failed before the end
+# leaves exactly this; the tool skips a unit file that exists and starts the
+# service again, which is not a restart of anything running. A daemon that is
+# enabled or running is never resumed, whoever made it.
+nd_resumable() {
+    local en ac unit text line found=0
+    nd_recorded || return 1
+    # The unit must be the one this command's own run made, and starting the daemon
+    # from this node user's own bin. A unit someone put there while debugging is theirs.
+    unit=$NH/.config/systemd/user/docker.service
+    # Written only after the setup tool ran, and only when there was no unit before it
+    # and there is one now; and never once the install was recorded as finished (a
+    # daemon someone then stopped on purpose stays stopped).
+    state_has "nd-unit-written $unit" || return 1
+    ! state_has "nd-done $NODE_USER" || return 1
+    text=$(as_node /usr/bin/timeout 10 /usr/bin/head -c 4096 -- "$unit" 2>/dev/null || true)
+    while IFS= read -r line; do
+        [[ $line == "ExecStart=$NH/bin/dockerd-rootless.sh"* ]] && found=1
+    done <<<"$text"
+    ((found)) || return 1
+    en=$(nd_systemctl is-enabled docker.service 2>/dev/null || true)
+    ac=$(nd_systemctl is-active docker.service 2>/dev/null || true)
+    case $en in enabled|enabled-runtime|linked|linked-runtime) return 1 ;; esac
+    case $ac in active|activating|reloading) return 1 ;; esac
+    return 0
+}
+
+nd_setup() {
+    need_root
+    need_cmds getent awk sed stat runuser systemctl sha256sum tar sort paste cat df mktemp seq sleep dirname head
+    load_node || die "node daemon user $NODE_USER does not exist"
+    ((NU != 0)) || die "refusing: $NODE_USER is user ID 0"
+    [[ $NH == /* && $NH != / ]] || die "the home of $NODE_USER is not an absolute path other than /"
+    DOCKER_CLI=$(command -v docker || true)
+}
+
+# A node user that can write the rootful socket owns the host: the same
+# refusal item 5 makes for the tenant user.
+nd_rootful_refuse() {
+    [[ -e $ROOTFUL_SOCKET ]] || return 0
+    if nd_node_test -w "$ROOTFUL_SOCKET"; then
+        nd_stop account "REFUSED: the node user can write the rootful Docker socket $ROOTFUL_SOCKET"
+    fi
+}
+
+# --- lingering and the user manager ----------------------------------------
+
+nd_linger_on() { [[ -e /var/lib/systemd/linger/$NODE_USER ]]; }
+nd_manager_up() { systemctl is-active --quiet "user@$NU.service" && [[ -S /run/user/$NU/bus ]]; }
+nd_wait_manager() {
+    local i
+    for i in $(seq 1 30); do
+        if nd_manager_up; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+# cgroup v2 must be mounted and the node user's manager must have a cgroup to
+# read. Which controllers it was delegated is reported and never required: the
+# node project's Compose file sets no cpu, memory or pids limit, and a missing
+# controller only costs a limit nobody asks for. (The tenant account needs them
+# for the jobs it runs; that is stratum-host.sh item 1.) This command writes no
+# delegation drop-in; to give a user `cpu`, a drop-in under
+# /etc/systemd/system/user@.service.d/ with `Delegate=cpu cpuset io memory pids`
+# does it (Docker's rootless tips), which is a host change for you to make.
+nd_controllers_file() { printf '/sys/fs/cgroup/user.slice/user-%s.slice/user@%s.service/cgroup.controllers\n' "$NU" "$NU"; }
+nd_controllers() { # ND_MSG says what was found; 0 when cgroup v2 is there to read
+    local f c have missing=()
+    f=$(nd_controllers_file)
+    if ! cgroup_unified; then ND_MSG="cgroup v2 unified hierarchy not mounted at /sys/fs/cgroup"; return 1; fi
+    if [[ ! -r $f ]]; then ND_MSG="cannot read the node user's cgroup.controllers (is its manager running?)"; return 1; fi
+    have=" $(cat -- "$f") "
+    for c in cpu memory pids; do [[ $have == *" $c "* ]] || missing+=("$c"); done
+    ND_MSG="cgroup v2 unified; delegated:${have% }"
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        ND_MSG="$ND_MSG (not delegated: ${missing[*]}; limits that need them will not work, and the node project sets none)"
+    fi
+    return 0
+}
+
+# --- the daemon's traces ----------------------------------------------------
+
+# One line for each sign that a daemon exists for the node account, whoever
+# made it. The extras files alone are not a daemon: a file that matches is
+# skipped on install and one that differs is refused, so nothing foreign is
+# changed by them.
+nd_traces() {
+    local en ac sock
+    sock=$(nd_sock)
+    if nd_node_test -e "$NH/.config/systemd/user/docker.service" || nd_node_test -L "$NH/.config/systemd/user/docker.service"; then
+        echo "the user unit docker.service exists"
+    fi
+    if nd_node_test -e "$sock" || nd_node_test -L "$sock"; then echo "the socket $sock exists"; fi
+    en=$(nd_systemctl is-enabled docker.service 2>/dev/null || true)
+    case $en in enabled|enabled-runtime|linked|linked-runtime) echo "the user unit docker.service is $en" ;; esac
+    ac=$(nd_systemctl is-active docker.service 2>/dev/null || true)
+    case $ac in active|activating|reloading) echo "the user unit docker.service is $ac" ;; esac
+    return 0
+}
+
+# --- the check items (read-only) --------------------------------------------
+
+# A problem a daemon someone else made may have, and that this command cannot
+# fix without changing it: a FAIL for one it made or would make, a WARN for one
+# it did not (the item still passes then, on the facts that matter).
+nd_soft() { # ITEM MESSAGE
+    if ((ND_ADOPTED)); then nd_warn "$1" "$2"; else nd_fail "$1" "$2"; fi
+}
+
+nd_item_linger() {
+    if ! nd_linger_on; then
+        nd_soft linger "lingering is off for $NODE_USER: the daemon stops with the account's last session and does not start at boot"
+    elif ! systemctl is-active --quiet "user@$NU.service"; then
+        nd_soft linger "lingering is on but user@$NU.service is not running"
+    else
+        nd_pass linger "lingering on, user@$NU.service active"
+        return 0
+    fi
+    if ((ND_ADOPTED)); then nd_pass linger "reported only: the daemon is not one this command made"; fi
+}
+
+nd_item_cgroups() {
+    if nd_controllers; then nd_pass cgroups "$ND_MSG"; else nd_fail cgroups "$ND_MSG"; fi
+}
+
+nd_item_files() {
+    local f m name members have_inputs=0 differ=() missing=()
+    [[ -n $EXTRAS && -n $SLIRP ]] && have_inputs=1
+    for f in "${ND_FILES[@]}"; do
+        nd_node_test -e "$NH/bin/$f" || missing+=("$f")
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        # A daemon from the engine's own packages keeps these in /usr/bin and not here.
+        nd_soft files "$NH/bin lacks: ${missing[*]}"
+        if ((ND_ADOPTED)); then nd_pass files "reported only: the daemon is not one this command made"; fi
+        return 0
+    fi
+    if ((have_inputs == 0)); then
+        nd_pass files "the five files are present; checksums not compared (no --rootless-extras and --slirp4netns given)"
+        return 0
+    fi
+    # Compared with the verified copies of the inputs, as the node user hashes the installed files.
+    members=$(extras_members)
+    while IFS= read -r m; do
+        [[ -n $m ]] || continue
+        name=${m#docker-rootless-extras/}
+        nd_node_test -f "$NH/bin/$name" || continue
+        [[ $(tar -xzOf "$EXTRAS" "$m" | sha256sum | awk '{print $1}') == "$(nd_sha_of "$NH/bin/$name")" ]] || differ+=("$name")
+    done <<<"$members"
+    [[ $(nd_sha_of "$NH/bin/slirp4netns") == "$SLIRP_SHA" ]] || differ+=(slirp4netns)
+    if [[ ${#differ[@]} -eq 0 ]]; then nd_pass files "the five files are present and match the given archive and slirp4netns"; return 0; fi
+    # A daemon someone else made may legitimately run other builds of these
+    # files: reported, never repaired.
+    nd_soft files "$NH/bin differs from the given inputs: ${differ[*]}"
+    if ((ND_ADOPTED)); then nd_pass files "reported only: the daemon is not one this command made, and nothing is changed"; fi
+}
+
+nd_item_daemon() {
+    local en sock info ver cgv drv lr root sd sec ev
+    sock=$(nd_sock)
+    en=$(nd_clean "$(nd_systemctl is-enabled docker.service 2>/dev/null || true)")
+    if [[ $en != enabled ]]; then
+        # Not enabled: a daemon someone made may be started some other way, and it is
+        # theirs to enable; one this command made is not finished.
+        nd_soft daemon "the user unit docker.service is not enabled (${en:-not found}), so it does not start at boot"
+        if ! ((ND_ADOPTED)); then return 0; fi
+    fi
+    if ! nd_is_socket "$sock"; then nd_fail daemon "the daemon socket $sock is missing or a link"; return 0; fi
+    if [[ $(nd_uid_of "$sock") != "$NU" ]]; then nd_fail daemon "the daemon socket is not owned by the node user"; return 0; fi
+    info=$(daemon_node info --format '{{.ServerVersion}}|{{.CgroupVersion}}|{{.CgroupDriver}}|{{.LiveRestoreEnabled}}|{{.DockerRootDir}}|{{.Driver}}|{{range .SecurityOptions}}{{.}};{{end}}' 2>&1) ||
+        { nd_fail daemon "docker info on the node daemon failed: $(nd_clean "$(head -n1 <<<"$info")")"; return 0; }
+    # What the node's daemon printed is its own to say: nothing but printable text goes on.
+    info=$(nd_clean "$info")
+    IFS='|' read -r ver cgv drv lr root sd sec <<<"$info"
+    ev=$(engine_version) || ev=unknown
+    [[ $cgv == 2 ]] || { nd_fail daemon "the node daemon reports cgroup version $cgv, not 2"; return 0; }
+    [[ $drv == systemd ]] || { nd_fail daemon "cgroup driver is $drv, not systemd"; return 0; }
+    [[ ";$sec" == *";name=seccomp"* ]] || { nd_fail daemon "seccomp is not in the security options"; return 0; }
+    [[ ";$sec" == *";name=rootless"* ]] || { nd_fail daemon "the node daemon is not rootless"; return 0; }
+    if [[ ! $(as_node /usr/bin/stat -c %u -- "$root" 2>/dev/null || true) == "$NU" ]]; then
+        nd_fail daemon "data root $root is not owned by the node user"
+        return 0
+    fi
+    # Reported and never a failure, because nothing here sets either: an engine
+    # package upgrade leaves the old daemon running until it is restarted, which this
+    # command never does, and live-restore is the tenant daemon's rule (job
+    # containers are meant to stop with it), with no source saying the node's daemon
+    # needs it off.
+    if [[ $ver != "$ev" ]]; then nd_warn daemon "the daemon runs version $ver and the installed engine is $ev; it keeps running the old one until it is restarted, which this command never does"; fi
+    if [[ $lr != false ]]; then nd_warn daemon "live-restore is $lr (a daemon restart stops containers that have no restart policy when it is off, and keeps them when it is on); not changed by this command"; fi
+    nd_pass daemon "user unit ${en:-not found}; docker info: version $ver, cgroup v$cgv, cgroup driver $drv, live-restore $lr, storage driver $sd, data root $root; seccomp on, rootless"
+}
+
+nd_check_items() {
+    ND_FAILS=0
+    nd_item_linger
+    nd_item_cgroups
+    nd_item_files
+    nd_item_daemon
+}
+
+do_nd_check() {
+    nd_setup
+    nd_state_ro
+    printf 'PASS  node-daemon account: uid %s, home %s (checked, never changed)\n' "$NU" "$NH"
+    if [[ -n $EXTRAS && -n $SLIRP ]]; then
+        # Staged copies, hashed once: the later reads use the copies.
+        if ! verify_inputs; then
+            # The inputs are wrong; the installed files cannot be compared with them.
+            nd_fail inputs "$U5_MSG"
+            EXTRAS='' SLIRP='' EXTRAS_SHA='' SLIRP_SHA=''
+        fi
+    fi
+    local prior=$ND_FAILS
+    if [[ -n $(nd_traces) ]] && ! nd_recorded; then ND_ADOPTED=1; fi
+    nd_check_items
+    ND_FAILS=$((ND_FAILS + prior))
+    if ((ND_FAILS == 0)); then out "node-daemon check: ready ($(nd_provenance))."; return 0; fi
+    out "node-daemon check: not ready ($ND_FAILS failing)."
+    return 1
+}
+
+# --- prepare ------------------------------------------------------------------
+
+# Every file this command would install is looked at first, before lingering is
+# enabled or anything is written: one that exists and differs from the verified
+# input stops the run, and an identical one is simply skipped later.
+nd_files_conflict() {
+    local m name dest members
+    members=$(extras_members)
+    while IFS= read -r m; do
+        [[ -n $m ]] || continue
+        name=${m#docker-rootless-extras/}
+        dest=$NH/bin/$name
+        if nd_node_test -e "$dest" || nd_node_test -L "$dest"; then
+            nd_node_test -f "$dest" && ! nd_node_test -L "$dest" &&
+                [[ $(tar -xzOf "$EXTRAS" "$m" | sha256sum | awk '{print $1}') == "$(nd_sha_of "$dest")" ]] ||
+                nd_stop files "$dest exists and differs; refusing to overwrite it"
+        fi
+    done <<<"$members"
+    dest=$NH/bin/slirp4netns
+    if nd_node_test -e "$dest" || nd_node_test -L "$dest"; then
+        nd_node_test -f "$dest" && ! nd_node_test -L "$dest" && [[ $(nd_sha_of "$dest") == "$SLIRP_SHA" ]] ||
+            nd_stop files "$dest exists and differs; refusing to overwrite it"
+    fi
+}
+
+# A file from the verified extras archive, installed by the node user from a
+# pipe: root reads only its own staged copy of the archive. One that is already
+# there was found identical by nd_files_conflict.
+nd_install_member() { # MEMBER NAME
+    local m=$1 dest=$NH/bin/$2
+    if nd_node_test -e "$dest" || nd_node_test -L "$dest"; then return 0; fi
+    state_add "nd-file $dest"
+    if [[ $DRY_RUN == 1 ]]; then detail "would run as $NODE_USER: install 0755 $dest"; return 0; fi
+    tar -xzOf "$EXTRAS" "$m" | as_node /bin/sh -c 'umask 022 && cat > "$1" && chmod 0755 "$1"' _ "$dest" ||
+        nd_stop files "cannot install $dest"
+}
+
+nd_install_slirp() {
+    local dest=$NH/bin/slirp4netns
+    if nd_node_test -e "$dest" || nd_node_test -L "$dest"; then return 0; fi
+    state_add "nd-file $dest"
+    if [[ $DRY_RUN == 1 ]]; then detail "would run as $NODE_USER: install 0755 $dest"; return 0; fi
+    as_node /bin/sh -c 'umask 022 && cat > "$1" && chmod 0755 "$1"' _ "$dest" <"$SLIRP" ||
+        nd_stop files "cannot install $dest"
+}
+
+nd_wait_socket() {
+    local i sock
+    sock=$(nd_sock)
+    for i in $(seq 1 30); do
+        if nd_node_test -S "$sock"; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+do_nd_prepare() {
+    local traces m name members pending=0 dataroot bindir
+    nd_setup
+    bindir=$NH/bin
+    [[ $DRY_RUN == 1 ]] && out "DRY RUN: nothing will be changed."
+    nd_state_rw
+    nd_rootful_refuse
+    traces=$(nd_traces)
+    if [[ -n $traces ]] && nd_resumable; then
+        out "node-daemon: $NODE_USER has an unfinished install made by this command ($(paste -sd ';' - <<<"$traces")), not enabled and not running; Docker's setup tool is run again to finish it (it keeps the unit file and starts the service)."
+    elif [[ -n $traces ]]; then
+        out "node-daemon: a rootless Docker daemon already exists for $NODE_USER ($(paste -sd ';' - <<<"$traces"))."
+        if ! nd_recorded; then ND_ADOPTED=1; fi
+        if [[ -n $EXTRAS && -n $SLIRP ]]; then
+            verify_inputs || nd_stop inputs "$U5_MSG"
+        fi
+        nd_check_items
+        if ((ND_FAILS == 0)); then
+            # An install this command recorded, found complete on a later run (the first
+            # run stopped after the tool), is finished: from now on nothing resumes it, so
+            # a daemon someone disables on purpose stays disabled.
+            if ((ND_ADOPTED == 0)) && nd_recorded; then state_add "nd-done $NODE_USER"; fi
+            out "node-daemon: already present, nothing changed ($(nd_provenance))."
+            return 0
+        fi
+        out "node-daemon: REFUSED. The daemon above does not pass the checks, and this command never reinstalls, reconfigures or restarts a daemon that is enabled or running, or one it did not make ($(nd_provenance)). Fix it by hand, or remove it by hand, then run again."
+        out "$PROG $CMD: stopped; nothing was changed."
+        exit 1
+    fi
+    [[ -n $EXTRAS && -n $SLIRP ]] ||
+        nd_stop inputs "$NODE_USER has no rootless daemon, and one cannot be installed without --rootless-extras and --slirp4netns, each with its SHA-256"
+    [[ -n $DOCKER_CLI ]] || nd_stop files "no docker CLI on the host for the setup tool"
+    verify_inputs || nd_stop inputs "$U5_MSG"
+    out "node-daemon: $NODE_USER has no rootless daemon; installing from $(basename -- "${EXTRAS_GIVEN:-$EXTRAS}") and slirp4netns, checksums verified."
+    nd_files_conflict
+    # No unit, socket or enabled or active unit is left (that is what reaching here means), so
+    # a record that says an earlier install finished, or left a unit, protects nothing: a hand
+    # removal that kept this file must not lock a fresh install's own resume out.
+    if [[ -z $traces ]]; then
+        state_del "nd-done $NODE_USER"
+        state_del "nd-unit-written $NH/.config/systemd/user/docker.service"
+    fi
+
+    # Lingering keeps the node user's manager, and /run/user/<uid>, up without a login.
+    if nd_linger_on; then
+        if nd_manager_up; then
+            out "node-daemon linger: already present: lingering on, user@$NU.service active"
+        else
+            run loginctl enable-linger "$NODE_USER" || nd_stop linger "loginctl enable-linger failed"
+            if [[ $DRY_RUN == 1 ]]; then pending=1
+            else nd_wait_manager || nd_stop linger "user@$NU.service did not start within 30 s"; fi
+        fi
+    else
+        state_add "nd-linger $NODE_USER"
+        run loginctl enable-linger "$NODE_USER" || nd_stop linger "loginctl enable-linger failed"
+        if [[ $DRY_RUN == 1 ]]; then pending=1
+        else nd_wait_manager || nd_stop linger "lingering on, but user@$NU.service did not start within 30 s"; fi
+    fi
+
+    if ((pending)); then
+        out "node-daemon cgroups: not evaluated in the dry run: depends on the user manager, which lingering would start"
+    else
+        nd_controllers || nd_stop cgroups "$ND_MSG"
+        out "node-daemon cgroups: checked: $ND_MSG"
+    fi
+
+    # The home, then bin/, made and written only by the node user.
+    nd_node_test -d "$NH" || nd_stop files "the home $NH is not a directory"
+    ! nd_node_test -L "$NH" || nd_stop files "refusing: the home $NH is a symbolic link"
+    if nd_node_test -e "$NH/bin" || nd_node_test -L "$NH/bin"; then
+        nd_node_test -d "$NH/bin" && ! nd_node_test -L "$NH/bin" || nd_stop files "$NH/bin exists and is not a plain directory"
+    else
+        state_add "nd-dir $NH/bin"
+        if [[ $DRY_RUN == 1 ]]; then detail "would run as $NODE_USER: mkdir -m 0755 $bindir"
+        else as_node /bin/mkdir -m 0755 -- "$NH/bin" || nd_stop files "cannot create $NH/bin"; fi
+    fi
+    members=$(extras_members)
+    while IFS= read -r m; do
+        [[ -n $m ]] || continue
+        name=${m#docker-rootless-extras/}
+        nd_install_member "$m" "$name"
+    done <<<"$members"
+    nd_install_slirp
+    if ! nd_node_test -e "$NH/bin/docker" && ! nd_node_test -L "$NH/bin/docker"; then
+        state_add "nd-file $NH/bin/docker"
+        if [[ $DRY_RUN == 1 ]]; then detail "would run as $NODE_USER: ln -s $DOCKER_CLI $bindir/docker"
+        else as_node /bin/ln -s "$DOCKER_CLI" "$NH/bin/docker" || nd_stop files "cannot link $NH/bin/docker"; fi
+    fi
+
+    dataroot=$NH/.local/share/docker
+    nd_node_test -e "$dataroot" || state_add "nd-dataroot $dataroot"
+    # Only when there is none: a record names what this command made.
+    nd_node_test -e "$NH/.config/systemd/user/docker.service" || state_add "nd-unit $NH/.config/systemd/user/docker.service"
+    state_add "nd-rootless $NODE_USER"
+    if [[ $DRY_RUN == 1 ]]; then
+        detail "would run as $NODE_USER: $NH/bin/dockerd-rootless-setuptool.sh install"
+        out "node-daemon prepare (dry run): the lines marked 'would' would be done."
+        return 0
+    fi
+    # Upstream's tool takes a different path when the user manager cannot be reached:
+    # it prints how to start the daemon by hand and exits 0, writing no unit. That would
+    # look like success until the socket never appeared.
+    nd_systemctl show-environment >/dev/null 2>&1 || nd_stop daemon "the node user's systemd user manager cannot be reached (systemctl --user show-environment fails), and Docker's setup tool would then install nothing; nothing was installed"
+    # Whether the tool wrote the unit is known only after it ran, and only that
+    # lets a later run finish an install that failed: the unit was absent, and is there.
+    local unit=$NH/.config/systemd/user/docker.service existed=0 rc=0 line
+    ! nd_node_test -e "$unit" || existed=1
+    # The tool sits in a bin the node user owns: what it prints is the node user's text, and
+    # is shown with anything but printable ASCII replaced (through a root-private file, so the
+    # tool's own exit status is kept).
+    [[ -n $TMPD ]] || TMPD=$(mktemp -d -p /tmp)
+    # The node user chooses how much it prints: only the captured stream is bounded (256 KiB),
+    # not the tool's own files. The tool's status is the first of the pipeline's, and a tool
+    # stopped for printing more than the limit counts as failed.
+    local pst=(0 0)
+    as_node "$NH/bin/dockerd-rootless-setuptool.sh" install 2>&1 | head -c 262144 >"$TMPD/tool.out" || pst=("${PIPESTATUS[@]}")
+    rc=${pst[0]}
+    while IFS= read -r line || [[ -n $line ]]; do out "$(nd_clean "$line")"; done <"$TMPD/tool.out"
+    if ((existed == 0)) && nd_node_test -e "$unit"; then state_add "nd-unit-written $unit"; fi
+    # A tool that prints past the limit is stopped by the closed pipe, but its status then
+    # depends on how it handles the write error (141, or 1 from a shell's echo), so the
+    # captured size is what says it overflowed.
+    if ((rc != 0)) && (($(wc -c <"$TMPD/tool.out") >= 262144)); then nd_stop daemon "the setup tool printed more than 262144 bytes, so its output exceeded the limit and it was stopped"; fi
+    ((rc == 0)) || nd_stop daemon "the setup tool failed"
+    # The tool ran to the end (it enables the unit last): whatever happens next, a wait that
+    # times out, a failed check, Ctrl-C, this install is finished as far as this command goes,
+    # and nothing resumes it. Only a tool that failed leaves an install a rerun may finish.
+    state_add "nd-done $NODE_USER"
+    nd_wait_socket || nd_stop daemon "installed, but the daemon's socket $(nd_sock) did not appear within 30 s"
+    nd_check_items
+    ((ND_FAILS == 0)) || nd_stop daemon "installed, but a check above fails"
+    # (nd-done was written when the tool finished: a daemon someone stops later stays stopped.)
+    out "node-daemon prepare: done; what was created is recorded in $STATE_FILE."
+}
+
+# --- load-image ---------------------------------------------------------------
+
+# Every component from / down to DIR is a real directory, owned by root and
+# closed to group and others, with no sticky-bit exception: nobody but root
+# can then rename, replace or link anything inside it.
+nd_dir_chain_safe() { # DIR -> 0; ND_MSG says why not
+    local p=$1 mode
+    while :; do
+        [[ -d $p && ! -L $p ]] || { ND_MSG="$p is not a plain directory"; return 1; }
+        root_owned "$p" || { ND_MSG="$p is not owned by root"; return 1; }
+        mode=$(nd_mode_of "$p") || { ND_MSG="cannot stat $p"; return 1; }
+        (((8#$mode & 8#022) == 0)) || { ND_MSG="$p is writable by group or others (mode $mode)"; return 1; }
+        [[ $p == / ]] && return 0
+        p=$(dirname -- "$p")
+    done
+}
+
+# The node daemon's images, "repo:tag sha256:ID" a line, in ND_IMGS. Root does not
+# word-split or glob what the node's daemon prints: each line is read whole and must
+# be exactly that shape, or nothing is trusted.
+nd_list_images() { # -> 0, or 1 with ND_MSG
+    local raw line re='^[A-Za-z0-9._/:<>@-]+ sha256:[0-9a-f]{64}$'
+    ND_IMGS=()
+    raw=$(daemon_node image ls --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>"$TMPD/ls.err") ||
+        { ND_MSG="cannot list the images of the node daemon: $(nd_clean "$(head -n1 -- "$TMPD/ls.err")")"; return 1; }
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        [[ $line =~ $re ]] || { ND_MSG="the node daemon listed an image line this command will not trust: $(nd_clean "$line")"; return 1; }
+        ND_IMGS+=("$line")
+    done <<<"$raw"
+}
+
+# What the load changed, from the lists before and after: new image IDs, tags that
+# are new, and tags that now name another image. Nothing else counts as "nothing changed".
+ND_NEW=() ND_ADDED=() ND_MOVED=() ND_CHANGED=()
+nd_image_diff() { # BEFORE-LINES... are in ND_BEFORE; ND_IMGS is the after
+    local line ref id
+    local -A bref=() bid=() seen=()
+    ND_NEW=() ND_ADDED=() ND_MOVED=() ND_CHANGED=()
+    for line in "${ND_BEFORE[@]}"; do ref=${line% *}; id=${line##* }; bref[$ref]=$id; bid[$id]=1; done
+    for line in "${ND_IMGS[@]}"; do
+        ref=${line% *}; id=${line##* }
+        if [[ -z ${bid[$id]:-} && -z ${seen[$id]:-} ]]; then ND_NEW+=("$id"); seen[$id]=1; fi
+        [[ $ref == '<none>:<none>' ]] && continue
+        if [[ -z ${bref[$ref]:-} ]]; then ND_ADDED+=("$ref"); ND_CHANGED+=("$ref")
+        elif [[ ${bref[$ref]} != "$id" ]]; then ND_MOVED+=("$ref from ${bref[$ref]} to $id"); ND_CHANGED+=("$ref")
+        fi
+    done
+}
+
+# An archive whose load added or moved a tag outside the profile's images is recorded as
+# refused. Loading it again would add and move nothing (the images are already there), so
+# without this a rerun would say "already present" and let the stage pass with them in place.
+nd_refused_check() {
+    if state_has "nd-loading $ND_IMAGE_SHA"; then
+        nd_stop archive "an earlier load of this archive did not finish its tag check (record nd-loading $ND_IMAGE_SHA in $STATE_FILE), so a tag outside the profile's images may already be in the node daemon, where a rerun would not see it. List the images as the node account, remove any that you do not expect, delete that line from the record file, and run again. Nothing was loaded"
+    fi
+    state_has "nd-refused $ND_IMAGE_SHA" || return 0
+    nd_stop archive "this archive was loaded before and added tags outside the profile's images (record nd-refused $ND_IMAGE_SHA in $STATE_FILE); those images are still in the node daemon. Remove them as the node account (docker image rm, as that account), delete that line from the record file, and run again. Nothing was loaded"
+}
+
+do_nd_load_image() {
+    local fd meta kind owner mode links size need avail got copied base stage rc=0 id ref m x listed=1
+    nd_setup
+    [[ -n $DOCKER_CLI ]] || die "no docker CLI found"
+    [[ $DRY_RUN == 1 ]] && out "DRY RUN: nothing will be loaded or recorded."
+    nd_state_rw
+    nd_rootful_refuse
+    base=$(basename -- "$ND_FILE")
+
+    # 1. The directory. Only root can change anything inside the chain, so the
+    #    name cannot be swapped between the checks below and the open.
+    nd_is_socket "$(nd_sock)" || nd_stop daemon "the node daemon's socket $(nd_sock) is missing or a link; nothing was loaded"
+    [[ $(nd_uid_of "$(nd_sock)") == "$NU" ]] || nd_stop daemon "the node daemon's socket is not owned by the node user; nothing was loaded"
+    nd_dir_chain_safe "$(dirname -- "$ND_FILE")" || nd_stop archive "$ND_MSG; root will not open an archive anyone else could replace"
+    [[ -f $ND_FILE && ! -L $ND_FILE ]] || nd_stop archive "$ND_FILE is not a regular file, or is a link"
+
+    # 2. One open. Every later read goes through this descriptor. bash cannot
+    #    pass O_NOFOLLOW, so the guarantee comes from step 1 (no one else can
+    #    plant a link in that directory) and from the fstat below, which looks
+    #    at what was actually opened.
+    exec {fd}<"$ND_FILE" || nd_stop archive "cannot open $ND_FILE"
+    meta=$(stat -L -c '%F|%u|%a|%h|%s' "/proc/self/fd/$fd") || nd_stop archive "cannot stat the open archive"
+    IFS='|' read -r kind owner mode links size <<<"$meta"
+    [[ $kind == 'regular file' || $kind == 'regular empty file' ]] || nd_stop archive "$ND_FILE is not a regular file ($kind)"
+    nd_is_root_uid "$owner" || nd_stop archive "$ND_FILE is not owned by root"
+    (((8#$mode & 8#022) == 0)) || nd_stop archive "$ND_FILE is writable by group or others (mode $mode)"
+    [[ $links == 1 ]] || nd_stop archive "$ND_FILE has $links hard links"
+
+    # A dry run only reads: the digest of the open file, and nothing is copied or loaded.
+    if [[ $DRY_RUN == 1 ]]; then
+        got=$(sha256sum <"/proc/self/fd/$fd" | awk '{print $1}')
+        exec {fd}<&-
+        [[ $got == "$ND_IMAGE_SHA" ]] || nd_stop archive "nothing was loaded: SHA-256 of $ND_FILE does not match the one given"
+        nd_refused_check
+        detail "would run as $NODE_USER: docker load < a root-private copy of $ND_FILE (DOCKER_HOST=unix://$(nd_sock)), digest verified; needs $(((size + 1048575) / 1048576)) MiB free in $STATE_DIR"
+        out "node-daemon load-image (dry run): $base matches the digest given and would be loaded."
+        return 0
+    fi
+
+    # 3. One copy, made once from the open descriptor into a directory only root
+    #    can enter, and hashed there. Everything after this reads the copy, so the
+    #    digest checked is the digest of the bytes the daemon is given, whatever the
+    #    original does from now on (a file system that reports false owners, a
+    #    writer that kept the file open). The copy sits beside the state file and
+    #    not in /tmp, which may be memory, and needs the archive's size free.
+    # A killed run leaves its staging directory (and a full copy) behind: remove the ones
+    # root made (owner, mode 0700, the mktemp name) that are old enough not to be a load
+    # still running.
+    find "$STATE_DIR" -mindepth 1 -maxdepth 1 -type d -name '.load.??????' -uid "$EUID" -perm 0700 -mmin +120 -exec rm -rf -- {} + 2>/dev/null || true
+    need=$(((size + 1023) / 1024 + 64))   # the archive's size and 64 KiB of slack
+    avail=$(nd_avail_kib "$STATE_DIR") || avail=0
+    [[ $avail =~ ^[0-9]+$ ]] || avail=0
+    if ((avail < need)); then
+        exec {fd}<&-
+        nd_stop archive "the root-private copy of $ND_FILE needs $((need / 1024 + 1)) MiB free in $STATE_DIR and $((avail / 1024)) MiB is free; nothing was loaded"
+    fi
+    TMPD=$(mktemp -d -p "$STATE_DIR" .load.XXXXXX) || { exec {fd}<&-; nd_stop archive "cannot make a staging directory in $STATE_DIR"; }
+    stage=$TMPD/archive
+    nd_copy_fd "$fd" "$size" "$stage" || { exec {fd}<&-; nd_stop archive "cannot copy $ND_FILE"; }
+    exec {fd}<&-
+    copied=$(stat -c %s -- "$stage" 2>/dev/null || echo 0)
+    [[ $copied == "$size" ]] || nd_stop archive "the copy of $ND_FILE is $copied bytes, not the $size bytes it had when it was opened; nothing was loaded"
+    got=$(sha256sum <"$stage" | awk '{print $1}')
+    [[ $got == "$ND_IMAGE_SHA" ]] || nd_stop archive "nothing was loaded: SHA-256 of $ND_FILE does not match the one given"
+    nd_refused_check
+
+    # 4. The copy goes to `docker load` as the node user, on stdin: the node user is
+    #    never given a path and holds no descriptor of the original (it was closed above).
+    nd_list_images || nd_stop daemon "$ND_MSG; nothing was loaded"
+    ND_BEFORE=("${ND_IMGS[@]}")
+    # With tags to expect, a load that stops before its tag check could leave one outside the
+    # list that a rerun would then not see (it is already there): the record, written before
+    # the load, stays until the check has passed, and refuses a rerun until you look.
+    if ((${#ND_EXPECT[@]} > 0)); then state_add "nd-loading $ND_IMAGE_SHA"; fi
+    daemon_node load <"$stage" >"$TMPD/load.out" 2>"$TMPD/load.err" || rc=1
+    rm -f -- "$stage"
+    nd_list_images || listed=0
+    if ((listed)); then nd_image_diff; else ND_NEW=() ND_ADDED=() ND_MOVED=() ND_CHANGED=(); fi
+    for id in "${ND_NEW[@]}"; do state_add "nd-image $id"; done
+    if ((rc != 0)); then
+        out "$(nd_clean "$(head -n 5 -- "$TMPD/load.err")")"
+        if ((listed)); then
+            # The listing worked, so what is outside the list is known. Nothing appeared: a
+            # transient failure leaves nothing to look at, and the record is dropped. A tag
+            # outside the list appeared: it is refused by name. Anything else (images or tags
+            # that are all within the list) keeps nd-loading: a partial load is for someone to see.
+            if ((${#ND_NEW[@]} == 0 && ${#ND_CHANGED[@]} == 0)); then
+                state_del "nd-loading $ND_IMAGE_SHA"
+            elif ((${#ND_EXPECT[@]} > 0)); then
+                local out_tags=()
+                for ref in "${ND_CHANGED[@]}"; do
+                    x=0
+                    for m in "${ND_EXPECT[@]}"; do [[ $m == "$ref" ]] && x=1; done
+                    ((x)) || out_tags+=("$ref")
+                done
+                if ((${#out_tags[@]} > 0)); then
+                    state_add "nd-refused $ND_IMAGE_SHA"
+                    state_del "nd-loading $ND_IMAGE_SHA"
+                    nd_stop images "docker load of $ND_FILE failed, and tags outside the profile's images were added or moved: ${out_tags[*]}; the images are loaded and this command cannot unload them, so remove them by hand if you do not trust the archive"
+                fi
+            fi
+            nd_stop daemon "docker load of $ND_FILE failed; images may already be loaded and tags moved before it failed (new images: ${ND_NEW[*]:-none}; tags added: ${ND_ADDED[*]:-none}; tags moved: ${ND_MOVED[*]:-none}); this command cannot unload them"
+        fi
+        nd_stop daemon "docker load of $ND_FILE failed, and the images cannot be listed to say what appeared ($ND_MSG); images may already be loaded"
+    fi
+    ((listed)) || nd_stop daemon "loaded, but $ND_MSG"
+    if ((${#ND_NEW[@]} == 0 && ${#ND_CHANGED[@]} == 0)); then
+        state_del "nd-loading $ND_IMAGE_SHA"
+        out "node-daemon load-image: already present: $base added no image and moved no tag; nothing changed."
+        return 0
+    fi
+    out "node-daemon load-image: created: loaded $base; new images: ${ND_NEW[*]:-none}; tags added: ${ND_ADDED[*]:-none}; recorded in $STATE_FILE."
+    for m in "${ND_MOVED[@]}"; do out "node-daemon load-image: tag MOVED $m"; done
+    if ((${#ND_EXPECT[@]} > 0)); then
+        local outside=()
+        for ref in "${ND_CHANGED[@]}"; do
+            x=0
+            for m in "${ND_EXPECT[@]}"; do [[ $m == "$ref" ]] && x=1; done
+            ((x)) || outside+=("$ref")
+        done
+        if ((${#outside[@]} > 0)); then
+            state_add "nd-refused $ND_IMAGE_SHA"
+            state_del "nd-loading $ND_IMAGE_SHA"
+            nd_stop images "tags outside the profile's images were added or moved: ${outside[*]}; the images are loaded and this command cannot unload them, so remove them by hand if you do not trust the archive"
+        fi
+    fi
+    state_del "nd-loading $ND_IMAGE_SHA"
+}
+
+node_daemon_main() {
+    nd_parse "$@"
+    nd_validate
+    case $ND_SUB in
+        check) do_nd_check ;;
+        prepare) do_nd_prepare ;;
+        load-image) do_nd_load_image ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
 
 main() {
+    if [[ ${1:-} == node-daemon ]]; then shift; node_daemon_main "$@"; return; fi
     parse_args "$@"
     validate_common
     case $CMD in

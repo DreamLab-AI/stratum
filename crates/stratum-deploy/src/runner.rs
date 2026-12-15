@@ -50,6 +50,7 @@ pub fn run(
     if let Some(v) = &opts.age_recipient {
         AgeRecipient::parse(v)?;
     }
+    refuse_full_archive(opts)?;
     ui.line(&format!(
         "stratum-deploy: instance {} (state directory {})",
         inst.name,
@@ -70,7 +71,7 @@ pub fn run(
     match opts.images {
         ImageSource::Build => {}
         ImageSource::Pull => return refuse_pull(ui),
-        ImageSource::Archive => return check_archives(facts, ui, opts),
+        ImageSource::Archive => verify_archive_inputs(facts, ui, opts)?,
     }
     // One run at a time on a state directory; a dry run writes nothing and takes no lock.
     let _lock = if opts.dry_run {
@@ -348,7 +349,8 @@ fn remedy(stage: Stage) -> &'static str {
         Stage::Accounts => "read the error above (for example the account name is taken by a different kind of entry, or the new account has no subordinate ID ranges and the commands to add them are shown), fix it by hand and run the flow again",
         Stage::Download => "check the URL and the digest against the publisher's page, then run the flow again",
         Stage::HostPrepare => "read the item the script stopped at (deploy/host/README.md explains each), fix it, and run the flow again: it resumes at this stage",
-        Stage::Images => "read the build's output above. A refusal at the daemon's socket means the node account has no running rootless Docker daemon, which this flow does not make yet (deploy/host/README.md), or that STRATUM_NODE_DOCKER_SOCKET or STRATUM_TENANT_DOCKER_SOCKET in the instance file names a socket that is not the account's (the example file's value is for another user ID); a resolved image set that is not the profile's means the instance file's STRATUM_NODE_OVERRIDES and the profile disagree. Then run the flow again: a cached rebuild is quick",
+        Stage::NodeDaemon => "read the lines above. `node-daemon prepare` never changes a daemon that is enabled or running, or one it did not make; if it refused one, fix it, or remove it, by hand, and never stop a daemon that has containers you need. To act as the node account, which has no login shell, use the root shell: runuser -u <node account> -- env XDG_RUNTIME_DIR=/run/user/<its id> DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<its id>/bus systemctl --user status docker.service (and `journalctl --user -u docker.service` the same way, or `dockerd-rootless-setuptool.sh uninstall` from the account's bin directory). A setup tool that failed after it wrote the unit is finished by running the flow again, when this command recorded the install; the command writes no cgroup drop-in and never restarts a daemon. The flow resumes at this stage",
+        Stage::Images => "read the command's output above. A refusal by `load-image` before it loads (a digest that differs, a directory someone else can write, a link, too little free space beside its state file for the root-private copy) loaded nothing: fetch the archive again into a directory root owns and check its digest with the publisher, or free the space. A `docker load` that failed part-way, or a load that added a tag outside the profile's images, leaves images in the node daemon (the output names them and the tags it moved); this flow cannot unload them, so remove them as the node account if you do not trust the archive. A refusal at the daemon's socket means the node account's rootless daemon is not running (stage S3 makes it), or that STRATUM_NODE_DOCKER_SOCKET or STRATUM_TENANT_DOCKER_SOCKET in the instance file names a socket that is not the account's (the example file's value is for another user ID); a resolved image set that is not the profile's means the instance file's STRATUM_NODE_OVERRIDES and the profile disagree. Then run the flow again: a cached rebuild is quick",
     }
 }
 
@@ -366,23 +368,52 @@ fn refuse_pull(ui: &mut Ui<'_>) -> Result<(), DeployError> {
     ))
 }
 
-/// `--images archive`: each archive's SHA-256 is checked against the digest
-/// given with it, and then the flow stops. Loading an archive into the node
-/// account's daemon needs an entry in `stratum-host.sh` that does not exist,
-/// and the flow runs no `docker` of its own.
-fn check_archives(facts: &dyn Facts, ui: &mut Ui<'_>, opts: &Options) -> Result<(), DeployError> {
+/// The full profile cannot take archives: they are loaded into the node
+/// account's daemon, and the full profile's runner image belongs to the tenant
+/// account's daemon, which no archive path of this flow reaches. Refused before
+/// anything else, whatever else is wrong with the host.
+fn refuse_full_archive(opts: &Options) -> Result<(), DeployError> {
+    if opts.images == ImageSource::Archive && opts.profile == Profile::Full {
+        return Err(DeployError::refused(
+            "--images archive is for the pods-only profile: archives are loaded into the node account's daemon, and the full profile's runner image belongs to the tenant account's daemon, which this flow does not load archives into. Use --profile pods-only, or --images build for the full profile. Nothing was changed",
+        ));
+    }
+    Ok(())
+}
+
+/// `--images archive`, before any stage: the archives are looked at once, so a
+/// wrong digest, a missing file or a directory anyone else can write stops the
+/// run before an account or a daemon is touched.
+///
+/// This is a quick refusal and decides nothing: the digest is read by path
+/// here, and a file can change between this read and the load. The load itself
+/// (`stratum-host.sh node-daemon load-image`) opens the file once, copies it into a
+/// root-private file, checks that copy and loads it, and its answer is the one that counts.
+///
+fn verify_archive_inputs(
+    facts: &dyn Facts,
+    ui: &mut Ui<'_>,
+    opts: &Options,
+) -> Result<(), DeployError> {
     if opts.archives.is_empty() {
         return Err(DeployError::refused(
             "--images archive needs at least one --image-archive FILE with its --image-archive-sha256",
         ));
     }
     ui.line("Image archives (checked by SHA-256 against the digest you gave; the release publishes no list to compare with):")?;
+    for a in &opts.archives {
+        let dir = a.path.parent().unwrap_or_else(|| std::path::Path::new("/"));
+        if let Some(why) = facts.untrusted_component(dir) {
+            return Err(DeployError::refused(format!(
+                "root will not open {}, because {why}: anyone who can write that directory could replace the file after it is checked. Keep image archives in a directory root owns and no one else can write, for example sudo install -d -m 0700 -o root -g root /var/lib/stratum-deploy-downloads. Nothing was changed",
+                a.path.display()
+            )));
+        }
+    }
     crate::images::verify_archives(facts, &opts.archives)?;
     for a in &opts.archives {
         ui.line(&format!("  {} matches {}", a.path.display(), a.sha256))?;
     }
-    ui.line("Loading them is not built: no script entry loads images into the node account's rootless daemon, and this flow runs no docker of its own. Nothing was loaded and nothing was changed.")?;
-    Err(DeployError::stopped(
-        "image archives are verified but cannot be loaded by this flow yet",
-    ))
+    ui.line("The script copies each file once, checks the digest of the copy, and loads only that copy (it needs the archive's size free beside its state file).")?;
+    Ok(())
 }
