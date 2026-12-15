@@ -158,6 +158,11 @@ impl Session {
     /// 5. the operator is shown the node, the key, the origin, the name, the
     ///    backup recipient, the hash and the changes, and agrees.
     ///
+    /// `result.json` is written into a directory the operator's login can write and
+    /// carries nothing that ties it to the challenge just signed, so this function
+    /// can report a stale or forged file as done; [`Session::connect`] checks the
+    /// claim against the node's own `/readyz` and is the entry point to use.
+    ///
     /// This function does not look at the node: whether it is already claimed is
     /// [`Session::connect`]'s question, and a challenge file left from a claim
     /// that has happened is checked and signed like any other.

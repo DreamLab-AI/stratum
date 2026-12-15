@@ -936,6 +936,29 @@ fn s4_a_node_that_answers_with_another_did_after_the_marker_is_refused_before_a_
     only_readiness_reads(&rig);
 }
 
+#[test]
+fn s4_a_node_that_changes_did_between_the_marker_and_the_read_after_it_is_refused() {
+    // The right node answers while the client waits for the marker; the marker
+    // appears and another node has the port by the time `/readyz` is read again.
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.unsettle();
+    let settled = SettledFile {
+        version: EXCHANGE_VERSION,
+        node_did: rig.node.did(),
+    };
+    let dir = rig.exchange.clone();
+    let state = std::sync::Arc::clone(&rig.node.state);
+    let swap = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        state.lock().expect("lock").node_key = key(OTHER_SECRET_HEX);
+        fs::write(dir.join(SETTLED_FILE), settled.to_bytes()).expect("test step");
+    });
+    let err = rig.connect_in_process(|_| {}).expect_err("another node");
+    swap.join().expect("test step");
+    assert!(err.to_string().contains("not the expected"), "{err}");
+    only_readiness_reads(&rig);
+}
+
 // ------------------------------------------- the restart after the claim (S2)
 
 #[test]
