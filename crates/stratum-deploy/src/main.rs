@@ -1,15 +1,18 @@
 //! `stratum-deploy`: the guided host deployment. Run it as root on the host.
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
+use stratum_deploy::claim::{self, ClaimOptions};
 use stratum_deploy::error::DeployError;
+use stratum_deploy::exchange::{self, ExchangeRoot};
 use stratum_deploy::exec::RealExecutor;
 use stratum_deploy::facts::HostFacts;
 use stratum_deploy::instance::Instance;
-use stratum_deploy::names::{secret_shaped, valid_https_url, valid_path};
+use stratum_deploy::names::{secret_shaped, valid_account, valid_https_url, valid_path};
+use stratum_deploy::node::HttpNode;
 use stratum_deploy::preflight::{Artifact, ImageSource, Profile};
 use stratum_deploy::runner;
 use stratum_deploy::stages::{check_digest, Options};
@@ -33,6 +36,10 @@ enum ImagesArg {
 /// command before it runs it, and asks first.
 #[derive(Debug, Parser)]
 #[command(name = "stratum-deploy", version)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a command line has one switch per option"
+)]
 struct Cli {
     /// The instance to deploy: the file `<instance dir>/<name>.env`.
     #[arg(long)]
@@ -94,6 +101,25 @@ struct Cli {
     /// Stop after preflight.
     #[arg(long)]
     preflight_only: bool,
+    /// After the host stages, start the node and make the host half of the
+    /// split claim (stages S6, S8, S9 and S10). Off by default: the operator's
+    /// machine command that signs the claim is a later slice, and nothing here
+    /// has been run on a host.
+    #[arg(long, conflicts_with = "preflight_only")]
+    claim: bool,
+    /// The initial `node.name` of the claim.
+    #[arg(long, value_name = "NAME", requires = "claim")]
+    node_name: Option<String>,
+    /// The canonical origin of the claim (`https://...`). It is fixed when the
+    /// first member joins, so choose the name you will serve from. Leave it
+    /// out when there is no public name yet.
+    #[arg(long, value_name = "ORIGIN", requires = "claim")]
+    canonical_origin: Option<String>,
+    /// Let stage S10 replace a signer recipient list that is not empty and is
+    /// not the backup recipient. Without this the list is shown and left as it
+    /// is; `--yes` does not stand in for it.
+    #[arg(long, requires = "claim")]
+    replace_signer_recipients: bool,
 }
 
 fn artifact(
@@ -190,6 +216,24 @@ fn build(cli: Cli) -> Result<Options, DeployError> {
     })
 }
 
+/// The operator's login, as `sudo` names it. The exchange directory is given
+/// to this user, so the flow refuses to guess: without `sudo` there is no
+/// operator login to give it to.
+fn operator_login() -> Result<(String, u32, u32), DeployError> {
+    let var = |name: &str| std::env::var(name).ok();
+    match (var("SUDO_USER"), var("SUDO_UID"), var("SUDO_GID")) {
+        (Some(login), Some(uid), Some(gid)) => match (uid.parse::<u32>(), gid.parse::<u32>()) {
+            (Ok(uid), Ok(gid)) if uid != 0 && valid_account(&login) => Ok((login, uid, gid)),
+            _ => Err(DeployError::refused(
+                "SUDO_USER, SUDO_UID and SUDO_GID do not name an ordinary login, so there is no operator login to give the exchange directory to",
+            )),
+        },
+        _ => Err(DeployError::refused(
+            "the claim needs the operator's own login to own the exchange directory: run the flow with sudo from that login (not from a root shell)",
+        )),
+    }
+}
+
 /// `true` when any argument, or the value of a `--flag=value`, looks like a
 /// secret key: such a value must never be echoed, not even by the parser's
 /// own error message.
@@ -212,6 +256,13 @@ fn main() -> ExitCode {
         }
     };
     let assume_yes = cli.yes;
+    let claim = cli.claim.then(|| {
+        (
+            cli.node_name.clone(),
+            cli.canonical_origin.clone(),
+            cli.replace_signer_recipients,
+        )
+    });
     let facts = HostFacts;
     let mut stdout = std::io::stdout();
     let mut prompter = StdinPrompter;
@@ -231,7 +282,22 @@ fn main() -> ExitCode {
         if opts.dry_run {
             exec = exec.in_dry_run();
         }
-        runner::run(&facts, &mut exec, &mut ui, &store, &opts, &inst)
+        runner::run(&facts, &mut exec, &mut ui, &store, &opts, &inst)?;
+        let Some((node_name, canonical_origin, replace_signer_recipients)) = claim else {
+            return Ok(());
+        };
+        let (login, uid, gid) = operator_login()?;
+        let copts = ClaimOptions {
+            node_name,
+            canonical_origin,
+            replace_signer_recipients,
+            exchange: ExchangeRoot::new(Path::new(exchange::DEFAULT_BASE), 0, uid, gid),
+            operator_login: login,
+        };
+        let node = HttpNode::new(inst.node_port);
+        claim::run(
+            &facts, &mut exec, &node, &mut ui, &store, &opts, &copts, &inst,
+        )
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -51,7 +51,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 # The default `stream` feature (tokio) is left off; reads are polled.
 inotify = { version = "0.11", default-features = false }
 # `time` adds `clock_gettime(Monotonic)` for the lease `not_after` reading.
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "time"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "time", "event"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 tempfile = "3"

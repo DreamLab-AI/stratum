@@ -2741,6 +2741,7 @@ dependencies = [
 name = "stratum-deploy"
 version = "0.1.0-alpha.27"
 dependencies = [
+ "age",
  "bech32",
  "clap",
  "hex",
@@ -2748,8 +2749,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stratum-node-cli",
+ "stratum-node-config",
+ "stratum-node-core",
+ "stratum-store",
+ "tar",
  "tempfile",
+ "ureq",
  "yaml-rust2",
+ "zeroize",
 ]
 
 [[package]]

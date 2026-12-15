@@ -4,8 +4,12 @@
 //! with a recording fake.
 
 use std::io;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroizing;
 
 /// The search path every command runs with, as `stratum-host.sh` sets its own.
 pub const DEFAULT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -122,6 +126,25 @@ impl Outcome {
     }
 }
 
+/// What a command that writes a secret to its standard output left behind.
+///
+/// Unlike [`Outcome`], it keeps the bytes in memory that is overwritten on
+/// drop, has no `Debug` that prints them, and keeps no standard error.
+pub struct SecretOutcome {
+    /// The exit status; `-1` when a signal ended the process.
+    pub code: i32,
+    /// Standard output, overwritten when dropped.
+    pub stdout: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SecretOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretOutcome")
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Runs commands. A failure to start is an `Err`; a command that ran and
 /// failed is an [`Outcome`] with a non-zero code.
 pub trait Executor {
@@ -130,6 +153,22 @@ pub trait Executor {
     /// # Errors
     /// When the command could not be started, or was refused.
     fn run(&mut self, cmd: &Command) -> io::Result<Outcome>;
+
+    /// Runs `cmd` whose standard output is a secret (the bootstrap token's
+    /// archive), under the same rules as [`run`](Self::run). The output is
+    /// returned as [`SecretOutcome`] and is never turned into text, shown or
+    /// put in an error; standard error is discarded.
+    ///
+    /// # Errors
+    /// When the command could not be started, or was refused. An executor that
+    /// does not implement this refuses every secret read.
+    fn run_secret(&mut self, cmd: &Command) -> io::Result<SecretOutcome> {
+        let _ = cmd;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "this executor does not read secrets",
+        ))
+    }
 }
 
 /// Proof that the `stratum-instance` script at one full path was checked:
@@ -160,7 +199,11 @@ pub struct RealExecutor {
     path: String,
     scripts: Vec<String>,
     dry_run: bool,
+    secret_timeout: Duration,
 }
+
+/// How long a command that writes a secret may run before it is killed.
+pub const SECRET_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl RealExecutor {
     /// An executor that looks bare program names up in `path` (colon-separated).
@@ -170,7 +213,15 @@ impl RealExecutor {
             path: path.to_owned(),
             scripts: Vec::new(),
             dry_run: false,
+            secret_timeout: SECRET_TIMEOUT,
         }
+    }
+
+    /// Sets how long [`Executor::run_secret`] waits before it kills the command.
+    #[must_use]
+    pub fn with_secret_timeout(mut self, timeout: Duration) -> Self {
+        self.secret_timeout = timeout;
+        self
     }
 
     /// Lets the executor run the program at exactly the full path a
@@ -207,8 +258,10 @@ impl Default for RealExecutor {
     }
 }
 
-impl Executor for RealExecutor {
-    fn run(&mut self, cmd: &Command) -> io::Result<Outcome> {
+impl RealExecutor {
+    /// The checks every command passes before it is spawned, and the process
+    /// ready to run.
+    fn prepare(&self, cmd: &Command) -> io::Result<std::process::Command> {
         let permitted = if cmd.program.contains('/') {
             self.scripts.contains(&cmd.program)
         } else {
@@ -247,11 +300,93 @@ impl Executor for RealExecutor {
             .env("LC_ALL", "C")
             .envs(cmd.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null());
-        let output = process.output()?;
+        Ok(process)
+    }
+}
+
+/// Ends the child's whole process group, then the child itself, and reaps it.
+fn kill_group(child: &mut std::process::Child) {
+    if let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        // The group's ID is the child's, because it was started with `process_group(0)`.
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Executor for RealExecutor {
+    fn run(&mut self, cmd: &Command) -> io::Result<Outcome> {
+        let output = self.prepare(cmd)?.output()?;
         Ok(Outcome {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    fn run_secret(&mut self, cmd: &Command) -> io::Result<SecretOutcome> {
+        use std::io::Read as _;
+        let deadline = Instant::now() + self.secret_timeout;
+        // Its own process group, so a deadline can end the command and whatever it
+        // started (`docker compose cp` under the wrapper), and so the pipe closes.
+        let mut child = self
+            .prepare(cmd)?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        let mut pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("no standard output pipe"))?;
+        // The read happens on its own thread so that a command that never writes,
+        // or never closes its output, cannot hold the flow (and the state lock it
+        // runs under) for ever. The buffer is sized once, so growing never leaves
+        // an unzeroised copy behind, and it is overwritten when it is dropped
+        // wherever that happens, including after a timeout.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The archive of a 65-byte file is a few KiB; anything larger is not it.
+            let mut out = Zeroizing::new(Vec::with_capacity(64 * 1024 + 1));
+            let read = (&mut pipe).take(64 * 1024 + 1).read_to_end(&mut out);
+            drop(pipe);
+            // A send to a flow that gave up fails and drops the buffer, zeroised.
+            let _ = tx.send((read, out));
+        });
+        let timed_out = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the command did not finish in time",
+            )
+        };
+        let Ok((read, mut out)) =
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        else {
+            kill_group(&mut child);
+            return Err(timed_out());
+        };
+        // The output is complete; the process may still be running.
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                kill_group(&mut child);
+                return Err(timed_out());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        read?;
+        if out.len() > 64 * 1024 {
+            out.clear();
+            return Err(io::Error::other("the command wrote more than 64 KiB"));
+        }
+        Ok(SecretOutcome {
+            code: status.code().unwrap_or(-1),
+            stdout: out,
         })
     }
 }
@@ -308,6 +443,115 @@ mod tests {
             ))
             .unwrap_err();
         assert_ne!(own.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// Writes an executable script into `dir` and returns an executor that
+    /// trusts it, as the runner would trust the one checked script.
+    fn executor_for(dir: &Path, body: &str, timeout: Duration) -> (RealExecutor, Command) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("stratum-instance");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let text = path.to_str().unwrap().to_owned();
+        (
+            // The test's own search path, so `sleep` and `head` are found on any host.
+            RealExecutor::new(&std::env::var("PATH").unwrap())
+                .trusting_script(&CheckedScript::new(text.clone()))
+                .with_secret_timeout(timeout),
+            Command::reading(&text, &["x"]),
+        )
+    }
+
+    /// `run_secret`, trying again when the freshly written script is "text file
+    /// busy": another test's fork can hold its write descriptor for a moment.
+    fn run_secret_patiently(exec: &mut RealExecutor, cmd: &Command) -> io::Result<SecretOutcome> {
+        for _ in 0..20 {
+            match exec.run_secret(cmd) {
+                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+        exec.run_secret(cmd)
+    }
+
+    #[test]
+    fn a_secret_command_that_never_finishes_is_killed_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut exec, cmd) = executor_for(dir.path(), "sleep 30", Duration::from_millis(300));
+        let started = Instant::now();
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Whether a process is still running (a zombie nobody has reaped is not).
+    fn running(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|t| {
+                t.rsplit_once(") ")
+                    .map(|(_, rest)| rest.starts_with(['R', 'S', 'D']))
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn a_deadline_ends_the_commands_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let (mut exec, cmd) = executor_for(
+            dir.path(),
+            &format!("sleep 60 &\necho $! > {}\nwait", pidfile.display()),
+            Duration::from_millis(800),
+        );
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!running(pid), "the grandchild was left running");
+    }
+
+    #[test]
+    fn a_secret_command_that_closes_its_output_but_keeps_running_is_killed_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut exec, cmd) = executor_for(
+            dir.path(),
+            "echo secret; exec 1>&-; sleep 30",
+            Duration::from_millis(500),
+        );
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_secret_command_returns_its_output_and_code_and_drops_its_error_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut exec, cmd) = executor_for(
+            dir.path(),
+            "printf 'abc'; echo 'to-stderr' >&2; exit 3",
+            SECRET_TIMEOUT,
+        );
+        let out = run_secret_patiently(&mut exec, &cmd).unwrap();
+        assert_eq!(out.code, 3);
+        assert_eq!(&out.stdout[..], b"abc");
+        assert!(!format!("{out:?}").contains("abc"));
+    }
+
+    #[test]
+    fn a_secret_command_that_writes_more_than_64_kib_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut exec, cmd) = executor_for(dir.path(), "head -c 70000 /dev/zero", SECRET_TIMEOUT);
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
+        assert!(err.to_string().contains("64 KiB"), "{err}");
     }
 
     #[test]

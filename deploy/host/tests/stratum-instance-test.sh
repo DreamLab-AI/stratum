@@ -572,6 +572,9 @@ guard_allows forum node exec -it -e A=1 --user 0 node sh
 guard_allows forum node run --rm -p 127.0.0.1:7999:7460 node stratum --profile z
 guard_allows forum node cp node:/var/lib/stratum/state/bootstrap-token -
 guard_allows forum node up -d --wait
+guard_allows forum node restart node
+guard_allows forum node run --rm -T signer-recipients recipients --keys /keys show
+guard_allows forum node run --rm -T signer-recipients recipients --keys /keys set age1pq1abc
 
 # ---------------------------------------------------------------------------
 # A passed-through command's exit status comes back unchanged, with no
