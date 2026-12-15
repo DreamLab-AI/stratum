@@ -80,7 +80,7 @@ For a run made up after downtime, these are the bounds of the one occurrence tha
 
 ### Very short jobs
 
-A job must stay alive long enough for the runner to check its resource limits. If the container exits before that check, its result can be lost even after a successful exit. The attempt counts as `limits_not_applied` and may be retried. Make operations safe to repeat. See the [host check](evidence/step-5/harness-and-fast-exit.md#how-long-the-cgroup-stays-readable-129).
+Keep the job running until the runner has verified its limits and the controller has opened the signing window. If the container exits before the runner reads its limits, even a successful exit can count as `limits_not_applied`. The controller discards the result and retries. After three failed attempts the job fails. A job that always exits too soon needs to stay running longer. Make operations safe to repeat because an attempt can have side effects before the result is lost. See the [host check](evidence/step-5/harness-and-fast-exit.md#how-long-the-cgroup-stays-readable-129).
 
 ### After a suspension or a restore
 

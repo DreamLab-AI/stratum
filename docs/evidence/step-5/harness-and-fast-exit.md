@@ -11,7 +11,7 @@ deploy/workspace-bundle.sh /tmp/ws-ctx - -
 docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:verify-b7549ed2 /tmp/ws-ctx
 ```
 
-The bridge stage compiled `stratum-sessions` and `stratum-egress` from source with the deployment lock. The build checked for the Cargo dependency section in both `stratum-sessions` and `stratum-ws-bridge`. The final check, with networking disabled, reported `check-binaries-load: ok: 8 binaries load`. Docker exported and unpacked the image successfully.
+The bridge stage compiled `stratum-sessions` and `stratum-ws-bridge` (the latter from the `stratum-egress` crate) from source with the deployment lock. The build checked for the Cargo dependency section in both `stratum-sessions` and `stratum-ws-bridge`. The final check, with networking disabled, reported `check-binaries-load: ok: 8 binaries load`. Docker exported and unpacked the image successfully.
 
 The build used tools from the existing Nix environment. It leaves the plain-host packaging question in #47 open.
 
