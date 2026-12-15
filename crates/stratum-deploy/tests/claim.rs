@@ -1641,6 +1641,17 @@ mod claim_tests {
 
     // ------------------------------------------- the review of PR 143 (B1, B2, S1 to S5)
 
+    /// Stage S6 is the stage that refused, not S8 behind it: S6 is recorded as
+    /// failed and S8 never started.
+    fn assert_s6_refused(rig: &Rig) {
+        let rec = rig.record();
+        assert_eq!(
+            rec.stage("node_up"),
+            Some(stratum_deploy::state::Status::Failed)
+        );
+        assert_eq!(rec.stage("claim"), None);
+    }
+
     fn squatter_appears(rig: &Rig, owners: Vec<u32>) {
         rig.host.with(|w| w.listener_override = Some(owners));
     }
@@ -1805,6 +1816,7 @@ mod claim_tests {
             "the pin is what it was"
         );
         assert_eq!(rig.node.challenge_requests.get(), 0);
+        assert_s6_refused(&rig);
     }
 
     #[test]
@@ -1864,6 +1876,7 @@ mod claim_tests {
         );
         assert!(rig.record().input("claimed_by").is_none());
         assert!(rig.node.claim_calls.borrow().is_empty());
+        assert_s6_refused(&rig);
     }
 
     #[test]
