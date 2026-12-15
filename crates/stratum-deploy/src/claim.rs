@@ -1195,7 +1195,9 @@ fn read_token(c: &mut ClaimEnv<'_, '_>) -> Result<Token, DeployError> {
     let mut archive = tar::Archive::new(&out.stdout[..]);
     let mut entries = archive.entries().map_err(|_| fixed())?;
     let mut entry = entries.next().ok_or_else(fixed)?.map_err(|_| fixed())?;
-    if !entry.header().entry_type().is_file() || entry.size() > 128 {
+    // One regular entry (no link, directory or sparse entry) of exactly the size
+    // a token file has: 64 characters, with or without the newline.
+    if entry.header().entry_type() != tar::EntryType::Regular || !matches!(entry.size(), 64 | 65) {
         return Err(fixed());
     }
     let name_ok = entry
