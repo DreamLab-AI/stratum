@@ -25,7 +25,7 @@ stratum app install 0123456789abcdef0123456789abcdef --calendar "30 6 * * 1-5" \
 
 Before it asks, the client prints the schedule, its next three runs in UTC, the missed-run rule, and the three things a crontab line does not say by itself: times are UTC, at most the latest missed run is made up, and there are never two runs at once. Then it shows the ACL changes as every install does.
 
-`--missed run-latest` (the default) makes up the latest missed run however late. `--missed skip` makes no run more than 300 seconds late: use it for anything that must not act on stale time, such as a job that switches something. An application's author can require `skip`; installing it without `--missed` then takes `skip`, and `--missed run-latest` is refused.
+`--missed run-latest` (the default) makes up the latest missed run after downtime however late; resuming an installation with `app resume` (after a pause or after a restore) starts afresh from the next scheduled occurrence and does not backfill occurrences missed while disabled. `--missed skip` makes no run more than 300 seconds late: use it for anything that must not act on stale time, such as a job that switches something. An application's author can require `skip`; installing it without `--missed` then takes `skip`, and `--missed run-latest` is refused.
 
 What can be refused, and what it means:
 

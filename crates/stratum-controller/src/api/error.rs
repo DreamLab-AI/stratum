@@ -178,6 +178,15 @@ impl ApiError {
         )
     }
 
+    pub(crate) fn signer_backup_refused() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "backup_refused",
+            "the signer has no backup recipient configured; set it with \
+             'stratum-instance <instance> node run --rm -T signer-recipients recipients --keys /keys set <recipient>'",
+        )
+    }
+
     pub(crate) fn keys_inconsistent(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::CONFLICT, "keys_inconsistent", message)
     }

@@ -424,7 +424,7 @@ pub(super) fn backup(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respo
                 detail.insert("reason".to_owned(), "no_signer_recipients".to_owned());
                 let outcome = store
                     .record_operation(&mutation, BACKUP_REFUSED_ACTION, &detail, |_| {
-                        ApiError::backup_refused().stored()
+                        ApiError::signer_backup_refused().stored()
                     })
                     .map_err(operation_error)?;
                 tracing::info!("backup refused: no signer export recipient configured");
@@ -524,7 +524,7 @@ fn backup_with_pods(
             let outcome = core
                 .store
                 .record_operation(mutation, BACKUP_REFUSED_ACTION, &detail, |_| {
-                    ApiError::backup_refused().stored()
+                    ApiError::signer_backup_refused().stored()
                 })
                 .map_err(operation_error)?;
             tracing::info!("backup refused: no signer export recipient configured");
