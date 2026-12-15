@@ -266,6 +266,10 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
 
+### `stratum connect` and the host's `check-node` command
+
+`stratum connect` runs `stratum-deploy check-node` on the host over `ssh` before each group of signed requests. It runs as the operator's own login, so `stratum-deploy` must be executable by that login and on its non-interactive `PATH`, or in `/usr/local/bin`, `/usr/local/sbin`, `/usr/bin` or `/usr/sbin` (mode 0755). Upgrade `stratum` and `stratum-deploy` together: an older client refuses a newer host's `settled.json`, and a newer client refuses an older host. See [`docs/crates/stratum-deploy.md`](../docs/crates/stratum-deploy.md).
+
 ## Upgrading from `0.1.0-alpha.26`
 
 `0.1.0-alpha.27` follows the alpha.26 host run ([record](../docs/evidence/step-5/alpha26-host-run.md)); the alpha.27 host run is [recorded here](../docs/evidence/step-5/alpha27-host-run.md). It closes issue 123, the administrator listener that was bound on every network the node joins. **One node binary changes: the controller (`stratumd`)**, whose `--listen` now takes `HOST:PORT` as well as an address, and the Compose files, which now start the node with `--listen node-admin-listener:7460`. The gate, signer, pod proxy, runner, egress, memory and federation crates have no source change since alpha.26, and neither have `stratum-node-core`, `stratum-node-config`, `stratum-store`, `stratum-node-cli` (apart from the version) or `stratum-hub`. The rest is host tooling (`stratum-host.sh node-daemon`, `stratum-instance` checks), the unpublished `stratum-deploy` crate, and documentation (a README tour and `docs/status.md`).

@@ -1390,6 +1390,84 @@ mod claim_tests {
     }
 
     #[test]
+    fn gd46_settled_json_names_the_account_and_the_hosts_clock_for_the_hosts_own_check() {
+        let rig = rig();
+        ran_ok(&rig);
+        let file = settled(&rig).expect("written");
+        assert_eq!(file.node_account.as_deref(), Some("stratum-node"));
+        assert!(file.written_at.is_some());
+    }
+
+    #[test]
+    fn f1_a_settled_json_from_an_earlier_run_is_removed_when_the_next_run_starts() {
+        let rig = rig();
+        ran_ok(&rig);
+        assert!(settled(&rig).is_some());
+        // The next run stops at its first stage: a squatter holds the port.
+        rig.host.with(|w| w.listener_override = Some(vec![1001]));
+        let ran = rig.run();
+        assert!(ran.result.is_err());
+        assert!(
+            settled(&rig).is_none(),
+            "an old settled.json outlived the start of a run that did not finish"
+        );
+    }
+
+    fn check_with(
+        rig: &Rig,
+        account: &str,
+        did: stratum_node_core::DidNostr,
+    ) -> Result<String, stratum_deploy::error::DeployError> {
+        stratum_deploy::check::check_node(&rig.host, &*rig.node, account, rig.node.port, did)
+    }
+
+    #[test]
+    fn f1_check_node_passes_for_the_node_account_and_prints_one_strict_line() {
+        let rig = rig();
+        rig.host.with(|w| w.node_started = true);
+        let line = stratum_deploy::check::check_node(
+            &rig.host,
+            &*rig.node,
+            "stratum-node",
+            rig.node.port,
+            rig.node.did(),
+        )
+        .expect("passes");
+        assert_eq!(
+            stratum_node_config::exchange::parse_node_check_reply(line.as_bytes()),
+            Some((rig.node.did(), 900))
+        );
+    }
+
+    #[test]
+    fn f1_check_node_refuses_a_squatter_another_did_root_and_a_bad_account_name() {
+        let rig = rig();
+        rig.host.with(|w| w.node_started = true);
+        assert!(check_with(&rig, "stratum-node", rig.node.did()).is_ok());
+        let check = |account: &str, did| check_with(&rig, account, did);
+        assert!(check("stratum-node", other_key().public()).is_err());
+        assert!(check("stratum node", rig.node.did()).is_err());
+        assert!(check("no-such-account", rig.node.did()).is_err());
+        rig.host
+            .with(|w| w.listener_override = Some(vec![900, 1001]));
+        assert!(check("stratum-node", rig.node.did()).is_err());
+        rig.host.with(|w| w.listener_override = Some(vec![]));
+        assert!(check("stratum-node", rig.node.did()).is_err());
+    }
+
+    #[test]
+    fn f1_check_node_refuses_an_owner_that_changes_between_the_did_read_and_the_second_look() {
+        let rig = rig();
+        rig.host.with(|w| w.node_started = true);
+        // The first look finds only the node account; another user's socket
+        // appears while `/readyz` is answered, and the second look sees it.
+        rig.node.squat_during_readyz.set(true);
+        let err = check_with(&rig, "stratum-node", rig.node.did()).expect_err("a late squatter");
+        assert_eq!(err.exit_code(), 2, "a refusal: {}", err.message());
+        assert!(err.message().contains("1001"), "{}", err.message());
+    }
+
+    #[test]
     fn gd46_with_no_origin_there_is_no_warning_and_no_restart() {
         let mut rig = rig();
         rig.copts.canonical_origin = None;

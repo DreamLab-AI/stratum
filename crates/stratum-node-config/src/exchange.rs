@@ -61,6 +61,62 @@ pub const MAX_AUTHORIZATION_BYTES: usize = 4096;
 pub const MAX_RESULT_BYTES: usize = 4096;
 /// The most bytes of [`SETTLED_FILE`] that are read.
 pub const MAX_SETTLED_BYTES: usize = 4096;
+/// The name of the host command the operator's machine runs over `ssh` before
+/// it signs anything: `stratum-deploy check-node --admin-port <port> --account
+/// <name> --expect-node <DID>`.
+///
+/// It runs as the operator's own login, needs no root, and checks now, on the
+/// host, that every socket that could answer `127.0.0.1:<port>` belongs to the
+/// named node daemon account and that the node there reports the DID given. On
+/// success it prints one line, [`node_check_reply`], and exits 0.
+pub const NODE_CHECK_COMMAND: &str = "check-node";
+/// The most bytes of the check's reply that are read.
+pub const MAX_NODE_CHECK_BYTES: usize = 512;
+
+/// The one line [`NODE_CHECK_COMMAND`] prints when its checks pass:
+/// `stratum-check-node 1 <node DID> <user ID of the node account>`.
+///
+/// ```
+/// use stratum_node_config::exchange::{node_check_reply, parse_node_check_reply};
+/// # let did = stratum_node_core::NostrSecretKey::from_hex(&"02".repeat(32)).unwrap().public();
+/// let line = node_check_reply(did, 991);
+/// assert_eq!(parse_node_check_reply(line.as_bytes()), Some((did, 991)));
+/// assert_eq!(parse_node_check_reply(b"ok"), None);
+/// ```
+#[must_use]
+pub fn node_check_reply(node: DidNostr, uid: u32) -> String {
+    format!("stratum-check-node {EXCHANGE_VERSION} {node} {uid}\n")
+}
+
+/// Whether `name` is a plain account name, `^[a-z_][a-z0-9_-]{0,31}$`: the one
+/// alphabet the host flow records in [`SettledFile`] and the operator's machine
+/// accepts, so that a name one side writes is never refused by the other.
+#[must_use]
+pub fn is_plain_account_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && name.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Parses [`node_check_reply`] strictly: exactly that line, of this version,
+/// with nothing before or after it. `None` for anything else.
+#[must_use]
+pub fn parse_node_check_reply(bytes: &[u8]) -> Option<(DidNostr, u32)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let line = text.strip_suffix('\n')?;
+    let mut words = line.split(' ');
+    let (tag, version, did, uid) = (words.next()?, words.next()?, words.next()?, words.next()?);
+    if words.next().is_some()
+        || tag != "stratum-check-node"
+        || version != EXCHANGE_VERSION.to_string()
+        || uid.is_empty()
+        || !uid.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((did.parse().ok()?, uid.parse().ok()?))
+}
 
 /// `challenge.json`: the node's challenge, the change list it was issued
 /// for, and the host's clock reading.
@@ -123,16 +179,29 @@ pub struct ResultFile {
     pub public_config_hash: Sha256Digest,
 }
 
-/// `settled.json`: written by the host after the claim and the node's restart
-/// for the canonical origin, and only once the host has checked that the
-/// node's port is answered by the node daemon account alone and that the
-/// node's `/readyz` names the DID the host pinned.
+/// `settled.json`: the host's statement that the claim and the node's restart
+/// for the canonical origin are over.
 ///
-/// The operator's machine waits for it before it sends any signed request
-/// through its forward, so that no signed request goes to whatever answers
-/// the port while the node is restarting. It is a statement by the host, in a
-/// directory the operator's login can write: it protects against another
-/// local user on the host, not against the host.
+/// The host removes any earlier copy when a run starts and writes this one
+/// only after it has checked that the node's port is answered by the node
+/// daemon account alone and that the node's `/readyz` names the DID the host
+/// pinned. The operator's machine uses it as the signal that the host has
+/// finished, and for nothing else: it is a statement made at one moment, in a
+/// directory the operator's login can write, so a copy left from an earlier
+/// run says nothing about who answers the port now. Every run of
+/// `stratum connect` therefore also asks the host to check the port again
+/// (see [`NODE_CHECK_COMMAND`]) and reads the answer from that command's own
+/// output, before it sends a signed request.
+///
+/// # Compatibility
+///
+/// [`node_account`](Self::node_account) and [`written_at`](Self::written_at)
+/// are optional and are left out of the encoding when they are `None`, so a
+/// file written without them still parses. The type has public fields and is
+/// not `#[non_exhaustive]`, so code that builds it with a struct literal must
+/// name the two new members (`..Default::default()` is not available because
+/// the node DID has no default). An older reader refuses a file that carries
+/// them, because unknown members are refused: that fails closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettledFile {
@@ -140,6 +209,15 @@ pub struct SettledFile {
     pub version: u32,
     /// The node's DID, as the host checked it.
     pub node_did: DidNostr,
+    /// The node daemon account whose socket must own the loopback admin port,
+    /// by name. The host's own check looks the account up on the host each time
+    /// it runs. `None` in a file written by a host that predates the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_account: Option<String>,
+    /// The host's clock, in Unix seconds, when the file was written. For the
+    /// operator's information; never evidence on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_at: Option<UnixTime>,
 }
 
 impl SettledFile {
@@ -398,12 +476,43 @@ mod tests {
     }
 
     #[test]
+    fn the_check_reply_is_one_strict_line() {
+        let line = node_check_reply(did(6), 991);
+        assert_eq!(parse_node_check_reply(line.as_bytes()), Some((did(6), 991)));
+        let good = line.trim_end().to_owned();
+        for bad in [
+            good.clone(),
+            format!("{good}\nmore\n"),
+            format!("x{line}"),
+            line.replace(" 1 ", " 2 "),
+            line.replace(" 991", " -1"),
+            line.replace(" 991", " 99999999999"),
+            format!("{good} \n"),
+            String::new(),
+        ] {
+            assert_eq!(parse_node_check_reply(bad.as_bytes()), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_settled_file_round_trips_and_is_strict() {
         let file = SettledFile {
             version: EXCHANGE_VERSION,
             node_did: did(6),
+            node_account: None,
+            written_at: None,
         };
         assert_eq!(SettledFile::from_bytes(&file.to_bytes()).unwrap(), file);
+        // The two optional members are left out when absent, so the old
+        // encoding is the new one, and an old file still parses.
+        let old = format!("{{\"version\":1,\"node_did\":\"{}\"}}", did(6));
+        assert_eq!(SettledFile::from_bytes(old.as_bytes()).unwrap(), file);
+        let full = SettledFile {
+            node_account: Some("stratum-node".to_owned()),
+            written_at: Some(UnixTime::from_secs(1_800_000_000)),
+            ..file
+        };
+        assert_eq!(SettledFile::from_bytes(&full.to_bytes()).unwrap(), full);
         let mut other = file;
         other.version = 2;
         assert!(matches!(

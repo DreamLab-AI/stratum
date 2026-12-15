@@ -70,6 +70,8 @@ pub(crate) struct FakeNode {
     pub(crate) readyz_calls: Cell<u32>,
     /// The pod server never becomes reachable, restart or not.
     pub(crate) pod_never: Cell<bool>,
+    /// When set, another user's socket takes the port while `/readyz` is answered.
+    pub(crate) squat_during_readyz: Cell<bool>,
     /// An unclaimed node that reports `degraded` (its signer has not answered).
     pub(crate) degraded: Cell<bool>,
     /// The next claim gets HTTP 500 before the node looks at it.
@@ -137,6 +139,10 @@ impl NodeApi for FakeNode {
         let store = self.store.borrow();
         let claimed = store.administrator().unwrap().is_some();
         let restarted = self.host.0.borrow().node_restarts > 0;
+        if self.squat_during_readyz.get() {
+            self.host
+                .with(|w| w.listener_override = Some(vec![900, 1001]));
+        }
         Ok(Ready {
             status: if claimed {
                 "ready"
@@ -601,6 +607,7 @@ pub(crate) fn rig() -> Rig {
         tamper: RefCell::new(None),
         readyz_calls: Cell::new(0),
         pod_never: Cell::new(false),
+        squat_during_readyz: Cell::new(false),
         degraded: Cell::new(false),
         server_error_once: Cell::new(false),
     });
