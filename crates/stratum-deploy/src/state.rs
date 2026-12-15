@@ -247,14 +247,20 @@ impl Store {
                 path.display()
             )));
         }
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
-            |_| {
-                DeployError::failed(format!(
-                    "another stratum-deploy run holds {}; wait for it to finish. Nothing was changed",
-                    path.display()
-                ))
-            },
-        )?;
+        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            // The holder wrote its process ID after taking the lock; name it.
+            let holder = fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok())
+                .map_or_else(String::new, |pid| format!(" (process {pid})"));
+            return Err(DeployError::failed(format!(
+                "another stratum-deploy run{holder} holds {}; wait for it to finish. Nothing was changed",
+                path.display()
+            )));
+        }
+        // Only the holder writes, and only after the lock is its own.
+        file.set_len(0)?;
+        (&file).write_all(format!("{}\n", std::process::id()).as_bytes())?;
         Ok(StateLock { _file: file })
     }
 

@@ -447,12 +447,26 @@ mod tests {
         )
     }
 
+    /// `run_secret`, trying again when the freshly written script is "text file
+    /// busy": another test's fork can hold its write descriptor for a moment.
+    fn run_secret_patiently(exec: &mut RealExecutor, cmd: &Command) -> io::Result<SecretOutcome> {
+        for _ in 0..20 {
+            match exec.run_secret(cmd) {
+                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+        exec.run_secret(cmd)
+    }
+
     #[test]
     fn a_secret_command_that_never_finishes_is_killed_at_the_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let (mut exec, cmd) = executor_for(dir.path(), "sleep 30", Duration::from_millis(300));
         let started = Instant::now();
-        let err = exec.run_secret(&cmd).unwrap_err();
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -465,7 +479,7 @@ mod tests {
             "echo secret; exec 1>&-; sleep 30",
             Duration::from_millis(500),
         );
-        let err = exec.run_secret(&cmd).unwrap_err();
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
@@ -477,7 +491,7 @@ mod tests {
             "printf 'abc'; echo 'to-stderr' >&2; exit 3",
             SECRET_TIMEOUT,
         );
-        let out = exec.run_secret(&cmd).unwrap();
+        let out = run_secret_patiently(&mut exec, &cmd).unwrap();
         assert_eq!(out.code, 3);
         assert_eq!(&out.stdout[..], b"abc");
         assert!(!format!("{out:?}").contains("abc"));
@@ -487,7 +501,7 @@ mod tests {
     fn a_secret_command_that_writes_more_than_64_kib_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let (mut exec, cmd) = executor_for(dir.path(), "head -c 70000 /dev/zero", SECRET_TIMEOUT);
-        let err = exec.run_secret(&cmd).unwrap_err();
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
         assert!(err.to_string().contains("64 KiB"), "{err}");
     }
 

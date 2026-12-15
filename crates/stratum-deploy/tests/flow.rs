@@ -1608,6 +1608,12 @@ fn n10_a_second_run_on_the_same_state_directory_is_refused() {
         "{}",
         err.message()
     );
+    assert!(
+        err.message()
+            .contains(&format!("process {}", std::process::id())),
+        "the holder is named: {}",
+        err.message()
+    );
     assert_eq!(h.mutations(), Vec::new());
     // A dry run writes nothing and takes no lock.
     let mut opts = options();
