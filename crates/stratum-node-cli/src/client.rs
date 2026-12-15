@@ -1,13 +1,17 @@
 //! A small blocking HTTP client for the node's loopback API.
 
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use stratum_node_core::{ExpectedRequest, NostrSecretKey, UnixTime};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::Connector as _;
 
 use crate::error::CliError;
 use crate::output::sanitize;
 use crate::redact;
+use crate::unix::UnixConnector;
 use crate::url::LoopbackUrl;
 use crate::wire::ErrorEnvelope;
 
@@ -129,6 +133,30 @@ impl Client {
             origin,
             agent: ureq::Agent::new_with_config(config),
         }
+    }
+
+    /// Builds a client for `origin` whose every request goes to the Unix
+    /// socket at `socket` instead of to a TCP address: the end of an `ssh`
+    /// forward. The URL signed and the `Host` sent stay the origin's.
+    pub(crate) fn over_socket(origin: LoopbackUrl, socket: PathBuf) -> Self {
+        let mut client = Self::new(origin);
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .https_only(false)
+            .user_agent(USER_AGENT)
+            .accept(JSON)
+            .accept_encoding(ureq::config::AutoHeaderValue::None)
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .max_idle_connections(0)
+            .build();
+        client.agent = ureq::Agent::with_parts(
+            config,
+            ().chain(UnixConnector::new(socket)),
+            DefaultResolver::default(),
+        );
+        client
     }
 
     /// Returns the absolute URL of `path` on this origin, as signed and as

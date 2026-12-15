@@ -304,14 +304,47 @@ impl RealExecutor {
     }
 }
 
-/// Ends the child's whole process group, then the child itself, and reaps it.
+/// How long a command is given to stop after being asked to, before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// Ends the child's whole process group and reaps the child: SIGTERM to the
+/// group and the child first, about two seconds for them to stop, then SIGKILL.
+///
+/// The request comes first because the command may be a wrapper (`runuser`)
+/// that starts its own session, so a kill of the group alone can miss what it
+/// started (`docker compose cp`); the wrapper passes SIGTERM on to its child.
 fn kill_group(child: &mut std::process::Child) {
-    if let Some(pid) = i32::try_from(child.id())
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        // The group's ID is the child's, because it was started with `process_group(0)`.
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+    let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+    // The group's ID is the child's, because it was started with `process_group(0)`.
+    if let Some(pid) = pid {
+        let _ = kill_process_group(pid, Signal::TERM);
+        let _ = kill_process(pid, Signal::TERM);
+    }
+    // The child is not reaped while it is waited for (`WNOWAIT`): once it is
+    // reaped its process ID, which is the group's, could in principle be handed
+    // to something else before the group is killed.
+    let grace = Instant::now() + STOP_GRACE;
+    while Instant::now() < grace {
+        let exited = pid.is_some_and(|pid| {
+            matches!(
+                rustix::process::waitid(
+                    rustix::process::WaitId::Pid(pid),
+                    rustix::process::WaitIdOptions::EXITED
+                        | rustix::process::WaitIdOptions::NOHANG
+                        | rustix::process::WaitIdOptions::NOWAIT,
+                ),
+                Ok(Some(_))
+            )
+        });
+        if exited {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Whatever is left in the group, and the child itself, is killed.
+    if let Some(pid) = pid {
+        let _ = kill_process_group(pid, Signal::KILL);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -518,6 +551,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!running(pid), "the grandchild was left running");
+    }
+
+    #[test]
+    fn a_deadline_asks_the_group_to_stop_before_it_kills_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("asked");
+        let (mut exec, cmd) = executor_for(
+            dir.path(),
+            &format!(
+                "trap 'echo term > {}; exit 0' TERM\nsleep 60 &\nwait",
+                marker.display()
+            ),
+            Duration::from_millis(800),
+        );
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(marker.exists(), "SIGTERM did not come first");
+    }
+
+    #[test]
+    fn a_command_that_ignores_the_request_is_killed_after_the_grace_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let (mut exec, cmd) = executor_for(
+            dir.path(),
+            &format!(
+                "trap '' TERM\necho $$ > {}\nwhile true; do sleep 1; done",
+                pidfile.display()
+            ),
+            Duration::from_millis(800),
+        );
+        let started = Instant::now();
+        let err = run_secret_patiently(&mut exec, &cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        // The deadline, then about two seconds of grace, then the kill.
+        assert!(
+            started.elapsed() >= Duration::from_millis(2500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!running(pid), "the command was left running");
     }
 
     #[test]

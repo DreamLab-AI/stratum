@@ -4,13 +4,14 @@
 //! A guided deployment claims a node in two halves. The host flow holds the
 //! bootstrap token and asks the node for a claim challenge; the operator's
 //! machine holds the key and signs. They meet in a directory on the host (the
-//! *exchange directory*) that holds three public files:
+//! *exchange directory*) that holds four public files:
 //!
 //! | File | Written by | Type |
 //! |---|---|---|
 //! | [`CHALLENGE_FILE`] | the host | [`ChallengeFile`] |
 //! | [`AUTHORIZATION_FILE`] | the operator's machine | one line, see [`parse_authorization`] |
 //! | [`RESULT_FILE`] | the host | [`ResultFile`] |
+//! | [`SETTLED_FILE`] | the host | [`SettledFile`] |
 //!
 //! Nothing here is a new signature, token or envelope format. The claim body
 //! is [`stratum_node_core::ClaimBody`], and the authorisation is the NIP-98 `Authorization`
@@ -50,12 +51,16 @@ pub const RESULT_FILE: &str = "result.json";
 /// unlinked half written.
 pub const AUTHORIZATION_WRITE_RULE: &str =
     "write the authorization to a temporary name in the exchange directory, then rename it to `authorization`";
+/// The file name of [`SettledFile`].
+pub const SETTLED_FILE: &str = "settled.json";
 /// The most bytes of [`CHALLENGE_FILE`] that are read.
 pub const MAX_CHALLENGE_BYTES: usize = 64 * 1024;
 /// The most bytes of [`AUTHORIZATION_FILE`] that are read: 4 KiB.
 pub const MAX_AUTHORIZATION_BYTES: usize = 4096;
 /// The most bytes of [`RESULT_FILE`] that are read.
 pub const MAX_RESULT_BYTES: usize = 4096;
+/// The most bytes of [`SETTLED_FILE`] that are read.
+pub const MAX_SETTLED_BYTES: usize = 4096;
 
 /// `challenge.json`: the node's challenge, the change list it was issued
 /// for, and the host's clock reading.
@@ -116,6 +121,54 @@ pub struct ResultFile {
     pub revision: u64,
     /// The public configuration hash the node reported.
     pub public_config_hash: Sha256Digest,
+}
+
+/// `settled.json`: written by the host after the claim and the node's restart
+/// for the canonical origin, and only once the host has checked that the
+/// node's port is answered by the node daemon account alone and that the
+/// node's `/readyz` names the DID the host pinned.
+///
+/// The operator's machine waits for it before it sends any signed request
+/// through its forward, so that no signed request goes to whatever answers
+/// the port while the node is restarting. It is a statement by the host, in a
+/// directory the operator's login can write: it protects against another
+/// local user on the host, not against the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettledFile {
+    /// [`EXCHANGE_VERSION`].
+    pub version: u32,
+    /// The node's DID, as the host checked it.
+    pub node_did: DidNostr,
+}
+
+impl SettledFile {
+    /// Encodes the file as pretty JSON ending in a newline.
+    ///
+    /// # Panics
+    /// Never: every member encodes.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec_pretty(self).expect("a settled file encodes");
+        bytes.push(b'\n');
+        bytes
+    }
+
+    /// Parses `bytes` strictly.
+    ///
+    /// # Errors
+    /// [`ExchangeError`] for an over-long file, an unknown or missing member,
+    /// or another version.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ExchangeError> {
+        let file: Self = parse(bytes, SETTLED_FILE, MAX_SETTLED_BYTES)?;
+        if file.version != EXCHANGE_VERSION {
+            return Err(ExchangeError::Version {
+                file: SETTLED_FILE,
+                found: file.version,
+            });
+        }
+        Ok(file)
+    }
 }
 
 /// Why an exchange file was refused. The text names the check, never the
@@ -342,6 +395,31 @@ mod tests {
         };
         assert_eq!(ResultFile::from_bytes(&file.to_bytes()).unwrap(), file);
         assert!(ResultFile::from_bytes(b"{\"version\":1}").is_err());
+    }
+
+    #[test]
+    fn a_settled_file_round_trips_and_is_strict() {
+        let file = SettledFile {
+            version: EXCHANGE_VERSION,
+            node_did: did(6),
+        };
+        assert_eq!(SettledFile::from_bytes(&file.to_bytes()).unwrap(), file);
+        let mut other = file;
+        other.version = 2;
+        assert!(matches!(
+            SettledFile::from_bytes(&other.to_bytes()),
+            Err(ExchangeError::Version { found: 2, .. })
+        ));
+        assert!(SettledFile::from_bytes(b"{\"version\":1}").is_err());
+        let with_extra = format!(
+            "{{\"version\":1,\"node_did\":\"{}\",\"extra\":true}}",
+            did(6)
+        );
+        assert!(SettledFile::from_bytes(with_extra.as_bytes()).is_err());
+        assert!(matches!(
+            SettledFile::from_bytes(&vec![b' '; MAX_SETTLED_BYTES + 1]),
+            Err(ExchangeError::TooLarge { .. })
+        ));
     }
 
     #[test]

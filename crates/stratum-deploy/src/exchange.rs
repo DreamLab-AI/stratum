@@ -1,6 +1,6 @@
 //! The exchange directory: where the host flow and the operator's machine
-//! pass the three public claim files (`challenge.json`, `authorization`,
-//! `result.json`; see [`stratum_node_config::exchange`]).
+//! pass the four public claim files (`challenge.json`, `authorization`,
+//! `result.json`, `settled.json`; see [`stratum_node_config::exchange`]).
 //!
 //! The directory is owned by the operator's own login, so that login can read
 //! and write it over `ssh` without root. That makes it hostile ground for the

@@ -11,14 +11,15 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use stratum_node_cli::{
     exit, parse_duration, ApplicationAction, ApplyOptions, AttachOptions, CanonicalOrigin,
-    CliError, Confirmation, ConnectAddress, ExportOptions, FederationAddPeerOptions,
-    FederationSendOptions, GateTarget, GrantExpiry, GuideApplyOptions, GuideCheckOptions,
-    GuideDescribeOptions, InstallOptions, InviteOptions, JoinOptions, KeyExchange, LoopbackUrl,
-    MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output, OutputFormat, ProfileInitOptions,
-    PutOptions, ReleaseWorkspaceOptions, RemoveOptions, ScheduleCommand, ScheduleOptions, Scheme,
-    SecretDeleteOptions, SecretSetOptions, SecretSource, Session, SetupOptions,
-    StewardInviteOptions, SuspendOptions, TlsOptions, VaultOptions, WipeWorkspaceOptions,
-    WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL, DEFAULT_VAULT_NAME,
+    CliError, Confirmation, ConnectAddress, ConnectOptions, ConnectVia, ExportOptions,
+    FederationAddPeerOptions, FederationSendOptions, GateTarget, GrantExpiry, GuideApplyOptions,
+    GuideCheckOptions, GuideDescribeOptions, InstallOptions, InviteOptions, JoinOptions,
+    KeyExchange, LoopbackUrl, MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output,
+    OutputFormat, ProfileInitOptions, PutOptions, ReleaseWorkspaceOptions, RemoveOptions,
+    ScheduleCommand, ScheduleOptions, Scheme, SecretDeleteOptions, SecretSetOptions, SecretSource,
+    Session, SetupOptions, StewardInviteOptions, SuspendOptions, TlsOptions, VaultOptions,
+    WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    DEFAULT_VAULT_NAME,
 };
 use stratum_node_core::{
     ApplicationId, CalendarSchedule, DidNostr, EgressApproval, EventId, FederationDirection,
@@ -148,6 +149,14 @@ enum Command {
         #[command(subcommand)]
         command: GuideCommand,
     },
+    /// The operator's half of a guided deployment: sign the claim the host
+    /// flow prepared, then make the first backup and the first invitation
+    /// through an ssh forward (see docs/crates/stratum-node-cli.md).
+    ///
+    /// Run it on your own machine with --ssh. Nothing it runs on the host
+    /// needs root. The key never leaves this machine and the bootstrap token
+    /// never reaches it.
+    Connect(ConnectArgs),
     /// Sign a claim body offline and print the Authorization header value.
     ///
     /// Refuses a body that names another claimant, another node than
@@ -1762,6 +1771,62 @@ struct SetupArgs {
     yes: bool,
 }
 
+/// `stratum connect`.
+#[derive(Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("how").required(true).args(["ssh", "local", "prepare"])))]
+struct ConnectArgs {
+    /// The host: `user@host` or a name from your ssh configuration, reached
+    /// with the system ssh and your own ssh configuration.
+    #[arg(long, value_name = "DESTINATION", group = "how")]
+    ssh: Option<String>,
+
+    /// Run on the host itself. A key kept on the host can be read by root:
+    /// the command warns and asks for a typed confirmation first.
+    #[arg(long, group = "how")]
+    local: bool,
+
+    /// Before the host flow: make the operator key file here and say how to
+    /// keep it. Contacts nothing.
+    #[arg(long, group = "how")]
+    prepare: bool,
+
+    /// The node DID the host flow printed.
+    #[arg(long, value_name = "DID", required_unless_present = "prepare")]
+    expect_node: Option<DidNostr>,
+
+    /// The node's loopback admin port on the host.
+    #[arg(long, value_name = "PORT", required_unless_present = "prepare")]
+    admin_port: Option<u16>,
+
+    /// The host's gate port (only printed, in the forward a member needs).
+    #[arg(long, value_name = "PORT")]
+    gate_port: Option<u16>,
+
+    /// The exchange directory the host flow printed.
+    #[arg(long, value_name = "DIR", required_unless_present = "prepare")]
+    exchange: Option<String>,
+
+    /// Do not ask. Needs --expect-config-sha256: a claim is never signed on
+    /// --yes alone.
+    #[arg(long, short = 'y')]
+    yes: bool,
+
+    /// The hash of the initial configuration, as the host flow showed it. The
+    /// claim is signed only if it binds exactly this configuration.
+    #[arg(long, value_name = "SHA256")]
+    expect_config_sha256: Option<Sha256Digest>,
+
+    /// The first member to invite, once the node is claimed.
+    #[arg(long, value_name = "DID")]
+    invite: Option<DidNostr>,
+}
+
+impl YesFlag for ConnectArgs {
+    fn yes(&self) -> bool {
+        self.yes
+    }
+}
+
 /// Maps the `--yes` flag of a command that changes the node.
 trait YesFlag {
     /// Returns the flag's value.
@@ -1910,6 +1975,30 @@ impl YesFlag for ApplicationAddArgs {
     }
 }
 
+fn run_connect(session: &Session, args: &ConnectArgs) -> Result<u8, CliError> {
+    if args.prepare {
+        return session.connect_prepare();
+    }
+    let via = match args.ssh.clone() {
+        Some(destination) => ConnectVia::Ssh(destination),
+        None => ConnectVia::Local,
+    };
+    // clap requires these unless --prepare.
+    let (Some(node), Some(port), Some(exchange)) =
+        (args.expect_node, args.admin_port, args.exchange.clone())
+    else {
+        return Err(CliError::Usage(
+            "--expect-node, --admin-port and --exchange are required".to_owned(),
+        ));
+    };
+    let mut options = ConnectOptions::new(via, &exchange, node, port);
+    options.confirmation = args.confirmation();
+    options.expect_config_sha256 = args.expect_config_sha256;
+    options.gate_port = args.gate_port;
+    options.invitee = args.invite;
+    session.connect(&options)
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -1947,6 +2036,7 @@ fn main() -> ExitCode {
             expect_node: args.expect_node,
             show_text: args.show_text,
         }),
+        Command::Connect(args) => run_connect(&session, &args),
         Command::Guide { command } => run_guide(&session, command),
         Command::SignChallenge {
             claim_body_file,

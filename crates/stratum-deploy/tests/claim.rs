@@ -1352,6 +1352,43 @@ mod claim_tests {
         );
     }
 
+    // ------------------------------------------------------- settled.json
+
+    fn settled(rig: &Rig) -> Option<stratum_node_config::exchange::SettledFile> {
+        let bytes = std::fs::read(
+            rig.exchange_dir()
+                .join(stratum_node_config::exchange::SETTLED_FILE),
+        )
+        .ok()?;
+        stratum_node_config::exchange::SettledFile::from_bytes(&bytes).ok()
+    }
+
+    #[test]
+    fn gd46_settled_json_names_the_node_once_the_restart_is_over_and_the_port_checked() {
+        let rig = rig();
+        ran_ok(&rig);
+        assert_eq!(rig.host.0.borrow().node_restarts, 1);
+        assert_eq!(settled(&rig).expect("written").node_did, rig.node.did());
+    }
+
+    #[test]
+    fn gd46_settled_json_is_written_with_no_origin_too() {
+        let mut rig = rig();
+        rig.copts.canonical_origin = None;
+        ran_ok(&rig);
+        assert_eq!(settled(&rig).expect("written").node_did, rig.node.did());
+    }
+
+    #[test]
+    fn gd46_a_squatter_that_takes_the_port_during_the_restart_gets_no_settled_json() {
+        let rig = rig();
+        rig.host.with(|w| w.restart_listener = Some(vec![1001]));
+        let ran = rig.run();
+        let err = ran.result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{}", err.message());
+        assert!(settled(&rig).is_none());
+    }
+
     #[test]
     fn gd46_with_no_origin_there_is_no_warning_and_no_restart() {
         let mut rig = rig();
