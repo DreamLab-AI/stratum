@@ -1588,6 +1588,10 @@ fn invitation_from_row(row: &Row<'_>) -> Result<Invitation, DatabaseError> {
 
 fn member_from_row(row: &Row<'_>) -> Result<Member, DatabaseError> {
     let did: String = row.get(0)?;
+    member_from_row_body(row, &did).map_err(|err| err.with_row_id(&did))
+}
+
+fn member_from_row_body(row: &Row<'_>, did: &str) -> Result<Member, DatabaseError> {
     let state: String = row.get(1)?;
     let invitation: Vec<u8> = row.get(2)?;
     let operation_id: String = row.get(3)?;
@@ -1641,7 +1645,7 @@ fn member_from_row(row: &Row<'_>) -> Result<Member, DatabaseError> {
         None => None,
     };
     Ok(Member {
-        did: did_from_sql(&did)?,
+        did: did_from_sql(did)?,
         state,
         invitation: invitation_id_from_sql(&invitation)?,
         operation_id: operation_id
@@ -1733,5 +1737,18 @@ mod tests {
         assert_eq!(truncate("abc", 5), "abc", "short text kept");
         assert_eq!(truncate("é-é", 1), "", "cut before a two-byte character");
         assert_eq!(truncate("aé", 2), "a", "cut inside a character moves back");
+    }
+
+    #[test]
+    fn corrupt_error_names_row_id_and_strips_control_chars() {
+        let err = crate::db::DatabaseError::corrupt("member state")
+            .with_row_id("did:nostr:abcd\n1234\x1b[31m");
+        assert!(err.is_corrupt());
+        let text = err.to_string();
+        assert!(
+            text.contains("did:nostr:abcd1234[31m"),
+            "unexpected display: {text}"
+        );
+        assert!(!text.contains('\n') && !text.contains('\x1b'));
     }
 }

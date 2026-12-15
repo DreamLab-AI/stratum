@@ -17,7 +17,7 @@ pub struct DatabaseError {
     kind: Kind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     /// SQLite reported a failure with this extended result code.
     Sqlite { code: i32 },
@@ -25,7 +25,10 @@ enum Kind {
     /// conversion, or a path that is not valid UTF-8).
     Driver,
     /// A stored value does not decode as the type the schema promises.
-    Corrupt { what: &'static str },
+    Corrupt {
+        what: &'static str,
+        row_id: Option<String>,
+    },
     /// A value is too large to store in an SQLite integer.
     OutOfRange,
 }
@@ -33,8 +36,23 @@ enum Kind {
 impl DatabaseError {
     pub(crate) fn corrupt(what: &'static str) -> Self {
         Self {
-            kind: Kind::Corrupt { what },
+            kind: Kind::Corrupt { what, row_id: None },
         }
+    }
+
+    /// Attaches a sanitized, bounded row identifier (such as a member DID) to
+    /// a `Corrupt` error so operators can locate the damaged row in logs while
+    /// preserving fail-closed behaviour.
+    pub(crate) fn with_row_id(mut self, id: &str) -> Self {
+        if let Kind::Corrupt { row_id, .. } = &mut self.kind {
+            if row_id.is_none() {
+                let safe: String = id.chars().filter(char::is_ascii_graphic).take(96).collect();
+                if !safe.is_empty() {
+                    *row_id = Some(safe);
+                }
+            }
+        }
+        self
     }
 
     pub(crate) fn out_of_range() -> Self {
@@ -77,10 +95,16 @@ impl DatabaseError {
 
 impl fmt::Display for DatabaseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
+        match &self.kind {
             Kind::Sqlite { code } => write!(f, "database error (sqlite code {code})"),
             Kind::Driver => f.write_str("database driver error"),
-            Kind::Corrupt { what } => write!(f, "stored {what} does not decode"),
+            Kind::Corrupt {
+                what,
+                row_id: Some(id),
+            } => write!(f, "stored {what} (row {id}) does not decode"),
+            Kind::Corrupt { what, row_id: None } => {
+                write!(f, "stored {what} does not decode")
+            }
             Kind::OutOfRange => f.write_str("value out of range for storage"),
         }
     }
@@ -110,6 +134,7 @@ impl From<rusqlite::Error> for DatabaseError {
                 | rusqlite::Error::IntegralValueOutOfRange(..)
                 | rusqlite::Error::InvalidColumnType(..) => Kind::Corrupt {
                     what: "column value",
+                    row_id: None,
                 },
                 _ => Kind::Driver,
             },
