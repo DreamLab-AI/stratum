@@ -100,6 +100,7 @@ handler!(claim, bootstrap::claim);
 handler!(config, admin::config);
 handler!(apply, admin::apply);
 handler!(checkpoint, admin::checkpoint);
+handler!(audit_records, admin::audit_records);
 handler!(backup, admin::backup);
 handler!(issue_invitation, members::issue);
 handler!(list_invitations, members::list_invitations);
@@ -186,6 +187,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/v1/config", get(config))
         .route("/api/v1/config/apply", post(apply))
         .route("/api/v1/audit/checkpoint", get(checkpoint))
+        .route("/api/v1/audit/records", get(audit_records))
         .route("/api/v1/backup", post(backup))
         .route(
             "/api/v1/invitations",

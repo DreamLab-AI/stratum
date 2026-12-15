@@ -15,8 +15,8 @@ use super::context::{require_admin, Mutating, RequestCtx};
 use super::error::{from_stored, json, stored_json, ApiError};
 use super::parse_body;
 use super::wire::{
-    self, ApplyRequest, ApplyResponse, BackupRequest, BackupResponse, CheckpointResponse,
-    ConfigResponse,
+    self, ApplyRequest, ApplyResponse, AuditRecordView, AuditRecordsResponse, BackupRequest,
+    BackupResponse, CheckpointResponse, ConfigResponse,
 };
 use crate::backup::{self, BACKUP_CREATED_ACTION, BACKUP_REFUSED_ACTION};
 use crate::configs;
@@ -181,6 +181,148 @@ pub(super) fn checkpoint(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<R
             tail_hash: cp.tail_hash().to_hex(),
             checkpoint: cp.to_string(),
             node_did: app.node_did,
+        },
+    ))
+}
+
+/// Default page size for `GET /api/v1/audit/records`.
+pub(crate) const DEFAULT_AUDIT_TAIL_LIMIT: usize = 50;
+
+/// Maximum page size for `GET /api/v1/audit/records` (TU30, TU31).
+pub(crate) const MAX_AUDIT_TAIL_LIMIT: usize = 200;
+
+/// Detail keys that identify a record's subject and never carry a secret,
+/// token or key (TU31). Checked in order.
+const SUBJECT_KEYS: &[&str] = &[
+    "target",
+    "member",
+    "subject",
+    "installation",
+    "slot",
+    "peer",
+    "directory",
+    "revision",
+    "did",
+    "lease",
+    "job",
+];
+
+fn parse_audit_records_query(raw: Option<&str>) -> Result<(Option<u64>, usize), ApiError> {
+    let mut after: Option<u64> = None;
+    let mut limit: Option<usize> = None;
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Ok((None, DEFAULT_AUDIT_TAIL_LIMIT));
+    };
+    for pair in raw.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(ApiError::bad_request("invalid query parameter"));
+        };
+        match key {
+            "after" => {
+                if after.is_some() {
+                    return Err(ApiError::bad_request("duplicate 'after' parameter"));
+                }
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ApiError::bad_request(
+                        "'after' must be a non-negative integer",
+                    ));
+                }
+                let parsed = value.parse::<u64>().map_err(|_| {
+                    ApiError::bad_request("'after' must be a non-negative integer")
+                })?;
+                after = Some(parsed);
+            }
+            "limit" => {
+                if limit.is_some() {
+                    return Err(ApiError::bad_request("duplicate 'limit' parameter"));
+                }
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ApiError::bad_request(format!(
+                        "'limit' must be an integer between 1 and {MAX_AUDIT_TAIL_LIMIT}"
+                    )));
+                }
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    ApiError::bad_request(format!(
+                        "'limit' must be an integer between 1 and {MAX_AUDIT_TAIL_LIMIT}"
+                    ))
+                })?;
+                if parsed == 0 || parsed > MAX_AUDIT_TAIL_LIMIT {
+                    return Err(ApiError::bad_request(format!(
+                        "'limit' must be between 1 and {MAX_AUDIT_TAIL_LIMIT}"
+                    )));
+                }
+                limit = Some(parsed);
+            }
+            _ => {
+                return Err(ApiError::bad_request(
+                    "unknown query parameter; expected 'after' and/or 'limit'",
+                ));
+            }
+        }
+    }
+    Ok((after, limit.unwrap_or(DEFAULT_AUDIT_TAIL_LIMIT)))
+}
+
+fn audit_subject(detail: &AuditDetail) -> Option<String> {
+    SUBJECT_KEYS
+        .iter()
+        .find_map(|key| detail.get(*key).cloned())
+}
+
+/// `GET /api/v1/audit/records?after=<seq>&limit=<n>` (TU30, TU31).
+///
+/// Read-only, administrator-signed, bounded page of audit records oldest
+/// first. Only allowlisted subject fields are returned, never raw detail maps.
+pub(super) fn audit_records(
+    app: &App,
+    ctx: &RequestCtx,
+    now: UnixTime,
+) -> Result<Response, ApiError> {
+    let core = app.core();
+    ctx.authenticate_admin(&core.store, now)?;
+    let (after, limit) = parse_audit_records_query(ctx.query.as_deref())?;
+    let cp = core
+        .store
+        .audit_checkpoint()
+        .map_err(|e| ApiError::internal(&e))?;
+    if after.is_some_and(|seq| seq >= cp.sequence()) {
+        return Ok(json(
+            StatusCode::OK,
+            &AuditRecordsResponse {
+                node_did: app.node_did,
+                latest_sequence: cp.sequence(),
+                has_more: false,
+                records: Vec::new(),
+            },
+        ));
+    }
+    let from = after.map_or(0, |seq| seq + 1);
+    let mut entries = core
+        .store
+        .audit_entries(from, limit + 1)
+        .map_err(|e| ApiError::internal(&e))?;
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
+    let records = entries
+        .into_iter()
+        .map(|entry| {
+            let record = entry.record();
+            AuditRecordView {
+                sequence: entry.sequence(),
+                time: record.time().as_secs(),
+                kind: record.action().to_owned(),
+                actor: record.actor().to_string(),
+                subject: audit_subject(record.detail()),
+            }
+        })
+        .collect();
+    Ok(json(
+        StatusCode::OK,
+        &AuditRecordsResponse {
+            node_did: app.node_did,
+            latest_sequence: cp.sequence(),
+            has_more,
+            records,
         },
     ))
 }

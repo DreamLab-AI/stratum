@@ -1083,6 +1083,36 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
                 .to_string(),
             ))
         }
+        ("GET", path) if path == "/api/v1/audit/records" || path.starts_with("/api/v1/audit/records?") => {
+            if !admin_ok {
+                return error(401, "unauthorized", "administrator signature required");
+            }
+            Some((
+                200,
+                json!({
+                    "node_did": st.node_key.public(),
+                    "latest_sequence": 5,
+                    "has_more": true,
+                    "records": [
+                        {
+                            "sequence": 2,
+                            "time": 1_700_000_002,
+                            "kind": "config.applied",
+                            "actor": st.admin.map_or_else(|| "system".to_owned(), |d| d.to_string()),
+                            "subject": "2",
+                        },
+                        {
+                            "sequence": 3,
+                            "time": 1_700_000_003,
+                            "kind": "member.reserved\u{202e}",
+                            "actor": "system\x1b]8;;https://evil.example\x07",
+                            "subject": "did:nostr:abc\x1b[31mred",
+                        }
+                    ]
+                })
+                .to_string(),
+            ))
+        }
         ("POST", "/api/v1/backup") => {
             if !admin_ok {
                 return error(401, "unauthorized", "administrator signature required");

@@ -24,6 +24,8 @@ pub(crate) struct RequestCtx {
     pub(crate) origin: String,
     pub(crate) method: Method,
     pub(crate) path: String,
+    /// Raw query string without leading `?`, if present.
+    pub(crate) query: Option<String>,
     /// The body for methods that carry one, `None` for `GET` and `HEAD`.
     pub(crate) body: Option<Bytes>,
     pub(crate) authorization: Option<String>,
@@ -37,6 +39,7 @@ impl fmt::Debug for RequestCtx {
             .field("origin", &self.origin)
             .field("method", &self.method)
             .field("path", &self.path)
+            .field("query", &self.query)
             .field("body_len", &self.body.as_ref().map(Bytes::len))
             .field(
                 "authorization",
@@ -51,9 +54,13 @@ impl fmt::Debug for RequestCtx {
 }
 
 impl RequestCtx {
-    /// The URL a signature must cover: the origin followed by the path.
+    /// The URL a signature must cover: the origin followed by the path and
+    /// any query string.
     pub(crate) fn trusted_url(&self) -> String {
-        format!("{}{}", self.origin, self.path)
+        match &self.query {
+            Some(query) => format!("{}{}?{query}", self.origin, self.path),
+            None => format!("{}{}", self.origin, self.path),
+        }
     }
 
     /// Runs the signed-request verifier against this request at `now`.
@@ -208,6 +215,7 @@ mod tests {
             origin: "http://127.0.0.1:7460".to_owned(),
             method: Method::POST,
             path: "/api/v1/bootstrap/claim".to_owned(),
+            query: None,
             body: Some(Bytes::from_static(b"{}")),
             authorization: Some(authorization),
             bootstrap_token: Some(Zeroizing::new(token.clone().into_bytes())),

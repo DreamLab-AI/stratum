@@ -23,12 +23,14 @@ use crate::exit;
 use crate::federation::PEERS;
 use crate::output::sanitize;
 use crate::session::{Session, READYZ};
-use crate::wire::{CheckpointResponse, InvitationList, MemberList, Readyz};
+use crate::wire::{AuditRecordsResponse, CheckpointResponse, InvitationList, MemberList, Readyz};
 
 /// `GET` route: backups.
 const BACKUPS: &str = "/api/v1/backups";
 /// `GET` route: the audit checkpoint.
 const CHECKPOINT: &str = "/api/v1/audit/checkpoint";
+/// `GET` route: bounded audit records page (G5, TU30).
+const AUDIT_RECORDS: &str = "/api/v1/audit/records";
 
 /// A node's answer, read as `T`, with the JSON it came as.
 #[derive(Debug, Clone)]
@@ -130,6 +132,30 @@ impl Session {
                 "checkpoint text does not match its sequence and tail hash".to_owned(),
             ));
         }
+        Ok(View { value, raw })
+    }
+
+    /// Reads a bounded page of audit records oldest first (TU30, TU32). Signed.
+    pub(crate) fn audit_tail_view(
+        &self,
+        after: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<View<AuditRecordsResponse>, CliError> {
+        let (key, client) = self.signed_client()?;
+        let mut params = Vec::new();
+        if let Some(seq) = after {
+            params.push(format!("after={seq}"));
+        }
+        if let Some(n) = limit {
+            params.push(format!("limit={n}"));
+        }
+        let path = if params.is_empty() {
+            AUDIT_RECORDS.to_owned()
+        } else {
+            format!("{AUDIT_RECORDS}?{}", params.join("&"))
+        };
+        let (value, raw): (AuditRecordsResponse, Json) =
+            client.get(&path, Some(&key))?.into_json()?;
         Ok(View { value, raw })
     }
 
@@ -307,4 +333,38 @@ pub(crate) fn checkpoint_lines(checkpoint: &CheckpointResponse) -> Vec<String> {
         checkpoint_text(checkpoint),
         format!("node: {}", checkpoint.node_did),
     ]
+}
+
+/// The lines `stratum audit tail` prints (TU32).
+pub(crate) fn audit_tail_lines(page: &AuditRecordsResponse) -> Vec<String> {
+    if page.records.is_empty() {
+        return vec![format!(
+            "no audit records (latest sequence {}, node {})",
+            page.latest_sequence, page.node_did
+        )];
+    }
+    let mut lines = Vec::with_capacity(page.records.len() + 1);
+    for rec in &page.records {
+        let kind = sanitize(&rec.kind);
+        let actor = sanitize(&rec.actor);
+        let line = match &rec.subject {
+            Some(subject) => format!(
+                "#{}  {}  {}  actor={}  subject={}",
+                rec.sequence,
+                rec.time,
+                kind,
+                actor,
+                sanitize(subject)
+            ),
+            None => format!("#{}  {}  {}  actor={}", rec.sequence, rec.time, kind, actor),
+        };
+        lines.push(line);
+    }
+    if page.has_more {
+        lines.push(format!(
+            "more records available (latest sequence {})",
+            page.latest_sequence
+        ));
+    }
+    lines
 }

@@ -204,9 +204,9 @@ Open. Each row gives the recommendation the design makes.
 
 | # | Expectation | Checked by |
 |---|---|---|
-| TU30 | `GET /api/v1/audit/records?after=<seq>&limit=<n>` answers an administrator-signed request with at most `n` records (capped by the node) after `seq`, oldest first, with each record's sequence, time, kind, actor and subject. It changes nothing | tests (controller) |
-| TU31 | Unsigned requests, requests signed by another key, and a limit outside the allowed range are refused. No record carries a secret value, a token or a key | tests (controller) |
-| TU32 | `stratum audit tail` and the TUI's audit view call the same library function. The TUI follows new records at the status refresh interval | tests (cli); e2e |
+| TU30 | `GET /api/v1/audit/records?after=<seq>&limit=<n>` answers an administrator-signed request with at most `n` records (capped by the node) after `seq`, oldest first, with each record's sequence, time, kind, actor and subject. It changes nothing | tests (controller, G5): `tu30_audit_records_returns_bounded_page_oldest_first_and_changes_nothing` |
+| TU31 | Unsigned requests, requests signed by another key, and a limit outside the allowed range are refused. No record carries a secret value, a token or a key | tests (controller, G5): `tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets` |
+| TU32 | `stratum audit tail` and the TUI's audit view call the same library function. The TUI follows new records at the status refresh interval | tests (cli, G5): `tu32_audit_tail_is_a_signed_get_and_sanitizes_output`, `tui_map` TU6 tests (`audit_tail_view` / `audit_tail_lines`); TUI follow in G4 |
 
 ### Operations (G6)
 

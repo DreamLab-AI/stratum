@@ -96,6 +96,23 @@ pub(crate) struct CheckpointResponse {
     pub(crate) node_did: DidNostr,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct AuditRecordView {
+    pub(crate) sequence: u64,
+    pub(crate) time: u64,
+    pub(crate) kind: String,
+    pub(crate) actor: String,
+    pub(crate) subject: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AuditRecordsResponse {
+    pub(crate) node_did: DidNostr,
+    pub(crate) latest_sequence: u64,
+    pub(crate) has_more: bool,
+    pub(crate) records: Vec<AuditRecordView>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BackupRequest {
