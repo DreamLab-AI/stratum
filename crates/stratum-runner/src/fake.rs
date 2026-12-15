@@ -171,6 +171,16 @@ impl FakeBackend {
         }
     }
 
+    /// Rewrites the cgroup files of the started container `id` as `mode`
+    /// would have written them: `Withhold` makes them unreadable, and
+    /// `SwapUnlimited` makes one read wrong.
+    pub fn set_cgroup_mode(&self, id: &ContainerId, mode: LimitsMode) {
+        let mut guard = self.lock();
+        if let Some(container) = guard.containers.iter_mut().find(|c| c.id == *id) {
+            container.cgroup = Self::cgroup_for(&container.spec, mode);
+        }
+    }
+
     /// The data root a new fake reports: a rootless tenant daemon's.
     pub const DATA_ROOT: &'static str = "/home/tenant/.local/share/docker";
 
