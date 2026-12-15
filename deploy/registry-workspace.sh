@@ -16,7 +16,7 @@ out=$2
 
 # The unpublished crates, built from this repository. Never test support
 # (stratum-fake-docker, stratum-e2e): those stay out of every image.
-internal="stratum-store stratum-signer stratum-federation stratum-controller stratum-gate stratum-pod-launch stratum-work-wire stratum-instance-lock stratum-pod-proxy stratum-runner stratum-node-sdk stratum-egress stratum-memory stratum-report"
+internal="stratum-store stratum-signer stratum-federation stratum-controller stratum-gate stratum-pod-launch stratum-work-wire stratum-instance-lock stratum-pod-proxy stratum-runner stratum-node-sdk stratum-egress stratum-memory stratum-report stratum-sessions"
 
 members=""
 mkdir -p "$out/crates"
@@ -24,6 +24,12 @@ for crate in $internal; do
     cp -R "$src/crates/$crate" "$out/crates/$crate"
     members="$members${members:+, }\"crates/$crate\""
 done
+
+# stratum-sessions embeds the node's default tab file at build time with
+# include_str!("../../../deploy/workspace/sessions.toml"), a path outside its
+# own directory: carry the file at the same relative place.
+mkdir -p "$out/deploy/workspace"
+cp "$src/deploy/workspace/sessions.toml" "$out/deploy/workspace/sessions.toml"
 
 # Same manifest as the repository's, with two changes: only the internal
 # crates are members, and the two published libraries lose their `path`, so

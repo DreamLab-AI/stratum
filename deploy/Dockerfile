@@ -35,7 +35,7 @@
 #     default features.
 #   - stratum-store, stratum-signer, stratum-controller, stratum-gate,
 #     stratum-pod-launch, stratum-work-wire, stratum-pod-proxy,
-#     stratum-runner, stratum-node-sdk, stratum-report: this repository
+#     stratum-runner, stratum-node-sdk, stratum-report, stratum-sessions: this repository
 #     (the list in deploy/registry-workspace.sh). stratum-fake-docker is
 #     test support and never built here.
 # Every Rust binary is built with cargo-auditable, and the build fails if a
@@ -112,6 +112,8 @@ COPY crates/stratum-node-sdk crates/stratum-node-sdk
 COPY crates/stratum-report crates/stratum-report
 COPY crates/stratum-egress crates/stratum-egress
 COPY crates/stratum-memory crates/stratum-memory
+COPY crates/stratum-sessions crates/stratum-sessions
+COPY deploy/workspace/sessions.toml deploy/workspace/sessions.toml
 COPY deploy/registry-workspace.sh deploy/Cargo.lock deploy/
 
 # The workspace must already carry the version this file builds.

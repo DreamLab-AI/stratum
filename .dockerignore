@@ -23,8 +23,10 @@
 !crates/stratum-egress
 !crates/stratum-memory
 !crates/stratum-report
+!crates/stratum-sessions
 
 !deploy/registry-workspace.sh
+!deploy/workspace/sessions.toml
 !deploy/Cargo.lock
 !deploy/stratum-node-cli.sha256
 !deploy/solid-pod-rs-server.sha256

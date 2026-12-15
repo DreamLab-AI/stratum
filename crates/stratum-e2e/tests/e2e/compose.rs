@@ -2861,8 +2861,8 @@ fn e3b_33_check_refuses_registry_list_drift() {
         "registry-workspace.sh lists",
     );
     let faked = registry.replacen(
-        " stratum-report\"",
-        " stratum-report stratum-fake-docker\"",
+        " stratum-sessions\"",
+        " stratum-sessions stratum-fake-docker\"",
         1,
     );
     assert_ne!(faked, registry);
