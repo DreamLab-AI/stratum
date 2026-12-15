@@ -9,7 +9,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach the node's own listeners: the gate's member port and the administrative API are published on the host's loopback address, and each listener is bound on one network of its container, not on every network (the administrator listener on `node-edge`, so the pod server on `node-pod` cannot reach it). The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.26 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.27 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -266,9 +266,21 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
 
-## Unreleased: the administrator listener binds one network (issue 123)
+## Upgrading from `0.1.0-alpha.26`
 
-This note belongs to the next release and carries no version number yet.
+`0.1.0-alpha.27` follows the alpha.26 host run ([record](../docs/evidence/step-5/alpha26-host-run.md)) and closes issue 123, the administrator listener that was bound on every network the node joins. **One node binary changes: the controller (`stratumd`)**, whose `--listen` now takes `HOST:PORT` as well as an address, and the Compose files, which now start the node with `--listen node-admin-listener:7460`. The gate, signer, pod proxy, runner, egress, memory and federation crates have no source change since alpha.26, and neither have `stratum-node-core`, `stratum-node-config`, `stratum-store`, `stratum-node-cli` (apart from the version) or `stratum-hub`. The rest is host tooling (`stratum-host.sh node-daemon`, `stratum-instance` checks), the unpublished `stratum-deploy` crate, and documentation (a README tour and `docs/status.md`).
+
+**The store schema does not change.** It stays at schema 10 (`DB_SCHEMA_VERSION` is 10 in `stratum-store`, as it was in alpha.26). No route, body type, audit action or setting is added or changed, and nothing in `stratum-node-core` or `stratum-node-config` differs from alpha.26 apart from the version. Rolling back to alpha.26 needs no restore (take `stratum backup` as you would before any upgrade); see the rollback paragraph of the administrator listener note below for the Compose files.
+
+**What you must do.**
+
+1. **Check the Compose version first**, as the node account: `docker compose version`. `compose.federation.yml` and `compose.pods-only.yml` now use the `!override` tag, which needs **Docker Compose 2.24.4 or later**. On an older Compose the result is undefined, so do not upgrade there.
+2. **Find every local override that sets the node `command`** and copy-and-edit it as described under "To upgrade" below. This is the one step that can leave a node with the old, wide listener, and it is why the section below keeps its own order.
+3. Rebuild the images at the new tag (every image is tagged with the version, so the Compose files name `0.1.0-alpha.27`). `cargo install stratum-node-cli --version 0.1.0-alpha.27 --locked` for the client, which is unchanged apart from the version.
+4. **On a node that federates, rebuild and reinstall `stratum-relay` from the tag and restart `stratum-relay.service`**, although its source has not changed. `stratum-host.sh check` compares the relay binary's version with `deploy/host/RELEASE_VERSION` and fails on any difference, so a relay left at alpha.26 reports a failed item.
+5. Nothing in your settings, manifests or consents needs changing. In the instance file, `STRATUM_ALLOW_ADMIN_LISTEN` is new and is to be left unset (see below).
+
+### The administrator listener binds one network (issue 123)
 
 **What changes.** The node's administrator listener used to bind `0.0.0.0:7460`, which is every network the node joins, `node-pod` included. The pod server shares that network, and the controller's loopback rule reads the `Host` header and cannot tell peers apart, so a process in the pod server could send `Host: 127.0.0.1:7460` and be answered. The release files now start the node with `--listen node-admin-listener:7460`, an alias that exists on one network only: `node-edge` (the network that carries the published port), or `federation` when `compose.federation.yml` is in use. `stratumd` resolves the name once at start and binds the one address it names.
 
@@ -292,6 +304,27 @@ This note belongs to the next release and carries no version number yet.
 **Rollback.** Restore the old `STRATUM_RELEASE_DIR` and `STRATUM_NODE_OVERRIDES` lines in the instance file (one edit, back to what they were), then run `up -d`. The old release and the old override were never touched, so nothing else needs reverting. `stratum-instance` does not check a release that has no alias of its own, so the old release starts without a warning.
 
 **Not changed.** A host-local user can still reach the published loopback port; that is the documented model. The `Host` check and the signed-request rules are unchanged.
+
+### The controller's `--listen` takes `HOST:PORT` (PR #136)
+
+`stratumd serve --listen` accepts `IP:PORT`, `[IPv6]:PORT` or `HOST:PORT`. An address behaves exactly as before, so a node started by hand with `--listen 0.0.0.0:7460` or `127.0.0.1:7460` is unchanged. A host name (the alias above is one) is resolved **once**, in `main`, before the runtime and the state lock start, so a refused name binds and locks nothing. It is refused when it resolves to no address, to more than one (the count is named in the message), or to a non-loopback address without `--bind-private-network`. An unspecified bind (`0.0.0.0`, `[::]`) now logs a warning line of its own, saying that every network of the namespace is bound; the `--bind-private-network` help no longer implies that the flag makes a shared namespace safe, and it does not.
+
+### `stratum-instance` and the override check (PR #137)
+
+`stratum-instance` reads the resolved configuration before it starts the node and prints `REFUSED` or `WARNING` as described in step 4 of "To upgrade". `STRATUM_ALLOW_ADMIN_LISTEN=1` in the instance file (see `deploy/examples/instance.env.example`) turns a refusal into a warning, as a recorded decision; leave it unset. The memory-grant override in [`docs/memory-grants.md`](../docs/memory-grants.md) now says that its copied node command must keep `--listen node-admin-listener:7460`, and why.
+
+### Host script: `node-daemon`, and stage S3 of `stratum-deploy` (PR #138)
+
+**None of this is needed by a running node, and none of it has been run on a host.** `deploy/host/stratum-host.sh` gains the command word `node-daemon` with three sub-commands: `check` (read-only), `prepare` (makes the node account's rootless Docker daemon, and only where the account has none: a daemon that is already there is never changed) and `load-image` (loads one image archive, checked by digest on a private copy, into that daemon). `stratum-instance <instance> host node-daemon ...` passes it the node user, state directory and socket from the instance file. The existing `check`, `prepare` and `undo` commands do not reach its code. `stratum-deploy` now runs stage S3 with it and can load archives for the pods-only profile; it still stops after the image stage, still cannot deploy a small host with any other profile, and is not published. Details, the files it records and the limits are in [`host/README.md`](host/README.md#the-node-accounts-daemon-node-daemon). A node that was made by hand needs nothing.
+
+### The README is a tour (PR #139)
+
+The repository README is now a short tour with one image per capability. The full host ledger moved, word for word, to [`docs/status.md`](../docs/status.md), and the old "What you get" list to [`docs/capabilities.md`](../docs/capabilities.md). `README.md#where-it-stands` and `README.md#maturity` still resolve, as summaries. Links to the old long text should point at `docs/status.md`.
+
+### What has not been run on a host (alpha.27)
+
+**Nothing new in alpha.27 has been run on a host.** The tests that CI runs cover the controller's name resolution and refusals (including an end-to-end case that binds one loopback address and shows another is refused at the TCP level), the Compose contract (the listener's alias, the federation overlay's networks, the refusals), the host script's resolution of each Compose combination with a real Compose, and `node-daemon` against stubs only. Not shown on a host: the upgrade of any node to alpha.27; the alias on a real node (that `/healthz` answers on loopback and the resolved `--listen` is the alias alone, on each of the base, federation and pods-only layouts); the pod server refused on the administrator port from `node-pod`; behaviour on a Compose older than 2.24.4; a local override copy-and-edit followed by a rollback; the `REFUSED` and `WARNING` lines of `stratum-instance` on a real instance file; the node's name resolution with IPv6 on the node network; `stratum-host.sh node-daemon` in any form; and `stratum-deploy` at all. The items still unrun from alpha.26 stay unrun, and the host services (relay, egress proxy, hub, telemetry) have not been checked at alpha.27 either: see [alpha.26](#what-has-not-been-run-on-a-host-alpha26).
+
 
 ## Upgrading from `0.1.0-alpha.25`
 
@@ -399,7 +432,7 @@ Defects found: [#115](https://github.com/DreamLab-AI/stratum/issues/115) (memory
 
 ## Upgrading from `0.1.0-alpha.23`
 
-`0.1.0-alpha.24` follows the alpha.23 host run ([record](../docs/evidence/step-4f/alpha23-host-run.md)) and issues #89, #90 and #93. It adds no command. It makes the three host services that bind a socket refuse a second instance, says in the gate and controller logs why a session stream ended, resets a client that stops reading a session stream, tells an operator when the session ceiling is far ahead of the clock, lets a member read whether the workspace worker was reused, ships a unit and a version check for the federation relay, and makes a client retry a start hold only on an explicit marker. It was run on four nodes and, in part, on a throwaway node on a real host ([record](../docs/evidence/step-4f/alpha24-host-run.md)); what was not run is listed in [What has not been run on a host](#what-has-not-been-run-on-a-host-alpha24) at the end of this section.
+`0.1.0-alpha.24` follows the alpha.23 host run ([record](../docs/evidence/step-4f/alpha23-host-run.md)) and issues #89, #90 and #93. It adds no command. It makes the three host services that bind a socket refuse a second instance, says in the gate and controller logs why a session stream ended, resets a client that stops reading a session stream, tells an operator when the session ceiling is far ahead of the clock, lets a member read whether the workspace worker was reused, ships a unit and a version check for the federation relay, and makes a client retry a start hold only on an explicit marker. It was run on four nodes and, in part, on a throwaway node on a real host ([record](../docs/evidence/step-4f/alpha24-host-run.md)); what was not run is listed in [What has not been run on a host](#what-has-been-run-on-a-host-alpha24-and-what-has-not) at the end of this section.
 
 **The store schema does not change.** It stays at schema 10 (`DB_SCHEMA_VERSION` is 10 in `stratum-store`, as it was in alpha.23), so rolling back to alpha.23 needs no restore (take `stratum backup` as you would before any upgrade). New files are only the lock files below, which an older binary ignores. The wire changes are additive: the `Stratum-Hold` response field and `reused` in the attach answer. There is no wire change between the runner and the controller that needs an order: the runner already answered `reused` on its socket at alpha.23, so a controller of either version reads a runner of either version. Upgrade the runner before the controller and the node project after it, as before.
 
