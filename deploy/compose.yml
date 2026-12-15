@@ -74,8 +74,14 @@ services:
       - /var/lib/stratum/state
       - --signer-admin-socket
       - /run/signer-admin/signer-admin.sock
+      # The administrator listener binds only the node's address on one
+      # network, through an alias that exists on that network alone; the
+      # node resolves it once at start and binds what it names (0.0.0.0
+      # would bind every network the node joins, node-pod included, where
+      # the pod server can reach it). It is on node-edge, the network that
+      # carries the published port.
       - --listen
-      - 0.0.0.0:7460
+      - node-admin-listener:7460
       - --bind-private-network
       - --run-dir
       - /var/lib/stratum-run
@@ -118,8 +124,10 @@ services:
         bind:
           create_host_path: false
     networks:
-      - node-pod
-      - node-edge
+      node-pod: {}
+      node-edge:
+        aliases:
+          - node-admin-listener
 
   # Built from its own image target, which declares no VOLUME: on the node
   # image Docker would add an anonymous writable volume at /var/lib/stratum,
@@ -403,14 +411,22 @@ volumes:
 #   host loopback -> gate-member-listener:7461
 #                                   gate-edge   (tenants; the member
 #                                   listener is bound on this network only)
-#   host loopback -> node:7460      node-edge   (the administrator)
+#   host loopback -> node-admin-listener:7460
+#                                   node-edge   (the administrator; the
+#                                   listener is bound on this network only)
 #   gate          -> pod:3000       gate-pod    (tenant requests)
 #   node          -> pod:3000       node-pod    (provisioning, health)
 #   proxy         -> gate-proxy-listener:7462
 #                                   proxy-gate  (application requests; the
 #                                   listener is bound on this network only)
 #
-# and nothing else. The signer, keymove, signer-recipients, restore and purge
+# and nothing else. The pod reaches nothing on the node: the node dials out
+# to pod:3000 and never the other way, and the administrator listener is not
+# bound on node-pod. That is the bind, not the `Host` check: the loopback
+# rule in the controller reads the Host header and cannot tell peers apart,
+# so a listener on every network (0.0.0.0, as before the fix for issue 123)
+# let the pod server send `Host: 127.0.0.1:7460` and be answered. The
+# signer, keymove, signer-recipients, restore and purge
 # have no network at all; neither have the runner and the job containers,
 # on the tenant daemon. The proxy joins proxy-gate only. The gate and the node share no network: they talk
 # only over the Unix sockets in the run volume, so the gate cannot reach the
@@ -418,6 +434,10 @@ volumes:
 # published port. The two edge networks exist only to carry a published
 # port; address masquerading is off on them, so the gate and the node
 # cannot open connections to the outside either.
+#
+# With the federation overlay, the node's published port is forwarded to
+# the federation network instead of node-edge, and the overlay puts the
+# administrator alias there (see compose.federation.yml).
 networks:
   gate-pod:
     internal: true

@@ -233,6 +233,128 @@ fn gd20_another_overlay_that_puts_the_work_plane_back_stops_the_build() {
     }
 }
 
+/// The federation overlay uses the same `!override` tag as pods-only, so the
+/// full profile with it needs the same Compose floor; without it, the version
+/// is not read at all.
+#[test]
+fn gd20_the_federation_overlay_needs_the_compose_floor_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    let release = tmp.path().join("release");
+    let text = format!(
+        "{}STRATUM_NODE_OVERRIDES=compose.federation.yml\n",
+        stratum_deploy::testing::instance_text_in(
+            &tmp.path().join("state").to_string_lossy(),
+            &release.to_string_lossy(),
+        )
+    );
+    h.with(|w| {
+        w.texts
+            .insert("/etc/stratum/instances/forum.env".into(), text);
+        w.compose = Some("2.20.0".into());
+    });
+    with_release_files(&h, tmp.path());
+    let run = run_agreeing(&h, tmp.path(), &options());
+    let err = run.result.unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{}", run.out);
+    let text = format!("{err}\n{}", run.out);
+    for want in ["compose.federation.yml", "2.24.4", "undefined"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(
+        !wrapper_calls(&h).iter().any(|c| c.contains("node build")),
+        "nothing built"
+    );
+    // A node that does not layer it is not asked.
+    let tmp = tempfile::tempdir().unwrap();
+    let h = host(tmp.path());
+    h.with(|w| w.compose = Some("2.20.0".into()));
+    let run = run_agreeing(&h, tmp.path(), &options());
+    assert!(
+        !wrapper_calls(&h).iter().any(|c| c.contains("node version")),
+        "{}",
+        run.out
+    );
+}
+
+/// With the federation overlay named, the alias is on federation and the full
+/// path is silent; left on node-edge (an override that merged the networks
+/// the wrong way) it is said, and the build goes ahead.
+#[test]
+fn gd20_the_federation_shape_is_silent_and_a_misplaced_alias_is_said() {
+    for (leak, said) in [(None, false), (Some("admin-alias-stays"), true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = host(tmp.path());
+        let release = tmp.path().join("release");
+        let text = format!(
+            "{}STRATUM_NODE_OVERRIDES=compose.federation.yml\n",
+            stratum_deploy::testing::instance_text_in(
+                &tmp.path().join("state").to_string_lossy(),
+                &release.to_string_lossy(),
+            )
+        );
+        h.with(|w| {
+            w.texts
+                .insert("/etc/stratum/instances/forum.env".into(), text);
+            w.overlay_leaks = leak.into_iter().map(str::to_owned).collect();
+        });
+        with_release_files(&h, tmp.path());
+        let run = run_agreeing(&h, tmp.path(), &options());
+        run.result
+            .unwrap_or_else(|e| panic!("a warning must not stop the run: {e}\n{}", run.out));
+        assert_eq!(
+            run.out.contains("node is on federation"),
+            said,
+            "{leak:?}: {}",
+            run.out
+        );
+        assert!(!run.out.contains("shared with"), "{leak:?}: {}", run.out);
+    }
+}
+
+/// An alias on node-pod, or a configuration that cannot be read, is said on
+/// the screen too, and neither stops the build.
+#[test]
+fn gd20_an_alias_on_the_pod_network_and_an_unreadable_configuration_are_said() {
+    for (leak, want) in [
+        ("admin-alias-pod", "shared with pod"),
+        ("config-unreadable", "could not be checked"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = host(tmp.path());
+        h.with(|w| w.overlay_leaks = vec![leak.into()]);
+        let run = run_agreeing(&h, tmp.path(), &options());
+        run.result
+            .unwrap_or_else(|e| panic!("{leak} must not stop the run: {e}\n{}", run.out));
+        assert!(run.out.contains(want), "{leak}: {}", run.out);
+    }
+}
+
+/// Issue 123: an override that copies the node's command and keeps
+/// `--listen 0.0.0.0:7460` is warned about on the screen, and does not stop
+/// the build; the release's own `--listen` says nothing.
+#[test]
+fn gd20_a_node_listener_on_every_network_is_warned_about_not_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = pods_host(tmp.path());
+    h.with(|w| w.overlay_leaks = vec!["admin-listen-all".into()]);
+    let run = run_agreeing(&h, tmp.path(), &pods_options());
+    run.result
+        .unwrap_or_else(|e| panic!("a warning must not stop the run: {e}\n{}", run.out));
+    for want in ["warning:", "0.0.0.0:7460", "node-admin-listener"] {
+        assert!(run.out.contains(want), "{want}: {}", run.out);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let h = pods_host(tmp.path());
+    let run = run_agreeing(&h, tmp.path(), &pods_options());
+    run.result.unwrap_or_else(|e| panic!("{e}\n{}", run.out));
+    assert!(
+        !run.out.contains("binds every network"),
+        "no warning for the release's own listener: {}",
+        run.out
+    );
+}
+
 #[test]
 fn gd20_the_resolved_project_is_read_before_the_build_and_in_a_dry_run() {
     let tmp = tempfile::tempdir().unwrap();
@@ -323,12 +445,14 @@ fn gd30_a_full_run_builds_the_node_project_then_the_runner_with_exactly_these_co
         images,
         [
             "node config --images",
+            "node config --format json",
             "node config --images",
+            "node config --format json",
             "node build",
             "tenant config --images",
             "tenant build"
         ],
-        "the check, then the stage's own verify, then each build"
+        "the check, then the stage's own verify (each also reads the resolved configuration, for the listener warning), then each build"
     );
     // Every command is the checked wrapper or an allow-listed bare program.
     let wrapper = format!(

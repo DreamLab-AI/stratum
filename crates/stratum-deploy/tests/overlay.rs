@@ -176,6 +176,71 @@ fn gd20_the_overlay_is_the_base_file_minus_the_work_plane() {
     assert_ne!(strings(&o["proxy"]["profiles"]), Vec::<String>::new());
 }
 
+/// The federation overlay carries a third copy of the node's command (a
+/// list in an overlay replaces, it does not merge). It must stay the base
+/// command plus the federation CA flag, so that the administrator listener's
+/// `--listen` (issue 123) cannot drift from the base file's.
+#[test]
+fn the_federation_overlay_command_is_the_base_command_plus_the_ca_flag() {
+    let base = load(&deploy_file("compose.yml"));
+    let overlay = load(&deploy_file("compose.federation.yml"));
+    let mut want = strings(&base["services"]["node"]["command"]);
+    want.extend([
+        "--federation-ca-file".to_owned(),
+        "/run/federation/ca.pem".to_owned(),
+    ]);
+    assert_eq!(strings(&overlay["services"]["node"]["command"]), want);
+    let listen = want.iter().position(|w| w == "--listen").expect("--listen");
+    assert_eq!(want[listen + 1], "node-admin-listener:7460");
+}
+
+/// With the federation overlay the published port goes to the federation
+/// network, so the administrator alias is on it and on no other network:
+/// Compose merges `networks` by key, so the overlay replaces the mapping
+/// (`!override`) rather than add to the base file's, which carries the alias
+/// on node-edge. Exactly one network must carry the alias, whichever way
+/// Docker answers a name that is on several.
+#[test]
+fn the_federation_overlay_moves_the_admin_alias_to_the_federation_network() {
+    let text = deploy_file("compose.federation.yml");
+    let tagged: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && l.contains("!override"))
+        .collect();
+    assert_eq!(
+        tagged,
+        ["networks: !override"],
+        "node.networks, and no other key"
+    );
+    let base = load(&deploy_file("compose.yml"));
+    let overlay = load(&text);
+    let (b, o) = (
+        &base["services"]["node"]["networks"],
+        &overlay["services"]["node"]["networks"],
+    );
+    assert_eq!(
+        keys(b),
+        BTreeSet::from(["node-edge".to_owned(), "node-pod".to_owned()])
+    );
+    assert_eq!(strings(&b["node-edge"]["aliases"]), ["node-admin-listener"]);
+    assert_eq!(
+        keys(o),
+        BTreeSet::from([
+            "federation".to_owned(),
+            "node-edge".to_owned(),
+            "node-pod".to_owned()
+        ])
+    );
+    assert_eq!(
+        strings(&o["federation"]["aliases"]),
+        ["node-admin-listener"]
+    );
+    for other in ["node-edge", "node-pod"] {
+        assert!(o[other]["aliases"].is_badvalue(), "no alias on {other}");
+    }
+}
+
 /// The repositories of the services a project starts by default: those with
 /// no `profiles`, after the overlay (if any) puts the proxy behind one.
 fn default_images(profile: Profile) -> BTreeSet<String> {

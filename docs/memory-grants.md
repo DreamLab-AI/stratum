@@ -55,6 +55,8 @@ Each node needs four things.
 
    - Start the controller with `--memory-grant-dir <dir>`, where `<dir>/<member hex>/memory-grant.sock` is each member's grant socket. The directory path must be at most 24 bytes long (a Unix socket address holds 107 bytes), such as `/run/stratum-mg`. `deploy/compose.yml` mounts no grant directory: add a read-only bind of `/srv/stratum-mg` to `/run/stratum-mg` on the `node` service, beside the federation override's `--federation-ca-file`. Never mount it into a workspace.
 
+     Adding the flag means setting the node's `command` in your own override file, and Compose replaces a `command` list rather than appending to it, so the file carries a full copy of the node's command. Copy it from the release's `compose.yml` and `compose.federation.yml` of the release you run, and keep `--listen node-admin-listener:7460`: that alias is on the one network that carries the published port, while an older copy's `--listen 0.0.0.0:7460` binds every network the node joins, the pod server's included. Edit a copy in the new release's `deploy/` directory and switch the instance file to it in the same edit as `STRATUM_RELEASE_DIR`, not the live file (see "Unreleased" in `deploy/README.md`). `stratum-instance` refuses to start the node when the copy keeps `0.0.0.0`. Do not set the node's `networks` in this file (the alias would be lost); if you must, keep the `node-admin-listener` alias on the same network the release files give it.
+
    Without `--memory-grant-dir`, members cannot grant (403 "memory grants are not enabled on this node"); a grant made before a restart without the flag answers `unavailable` and nothing is read.
 
 The asking node needs no grant directory: its controller only carries requests and keeps answers.

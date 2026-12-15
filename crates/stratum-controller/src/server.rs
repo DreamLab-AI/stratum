@@ -455,7 +455,8 @@ impl ServeOptions {
 
     /// Asserts that the network namespace is private, so that the address
     /// given to [`with_listen`](Self::with_listen) may be a non-loopback
-    /// address such as `0.0.0.0:7460`. Off by default.
+    /// address, such as the node's address on one container network. Off by
+    /// default.
     ///
     /// This exists for containers: a port published by the container runtime
     /// is forwarded to the container's own interface, never to its loopback
@@ -463,6 +464,13 @@ impl ServeOptions {
     /// reached. Set it only where the port is not reachable from other
     /// machines, for example a container whose port is published on the
     /// host's loopback address alone (`127.0.0.1:7460:7460`).
+    ///
+    /// It does not make the listener safe on a namespace that other services
+    /// share: the `Host` check cannot tell peers apart, and a listener on an
+    /// unspecified address (`0.0.0.0`, `[::]`) answers every service on every
+    /// network of the namespace. Bind the address of the one network that
+    /// carries the published port instead; an unspecified address is logged
+    /// at `warn` level.
     ///
     /// It changes nothing else. The `Host` header must still be a loopback
     /// name or literal, `Origin` must still match it, and the security

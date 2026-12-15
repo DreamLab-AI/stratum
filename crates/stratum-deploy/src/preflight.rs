@@ -37,6 +37,9 @@ pub enum ImageSource {
 /// The pods-only Compose overlay, as the instance file names it in
 /// `STRATUM_NODE_OVERRIDES` (relative to the release's `deploy/` directory).
 pub const PODS_ONLY_OVERLAY: &str = "compose.pods-only.yml";
+/// The federation overlay: it uses the same `!override` tag, so it needs the
+/// same Compose floor.
+pub const FEDERATION_OVERLAY: &str = "compose.federation.yml";
 /// The overlays that cannot be layered with the pods-only one, as the
 /// instance file names them, each with the reason.
 pub const PODS_ONLY_CONFLICTS: [(&str, &str); 2] = [
