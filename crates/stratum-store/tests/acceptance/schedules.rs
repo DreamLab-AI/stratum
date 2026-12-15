@@ -3549,6 +3549,61 @@ fn issue_46_a_floor_raised_during_a_forward_step_holds_the_schedule_and_is_recor
     world.store.verify_audit().expect("audit chain valid");
 }
 
+/// Issue #46, N6: the store is closed and reopened in the middle of a hold.
+/// The note that ends the hold is in the file, so the reopened store writes
+/// no second record, makes no job, and the hold ends where it did before.
+#[test]
+fn issue_46_reopening_the_store_in_the_middle_of_a_hold_adds_no_second_record() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    let owner = did(OWNER);
+    let ahead = mark(10);
+    for (key, change) in [
+        ("pause-n6", ScheduleChange::Pause),
+        ("resume-n6", ScheduleChange::Resume),
+    ] {
+        let m = world.mutation(owner, key, key, after(ahead, 60));
+        world
+            .store
+            .change_installation_schedule(&m, &hex_id(INST), &change, &ScheduleBounds::NONE, ok)
+            .expect("change");
+    }
+    let held = after(ahead, 60);
+    let ends = before(held, CLOCK_STEP_SLACK_SECS);
+    assert_eq!(
+        consider(&mut world, INST, 30, mark(1)),
+        CalendarPass::Held { until: ends }
+    );
+    assert_eq!(records(&world.store, action::SCHEDULE_CURSOR_HELD).len(), 1);
+
+    // A restart in the middle of the hold.
+    let path = world.store.path().to_owned();
+    world.store = Store::open(&path).expect("reopen");
+    assert_eq!(
+        installation(&world, INST).schedule_held_until(),
+        Some(ends),
+        "the note is in the file"
+    );
+    for (job, now) in [(31, mark(2)), (32, mark(5))] {
+        assert_eq!(
+            consider(&mut world, INST, job, now),
+            CalendarPass::Idle,
+            "idle after the restart, not a second hold"
+        );
+    }
+    assert_eq!(
+        records(&world.store, action::SCHEDULE_CURSOR_HELD).len(),
+        1,
+        "exactly one hold record across the reopen"
+    );
+    assert!(jobs(&world, INST).is_empty(), "no job during the hold");
+    assert_eq!(installation(&world, INST).schedule_floor(), Some(held));
+
+    // Real time reaches the floor: the occurrence fires, as without a restart.
+    let job = made(consider(&mut world, INST, 34, mark(11)));
+    assert_eq!(job.scheduled_for(), Some(mark(11)));
+    world.store.verify_audit().expect("audit chain valid");
+}
+
 /// An owner change at `now` on the test installation.
 fn change_at(world: &mut World, key: &str, change: &ScheduleChange, now: UnixTime) {
     let m = world.mutation(did(OWNER), key, key, now);

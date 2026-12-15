@@ -77,6 +77,33 @@ mod skew_tests {
         assert!(clock_skew_exceeded(1_031, 1_000));
         assert!(clock_skew_exceeded(1_000, 1_031));
     }
+
+    /// The session must make the comparison through `clock_skew_exceeded`,
+    /// the function the test above covers: a second comparison written
+    /// inline, with another constant, would not be caught by that test, so
+    /// this reads the source and finds exactly one place that takes the
+    /// difference and the call that uses it.
+    #[test]
+    fn the_session_compares_the_clocks_only_through_the_tested_function() {
+        let source = include_str!("connect.rs");
+        let diff = concat!("abs", "_diff(");
+        assert_eq!(
+            source.matches(diff).count(),
+            1,
+            "one place takes the difference"
+        );
+        let call = concat!("if clock_skew", "_exceeded(host, ours)");
+        assert_eq!(source.matches(call).count(), 1, "and the session calls it");
+        let limit = concat!("MAX_CLOCK", "_SKEW_SECS");
+        assert!(
+            source
+                .lines()
+                .filter(|l| l.contains(limit) && l.contains(" > "))
+                .count()
+                == 1,
+            "and the limit appears in one comparison"
+        );
+    }
 }
 
 /// How `stratum connect` reaches the host.

@@ -124,7 +124,10 @@ jobs:
         run: |
           set -eu
           today=$(date -u +%Y-%m-%d)
-          for d in $(grep -oE 'review again by [0-9]{4}-[0-9]{2}-[0-9]{2}' deny.toml | awk '{print $4}'); do
+          dates=$(grep -oE 'review again by [0-9]{4}-[0-9]{2}-[0-9]{2}' deny.toml | awk '{print $4}')
+          # A reworded comment must not turn this check into a silent pass.
+          [ -n "$dates" ] || { echo "no 'review again by YYYY-MM-DD' date found in deny.toml" >&2; exit 1; }
+          for d in $dates; do
             if [ "$today" \> "$d" ]; then
               echo "deny.toml ignore entry review-by date $d has passed (today is $today)" >&2
               exit 1

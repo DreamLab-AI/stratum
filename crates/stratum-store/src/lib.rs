@@ -53,7 +53,10 @@
 //! and `egress_day`, and changes no existing table; version 10 adds the LAN
 //! and actuation columns of the two egress tables; version 11
 //! ([`DB_SCHEMA_VERSION`]) adds `installation.schedule_floor`, the durable
-//! floor under a calendar schedule's cursor (issue #46). A binary that
+//! floor under a calendar schedule's cursor (issue #46), and
+//! `installation.schedule_hold_noted`, the end of the hold that was last
+//! recorded, so a hold episode writes one audit record and not one per pass,
+//! across a restart too. A binary that
 //! knows version 10 refuses a version 11 file. [`Store::open`]
 //! (or [`Store::open_with_grace`]) migrates an older file in one immediate
 //! transaction that also appends one `store.migrated` audit record, leaving

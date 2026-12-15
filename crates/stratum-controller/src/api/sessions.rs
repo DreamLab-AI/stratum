@@ -169,6 +169,11 @@ const CEILING_STEP_SECS: u64 = 10;
 /// and is also as long as `stratum attach` waits for a restart's fence to
 /// clear: past it, a member's client gives up, and the number cannot be the
 /// ordinary result of a clock within its tolerance.
+///
+/// It equals `NODE_START_BUDGET` in `stratum-node-cli`'s `gate` module (the
+/// crates cannot share the constant), which is how that client tells this
+/// ceiling from a restart's fence: its `Retry-After` is above the client's
+/// budget, so it is not waited for. Change one and change the other.
 const CEILING_FAR_AHEAD_SECS: u64 = 180;
 
 /// Why the ceiling file could not be used.
