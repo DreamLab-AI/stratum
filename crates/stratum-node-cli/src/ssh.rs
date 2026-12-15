@@ -669,6 +669,11 @@ mod tests {
             Path::new("/run/user/1/stratum-ab/admin.sock"),
             "alice@host.example",
             7460,
+            Prompting::Allowed,
+        );
+        assert!(
+            !args.iter().any(|a| a.starts_with("BatchMode")),
+            "stratum connect may still prompt on its own terminal: {args:?}"
         );
         for option in [
             "ForwardAgent=no",
@@ -690,6 +695,28 @@ mod tests {
         assert_eq!(args[l + 3], "alice@host.example");
         // No option that weakens host-key checking is ever set.
         assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking")));
+    }
+
+    #[test]
+    fn sd_a_forward_opened_under_a_full_screen_interface_fails_instead_of_prompting() {
+        let args = tunnel_arguments(
+            Path::new("ssh"),
+            Path::new("/run/user/1/stratum-ab/admin.sock"),
+            "alice@host.example",
+            7460,
+            Prompting::Never,
+        );
+        let dashes = args.iter().position(|a| a == "--").expect("--");
+        let batch = args
+            .iter()
+            .position(|a| a == "BatchMode=yes")
+            .expect("BatchMode");
+        assert!(
+            batch < dashes,
+            "an option, not part of the destination: {args:?}"
+        );
+        assert_eq!(args[batch - 1], "-o");
+        assert_eq!(args[dashes + 1], "alice@host.example");
     }
 
     #[test]
@@ -728,7 +755,10 @@ fn run_bounded(
                 err.kind()
             ))
         })?;
-    let echo = child.stderr.take().map(echo_stderr);
+    let echo = child
+        .stderr
+        .take()
+        .map(|stderr| echo_stderr(stderr, StderrSink::terminal()));
     let mut input = child.stdin.take();
     let data = stdin.to_vec();
     let writer = thread::spawn(move || {
@@ -806,12 +836,49 @@ impl Echo {
 /// The most of the remote side's standard error that is shown.
 const STDERR_LIMIT: u64 = 64 * 1024;
 
+/// Where the lines `ssh` writes to standard error go: the terminal (the
+/// default, and what `stratum connect` uses), or, while the TUI owns the
+/// screen, a channel the TUI shows in its status line.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StderrSink {
+    channel: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>>>,
+}
+
+impl StderrSink {
+    /// A sink that writes to the terminal.
+    pub(crate) fn terminal() -> Self {
+        Self::default()
+    }
+
+    /// From now on, sends each sanitised line to `lines` instead of the
+    /// terminal.
+    #[cfg(feature = "tui")]
+    pub(crate) fn route_to(&self, lines: std::sync::mpsc::Sender<String>) {
+        if let Ok(mut channel) = self.channel.lock() {
+            *channel = Some(lines);
+        }
+    }
+
+    /// Delivers one already sanitised line.
+    fn deliver(&self, text: &str) {
+        let channel = self.channel.lock().ok().and_then(|guard| guard.clone());
+        match channel {
+            Some(lines) => {
+                let _ = lines.send(text.to_owned());
+            }
+            None => {
+                let _ = crate::output::Output::default().note(&format!("ssh: {text}"));
+            }
+        }
+    }
+}
+
 /// Shows what the `ssh` child writes to standard error, line by line, with
 /// every control character, escape sequence and bidirectional control written
 /// as an escape. The host chooses these bytes, and they would otherwise reach
 /// the operator's terminal ahead of the signing screen. A bounded amount is
 /// shown; the rest is read and dropped so that the child never blocks on it.
-fn echo_stderr(stderr: std::process::ChildStderr) -> Echo {
+fn echo_stderr(stderr: std::process::ChildStderr, sink: StderrSink) -> Echo {
     let (sender, done) = mpsc::channel();
     let handle = thread::spawn(move || {
         use std::io::BufRead as _;
@@ -819,10 +886,7 @@ fn echo_stderr(stderr: std::process::ChildStderr) -> Echo {
         let mut line = Vec::new();
         while shown.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
             let text = String::from_utf8_lossy(&line);
-            let _ = crate::output::Output::default().note(&format!(
-                "ssh: {}",
-                crate::output::sanitize(text.trim_end())
-            ));
+            sink.deliver(&crate::output::sanitize(text.trim_end()));
             line.clear();
         }
         let mut rest = shown.into_inner().into_inner();
@@ -878,6 +942,16 @@ rm -f "$sock"
 rmdir "$dir" 2>/dev/null
 exit "$code""#;
 
+/// Whether the `ssh` that holds a forward may ask the operator something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prompting {
+    /// On an ordinary terminal: a password, a passphrase, a host key question.
+    Allowed,
+    /// `BatchMode=yes`: ssh fails instead of asking. For a forward opened
+    /// while a full-screen interface owns the terminal and its keys.
+    Never,
+}
+
 /// The program and arguments of the `ssh` that holds the forward.
 ///
 /// `ExitOnForwardFailure` covers only the local bind; whether the host allows
@@ -890,6 +964,7 @@ pub(crate) fn tunnel_arguments(
     socket: &Path,
     destination: &str,
     admin_port: u16,
+    prompting: Prompting,
 ) -> Vec<String> {
     let mut args = vec![program.display().to_string()];
     for word in [
@@ -915,10 +990,14 @@ pub(crate) fn tunnel_arguments(
         "ControlPath=none",
         "-o",
         "ControlMaster=no",
-        "-L",
     ] {
         args.push(word.to_owned());
     }
+    if prompting == Prompting::Never {
+        args.push("-o".to_owned());
+        args.push("BatchMode=yes".to_owned());
+    }
+    args.push("-L".to_owned());
     args.push(format!("{}:127.0.0.1:{admin_port}", socket.display()));
     args.push("--".to_owned());
     args.push(destination.to_owned());
@@ -949,16 +1028,34 @@ pub(crate) struct Tunnel {
 }
 
 impl Tunnel {
-    /// Opens the forward and waits until its socket exists and is ours.
+    /// Opens the forward and waits until its socket exists and is ours,
+    /// writing what `ssh` says to the terminal.
     pub(crate) fn open(
         program: &Path,
         destination: &str,
         admin_port: u16,
     ) -> Result<Self, CliError> {
+        Self::open_routed(
+            program,
+            destination,
+            admin_port,
+            &StderrSink::terminal(),
+            Prompting::Allowed,
+        )
+    }
+
+    /// As [`open`](Self::open), sending what `ssh` says to `sink`.
+    pub(crate) fn open_routed(
+        program: &Path,
+        destination: &str,
+        admin_port: u16,
+        sink: &StderrSink,
+        prompting: Prompting,
+    ) -> Result<Self, CliError> {
         check_destination(destination)?;
         let dir = private_run_directory()?;
         let socket = dir.join("admin.sock");
-        let args = tunnel_arguments(program, &socket, destination, admin_port);
+        let args = tunnel_arguments(program, &socket, destination, admin_port, prompting);
         // A small supervisor runs ssh and ends it, and removes the socket and
         // its directory, as soon as this process is gone for any reason:
         // Ctrl-C, SIGTERM or SIGKILL included, none of which this process can
@@ -986,7 +1083,10 @@ impl Tunnel {
                 )));
             }
         };
-        let stderr_thread = child.stderr.take().map(echo_stderr);
+        let stderr_thread = child
+            .stderr
+            .take()
+            .map(|stderr| echo_stderr(stderr, sink.clone()));
         let mut tunnel = Self {
             child,
             reaped: false,

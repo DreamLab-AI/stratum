@@ -366,7 +366,13 @@ mod tests {
         fs::create_dir(p.join("sub/.obsidian")).expect("nested");
         fs::write(p.join("sub/.obsidian/y"), b"y").expect("nested file");
         fs::write(p.join("Note.md"), b"1").expect("Note");
-        fs::write(p.join("note.md"), b"2").expect("note");
+        // Detect whether the tempdir filesystem is case-sensitive (Linux ext4/tmpfs
+        // is; default macOS APFS is case-insensitive, so `Note.md` and `note.md`
+        // refer to the same file).
+        let case_sensitive = !p.join("note.md").exists();
+        if case_sensitive {
+            fs::write(p.join("note.md"), b"2").expect("note");
+        }
         fs::write(p.join("with\nnewline.md"), b"3").expect("newline");
         fs::write(p.join("Café 100%.md"), b"4").expect("awkward");
         let big = fs::File::create(p.join("big.bin")).expect("big");
@@ -384,13 +390,16 @@ mod tests {
             .iter()
             .map(|s| (s.path.as_str(), s.reason.as_str()))
             .collect();
-        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        let expected_skipped = if case_sensitive { 3 } else { 2 };
+        assert_eq!(skipped.len(), expected_skipped, "{skipped:?}");
         assert!(skipped
             .iter()
             .any(|(p, r)| *p == "big.bin" && r.contains("larger")));
-        assert!(skipped
-            .iter()
-            .any(|(p, r)| *p == "note.md" && r.contains("only by case")));
+        if case_sensitive {
+            assert!(skipped
+                .iter()
+                .any(|(p, r)| *p == "note.md" && r.contains("only by case")));
+        }
         assert!(skipped.iter().any(|(p, _)| p.starts_with("with")));
 
         let with = scan(p, Config::Synced).expect("scan with config");

@@ -383,13 +383,23 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         sync_dir(dir.path()).expect("flushed");
         assert!(sync_dir(&dir.path().join("missing")).is_err());
-        for code in [22, 95] {
+        let tolerated = if cfg!(target_os = "macos") {
+            [22, 45]
+        } else {
+            [22, 95]
+        };
+        for code in tolerated {
             sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(code)))
                 .unwrap_or_else(|err| panic!("os error {code} is tolerated: {err}"));
         }
         if cfg!(target_os = "linux") {
             // 45 is EL2NSYNC here, not "not supported".
             sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(45)))
+                .expect_err("a number that means something else on this system");
+        }
+        if cfg!(target_os = "macos") {
+            // 95 is EMULTIHOP here, not "not supported".
+            sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(95)))
                 .expect_err("a number that means something else on this system");
         }
         let err = sync_dir_with(dir.path(), |_| Err(std::io::Error::from_raw_os_error(5)))

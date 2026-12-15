@@ -963,13 +963,15 @@ fn vs17_an_oversized_file_is_skipped_and_the_node_limit_is_named() {
 #[test]
 fn vs17_a_vault_whose_manifest_would_be_too_large_sends_nothing() {
     let (pod, d) = (MemPod::default(), dir());
-    // Deep, long paths make a large manifest from few files.
-    let folder = vec!["d".repeat(240); 12].join("/");
+    // Long paths that stay under macOS PATH_MAX (1024) while still making a
+    // manifest larger than MAX_MANIFEST_BYTES from relatively few files.
+    let folder = vec!["d".repeat(200); 3].join("/");
+    let stem = "f".repeat(200);
     fs::create_dir_all(d.path().join(&folder)).expect("deep");
-    let count = 3_000;
+    let count = 9_500;
     for i in 0..count {
         fs::write(
-            d.path().join(&folder).join(format!("{i:05}.md")),
+            d.path().join(&folder).join(format!("{i:05}_{stem}.md")),
             format!("{i}"),
         )
         .expect("f");
@@ -2021,12 +2023,41 @@ fn tree_with_config(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// Whether `dir` is on a case-sensitive file system. When it is not (macOS
+/// by default), says so on standard error, so a skipped test is visible in
+/// the log instead of passing silently. `test` names the caller.
+fn case_sensitive_or_skip(dir: &Path, test: &str) -> bool {
+    if dir_is_case_sensitive(dir) {
+        return true;
+    }
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("SKIPPED {test}: this file system ignores case, which the test needs\n").as_bytes(),
+    );
+    false
+}
+
+fn dir_is_case_sensitive(dir: &Path) -> bool {
+    let probe = dir.join(".stratum-case-probe-a");
+    let upper = dir.join(".stratum-case-probe-A");
+    let _ = fs::write(&probe, b"");
+    let sensitive = !upper.exists();
+    let _ = fs::remove_file(&probe);
+    sensitive
+}
+
 /// C1 (a): a file beside a folder that differs only by case, on a
 /// case-sensitive disk, is reported and left out; the manifest still parses
 /// and a second device can pull the vault.
 #[test]
 fn c1_a_file_beside_a_folder_of_the_same_name_is_not_published() {
     let (pod, a, b) = (MemPod::default(), dir(), dir());
+    if !case_sensitive_or_skip(
+        a.path(),
+        "c1_a_file_beside_a_folder_of_the_same_name_is_not_published",
+    ) {
+        return;
+    }
     write(a.path(), "A/x.md", b"inside");
     write(a.path(), "a", b"a file");
     write(a.path(), "other.md", b"other");
@@ -2091,6 +2122,12 @@ fn c1_a_name_that_differs_only_by_case_from_the_pods_is_not_published() {
 #[test]
 fn c1_a_push_of_only_clashing_names_publishes_nothing() {
     let (pod, a, b) = (MemPod::default(), dir(), dir());
+    if !case_sensitive_or_skip(
+        b.path(),
+        "c1_a_push_of_only_clashing_names_publishes_nothing",
+    ) {
+        return;
+    }
     write(a.path(), "note.md", b"first");
     push(&pod, a.path()).expect("r1");
     pull(&pod, b.path()).expect("B pulls");
@@ -2309,6 +2346,12 @@ fn s7_the_closing_line_names_a_vault_that_holds_no_revision() {
 #[test]
 fn t1_a_rename_to_a_clashing_name_does_not_lose_the_file() {
     let (pod, a) = (MemPod::default(), dir());
+    if !case_sensitive_or_skip(
+        a.path(),
+        "t1_a_rename_to_a_clashing_name_does_not_lose_the_file",
+    ) {
+        return;
+    }
     write(a.path(), "note.md", b"note");
     write(a.path(), "x.md", b"precious");
     push(&pod, a.path()).expect("r1");

@@ -12,6 +12,11 @@
 //! A tenant uses the same binary with their own key to join a node and to
 //! read, write and export their pod through the node's gate.
 //!
+//! - **Terminal interface.** `stratum tui` (type `TuiOptions`, method
+//!   `Session::tui`) is built by the `tui` Cargo feature, which is on by
+//!   default and compiles `ratatui` and `crossterm` into the crate. A library
+//!   user who does not want them depends on this crate with
+//!   `default-features = false`.
 //! - **URLs.** [`LoopbackUrl`] accepts `http://` URLs whose host is an
 //!   IPv4 address in `127.0.0.0/8`, `[::1]` or `localhost`, and nothing
 //!   else: Step 1 has no TLS. `localhost` is connected to `127.0.0.1`
@@ -122,8 +127,13 @@
 //! # }
 //! ```
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 compile_error!("stratum-node-cli supports Unix only: key files rely on Unix permission bits");
+
+#[cfg(windows)]
+compile_error!(
+    "stratum-node-cli does not support native Windows yet (key-file custody checks require POSIX permissions); use WSL2"
+);
 
 mod acl;
 mod admin;
@@ -135,6 +145,8 @@ mod changes;
 mod claim;
 mod client;
 mod connect;
+#[cfg(feature = "tui")]
+mod debug_log;
 mod error;
 pub mod exit;
 mod export;
@@ -160,6 +172,8 @@ mod ssh;
 mod steward;
 mod tls;
 mod token;
+#[cfg(feature = "tui")]
+mod tui;
 #[cfg(test)]
 mod tui_map;
 mod unix;
@@ -205,6 +219,8 @@ pub use session::{ApplyOptions, Confirmation, Session, SetupOptions};
 pub use steward::{StewardInviteOptions, MAX_STEWARD_INVITATION_LIFETIME, STEWARD_INVITATIONS};
 pub use tls::{KeyExchange, TlsOptions};
 pub use token::{BootstrapToken, TokenFileError};
+#[cfg(feature = "tui")]
+pub use tui::TuiOptions;
 pub use url::{LoopbackUrl, ParseUrlError};
 pub use vault::{VaultOptions, DEFAULT_VAULT_NAME};
 pub use workspace::{ReleaseWorkspaceOptions, WipeWorkspaceOptions, WIPE_REQUEST_TIMEOUT};
