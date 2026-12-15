@@ -2437,6 +2437,9 @@ mod tests {
 
     #[test]
     fn origin_wide_and_unknown_fields_are_not_relayed() {
+        for name in ["Stratum-Busy", "Stratum-Hold"] {
+            assert!(!is_pod_relayed_field(name), "{name} dropped");
+        }
         for name in ORIGIN_WIDE {
             assert!(!is_pod_relayed_field(name), "{name} dropped");
             assert!(

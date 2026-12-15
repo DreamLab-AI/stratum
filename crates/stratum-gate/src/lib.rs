@@ -51,7 +51,7 @@
 //!    budget, by its `Content-Length` (413); a `PUT` to an owner the
 //!    directory marks `over_quota` (507 `insufficient_storage`, decided on
 //!    the head alone, bytes that came with it discarded); the length is
-//!    reserved from the body budget (503 with `Retry-After: 1` if it does
+//!    reserved from the body budget (503 with `Stratum-Busy: gate` and `Retry-After: 1` if it does
 //!    not fit now); the whole body is read (408 if it stalls or misses the
 //!    whole-body deadline). Then, by the clock read again and under one
 //!    lock: the lease is tested once more (503, as in decision 3); the
@@ -59,7 +59,7 @@
 //!    held now (`suspended` or unknown at either end is 403 `suspended`,
 //!    anything decisions 6 and 8 would now refuse is refused as they
 //!    would); a `PUT` to an owner now over quota is 507; and for a write,
-//!    writes paused (503 with `Retry-After`), pod volume low (507),
+//!    writes paused (503 with `Stratum-Busy: gate` and `Retry-After`), pod volume low (507),
 //!    otherwise a write permit is taken. A refusal here returns what was
 //!    taken before it, so a request refused with 408, 503 or 507 spends
 //!    nothing and can be sent again unchanged, and a slow upload never

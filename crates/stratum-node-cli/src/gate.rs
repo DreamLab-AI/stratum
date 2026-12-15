@@ -333,8 +333,8 @@ const DATE_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// the next wait would take the total past [`START_HOLD_BUDGET`].
 ///
 /// The gate answers so for the first seconds after it starts (it cannot yet
-/// tell a fresh event from one it spent before it restarted), and when
-/// writes are paused. Records the wait in `waited` and `retries`.
+/// tell a fresh event from one it spent before it restarted). Only the busy
+/// retry path handles a pause. Records the wait in `waited` and `retries`.
 fn hold_delay(
     request: &Request<'_>,
     head: &Head,
@@ -429,7 +429,8 @@ impl GateClient {
     /// request again, at most [`BUSY_RETRIES`] times, when the gate refuses
     /// it with 503 and a `Retry-After`: such a refusal has not spent the
     /// event, but every retry is signed afresh all the same. Each wait is
-    /// noted through `output`.
+    /// noted through `output`. For pod writes the gate must also mark
+    /// the response as a start hold or a busy refusal.
     pub(crate) fn with_busy_retries(mut self, output: Output) -> Self {
         self.busy = Some(BusyRetries {
             attempts: BUSY_RETRIES,

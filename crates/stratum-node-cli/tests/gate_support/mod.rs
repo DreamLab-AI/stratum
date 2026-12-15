@@ -133,7 +133,7 @@ pub struct GateState {
     /// The probe reads back other bytes.
     pub corrupt_probe: bool,
     /// Refuse this many more signed pod requests with 503 `gate_unavailable`
-    /// and `Retry-After: 0`, as a paused gate does.
+    /// and `Retry-After: 0`. Use `busy_field` to mark a gate refusal.
     pub busy_next: u32,
     /// A field the 503s of `busy_next` also carry (`Stratum-Hold: start`, as
     /// a gate that has just started sends).
