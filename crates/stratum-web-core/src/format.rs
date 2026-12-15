@@ -178,7 +178,6 @@ mod tests {
             missed,
             paused,
             rev: 1,
-            not_before: None,
         };
         for (calendar, text) in [
             (

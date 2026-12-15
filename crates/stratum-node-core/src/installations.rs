@@ -1172,11 +1172,6 @@ pub struct ScheduleView {
     pub paused: bool,
     /// How many times it has been set, paused or resumed, from 1.
     pub rev: u64,
-    /// Present only while the schedule is held (issue #46): its durable
-    /// floor lies ahead of the node's clock, and no occurrence before this
-    /// time runs, so a next-run time shown to a person starts here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_before: Option<UnixTime>,
 }
 
 impl ScheduleView {
@@ -1188,7 +1183,6 @@ impl ScheduleView {
             missed,
             paused: false,
             rev: 1,
-            not_before: None,
         }
     }
 

@@ -341,7 +341,6 @@ pub(crate) fn schedule_view(installation: &store::Installation) -> Option<Schedu
         missed: installation.missed(),
         paused: installation.schedule_paused(),
         rev: installation.schedule_rev(),
-        not_before: installation.schedule_held_until(),
     })
 }
 

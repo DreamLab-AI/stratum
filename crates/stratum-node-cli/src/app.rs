@@ -527,12 +527,7 @@ impl Session {
                 .as_ref()
                 .filter(|schedule| !schedule.paused)
                 .and_then(|schedule| schedule.calendar().ok())
-                .map(|calendar| {
-                    next_runs(
-                        &calendar,
-                        held_base(now, view.schedule.as_ref().and_then(|s| s.not_before)),
-                    )
-                })
+                .map(|calendar| next_runs(&calendar, now))
                 .unwrap_or_default();
             self.output().json(&json!({
                 "installation": installation,
@@ -928,7 +923,7 @@ impl Tenant<'_> {
             .calendar()
             .ok()
             .filter(|_| !now_is.paused)
-            .map(|calendar| next_runs(&calendar, held_base(now, now_is.not_before)))
+            .map(|calendar| next_runs(&calendar, now))
             .unwrap_or_default();
         output.json(&json!({
             "operation_id": operation.as_str(),
@@ -2165,12 +2160,6 @@ fn check_schedule_answer(command: &ScheduleCommand, now_is: &ScheduleView) -> Re
 }
 
 /// The next three runs of `calendar` after `now`.
-/// The time the next runs are counted from: now, or the schedule's floor
-/// when that lies ahead (a held schedule runs nothing before it).
-fn held_base(now: UnixTime, floor: Option<UnixTime>) -> UnixTime {
-    floor.map_or(now, |floor| now.max(floor))
-}
-
 fn next_runs(calendar: &CalendarSchedule, now: UnixTime) -> Vec<UnixTime> {
     let mut runs = Vec::with_capacity(3);
     let mut after = now;

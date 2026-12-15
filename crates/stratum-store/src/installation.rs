@@ -515,10 +515,11 @@ impl Installation {
         self.floor
     }
 
-    /// Returns the time a recorded hold ends: set when the schedule was
-    /// held because the floor lay ahead of the clock (`schedule.cursor_held`),
-    /// cleared as soon as the schedule moves again. A time not yet reached
-    /// means nothing runs until then.
+    /// Returns the time the hold last recorded for this schedule ends
+    /// (`schedule.cursor_held`): the cursor less the clock-step tolerance.
+    /// It is cleared when the schedule moves, is reset, is changed, or the
+    /// scheduler next finds nothing to run after the hold has ended, so it
+    /// is stale only between those events.
     pub fn schedule_held_until(&self) -> Option<UnixTime> {
         self.held
     }
@@ -1883,14 +1884,26 @@ impl Store {
             ScheduleChange::Pause => (old_text, found.tz.as_str(), found.missed, true),
             ScheduleChange::Resume => (old_text, found.tz.as_str(), found.missed, false),
         };
+        // The floor only rises, except that a floor already more than the
+        // tolerance ahead of the clock (a change made while the clock was
+        // stepped forward) is replaced by the time of this explicit act.
+        let now = bound.now();
+        let replaced_floor = found.floor.filter(|floor| {
+            floor.as_secs()
+                > now
+                    .as_secs()
+                    .saturating_add(schedule::CLOCK_STEP_SLACK_SECS)
+        });
+        let new_floor = match found.floor {
+            Some(floor) if replaced_floor.is_none() => floor.max(now),
+            _ => now,
+        };
         let changed = tx.execute(
             "UPDATE installation SET schedule_cron = ?2, schedule_missed = ?3, \
              schedule_paused = ?4, schedule_rev = schedule_rev + 1, \
              schedule_cursor = CASE WHEN state = 'active' THEN ?5 ELSE NULL END, \
              schedule_hold_noted = NULL, \
-             schedule_floor = CASE WHEN state = 'active' THEN \
-                 CASE WHEN schedule_floor IS NULL THEN ?5 ELSE max(schedule_floor, ?5) END \
-                 ELSE NULL END, \
+             schedule_floor = CASE WHEN state = 'active' THEN ?9 ELSE NULL END, \
              schedule_changes_from = ?6, schedule_changes = ?7, schedule_tz = ?8 \
              WHERE id = ?1 AND state IN ('pending_consent', 'active') \
                AND schedule_cron IS NOT NULL",
@@ -1902,7 +1915,8 @@ impl Store {
                 time_to_sql(bound.now())?,
                 time_to_sql(window_from)?,
                 to_sql_int(window_changes)?,
-                tz
+                tz,
+                time_to_sql(new_floor)?
             ],
         )?;
         if changed != 1 {
@@ -1919,6 +1933,9 @@ impl Store {
         detail.insert("missed".to_owned(), missed.as_str().to_owned());
         detail.insert("paused".to_owned(), paused.to_string());
         detail.insert("rev".to_owned(), updated.schedule_rev.to_string());
+        if let Some(floor) = replaced_floor.filter(|_| found.state == InstallationState::Active) {
+            detail.insert("replaced_floor".to_owned(), floor.as_secs().to_string());
+        }
         audit::append(
             &tx,
             bound.now(),

@@ -29,6 +29,10 @@ fn mark(k: u64) -> UnixTime {
     at(100 + 300 * k)
 }
 
+fn before(time: UnixTime, secs: u64) -> UnixTime {
+    UnixTime::from_secs(time.as_secs() - secs)
+}
+
 fn period(time: UnixTime) -> u64 {
     CalendarSchedule::period_of(time)
 }
@@ -2568,7 +2572,9 @@ fn issue_46_backward_clock_step_never_reopens_paused_or_pre_consent_occurrences(
     let stepped_back = after(mark(1), 30);
     assert_eq!(
         consider(&mut world, INST, 20, stepped_back),
-        CalendarPass::Held { until: resume_at },
+        CalendarPass::Held {
+            until: before(resume_at, CLOCK_STEP_SLACK_SECS)
+        },
         "clock step below floor holds the schedule and does not reset the cursor"
     );
     assert_eq!(
@@ -2925,6 +2931,7 @@ fn sj27_the_schedule_records_cannot_be_written_through_append_audit() {
         action::INSTALLATION_SCHEDULE_CHANGED,
         action::SCHEDULE_MISSED,
         action::SCHEDULE_CURSOR_RESET,
+        action::SCHEDULE_CURSOR_HELD,
     ] {
         assert_eq!(
             world.store.append_audit(
@@ -3499,14 +3506,19 @@ fn issue_46_a_floor_raised_during_a_forward_step_holds_the_schedule_and_is_recor
     // The clock is corrected to mark(1): held, once, and recorded.
     assert_eq!(
         consider(&mut world, INST, 30, mark(1)),
-        CalendarPass::Held { until: held },
+        CalendarPass::Held {
+            until: before(held, CLOCK_STEP_SLACK_SECS)
+        },
         "not a silent idle"
     );
     let holds = records(&world.store, action::SCHEDULE_CURSOR_HELD);
     assert_eq!(holds.len(), 1, "one record");
     assert_eq!(holds[0].actor(), Actor::System);
-    assert_eq!(holds[0].detail()["until"], held.as_secs().to_string());
+    let ends = before(held, CLOCK_STEP_SLACK_SECS);
+    assert_eq!(holds[0].detail()["until"], ends.as_secs().to_string());
     assert_eq!(holds[0].detail()["floor"], held.as_secs().to_string());
+    assert_eq!(holds[0].detail()["cursor"], held.as_secs().to_string());
+    assert_eq!(installation(&world, INST).schedule_held_until(), Some(ends));
     assert_eq!(holds[0].detail()["now"], mark(1).as_secs().to_string());
 
     // Every later pass in the hold is idle, writes nothing more and makes
@@ -3524,9 +3536,158 @@ fn issue_46_a_floor_raised_during_a_forward_step_holds_the_schedule_and_is_recor
     assert_eq!(installation(&world, INST).schedule_floor(), Some(held));
     assert_eq!(installation(&world, INST).schedule_cursor(), Some(held));
 
+    // The hold ends with nothing to run: its note is cleared, no record.
+    let ended = after(ends, 10);
+    assert_eq!(consider(&mut world, INST, 35, ended), CalendarPass::Idle);
+    assert_eq!(installation(&world, INST).schedule_held_until(), None);
+    assert_eq!(records(&world.store, action::SCHEDULE_CURSOR_HELD).len(), 1);
+
     // Real time reaches the floor: the first occurrence after it fires.
     let job = made(consider(&mut world, INST, 34, mark(11)));
     assert_eq!(job.scheduled_for(), Some(mark(11)));
     assert_eq!(jobs(&world, INST).len(), 1);
+    world.store.verify_audit().expect("audit chain valid");
+}
+
+/// An owner change at `now` on the test installation.
+fn change_at(world: &mut World, key: &str, change: &ScheduleChange, now: UnixTime) {
+    let m = world.mutation(did(OWNER), key, key, now);
+    world
+        .store
+        .change_installation_schedule(&m, &hex_id(INST), change, &ScheduleBounds::NONE, ok)
+        .expect("change");
+}
+
+/// Issue #46, S1: any schedule change by the owner ends a hold on the next
+/// tick, and replaces a floor more than the tolerance ahead of the clock
+/// with the time of the change, recording the old one. A change made with a
+/// sane floor adds no `replaced_floor`.
+#[test]
+fn issue_46_a_schedule_change_ends_a_hold_and_replaces_a_far_floor() {
+    for (round, changes) in [
+        vec![ScheduleChange::Resume],
+        vec![ScheduleChange::Pause, ScheduleChange::Resume],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut world = world_with(MissedPolicy::RunLatest);
+        // The clock is stepped far forward; the owner pauses and resumes there.
+        let held = after(mark(10), 60);
+        change_at(&mut world, "pause-a", &ScheduleChange::Pause, held);
+        change_at(&mut world, "resume-a", &ScheduleChange::Resume, held);
+        let changed = records(&world.store, action::INSTALLATION_SCHEDULE_CHANGED);
+        assert!(
+            changed
+                .iter()
+                .all(|record| !record.detail().contains_key("replaced_floor")),
+            "a floor not ahead of the clock is not replaced"
+        );
+        // The clock is corrected: held.
+        assert_eq!(
+            consider(&mut world, INST, 40, mark(1)),
+            CalendarPass::Held {
+                until: before(held, CLOCK_STEP_SLACK_SECS)
+            },
+            "round {round}"
+        );
+        // Nothing but a change ends it: a pass at mark(2) is still idle.
+        assert_eq!(consider(&mut world, INST, 41, mark(2)), CalendarPass::Idle);
+
+        // The owner changes the schedule at real time.
+        let changed_at = mark(2);
+        for (index, change) in changes.iter().enumerate() {
+            change_at(
+                &mut world,
+                &format!("end-{round}-{index}"),
+                change,
+                changed_at,
+            );
+        }
+        let found = installation(&world, INST);
+        assert_eq!(
+            found.schedule_floor(),
+            Some(changed_at),
+            "far floor replaced"
+        );
+        assert_eq!(found.schedule_cursor(), Some(changed_at));
+        assert_eq!(found.schedule_held_until(), None, "the note is cleared");
+        let changed = records(&world.store, action::INSTALLATION_SCHEDULE_CHANGED);
+        let replaced: Vec<_> = changed
+            .iter()
+            .filter(|record| record.detail().contains_key("replaced_floor"))
+            .collect();
+        assert_eq!(replaced.len(), 1, "once, by the first change at real time");
+        assert_eq!(
+            replaced[0].detail()["replaced_floor"],
+            held.as_secs().to_string()
+        );
+
+        // The next tick runs the schedule from now: no second hold record.
+        let job = made(consider(&mut world, INST, 42, mark(3)));
+        assert_eq!(job.scheduled_for(), Some(mark(3)));
+        assert_eq!(records(&world.store, action::SCHEDULE_CURSOR_HELD).len(), 1);
+        assert_eq!(
+            records(&world.store, action::SCHEDULE_CURSOR_RESET).len(),
+            0
+        );
+        world.store.verify_audit().expect("audit chain valid");
+    }
+}
+
+/// Issue #46, S2: a reset to a floor that is itself more than the tolerance
+/// ahead of the clock is followed by one hold record, and by no second
+/// record in that episode.
+#[test]
+fn issue_46_a_reset_to_a_far_floor_is_followed_by_one_hold_record() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    let owner = did(OWNER);
+    change_at(
+        &mut world,
+        "pause-b",
+        &ScheduleChange::Pause,
+        after(mark(0), 60),
+    );
+    let resume_at = after(mark(3), 10);
+    change_at(&mut world, "resume-b", &ScheduleChange::Resume, resume_at);
+    // The clock jumps forward and a job runs; then it is set back.
+    let jumped = mark(10);
+    let job = made(consider(&mut world, INST, 50, jumped));
+    run_to_success(&mut world, owner, job.id(), 60, jumped);
+    let stepped_back = after(mark(1), 30);
+    assert_eq!(
+        consider(&mut world, INST, 51, stepped_back),
+        CalendarPass::Reset {
+            from: jumped,
+            to: resume_at,
+        },
+        "the reset goes to the floor, which is more than 300 s ahead"
+    );
+    assert_eq!(
+        records(&world.store, action::SCHEDULE_CURSOR_RESET).len(),
+        1
+    );
+    assert_eq!(records(&world.store, action::SCHEDULE_CURSOR_HELD).len(), 0);
+    // Then one hold record, and nothing more in the episode.
+    assert_eq!(
+        consider(&mut world, INST, 52, stepped_back),
+        CalendarPass::Held {
+            until: before(resume_at, CLOCK_STEP_SLACK_SECS)
+        }
+    );
+    assert_eq!(
+        consider(&mut world, INST, 53, stepped_back),
+        CalendarPass::Idle
+    );
+    assert_eq!(
+        consider(&mut world, INST, 54, after(stepped_back, 60)),
+        CalendarPass::Idle
+    );
+    assert_eq!(
+        records(&world.store, action::SCHEDULE_CURSOR_RESET).len(),
+        1
+    );
+    assert_eq!(records(&world.store, action::SCHEDULE_CURSOR_HELD).len(), 1);
+    assert_eq!(jobs(&world, INST).len(), 1, "only the job made at the jump");
     world.store.verify_audit().expect("audit chain valid");
 }
