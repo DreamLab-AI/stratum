@@ -27,7 +27,7 @@ It depends only on the published `stratum-node-core` and
 ## Install
 
 ```sh
-cargo install stratum-node-cli --version 0.1.0-alpha.27 --locked
+cargo install stratum-node-cli --version 0.1.0-alpha.28 --locked
 ```
 
 Every release so far is a pre-release, which Cargo installs only when the
@@ -288,9 +288,9 @@ Requests run on a worker thread, so a node that does not answer never stops
 - **Splash (`--no-splash`).** A start-up splash of about 700 ms plays inside
   the terminal guard, after the node DID is pinned and `/readyz` read, and then
   clears into the tabs. Any key skips it and `q`, Esc or Ctrl-C quit; an error
-  or a DID mismatch ends it at once. It is skipped when standard output is not a
-  terminal, with `--no-splash`, when `STRATUM_NO_SPLASH` or `NO_COLOR` is set and
-  not empty, when `TERM=dumb`, and on a terminal smaller than 64 by 18. Colour
+  or a DID mismatch ends it at once. The TUI refuses `TERM=dumb` and requires
+  interactive input and output. It skips the splash with `--no-splash`,
+  a non-empty `STRATUM_NO_SPLASH` or `NO_COLOR`, or a terminal smaller than 64 by 18. Colour
   is 24-bit when `COLORTERM` is `truecolor` or `24bit`, else 256 colours when
   `TERM` names them, else the 16 basic colours; `NO_COLOR` gives bold and
   reverse only.
