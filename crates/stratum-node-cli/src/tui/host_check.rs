@@ -67,7 +67,7 @@ impl HostCheck {
             )));
         }
         let Some(account) = settled.node_account else {
-            return Err(ssh::old_host(destination));
+            return Err(ssh::old_host_tui(destination));
         };
         ssh::check_account(&account)?;
         let check = Self {

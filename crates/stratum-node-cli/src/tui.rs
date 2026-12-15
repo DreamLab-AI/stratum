@@ -474,6 +474,16 @@ fn subsystem_lines(raw: &serde_json::Value) -> Vec<String> {
     vec![signer, pod]
 }
 
+/// Whether the host-side check has refused on a reconnect (#157).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostState {
+    /// No refusal: requests are sent as usual.
+    Unrefused,
+    /// The last host check refused: nothing signed is sent until a
+    /// reconnect's check passes.
+    Refused,
+}
+
 /// Complete render state of the TUI, decoupled from I/O so `TestBackend` tests
 /// can inspect every screen directly (TU4, TU20-TU24).
 #[derive(Debug, Clone)]
@@ -483,6 +493,9 @@ pub(crate) struct TuiState {
     pub(crate) show_help: bool,
     pub(crate) color_mode: ColorMode,
     pub(crate) disconnected: bool,
+    /// The host check refused on a reconnect (#157): nothing signed is sent
+    /// until a later reconnect's check passes.
+    pub(crate) host: HostState,
     pub(crate) target_label: String,
     pub(crate) pin_state: PinState,
     pub(crate) pin_source: Option<PinSource>,
@@ -513,6 +526,7 @@ impl TuiState {
             show_help: false,
             color_mode,
             disconnected: false,
+            host: HostState::Unrefused,
             target_label: safe_text(target_label, 80),
             pin_state: PinState::Unpinned,
             pin_source: None,
@@ -618,6 +632,18 @@ impl TuiState {
             }
             Outcome::Failed(err) => {
                 self.fail(&err);
+                false
+            }
+            Outcome::HostRefused(err) => {
+                self.host = HostState::Refused;
+                self.disconnected = true;
+                self.last_error = Some(safe_text(
+                    &format!(
+                        "REFUSED by the host check, nothing signed is sent: {err}. Press c to \
+                         check again, or q to quit"
+                    ),
+                    MAX_LINE_CHARS,
+                ));
                 false
             }
         }
@@ -931,7 +957,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         tab_spans.push(Span::styled(screen.label(), style));
         tab_spans.push(Span::raw(" "));
     }
-    let conn_word = if state.disconnected {
+    let conn_word = if state.host == HostState::Refused {
+        Span::styled("REFUSED", style_accent(state.color_mode, Color::Red))
+    } else if state.disconnected {
         Span::styled("DISCONNECTED", style_accent(state.color_mode, Color::Red))
     } else {
         Span::styled(
@@ -1221,6 +1249,12 @@ impl Runner {
 
     /// Asks for the active screen to be refreshed now.
     fn refresh(&mut self) {
+        // After a refused host check nothing signed is sent, whatever asks
+        // (`r`, the automatic refresh, a queued refresh), until a reconnect's
+        // check passes.
+        if self.state.host == HostState::Refused {
+            return;
+        }
         if self.in_flight {
             self.queue(Queued::Refresh);
             return;
@@ -1321,6 +1355,13 @@ impl Runner {
         let (screen, outcome) = match msg {
             Msg::Done { screen, outcome } => (screen, outcome),
             Msg::Reconnected { link, outcome } => {
+                if matches!(outcome, Outcome::HostRefused(_)) {
+                    // The forward that was open goes to the port the host
+                    // just rejected: drop it, so nothing can sign through it.
+                    self.tunnel = None;
+                } else if link.is_some() {
+                    self.state.host = HostState::Unrefused;
+                }
                 if let Some(link) = link {
                     let (tunnel, session) = *link;
                     self.tunnel = Some(tunnel);
@@ -1484,11 +1525,27 @@ impl Session {
             stdin_tty: io::stdin().is_terminal(),
             stdout_tty: io::stdout().is_terminal(),
         })?;
-        check_exchange_option(options)?;
         let log = open_debug_log(options)?;
-        let base = observed_session(self, log.as_ref());
         let sink = StderrSink::terminal();
-        let mut link = open_link(&base, options, &sink)?;
+        let (link, initial, source) = self.before_the_screen(options, log.as_ref(), &sink)?;
+        if let Some(log) = &log {
+            log.line(&format!("connected to {}", initial.ready.node_did));
+        }
+        run_interface(link, &initial, source, log, &sink)
+    }
+
+    /// Everything `tui` does before the screen opens, in order: the option
+    /// check, the forward, the unsigned `/readyz`, the DID pin (TU11) and the
+    /// host check (#157). Nothing signed is sent in it.
+    fn before_the_screen(
+        &self,
+        options: &TuiOptions,
+        log: Option<&Arc<DebugLog>>,
+        sink: &StderrSink,
+    ) -> Result<(Link, StatusView, PinSource), CliError> {
+        check_exchange_option(options)?;
+        let base = observed_session(self, log);
+        let mut link = open_link(&base, options, sink)?;
         // TU11: read /readyz and pin the DID before any signed request, and
         // before the terminal leaves its ordinary mode.
         let initial = link.session.status_view()?;
@@ -1498,11 +1555,8 @@ impl Session {
             &link.key,
             initial.ready.node_did,
         )?;
-        host_check_on_connect(&mut link, options, &sink, initial.ready.node_did)?;
-        if let Some(log) = &log {
-            log.line(&format!("connected to {}", initial.ready.node_did));
-        }
-        run_interface(link, &initial, source, log, &sink)
+        host_check_on_connect(&mut link, options, sink, initial.ready.node_did)?;
+        Ok((link, initial, source))
     }
 }
 

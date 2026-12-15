@@ -98,6 +98,10 @@ pub(super) enum Outcome {
         observed: DidNostr,
     },
     Failed(CliError),
+    /// The host-side check refused (or could not be made) on a reconnect. No
+    /// signed request was sent, and none may follow until a later reconnect's
+    /// check passes.
+    HostRefused(CliError),
 }
 
 /// A finished job, for the interface to apply.
@@ -277,9 +281,7 @@ fn reconnect(base: &Session, spec: &ReconnectSpec, pinned: DidNostr) -> Msg {
             drop(tunnel);
             return Msg::Reconnected {
                 link: None,
-                outcome: Outcome::Failed(CliError::Refused(format!(
-                    "reconnect refused by the host check: {err}"
-                ))),
+                outcome: Outcome::HostRefused(err),
             };
         }
     }

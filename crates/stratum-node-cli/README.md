@@ -262,8 +262,11 @@ Requests run on a worker thread, so a node that does not answer never stops
   7460), before the screen opens and again on every reconnect with `c`. It
   confirms that only the node account answers the admin port and that the node
   there is the pinned one. Any outcome but exit status 0 with the exact reply is
-  a refusal: at the start the TUI does not open, and on a reconnect no forward
-  is kept, nothing signed is sent and the screen shows the reason. From the
+  a refusal: at the start the TUI does not open. On a reconnect the forward that
+  was open is dropped, the header shows `REFUSED` with the reason, and nothing
+  signed is sent (the automatic refresh and `r` do nothing) until a later `c`
+  whose check passes. A reconnect that fails before the check, because ssh
+  could not connect, keeps the old forward, unless a check has refused. From the
   screen the check runs with `BatchMode=yes` and what ssh writes goes to the
   status line, never over the screen. A host whose `stratum-deploy` has no
   `check-node` gets the same message `connect` gives. The check is made at

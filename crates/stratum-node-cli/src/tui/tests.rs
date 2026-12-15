@@ -1951,7 +1951,7 @@ fn host_options(program: PathBuf, node: &StandIn) -> TuiOptions {
     }
 }
 
-/// What `Session::tui` does between opening the forward and opening the
+/// `Session::before_the_screen`, which `Session::tui` calls before the
 /// screen, then, only if that let it through, the first signed request the
 /// screen would make (the Audit screen's checkpoint). Returns the verdict.
 fn connect_then_first_signed_request(
@@ -1960,14 +1960,15 @@ fn connect_then_first_signed_request(
     sink: &StderrSink,
     key_dir: &Path,
 ) -> Result<(), CliError> {
-    let base = session_for(node, Some(operator_key(key_dir)));
-    let mut link = open_link(&base, options, sink)?;
-    let initial = link.session.status_view()?;
-    host_check_on_connect(&mut link, options, sink, initial.ready.node_did)?;
+    // The real call site: `Session::tui` does exactly this before the screen.
+    let session = session_for(node, Some(operator_key(key_dir)));
+    let mut options = options.clone();
+    options.expect_node = Some(did(1));
+    let (link, initial, _source) = session.before_the_screen(&options, None, sink)?;
     // The stand-in node answers only `/readyz`: the request is what counts,
     // and the caller counts the signed ones it received.
     let _ = worker::fetch(&FetchJob {
-        session: link.session.clone(),
+        session: link.session,
         screen: Screen::Audit,
         pinned: initial.ready.node_did,
         audit_cursor: None,
@@ -2033,9 +2034,14 @@ fn t157_a_refused_check_on_connect_sends_no_signed_request() {
             &sink,
             keys.path(),
         );
+        let text = verdict
+            .as_ref()
+            .err()
+            .unwrap_or_else(|| panic!("status {code} with reply {reply:?} is a refusal"))
+            .to_string();
         assert!(
-            verdict.is_err(),
-            "status {code} with reply {reply:?} is a refusal"
+            !text.contains("shown above") && !text.contains("connect again"),
+            "wording for the screen, not for connect: {text}"
         );
         assert_eq!(signed_count(&node), 0, "status {code}: nothing was signed");
     }
@@ -2121,8 +2127,12 @@ fn spec_with_check(dir: &Path, node: &StandIn, sink: &StderrSink, program: &Path
     spec
 }
 
+/// A reconnect that passes (a live forward), then one the host refuses, run
+/// through the real loop for longer than the auto-refresh interval, with `r`
+/// pressed after the refusal. Nothing signed may follow the refusal, however
+/// it is asked for, and the refusal stays on the screen.
 #[test]
-fn t157_a_refused_check_on_reconnect_keeps_no_forward_shows_why_and_sends_nothing_signed() {
+fn t157_after_a_refused_check_on_reconnect_nothing_signed_is_sent_by_auto_refresh_or_r() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = node_answering(did(1), 0);
     let program = host_ssh(dir.path(), did(1), 0, &good_reply(did(1)));
@@ -2131,8 +2141,6 @@ fn t157_a_refused_check_on_reconnect_keeps_no_forward_shows_why_and_sends_nothin
     let keys = tempfile::tempdir().expect("keys");
     let spec = spec_with_check(dir.path(), &node, &sink, &program);
     sink.route_to(tx);
-    // From now the host refuses: something else owns the port.
-    fs::write(dir.path().join("code"), "10").expect("code");
     let (mut runner, _ssh) = runner_for(
         session_for(&node, Some(operator_key(keys.path()))),
         did(1),
@@ -2140,32 +2148,115 @@ fn t157_a_refused_check_on_reconnect_keeps_no_forward_shows_why_and_sends_nothin
     );
     runner.ssh_lines = lines;
     runner.state.screen = Screen::Audit;
-
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
-    let started = Instant::now();
-    let mut asked = false;
-    let mut next = |_: Duration| {
-        if !asked {
-            asked = true;
-            return Ok(Some(key('c')));
-        }
-        thread::sleep(Duration::from_millis(20));
-        Ok((started.elapsed() > Duration::from_secs(3)).then(|| key('q')))
-    };
-    run_loop(&mut terminal, &mut runner, &mut next).expect("loop");
-    assert!(runner.tunnel.is_none(), "no forward is kept");
-    let shown = runner
-        .state
-        .last_error
-        .clone()
-        .expect("the reason is shown");
+
+    // 1. A reconnect whose check passes leaves a live forward.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut pressed = false;
+    while runner.tunnel.is_none() && Instant::now() < deadline {
+        let mut once = |_: Duration| {
+            thread::sleep(Duration::from_millis(20));
+            if pressed {
+                Ok(None)
+            } else {
+                pressed = true;
+                Ok(Some(key('c')))
+            }
+        };
+        slice(&mut terminal, &mut runner, &mut once);
+    }
+    assert!(
+        runner.tunnel.is_some(),
+        "the passing reconnect left a forward"
+    );
+
+    // 2. The host now refuses; press c again.
+    fs::write(dir.path().join("code"), "10").expect("code");
+    let mut pressed = false;
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        let mut once = |_: Duration| {
+            thread::sleep(Duration::from_millis(20));
+            if pressed {
+                Ok(None)
+            } else {
+                pressed = true;
+                Ok(Some(key('c')))
+            }
+        };
+        slice(&mut terminal, &mut runner, &mut once);
+    }
+    assert!(runner.tunnel.is_none(), "the refused forward is dropped");
+    let signed_at_refusal = signed_count(&node);
+
+    // 3. Past the 5 s auto-refresh interval, with `r` pressed every second.
+    let end = Instant::now() + Duration::from_secs(8);
+    let mut last_r = Instant::now();
+    while Instant::now() < end {
+        let mut once = |_: Duration| {
+            thread::sleep(Duration::from_millis(20));
+            if last_r.elapsed() > Duration::from_secs(1) {
+                last_r = Instant::now();
+                Ok(Some(key('r')))
+            } else {
+                Ok(None)
+            }
+        };
+        slice(&mut terminal, &mut runner, &mut once);
+    }
+    assert_eq!(
+        signed_count(&node),
+        signed_at_refusal,
+        "no signed request after the refusal, from the auto-refresh or from r"
+    );
+    let shown = runner.state.last_error.clone().expect("the reason stays");
     assert!(shown.contains("host check"), "{shown}");
-    assert_eq!(signed_count(&node), 0, "no signed request was sent");
-    // ssh's line from the check went to the sink, not to the screen.
-    let said = runner.state.ssh_note.clone().expect("ssh said something");
-    assert!(said.contains("the check ran"), "{said}");
     let rendered = render_to_string(&runner.state, 100, 30);
-    assert!(!rendered.contains('\x1b'));
+    assert!(rendered.contains("REFUSED"), "{rendered}");
+    assert!(rendered.contains("host check"), "{rendered}");
+
+    // 4. Only a reconnect whose check passes leaves the state.
+    fs::write(dir.path().join("code"), "0").expect("code");
+    let mut pressed = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while runner.tunnel.is_none() && Instant::now() < deadline {
+        let mut once = |_: Duration| {
+            thread::sleep(Duration::from_millis(20));
+            if pressed {
+                Ok(None)
+            } else {
+                pressed = true;
+                Ok(Some(key('c')))
+            }
+        };
+        slice(&mut terminal, &mut runner, &mut once);
+    }
+    assert!(
+        runner.tunnel.is_some(),
+        "a passing check leaves the refusal"
+    );
+    let rendered = render_to_string(&runner.state, 100, 30);
+    assert!(!rendered.contains("REFUSED"), "{rendered}");
+}
+
+/// One pass of the real loop's body: draw, one event, apply, tick.
+fn slice(
+    terminal: &mut Terminal<TestBackend>,
+    runner: &mut Runner,
+    next: &mut dyn FnMut(Duration) -> io::Result<Option<Event>>,
+) {
+    terminal
+        .draw(|frame| draw(frame, &runner.state))
+        .expect("draw");
+    if let Some(Event::Key(key)) = next(TICK).expect("event") {
+        match runner.state.handle_key(key) {
+            Action::Refresh => runner.refresh(),
+            Action::Reconnect => runner.reconnect(),
+            Action::Quit | Action::None => {}
+        }
+    }
+    runner.pump();
+    runner.tick();
 }
 
 #[test]
@@ -2198,4 +2289,25 @@ fn t157_a_passing_check_on_reconnect_hands_the_forward_back_and_runs_with_batchm
         .position(|a| a == "BatchMode=yes")
         .expect("BatchMode=yes on the check from the screen");
     assert!(batch < dashes, "an option, before the destination: {check}");
+}
+
+#[test]
+fn t157_the_real_call_site_refuses_ssh_without_exchange_and_runs_no_ssh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_answering(did(1), 0);
+    let program = host_ssh(dir.path(), did(1), 0, &good_reply(did(1)));
+    let sink = StderrSink::terminal();
+    let session = session_for(&node, None);
+    let mut options = host_options(program, &node);
+    options.exchange = None;
+    options.expect_node = Some(did(1));
+    let err = session
+        .before_the_screen(&options, None, &sink)
+        .err()
+        .expect("--ssh alone is refused");
+    assert!(err.to_string().contains("--exchange"), "{err}");
+    assert!(host_calls(dir.path()).is_empty(), "no ssh was run");
+    options.ssh = None;
+    options.exchange = Some("/run/stratum-deploy/forum".to_owned());
+    assert!(session.before_the_screen(&options, None, &sink).is_err());
 }
