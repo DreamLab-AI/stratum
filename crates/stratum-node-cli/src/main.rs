@@ -2746,9 +2746,9 @@ struct TuiArgs {
     #[arg(long, value_name = "FILE")]
     debug_log: Option<PathBuf>,
 
-    /// Skip the start-up splash. It is also skipped when standard output is not
-    /// a terminal, when `STRATUM_NO_SPLASH` or `NO_COLOR` is set and not empty,
-    /// when `TERM=dumb`, and on a terminal smaller than 64 by 18.
+    /// Skip the start-up splash. It is also skipped on terminals smaller than
+    /// 64 by 18 or when `STRATUM_NO_SPLASH` or `NO_COLOR` is non-empty.
+    /// The TUI requires interactive input and output and refuses `TERM=dumb`.
     #[arg(long)]
     no_splash: bool,
 }

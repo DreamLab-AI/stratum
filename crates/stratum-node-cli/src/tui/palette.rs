@@ -12,12 +12,7 @@ use ratatui::style::{Color, Style};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rgb(pub(crate) u8, pub(crate) u8, pub(crate) u8);
 
-/// The `DreamLab` brand purple (the secondary motif of the splash).
-///
-/// PLACEHOLDER: this is `#7C3AED`, not a value read from the brand's site.
-/// The site could not be reached when the splash was written, so the value is
-/// to be confirmed against the brand. It is the only place the purple is
-/// written; change it here.
+/// Purple used for the lower-case dreamlab wordmark in alpha.28.
 pub(crate) const DREAMLAB_PURPLE: Rgb = Rgb(0x7C, 0x3A, 0xED);
 
 /// Top stratum of the word: hot magenta.
