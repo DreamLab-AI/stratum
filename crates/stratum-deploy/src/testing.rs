@@ -40,9 +40,75 @@ pub struct World {
     pub engine: Option<String>,
     /// The Compose plugin version, or `None` when `docker compose` does not answer.
     pub compose: Option<String>,
-    /// The node account runs a rootless Docker daemon (made by hand: the flow
-    /// has no stage for it yet). Without one, `node build` cannot reach a daemon.
+    /// The node account has a rootless Docker daemon, made by hand or by
+    /// `node-daemon prepare` (see `node_daemon_recorded`). Without one,
+    /// `node build` and `node-daemon load-image` cannot reach a daemon, and
+    /// `node-daemon prepare` makes one.
     pub node_daemon: bool,
+    /// `node-daemon prepare` made the daemon, so the script's own record says so.
+    pub node_daemon_recorded: bool,
+    /// The daemon that is there fails one of the script's hard checks (its
+    /// cgroup driver is not systemd, say). `node-daemon prepare` then refuses
+    /// it and changes nothing. (Live-restore on, an older version than the
+    /// engine, controllers not delegated, no lingering and files elsewhere
+    /// are warnings on a daemon someone else made and never fail it.)
+    pub node_daemon_unhealthy: bool,
+    /// Lingering is on for the node account. `node-daemon prepare` turns it on.
+    pub node_linger: bool,
+    /// The node account's user manager has no cgroup the script can read
+    /// (cgroup v2 is not mounted, or the manager is not running):
+    /// `node-daemon prepare` stops at that check, after lingering is on and
+    /// before any file is installed. A controller that is merely not delegated
+    /// is not a failure and has no switch here.
+    pub node_cgroups_unusable: bool,
+    /// `systemctl --user show-environment` fails for the node account (its
+    /// systemd user manager cannot be reached). Upstream's tool would then print
+    /// how to start the daemon by hand and exit 0 with nothing installed, so
+    /// `node-daemon prepare` stops before it runs the tool.
+    pub node_user_manager_unreachable: bool,
+    /// Docker's setup tool fails when `node-daemon prepare` runs it, after the
+    /// files are installed and after it has written the user unit (where
+    /// upstream's tool fails when the service will not start). The unit is
+    /// left behind, so the daemon is `node_unit_left`.
+    pub node_setup_tool_fails: bool,
+    /// A user unit file exists for the node account and the daemon is neither
+    /// enabled nor running. With `node_daemon_recorded` it is this command's
+    /// own unfinished install, which `prepare` finishes; without, it is
+    /// someone else's, which `prepare` refuses.
+    pub node_unit_left: bool,
+    /// The five files are in the node account's bin (installed by an earlier,
+    /// failed run).
+    pub node_files_installed: bool,
+    /// The daemon is there and its user unit was disabled and stopped on
+    /// purpose (`systemctl --user disable --now`) after `prepare` finished it.
+    /// The script never resumes or starts a finished install, so the check
+    /// fails the `daemon` item and `prepare` refuses.
+    pub node_daemon_disabled: bool,
+    /// `docker load` fails part-way: images from the archive are already in the
+    /// daemon when it does, and the script says so and cannot unload them.
+    pub load_fails_midway: bool,
+    /// The archive's images carry a tag that already names another image, so a
+    /// load that adds no image still moves a tag.
+    pub load_moves_tags: bool,
+    /// The archive carries a tag that is none of the profile's images.
+    pub load_adds_tag_outside_profile: bool,
+    /// The script recorded the install as finished (`nd-done`): from then on
+    /// nothing resumes it, so a daemon someone disables stays disabled. Set by
+    /// a `prepare` that finishes, and by one that finds its own recorded install
+    /// complete.
+    pub node_daemon_done: bool,
+    /// Archives (by SHA-256) whose load, run with tags to expect, stopped before
+    /// its tag check (`nd-loading` left behind): a rerun is refused.
+    pub load_unfinished: Vec<String>,
+    /// Archives (by SHA-256) the script recorded as refused (`nd-refused`)
+    /// because a load added a tag outside the profile; set by the fake.
+    pub load_refused: Vec<String>,
+    /// The archives `node-daemon load-image` has loaded, by SHA-256.
+    pub loaded_archives: Vec<String>,
+    /// A path whose content changes to this SHA-256 just before the script
+    /// opens it: the file was replaced after the flow's own check by path and
+    /// before the load.
+    pub archive_changes_before_load: BTreeMap<PathBuf, String>,
     /// The node account's Compose does not read the overlay's `!override`
     /// tags (a release before 2.24.4, were it to get this far): it still
     /// leaves the proxy out, because `profiles` is a plain key, and still
@@ -194,6 +260,23 @@ impl FakeHost {
             engine: Some("29.9.2".into()),
             compose: Some("2.40.1".into()),
             node_daemon: true,
+            node_daemon_recorded: false,
+            node_daemon_unhealthy: false,
+            node_linger: true,
+            node_cgroups_unusable: false,
+            node_user_manager_unreachable: false,
+            node_setup_tool_fails: false,
+            node_unit_left: false,
+            node_files_installed: false,
+            node_daemon_disabled: false,
+            load_fails_midway: false,
+            load_moves_tags: false,
+            load_adds_tag_outside_profile: false,
+            load_refused: Vec::new(),
+            node_daemon_done: false,
+            load_unfinished: Vec::new(),
+            loaded_archives: Vec::new(),
+            archive_changes_before_load: BTreeMap::new(),
             compose_ignores_overlay: false,
             overlay_leaks: Vec::new(),
             extra_node_images: Vec::new(),
@@ -254,12 +337,17 @@ impl FakeHost {
     pub fn summary(&self) -> String {
         let w = self.0.borrow();
         format!(
-            "accounts={:?} prepared={} files={:?} node_images={} tenant_images={}",
+            "accounts={:?} prepared={} files={:?} node_images={} tenant_images={} node_daemon={}/{} linger={} unit_left={} loaded={:?}",
             w.accounts.keys().collect::<Vec<_>>(),
             w.prepared,
             w.files.keys().collect::<Vec<_>>(),
             w.node_images_built,
-            w.tenant_images_built
+            w.tenant_images_built,
+            w.node_daemon,
+            w.node_daemon_recorded,
+            w.node_linger,
+            w.node_unit_left,
+            w.loaded_archives
         )
     }
 }
@@ -402,6 +490,27 @@ impl Executor for FakeHost {
             },
             ("stratum-instance", ["check"]) => Outcome::ok("ok\n"),
             ("stratum-instance", [_, "host", "check", ..]) => host_check(&w),
+            // `stratum-instance` passes `node-daemon <sub>` through to the script, whose
+            // `die` (exit 2) names an account that is not there before anything else.
+            ("stratum-instance", [_, "host", "node-daemon", ..])
+                if !w.accounts.contains_key("stratum-node") =>
+            {
+                Outcome {
+                    code: 2,
+                    stdout: String::new(),
+                    stderr: "stratum-host.sh: node daemon user stratum-node does not exist\n"
+                        .into(),
+                }
+            }
+            ("stratum-instance", [_, "host", "node-daemon", "check", rest @ ..]) => {
+                node_daemon_check(&w, rest)
+            }
+            ("stratum-instance", [_, "host", "node-daemon", "prepare", rest @ ..]) => {
+                node_daemon_prepare(&mut w, rest)
+            }
+            ("stratum-instance", [_, "host", "node-daemon", "load-image", rest @ ..]) => {
+                node_daemon_load_image(&mut w, rest)
+            }
             ("stratum-instance", [_, "host", "prepare", rest @ ..]) => {
                 let mode = if rest.contains(&"--dry-run") {
                     Prepare::DryRun
@@ -747,6 +856,357 @@ fn prepare(w: &mut World, mode: Prepare) -> Outcome {
     text.push_str(
         "item 6 bridge directories: would create the missing bridge directories and ACLs\n",
     );
+    Outcome::ok(&text)
+}
+
+/// The value after `flag` in an argument list.
+fn arg_after<'a>(args: &[&'a str], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| *a == flag)
+        .and_then(|i| args.get(i + 1))
+        .copied()
+}
+
+/// The inputs the script is given are verified against the world's files: the
+/// script's `verify_inputs` hashes its staged copies and refuses a digest that
+/// differs. Returns the script's own words when one does.
+fn node_daemon_input_problem(w: &World, args: &[&str]) -> Option<String> {
+    for (flag, digest_flag) in [
+        ("--rootless-extras", "--rootless-extras-sha256"),
+        ("--slirp4netns", "--slirp4netns-sha256"),
+    ] {
+        let (Some(path), Some(sha)) = (arg_after(args, flag), arg_after(args, digest_flag)) else {
+            continue;
+        };
+        if w.files.get(Path::new(path)).map(|f| f.0.as_str()) != Some(sha) {
+            return Some(format!("SHA-256 of {path} does not match"));
+        }
+    }
+    None
+}
+
+/// The four items of `stratum-host.sh node-daemon check`, and the lines the
+/// script's `nd_pass`, `nd_warn` and `nd_fail` print (`PASS  node-daemon
+/// <item>: ...`).
+///
+/// Stands for: `do_nd_check`. Known from: reading that function, and from
+/// `deploy/host/tests/stratum-node-daemon-test.sh`, which runs the real script
+/// against stubs (cases `check_*`). Not observed on a host. The test
+/// `tests/node_daemon.rs` keeps the tokens in step with the script's source.
+///
+/// A daemon someone else made (`adopted`) is judged only on whether it works:
+/// no lingering, files kept elsewhere and the like are `WARN` lines and the
+/// item still passes, because nothing may change that daemon. One this
+/// command made, or would make, fails on each of them.
+fn node_daemon_items(w: &World, input_problem: Option<&str>) -> (String, bool) {
+    let mut text = String::from(
+        "PASS  node-daemon account: uid 901, home /home/stratum-node (checked, never changed)\n",
+    );
+    let mut fails = 0_u32;
+    let adopted = w.node_daemon && !w.node_daemon_recorded;
+    let pass = |text: &mut String, item: &str, why: &str| {
+        let _ = writeln!(text, "PASS  node-daemon {item}: {why}");
+    };
+    let mut fail = |text: &mut String, item: &str, why: &str| {
+        let _ = writeln!(text, "FAIL  node-daemon {item}: {why}");
+        fails += 1;
+    };
+    if let Some(p) = input_problem {
+        fail(&mut text, "inputs", p);
+    }
+    let daemon = w.node_daemon;
+    // Lingering: fine, or (an adopted daemon) a warning and a pass, or a failure.
+    // A daemon this command recorded and whose lingering was turned off fails here
+    // (the script's `nd_soft` fails it when the daemon is not adopted).
+    let linger_ok = w.node_linger;
+    let linger_bad = "lingering is off for stratum-node: the daemon stops with the account's last session and does not start at boot";
+    if linger_ok {
+        pass(&mut text, "linger", "lingering on, user@901.service active");
+    } else if adopted {
+        let _ = writeln!(text, "WARN  node-daemon linger: {linger_bad}");
+        pass(
+            &mut text,
+            "linger",
+            "reported only: the daemon is not one this command made",
+        );
+    } else {
+        fail(&mut text, "linger", linger_bad);
+    }
+    if w.node_cgroups_unusable {
+        fail(
+            &mut text,
+            "cgroups",
+            "cannot read the node user's cgroup.controllers (is its manager running?)",
+        );
+    } else {
+        pass(
+            &mut text,
+            "cgroups",
+            "cgroup v2 unified; delegated: cpuset cpu io memory pids",
+        );
+    }
+    if daemon || w.node_files_installed {
+        pass(
+            &mut text,
+            "files",
+            "the five files are present and match the given archive and slirp4netns",
+        );
+    } else {
+        fail(
+            &mut text,
+            "files",
+            "/home/stratum-node/bin lacks: rootlesskit",
+        );
+    }
+    if daemon && w.node_daemon_disabled {
+        fail(
+            &mut text,
+            "daemon",
+            "the user unit docker.service is not enabled (disabled), so it does not start at boot",
+        );
+    } else if daemon && !w.node_daemon_unhealthy {
+        pass(
+            &mut text,
+            "daemon",
+            "user unit enabled; docker info: version 29.9.2, cgroup v2",
+        );
+    } else if daemon {
+        fail(
+            &mut text,
+            "daemon",
+            "cgroup driver is cgroupfs, not systemd",
+        );
+    } else {
+        fail(
+            &mut text,
+            "daemon",
+            "the user unit docker.service is not enabled (not found)",
+        );
+    }
+    (text, fails == 0)
+}
+
+fn node_daemon_check(w: &World, args: &[&str]) -> Outcome {
+    let problem = node_daemon_input_problem(w, args);
+    let (mut text, ok) = node_daemon_items(w, problem.as_deref());
+    text.push_str(if ok {
+        "node-daemon check: ready (not recorded by node-daemon prepare: made by hand or by something else).\n"
+    } else {
+        "node-daemon check: not ready (1 failing).\n"
+    });
+    Outcome {
+        code: i32::from(!ok),
+        stdout: text,
+        stderr: String::new(),
+    }
+}
+
+/// `stratum-host.sh node-daemon prepare [--dry-run]`.
+///
+/// Stands for: `do_nd_prepare`. A daemon that is there is never changed: it is
+/// reported "already present, nothing changed" when it passes the checks and
+/// refused (exit 1) when it does not, which is binding condition 2 of the
+/// slice and what the `prepare_*` cases of the shell test run for real. The
+/// one exception is this command's own unfinished install (a unit file left
+/// by a failed setup tool, recorded as ours, neither enabled nor running): the
+/// script runs the tool again, which skips the unit it wrote and starts the
+/// service (upstream's `install_systemd`, read, not run). Lingering is
+/// enabled first and stays on when a later step fails (the script records it
+/// before it runs the command and does not undo it); the user manager's
+/// cgroup is read after lingering and before any file is installed; the files
+/// are installed before the setup tool runs, and the tool, which writes the
+/// user unit before it starts the service, leaves the unit when the start
+/// fails. Not observed on a host.
+fn node_daemon_prepare(w: &mut World, args: &[&str]) -> Outcome {
+    let dry = args.contains(&"--dry-run");
+    let resumable =
+        w.node_unit_left && w.node_daemon_recorded && !w.node_daemon && !w.node_daemon_done;
+    let mut text = String::new();
+    if resumable {
+        text.push_str("node-daemon: stratum-node has an unfinished install made by this command (the user unit docker.service exists), not enabled and not running; Docker's setup tool is run again to finish it (it keeps the unit file and starts the service).\n");
+    } else if w.node_daemon || w.node_unit_left {
+        let (items, ok) = node_daemon_items(w, node_daemon_input_problem(w, args).as_deref());
+        text = format!("node-daemon: a rootless Docker daemon already exists for stratum-node (the user unit docker.service exists).\n{items}");
+        if ok {
+            if w.node_daemon_recorded {
+                w.node_daemon_done = true;
+            }
+            text.push_str("node-daemon: already present, nothing changed.\n");
+            return Outcome::ok(&text);
+        }
+        text.push_str("node-daemon: REFUSED. The daemon above does not pass the checks, and this command never reinstalls, reconfigures or restarts a daemon that is enabled or running, or one it did not make. Fix it by hand, or remove it by hand, then run again.\nstratum-host.sh node-daemon prepare: stopped; nothing was changed.\n");
+        return Outcome {
+            code: 1,
+            stdout: text,
+            stderr: String::new(),
+        };
+    }
+    let stop = |item: &str, why: &str| {
+        Outcome {
+        code: 1,
+        stdout: format!("FAIL  node-daemon {item}: {why}\nstratum-host.sh node-daemon prepare: stopped; nothing after it was done.\n"),
+        stderr: String::new(),
+    }
+    };
+    if arg_after(args, "--rootless-extras").is_none() || arg_after(args, "--slirp4netns").is_none()
+    {
+        return stop("inputs", "stratum-node has no rootless daemon, and one cannot be installed without --rootless-extras and --slirp4netns, each with its SHA-256");
+    }
+    if let Some(p) = node_daemon_input_problem(w, args) {
+        return stop("inputs", &p);
+    }
+    text.push_str(
+        "node-daemon: stratum-node has no rootless daemon; installing, checksums verified.\n",
+    );
+    if dry {
+        if !w.node_linger {
+            text.push_str("      would run: loginctl enable-linger stratum-node\n");
+        }
+        text.push_str("      would run as stratum-node: install 0755 /home/stratum-node/bin/rootlesskit\n      would run as stratum-node: /home/stratum-node/bin/dockerd-rootless-setuptool.sh install\nnode-daemon prepare (dry run): the lines marked 'would' would be done.\n");
+        return Outcome::ok(&text);
+    }
+    w.node_linger = true;
+    if w.node_cgroups_unusable {
+        return stop(
+            "cgroups",
+            "cannot read the node user's cgroup.controllers (is its manager running?)",
+        );
+    }
+    w.node_files_installed = true;
+    // The record is written before the setup tool runs.
+    w.node_daemon_recorded = true;
+    if w.node_user_manager_unreachable {
+        return stop("daemon", "the node user's systemd user manager cannot be reached (systemctl --user show-environment fails), and Docker's setup tool would then install nothing; nothing was installed");
+    }
+    if w.node_setup_tool_fails {
+        w.node_unit_left = true;
+        return stop("daemon", "the setup tool failed");
+    }
+    w.node_unit_left = false;
+    w.node_daemon = true;
+    w.node_daemon_done = true;
+    text.push_str(
+        "node-daemon prepare: done; what was created is recorded in stratum-node-daemon.state.\n",
+    );
+    Outcome::ok(&text)
+}
+
+/// `stratum-host.sh node-daemon load-image [--dry-run] --image-sha256 SHA
+/// [--expect-image REPO:TAG]... FILE`.
+///
+/// Stands for: `do_nd_load_image`. In the script's order: the daemon's socket
+/// must be there, then a directory root cannot trust or a file that is not
+/// there or whose digest differs (read when the script copies it, so
+/// `archive_changes_before_load` models a file replaced after the flow's own
+/// check) is refused before anything reaches the daemon (exit 1, "nothing was
+/// loaded", and the real digest is not printed). The script loads a root-private
+/// copy, so a file that changes after the copy changes nothing: there is no
+/// second digest to fail on. `docker load` that fails part-way leaves images
+/// behind (`load_fails_midway`); a tag that moves is reported and is not "nothing
+/// changed" (`load_moves_tags`); a tag outside the `--expect-image` list fails
+/// the run after the load (`load_adds_tag_outside_profile`); a repeat adds
+/// nothing and says "already present". Known from reading the function and
+/// from the shell test's `load_image_*` cases, which run the real script. Not
+/// observed on a host.
+fn node_daemon_load_image(w: &mut World, args: &[&str]) -> Outcome {
+    let dry = args.contains(&"--dry-run");
+    let (Some(sha), Some(path)) = (arg_after(args, "--image-sha256"), args.last().copied()) else {
+        return Outcome {
+            code: 2,
+            stdout: String::new(),
+            stderr: "stratum-host.sh: node-daemon load-image needs --image-sha256\n".into(),
+        };
+    };
+    let stop = |item: &str, why: &str| {
+        Outcome {
+        code: 1,
+        stdout: format!("FAIL  node-daemon {item}: {why}\nstratum-host.sh node-daemon load-image: stopped; nothing after it was done.\n"),
+        stderr: String::new(),
+    }
+    };
+    // The script looks at the socket first.
+    if !w.node_daemon {
+        return stop("daemon", "the node daemon's socket /run/user/901/docker.sock is missing or a link; nothing was loaded");
+    }
+    let dir = Path::new(path).parent().unwrap_or_else(|| Path::new("/"));
+    let mut chain: Vec<&Path> = dir.ancestors().collect();
+    chain.reverse();
+    if let Some((p, why)) = chain
+        .into_iter()
+        .find_map(|p| w.untrusted.get(p).map(|why| (p, why)))
+    {
+        return stop(
+            "archive",
+            &format!(
+                "{} {why}; root will not open an archive anyone else could replace",
+                p.display()
+            ),
+        );
+    }
+    if let Some(sha_now) = w.archive_changes_before_load.remove(Path::new(path)) {
+        if let Some(f) = w.files.get_mut(Path::new(path)) {
+            f.0 = sha_now;
+        }
+    }
+    let Some(now) = w.files.get(Path::new(path)).map(|f| f.0.clone()) else {
+        return stop(
+            "archive",
+            &format!("{path} is not a regular file, or is a link"),
+        );
+    };
+    if now != sha {
+        return stop(
+            "archive",
+            &format!("nothing was loaded: SHA-256 of {path} does not match the one given"),
+        );
+    }
+    if w.load_unfinished.iter().any(|a| a == sha) {
+        return stop("archive", "an earlier load of this archive did not finish its tag check (record nd-loading in stratum-node-daemon.state), so a tag outside the profile's images may already be in the node daemon. List the images as the node account, remove any that you do not expect, delete that line from the record file, and run again. Nothing was loaded");
+    }
+    if w.load_refused.iter().any(|a| a == sha) {
+        return stop("archive", "this archive was loaded before and added tags outside the profile's images (record nd-refused in stratum-node-daemon.state); those images are still in the node daemon. Remove them as the node account, delete that line from the record file, and run again. Nothing was loaded");
+    }
+    if dry {
+        return Outcome::ok(&format!("node-daemon load-image (dry run): {path} matches the digest given and would be loaded.\n"));
+    }
+    if w.load_fails_midway {
+        if args.contains(&"--expect-image") {
+            w.load_unfinished.push(sha.to_owned());
+        }
+        w.loaded_archives.push(sha.to_owned());
+        return Outcome {
+            code: 1,
+            stdout: format!("FAIL  node-daemon daemon: docker load of {path} failed; images may already be loaded and tags moved before it failed (new images: sha256:{}; tags added: none; tags moved: none); this command cannot unload them\nstratum-host.sh node-daemon load-image: stopped; nothing after it was done.\n", &sha[..16]),
+            stderr: String::new(),
+        };
+    }
+    let repeat = w.loaded_archives.iter().any(|a| a == sha);
+    if repeat && !w.load_moves_tags {
+        return Outcome::ok(&format!("node-daemon load-image: already present: {path} added no image and moved no tag; nothing changed.\n"));
+    }
+    if !repeat {
+        w.loaded_archives.push(sha.to_owned());
+    }
+    let mut text = format!("node-daemon load-image: created: loaded {path}; new images: sha256:{}; tags added: stratum-node:1; recorded in stratum-node-daemon.state.\n", &sha[..16]);
+    if w.load_moves_tags {
+        text.push_str(
+            "node-daemon load-image: tag MOVED stratum-node:1 from sha256:0000 to sha256:1111\n",
+        );
+    }
+    let expected: Vec<&str> = args
+        .windows(2)
+        .filter(|p| p[0] == "--expect-image")
+        .map(|p| p[1])
+        .collect();
+    if w.load_adds_tag_outside_profile && !expected.is_empty() {
+        w.load_refused.push(sha.to_owned());
+        text.push_str("FAIL  node-daemon images: tags outside the profile's images were added or moved: busybox:latest; the images are loaded and this command cannot unload them, so remove them by hand if you do not trust the archive\nstratum-host.sh node-daemon load-image: stopped; nothing after it was done.\n");
+        return Outcome {
+            code: 1,
+            stdout: text,
+            stderr: String::new(),
+        };
+    }
     Outcome::ok(&text)
 }
 

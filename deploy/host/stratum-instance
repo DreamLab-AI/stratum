@@ -7,6 +7,7 @@
 #   stratum-instance <instance> node   <docker compose arguments>
 #   stratum-instance <instance> tenant <docker compose arguments>
 #   stratum-instance <instance> host   <check|prepare|add-slots|remove-slots|member-dirs|host-addresses|undo> [options]
+#   stratum-instance <instance> host   node-daemon <check|prepare|load-image> [options] [FILE]
 #   stratum-instance <instance> egress <install|check> [--dry-run]
 #
 # Instance files are <instance-dir>/<instance>.env (default
@@ -87,6 +88,7 @@ Usage:
   $PROG <instance> node   <docker compose arguments>
   $PROG <instance> tenant <docker compose arguments>
   $PROG <instance> host   <check|prepare|add-slots|remove-slots|member-dirs|host-addresses|undo> [stratum-host.sh options]
+  $PROG <instance> host   node-daemon <check|prepare|load-image> [options] [FILE]
   $PROG <instance> egress <install|check> [--dry-run]
 
 check    Read every <instance>.env in $INSTANCE_DIR (\$STRATUM_INSTANCE_DIR)
@@ -111,6 +113,9 @@ host     As root: STRATUM_RELEASE_DIR/deploy/host/stratum-host.sh with the insta
          keys. Pass the host-wide inputs (--rootless-extras, --slirp4netns,
          their SHA-256, --image, --dry-run, --host, ...) as options or in the
          environment as for stratum-host.sh.
+         `host node-daemon` runs stratum-host.sh's node-daemon command, which gives the
+         node account (not the tenant) a rootless Docker daemon; it is passed only
+         --node-user, --state-dir and, when set, --node-socket.
 
 egress   As root: install copies the release's stratum-egress-proxy@.service to
          $UNIT_DIR (\$STRATUM_UNIT_DIR) and enables stratum-egress-proxy@<instance>,
@@ -886,8 +891,8 @@ do_host() { # CMD ARGS...
     [[ -n $cmd ]] || die "host needs a stratum-host.sh command: check, prepare, add-slots, remove-slots, member-dirs, host-addresses or undo"
     shift
     case $cmd in
-        check|prepare|add-slots|remove-slots|member-dirs|host-addresses|undo) ;;
-        *) die "unknown host command '$cmd' (check, prepare, add-slots, remove-slots, member-dirs, host-addresses, undo)" ;;
+        check|prepare|add-slots|remove-slots|member-dirs|host-addresses|undo|node-daemon) ;;
+        *) die "unknown host command '$cmd' (check, prepare, add-slots, remove-slots, member-dirs, host-addresses, undo, node-daemon)" ;;
     esac
     local undo_host=0
     for a in "$@"; do
@@ -910,6 +915,21 @@ do_host() { # CMD ARGS...
     fi
     script=$(get "$SEL" STRATUM_RELEASE_DIR)/deploy/host/stratum-host.sh
     [[ -f $script && -x $script ]] || die "$script is missing or not executable"
+    if [[ $cmd == node-daemon ]]; then
+        # The node account's own daemon: only the node user, the state directory and the
+        # node's socket are the instance's to give. The sub-command (check, prepare or
+        # load-image) and its FILE stay with the caller's arguments.
+        local -a nd_opts=(--node-user "$(get "$SEL" STRATUM_NODE_USER)" --state-dir "$(get "$SEL" STRATUM_STATE_DIR)")
+        v=$(get "$SEL" STRATUM_NODE_DOCKER_SOCKET); [[ -z $v ]] || nd_opts+=(--node-socket "$v")
+        local -a unset_nd=(-u STRATUM_ROOTFUL_SOCKET)
+        for v in "${HOST_OWNED_ENV[@]}"; do unset_nd+=(-u "$v"); done
+        # The rootful socket is the host's, and only root's own check of the node user's
+        # access to it uses the path: the caller does not point that check at another file.
+        for a in "$@"; do
+            [[ ${a%%=*} != --rootful-socket ]] || die "host node-daemon: --rootful-socket is not accepted here; the host's rootful Docker socket is /var/run/docker.sock"
+        done
+        exec env "${unset_nd[@]}" "$script" node-daemon "${nd_opts[@]}" "$@"
+    fi
     local -a opts=(--tenant-user "$(get "$SEL" STRATUM_TENANT_USER)" --node-user "$(get "$SEL" STRATUM_NODE_USER)"
         --bridge-parent "$(get "$SEL" STRATUM_BRIDGE_PARENT)" --project "$(host_project "$SEL")"
         --state-dir "$(get "$SEL" STRATUM_STATE_DIR)")

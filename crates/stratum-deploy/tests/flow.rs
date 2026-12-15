@@ -259,7 +259,7 @@ fn gd26_the_real_executor_never_starts_a_firewall_tool_even_with_one_on_its_path
     stub(
         &release,
         "stratum-instance",
-        &format!("case \"$*\" in\n *\"host prepare\"*\"--dry-run\"*) exit 0;;\n *\"host prepare\"*) : > {m}; exit 0;;\n *\"host check\"*) if [ -f {m} ]; then echo 'PASS  item 0 a: b'; echo 'PASS  item 1 a: b'; echo 'PASS  item 2 a: b'; echo 'PASS  item 3 a: b'; echo 'PASS  item 4 a: b'; echo 'PASS  item 5 a: b'; echo 'PASS  item 6 a: b'; echo 'FAIL  item 7 a: b'; exit 1; fi; echo 'FAIL  item 2 a: b'; exit 1;;\n*\"node config --images\"*) printf 'stratum-node:1\\nstratum-signer:1\\nstratum-gate:1\\nstratum-pod-proxy:1\\nstratum-pod:1\\n'; exit 0;;\n *\"tenant config --images\"*) echo 'stratum-runner:1'; exit 0;;\nesac\nexit 0", m = mark.display()),
+        &format!("case \"$*\" in\n *\"host node-daemon prepare\"*\"--dry-run\"*) exit 0;;\n *\"host node-daemon prepare\"*) : > {nd}; exit 0;;\n *\"host node-daemon check\"*) if [ -f {nd} ]; then for i in linger cgroups files daemon; do echo \"PASS  node-daemon $i: ok\"; done; exit 0; fi; echo 'FAIL  node-daemon linger: lingering is off'; exit 1;;\n *\"host prepare\"*\"--dry-run\"*) exit 0;;\n *\"host prepare\"*) : > {m}; exit 0;;\n *\"host check\"*) if [ -f {m} ]; then echo 'PASS  item 0 a: b'; echo 'PASS  item 1 a: b'; echo 'PASS  item 2 a: b'; echo 'PASS  item 3 a: b'; echo 'PASS  item 4 a: b'; echo 'PASS  item 5 a: b'; echo 'PASS  item 6 a: b'; echo 'FAIL  item 7 a: b'; exit 1; fi; echo 'FAIL  item 2 a: b'; exit 1;;\n*\"node config --images\"*) printf 'stratum-node:1\\nstratum-signer:1\\nstratum-gate:1\\nstratum-pod-proxy:1\\nstratum-pod:1\\n'; exit 0;;\n *\"tenant config --images\"*) echo 'stratum-runner:1'; exit 0;;\nesac\nexit 0", m = mark.display(), nd = tmp.path().join("node-daemon").display()),
     );
     let h = host(tmp.path());
     let opts = options();
@@ -288,6 +288,7 @@ fn gd26_the_real_executor_never_starts_a_firewall_tool_even_with_one_on_its_path
     }
     assert!(
         log.contains("useradd -U -m -s /usr/sbin/nologin stratum-node")
+            && log.contains("host node-daemon prepare")
             && log.contains("host prepare")
             && log.contains("forum node build")
             && log.contains("forum tenant build"),

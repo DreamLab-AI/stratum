@@ -192,34 +192,24 @@ pub fn run(facts: &dyn Facts, input: &Input<'_>) -> Vec<Finding> {
         _ => None,
     };
     if let Some(machine) = machine {
-        // G2c will bring this back for the pods-only profile: the node
-        // account's own daemon (S3) is installed from the same two inputs.
-        // Nothing in the pods-only profile uses the extras archive or
-        // `slirp4netns` until the node account's own daemon has a stage (S3),
-        // so a pods-only run does not demand them. When they are given, they
-        // are still checked.
-        let wanted =
-            |given: bool, download: bool| input.profile == Profile::Full || given || download;
-        if wanted(input.extras.is_some(), input.extras_download) {
-            artifact_findings(
-                facts,
-                "extras",
-                input.extras,
-                machine,
-                OnMissing::from(input.extras_download),
-                &mut out,
-            );
-        }
-        if wanted(input.slirp.is_some(), input.slirp_download) {
-            artifact_findings(
-                facts,
-                "slirp",
-                input.slirp,
-                machine,
-                OnMissing::from(input.slirp_download),
-                &mut out,
-            );
-        }
+        // Both profiles install the node account's own rootless daemon (stage
+        // S3) from these two inputs, so both profiles need them.
+        artifact_findings(
+            facts,
+            "extras",
+            input.extras,
+            machine,
+            OnMissing::from(input.extras_download),
+            &mut out,
+        );
+        artifact_findings(
+            facts,
+            "slirp",
+            input.slirp,
+            machine,
+            OnMissing::from(input.slirp_download),
+            &mut out,
+        );
     }
     network(facts, input, &mut out);
     profile_files(facts, input, &mut out);
