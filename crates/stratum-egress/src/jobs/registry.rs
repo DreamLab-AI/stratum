@@ -108,6 +108,17 @@ impl Refusal {
     const fn new(status: u16, reason: &'static str) -> Self {
         Self { status, reason }
     }
+
+    /// The reason returned to the job on the HTTP response. Host-address
+    /// refusals are reported as generic `address_class` so a job cannot
+    /// sweep a LAN range to learn which addresses belong to the host (#58);
+    /// the operator's usage/audit record keeps the specific `self.reason`.
+    pub(crate) const fn client_reason(self) -> &'static str {
+        match self.reason.as_bytes() {
+            b"host_address" | b"lan_host_address" => Self::ADDRESS_CLASS.reason,
+            _ => self.reason,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]

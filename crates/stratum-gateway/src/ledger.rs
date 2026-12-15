@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -356,7 +358,16 @@ impl Ledger {
             let at = at.to_owned();
             move |source| LedgerError::Io { path: at, source }
         };
-        if !state_dir.exists() {
+        if state_dir.exists() {
+            let meta = fs::symlink_metadata(state_dir).map_err(io_error(state_dir))?;
+            if meta.is_dir()
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && (meta.mode() & 0o777) != 0o700
+            {
+                fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700))
+                    .map_err(io_error(state_dir))?;
+            }
+        } else {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -1416,5 +1427,18 @@ mod tests {
             matches!(error, LedgerError::Version { found: 9, .. }),
             "{error}"
         );
+    }
+
+    #[test]
+    fn existing_0755_state_directory_is_tightened_to_0700() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let state_dir = parent.path().join("state");
+        fs::create_dir(&state_dir).expect("mkdir");
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        let path = state_dir.join("usage.sqlite");
+        let ledger = Ledger::open(&state_dir, &path, Clock::system()).expect("open");
+        let mode = fs::symlink_metadata(&state_dir).expect("meta").mode() & 0o777;
+        assert_eq!(mode, 0o700, "state dir tightened from 0755 to 0700");
+        ledger.close();
     }
 }
