@@ -157,8 +157,9 @@ impl Session {
     /// 5. the operator is shown the node, the key, the origin, the name, the
     ///    backup recipient, the hash and the changes, and agrees.
     ///
-    /// The host half of a claim that has already happened leaves nothing to
-    /// sign; this function then refuses (see [`Session::connect`]).
+    /// This function does not look at the node: whether it is already claimed is
+    /// [`Session::connect`]'s question, and a challenge file left from a claim
+    /// that has happened is checked and signed like any other.
     ///
     /// # Errors
     ///
@@ -259,7 +260,7 @@ impl Session {
     /// operator read on the host.
     fn agree(&self, options: &ConnectOptions, hash: Sha256Digest) -> Result<(), CliError> {
         let hint = format!(
-            "pass --expect-config-sha256 {hash} only if that is the hash the host flow showed you"
+            "pass --yes --expect-config-sha256 {hash} only if that is the hash the host flow showed you"
         );
         match (options.confirmation, options.expect_config_sha256) {
             (Confirmation::Assumed, None) => Err(CliError::Refused(format!(
@@ -530,19 +531,29 @@ impl Session {
         }))
     }
 
-    /// Waits for the node to report `ready`: after a claim the host restarts
-    /// it when an origin was set, and the backup recipients are set by the
-    /// host flow's last stage.
+    /// Waits for a claimed node to answer as such: `ready`, or `degraded` once
+    /// claimed (the work services the claim does not need, the runner and the
+    /// proxy, may not be running; the backup says what it needs, and the node
+    /// refuses it if it cannot make one). Restarts after the claim (the host
+    /// flow restarts the node when an origin was set) are waited out.
     fn wait_ready(node: &Session, options: &ConnectOptions) -> Result<(), CliError> {
         let started = Instant::now();
         loop {
             let ready = node.client().and_then(|client| readyz(&client));
             match ready {
                 Ok(ready) if ready.status == "ready" => return Ok(()),
+                Ok(ready) if ready.status == "degraded" && is_claimed(&ready) => {
+                    node.output().note(
+                        "the node reports `degraded` (a service other than the claim, such as the \
+                         work plane, is not reachable); continuing, and the backup will say if it \
+                         cannot be made",
+                    )?;
+                    return Ok(());
+                }
                 _ if started.elapsed() >= options.ready_wait => {
                     return Err(CliError::TimedOut(
-                        "the node did not report itself ready within the wait. Look at the host \
-                         flow's screen, then run stratum connect again"
+                        "the node did not answer as a claimed node within the wait. Look at the \
+                         host flow's screen, then run stratum connect again"
                             .to_owned(),
                     ))
                 }
@@ -558,16 +569,7 @@ impl Session {
             .note("making the first backup through the forward...")?;
         match node.backup_in(None, Some(&options.expect_node)) {
             Ok((_, directory)) => {
-                if let ConnectVia::Ssh(destination) = &options.via {
-                    self.output().line(&format!(
-                        "copy it off the host (the directory is the node's own statement; the \
-                         manifest above is what was verified):\n  scp -r -- {} .",
-                        quote(&format!("{destination}:{}", sanitize(&directory)))
-                    ))?;
-                } else {
-                    self.output()
-                        .line("copy it off this machine: it is a directory on the host")?;
-                }
+                self.print_copy_off(options, &directory)?;
                 Ok(())
             }
             Err(err) => {
@@ -579,6 +581,40 @@ impl Session {
                 Err(err)
             }
         }
+    }
+
+    /// The node's backup directory is a path inside the node's own container,
+    /// in a named volume of the node account's daemon: not a path the operator's
+    /// login can read. The documented copy-off is `node cp` as root on the host
+    /// (through `stratum-instance`), then a copy from there.
+    fn print_copy_off(&self, options: &ConnectOptions, directory: &str) -> Result<(), CliError> {
+        const ROOT: &str = "/var/lib/stratum/backups/";
+        let name = directory.strip_prefix(ROOT).unwrap_or("");
+        let plain = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            && name != "."
+            && name != "..";
+        if !plain {
+            self.output().line(&format!(
+                "the node says it wrote the backup to {}; that is not a directory under {ROOT}, so no copy command is printed. Copy it off the volume as the deploy guide describes",
+                sanitize(directory)
+            ))?;
+            return Ok(());
+        }
+        let instance = instance_of(&options.exchange).unwrap_or("<instance>");
+        let ConnectVia::Ssh(destination) = &options.via else {
+            self.output().line(&format!(
+                "copy it off the volume, as root on this host:\n  stratum-instance {instance} node cp node:{ROOT}{name} ./{name}"
+            ))?;
+            return Ok(());
+        };
+        self.output().line(&format!(
+            "the backup is inside the node's volume on the host, so copy it off in two steps. On the host, as root:\n  sudo stratum-instance {instance} node cp node:{ROOT}{name} ./{name}\nthen from your machine:\n  scp -r -- {} .",
+            quote(&format!("{destination}:{name}"))
+        ))?;
+        Ok(())
     }
 
     fn first_invitation(&self, node: &Session, options: &ConnectOptions) -> Result<(), CliError> {
@@ -607,8 +643,8 @@ impl Session {
         if let (ConnectVia::Ssh(destination), Some(port)) = (&options.via, options.gate_port) {
             self.output().line(&format!(
                 "if the node has no public name, the member reaches it through a forward of their \
-                 own, which stays open while they join:\n  ssh -N -L {port}:127.0.0.1:{port} -- {}",
-                quote(destination)
+                 own, with the login they were given on the host, which stays open while they join:\n  ssh -N -L {port}:127.0.0.1:{port} -- <their-login>@{}",
+                destination.rsplit('@').next().unwrap_or(destination)
             ))?;
         }
         Ok(())

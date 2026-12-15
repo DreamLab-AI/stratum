@@ -36,7 +36,8 @@ mod connect_tests {
         let script = format!(
             "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nshift\n\
              printf '%s\\n--\\n' \"$1\" >> \"$(dirname \"$0\")/commands.log\"\n\
-             if [ \"$1\" = \"date -u +%s\" ]; then echo $(( $(date +%s) + ({skew_secs}) )); exit 0; fi\n\
+             case \"$1\" in \"sh -c '\"*) ;; *) echo 'fish: syntax error' >&2; exit 127;; esac\n\
+             if [ \"$1\" = \"sh -c 'date -u +%s'\" ]; then echo $(( $(date +%s) + ({skew_secs}) )); exit 0; fi\n\
              exec sh -c \"$1\"\n"
         );
         std::fs::write(&path, script).unwrap();

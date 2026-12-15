@@ -29,6 +29,13 @@ while [ "$1" != "--" ]; do
 done
 shift
 shift
+if [ -z "$tunnel" ]; then
+  # A login shell that is not POSIX: only `sh -c '<script>'` is understood.
+  case "$1" in
+    "sh -c '"*) ;;
+    *) echo "fish: syntax error" >&2; exit 127 ;;
+  esac
+fi
 if [ -n "$tunnel" ]; then
   exec python3 -I -c '
 import os, socket, sys, threading
@@ -297,8 +304,14 @@ fn gd44c_a_claimed_node_never_gets_a_challenge_and_the_administrator_continues_t
     assert!(run.stdout.contains("manifest: event"), "{}", run.stdout);
     assert!(
         run.stdout.contains(
-            "scp -r -- 'alice@host.example:/var/lib/stratum/backups/backup-1-0a0b0c0d' ."
+            "sudo stratum-instance forum node cp node:/var/lib/stratum/backups/backup-1-0a0b0c0d ./backup-1-0a0b0c0d"
         ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("scp -r -- 'alice@host.example:backup-1-0a0b0c0d' ."),
         "{}",
         run.stdout
     );
@@ -382,7 +395,7 @@ fn gd47_the_first_invitation_is_made_through_the_forward_and_the_join_line_print
     // No public name: the forward the member needs.
     assert!(
         run.stdout
-            .contains("ssh -N -L 7461:127.0.0.1:7461 -- 'alice@host.example'"),
+            .contains("ssh -N -L 7461:127.0.0.1:7461 -- <their-login>@host.example"),
         "{}",
         run.stdout
     );
@@ -763,4 +776,42 @@ fn an_unclaimed_node_that_reports_degraded_is_not_taken_for_a_claimed_one() {
         run.stderr
     );
     assert!(!rig.requests().iter().any(|r| r == "POST /api/v1/backup"));
+}
+
+#[test]
+fn a_claimed_node_that_reports_degraded_still_gets_its_first_backup() {
+    // The runner and the proxy of the work plane may not be running: the node
+    // is claimed, `degraded`, and the claim does not need them.
+    let rig = Rig::new(FakeNode::start_bound());
+    rig.node.with(|st| "degraded".clone_into(&mut st.status));
+    let started = std::time::Instant::now();
+    let run = rig.connect(&["--yes"]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        started.elapsed().as_secs() < 30,
+        "it must not wait out the five minutes"
+    );
+    assert!(run.stderr.contains("degraded"), "{}", run.stderr);
+    assert!(rig.requests().iter().any(|r| r == "POST /api/v1/backup"));
+}
+
+#[test]
+fn gd42_a_login_that_cannot_enter_the_exchange_directory_is_told_so_not_that_the_file_is_missing() {
+    let rig = Rig::new(FakeNode::start());
+    rig.write_challenge(changes());
+    fs::set_permissions(&rig.exchange, fs::Permissions::from_mode(0o000)).expect("chmod");
+    let run = rig.connect(&["--yes"]);
+    fs::set_permissions(&rig.exchange, fs::Permissions::from_mode(0o700)).expect("chmod back");
+    assert_ne!(run.code, 0);
+    assert!(
+        run.stderr.contains("cannot use the exchange directory"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("SUDO_USER"), "{}", run.stderr);
+    assert!(
+        !run.stderr.contains("stratum-deploy --claim"),
+        "{}",
+        run.stderr
+    );
 }

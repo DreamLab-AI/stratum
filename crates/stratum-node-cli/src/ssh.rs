@@ -27,6 +27,8 @@ pub(crate) const COMMAND_LIMIT: Duration = Duration::from_secs(60);
 
 /// The remote exit status for "no such file".
 const ABSENT: i32 = 3;
+/// The remote exit status for "the directory cannot be entered by this login".
+const NO_ACCESS: i32 = 8;
 /// The remote exit status for "present but a link or not a regular file".
 const REFUSED: i32 = 4;
 
@@ -100,6 +102,10 @@ impl SshRemote {
     /// times, no terminal, the destination after `--` so it cannot be taken
     /// for an option.
     fn arguments(&self, script: &str) -> Vec<String> {
+        // The login's own shell may not be POSIX (fish, csh): the one word the
+        // remote shell sees is `sh -c '<script>'`, and a script holds no single
+        // quote and no backslash, so every shell reads it the same way.
+        debug_assert!(!script.contains(['\'', '\\']), "{script}");
         let mut args: Vec<String> = [
             "-T",
             "-o",
@@ -113,7 +119,7 @@ impl SshRemote {
         .map(str::to_owned)
         .into();
         args.push(self.destination.clone());
-        args.push(script.to_owned());
+        args.push(format!("sh -c '{script}'"));
         args
     }
 
@@ -194,8 +200,17 @@ impl SshRemote {
         ))
     }
 
+    fn no_access(&self) -> CliError {
+        CliError::Refused(format!(
+            "this login cannot use the exchange directory {} on {}: it is missing, or owned by \
+             another user. The host flow makes it for the login that ran `sudo stratum-deploy` \
+             (its SUDO_USER), so --ssh must name that login. Nothing was signed",
+            self.dir, self.destination
+        ))
+    }
+
     fn clock(&self) -> Result<u64, CliError> {
-        let (code, bytes) = self.run("date -u +%s", b"", 32)?;
+        let (code, bytes) = self.run("date -u +%s", b"", 1024)?;
         if code == 255 {
             return Err(self.unreachable());
         }
@@ -215,10 +230,14 @@ impl SshRemote {
         // back is bounded again on this side. A link swapped in between the
         // test and the read needs the login's own account or root, which the
         // exchange directory already trusts as far as the host does.
-        let file = format!("{}/{}", self.dir, name);
-        let q = quote(&file);
+        // The directory is tested first, so a login that cannot enter it is told
+        // so rather than that the file is absent. The path is within the alphabet
+        // `check_exchange` allows, so it needs no quoting.
+        let dir = &self.dir;
         let script = format!(
-            "f={q}; if [ ! -e \"$f\" ] && [ ! -L \"$f\" ]; then exit {ABSENT}; fi; \
+            "d={dir}; f={dir}/{name}; \
+             if [ ! -d \"$d\" ] || [ ! -r \"$d\" ] || [ ! -x \"$d\" ]; then exit {NO_ACCESS}; fi; \
+             if [ ! -e \"$f\" ] && [ ! -L \"$f\" ]; then exit {ABSENT}; fi; \
              if [ -L \"$f\" ] || [ ! -f \"$f\" ]; then exit {REFUSED}; fi; head -c {} < \"$f\"",
             max + 1
         );
@@ -226,6 +245,7 @@ impl SshRemote {
         match code {
             255 => Err(self.unreachable()),
             ABSENT => Ok(Read::Absent),
+            NO_ACCESS => Err(self.no_access()),
             REFUSED => Err(CliError::Refused(format!(
                 "{name} in the exchange directory is a link or not a regular file; nothing was read"
             ))),
@@ -240,19 +260,21 @@ impl SshRemote {
     }
 
     fn write_authorization(&self, line: &str) -> Result<(), CliError> {
-        let d = quote(&self.dir);
-        let target = quote(&format!("{}/{}", self.dir, "authorization"));
+        let dir = &self.dir;
         let script = format!(
-            "umask 077; d={d}; t=$(mktemp \"$d/.authorization.XXXXXX\") || exit 5; \
-             trap 'rm -f \"$t\"' EXIT; cat > \"$t\" || exit 6; mv -f \"$t\" {target} || exit 7; \
-             trap - EXIT"
+            "umask 077; d={dir}; \
+             if [ ! -d \"$d\" ] || [ ! -w \"$d\" ] || [ ! -x \"$d\" ]; then exit {NO_ACCESS}; fi; \
+             t=$(mktemp \"$d/.authorization.XXXXXX\") || exit 5; \
+             cat > \"$t\" && mv -f \"$t\" \"$d/authorization\" || {{ rm -f \"$t\"; exit 6; }}"
         );
         let mut data = line.as_bytes().to_vec();
         data.push(b'\n');
-        let (code, _) = self.run(&script, &data, 0)?;
+        // A chatty shell start-up file may print; a little output is ignored.
+        let (code, _) = self.run(&script, &data, 1024)?;
         match code {
             0 => Ok(()),
             255 => Err(self.unreachable()),
+            NO_ACCESS => Err(self.no_access()),
             _ => Err(CliError::Local(format!(
                 "could not write the authorization into the exchange directory (remote status \
                  {code}); the login needs write access to it. Nothing was sent to the node"
@@ -274,6 +296,13 @@ impl LocalRemote {
     }
 
     fn read(&self, name: &str, max: usize) -> Result<Read, CliError> {
+        if !fs::metadata(&self.dir).is_ok_and(|m| m.is_dir()) {
+            return Err(CliError::Refused(format!(
+                "the exchange directory {} cannot be used by this login: it is missing, or owned \
+                 by another user. Nothing was signed",
+                self.dir.display()
+            )));
+        }
         let path = self.dir.join(name);
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = match rustix::fs::open(&path, flags, rustix::fs::Mode::empty()) {
