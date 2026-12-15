@@ -113,3 +113,44 @@ fn the_ci_job_installs_the_tool_versions_the_build_pins() {
         assert!(job.contains(&needed), "the web-dist job has `{needed}`");
     }
 }
+
+/// Issue #70: `crates/stratum-web/src` must not use raw HTML/script injection
+/// sinks (`innerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or
+/// inline `style` / `on*` event-handler attributes) outside comments.
+#[test]
+fn web_sources_contain_no_forbidden_dom_sinks() {
+    let src_dir = repository().join("crates/stratum-web/src");
+    let forbidden = [
+        "set_inner_html",
+        "inner_html",
+        "innerHTML",
+        "insert_adjacent_html",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "set_attribute(\"style\"",
+        "set_attribute(\"on",
+    ];
+    for entry in fs::read_dir(&src_dir).expect("read stratum-web/src") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let content = text(&path);
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let code = raw_line.split("//").next().unwrap_or(raw_line);
+            for sink in forbidden {
+                assert!(
+                    !code.contains(sink),
+                    "{}:{} contains forbidden DOM sink `{sink}`: {raw_line}",
+                    path.display(),
+                    idx + 1
+                );
+            }
+        }
+    }
+}

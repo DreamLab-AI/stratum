@@ -39,6 +39,14 @@ impl RelayEndpoint {
     /// Returns [`RelayError::InvalidUrl`] when the scheme is not `wss://` or
     /// the host/port cannot be parsed.
     pub fn parse(url: &str) -> Result<Self, RelayError> {
+        if url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(RelayError::InvalidUrl(
+                "relay URL must not contain control or whitespace characters",
+            ));
+        }
         let Some(rest) = url.strip_prefix("wss://") else {
             return Err(RelayError::InvalidUrl("relay URL must start with wss://"));
         };
@@ -406,5 +414,18 @@ mod tests {
         .await
         .expect("ends by itself");
         assert!(matches!(ended, Err(RelayError::Timeout)), "{ended:?}");
+    }
+
+    #[test]
+    fn relay_endpoint_refuses_ws_and_crlf() {
+        assert!(RelayEndpoint::parse("ws://relay.example:8443/").is_err());
+        assert!(RelayEndpoint::parse("http://relay.example/").is_err());
+        assert!(RelayEndpoint::parse("wss://relay.example/\r\nX-Injected: 1").is_err());
+        assert!(RelayEndpoint::parse("wss://relay.example/\n").is_err());
+        assert!(RelayEndpoint::parse("wss://relay.example/path with space").is_err());
+        let ok = RelayEndpoint::parse("wss://relay.example:8443/relay").expect("valid");
+        assert_eq!(ok.host, "relay.example");
+        assert_eq!(ok.port, 8443);
+        assert_eq!(ok.path, "/relay");
     }
 }
