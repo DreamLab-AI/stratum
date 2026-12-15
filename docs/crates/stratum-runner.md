@@ -12,6 +12,8 @@ The tenant daemon is a second, rootless Docker daemon run by a Unix user that ow
 
 Before a job's signing window is opened, the runner reads the limits the kernel applied to the started container's cgroup and kills the container if any differs from the request.
 
+A job that exits before the read can lose its cgroup even when it exits successfully. The runner returns `limits_verified: false` if the files are missing. The controller records `limits_not_applied` and can retry the attempt. Docker inspect shows the requested settings and cannot replace the kernel read. See the [rootless Docker probe](../evidence/step-5/harness-and-fast-exit.md#how-long-the-cgroup-stays-readable-129).
+
 ## Command
 
 | Command | Flags | What it does |
