@@ -1188,6 +1188,37 @@ enum Inherits {
     TermIgnored,
 }
 
+/// What is left, for a failure message: the directory's contents and every
+/// process whose command line mentions the run directory.
+fn describe_processes(runtime: &Path) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for dir in run_dirs(runtime) {
+        let names: Vec<_> = fs::read_dir(&dir)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        let _ = write!(text, "{} holds {names:?}; ", dir.display());
+    }
+    let needle = runtime.display().to_string();
+    for entry in fs::read_dir("/proc").expect("test step").flatten() {
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        if cmdline.contains(&needle) {
+            let stat = fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+            let short: String = cmdline.chars().take(120).collect();
+            let _ = write!(
+                text,
+                "[pid {} stat {} cmd {short}] ",
+                entry.file_name().to_string_lossy(),
+                stat.chars().take(60).collect::<String>()
+            );
+        }
+    }
+    text
+}
+
 fn gone_after_signal(signal: rustix::process::Signal, inherits: Inherits) {
     let rig = Rig::new(FakeNode::start());
     fs::write(rig.bin.join("ssh"), HANGING).expect("test step");
@@ -1261,7 +1292,8 @@ fn gone_after_signal(signal: rustix::process::Signal, inherits: Inherits) {
     }
     assert!(
         run_dirs(&runtime).is_empty(),
-        "the socket directory was left behind"
+        "the socket directory was left behind: {}",
+        describe_processes(&runtime)
     );
     assert!(!process_mentions(&needle), "ssh -N was left running");
 }
