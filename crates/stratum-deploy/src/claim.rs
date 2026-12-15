@@ -799,6 +799,30 @@ fn show_change(c: &mut ClaimEnv<'_, '_>, changes: &[Change]) -> Result<(), Deplo
     Ok(())
 }
 
+/// What the operator runs on their own machine, and the hash it will be shown.
+fn print_connect_command(
+    c: &mut ClaimEnv<'_, '_>,
+    file: &ChallengeFile,
+    node_did: DidNostr,
+    dir: &ExchangeDir,
+) -> Result<(), DeployError> {
+    if let Ok(body) = stratum_node_core::ClaimBody::parse(file.claim_body.as_bytes()) {
+        c.env.ui.line(&format!(
+            "  the configuration hash this claim binds: {}",
+            body.config_sha256()
+        ))?;
+    }
+    c.env.ui.line("  on your own machine, run (this flow cannot run it for you). `stratum connect` shows you what it is about to sign and asks; to run it without being asked, add --yes --expect-config-sha256 <the hash above>:")?;
+    c.env.ui.line(&format!(
+        "    stratum connect --ssh {}@<this-host> --expect-node {node_did} --admin-port {} --gate-port {} --exchange {}",
+        c.copts.operator_login,
+        c.env.inst.node_port,
+        c.env.inst.gate_port,
+        dir.path().display()
+    ))?;
+    Ok(())
+}
+
 fn obtain_challenge(
     c: &mut ClaimEnv<'_, '_>,
     dir: &ExchangeDir,
@@ -901,20 +925,7 @@ fn obtain_challenge(
         "  {CHALLENGE_FILE}: created in {}",
         dir.path().display()
     ))?;
-    if let Ok(body) = stratum_node_core::ClaimBody::parse(file.claim_body.as_bytes()) {
-        c.env.ui.line(&format!(
-            "  the configuration hash this claim binds: {}",
-            body.config_sha256()
-        ))?;
-    }
-    c.env.ui.line("  on your own machine, run (this flow cannot run it for you). `stratum connect` shows you what it is about to sign and asks; to run it without being asked, add --yes --expect-config-sha256 <the hash above>:")?;
-    c.env.ui.line(&format!(
-        "    stratum connect --ssh {}@<this-host> --expect-node {node_did} --admin-port {} --gate-port {} --exchange {}",
-        c.copts.operator_login,
-        c.env.inst.node_port,
-        c.env.inst.gate_port,
-        dir.path().display()
-    ))?;
+    print_connect_command(c, &file, node_did, dir)?;
     Ok(file)
 }
 

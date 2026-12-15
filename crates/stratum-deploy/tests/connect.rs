@@ -1,5 +1,5 @@
 //! `stratum connect` against the real host half: the claim exchange of rows
-//! GD42, GD42a, GD43a and GD44 of `docs/expectations/guided-deployment.md`.
+//! `GD42`, `GD42a`, `GD43a` and `GD44` of `docs/expectations/guided-deployment.md`.
 //!
 //! The host is `stratum-deploy`'s claim phase with its fake host seams and a
 //! node that is the real store behind a fake. The operator is the real
@@ -81,6 +81,7 @@ mod connect_tests {
     }
 
     type Outcome = Rc<RefCell<Option<Result<ResultFile, CliError>>>>;
+    type Handle = Rc<RefCell<Option<std::thread::JoinHandle<Result<ResultFile, CliError>>>>>;
 
     /// Runs the host's claim phase. When the host asks for Enter, `act` runs as
     /// the operator's machine. The input ends after one Enter.
@@ -96,8 +97,7 @@ mod connect_tests {
     fn operator_thread(rig: &Rig, options: ConnectOptions) -> impl FnMut() + 'static {
         let session = session_for(rig);
         let dir = rig.exchange_dir();
-        let handle: Rc<RefCell<Option<std::thread::JoinHandle<Result<ResultFile, CliError>>>>> =
-            Rc::default();
+        let handle: Handle = Rc::default();
         let stash = Rc::clone(&handle);
         STASH.with(|s| *s.borrow_mut() = Some(handle));
         move || {
@@ -121,8 +121,7 @@ mod connect_tests {
     }
 
     thread_local! {
-        static STASH: RefCell<Option<Rc<RefCell<Option<std::thread::JoinHandle<Result<ResultFile, CliError>>>>>>> =
-            const { RefCell::new(None) };
+        static STASH: RefCell<Option<Handle>> = const { RefCell::new(None) };
     }
 
     fn finished() -> Result<ResultFile, CliError> {
@@ -476,7 +475,7 @@ mod connect_tests {
         forged.administrator = NostrSecretKey::from_hex(&"0c".repeat(32)).unwrap().public();
         std::fs::write(dir.join("result.json"), forged.to_bytes()).unwrap();
         // A second run of the exchange reads the forged file and refuses it.
-        let (outcome, _) = (Outcome::default(), ());
+        let outcome = Outcome::default();
         let mut options = options_for(&rig, &ssh);
         options.result_wait = Duration::from_secs(5);
         options.expect_config_sha256 = Some(shown_hash(&challenge_in(&rig)));
@@ -500,7 +499,7 @@ mod connect_tests {
         forged.node_did = NostrSecretKey::from_hex(&"0c".repeat(32)).unwrap().public();
         std::fs::write(dir.join("result.json"), forged.to_bytes()).unwrap();
         // A second run of the exchange reads the forged file and refuses it.
-        let (outcome, _) = (Outcome::default(), ());
+        let outcome = Outcome::default();
         let mut options = options_for(&rig, &ssh);
         options.result_wait = Duration::from_secs(5);
         options.expect_config_sha256 = Some(shown_hash(&challenge_in(&rig)));

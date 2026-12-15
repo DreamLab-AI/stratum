@@ -1,5 +1,5 @@
 //! `stratum connect` against the fake node, through a stand-in `ssh`: the
-//! forward half of rows GD44, GD44c, GD45, GD47, GD48 and GD49 of
+//! forward half of rows `GD44`, `GD44c`, `GD45`, `GD47`, `GD48` and `GD49` of
 //! `docs/expectations/guided-deployment.md`, and the claim exchange end to end.
 //!
 //! The stand-in `ssh` is a script on `PATH`. With `-L <socket>:127.0.0.1:<port>`
@@ -72,13 +72,13 @@ impl Rig {
     fn new(node: FakeNode) -> Self {
         let fx = Fixture::new();
         let bin = fx.path("bin");
-        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&bin).expect("test step");
         let ssh = bin.join("ssh");
-        fs::write(&ssh, SSH).unwrap();
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&ssh, SSH).expect("test step");
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("test step");
         let exchange = fx.path("run").join("forum");
-        fs::create_dir_all(&exchange).unwrap();
-        fs::set_permissions(&exchange, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(&exchange).expect("test step");
+        fs::set_permissions(&exchange, fs::Permissions::from_mode(0o700)).expect("test step");
         Self {
             fx,
             node,
@@ -93,7 +93,7 @@ impl Rig {
 
     fn connect_with(&self, key_file: &Path, extra: &[&str]) -> Run {
         let port = self.node.port.to_string();
-        let exchange = self.exchange.to_str().unwrap();
+        let exchange = self.exchange.to_str().expect("test step");
         let node = self.node.did().to_string();
         let mut args = vec![
             "connect",
@@ -115,15 +115,15 @@ impl Rig {
             std::env::var("PATH").unwrap_or_default()
         );
         let tmp = self.fx.path("runtime");
-        fs::create_dir_all(&tmp).unwrap();
-        let runtime = tmp.to_str().unwrap().to_owned();
+        fs::create_dir_all(&tmp).expect("test step");
+        let runtime = tmp.to_str().expect("test step").to_owned();
         self.fx.run_env(
             "http://127.0.0.1:1",
             &args,
             &[
                 ("PATH", &path),
                 ("XDG_RUNTIME_DIR", &runtime),
-                ("STRATUM_KEY_FILE", key_file.to_str().unwrap()),
+                ("STRATUM_KEY_FILE", key_file.to_str().expect("test step")),
             ],
         )
     }
@@ -131,7 +131,7 @@ impl Rig {
     /// A challenge the way the host writes it, for the fake node and this key.
     fn write_challenge(&self, changes: Vec<Change>) -> Sha256Digest {
         let operator = key(OPERATOR_SECRET_HEX).public();
-        let hash = initial_config_sha256(&changes).unwrap();
+        let hash = initial_config_sha256(&changes).expect("test step");
         let now = support::now().as_secs();
         let body = ClaimBody::new(ClaimFields {
             nonce: ChallengeId::from_bytes([9; 16]),
@@ -147,7 +147,7 @@ impl Rig {
             node: self.node.did(),
             claimant: operator,
             challenge_id: ChallengeId::from_bytes([9; 16]),
-            claim_body: String::from_utf8(body.as_bytes().to_vec()).unwrap(),
+            claim_body: String::from_utf8(body.as_bytes().to_vec()).expect("test step"),
             url: format!("http://127.0.0.1:{}/api/v1/bootstrap/claim", self.node.port),
             method: "POST".into(),
             expires_at: UnixTime::from_secs(now + 280),
@@ -156,7 +156,7 @@ impl Rig {
             base_revision: 0,
             changes,
         };
-        fs::write(self.exchange.join(CHALLENGE_FILE), file.to_bytes()).unwrap();
+        fs::write(self.exchange.join(CHALLENGE_FILE), file.to_bytes()).expect("test step");
         hash
     }
 
@@ -164,7 +164,13 @@ impl Rig {
         self.node
             .take()
             .into_iter()
-            .map(|r| format!("{} {}", r.request_line.split(' ').next().unwrap(), r.path))
+            .map(|r| {
+                format!(
+                    "{} {}",
+                    r.request_line.split(' ').next().expect("test step"),
+                    r.path
+                )
+            })
             .collect()
     }
 }
@@ -190,7 +196,7 @@ fn gd44_a_node_at_the_end_of_the_forward_that_is_not_expect_node_is_refused_befo
         std::env::var("PATH").unwrap_or_default()
     );
     let runtime = rig.fx.path("rt");
-    fs::create_dir_all(&runtime).unwrap();
+    fs::create_dir_all(&runtime).expect("test step");
     let run = rig.fx.run_env(
         "http://127.0.0.1:1",
         &[
@@ -202,12 +208,12 @@ fn gd44_a_node_at_the_end_of_the_forward_that_is_not_expect_node_is_refused_befo
             "--admin-port",
             &port,
             "--exchange",
-            rig.exchange.to_str().unwrap(),
+            rig.exchange.to_str().expect("test step"),
             "--yes",
         ],
         &[
             ("PATH", &path),
-            ("XDG_RUNTIME_DIR", runtime.to_str().unwrap()),
+            ("XDG_RUNTIME_DIR", runtime.to_str().expect("test step")),
         ],
     );
     assert_ne!(run.code, 0, "{}", run.stderr);
@@ -232,7 +238,7 @@ fn gd44_a_claimed_node_that_is_not_expect_node_gets_no_signed_request_at_all() {
         std::env::var("PATH").unwrap_or_default()
     );
     let runtime = rig.fx.path("rt");
-    fs::create_dir_all(&runtime).unwrap();
+    fs::create_dir_all(&runtime).expect("test step");
     let run = rig.fx.run_env(
         "http://127.0.0.1:1",
         &[
@@ -244,12 +250,12 @@ fn gd44_a_claimed_node_that_is_not_expect_node_gets_no_signed_request_at_all() {
             "--admin-port",
             &port,
             "--exchange",
-            rig.exchange.to_str().unwrap(),
+            rig.exchange.to_str().expect("test step"),
             "--yes",
         ],
         &[
             ("PATH", &path),
-            ("XDG_RUNTIME_DIR", runtime.to_str().unwrap()),
+            ("XDG_RUNTIME_DIR", runtime.to_str().expect("test step")),
         ],
     );
     assert_ne!(run.code, 0);
@@ -312,7 +318,7 @@ fn gd44c_a_claimed_node_whose_administrator_is_another_key_is_refused_naming_bot
         revision: 1,
         public_config_hash: Sha256Digest::of(b"x"),
     };
-    fs::write(rig.exchange.join(RESULT_FILE), result.to_bytes()).unwrap();
+    fs::write(rig.exchange.join(RESULT_FILE), result.to_bytes()).expect("test step");
     let run = rig.connect(&["--yes"]);
     assert_ne!(run.code, 0);
     assert!(run.stderr.contains(&other.to_string()), "{}", run.stderr);
@@ -346,7 +352,7 @@ fn gd44c_a_forged_result_file_does_not_make_a_stranger_the_administrator() {
         revision: 1,
         public_config_hash: Sha256Digest::of(b"x"),
     };
-    fs::write(rig.exchange.join(RESULT_FILE), result.to_bytes()).unwrap();
+    fs::write(rig.exchange.join(RESULT_FILE), result.to_bytes()).expect("test step");
     let run = rig.connect(&["--yes"]);
     assert_ne!(run.code, 0);
     assert!(
@@ -409,20 +415,22 @@ fn the_claim_over_the_forward_signs_after_the_hash_is_given_and_reports_from_the
     let host = std::thread::spawn(move || {
         for _ in 0..600 {
             if exchange.join(AUTHORIZATION_FILE).exists() {
-                let mut st = state.lock().unwrap();
+                let mut st = state.lock().expect("test step");
                 st.admin = Some(key(OPERATOR_SECRET_HEX).public());
                 "ready".clone_into(&mut st.status);
                 st.head_revision = 1;
-                let public = ConfigDocument::parse(&st.text).unwrap().public_hash();
+                let public = ConfigDocument::parse(&st.text)
+                    .expect("test step")
+                    .public_hash();
                 drop(st);
                 let result = ResultFile {
                     version: EXCHANGE_VERSION,
                     administrator: key(OPERATOR_SECRET_HEX).public(),
                     node_did,
                     revision: 1,
-                    public_config_hash: public.to_string().parse().unwrap(),
+                    public_config_hash: public.to_string().parse().expect("test step"),
                 };
-                fs::write(exchange.join(RESULT_FILE), result.to_bytes()).unwrap();
+                fs::write(exchange.join(RESULT_FILE), result.to_bytes()).expect("test step");
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -430,7 +438,10 @@ fn the_claim_over_the_forward_signs_after_the_hash_is_given_and_reports_from_the
         false
     });
     let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
-    assert!(host.join().unwrap(), "an authorization was written");
+    assert!(
+        host.join().expect("test step"),
+        "an authorization was written"
+    );
     assert_eq!(
         run.code, 0,
         "stderr: {}\nstdout: {}",
@@ -448,12 +459,15 @@ fn the_claim_over_the_forward_signs_after_the_hash_is_given_and_reports_from_the
     }
     // The authorization was written by a rename: the file is one line and no
     // temporary name is left.
-    let text = fs::read_to_string(rig.exchange.join(AUTHORIZATION_FILE)).unwrap();
+    let text = fs::read_to_string(rig.exchange.join(AUTHORIZATION_FILE)).expect("test step");
     assert!(text.starts_with("Nostr ") && text.ends_with('\n'));
-    assert!(fs::read_dir(&rig.exchange).unwrap().flatten().all(|e| !e
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".authorization.")));
+    assert!(fs::read_dir(&rig.exchange)
+        .expect("test step")
+        .flatten()
+        .all(|e| !e
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".authorization.")));
     assert!(run.stdout.contains("claimed:"), "{}", run.stdout);
 }
 
@@ -508,7 +522,7 @@ fn a_forward_that_ends_at_once_fails_with_a_remedy_and_does_not_hang() {
         rig.bin.join("ssh"),
         "#!/bin/sh\necho 'forwarding is not allowed' >&2\nexit 255\n",
     )
-    .unwrap();
+    .expect("test step");
     let started = std::time::Instant::now();
     let run = rig.connect(&["--yes"]);
     assert_ne!(run.code, 0);
@@ -528,7 +542,7 @@ fn a_destination_that_looks_like_an_option_is_refused_before_ssh_runs() {
         rig.bin.join("ssh"),
         format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
     )
-    .unwrap();
+    .expect("test step");
     let port = rig.node.port.to_string();
     let node = rig.node.did().to_string();
     let path = format!(
@@ -546,7 +560,7 @@ fn a_destination_that_looks_like_an_option_is_refused_before_ssh_runs() {
             "--admin-port",
             &port,
             "--exchange",
-            rig.exchange.to_str().unwrap(),
+            rig.exchange.to_str().expect("test step"),
         ],
         &[("PATH", &path)],
     );
@@ -563,7 +577,7 @@ fn gd44a_prepare_makes_the_key_says_there_is_no_rebind_and_to_keep_a_copy() {
     let run = fx.run_env(
         "http://127.0.0.1:1",
         &["connect", "--prepare"],
-        &[("STRATUM_KEY_FILE", file.to_str().unwrap())],
+        &[("STRATUM_KEY_FILE", file.to_str().expect("test step"))],
     );
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert!(file.exists(), "the key file was made");
@@ -599,9 +613,9 @@ fn gd48_local_warns_before_generating_anything_and_a_missing_confirmation_genera
             "--admin-port",
             "7460",
             "--exchange",
-            fx.path("run/forum").to_str().unwrap(),
+            fx.path("run/forum").to_str().expect("test step"),
         ],
-        &[("STRATUM_KEY_FILE", file.to_str().unwrap())],
+        &[("STRATUM_KEY_FILE", file.to_str().expect("test step"))],
     );
     assert_ne!(run.code, 0);
     assert!(run.stderr.contains("read by root"), "{}", run.stderr);
@@ -662,11 +676,11 @@ fn host_after_signature(
 
 fn claimed_result(node: &FakeNode, hash: Option<Sha256Digest>) -> ResultFile {
     let public = ConfigDocument::parse(&node.with(|st| st.text.clone()))
-        .unwrap()
+        .expect("test step")
         .public_hash()
         .to_string()
         .parse()
-        .unwrap();
+        .expect("test step");
     ResultFile {
         version: EXCHANGE_VERSION,
         administrator: key(OPERATOR_SECRET_HEX).public(),
@@ -690,10 +704,10 @@ fn a_result_for_a_node_that_still_reports_itself_unclaimed_is_not_a_claim() {
     let hash = rig.write_challenge(changes());
     let host = host_after_signature(&rig, |dir, node| {
         // result.json is written, but the node was never claimed.
-        fs::write(dir.join(RESULT_FILE), claimed_result(node, None).to_bytes()).unwrap();
+        fs::write(dir.join(RESULT_FILE), claimed_result(node, None).to_bytes()).expect("test step");
     });
     let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
-    assert!(host.join().unwrap());
+    assert!(host.join().expect("test step"));
     assert_ne!(run.code, 0, "{}", run.stdout);
     assert!(run.stderr.contains("the node does not"), "{}", run.stderr);
     assert!(!rig.requests().iter().any(|r| r == "POST /api/v1/backup"));
@@ -706,10 +720,10 @@ fn a_result_whose_public_hash_is_not_the_nodes_is_not_reported_as_done() {
     let host = host_after_signature(&rig, |dir, node| {
         claim_node(node);
         let forged = claimed_result(node, Some(Sha256Digest::of(b"another")));
-        fs::write(dir.join(RESULT_FILE), forged.to_bytes()).unwrap();
+        fs::write(dir.join(RESULT_FILE), forged.to_bytes()).expect("test step");
     });
     let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
-    assert!(host.join().unwrap());
+    assert!(host.join().expect("test step"));
     assert_ne!(run.code, 0);
     assert!(
         run.stderr.contains("public configuration hash"),
@@ -725,12 +739,13 @@ fn a_new_challenge_while_waiting_is_not_signed_unasked() {
     let hash = rig.write_challenge(changes());
     let host = host_after_signature(&rig, |dir, _| {
         let path = dir.join(CHALLENGE_FILE);
-        let mut file = ChallengeFile::from_bytes(&fs::read(&path).unwrap()).unwrap();
+        let mut file =
+            ChallengeFile::from_bytes(&fs::read(&path).expect("test step")).expect("test step");
         file.challenge_id = ChallengeId::from_bytes([7; 16]);
-        fs::write(&path, file.to_bytes()).unwrap();
+        fs::write(&path, file.to_bytes()).expect("test step");
     });
     let run = rig.connect(&["--yes", "--expect-config-sha256", &hash.to_string()]);
-    assert!(host.join().unwrap());
+    assert!(host.join().expect("test step"));
     assert_ne!(run.code, 0);
     assert!(run.stderr.contains("new challenge"), "{}", run.stderr);
 }
