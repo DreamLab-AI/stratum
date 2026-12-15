@@ -1367,7 +1367,13 @@ pub mod pty_frame {
     pub const DATA: u8 = 0x01;
     /// Terminal resize (`len == 4`, `[cols: u16 BE][rows: u16 BE]`).
     pub const RESIZE: u8 = 0x02;
-    /// End of stream (`len == 0`).
+    /// End of stream. From the controller, and from a runner whose PTY
+    /// ended, `len == 0`. A runner that ends the relay for a reason of its
+    /// own sends one `EOF` after a whole frame, with the reason as ASCII
+    /// text: `pty_write_timeout`, `pty_write_failed` or `protocol_error`.
+    /// A reader must accept any payload of up to `MAX_LEN` bytes and must
+    /// not show it unchecked: the controller shows only these three names,
+    /// and `runner_ended` for anything else.
     pub const EOF: u8 = 0x03;
     /// Maximum payload length for a single PTY frame: 64 KiB.
     pub const MAX_LEN: usize = 64 * 1024;

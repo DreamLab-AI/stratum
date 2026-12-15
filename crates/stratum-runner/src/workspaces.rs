@@ -10,6 +10,7 @@
 //! `docker exec` running a private `tmux` server on `/run/tmux/stratum.sock`
 //! inside that container and relays framed PTY I/O + terminal resize messages.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -875,8 +876,9 @@ where
         mut output,
         mut input,
     } = pty;
+    let mid_frame = AtomicBool::new(false);
     let reason = {
-        let out = pump_output(&mut output, &mut sock_write, limit);
+        let out = pump_output(&mut output, &mut sock_write, limit, &mid_frame);
         let inp = pump_input(backend, &exec_id, &mut sock_read, &mut input, limit);
         tokio::pin!(out, inp);
         tokio::select! {
@@ -884,12 +886,32 @@ where
             reason = &mut inp => reason,
         }
     };
+    // A reason frame goes only after a whole output frame: the `out` pump may
+    // have been dropped half-way through one, and the controller would read
+    // the reason's bytes as output and the next header from the wrong place.
+    // Then the stream just ends, as it did before.
+    let ours = matches!(
+        reason,
+        RelayEnd::PtyWriteTimeout | RelayEnd::PtyWriteFailed | RelayEnd::ProtocolError
+    );
+    if ours && !mid_frame.load(Ordering::SeqCst) {
+        let _ = within(
+            limit,
+            write_pty_frame(&mut sock_write, pty_frame::EOF, reason.as_str().as_bytes()),
+        )
+        .await;
+    }
     let _ = tokio::time::timeout(limit, sock_write.shutdown()).await;
     reason
 }
 
 /// PTY output to `DATA` frames; ends with an `EOF` frame when the PTY does.
-async fn pump_output<O, W>(output: &mut O, sock_write: &mut W, limit: Duration) -> RelayEnd
+async fn pump_output<O, W>(
+    output: &mut O,
+    sock_write: &mut W,
+    limit: Duration,
+    mid_frame: &AtomicBool,
+) -> RelayEnd
 where
     O: futures_util::Stream<Item = Result<Vec<u8>, BackendError>> + Unpin,
     W: AsyncWrite + Unpin,
@@ -897,6 +919,7 @@ where
     loop {
         match output.next().await {
             Some(Ok(bytes)) if !bytes.is_empty() => {
+                mid_frame.store(true, Ordering::SeqCst);
                 if let Err(reason) = within_or(
                     limit,
                     write_pty_frame(sock_write, pty_frame::DATA, &bytes),
@@ -907,6 +930,7 @@ where
                 {
                     return reason;
                 }
+                mid_frame.store(false, Ordering::SeqCst);
             }
             Some(Ok(_)) => {}
             Some(Err(_)) | None => {
@@ -1234,6 +1258,121 @@ mod tests {
                 RelayEnd::ControllerWriteTimeout
             );
             drop(client);
+        }
+
+        /// Everything the relay wrote to the controller, read to the end of
+        /// the stream. Read concurrently with the relay, so a write that is
+        /// waiting for room is not mistaken for one that never happens.
+        async fn everything_written(mut client: tokio::io::DuplexStream) -> Vec<u8> {
+            let mut got = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::io::AsyncReadExt::read_to_end(&mut client, &mut got),
+            )
+            .await
+            .expect("the stream ended")
+            .unwrap();
+            got
+        }
+
+        /// Issue #74: a relay that ends for a reason of its own says so with
+        /// one `EOF` frame whose payload is the reason, from a fixed set.
+        #[tokio::test]
+        async fn each_runner_side_end_sends_one_eof_frame_naming_the_reason() {
+            // A frame the relay does not accept.
+            let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, _out, _input) = session(1 << 16);
+            client.write_all(&frame(0x7f, &[1])).await.unwrap();
+            let (end, got) = tokio::join!(
+                run(relay_side, pty, Duration::from_secs(5)),
+                everything_written(client)
+            );
+            assert_eq!(end, RelayEnd::ProtocolError);
+            assert_eq!(got, frame(pty_frame::EOF, b"protocol_error"));
+
+            // A PTY that takes no input.
+            let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, _out, _input) = session(16);
+            client
+                .write_all(&frame(pty_frame::DATA, &[b'z'; 4096]))
+                .await
+                .unwrap();
+            let (end, got) = tokio::join!(
+                run(relay_side, pty, Duration::from_millis(200)),
+                everything_written(client)
+            );
+            assert_eq!(end, RelayEnd::PtyWriteTimeout);
+            assert_eq!(got, frame(pty_frame::EOF, b"pty_write_timeout"));
+
+            // A PTY whose input is gone.
+            let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, _out, input) = session(1 << 16);
+            drop(input);
+            client
+                .write_all(&frame(pty_frame::DATA, b"x"))
+                .await
+                .unwrap();
+            let (end, got) = tokio::join!(
+                run(relay_side, pty, Duration::from_secs(5)),
+                everything_written(client)
+            );
+            assert_eq!(end, RelayEnd::PtyWriteFailed);
+            assert_eq!(got, frame(pty_frame::EOF, b"pty_write_failed"));
+        }
+
+        /// Issue #74: the reason frame follows a whole output frame, and the
+        /// PTY ending keeps the empty `EOF`.
+        #[tokio::test]
+        async fn the_reason_frame_follows_whole_output_and_the_pty_ending_sends_none() {
+            let (mut client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, out_tx, _input) = session(1 << 16);
+            out_tx.send(b"hi".to_vec()).unwrap();
+            let relay = tokio::spawn(run(relay_side, pty, Duration::from_secs(5)));
+            let mut first = [0u8; 7];
+            tokio::io::AsyncReadExt::read_exact(&mut client, &mut first)
+                .await
+                .unwrap();
+            assert_eq!(first.to_vec(), frame(pty_frame::DATA, b"hi"));
+            client.write_all(&frame(0x7f, &[1])).await.unwrap();
+            let got = everything_written(client).await;
+            relay.await.unwrap();
+            assert_eq!(got, frame(pty_frame::EOF, b"protocol_error"));
+
+            // The PTY ending is the empty EOF, as before.
+            let (client, relay_side) = tokio::io::duplex(1 << 16);
+            let (pty, out_tx, _input) = session(1 << 16);
+            drop(out_tx);
+            let (_, got) = tokio::join!(
+                run(relay_side, pty, Duration::from_secs(5)),
+                everything_written(client)
+            );
+            assert_eq!(got, frame(pty_frame::EOF, &[]));
+        }
+
+        /// Issue #74: a reason frame is never written into the middle of an
+        /// output frame. The controller would read it as output bytes and the
+        /// next header from the wrong place.
+        #[tokio::test]
+        async fn no_reason_frame_is_written_while_an_output_frame_is_half_written() {
+            // Room for 64 bytes: the header and 59 bytes of a 4096-byte frame.
+            let (mut client, relay_side) = tokio::io::duplex(64);
+            let (pty, out_tx, _input) = session(1 << 16);
+            out_tx.send(vec![b'o'; 4096]).unwrap();
+            let relay = tokio::spawn(run(relay_side, pty, Duration::from_secs(5)));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            // The input side now ends the relay while the output write waits.
+            client.write_all(&frame(0x7f, &[1])).await.unwrap();
+            // Nothing is read until the relay is over, so the output write
+            // stays stuck half-way until the input side has ended it.
+            assert_eq!(relay.await.unwrap(), RelayEnd::ProtocolError);
+            let got = everything_written(client).await;
+            let mut want = vec![pty_frame::DATA, 0, 0, 16, 0];
+            want.extend(vec![b'o'; 59]);
+            assert_eq!(
+                (got.len(), &got[got.len().min(64)..]),
+                (want.len(), &[][..]),
+                "only the part of the output frame, no reason"
+            );
         }
     }
 }
