@@ -366,6 +366,13 @@ impl Ledger {
             {
                 fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700))
                     .map_err(io_error(state_dir))?;
+            } else if (meta.mode() & 0o777) != 0o700 {
+                tracing::warn!(
+                    path = %state_dir.display(),
+                    mode = format_args!("{:o}", meta.mode() & 0o777),
+                    "the state directory is not mode 0700 and was left as it is: it is a symlink, \
+                     not a directory, or not owned by the user the gateway runs as"
+                );
             }
         } else {
             fs::DirBuilder::new()

@@ -1948,6 +1948,16 @@ async fn sj175_external_name_resolving_to_a_host_address_is_refused() {
     }
     assert_eq!(reason_count(&rig, 1, "address_class"), 3);
     assert_eq!(rig.events.count("connect"), 0, "nothing was dialled");
+    // The job is told `address_class`, never the specific reason (the usage
+    // row above keeps `host_address`).
+    rig.name("api.example.org", &["93.184.216.35"]);
+    let mut client = begin_connect(&rig, 1, "api.example.org:443").await;
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.contains("address_class"), "{text}");
+    assert!(!text.contains("host_address"), "{text}");
+    assert_eq!(reason_count(&rig, 1, "host_address"), 4);
     rig.name("api.example.org", &[PUBLIC]);
     let (status, _) = connect(&rig, 1, "api.example.org:443").await;
     assert_eq!(status, 200);

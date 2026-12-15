@@ -182,8 +182,8 @@ impl ApiError {
         Self::new(
             StatusCode::CONFLICT,
             "backup_refused",
-            "the signer has no backup recipient configured; set it with \
-             'stratum-instance <instance> node run --rm -T signer-recipients recipients --keys /keys set <recipient>'",
+            "the signer has no backup recipient configured; set its recipients with the \
+             signer-recipients one-off (see Restore in deploy/README.md)",
         )
     }
 
@@ -350,4 +350,22 @@ pub(crate) fn stored_json<T: Serialize>(status: StatusCode, value: &T) -> Stored
 pub(crate) fn from_stored(stored: StoredResponse) -> Response {
     let status = StatusCode::from_u16(stored.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     json_bytes(status, stored.into_body())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ApiError;
+
+    /// Issue #117: the refusal names the signer's recipients, not one tool.
+    #[test]
+    fn issue_117_the_signer_backup_refusal_names_the_signer_recipients() {
+        let stored = ApiError::signer_backup_refused().stored();
+        assert_eq!(stored.status(), 409);
+        let body = String::from_utf8(stored.into_body()).expect("utf-8");
+        assert!(body.contains("backup_refused"), "{body}");
+        assert!(body.contains("signer has no backup recipient"), "{body}");
+        assert!(body.contains("signer-recipients"), "{body}");
+        assert!(body.contains("Restore"), "{body}");
+        assert!(!body.contains("stratum-instance"), "{body}");
+    }
 }
