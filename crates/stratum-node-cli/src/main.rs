@@ -2051,12 +2051,7 @@ fn main() -> ExitCode {
             claim_body_file,
             expect_node,
         } => session.sign_challenge(&claim_body_file, &expect_node),
-        Command::Audit {
-            command: AuditCommand::Checkpoint,
-        } => session.audit_checkpoint(),
-        Command::Audit {
-            command: AuditCommand::Tail { after, limit },
-        } => session.audit_tail(after, limit),
+        Command::Audit { command } => run_audit(&session, command),
         Command::Backup {
             command,
             operation_id,
@@ -2706,5 +2701,12 @@ fn run_pod(session: &Session, command: PodCommand) -> Result<u8, CliError> {
             let (options, gate) = args.into_parts();
             session.pod_acl_put(&gate.target()?, &options)
         }
+    }
+}
+
+fn run_audit(session: &Session, command: AuditCommand) -> Result<u8, CliError> {
+    match command {
+        AuditCommand::Checkpoint => session.audit_checkpoint(),
+        AuditCommand::Tail { after, limit } => session.audit_tail(after, limit),
     }
 }
