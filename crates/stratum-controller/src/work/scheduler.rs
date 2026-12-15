@@ -136,7 +136,7 @@ fn occurrences(store: &mut Store, now: UnixTime) -> Result<(), JobError> {
                 tracing::warn!(
                     installation = installation.id(),
                     until = until.as_secs(),
-                    "a calendar schedule is held: its floor lies ahead of the clock (stepped forward during a schedule change); no job is made until the clock reaches it"
+                    "a calendar schedule is held: its floor lies ahead of the clock (stepped forward during a schedule change); no job is made until the time in `until`, and any schedule change by the owner ends the hold"
                 );
             }
             Ok(CalendarPass::Reset { from, to }) => {
@@ -144,7 +144,7 @@ fn occurrences(store: &mut Store, now: UnixTime) -> Result<(), JobError> {
                     installation = installation.id(),
                     from = from.as_secs(),
                     to = to.as_secs(),
-                    "a calendar cursor lay ahead of the clock, which was stepped; set back to now"
+                    "a calendar cursor lay ahead of the clock, which was stepped; set back to now, or to the schedule floor when that is later"
                 );
             }
             Ok(_) => {}

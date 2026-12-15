@@ -32,7 +32,7 @@
 //! | The owner resumes the installation after a restore ([`restart_cursor`]) | the request's time (the floor is raised to it) | none | `schedule.missed`, reason `key_disabled` |
 //! | A `skip` job waits more than 300 s for its first lease | — | `skipped`, outcome `late` | `job.skipped` |
 //! | The cursor is more than 300 s after the node's time (the clock was stepped forward and back) | the node's time, or the floor when that is later and below the cursor | none | `schedule.cursor_reset` |
-//! | The cursor and the floor are both more than 300 s after the node's time (a floor raised while the clock was stepped forward) | unchanged: the schedule is held until the clock reaches the floor | none | one `schedule.cursor_held` per hold episode |
+//! | The cursor and the floor are both more than 300 s after the node's time (a floor raised while the clock was stepped forward) | unchanged: the schedule is held until the clock is within 300 s of the cursor | none | one `schedule.cursor_held` per hold episode |
 //!
 //! One `schedule.missed` record carries the first, the last and the count,
 //! counted to [`MISSED_COUNT_CAP`] and then marked `more`.
@@ -767,8 +767,8 @@ fn apply_reset(
 }
 
 /// Records a hold inside the caller's transaction: one
-/// `schedule.cursor_held` record, and the floor it was written for, so no
-/// second record follows until the floor changes.
+/// `schedule.cursor_held` record, and the time the hold ends, so no second
+/// record follows in this hold episode.
 fn apply_hold(
     tx: &Connection,
     found: &Installation,
@@ -822,7 +822,8 @@ impl Store {
     /// [`CalendarPass::Reset`]. When that is not below the cursor, the
     /// floor itself lies more than [`CLOCK_STEP_SLACK_SECS`] ahead (a
     /// schedule change made while the clock was stepped forward): the
-    /// schedule is held until the clock reaches it, with one
+    /// schedule is held until the clock is within the tolerance of the
+    /// cursor, with one
     /// `schedule.cursor_held` record per hold episode and [`CalendarPass::Held`]
     /// the first time, and [`CalendarPass::Idle`] after. No job is
     /// made, and an occurrence that already has a job gets no second one

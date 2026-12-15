@@ -185,9 +185,9 @@ pub mod action {
     /// (Step 4f): `from` and `to`.
     pub const SCHEDULE_CURSOR_RESET: &str = "schedule.cursor_reset";
     /// A calendar schedule's cursor and durable floor both lay more than
-    /// 300 s after the node's time, so the schedule is held until the clock
-    /// reaches the floor (issue #46): `until`, `floor` and `now`. Written
-    /// once per floor.
+    /// 300 s after the node's time, so the schedule is held (issue #46):
+    /// `until` (when the hold ends, the cursor less 300 s), `floor`,
+    /// `cursor` and `now`. Written once per hold episode.
     pub const SCHEDULE_CURSOR_HELD: &str = "schedule.cursor_held";
     /// A secret's value was set or replaced at the signer, by the
     /// installation's owner, or the controller found one the signer holds
