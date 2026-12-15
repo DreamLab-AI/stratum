@@ -109,7 +109,10 @@ pub(crate) async fn run(app: App) {
     let sub_task = tokio::spawn(async move {
         let probe = sub_app.clone();
         let waited = wait_until(
-            move || probe.signer.probe_answered(),
+            move || {
+                let probe = probe.clone();
+                probe_off_thread(move || probe.signer.probe_answered())
+            },
             SIGNER_WAIT,
             SIGNER_WAIT_TICK,
             sub_app.shutdown.subscribe(),
@@ -125,6 +128,62 @@ pub(crate) async fn run(app: App) {
     let _ = tokio::join!(outbox_task, inbox_task, sub_task, prune_task);
 }
 
+/// How often the running total of dropped duplicates is logged at info level
+/// after the first drop (issue #118, item 2).
+const DUPLICATE_LOG_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Counts inbound federation messages dropped as duplicates (by the inbox
+/// deduplication or by the held-after-restore drop) and decides when to say
+/// so. Pure, with the clock passed in, so the rate limit can be tested.
+#[derive(Debug)]
+struct DuplicateTally {
+    total: u64,
+    last_logged: Option<std::time::Instant>,
+}
+
+impl DuplicateTally {
+    const fn new() -> Self {
+        Self {
+            total: 0,
+            last_logged: None,
+        }
+    }
+
+    /// Records one drop at `now`. Returns the running total when a line
+    /// should be logged: on the first drop, then at most once per `every`.
+    fn record(&mut self, now: std::time::Instant, every: Duration) -> Option<u64> {
+        self.total += 1;
+        let due = self
+            .last_logged
+            .is_none_or(|last| now.saturating_duration_since(last) >= every);
+        if due {
+            self.last_logged = Some(now);
+            Some(self.total)
+        } else {
+            None
+        }
+    }
+}
+
+static DUPLICATE_TALLY: std::sync::Mutex<DuplicateTally> =
+    std::sync::Mutex::new(DuplicateTally::new());
+
+/// Makes dropped duplicates visible at the default log level without
+/// flooding: an info line on the first drop, then an aggregate at most once
+/// per [`DUPLICATE_LOG_INTERVAL`]. The count is process-local.
+fn note_dropped_duplicate() {
+    let logged = DUPLICATE_TALLY.lock().map_or(None, |mut tally| {
+        tally.record(std::time::Instant::now(), DUPLICATE_LOG_INTERVAL)
+    });
+    if let Some(dropped) = logged {
+        tracing::info!(
+            dropped,
+            "inbound federation messages dropped as duplicates since start (a replay the node \
+             already took, or a wrap that arrived while the node was held after a restore)"
+        );
+    }
+}
+
 /// How a wait for the signer ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Waited {
@@ -136,15 +195,32 @@ pub(crate) enum Waited {
     ShuttingDown,
 }
 
+/// Runs a blocking signer probe on the blocking pool so it never parks an
+/// async worker (issue #104). A probe that panics or is cancelled counts as
+/// "not answered".
+pub(crate) async fn probe_off_thread(probe: impl FnOnce() -> bool + Send + 'static) -> bool {
+    tokio::task::spawn_blocking(probe).await.unwrap_or(false)
+}
+
 /// Waits until `ready` holds, checking every `tick`, for at most `limit`
-/// (issue #90). Logs when it has to wait and how the wait ended.
-pub(crate) async fn wait_until(
-    ready: impl Fn() -> bool,
+/// (issue #90). Logs when it has to wait and how the wait ended. `ready`
+/// is awaited, and shutdown pre-empts a check in progress, so a probe that
+/// hangs cannot hold the node up (issue #104).
+pub(crate) async fn wait_until<F, Fut>(
+    ready: F,
     limit: Duration,
     tick: Duration,
     shutdown: watch::Receiver<bool>,
-) -> Waited {
-    if ready() {
+) -> Waited
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let first = tokio::select! {
+        () = until_shutdown(shutdown.clone()) => return Waited::ShuttingDown,
+        answered = ready() => answered,
+    };
+    if first {
         return Waited::Ready;
     }
     tracing::info!(
@@ -169,7 +245,11 @@ pub(crate) async fn wait_until(
             () = until_shutdown(shutdown.clone()) => return Waited::ShuttingDown,
             () = tokio::time::sleep(tick.min(deadline - now)) => {}
         }
-        if ready() {
+        let answered = tokio::select! {
+            () = until_shutdown(shutdown.clone()) => return Waited::ShuttingDown,
+            answered = ready() => answered,
+        };
+        if answered {
             tracing::info!("the signer answered; starting federation subscriptions");
             return Waited::Ready;
         }
@@ -690,6 +770,7 @@ pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork>
     // sends and which relays it dials, not what it has been handed.)
     if !allowed() {
         tracing::debug!(wrap = %id, "dropped inbound federation wrap: the node is held after a restore");
+        note_dropped_duplicate();
         return None;
     }
     let held = unwrap_holding(
@@ -785,14 +866,10 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
             }
         }
         Ok(InboxCommit::Duplicate) => {
-            static DUPLICATE_WRAP_COUNT: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            let duplicates =
-                DUPLICATE_WRAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            note_dropped_duplicate();
             tracing::debug!(
                 sender = %msg.sender,
                 rumor_id = %msg.rumor_id,
-                duplicates,
                 "deduplicated inbound federation message"
             );
         }
@@ -998,6 +1075,7 @@ mod subscription_tests {
 #[cfg(test)]
 mod signer_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use stratum_signer::client::ClientError;
@@ -1005,7 +1083,8 @@ mod signer_tests {
     use tokio::sync::watch;
 
     use super::{
-        signer_unavailable, unwrap_holding, wait_until, Held, Waited, UNWRAP_TRIES_WHILE_ANSWERING,
+        probe_off_thread, signer_unavailable, unwrap_holding, wait_until, DuplicateTally, Held,
+        Waited, UNWRAP_TRIES_WHILE_ANSWERING,
     };
     use crate::signer_client::SignerBridgeError;
 
@@ -1052,7 +1131,7 @@ mod signer_tests {
         let tick = Duration::from_millis(5);
 
         let checks = AtomicUsize::new(0);
-        let ready_on_third = || checks.fetch_add(1, Ordering::SeqCst) >= 2;
+        let ready_on_third = || async { checks.fetch_add(1, Ordering::SeqCst) >= 2 };
         assert_eq!(
             wait_until(
                 ready_on_third,
@@ -1066,14 +1145,20 @@ mod signer_tests {
         assert_eq!(checks.load(Ordering::SeqCst), 3, "checked until ready");
 
         assert_eq!(
-            wait_until(|| true, Duration::ZERO, tick, shutdown.clone()).await,
+            wait_until(|| async { true }, Duration::ZERO, tick, shutdown.clone()).await,
             Waited::Ready,
             "a signer that already answered costs no wait"
         );
 
         let started = tokio::time::Instant::now();
         assert_eq!(
-            wait_until(|| false, Duration::from_millis(60), tick, shutdown.clone()).await,
+            wait_until(
+                || async { false },
+                Duration::from_millis(60),
+                tick,
+                shutdown.clone()
+            )
+            .await,
             Waited::TimedOut
         );
         assert!(started.elapsed() >= Duration::from_millis(60));
@@ -1081,7 +1166,7 @@ mod signer_tests {
 
         let (stop, stopping) = watch::channel(false);
         let waiting = tokio::spawn(wait_until(
-            || false,
+            || async { false },
             Duration::from_secs(60),
             tick,
             stopping,
@@ -1094,6 +1179,95 @@ mod signer_tests {
                 .expect("ends at shutdown")
                 .expect("joined"),
             Waited::ShuttingDown
+        );
+    }
+
+    /// Issue #104: the probe runs off the async worker. A fake signer that
+    /// answers only on its Nth call is reached by the wait with nothing else
+    /// calling it.
+    #[tokio::test]
+    async fn issue_104_the_wait_probes_until_the_signer_answers_on_its_nth_call() {
+        let (_stop, shutdown) = watch::channel(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = Arc::clone(&calls);
+        let waited = wait_until(
+            move || {
+                let fake = Arc::clone(&fake);
+                probe_off_thread(move || fake.fetch_add(1, Ordering::SeqCst) + 1 >= 4)
+            },
+            Duration::from_secs(10),
+            Duration::from_millis(5),
+            shutdown,
+        )
+        .await;
+        assert_eq!(waited, Waited::Ready);
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "probed until it answered");
+    }
+
+    /// Issue #104: a probe that blocks does not stop the wait honouring
+    /// shutdown, on a single-threaded runtime where a blocking call made on
+    /// the worker would hold everything up.
+    #[tokio::test]
+    async fn issue_104_a_blocking_probe_does_not_hold_up_shutdown() {
+        let (stop, stopping) = watch::channel(false);
+        let waiting = tokio::spawn(wait_until(
+            || {
+                probe_off_thread(|| {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    false
+                })
+            },
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            stopping,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let signalled = tokio::time::Instant::now();
+        stop.send_replace(true);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("ends at shutdown")
+                .expect("joined"),
+            Waited::ShuttingDown
+        );
+        assert!(
+            signalled.elapsed() < Duration::from_millis(800),
+            "shutdown pre-empted the probe, took {:?}",
+            signalled.elapsed()
+        );
+    }
+
+    /// Issue #118: the first drop is reported, later ones at most once per
+    /// interval, and the total counts every drop.
+    #[test]
+    fn issue_118_duplicate_drops_are_reported_first_then_once_per_interval() {
+        let every = Duration::from_secs(600);
+        let start = std::time::Instant::now();
+        let mut tally = DuplicateTally::new();
+        assert_eq!(
+            tally.record(start, every),
+            Some(1),
+            "first drop is reported"
+        );
+        for n in 1..=50 {
+            let at = start + Duration::from_secs(n);
+            assert_eq!(tally.record(at, every), None, "within the interval");
+        }
+        assert_eq!(
+            tally.record(start + Duration::from_secs(599), every),
+            None,
+            "just inside the interval"
+        );
+        assert_eq!(
+            tally.record(start + Duration::from_secs(600), every),
+            Some(53),
+            "the aggregate carries every drop since start"
+        );
+        assert_eq!(tally.record(start + Duration::from_secs(700), every), None);
+        assert_eq!(
+            tally.record(start + Duration::from_secs(1200), every),
+            Some(55)
         );
     }
 
