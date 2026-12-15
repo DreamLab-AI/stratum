@@ -17,12 +17,15 @@
 //!    not disabled, key enabled) the store considers the occurrences since
 //!    the installation's cursor in one transaction
 //!    (`Store::consider_calendar`): at most one job, for the latest, and
-//!    one `schedule.missed` record for the rest; nothing while a job of
-//!    the installation is `pending` or `running`. The clock is this
-//!    process's; the arithmetic is `stratum-node-core`'s and reads none.
-//!    A cursor left more than 300 s ahead by a stepped clock is set back
-//!    to now and logged. Both passes read first and open a write
-//!    transaction only for an installation that has something due.
+//!    one `schedule.missed` record for the rest. A pending or running
+//!    job defers new occurrences. The scheduler still clears an expired
+//!    hold so a later backwards clock step gets a fresh warning.
+//!    A cursor more than 300 s ahead resets to the later of now and
+//!    the schedule floor, or stays held if that would not move it back.
+//!    The first pass of each hold records and logs its end time. The
+//!    record survives a restart, so the warning is not repeated.
+//!    Both passes read first and open a write transaction only for
+//!    an installation with a change to make.
 //!    Then every calendar job under the `skip` policy that waited more
 //!    than 300 s for its first lease is recorded `skipped`, outcome `late`
 //!    (`Store::skip_late_jobs`).

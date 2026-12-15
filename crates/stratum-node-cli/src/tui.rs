@@ -1271,7 +1271,7 @@ struct Runner {
     jobs: Sender<Job>,
     msgs: Receiver<Msg>,
     ssh_lines: Receiver<String>,
-    in_flight: bool,
+    in_flight: Option<Queued>,
     /// What was asked for while another job was running: it runs when that
     /// job ends. A reconnect is not replaced by a refresh.
     queued: Option<Queued>,
@@ -1297,7 +1297,7 @@ impl Runner {
             jobs,
             msgs,
             ssh_lines: parts.ssh_lines,
-            in_flight: false,
+            in_flight: None,
             queued: None,
             worker_lost: false,
             failures: 0,
@@ -1316,7 +1316,7 @@ impl Runner {
             self.drop_queued_refresh();
             return;
         }
-        if self.in_flight {
+        if self.in_flight.is_some() {
             self.queue(Queued::Refresh);
             return;
         }
@@ -1345,7 +1345,10 @@ impl Runner {
             self.refresh();
             return;
         };
-        if self.in_flight {
+        if self.in_flight == Some(Queued::Reconnect) {
+            return;
+        }
+        if self.in_flight.is_some() {
             self.queue(Queued::Reconnect);
             return;
         }
@@ -1375,8 +1378,12 @@ impl Runner {
         if self.worker_lost {
             return;
         }
+        let request = match &job {
+            Job::Fetch(_) => Queued::Refresh,
+            Job::Reconnect { .. } => Queued::Reconnect,
+        };
         if self.jobs.send(job).is_ok() {
-            self.in_flight = true;
+            self.in_flight = Some(request);
         } else {
             self.lose_worker();
         }
@@ -1385,7 +1392,7 @@ impl Runner {
     /// The worker thread has ended (it panicked): say so once and stop asking.
     fn lose_worker(&mut self) {
         self.worker_lost = true;
-        self.in_flight = false;
+        self.in_flight = None;
         self.state.disconnected = true;
         self.state.last_error = Some(
             "the background worker has stopped; nothing more can be fetched. Press q to quit and \
@@ -1420,7 +1427,7 @@ impl Runner {
     }
 
     fn apply_msg(&mut self, msg: Msg) {
-        self.in_flight = false;
+        self.in_flight = None;
         self.last_done = Instant::now();
         let (screen, outcome) = match msg {
             Msg::Done { screen, outcome } => (screen, outcome),
@@ -1446,9 +1453,10 @@ impl Runner {
                     let (tunnel, session) = *link;
                     self.tunnel = Some(tunnel);
                     self.session = session;
-                    if self.queued.is_none() {
-                        self.queue(Queued::Refresh);
-                    }
+                    // The new forward always needs a fetch. It starts on
+                    // the same tick and needs no pending indicator.
+                    self.queued = Some(Queued::Refresh);
+                    self.state.pending = None;
                 }
                 (Screen::Status, outcome)
             }
@@ -1473,7 +1481,7 @@ impl Runner {
     }
 
     fn tick(&mut self) {
-        if self.in_flight {
+        if self.in_flight.is_some() {
             return;
         }
         match self.queued {

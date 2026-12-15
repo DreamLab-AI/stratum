@@ -1182,7 +1182,10 @@ fn s1_quit_works_while_a_request_hangs() {
     };
     let quit = run_loop(&mut terminal, &mut runner, &mut next).expect("loop");
     assert!(quit, "q quits");
-    assert!(runner.in_flight, "the request was still in flight");
+    assert!(
+        runner.in_flight.is_some(),
+        "the request was still in flight"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "quit did not wait for the 30 s request timeout: {:?}",
@@ -1826,7 +1829,7 @@ fn sb_a_queued_reconnect_is_shown_as_pending_and_a_refresh_does_not_replace_it()
         Some(spec),
     );
     runner.refresh();
-    assert!(runner.in_flight, "a job is running");
+    assert!(runner.in_flight.is_some(), "a job is running");
     runner.reconnect();
     assert_eq!(runner.queued, Some(Queued::Reconnect));
     runner.refresh();
@@ -1843,7 +1846,7 @@ fn a_worker_that_has_died_is_said_so_and_asked_nothing_more() {
     drop(dead_jobs);
     runner.jobs = jobs;
     runner.refresh();
-    assert!(runner.worker_lost && !runner.in_flight);
+    assert!(runner.worker_lost && runner.in_flight.is_none());
     let banner = runner.state.last_error.clone().unwrap_or_default();
     assert!(banner.contains("background worker has stopped"), "{banner}");
     let (msg_tx, msgs) = mpsc::channel::<Msg>();
@@ -2323,11 +2326,11 @@ fn t157_a_refusal_clears_refresh_pending_and_a_later_ssh_failure_keeps_the_reaso
     runner.reconnect = Some(spec);
     runner.reconnect();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while runner.in_flight && Instant::now() < deadline {
+    while runner.in_flight.is_some() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
         runner.pump();
     }
-    assert!(!runner.in_flight, "the failed reconnect ended");
+    assert!(runner.in_flight.is_none(), "the failed reconnect ended");
     assert_eq!(runner.state.host, HostState::Refused, "still refused");
     assert_eq!(runner.state.last_error.as_deref(), Some(reason.as_str()));
 }
@@ -2432,4 +2435,22 @@ fn t157_a_failed_check_is_never_a_silent_fall_back_to_the_weaker_mode() {
     let mut options = host_options(program, &node);
     options.expect_node = Some(did(1));
     assert!(session.before_the_screen(&options, None, &sink).is_err());
+}
+
+#[test]
+fn repeated_reconnect_keys_share_the_running_reconnect() {
+    let node = hanging_node();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (program, _) = recording_ssh(dir.path());
+    let spec = spec_for(program, &node, &StderrSink::terminal());
+    let (mut runner, _ssh) = runner_for(
+        session_for(&node, Some(operator_key(dir.path()))),
+        did(1),
+        Some(spec),
+    );
+    runner.reconnect();
+    runner.reconnect();
+    assert_eq!(runner.in_flight, Some(Queued::Reconnect));
+    assert_eq!(runner.queued, None);
+    assert_eq!(runner.state.pending, None);
 }

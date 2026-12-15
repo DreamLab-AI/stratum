@@ -1178,3 +1178,26 @@ fn sj42_a_clock_stepped_forward_and_back_does_not_stall_a_schedule() {
         .find(|job| job["scheduled_for"] == mark(m0, 3));
     assert!(next.is_some(), "a job for the occurrence after the reset");
 }
+
+#[test]
+fn sj42_the_first_pass_of_a_clock_hold_warns_with_the_installation_and_end_time() {
+    let work = work_node();
+    let node = &work.node;
+    let application = approved(&work, 0xa1, None);
+    let id = calendar_installation(node, &tenant_a(), &application, FIVE, None);
+    let floor = cursor(node, &id).expect("initial cursor");
+    node.clock.set(floor - 301);
+    wait_for("hold warning", ACT, || {
+        String::from_utf8_lossy(&crate::common::captured())
+            .lines()
+            .any(|line| {
+                line.contains("WARN")
+                    && line.contains("a calendar schedule is held")
+                    && line.contains(&id)
+                    && line.contains(&(floor - 300).to_string())
+            })
+    });
+    assert_eq!(audit(node, "schedule.cursor_held").len(), 1);
+    assert_eq!(cursor(node, &id), Some(floor));
+    assert_eq!(stored_jobs(node, &id).len(), 0);
+}
