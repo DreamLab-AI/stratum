@@ -5,12 +5,13 @@
 //! every node-supplied string through [`safe_text`] (TU23) before it reaches a
 //! `ratatui` `Span`.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, IsTerminal as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -22,11 +23,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 use stratum_node_core::DidNostr;
 
 use crate::error::CliError;
 use crate::exit;
 use crate::output::sanitize;
+use crate::private_file::{self, ModePolicy, PrivateFileError};
 use crate::redact::redact;
 use crate::session::Session;
 use crate::ssh::Tunnel;
@@ -42,11 +46,17 @@ pub(crate) const MIN_WIDTH: u16 = 80;
 /// Minimum terminal height (TU4).
 pub(crate) const MIN_HEIGHT: u16 = 24;
 
-/// How often the Status view refreshes automatically.
+/// How often the Status and Audit views refresh automatically.
 const STATUS_REFRESH: Duration = Duration::from_secs(5);
 
 /// Maximum character width for a single sanitized display string (TU23).
-const MAX_LINE_CHARS: usize = 200;
+const MAX_LINE_CHARS: usize = 512;
+
+/// Maximum size of the `known-nodes` file (64 KiB).
+const MAX_KNOWN_NODES_BYTES: usize = 64 * 1024;
+
+/// Maximum number of audit tail records retained in memory in the TUI.
+const MAX_AUDIT_TAIL_LINES: usize = 500;
 
 /// Options for [`Session::tui`].
 #[derive(Debug, Clone)]
@@ -205,7 +215,7 @@ pub(crate) fn check_terminal_environment(env: TerminalEnv<'_>) -> Result<(), Cli
         return Err(CliError::Local(format!(
             "{why}. Use the plain CLI commands instead: stratum status, stratum member list, \
              stratum invite list, stratum backup list, stratum federation peer list, \
-             stratum workspace list, stratum audit checkpoint"
+             stratum workspace list, stratum audit checkpoint, stratum audit tail"
         )));
     }
     Ok(())
@@ -239,6 +249,14 @@ pub(crate) fn upgrade_lines(node_version: Option<&str>) -> Vec<String> {
     lines
 }
 
+/// DID pinning state for the active TUI session (TU11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinState {
+    Unpinned,
+    Pinned(DidNostr),
+    Mismatched(DidNostr),
+}
+
 /// Complete render state of the TUI, decoupled from I/O so `TestBackend` tests
 /// can inspect every screen directly (TU4, TU20-TU24).
 #[derive(Debug, Clone)]
@@ -249,7 +267,7 @@ pub(crate) struct TuiState {
     pub(crate) color_mode: ColorMode,
     pub(crate) disconnected: bool,
     pub(crate) target_label: String,
-    pub(crate) pinned_did: Option<DidNostr>,
+    pub(crate) pin_state: PinState,
     pub(crate) last_error: Option<String>,
     pub(crate) node_version: Option<String>,
     pub(crate) status_word: String,
@@ -261,6 +279,8 @@ pub(crate) struct TuiState {
     pub(crate) federation_lines: Vec<String>,
     pub(crate) workspace_lines: Vec<String>,
     pub(crate) audit_lines: Vec<String>,
+    pub(crate) audit_cursor: Option<u64>,
+    pub(crate) audit_records: Vec<String>,
 }
 
 impl TuiState {
@@ -272,7 +292,7 @@ impl TuiState {
             color_mode,
             disconnected: false,
             target_label: safe_text(target_label, 80),
-            pinned_did: None,
+            pin_state: PinState::Unpinned,
             last_error: None,
             node_version: None,
             status_word: "LOADING".to_owned(),
@@ -284,13 +304,36 @@ impl TuiState {
             federation_lines: vec!["press r to load federation peers".to_owned()],
             workspace_lines: vec!["press r to load workspace slots".to_owned()],
             audit_lines: vec!["press r to load audit checkpoint".to_owned()],
+            audit_cursor: None,
+            audit_records: Vec::new(),
         }
     }
 
-    pub(crate) fn apply_readyz(&mut self, ready: &Readyz, raw: &serde_json::Value) {
+    /// Applies `/readyz` to state. If a node DID is already pinned and the
+    /// response reports a different DID, marks `PinState::Mismatched` and
+    /// refuses the update without overwriting the pinned DID.
+    pub(crate) fn apply_readyz(
+        &mut self,
+        ready: &Readyz,
+        raw: &serde_json::Value,
+    ) -> Result<(), CliError> {
+        match self.pin_state {
+            PinState::Unpinned => {
+                self.pin_state = PinState::Pinned(ready.node_did);
+            }
+            PinState::Pinned(pinned) | PinState::Mismatched(pinned) => {
+                if ready.node_did != pinned {
+                    self.pin_state = PinState::Mismatched(pinned);
+                    return Err(CliError::Refused(format!(
+                        "node DID changed mid-session: pinned {pinned}, node reported {}; \
+                         refusing further signed requests",
+                        ready.node_did
+                    )));
+                }
+            }
+        }
         self.disconnected = false;
         self.last_error = None;
-        self.pinned_did = Some(ready.node_did);
         self.node_version = Some(ready.version.clone());
         self.restored_hold = ready.restored;
         self.status_word = match ready.status.as_str() {
@@ -324,6 +367,7 @@ impl TuiState {
             }
         }
         self.status_lines = lines;
+        Ok(())
     }
 
     pub(crate) fn active_lines(&self) -> Vec<String> {
@@ -370,7 +414,10 @@ impl TuiState {
             KeyCode::Tab => self.switch(self.screen.next()),
             KeyCode::BackTab => self.switch(self.screen.prev()),
             KeyCode::Down | KeyCode::Char('j') => {
-                self.scroll = self.scroll.saturating_add(1);
+                let max_scroll = self.active_lines().len().saturating_sub(1);
+                if self.scroll < max_scroll {
+                    self.scroll = self.scroll.saturating_add(1);
+                }
                 Action::None
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -536,20 +583,68 @@ pub(crate) fn draw(frame: &mut Frame<'_>, state: &TuiState) {
     }
 }
 
-/// Appends one redacted debug line to `path` when `--debug-log` is set (TU13).
-pub(crate) fn log_debug(path: Option<&Path>, message: &str) {
-    let Some(path) = path else {
+/// Opens and validates `--debug-log` once at startup (TU13).
+///
+/// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, checks that the open
+/// descriptor is a regular file owned by the effective user (or root) with no
+/// group/other permissions (`mode & 0o077 == 0`), and returns an error if not.
+pub(crate) fn open_debug_log(path: &Path) -> Result<File, CliError> {
+    let flags = OFlags::WRONLY
+        | OFlags::CREATE
+        | OFlags::APPEND
+        | OFlags::NOFOLLOW
+        | OFlags::NONBLOCK
+        | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    let fd = rustix::fs::open(path, flags, mode).map_err(|errno| {
+        if errno == Errno::LOOP {
+            CliError::Refused(format!(
+                "debug log {} is a symbolic link; refusing to open",
+                path.display()
+            ))
+        } else {
+            CliError::Local(format!(
+                "cannot open debug log {}: {}",
+                path.display(),
+                io::Error::from(errno)
+            ))
+        }
+    })?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| CliError::Local(format!("cannot stat debug log: {e}")))?;
+    if !meta.is_file() {
+        return Err(CliError::Refused(format!(
+            "debug log {} is not a regular file",
+            path.display()
+        )));
+    }
+    let perm = meta.mode() & 0o7777;
+    if perm & 0o077 != 0 {
+        return Err(CliError::Refused(format!(
+            "debug log {} has mode {perm:04o}; tighten to 0600",
+            path.display()
+        )));
+    }
+    let euid = rustix::process::geteuid();
+    if !euid.is_root() && meta.uid() != euid.as_raw() {
+        return Err(CliError::Refused(format!(
+            "debug log {} is owned by uid {}, not the current user",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    Ok(file)
+}
+
+/// Appends one redacted debug line to the opened `--debug-log` file (TU13).
+pub(crate) fn log_debug(file: Option<&mut File>, message: &str) {
+    let Some(file) = file else {
         return;
     };
     let line = safe_text(message, 400);
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-    {
-        let _ = writeln!(file, "{line}");
-    }
+    let _ = writeln!(file, "{line}");
 }
 
 /// Known-nodes file path (`~/.config/stratum/known-nodes`).
@@ -571,26 +666,115 @@ fn known_nodes_path() -> Option<PathBuf> {
     )
 }
 
+/// Opens or creates the `known-nodes` parent directory with mode `0700`,
+/// checking that it is a real directory owned by the current user (or root).
+fn ensure_private_known_nodes_dir(parent: &Path) -> Result<(), CliError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|e| CliError::Local(format!("cannot create known-nodes dir: {e}")))?;
+    let meta = fs::symlink_metadata(parent)
+        .map_err(|e| CliError::Local(format!("cannot stat known-nodes dir: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CliError::Refused(
+            "known-nodes parent directory is a symlink or not a directory".to_owned(),
+        ));
+    }
+    let euid = rustix::process::geteuid();
+    if !euid.is_root() && meta.uid() != euid.as_raw() {
+        return Err(CliError::Refused(format!(
+            "known-nodes directory {} is owned by uid {}, not the current user",
+            parent.display(),
+            meta.uid()
+        )));
+    }
+    Ok(())
+}
+
 /// Checks or records `destination -> observed` in `path` (mode 0600, TU11).
+///
+/// Uses an advisory `flock` on a sibling `.known-nodes.lock`, reads existing
+/// entries via [`private_file::read`] (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+/// owner-only, `<= 64 KiB`), and writes updates atomically via `O_CREAT |
+/// O_EXCL | O_NOFOLLOW` temp file + `sync_all` + `rename`.
 pub(crate) fn check_or_record_known_node(
     path: &Path,
     destination: &str,
     observed: DidNostr,
 ) -> Result<(), CliError> {
-    if path.exists() {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| CliError::Local(format!("cannot stat known-nodes: {e}")))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::Local("known-nodes path has no parent directory".to_owned()))?;
+    ensure_private_known_nodes_dir(parent)?;
+
+    // Acquire an exclusive advisory lock so concurrent invocations cannot race.
+    let lock_path = parent.join(".known-nodes.lock");
+    let lock_fd = rustix::fs::open(
+        &lock_path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|errno| {
+        CliError::Local(format!(
+            "cannot open known-nodes lock: {}",
+            io::Error::from(errno)
+        ))
+    })?;
+    let lock_file = File::from(lock_fd);
+    lock_file
+        .lock()
+        .map_err(|e| CliError::Local(format!("cannot lock known-nodes: {e}")))?;
+
+    let existing = match private_file::read(path, MAX_KNOWN_NODES_BYTES, ModePolicy::OwnerOnly) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes.to_vec())
+                .map_err(|_| CliError::Refused("known-nodes file is not valid UTF-8".to_owned()))?;
+            Some(text)
+        }
+        Err(PrivateFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(PrivateFileError::Symlink | PrivateFileError::NotRegularFile) => {
             return Err(CliError::Refused(
                 "known-nodes file is a symlink or not a regular file".to_owned(),
             ));
         }
-        let text = fs::read_to_string(path)
-            .map_err(|e| CliError::Local(format!("cannot read known-nodes: {e}")))?;
+        Err(PrivateFileError::TooPermissive { mode }) => {
+            return Err(CliError::Refused(format!(
+                "known-nodes file has mode {mode:04o}; tighten to 0600"
+            )));
+        }
+        Err(PrivateFileError::WrongOwner { uid }) => {
+            return Err(CliError::Refused(format!(
+                "known-nodes file is owned by uid {uid}, not the current user"
+            )));
+        }
+        Err(PrivateFileError::TooLarge { limit }) => {
+            return Err(CliError::Refused(format!(
+                "known-nodes file exceeds {limit} bytes"
+            )));
+        }
+        Err(PrivateFileError::Io(e)) => {
+            return Err(CliError::Local(format!("cannot read known-nodes: {e}")));
+        }
+        Err(PrivateFileError::AlreadyExists) => {
+            return Err(CliError::Local(
+                "unexpected file-exists error reading known-nodes".to_owned(),
+            ));
+        }
+    };
+
+    if let Some(text) = &existing {
         for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            let (Some(dest), Some(did_str)) = (parts.next(), parts.next()) else {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let (Some(dest), Some(did_str), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(CliError::Refused(
+                    "known-nodes file contains a malformed line".to_owned(),
+                ));
             };
             if dest == destination {
                 let recorded: DidNostr = did_str.parse().map_err(|_| {
@@ -606,45 +790,137 @@ pub(crate) fn check_or_record_known_node(
             }
         }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| CliError::Local(format!("cannot create known-nodes dir: {e}")))?;
+
+    let mut updated = existing.unwrap_or_default();
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| CliError::Local(format!("cannot open known-nodes: {e}")))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| CliError::Local(format!("cannot stat known-nodes: {e}")))?;
-    if meta.uid() == rustix::process::geteuid().as_raw() && (meta.mode() & 0o777) != 0o600 {
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    let _ = std::fmt::Write::write_fmt(&mut updated, format_args!("{destination} {observed}\n"));
+    if updated.len() > MAX_KNOWN_NODES_BYTES {
+        return Err(CliError::Refused(format!(
+            "known-nodes file would exceed {MAX_KNOWN_NODES_BYTES} bytes"
+        )));
     }
-    writeln!(file, "{destination} {observed}")
-        .map_err(|e| CliError::Local(format!("cannot write known-nodes: {e}")))?;
+    write_known_nodes_atomic(parent, path, updated.as_bytes())?;
+    drop(lock_file);
     Ok(())
 }
 
-/// Restores terminal state on drop even if a panic or error occurs.
+/// Writes `bytes` to `path` atomically via an `O_CREAT | O_EXCL | O_NOFOLLOW`
+/// temp file in `parent`, `sync_all`, `rename`, and directory sync.
+fn write_known_nodes_atomic(parent: &Path, path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let tmp_path = parent.join(format!(".known-nodes.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    let tmp_fd = rustix::fs::open(
+        &tmp_path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|errno| {
+        CliError::Local(format!(
+            "cannot create known-nodes temp file: {}",
+            io::Error::from(errno)
+        ))
+    })?;
+    let mut tmp_file = File::from(tmp_fd);
+    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Local(format!("cannot write known-nodes: {e}")));
+    }
+    drop(tmp_file);
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        CliError::Local(format!("cannot replace known-nodes: {e}"))
+    })?;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Restores terminal state on drop AND on release-mode panic (`panic = "abort"`).
 struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self, CliError> {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+            prev_hook(info);
+        }));
+        enable_raw_mode().map_err(|e| CliError::Local(format!("cannot enable raw mode: {e}")))?;
+        let guard = Self;
+        execute!(io::stdout(), EnterAlternateScreen)
+            .map_err(|e| CliError::Local(format!("cannot enter alternate screen: {e}")))?;
+        Ok(guard)
+    }
+}
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
     }
 }
 
-fn refresh_screen(session: &Session, state: &mut TuiState, debug_log: Option<&Path>) {
-    log_debug(debug_log, &format!("refresh {:?}", state.screen));
+fn refresh_audit_screen(session: &Session, state: &mut TuiState) -> Result<(), CliError> {
+    let cp = session.audit_checkpoint_view()?;
+    let tail = if let Some(cursor) = state.audit_cursor {
+        session.audit_tail_view(Some(cursor), Some(50))?
+    } else {
+        let first = session.audit_tail_view(None, Some(50))?;
+        if first.value.has_more {
+            let start = first.value.latest_sequence.saturating_sub(50);
+            session.audit_tail_view(Some(start), Some(50))?
+        } else {
+            first
+        }
+    };
+    if let Some(last) = tail.value.records.last() {
+        state.audit_cursor = Some(last.sequence);
+    } else if state.audit_cursor.is_none() {
+        state.audit_cursor = Some(tail.value.latest_sequence);
+    }
+    let new_lines: Vec<String> = audit_tail_lines(&tail.value)
+        .into_iter()
+        .map(|l| safe_text(&l, MAX_LINE_CHARS))
+        .collect();
+    if state.audit_records.is_empty() {
+        state.audit_records = new_lines;
+    } else if !tail.value.records.is_empty() {
+        state.audit_records.extend(new_lines);
+        if state.audit_records.len() > MAX_AUDIT_TAIL_LINES {
+            let drop_n = state.audit_records.len() - MAX_AUDIT_TAIL_LINES;
+            state.audit_records.drain(..drop_n);
+        }
+    }
+    let mut lines: Vec<String> = checkpoint_lines(&cp.value)
+        .into_iter()
+        .map(|l| safe_text(&l, MAX_LINE_CHARS))
+        .collect();
+    lines.push(String::new());
+    lines.extend(state.audit_records.iter().cloned());
+    state.audit_lines = lines;
+    Ok(())
+}
+
+fn refresh_screen(session: &Session, state: &mut TuiState, mut debug_log: Option<&mut File>) {
+    log_debug(
+        debug_log.as_deref_mut(),
+        &format!("refresh {:?}", state.screen),
+    );
+    if matches!(state.pin_state, PinState::Mismatched(_)) {
+        state.last_error = Some(safe_text(
+            "node DID changed mid-session; refusing further signed requests (press q to quit)",
+            MAX_LINE_CHARS,
+        ));
+        return;
+    }
     let res: Result<(), CliError> = match state.screen {
         Screen::Status | Screen::Upgrade => match session.status_view() {
-            Ok(view) => {
-                state.apply_readyz(&view.ready, &view.raw);
-                Ok(())
-            }
+            Ok(view) => state.apply_readyz(&view.ready, &view.raw),
             Err(err) => Err(err),
         },
         Screen::Members => match session.member_list_view() {
@@ -697,26 +973,7 @@ fn refresh_screen(session: &Session, state: &mut TuiState, debug_log: Option<&Pa
             }
             Err(err) => Err(err),
         },
-        Screen::Audit => match (
-            session.audit_checkpoint_view(),
-            session.audit_tail_view(None, Some(50)),
-        ) {
-            (Ok(cp), Ok(tail)) => {
-                let mut lines: Vec<String> = checkpoint_lines(&cp.value)
-                    .into_iter()
-                    .map(|l| safe_text(&l, MAX_LINE_CHARS))
-                    .collect();
-                lines.push(String::new());
-                lines.extend(
-                    audit_tail_lines(&tail.value)
-                        .into_iter()
-                        .map(|l| safe_text(&l, MAX_LINE_CHARS)),
-                );
-                state.audit_lines = lines;
-                Ok(())
-            }
-            (Err(err), _) | (_, Err(err)) => Err(err),
-        },
+        Screen::Audit => refresh_audit_screen(session, state),
     };
     match res {
         Ok(()) => {
@@ -750,16 +1007,26 @@ impl Session {
             stdout_tty: io::stdout().is_terminal(),
         })?;
 
+        let mut debug_log = match options.debug_log.as_deref() {
+            Some(path) => Some(open_debug_log(path)?),
+            None => None,
+        };
+
         // Open SSH Unix-socket forward when --ssh is given (TU10).
         let (_tunnel, active_session, target_label) = if let Some(dest) = &options.ssh {
+            if options.admin_port == 0 {
+                return Err(CliError::Usage(
+                    "--admin-port must be between 1 and 65535".to_owned(),
+                ));
+            }
+            let url: LoopbackUrl = format!("http://127.0.0.1:{}", options.admin_port)
+                .parse()
+                .map_err(|e| CliError::Local(format!("invalid admin port URL: {e}")))?;
             let program = options
                 .ssh_program
                 .as_deref()
                 .unwrap_or_else(|| Path::new("ssh"));
             let tunnel = Tunnel::open(program, dest, options.admin_port)?;
-            let url: LoopbackUrl = format!("http://127.0.0.1:{}", options.admin_port)
-                .parse()
-                .map_err(|e| CliError::Local(format!("invalid admin port URL: {e}")))?;
             let forwarded = self.for_node(url, Some(tunnel.socket().to_path_buf()));
             (Some(tunnel), forwarded, dest.clone())
         } else {
@@ -779,9 +1046,14 @@ impl Session {
                 )));
             }
         } else if let Some(dest) = &options.ssh {
-            if let Some(kn_path) = known_nodes_path() {
-                check_or_record_known_node(&kn_path, dest, observed)?;
-            }
+            let kn_path = known_nodes_path().ok_or_else(|| {
+                CliError::Usage(
+                    "cannot locate known-nodes file (neither XDG_CONFIG_HOME nor HOME is set \
+                     to an absolute path); pass --expect-node <DID> to pin the node"
+                        .to_owned(),
+                )
+            })?;
+            check_or_record_known_node(&kn_path, dest, observed)?;
         }
 
         let color_mode = if std::env::var_os("NO_COLOR").is_some() {
@@ -790,16 +1062,10 @@ impl Session {
             ColorMode::Color
         };
         let mut state = TuiState::new(&target_label, color_mode);
-        state.apply_readyz(&initial.ready, &initial.raw);
-        log_debug(
-            options.debug_log.as_deref(),
-            &format!("connected to {observed}"),
-        );
+        state.apply_readyz(&initial.ready, &initial.raw)?;
+        log_debug(debug_log.as_mut(), &format!("connected to {observed}"));
 
-        enable_raw_mode().map_err(|e| CliError::Local(format!("cannot enable raw mode: {e}")))?;
-        execute!(io::stdout(), EnterAlternateScreen)
-            .map_err(|e| CliError::Local(format!("cannot enter alternate screen: {e}")))?;
-        let _guard = TerminalGuard;
+        let _guard = TerminalGuard::enter()?;
 
         let backend = CrosstermBackend::new(io::stdout());
         let mut terminal = Terminal::new(backend)
@@ -820,12 +1086,8 @@ impl Session {
                     match state.handle_key(key) {
                         Action::Quit => break,
                         Action::Refresh => {
-                            refresh_screen(
-                                &active_session,
-                                &mut state,
-                                options.debug_log.as_deref(),
-                            );
-                            if state.screen == Screen::Status {
+                            refresh_screen(&active_session, &mut state, debug_log.as_mut());
+                            if matches!(state.screen, Screen::Status | Screen::Audit) {
                                 last_status = Instant::now();
                             }
                         }
@@ -836,7 +1098,7 @@ impl Session {
             if matches!(state.screen, Screen::Status | Screen::Audit)
                 && last_status.elapsed() >= STATUS_REFRESH
             {
-                refresh_screen(&active_session, &mut state, options.debug_log.as_deref());
+                refresh_screen(&active_session, &mut state, debug_log.as_mut());
                 last_status = Instant::now();
             }
         }
@@ -933,12 +1195,19 @@ mod tests {
             "proxy": true,
             "runner": false
         });
-        state.apply_readyz(&ready, &raw);
+        state.apply_readyz(&ready, &raw).expect("apply readyz");
         let rendered = render_to_string(&state, 100, 28);
         assert!(rendered.contains("DEGRADED"), "{rendered}");
         assert!(rendered.contains("[RESTORE HOLD]"), "{rendered}");
         assert!(rendered.contains("signer: reachable"), "{rendered}");
         assert!(rendered.contains("pod: unreachable"), "{rendered}");
+
+        // Mid-session DID change is refused and does not overwrite pinned_did.
+        let mut swapped = ready;
+        swapped.node_did = NostrSecretKey::from_bytes(&[8u8; 32]).unwrap().public();
+        let err = state.apply_readyz(&swapped, &raw).unwrap_err();
+        assert!(err.to_string().contains("changed mid-session"), "{err}");
+        assert_eq!(state.pin_state, PinState::Mismatched(did));
     }
 
     #[test]
@@ -955,7 +1224,7 @@ mod tests {
     fn tu23_escapes_esc_osc8_bidi_and_truncates_overlong_names() {
         let mut state = TuiState::new("127.0.0.1:7460", ColorMode::NoColor);
         state.screen = Screen::Members;
-        let long_name = "x".repeat(300);
+        let long_name = "x".repeat(600);
         state.members_lines = vec![
             "alice\x1b[31mred\x1b]8;;https://evil.example\x07\u{202e}spoof".to_owned(),
             long_name,
@@ -991,6 +1260,8 @@ mod tests {
 
     #[test]
     fn tu11_known_nodes_records_and_refuses_mismatch() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("known-nodes");
         let did_a = NostrSecretKey::from_bytes(&[1u8; 32]).unwrap().public();
@@ -1002,6 +1273,18 @@ mod tests {
         assert!(msg.contains(&did_a.to_string()), "{msg}");
         assert!(msg.contains(&did_b.to_string()), "{msg}");
         assert!(msg.contains("SSH host key"), "{msg}");
+
+        // Loose permissions on known-nodes are refused.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let err = check_or_record_known_node(&path, "alice@host.example", did_a).unwrap_err();
+        assert!(err.to_string().contains("0600"), "{err}");
+
+        // Dangling symlink at known-nodes is refused (no O_NOFOLLOW bypass).
+        let link_path = dir.path().join("known-nodes-link");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), &link_path)
+            .expect("symlink");
+        let err = check_or_record_known_node(&link_path, "alice@host.example", did_a).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
     }
 
     #[test]
@@ -1010,8 +1293,15 @@ mod tests {
         let path = dir.path().join("debug.log");
         let secret = "Nostr eyJzaWciOiJzZWNyZXQtdG9rZW4taGVyZSJ9";
         crate::redact::register_text_secret(secret);
-        log_debug(Some(&path), &format!("Authorization: {secret}"));
+        let mut file = open_debug_log(&path).expect("open debug log");
+        log_debug(Some(&mut file), &format!("Authorization: {secret}"));
         let text = fs::read_to_string(&path).expect("read log");
         assert!(!text.contains("eyJzaWci"), "auth leaked: {text}");
+
+        // Symlink debug log is refused.
+        let link = dir.path().join("debug-link.log");
+        std::os::unix::fs::symlink(dir.path().join("other.log"), &link).expect("symlink");
+        let err = open_debug_log(&link).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
     }
 }

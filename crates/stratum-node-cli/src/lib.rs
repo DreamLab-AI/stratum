@@ -122,7 +122,7 @@
 //! # }
 //! ```
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 compile_error!("stratum-node-cli supports Unix only: key files rely on Unix permission bits");
 
 #[cfg(windows)]
