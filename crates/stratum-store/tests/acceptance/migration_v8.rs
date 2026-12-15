@@ -76,9 +76,9 @@ fn sj66_a_schema_7_database_opens_at_schema_8_in_one_transaction() {
     assert_eq!(version(&path), 7, "read-only did not migrate");
 
     let store = Store::open(&path).expect("migrates");
-    assert_eq!(DB_SCHEMA_VERSION, 10);
-    assert_eq!(store.schema_version(), 10);
-    assert_eq!(version(&path), 10);
+    assert_eq!(DB_SCHEMA_VERSION, 11);
+    assert_eq!(store.schema_version(), 11);
+    assert_eq!(version(&path), 11);
     store.verify_audit().expect("the chain is whole");
 
     // One store.migrated record, from 7 to 8, after an unchanged chain.
@@ -95,7 +95,7 @@ fn sj66_a_schema_7_database_opens_at_schema_8_in_one_transaction() {
     let last = migrated.last().expect("a migration record");
     assert_eq!(last.actor(), Actor::System);
     assert_eq!(last.detail()["from"], "7");
-    assert_eq!(last.detail()["to"], "10");
+    assert_eq!(last.detail()["to"], "11");
 
     // The table exists and is empty; every earlier row is as it was.
     assert_eq!(rows(&path, "installation_secret").len(), 0);
@@ -103,7 +103,17 @@ fn sj66_a_schema_7_database_opens_at_schema_8_in_one_transaction() {
         .iter()
         .map(|t| rows(&path, t).join("\n"))
         .collect();
-    assert_eq!(tables_after, tables_before, "every earlier row as it was");
+    // Schema 11 adds two nullable columns, `schedule_floor` and `schedule_hold_noted`, to `installation`.
+    assert_eq!(
+        tables_after[0].strip_suffix("|Null|Null"),
+        Some(tables_before[0].as_str()),
+        "installation row kept with new trailing schedule_floor"
+    );
+    assert_eq!(
+        tables_after[1..],
+        tables_before[1..],
+        "every earlier row as it was"
+    );
 
     // Opening again migrates nothing.
     drop(store);

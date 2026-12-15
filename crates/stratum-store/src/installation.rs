@@ -46,7 +46,9 @@ use crate::lease::{revoke_and_cancel, LeaseRef, Scope};
 use crate::membership::{member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schedule::{self, MissedReason};
-use crate::schema::{DB_SCHEMA_VERSION, STEP4_SCHEMA_VERSION, STEP7_SCHEMA_VERSION};
+use crate::schema::{
+    DB_SCHEMA_VERSION, STEP10_SCHEMA_VERSION, STEP4_SCHEMA_VERSION, STEP7_SCHEMA_VERSION,
+};
 use crate::slot::{self, Reservation, WorkspaceSlot};
 use crate::store::{mutation_detail, Store};
 
@@ -393,6 +395,8 @@ pub struct Installation {
     missed: MissedPolicy,
     paused: bool,
     cursor: Option<UnixTime>,
+    floor: Option<UnixTime>,
+    held: Option<UnixTime>,
     schedule_rev: u64,
 }
 
@@ -503,6 +507,21 @@ impl Installation {
     /// before consent and without a calendar schedule.
     pub fn schedule_cursor(&self) -> Option<UnixTime> {
         self.cursor
+    }
+
+    /// Returns the calendar schedule's durable floor: a backward clock step
+    /// never resets `schedule_cursor` below this time (issue #46).
+    pub fn schedule_floor(&self) -> Option<UnixTime> {
+        self.floor
+    }
+
+    /// Returns the time the hold last recorded for this schedule ends
+    /// (`schedule.cursor_held`): the cursor less the clock-step tolerance.
+    /// It is cleared when the schedule moves, is reset, is changed, or the
+    /// scheduler next finds nothing to run after the hold has ended, so it
+    /// is stale only between those events.
+    pub fn schedule_held_until(&self) -> Option<UnixTime> {
+        self.held
     }
 
     /// Returns how many times the schedule has been set, paused or
@@ -673,13 +692,23 @@ pub enum InstallationTarget<'a> {
     Installation(&'a str),
 }
 
-/// The columns [`read_installation`] reads, on a schema 7 file. Every
+/// The columns [`read_installation`] reads, on a schema 11 file. Every
 /// query names the table `i`.
 pub(crate) const INSTALLATION_SELECT: &str = "
 SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, i.workspace_mode, i.state,
        i.app_pk, i.created_at, i.activated_at, i.withdrawn_at, i.removed_at,
        i.schedule_cron, i.schedule_missed, i.schedule_paused, i.schedule_cursor, i.schedule_rev,
-       i.schedule_tz
+       i.schedule_tz, i.schedule_floor, i.schedule_hold_noted
+FROM installation i
+";
+
+/// The same shape read from a schema 7 to 10 file opened read-only, which
+/// has schedule columns but no `schedule_floor`.
+const INSTALLATION_SELECT_V7_TO_V10: &str = "
+SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, i.workspace_mode, i.state,
+       i.app_pk, i.created_at, i.activated_at, i.withdrawn_at, i.removed_at,
+       i.schedule_cron, i.schedule_missed, i.schedule_paused, i.schedule_cursor, i.schedule_rev,
+       i.schedule_tz, i.activated_at, NULL
 FROM installation i
 ";
 
@@ -689,7 +718,7 @@ FROM installation i
 const INSTALLATION_SELECT_BEFORE_V7: &str = "
 SELECT i.id, i.application_id, i.owner, i.generation, i.schedule_secs, i.workspace_mode, i.state,
        i.app_pk, i.created_at, i.activated_at, i.withdrawn_at, i.removed_at,
-       NULL, 'run_latest', 0, NULL, 1, 'UTC'
+       NULL, 'run_latest', 0, NULL, 1, 'UTC', NULL, NULL
 FROM installation i
 ";
 
@@ -697,6 +726,8 @@ FROM installation i
 const fn installation_select(schema: u32) -> &'static str {
     if schema < STEP7_SCHEMA_VERSION {
         INSTALLATION_SELECT_BEFORE_V7
+    } else if schema <= STEP10_SCHEMA_VERSION {
+        INSTALLATION_SELECT_V7_TO_V10
     } else {
         INSTALLATION_SELECT
     }
@@ -740,6 +771,14 @@ fn read_installation(row: &Row<'_>) -> Result<Installation, DatabaseError> {
             .transpose()?,
         schedule_rev: from_sql_int(row.get(16)?, "schedule_rev")?,
         tz: row.get(17)?,
+        floor: row
+            .get::<_, Option<i64>>(18)?
+            .map(time_from_sql)
+            .transpose()?,
+        held: row
+            .get::<_, Option<i64>>(19)?
+            .map(time_from_sql)
+            .transpose()?,
     })
 }
 
@@ -1304,7 +1343,8 @@ impl Store {
         let changed = tx.execute(
             "UPDATE installation SET state = 'active', activated_at = ?2, consent_request = ?3, \
              consent_event = ?4, \
-             schedule_cursor = CASE WHEN schedule_cron IS NULL THEN NULL ELSE ?2 END \
+             schedule_cursor = CASE WHEN schedule_cron IS NULL THEN NULL ELSE ?2 END, \
+             schedule_floor = CASE WHEN schedule_cron IS NULL THEN NULL ELSE ?2 END \
              WHERE id = ?1 AND state = 'pending_consent'",
             params![id, at, consent.request, consent.event],
         )?;
@@ -1844,10 +1884,26 @@ impl Store {
             ScheduleChange::Pause => (old_text, found.tz.as_str(), found.missed, true),
             ScheduleChange::Resume => (old_text, found.tz.as_str(), found.missed, false),
         };
+        // The floor only rises, except that a floor already more than the
+        // tolerance ahead of the clock (a change made while the clock was
+        // stepped forward) is replaced by the time of this explicit act.
+        let now = bound.now();
+        let replaced_floor = found.floor.filter(|floor| {
+            floor.as_secs()
+                > now
+                    .as_secs()
+                    .saturating_add(schedule::CLOCK_STEP_SLACK_SECS)
+        });
+        let new_floor = match found.floor {
+            Some(floor) if replaced_floor.is_none() => floor.max(now),
+            _ => now,
+        };
         let changed = tx.execute(
             "UPDATE installation SET schedule_cron = ?2, schedule_missed = ?3, \
              schedule_paused = ?4, schedule_rev = schedule_rev + 1, \
              schedule_cursor = CASE WHEN state = 'active' THEN ?5 ELSE NULL END, \
+             schedule_hold_noted = NULL, \
+             schedule_floor = CASE WHEN state = 'active' THEN ?9 ELSE NULL END, \
              schedule_changes_from = ?6, schedule_changes = ?7, schedule_tz = ?8 \
              WHERE id = ?1 AND state IN ('pending_consent', 'active') \
                AND schedule_cron IS NOT NULL",
@@ -1859,7 +1915,8 @@ impl Store {
                 time_to_sql(bound.now())?,
                 time_to_sql(window_from)?,
                 to_sql_int(window_changes)?,
-                tz
+                tz,
+                time_to_sql(new_floor)?
             ],
         )?;
         if changed != 1 {
@@ -1876,6 +1933,9 @@ impl Store {
         detail.insert("missed".to_owned(), missed.as_str().to_owned());
         detail.insert("paused".to_owned(), paused.to_string());
         detail.insert("rev".to_owned(), updated.schedule_rev.to_string());
+        if let Some(floor) = replaced_floor.filter(|_| found.state == InstallationState::Active) {
+            detail.insert("replaced_floor".to_owned(), floor.as_secs().to_string());
+        }
         audit::append(
             &tx,
             bound.now(),

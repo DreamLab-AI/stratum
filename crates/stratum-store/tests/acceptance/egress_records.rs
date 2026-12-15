@@ -789,7 +789,7 @@ fn sj108_a_schema_8_database_opens_at_schema_9_in_one_transaction() {
     drop(before);
 
     let store = Store::open(&path).expect("migrates");
-    assert_eq!(store.schema_version(), 10);
+    assert_eq!(store.schema_version(), 11);
     store.verify_audit().expect("the chain is whole");
     let migrated: Vec<_> = store
         .audit_entries(0, 10_000)
@@ -800,7 +800,7 @@ fn sj108_a_schema_8_database_opens_at_schema_9_in_one_transaction() {
         .collect();
     let last = migrated.last().expect("a migration record");
     assert_eq!(last.detail()["from"], "8");
-    assert_eq!(last.detail()["to"], "10");
+    assert_eq!(last.detail()["to"], "11");
     assert_eq!(
         store.audit_entries(0, 10_000).expect("audit").len(),
         audit_before + 1,
@@ -1298,7 +1298,7 @@ fn sj139_a_schema_9_file_opens_at_schema_10_and_keeps_exactly_what_was_consented
     drop(old);
 
     let store = Store::open(&path).expect("migrates");
-    assert_eq!(store.schema_version(), 10);
+    assert_eq!(store.schema_version(), 11);
     store.verify_audit().expect("the chain is whole");
     let migrated: Vec<_> = store
         .audit_entries(0, 10_000)
@@ -1309,7 +1309,7 @@ fn sj139_a_schema_9_file_opens_at_schema_10_and_keeps_exactly_what_was_consented
         .collect();
     let last = migrated.last().expect("a migration record");
     assert_eq!(last.detail()["from"], "9");
-    assert_eq!(last.detail()["to"], "10");
+    assert_eq!(last.detail()["to"], "11");
     assert_eq!(
         store
             .application_egress_approval(&hex_id(APPLICATION))

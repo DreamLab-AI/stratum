@@ -184,6 +184,11 @@ pub mod action {
     /// time, as a stepped clock leaves it, and was set to the node's time
     /// (Step 4f): `from` and `to`.
     pub const SCHEDULE_CURSOR_RESET: &str = "schedule.cursor_reset";
+    /// A calendar schedule's cursor and durable floor both lay more than
+    /// 300 s after the node's time, so the schedule is held (issue #46):
+    /// `until` (when the hold ends, the cursor less 300 s), `floor`,
+    /// `cursor` and `now`. Written once per hold episode.
+    pub const SCHEDULE_CURSOR_HELD: &str = "schedule.cursor_held";
     /// A secret's value was set or replaced at the signer, by the
     /// installation's owner, or the controller found one the signer holds
     /// that its store did not record (Step 4f, slice 2). Names the secret
@@ -259,7 +264,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 80] = [
+    pub(crate) const RESERVED: [&str; 81] = [
         GENESIS,
         BACKUP_DELETED,
         NODE_DID_RECORDED,
@@ -331,6 +336,7 @@ pub mod action {
         INSTALLATION_SCHEDULE_CHANGED,
         SCHEDULE_MISSED,
         SCHEDULE_CURSOR_RESET,
+        SCHEDULE_CURSOR_HELD,
         SECRET_SET,
         SECRET_DELETED,
         SECRET_RELEASED,

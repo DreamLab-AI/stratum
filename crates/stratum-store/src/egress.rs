@@ -27,7 +27,7 @@ use stratum_node_core::{DidNostr, EgressApproval, EgressDestination, LanDestinat
 
 use crate::audit::{self, action, Actor, AuditDetail};
 use crate::db::{did_from_sql, from_sql_int, time_from_sql, time_to_sql, DatabaseError};
-use crate::schema::DB_SCHEMA_VERSION;
+use crate::schema::STEP10_SCHEMA_VERSION;
 use crate::store::Store;
 
 /// The most distinct destinations one lease may hold usage rows for.
@@ -194,7 +194,7 @@ impl Store {
         &self,
         application: &str,
     ) -> Result<EgressApproval, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP10_SCHEMA_VERSION {
             return Ok(EgressApproval::default());
         }
         approval_of(&self.conn, application)
@@ -210,7 +210,7 @@ impl Store {
         &self,
         installation: &str,
     ) -> Result<Option<EgressConsentRecord>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP10_SCHEMA_VERSION {
             return Ok(None);
         }
         let row = self
@@ -279,7 +279,7 @@ impl Store {
         &self,
         lease: Option<&str>,
     ) -> Result<Vec<EgressLeaseInput>, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP10_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
@@ -366,7 +366,7 @@ impl Store {
     ///
     /// [`DatabaseError`].
     pub fn egress_day_bytes(&self, owner: DidNostr, day: u64) -> Result<u64, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP10_SCHEMA_VERSION {
             return Ok(0);
         }
         let bytes: Option<i64> = self
@@ -401,7 +401,7 @@ impl Store {
         now: UnixTime,
         rows: &[EgressUsageRow],
     ) -> Result<EgressRecorded, DatabaseError> {
-        if self.schema < DB_SCHEMA_VERSION {
+        if self.schema < STEP10_SCHEMA_VERSION {
             return Ok(EgressRecorded::default());
         }
         let tx = self.write()?;
