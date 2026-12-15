@@ -4791,6 +4791,60 @@ async fn a_workspace_worker_whose_limits_were_not_applied_is_removed_and_refused
     }
 }
 
+/// Issue #74: an existing worker is read back at every ensure. A read that
+/// succeeds and differs recreates it; a read that fails keeps it, as it says
+/// nothing about the limits; a matching read reuses it.
+#[tokio::test]
+async fn an_existing_workers_limits_are_read_back_and_only_a_mismatch_recreates_it() {
+    let site = Site::new();
+    site.plant_marker(&marker_for("slot0", did(2), 1));
+    let runner = site.workspace_runner(WorkspaceExtras::default()).await;
+    let first = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("starts");
+    let id = crate::backend::ContainerId::parse(&first.container_id).expect("a full id");
+
+    let same = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("reused");
+    assert!(same.reused, "limits that read back as asked reuse it");
+
+    // The files cannot be read: the worker, and its sessions, are kept.
+    site.backend.set_cgroup_mode(&id, LimitsMode::Withhold);
+    let kept = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("a read error does not refuse the attach");
+    assert!(kept.reused, "a read error keeps the worker");
+    assert_eq!(kept.container_id, first.container_id);
+    assert!(
+        !force_removed(&site, &first.container_id),
+        "a read error never removes the worker"
+    );
+    assert_eq!(site.backend.container_count(), 1);
+
+    // The files read and differ: the worker is recreated, once.
+    site.backend.set_cgroup_mode(&id, LimitsMode::SwapUnlimited);
+    let replaced = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("recreated");
+    assert!(!replaced.reused, "a mismatch recreates the worker");
+    assert_ne!(replaced.container_id, first.container_id);
+    assert!(force_removed(&site, &first.container_id));
+    assert_eq!(site.backend.container_count(), 1);
+    let again = runner
+        .ensure_workspace(&ensure_for(did(2), "slot0"))
+        .await
+        .expect("reused");
+    assert!(
+        again.reused,
+        "the new worker's limits read back and it is reused"
+    );
+}
+
 /// Finding 8.2: a running worker made from another image, or under other
 /// limits than the configuration gives now, is replaced, not reused.
 #[tokio::test]

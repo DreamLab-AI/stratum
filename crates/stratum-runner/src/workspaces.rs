@@ -185,6 +185,23 @@ pub(crate) const fn member_dir_refusal(dir: MemberDir) -> (&'static str, &'stati
     }
 }
 
+/// The outcome of reading a workspace worker's cgroup limits back.
+///
+/// A new worker must read `Applied` or it is removed. An existing worker is
+/// recreated only on `Mismatch`, a read that succeeded and differs: an
+/// `Unreadable` result (a changed cgroup layout, a transient error) says
+/// nothing about the limits, so the worker, and its member's tmux sessions,
+/// are kept and the failure is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitsReadback {
+    /// Every limit file reads as the spec asked.
+    Applied,
+    /// The files were read and at least one differs.
+    Mismatch,
+    /// The files could not be read.
+    Unreadable,
+}
+
 impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// The tenant daemon's data root, as it reports it: the start keeps
     /// every project mount source clear of it (PM30).
@@ -447,7 +464,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             // operator who changes the workspace image or tightens a limit
             // must not leave the old worker running under the new setting.
             let drifted = config_differences(&existing.profile, &spec);
-            if identity && differing.is_empty() && drifted.is_empty() {
+            // Issue #74: only a read that succeeds and differs recreates it.
+            let mismatch =
+                self.workspace_limits_readback(&existing.id, &spec) == LimitsReadback::Mismatch;
+            if identity && differing.is_empty() && drifted.is_empty() && !mismatch {
                 return Ok(WorkspaceEnsured {
                     container_id: existing.id.as_str().to_owned(),
                     slot: request.slot.clone(),
@@ -460,6 +480,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     container = %name,
                     ?differing,
                     ?drifted,
+                    limits_mismatch = mismatch,
                     "workspace worker differs from the configuration; recreating it"
                 );
             }
@@ -540,7 +561,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         // A daemon without cgroup delegation drops the limits without a
         // word. A worker that runs for days must not be the one place they
         // are never read back: it is killed and removed, as a job is.
-        if !self.workspace_limits_applied(&handle.id, spec) {
+        if self.workspace_limits_readback(&handle.id, spec) != LimitsReadback::Applied {
             // Forced, so a failed kill cannot leave it; one the daemon will
             // not remove holds its owner (PM32).
             self.remove_or_hold(owner, &handle.id, &spec.name).await;
@@ -552,21 +573,23 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         Ok(handle)
     }
 
-    /// Whether the four cgroup limit files of the started worker read back as
-    /// its spec asked.
-    fn workspace_limits_applied(&self, id: &ContainerId, spec: &ContainerSpec) -> bool {
+    /// Reads the four cgroup limit files of a worker back and compares them
+    /// with what its spec asked.
+    fn workspace_limits_readback(&self, id: &ContainerId, spec: &ContainerSpec) -> LimitsReadback {
         let wanted = CgroupLimits::expected(&spec_limits(spec));
         match self.cgroup.read(id) {
             Ok(read) => {
                 let mismatches = read.mismatches(&wanted);
-                if !mismatches.is_empty() {
+                if mismatches.is_empty() {
+                    LimitsReadback::Applied
+                } else {
                     tracing::warn!(%id, ?mismatches, "workspace worker limits not applied");
+                    LimitsReadback::Mismatch
                 }
-                mismatches.is_empty()
             }
             Err(err) => {
-                tracing::warn!(%id, error = %err, "workspace worker limits not readable");
-                false
+                tracing::warn!(%id, error = %err, "workspace worker limits not readable; an existing worker is kept");
+                LimitsReadback::Unreadable
             }
         }
     }
