@@ -546,6 +546,7 @@ impl Refusal {
             WriteRefusal::OwnerNotMember => Self::not_found("owner_not_member"),
             WriteRefusal::OverQuota => Self::over_quota(),
             WriteRefusal::Paused => Self::unavailable("pod writes are paused", "writes_paused")
+                .with_header("Stratum-Busy", "gate")
                 .with_header("Retry-After", PAUSED_RETRY_AFTER_SECS.to_string()),
             WriteRefusal::LowSpace => Self::new(
                 507,
@@ -1500,6 +1501,7 @@ async fn pod(
     }
     let budget_busy = || {
         Refusal::unavailable("the gate is holding too many request bodies", "body_budget")
+            .with_header("Stratum-Busy", "gate")
             .with_header("Retry-After", BUDGET_RETRY_AFTER_SECS.to_string())
     };
     let proxy_reservation = if is_app {
@@ -2435,6 +2437,9 @@ mod tests {
 
     #[test]
     fn origin_wide_and_unknown_fields_are_not_relayed() {
+        for name in ["Stratum-Busy", "Stratum-Hold"] {
+            assert!(!is_pod_relayed_field(name), "{name} dropped");
+        }
         for name in ORIGIN_WIDE {
             assert!(!is_pod_relayed_field(name), "{name} dropped");
             assert!(

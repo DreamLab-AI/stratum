@@ -89,6 +89,8 @@ pub(crate) struct Head {
     pub(crate) retry_after: Option<String>,
     /// The gate's own start-hold marker (`Stratum-Hold: start`).
     pub(crate) start_hold: bool,
+    /// A pause or body budget refusal before forwarding the request.
+    pub(crate) gate_busy: bool,
 }
 
 impl Head {
@@ -331,8 +333,8 @@ const DATE_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// the next wait would take the total past [`START_HOLD_BUDGET`].
 ///
 /// The gate answers so for the first seconds after it starts (it cannot yet
-/// tell a fresh event from one it spent before it restarted), and when
-/// writes are paused. Records the wait in `waited` and `retries`.
+/// tell a fresh event from one it spent before it restarted). Only the busy
+/// retry path handles a pause. Records the wait in `waited` and `retries`.
 fn hold_delay(
     request: &Request<'_>,
     head: &Head,
@@ -427,7 +429,8 @@ impl GateClient {
     /// request again, at most [`BUSY_RETRIES`] times, when the gate refuses
     /// it with 503 and a `Retry-After`: such a refusal has not spent the
     /// event, but every retry is signed afresh all the same. Each wait is
-    /// noted through `output`.
+    /// noted through `output`. For pod writes the gate must also mark
+    /// the response as a start hold or a busy refusal.
     pub(crate) fn with_busy_retries(mut self, output: Output) -> Self {
         self.busy = Some(BusyRetries {
             attempts: BUSY_RETRIES,
@@ -442,7 +445,8 @@ impl GateClient {
     /// Signed pod requests refused with 429 retry after `Retry-After` up to
     /// [`RATE_LIMIT_RETRIES`] (5) times with a fresh nonce (E3b.11a).
     /// Requests with busy retries enabled also retry 503 with `Retry-After`
-    /// up to [`BUSY_RETRIES`] (3) times.
+    /// up to [`BUSY_RETRIES`] (3) times. Pod mutations also require a
+    /// gate marker confirming that the write was never forwarded.
     fn retry_delay(
         &self,
         request: &Request<'_>,
@@ -485,6 +489,15 @@ impl GateClient {
             return Ok(hold_delay(request, head, &mut hold.1, &mut hold.0));
         };
         if head.status != 503 || *busy_attempt >= busy.attempts {
+            return Ok(None);
+        }
+        // A pod may have applied a write before replying 503 (#76). Only
+        // the gate can send these markers, both stripped from upstream replies.
+        if matches!(request.method, "PUT" | "DELETE")
+            && request.path.starts_with("/pods/")
+            && !head.start_hold
+            && !head.gate_busy
+        {
             return Ok(None);
         }
         let Some(value) = head.retry_after.as_deref() else {
@@ -764,6 +777,7 @@ fn head_of(response: &ureq::http::Response<ureq::Body>) -> Head {
         content_type: header("content-type"),
         etag: header("etag"),
         retry_after: header("retry-after"),
+        gate_busy: header("stratum-busy").is_some_and(|v| v.eq_ignore_ascii_case("gate")),
         start_hold: header("stratum-hold").is_some_and(|v| v.eq_ignore_ascii_case("start")),
     }
 }
