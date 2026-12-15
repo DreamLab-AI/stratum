@@ -1083,7 +1083,9 @@ fn respond(req: &Recorded, st: &mut NodeState) -> Option<(u16, String)> {
                 .to_string(),
             ))
         }
-        ("GET", path) if path == "/api/v1/audit/records" || path.starts_with("/api/v1/audit/records?") => {
+        ("GET", path)
+            if path == "/api/v1/audit/records" || path.starts_with("/api/v1/audit/records?") =>
+        {
             if !admin_ok {
                 return error(401, "unauthorized", "administrator signature required");
             }

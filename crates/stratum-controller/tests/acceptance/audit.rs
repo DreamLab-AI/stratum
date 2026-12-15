@@ -178,7 +178,12 @@ fn tu30_audit_records_returns_bounded_page_oldest_first_and_changes_nothing() {
     assert!(latest_seq >= 4, "expected at least 4 records: {cp_before}");
 
     let page1 = server.send(&server.signed_get(&admin(), "/api/v1/audit/records?after=0&limit=2"));
-    assert_eq!(page1.status, 200, "page 1: {}", String::from_utf8_lossy(&page1.body));
+    assert_eq!(
+        page1.status,
+        200,
+        "page 1: {}",
+        String::from_utf8_lossy(&page1.body)
+    );
     let body1 = page1.json();
     assert_eq!(body1["latest_sequence"].as_u64(), Some(latest_seq));
     assert_eq!(body1["has_more"].as_bool(), Some(true));
@@ -188,13 +193,24 @@ fn tu30_audit_records_returns_bounded_page_oldest_first_and_changes_nothing() {
     assert_eq!(recs1[1]["sequence"].as_u64(), Some(2));
     for rec in recs1 {
         assert!(rec["time"].as_u64().is_some(), "time: {rec}");
-        assert!(rec["kind"].as_str().is_some_and(|s| !s.is_empty()), "kind: {rec}");
-        assert!(rec["actor"].as_str().is_some_and(|s| !s.is_empty()), "actor: {rec}");
+        assert!(
+            rec["kind"].as_str().is_some_and(|s| !s.is_empty()),
+            "kind: {rec}"
+        );
+        assert!(
+            rec["actor"].as_str().is_some_and(|s| !s.is_empty()),
+            "actor: {rec}"
+        );
         assert!(rec.get("subject").is_some(), "subject field present: {rec}");
     }
 
     let page2 = server.send(&server.signed_get(&admin(), "/api/v1/audit/records?after=2&limit=50"));
-    assert_eq!(page2.status, 200, "page 2: {}", String::from_utf8_lossy(&page2.body));
+    assert_eq!(
+        page2.status,
+        200,
+        "page 2: {}",
+        String::from_utf8_lossy(&page2.body)
+    );
     let body2 = page2.json();
     assert_eq!(body2["has_more"].as_bool(), Some(false));
     let recs2 = body2["records"].as_array().expect("records");
@@ -250,11 +266,21 @@ fn tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets()
 
     // Unsigned -> 401.
     let unsigned = server.get("/api/v1/audit/records");
-    assert_eq!(unsigned.status, 401, "unsigned: {}", String::from_utf8_lossy(&unsigned.body));
+    assert_eq!(
+        unsigned.status,
+        401,
+        "unsigned: {}",
+        String::from_utf8_lossy(&unsigned.body)
+    );
 
     // Signed by another key -> 403.
     let other = server.send(&server.signed_get(&key(THIRD_HEX), "/api/v1/audit/records"));
-    assert_eq!(other.status, 403, "other key: {}", String::from_utf8_lossy(&other.body));
+    assert_eq!(
+        other.status,
+        403,
+        "other key: {}",
+        String::from_utf8_lossy(&other.body)
+    );
 
     // Invalid limits / query params -> 400.
     for bad in [
@@ -269,18 +295,33 @@ fn tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets()
         "/api/v1/audit/records?limit=1&limit=2",
     ] {
         let resp = server.send(&server.signed_get(&admin(), bad));
-        assert_eq!(resp.status, 400, "{bad}: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(
+            resp.status,
+            400,
+            "{bad}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
     }
 
     // Query string tampering (signed for limit=5, sent with limit=10) -> 401.
     let mut tampered = server.signed_get(&admin(), "/api/v1/audit/records?after=0&limit=5");
     tampered.path = "/api/v1/audit/records?after=0&limit=10".to_owned();
     let resp = server.send(&tampered);
-    assert_eq!(resp.status, 401, "tampered query: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(
+        resp.status,
+        401,
+        "tampered query: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
 
     // No record carries the bootstrap token or raw secret fields.
     let ok = server.send(&server.signed_get(&admin(), "/api/v1/audit/records"));
-    assert_eq!(ok.status, 200, "default page: {}", String::from_utf8_lossy(&ok.body));
+    assert_eq!(
+        ok.status,
+        200,
+        "default page: {}",
+        String::from_utf8_lossy(&ok.body)
+    );
     let text = String::from_utf8_lossy(&ok.body);
     assert!(!text.contains(&token), "bootstrap token leaked: {text}");
 }

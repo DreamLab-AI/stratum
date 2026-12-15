@@ -227,9 +227,9 @@ fn parse_audit_records_query(raw: Option<&str>) -> Result<(Option<u64>, usize), 
                         "'after' must be a non-negative integer",
                     ));
                 }
-                let parsed = value.parse::<u64>().map_err(|_| {
-                    ApiError::bad_request("'after' must be a non-negative integer")
-                })?;
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|_| ApiError::bad_request("'after' must be a non-negative integer"))?;
                 after = Some(parsed);
             }
             "limit" => {

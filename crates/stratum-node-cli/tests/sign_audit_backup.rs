@@ -194,14 +194,42 @@ fn audit_checkpoint_with_another_key_is_unauthorized() {
 fn tu32_audit_tail_is_a_signed_get_and_sanitizes_output() {
     let fx = Fixture::new();
     let node = FakeNode::start_bound();
-    let run = fx.run(&node.url(), &["audit", "tail", "--after", "1", "--limit", "2"]);
+    let run = fx.run(
+        &node.url(),
+        &["audit", "tail", "--after", "1", "--limit", "2"],
+    );
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
-    assert!(run.stdout.contains("#2  1700000002  config.applied"), "{}", run.stdout);
-    assert!(run.stdout.contains("#3  1700000003  member.reserved"), "{}", run.stdout);
-    assert!(!run.stdout.contains('\x1b'), "ESC sanitized: {:?}", run.stdout);
-    assert!(!run.stdout.contains('\u{202e}'), "RLO sanitized: {:?}", run.stdout);
-    assert!(!run.stdout.contains('\x07'), "BEL sanitized: {:?}", run.stdout);
-    assert!(run.stdout.contains("more records available (latest sequence 5)"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("#2  1700000002  config.applied"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("#3  1700000003  member.reserved"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        !run.stdout.contains('\x1b'),
+        "ESC sanitized: {:?}",
+        run.stdout
+    );
+    assert!(
+        !run.stdout.contains('\u{202e}'),
+        "RLO sanitized: {:?}",
+        run.stdout
+    );
+    assert!(
+        !run.stdout.contains('\x07'),
+        "BEL sanitized: {:?}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("more records available (latest sequence 5)"),
+        "{}",
+        run.stdout
+    );
     let requests = node.take();
     assert_eq!(requests.len(), 1);
     assert_eq!(
