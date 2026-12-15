@@ -1247,7 +1247,22 @@ fn a_busy_gate_is_retried_three_times_with_fresh_signatures() {
     fs::write(&file, b"retry me").expect("write");
     let file = file.to_str().expect("utf8");
 
-    gate.with(|st| st.busy_next = 3);
+    // A relayed 503 can follow a committed write. Retry-After alone
+    // must never cause a second PUT, even if that retry would succeed.
+    gate.with(|st| st.busy_next = 1);
+    let put = run(&fx, &gate, &["pod", "put", "x.txt", file]);
+    assert_eq!(
+        put.code,
+        i32::from(exit::GATE_UNAVAILABLE),
+        "{}",
+        put.stderr
+    );
+    assert_eq!(gate.take().len(), 1, "an unmarked PUT is final");
+
+    gate.with(|st| {
+        st.busy_field = Some(("Stratum-Busy".to_owned(), "gate".to_owned()));
+        st.busy_next = 3;
+    });
     let put = run(&fx, &gate, &["pod", "put", "x.txt", file]);
     assert_eq!(put.code, 0, "stderr: {}", put.stderr);
     assert_eq!(
@@ -1264,7 +1279,10 @@ fn a_busy_gate_is_retried_three_times_with_fresh_signatures() {
     assert!(requests.iter().all(|r| r.body == b"retry me"));
     assert_clean(&gate);
 
-    gate.with(|st| st.busy_next = 4);
+    gate.with(|st| {
+        st.busy_field = Some(("Stratum-Hold".to_owned(), "start".to_owned()));
+        st.busy_next = 4;
+    });
     let put = run(&fx, &gate, &["pod", "put", "x.txt", file]);
     assert_eq!(
         put.code,

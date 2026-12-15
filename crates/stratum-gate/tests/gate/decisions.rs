@@ -595,6 +595,7 @@ async fn pause_is_tested_before_the_before_start_rule() {
     let r = send(h.addr, &raw).await;
     assert_eq!(r.status, 503, "paused, decision 9");
     assert_eq!(r.header("retry-after"), Some("10"), "retry-after");
+    assert_eq!(r.header("stratum-busy"), Some("gate"));
     assert_eq!(
         r.header("stratum-hold"),
         None,

@@ -98,6 +98,7 @@ async fn body_that_does_not_fit_now_is_503_unread_and_its_event_unspent() {
     assert_eq!(r.status, 503, "does not fit now");
     assert_eq!(r.error_code(), "gate_unavailable", "code");
     assert_eq!(r.header("retry-after"), Some("1"), "retry-after");
+    assert_eq!(r.header("stratum-busy"), Some("gate"));
     assert_eq!(h.upstream.count(), 1, "B not forwarded");
     // A finishes and returns its share.
     release.notify_one();

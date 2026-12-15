@@ -172,7 +172,7 @@ async fn a_pod_servers_stratum_hold_field_is_not_relayed() {
     let h = Harness::start().await;
     let target = format!("/pods/{}/forged", pk(&h.a));
     h.upstream.set(Behaviour::Respond(
-        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nStratum-Hold: start\r\nContent-Length: 0\r\n\r\n"
+        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nStratum-Hold: start\r\nStratum-Busy: gate\r\nContent-Length: 0\r\n\r\n"
             .to_vec(),
     ));
     let raw = h.signed_put(&h.a, &target, b"x");
@@ -180,4 +180,5 @@ async fn a_pod_servers_stratum_hold_field_is_not_relayed() {
     assert_eq!(r.status, 503, "the pod server's own answer");
     assert_eq!(r.header("retry-after"), Some("1"), "Retry-After is relayed");
     assert_eq!(r.header("stratum-hold"), None, "the marker is not");
+    assert_eq!(r.header("stratum-busy"), None, "nor the busy marker");
 }
