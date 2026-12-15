@@ -420,7 +420,10 @@ pub(crate) fn play<B: Backend>(
         if runner.stop.load(Ordering::Relaxed) != 0 {
             return Ok(End::Stopped);
         }
-        if runner.state.disconnected || runner.state.host == super::HostState::Refused || runner.state.last_error.is_some() {
+        if runner.state.disconnected
+            || runner.state.host == super::HostState::Refused
+            || runner.state.last_error.is_some()
+        {
             return Ok(End::Interrupted);
         }
         terminal
