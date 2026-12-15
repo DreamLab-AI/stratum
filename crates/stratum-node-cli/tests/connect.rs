@@ -1182,7 +1182,13 @@ fn process_mentions(needle: &str) -> bool {
         })
 }
 
-fn gone_after_signal(signal: rustix::process::Signal) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inherits {
+    Defaults,
+    TermIgnored,
+}
+
+fn gone_after_signal(signal: rustix::process::Signal, inherits: Inherits) {
     let rig = Rig::new(FakeNode::start());
     fs::write(rig.bin.join("ssh"), HANGING).expect("test step");
     let runtime = rig.fx.path("runtime");
@@ -1194,7 +1200,18 @@ fn gone_after_signal(signal: rustix::process::Signal) {
         rig.bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_stratum"))
+    // With `term_ignored` the client and everything it starts inherit an ignored
+    // SIGTERM, as they do under some CI runners and process supervisors.
+    let mut command = if inherits == Inherits::TermIgnored {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg("trap '' TERM; exec \"$0\" \"$@\"")
+            .arg(env!("CARGO_BIN_EXE_stratum"));
+        c
+    } else {
+        std::process::Command::new(env!("CARGO_BIN_EXE_stratum"))
+    };
+    let mut child = command
         .args([
             "connect",
             "--ssh",
@@ -1251,17 +1268,17 @@ fn gone_after_signal(signal: rustix::process::Signal) {
 
 #[test]
 fn n5_sigterm_removes_the_socket_directory_and_ends_the_forward() {
-    gone_after_signal(rustix::process::Signal::TERM);
+    gone_after_signal(rustix::process::Signal::TERM, Inherits::Defaults);
 }
 
 #[test]
 fn n5_sigkill_removes_the_socket_directory_and_ends_the_forward() {
-    gone_after_signal(rustix::process::Signal::KILL);
+    gone_after_signal(rustix::process::Signal::KILL, Inherits::Defaults);
 }
 
 #[test]
 fn n5_sigint_removes_the_socket_directory_and_ends_the_forward() {
-    gone_after_signal(rustix::process::Signal::INT);
+    gone_after_signal(rustix::process::Signal::INT, Inherits::Defaults);
 }
 
 // ---------------------------------------------------- exchange access (S6.5)
@@ -1283,4 +1300,9 @@ fn gd42_a_login_that_cannot_write_the_exchange_directory_is_told_so_and_nothing_
         run.stderr
     );
     assert!(!rig.exchange.join(AUTHORIZATION_FILE).exists());
+}
+
+#[test]
+fn n5_sigkill_still_cleans_up_when_sigterm_is_ignored_by_everything_started() {
+    gone_after_signal(rustix::process::Signal::KILL, Inherits::TermIgnored);
 }

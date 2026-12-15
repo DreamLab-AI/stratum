@@ -632,12 +632,18 @@ fn echo_stderr(stderr: std::process::ChildStderr) -> thread::JoinHandle<()> {
 
 /// The supervisor of the forward: `sh -c SUPERVISOR sh <parent> <socket> <dir>
 /// <ssh program> <ssh arguments>...`. It stops ssh and cleans up when the parent
-/// has gone or ssh has ended, and exits with ssh's status.
+/// has gone or ssh has ended, and exits with ssh's status. The stop is a TERM and,
+/// a second later, a KILL: a process may have inherited an ignored SIGTERM from
+/// whatever started this one (a CI runner does).
 const SUPERVISOR: &str = r#"parent=$1; sock=$2; dir=$3; shift 3
 "$@" &
 p=$!
 while kill -0 "$parent" 2>/dev/null && kill -0 "$p" 2>/dev/null; do sleep 1; done
-kill "$p" 2>/dev/null
+if kill -0 "$p" 2>/dev/null; then
+  kill "$p" 2>/dev/null
+  sleep 1
+  kill -9 "$p" 2>/dev/null
+fi
 wait "$p"
 code=$?
 rm -f "$sock"
@@ -792,7 +798,7 @@ impl Drop for Tunnel {
             .ok()
             .and_then(rustix::process::Pid::from_raw)
         {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
