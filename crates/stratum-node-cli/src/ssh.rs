@@ -121,8 +121,10 @@ impl Remote {
 pub(crate) enum Wording {
     /// `stratum connect`.
     Connect,
-    /// `stratum tui`: on its ordinary terminal or on its screen.
+    /// `stratum tui` once its screen is up: the message is on the status line.
     Tui,
+    /// `stratum tui` before its screen exists: on the ordinary terminal.
+    TuiStart,
 }
 
 /// The remote exit status of the host's check when it ran and did not pass.
@@ -154,7 +156,7 @@ pub(crate) fn old_host(destination: &str) -> CliError {
 /// The same remedy, worded for `stratum tui`.
 #[cfg(feature = "tui")]
 pub(crate) fn old_host_tui(destination: &str) -> CliError {
-    old_host_with(destination, None, Wording::Tui)
+    old_host_with(destination, None, Wording::TuiStart)
 }
 
 /// The same remedy, naming the exit status the host's command ended with.
@@ -165,6 +167,7 @@ fn old_host_with(destination: &str, code: Option<i32>, wording: Wording) -> CliE
     let then = match wording {
         Wording::Connect => "run stratum connect again",
         Wording::Tui => "press c to check again (or start stratum tui again)",
+        Wording::TuiStart => "run stratum tui again",
     };
     CliError::Refused(format!(
         "the host {destination} cannot check who owns the node's port for this run: its \
@@ -184,6 +187,7 @@ fn interpret_check(
     wording: Wording,
 ) -> Result<(), CliError> {
     let tui = wording == Wording::Tui;
+    let start = wording == Wording::TuiStart;
     match code {
         0 => match parse_node_check_reply(bytes) {
             Some((did, uid)) if did == expect && uid != 0 => Ok(()),
@@ -202,7 +206,12 @@ fn interpret_check(
             "ssh to {destination} failed (exit 255) while the node's port was being checked. \
              Nothing signed was sent"
         ))),
-        CHECK_REFUSED | CHECK_FAILED => Err(CliError::Refused(if tui {
+        CHECK_REFUSED | CHECK_FAILED => Err(CliError::Refused(if start {
+            "the host's check of the node's port did not pass (its message is shown above): \
+             something other than the node account may answer it, or the node is not answering. \
+             Nothing signed was sent. Run the host flow again, then stratum tui again"
+                .to_owned()
+        } else if tui {
             "the host's check of the node's port did not pass (its last line is on the status \
              line): something other than the node account may answer it, or the node is not \
              answering. Nothing signed was sent. Run the host flow again, then press c"
@@ -228,10 +237,13 @@ fn interpret_check(
         }
         // The host's command was ended by a signal (or killed at the bound):
         // not a sign of an older host. The TUI says so; `connect` keeps its text.
-        -1 if tui => Err(CliError::Refused(format!(
+        -1 if tui || start => {
+            Err(CliError::Refused(format!(
             "the host check on {destination} was ended by a signal or at its time limit, so it \
-             did not pass. Nothing signed was sent. Press c to check again"
-        ))),
+             did not pass. Nothing signed was sent. {}",
+            if start { "Run stratum tui again" } else { "Press c to check again" }
+        )))
+        }
         other => Err(old_host_with(destination, Some(other), wording)),
     }
 }
@@ -297,7 +309,10 @@ impl SshRemote {
     pub(crate) fn on_screen(mut self, sink: StderrSink, prompting: Prompting) -> Self {
         self.sink = sink;
         self.prompting = prompting;
-        self.wording = Wording::Tui;
+        self.wording = match prompting {
+            Prompting::Allowed => Wording::TuiStart,
+            Prompting::Never => Wording::Tui,
+        };
         self
     }
 

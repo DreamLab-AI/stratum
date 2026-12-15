@@ -2039,10 +2039,21 @@ fn t157_a_refused_check_on_connect_sends_no_signed_request() {
             .err()
             .unwrap_or_else(|| panic!("status {code} with reply {reply:?} is a refusal"))
             .to_string();
+        // Before the screen exists the message is on the ordinary terminal:
+        // no status line, no `c` key, and not connect's remedy.
         assert!(
-            !text.contains("shown above") && !text.contains("connect again"),
-            "wording for the screen, not for connect: {text}"
+            !text.contains("status line")
+                && !text.contains("press c")
+                && !text.contains("Press c")
+                && !text.contains("connect again"),
+            "wording for the ordinary terminal at start-up: {text}"
         );
+        if code == 10 || code == 11 {
+            assert!(
+                text.contains("shown above") && text.contains("stratum tui again"),
+                "{text}"
+            );
+        }
         assert_eq!(signed_count(&node), 0, "status {code}: nothing was signed");
     }
 }
@@ -2135,14 +2146,21 @@ fn t157_the_status_screen_says_whether_the_host_check_was_made() {
             ran_check, with_exchange,
             "the check runs only with --exchange"
         );
-        let mut state = TuiState::new("node", ColorMode::NoColor);
-        state.pin(initial.ready.node_did, source);
-        state.host_note = host_check_note(&link);
+        // The real assignments `tui` makes: the line before the screen and
+        // the state the screen starts with.
+        let notice = notice_before_the_screen(&options, &link);
+        let state = first_state(&link, &initial, source, ColorMode::NoColor).expect("state");
         let shown = render_to_string(&state, 120, 30);
         if with_exchange {
+            assert_eq!(notice, None, "the check was made: nothing to warn of");
             assert!(shown.contains("host check:      passed at "), "{shown}");
             assert!(!shown.contains("not made"), "{shown}");
         } else {
+            let printed = notice.expect("a line is printed before the screen opens");
+            assert!(
+                printed.starts_with("host check: not made (no --exchange)"),
+                "{printed}"
+            );
             assert!(
                 shown.contains("host check:      not made (no --exchange)"),
                 "{shown}"
@@ -2195,20 +2213,7 @@ fn t157_after_a_refused_check_on_reconnect_nothing_signed_is_sent_by_auto_refres
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
 
     // 1. A reconnect whose check passes leaves a live forward.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut pressed = false;
-    while runner.tunnel.is_none() && Instant::now() < deadline {
-        let mut once = |_: Duration| {
-            thread::sleep(Duration::from_millis(20));
-            if pressed {
-                Ok(None)
-            } else {
-                pressed = true;
-                Ok(Some(key('c')))
-            }
-        };
-        slice(&mut terminal, &mut runner, &mut once);
-    }
+    reconnect_until_forward(&mut terminal, &mut runner);
     assert!(
         runner.tunnel.is_some(),
         "the passing reconnect left a forward"
@@ -2265,6 +2270,70 @@ fn t157_after_a_refused_check_on_reconnect_nothing_signed_is_sent_by_auto_refres
 
     // 4. Only a reconnect whose check passes leaves the state.
     fs::write(dir.path().join("code"), "0").expect("code");
+    reconnect_until_forward(&mut terminal, &mut runner);
+    assert!(
+        runner.tunnel.is_some(),
+        "a passing check leaves the refusal"
+    );
+    let rendered = render_to_string(&runner.state, 100, 30);
+    assert!(!rendered.contains("REFUSED"), "{rendered}");
+    // The marker after the reconnect is the new pass.
+    runner.state.screen = Screen::Status;
+    let status = render_to_string(&runner.state, 100, 30);
+    assert!(status.contains("host check:      passed at "), "{status}");
+}
+
+/// A refresh queued behind a reconnect that ends refused is dropped and no
+/// longer shown as pending; a later `c` that fails at ssh leaves the refusal
+/// as the reason.
+#[test]
+fn t157_a_refusal_clears_refresh_pending_and_a_later_ssh_failure_keeps_the_reason() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_answering(did(1), 0);
+    let program = host_ssh(dir.path(), did(1), 0, &good_reply(did(1)));
+    let sink = StderrSink::terminal();
+    let keys = tempfile::tempdir().expect("keys");
+    let spec = spec_with_check(dir.path(), &node, &sink, &program);
+    fs::write(dir.path().join("code"), "10").expect("code");
+    let (mut runner, _ssh) = runner_for(
+        session_for(&node, Some(operator_key(keys.path()))),
+        did(1),
+        Some(spec),
+    );
+    // A reconnect is in flight and a refresh is asked for behind it.
+    runner.reconnect();
+    runner.refresh();
+    assert_eq!(runner.state.pending, Some("refresh pending"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while runner.state.host != HostState::Refused && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        runner.pump();
+    }
+    assert_eq!(runner.state.host, HostState::Refused);
+    assert_eq!(runner.state.pending, None, "no refresh is pending");
+    assert_eq!(runner.queued, None);
+    let reason = runner.state.last_error.clone().expect("the reason");
+    assert!(reason.contains("REFUSED"), "{reason}");
+
+    // A later reconnect that fails at ssh (exit 255, no forward) does not
+    // replace the reason.
+    fs::write(dir.path().join("code"), "255").expect("code");
+    let mut spec = runner.reconnect.clone().expect("spec");
+    spec.program = dir.path().join("no-such-ssh");
+    runner.reconnect = Some(spec);
+    runner.reconnect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while runner.in_flight && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        runner.pump();
+    }
+    assert!(!runner.in_flight, "the failed reconnect ended");
+    assert_eq!(runner.state.host, HostState::Refused, "still refused");
+    assert_eq!(runner.state.last_error.as_deref(), Some(reason.as_str()));
+}
+
+/// Presses `c` once through the real loop and runs it until a forward is held.
+fn reconnect_until_forward(terminal: &mut Terminal<TestBackend>, runner: &mut Runner) {
     let mut pressed = false;
     let deadline = Instant::now() + Duration::from_secs(20);
     while runner.tunnel.is_none() && Instant::now() < deadline {
@@ -2277,14 +2346,8 @@ fn t157_after_a_refused_check_on_reconnect_nothing_signed_is_sent_by_auto_refres
                 Ok(Some(key('c')))
             }
         };
-        slice(&mut terminal, &mut runner, &mut once);
+        slice(terminal, runner, &mut once);
     }
-    assert!(
-        runner.tunnel.is_some(),
-        "a passing check leaves the refusal"
-    );
-    let rendered = render_to_string(&runner.state, 100, 30);
-    assert!(!rendered.contains("REFUSED"), "{rendered}");
 }
 
 /// One pass of the real loop's body: draw, one event, apply, tick.

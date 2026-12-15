@@ -635,6 +635,9 @@ impl TuiState {
                 ));
                 false
             }
+            // After a refused host check the refusal stays as the reason: a
+            // later reconnect that fails at ssh says so on the status line.
+            Outcome::Failed(_) if self.host == HostState::Refused => false,
             Outcome::Failed(err) => {
                 self.fail(&err);
                 false
@@ -1261,6 +1264,7 @@ impl Runner {
         // (`r`, the automatic refresh, a queued refresh), until a reconnect's
         // check passes.
         if self.state.host == HostState::Refused {
+            self.drop_queued_refresh();
             return;
         }
         if self.in_flight {
@@ -1274,6 +1278,15 @@ impl Runner {
             audit_cursor: self.state.audit_cursor,
         });
         self.send(job);
+    }
+
+    /// A refresh kept for later is not run after a refusal, so it is not
+    /// shown as pending either.
+    fn drop_queued_refresh(&mut self) {
+        if self.queued == Some(Queued::Refresh) {
+            self.queued = None;
+            self.state.pending = None;
+        }
     }
 
     /// Opens the forward again and checks the node DID on it, or, with no
@@ -1368,6 +1381,8 @@ impl Runner {
                     // The forward that was open goes to the port the host
                     // just rejected: drop it, so nothing can sign through it.
                     self.tunnel = None;
+                    self.state.host = HostState::Refused;
+                    self.drop_queued_refresh();
                 } else if link.is_some() {
                     self.state.host = HostState::Unrefused;
                     if self
@@ -1544,8 +1559,8 @@ impl Session {
         let log = open_debug_log(options)?;
         let sink = StderrSink::terminal();
         let (link, initial, source) = self.before_the_screen(options, log.as_ref(), &sink)?;
-        if let Some(note) = host_check_note(&link).filter(|_| options.exchange.is_none()) {
-            self.output().note(&format!("host check: {note}"))?;
+        if let Some(line) = notice_before_the_screen(options, &link) {
+            self.output().note(&line)?;
         }
         if let Some(log) = &log {
             log.line(&format!("connected to {}", initial.ready.node_did));
@@ -1606,6 +1621,14 @@ fn host_check_note(link: &Link) -> Option<String> {
          before every signed request"
             .to_owned()
     })
+}
+
+/// The line printed on the ordinary terminal before the screen opens, when
+/// `--ssh` is used without `--exchange`: the host check is not made.
+fn notice_before_the_screen(options: &TuiOptions, link: &Link) -> Option<String> {
+    host_check_note(link)
+        .filter(|_| options.exchange.is_none())
+        .map(|note| format!("host check: {note}"))
 }
 
 /// The time of day in UTC, `HH:MM:SS UTC`.
@@ -1711,6 +1734,20 @@ fn open_link(base: &Session, options: &TuiOptions, sink: &StderrSink) -> Result<
     })
 }
 
+/// The state the screen starts with: the pinned node and the host check line.
+fn first_state(
+    link: &Link,
+    initial: &StatusView,
+    source: PinSource,
+    color_mode: ColorMode,
+) -> Result<TuiState, CliError> {
+    let mut state = TuiState::new(&link.label, color_mode);
+    state.pin(initial.ready.node_did, source);
+    state.host_note = host_check_note(link);
+    state.apply_readyz(&initial.ready, &initial.raw)?;
+    Ok(state)
+}
+
 /// Enters the alternate screen and runs the loop until quit or a signal.
 fn run_interface(
     link: Link,
@@ -1720,10 +1757,7 @@ fn run_interface(
     sink: &StderrSink,
 ) -> Result<u8, CliError> {
     let color_mode = color_mode_from_env(std::env::var_os("NO_COLOR").as_deref());
-    let mut state = TuiState::new(&link.label, color_mode);
-    state.pin(initial.ready.node_did, source);
-    state.host_note = host_check_note(&link);
-    state.apply_readyz(&initial.ready, &initial.raw)?;
+    let state = first_state(&link, initial, source, color_mode)?;
     let (ssh_tx, ssh_lines) = mpsc::channel();
     sink.route_to(ssh_tx);
     let signals = Signals::install()?;

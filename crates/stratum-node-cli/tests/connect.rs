@@ -531,16 +531,18 @@ fn f4_a_failed_first_backup_makes_no_invitation_and_stops_with_the_remedy() {
 }
 
 #[test]
-fn gd49_the_last_screen_points_at_guide_and_does_not_print_a_command_that_does_not_exist() {
+fn gd49_the_last_screen_points_at_guide_and_prints_the_command_that_opens_the_tui() {
     let rig = Rig::new(FakeNode::start_bound());
     let run = rig.connect(&["--yes"]);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     assert!(run.stdout.contains("stratum guide"), "{}", run.stdout);
     assert!(
-        run.stdout.contains("is not built in this release"),
+        run.stdout
+            .contains("stratum tui --ssh <destination> --exchange <DIR> --expect-node <DID>"),
         "{}",
         run.stdout
     );
+    assert!(!run.stdout.contains("not built"), "{}", run.stdout);
 }
 
 // -------------------------------------------------------------- the claim
