@@ -19,6 +19,7 @@
 //! detected for that one request, and a signed read that reached it could be
 //! replayed within its validity window (reads skip the replay table).
 
+mod host_check;
 mod known_nodes;
 #[cfg(test)]
 mod tests;
@@ -44,8 +45,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use serde::{Deserialize, Deserializer};
-use stratum_node_core::DidNostr;
+use stratum_node_core::{DidNostr, UnixTime};
 
+use self::host_check::HostCheck;
 use self::known_nodes::{known_nodes_path, pin_known_node};
 use self::worker::{AuditPage, FetchJob, Fetched, Job, Msg, Outcome, ReconnectSpec};
 use crate::client::Observer;
@@ -55,7 +57,7 @@ use crate::exit;
 use crate::output::{sanitize, Output};
 use crate::redact::redact;
 use crate::session::Session;
-use crate::ssh::{Prompting, StderrSink, Tunnel};
+use crate::ssh::{Prompting, SshRemote, StderrSink, Tunnel};
 use crate::url::LoopbackUrl;
 use crate::views::{status_lines, StatusView};
 use crate::wire::Readyz;
@@ -89,6 +91,12 @@ pub struct TuiOptions {
     pub ssh: Option<String>,
     /// Remote loopback admin port forwarded when `ssh` is set (default 7460).
     pub admin_port: u16,
+    /// The exchange directory the host flow printed, the same as
+    /// `stratum connect --exchange`. With `ssh` it turns the host check on:
+    /// the node account is read from its `settled.json`. Without it the check
+    /// is not made, and the Status screen says so. Without `ssh` it is refused,
+    /// since there is no host to check.
+    pub exchange: Option<String>,
     /// Expected node DID to pin before any signed request (TU11).
     pub expect_node: Option<DidNostr>,
     /// Optional path to write redacted request debug lines (TU13). None by default.
@@ -103,6 +111,7 @@ impl Default for TuiOptions {
         Self {
             ssh: None,
             admin_port: 7460,
+            exchange: None,
             expect_node: None,
             debug_log: None,
             ssh_program: None,
@@ -466,6 +475,16 @@ fn subsystem_lines(raw: &serde_json::Value) -> Vec<String> {
     vec![signer, pod]
 }
 
+/// Whether the host-side check has refused on a reconnect (#157).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostState {
+    /// No refusal: requests are sent as usual.
+    Unrefused,
+    /// The last host check refused: nothing signed is sent until a
+    /// reconnect's check passes.
+    Refused,
+}
+
 /// Complete render state of the TUI, decoupled from I/O so `TestBackend` tests
 /// can inspect every screen directly (TU4, TU20-TU24).
 #[derive(Debug, Clone)]
@@ -475,6 +494,12 @@ pub(crate) struct TuiState {
     pub(crate) show_help: bool,
     pub(crate) color_mode: ColorMode,
     pub(crate) disconnected: bool,
+    /// The host check refused on a reconnect (#157): nothing signed is sent
+    /// until a later reconnect's check passes.
+    pub(crate) host: HostState,
+    /// The Status screen's line about the host check (#157): `None` without
+    /// `--ssh`, where there is no host to check.
+    pub(crate) host_note: Option<String>,
     pub(crate) target_label: String,
     pub(crate) pin_state: PinState,
     pub(crate) pin_source: Option<PinSource>,
@@ -505,6 +530,8 @@ impl TuiState {
             show_help: false,
             color_mode,
             disconnected: false,
+            host: HostState::Unrefused,
+            host_note: None,
             target_label: safe_text(target_label, 80),
             pin_state: PinState::Unpinned,
             pin_source: None,
@@ -608,8 +635,23 @@ impl TuiState {
                 ));
                 false
             }
+            // After a refused host check the refusal stays as the reason: a
+            // later reconnect that fails at ssh says so on the status line.
+            Outcome::Failed(_) if self.host == HostState::Refused => false,
             Outcome::Failed(err) => {
                 self.fail(&err);
+                false
+            }
+            Outcome::HostRefused(err) => {
+                self.host = HostState::Refused;
+                self.disconnected = true;
+                self.last_error = Some(safe_text(
+                    &format!(
+                        "REFUSED by the host check, nothing signed is sent: {err}. Press c to \
+                         check again, or q to quit"
+                    ),
+                    MAX_LINE_CHARS,
+                ));
                 false
             }
         }
@@ -680,6 +722,9 @@ impl TuiState {
         let mut lines = vec![String::new(), format!("pinned node DID: {did}")];
         if let Some(source) = self.pin_source {
             lines.push(format!("pinned by:       {}", source.describe()));
+        }
+        if let Some(note) = &self.host_note {
+            lines.push(format!("host check:      {note}"));
         }
         if matches!(self.pin_state, PinState::Mismatched(_)) {
             lines.push("MISMATCH: the node now reports a different DID".to_owned());
@@ -923,7 +968,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         tab_spans.push(Span::styled(screen.label(), style));
         tab_spans.push(Span::raw(" "));
     }
-    let conn_word = if state.disconnected {
+    let conn_word = if state.host == HostState::Refused {
+        Span::styled("REFUSED", style_accent(state.color_mode, Color::Red))
+    } else if state.disconnected {
         Span::styled("DISCONNECTED", style_accent(state.color_mode, Color::Red))
     } else {
         Span::styled(
@@ -1213,6 +1260,13 @@ impl Runner {
 
     /// Asks for the active screen to be refreshed now.
     fn refresh(&mut self) {
+        // After a refused host check nothing signed is sent, whatever asks
+        // (`r`, the automatic refresh, a queued refresh), until a reconnect's
+        // check passes.
+        if self.state.host == HostState::Refused {
+            self.drop_queued_refresh();
+            return;
+        }
         if self.in_flight {
             self.queue(Queued::Refresh);
             return;
@@ -1224,6 +1278,15 @@ impl Runner {
             audit_cursor: self.state.audit_cursor,
         });
         self.send(job);
+    }
+
+    /// A refresh kept for later is not run after a refusal, so it is not
+    /// shown as pending either.
+    fn drop_queued_refresh(&mut self) {
+        if self.queued == Some(Queued::Refresh) {
+            self.queued = None;
+            self.state.pending = None;
+        }
     }
 
     /// Opens the forward again and checks the node DID on it, or, with no
@@ -1313,6 +1376,23 @@ impl Runner {
         let (screen, outcome) = match msg {
             Msg::Done { screen, outcome } => (screen, outcome),
             Msg::Reconnected { link, outcome } => {
+                if matches!(outcome, Outcome::HostRefused(_)) {
+                    self.state.host_note = Some("REFUSED (see the error line)".to_owned());
+                    // The forward that was open goes to the port the host
+                    // just rejected: drop it, so nothing can sign through it.
+                    self.tunnel = None;
+                    self.state.host = HostState::Refused;
+                    self.drop_queued_refresh();
+                } else if link.is_some() {
+                    self.state.host = HostState::Unrefused;
+                    if self
+                        .reconnect
+                        .as_ref()
+                        .is_some_and(|spec| spec.check.is_some())
+                    {
+                        self.state.host_note = Some(format!("passed at {}", utc_clock()));
+                    }
+                }
                 if let Some(link) = link {
                     let (tunnel, session) = *link;
                     self.tunnel = Some(tunnel);
@@ -1477,9 +1557,29 @@ impl Session {
             stdout_tty: io::stdout().is_terminal(),
         })?;
         let log = open_debug_log(options)?;
-        let base = observed_session(self, log.as_ref());
         let sink = StderrSink::terminal();
-        let link = open_link(&base, options, &sink)?;
+        let (link, initial, source) = self.before_the_screen(options, log.as_ref(), &sink)?;
+        if let Some(line) = notice_before_the_screen(options, &link) {
+            self.output().note(&line)?;
+        }
+        if let Some(log) = &log {
+            log.line(&format!("connected to {}", initial.ready.node_did));
+        }
+        run_interface(link, &initial, source, log, &sink)
+    }
+
+    /// Everything `tui` does before the screen opens, in order: the option
+    /// check, the forward, the unsigned `/readyz`, the DID pin (TU11) and the
+    /// host check (#157). Nothing signed is sent in it.
+    fn before_the_screen(
+        &self,
+        options: &TuiOptions,
+        log: Option<&Arc<DebugLog>>,
+        sink: &StderrSink,
+    ) -> Result<(Link, StatusView, PinSource), CliError> {
+        check_exchange_option(options)?;
+        let base = observed_session(self, log);
+        let mut link = open_link(&base, options, sink)?;
         // TU11: read /readyz and pin the DID before any signed request, and
         // before the terminal leaves its ordinary mode.
         let initial = link.session.status_view()?;
@@ -1489,11 +1589,79 @@ impl Session {
             &link.key,
             initial.ready.node_did,
         )?;
-        if let Some(log) = &log {
-            log.line(&format!("connected to {}", initial.ready.node_did));
-        }
-        run_interface(link, &initial, source, log, &sink)
+        host_check_on_connect(&mut link, options, sink, initial.ready.node_did)?;
+        Ok((link, initial, source))
     }
+}
+
+/// `--ssh` and `--exchange` go together (#157): the host check reads the node
+/// account from the exchange directory, and there is no host without `--ssh`.
+fn check_exchange_option(options: &TuiOptions) -> Result<(), CliError> {
+    if options.ssh.is_none() && options.exchange.is_some() {
+        return Err(CliError::Usage(
+            "--exchange is for the host check made over --ssh; give --ssh too, or drop it"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The words of the Status screen's host check line (and, for the not-made
+/// case, of the line printed before the screen opens): `None` without `--ssh`.
+///
+/// The weaker mode is only ever the operator's choice, by leaving `--exchange`
+/// out; a check that was asked for and failed ends the command or leaves the
+/// `REFUSED` state, and never becomes "not made".
+fn host_check_note(link: &Link) -> Option<String> {
+    let spec = link.reconnect.as_ref()?;
+    Some(if spec.check.is_some() {
+        format!("passed at {}", utc_clock())
+    } else {
+        "not made (no --exchange): the node is identified only by its DID, read again \
+         before every signed request"
+            .to_owned()
+    })
+}
+
+/// The line printed on the ordinary terminal before the screen opens, when
+/// `--ssh` is used without `--exchange`: the host check is not made.
+fn notice_before_the_screen(options: &TuiOptions, link: &Link) -> Option<String> {
+    host_check_note(link)
+        .filter(|_| options.exchange.is_none())
+        .map(|note| format!("host check: {note}"))
+}
+
+/// The time of day in UTC, `HH:MM:SS UTC`.
+fn utc_clock() -> String {
+    let secs = crate::client::now().map_or(0, UnixTime::as_secs) % 86_400;
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// #157: the host-side check `stratum connect` makes, for a TUI reached with
+/// `--ssh`: before the screen opens, so before any signed request, and kept
+/// in the link for each reconnect from the screen. Without `--ssh` it does
+/// nothing.
+///
+/// # Errors
+/// A refusal when the check does not pass: the TUI does not open.
+fn host_check_on_connect(
+    link: &mut Link,
+    options: &TuiOptions,
+    sink: &StderrSink,
+    pinned: DidNostr,
+) -> Result<(), CliError> {
+    let (Some(spec), Some(dir)) = (link.reconnect.as_mut(), options.exchange.as_deref()) else {
+        return Ok(());
+    };
+    let remote = SshRemote::new(spec.program.clone(), &spec.destination, dir)?;
+    let check = HostCheck::establish(remote, sink, spec.admin_port, &spec.destination, pinned)?;
+    spec.check = Some(Box::new(check.for_screen(sink)));
+    Ok(())
 }
 
 /// Opens the debug log when `--debug-log` is given, and only then (TU13).
@@ -1561,8 +1729,23 @@ fn open_link(base: &Session, options: &TuiOptions, sink: &StderrSink) -> Result<
             admin_port: options.admin_port,
             url,
             sink: sink.clone(),
+            check: None,
         }),
     })
+}
+
+/// The state the screen starts with: the pinned node and the host check line.
+fn first_state(
+    link: &Link,
+    initial: &StatusView,
+    source: PinSource,
+    color_mode: ColorMode,
+) -> Result<TuiState, CliError> {
+    let mut state = TuiState::new(&link.label, color_mode);
+    state.pin(initial.ready.node_did, source);
+    state.host_note = host_check_note(link);
+    state.apply_readyz(&initial.ready, &initial.raw)?;
+    Ok(state)
 }
 
 /// Enters the alternate screen and runs the loop until quit or a signal.
@@ -1574,9 +1757,7 @@ fn run_interface(
     sink: &StderrSink,
 ) -> Result<u8, CliError> {
     let color_mode = color_mode_from_env(std::env::var_os("NO_COLOR").as_deref());
-    let mut state = TuiState::new(&link.label, color_mode);
-    state.pin(initial.ready.node_did, source);
-    state.apply_readyz(&initial.ready, &initial.raw)?;
+    let state = first_state(&link, initial, source, color_mode)?;
     let (ssh_tx, ssh_lines) = mpsc::channel();
     sink.route_to(ssh_tx);
     let signals = Signals::install()?;

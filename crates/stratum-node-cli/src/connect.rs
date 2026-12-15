@@ -866,8 +866,9 @@ impl Session {
         node.status()?;
         self.output().line(
             "Next: keep tuning the configuration with `stratum guide` (see the guided-setup page). \
-             A terminal interface, `stratum tui --ssh <destination> --expect-node <DID>`, is not \
-             built in this release.",
+             To open the terminal interface against this node, run \
+             `stratum tui --ssh <destination> --exchange <DIR> --expect-node <DID>` (it makes the \
+             same host check as this command; without `--exchange` it does not).",
         )?;
         Ok(())
     }

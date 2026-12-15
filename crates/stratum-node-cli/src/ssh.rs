@@ -107,8 +107,24 @@ impl Remote {
             Self::Ssh(ssh) => ssh.destination.as_str(),
             Self::Local(_) => "this host",
         };
-        interpret_check(code, &bytes, expect, destination)
+        let wording = match self {
+            Self::Ssh(ssh) => ssh.wording,
+            Self::Local(_) => Wording::Connect,
+        };
+        interpret_check(code, &bytes, expect, destination, wording)
     }
+}
+
+/// Whose screen the host check's messages are for: they name the remedy, and
+/// the remedy differs (`stratum connect` is run again; the TUI reconnects).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wording {
+    /// `stratum connect`.
+    Connect,
+    /// `stratum tui` once its screen is up: the message is on the status line.
+    Tui,
+    /// `stratum tui` before its screen exists: on the ordinary terminal.
+    TuiStart,
 }
 
 /// The remote exit status of the host's check when it ran and did not pass.
@@ -134,19 +150,30 @@ fn host_check_script(port: u16, account: &str, expect: DidNostr) -> String {
 
 /// The remedy for a host that has no `check-node`.
 pub(crate) fn old_host(destination: &str) -> CliError {
-    old_host_with(destination, None)
+    old_host_with(destination, None, Wording::Connect)
+}
+
+/// The same remedy, worded for `stratum tui`.
+#[cfg(feature = "tui")]
+pub(crate) fn old_host_tui(destination: &str) -> CliError {
+    old_host_with(destination, None, Wording::TuiStart)
 }
 
 /// The same remedy, naming the exit status the host's command ended with.
-fn old_host_with(destination: &str, code: Option<i32>) -> CliError {
+fn old_host_with(destination: &str, code: Option<i32>, wording: Wording) -> CliError {
     let status = code.map_or_else(String::new, |code| {
         format!(" (it ended with status {code})")
     });
+    let then = match wording {
+        Wording::Connect => "run stratum connect again",
+        Wording::Tui => "press c to check again (or start stratum tui again)",
+        Wording::TuiStart => "run stratum tui again",
+    };
     CliError::Refused(format!(
         "the host {destination} cannot check who owns the node's port for this run: its \
          stratum-deploy has no `{NODE_CHECK_COMMAND}` command, or is not installed where this \
          login can run it{status}. To fix this, upgrade stratum-deploy on the host (to the release that \
-         matches this stratum), run the host flow again, then run stratum connect again. Nothing signed was sent"
+         matches this stratum), run the host flow again, then {then}. Nothing signed was sent"
     ))
 }
 
@@ -157,7 +184,10 @@ fn interpret_check(
     bytes: &[u8],
     expect: DidNostr,
     destination: &str,
+    wording: Wording,
 ) -> Result<(), CliError> {
+    let tui = wording == Wording::Tui;
+    let start = wording == Wording::TuiStart;
     match code {
         0 => match parse_node_check_reply(bytes) {
             Some((did, uid)) if did == expect && uid != 0 => Ok(()),
@@ -176,19 +206,45 @@ fn interpret_check(
             "ssh to {destination} failed (exit 255) while the node's port was being checked. \
              Nothing signed was sent"
         ))),
-        CHECK_REFUSED | CHECK_FAILED => Err(CliError::Refused(
+        CHECK_REFUSED | CHECK_FAILED => Err(CliError::Refused(if start {
+            "the host's check of the node's port did not pass (its message is shown above): \
+             something other than the node account may answer it, or the node is not answering. \
+             Nothing signed was sent. Run the host flow again, then stratum tui again"
+                .to_owned()
+        } else if tui {
+            "the host's check of the node's port did not pass (its last line is on the status \
+             line): something other than the node account may answer it, or the node is not \
+             answering. Nothing signed was sent. Run the host flow again, then press c"
+                .to_owned()
+        } else {
             "the host's check of the node's port did not pass (its message is shown above): \
              something other than the node account may answer it, or the node is not answering. \
              Nothing signed was sent. Run the host flow again, then stratum connect again"
-                .to_owned(),
-        )),
-        CHECK_BAD_ARGUMENTS => Err(CliError::Refused(format!(
-            "the host {destination} has a `{NODE_CHECK_COMMAND}` command that refused the \
-             arguments this client gave it (its message is shown above), so its stratum-deploy is \
-             of another version than this stratum. Upgrade the older of the two to match the \
-             other. Nothing signed was sent"
-        ))),
-        other => Err(old_host_with(destination, Some(other))),
+                .to_owned()
+        })),
+        CHECK_BAD_ARGUMENTS => {
+            let shown = if tui {
+                "its last line is on the status line"
+            } else {
+                "its message is shown above"
+            };
+            Err(CliError::Refused(format!(
+                "the host {destination} has a `{NODE_CHECK_COMMAND}` command that refused the \
+                 arguments this client gave it ({shown}), so its stratum-deploy is \
+                 of another version than this stratum. Upgrade the older of the two to match the \
+                 other. Nothing signed was sent"
+            )))
+        }
+        // The host's command was ended by a signal (or killed at the bound):
+        // not a sign of an older host. The TUI says so; `connect` keeps its text.
+        -1 if tui || start => {
+            Err(CliError::Refused(format!(
+            "the host check on {destination} was ended by a signal or at its time limit, so it \
+             did not pass. Nothing signed was sent. {}",
+            if start { "Run stratum tui again" } else { "Press c to check again" }
+        )))
+        }
+        other => Err(old_host_with(destination, Some(other), wording)),
     }
 }
 
@@ -201,6 +257,7 @@ fn run_local(script: &str) -> Result<(i32, Vec<u8>), CliError> {
         MAX_NODE_CHECK_BYTES,
         "sh",
         CliError::TimedOut("the host check did not finish within the time allowed".to_owned()),
+        &StderrSink::terminal(),
     )
 }
 
@@ -223,6 +280,12 @@ pub(crate) struct SshRemote {
     program: PathBuf,
     destination: String,
     dir: String,
+    /// Whether ssh may ask a question (`BatchMode=yes` when it may not).
+    prompting: Prompting,
+    /// Where what ssh writes to standard error goes.
+    sink: StderrSink,
+    /// Whose remedies the host check's messages name.
+    wording: Wording,
 }
 
 impl SshRemote {
@@ -233,7 +296,24 @@ impl SshRemote {
             program,
             destination: destination.to_owned(),
             dir: dir.to_owned(),
+            prompting: Prompting::Allowed,
+            sink: StderrSink::terminal(),
+            wording: Wording::Connect,
         })
+    }
+
+    /// The same remote with its ssh's standard error sent to `sink` and its
+    /// prompting set to `prompting`: for the TUI, which must never let ssh
+    /// write over the screen or ask a question on it.
+    #[cfg(feature = "tui")]
+    pub(crate) fn on_screen(mut self, sink: StderrSink, prompting: Prompting) -> Self {
+        self.sink = sink;
+        self.prompting = prompting;
+        self.wording = match prompting {
+            Prompting::Allowed => Wording::TuiStart,
+            Prompting::Never => Wording::Tui,
+        };
+        self
     }
 
     /// The `ssh` argument list for `script`: bounded connection and keepalive
@@ -280,6 +360,16 @@ impl SshRemote {
         ]
         .map(str::to_owned)
         .into();
+        // Before `--`, so it is an option and never the destination. With
+        // `Never`, ssh fails instead of asking for a password, a passphrase or
+        // a host-key decision, which nobody could answer over the screen.
+        if self.prompting == Prompting::Never {
+            let dashes = args.len() - 1;
+            args.splice(
+                dashes..dashes,
+                ["-o".to_owned(), "BatchMode=yes".to_owned()],
+            );
+        }
         args.push(self.destination.clone());
         args.push(format!("sh -c '{script}'"));
         Ok(args)
@@ -300,6 +390,7 @@ impl SshRemote {
                 COMMAND_LIMIT.as_secs(),
                 self.destination
             )),
+            &self.sink,
         )
     }
 
@@ -698,6 +789,23 @@ mod tests {
     }
 
     #[test]
+    fn a_host_check_ended_by_a_signal_is_not_called_an_older_host_on_the_screen() {
+        let node = stratum_node_core::NostrSecretKey::from_bytes(&[7; 32])
+            .expect("key")
+            .public();
+        let tui = interpret_check(-1, b"", node, "h", Wording::Tui).expect_err("refused");
+        assert!(tui.to_string().contains("signal"), "{tui}");
+        assert!(!tui.to_string().contains("older"), "{tui}");
+        assert!(!tui.to_string().contains("no `check-node`"), "{tui}");
+        // `stratum connect` keeps its wording.
+        let connect = interpret_check(-1, b"", node, "h", Wording::Connect).expect_err("refused");
+        assert!(
+            connect.to_string().contains("has no `check-node`"),
+            "{connect}"
+        );
+    }
+
+    #[test]
     fn sd_a_forward_opened_under_a_full_screen_interface_fails_instead_of_prompting() {
         let args = tunnel_arguments(
             Path::new("ssh"),
@@ -741,6 +849,7 @@ fn run_bounded(
     max_out: usize,
     what: &str,
     timed_out: CliError,
+    sink: &StderrSink,
 ) -> Result<(i32, Vec<u8>), CliError> {
     let mut child = Command::new(program)
         .args(args)
@@ -758,7 +867,7 @@ fn run_bounded(
     let echo = child
         .stderr
         .take()
-        .map(|stderr| echo_stderr(stderr, StderrSink::terminal()));
+        .map(|stderr| echo_stderr(stderr, sink.clone()));
     let mut input = child.stdin.take();
     let data = stdin.to_vec();
     let writer = thread::spawn(move || {

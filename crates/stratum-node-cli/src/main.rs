@@ -2728,6 +2728,15 @@ struct TuiArgs {
     #[arg(long, default_value_t = 7460, value_name = "PORT")]
     admin_port: u16,
 
+    /// The exchange directory the host flow printed, as for `stratum connect`.
+    /// With `--ssh`, the TUI then also makes the host check
+    /// (`stratum-deploy check-node`, on connect and on each reconnect), taking
+    /// the node account from its `settled.json`. Without it the host check is
+    /// not made and the screen says so; for a node not deployed by the host
+    /// flow.
+    #[arg(long, value_name = "DIR", requires = "ssh")]
+    exchange: Option<String>,
+
     /// Expected node DID to pin before any signed request.
     #[arg(long, value_name = "DID")]
     expect_node: Option<DidNostr>,
@@ -2743,6 +2752,7 @@ fn run_tui(session: &Session, args: &TuiArgs) -> Result<u8, CliError> {
     let mut options = stratum_node_cli::TuiOptions::default();
     options.ssh.clone_from(&args.ssh);
     options.admin_port = args.admin_port;
+    options.exchange.clone_from(&args.exchange);
     options.expect_node = args.expect_node;
     options.debug_log.clone_from(&args.debug_log);
     session.tui(&options)
