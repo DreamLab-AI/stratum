@@ -1670,15 +1670,11 @@ const JOB_SIDE_STAGES: &[(&str, &str)] = &[
     ("probe", "stratum-probe"),
 ];
 
-/// Crates that must never be in the image workspace: test support, and the
-/// published crates taken from crates.io.
-const NEVER_IN_IMAGE: &[&str] = &[
-    "stratum-fake-docker",
-    "stratum-e2e",
-    "stratum-node-core",
-    "stratum-node-config",
-    "stratum-node-cli",
-];
+/// The two published libraries may enter only an explicit source build.
+const SOURCE_LIBS: [&str; 2] = ["stratum-node-core", "stratum-node-config"];
+
+/// Test support and the separately installed CLI never enter either workspace.
+const NEVER_IN_IMAGE: &[&str] = &["stratum-fake-docker", "stratum-e2e", "stratum-node-cli"];
 
 /// Checks what the Dockerfile builds against the repository: every crate
 /// it copies exists and is in `registry-workspace.sh`'s list (and the list
@@ -1737,9 +1733,26 @@ fn check_images(dockerfile: &str, registry: &str) -> Vec<String> {
     if internal.is_empty() {
         problems.push("registry-workspace.sh has no internal=\"...\" list".to_owned());
     }
-    if copied != internal {
+    let mut source = internal.clone();
+    for lib in SOURCE_LIBS {
+        if !source.insert(lib.to_owned()) {
+            problems.push(format!("{lib} is in the default registry workspace"));
+        }
+    }
+    if !workspace
+        .iter()
+        .any(|line| line == "ARG STRATUM_LIBRARIES=registry")
+        || !workspace.iter().any(|line| {
+            line.contains(r#"sh deploy/registry-workspace.sh /src /build "$STRATUM_LIBRARIES""#)
+        })
+    {
+        problems.push(
+            "the image must default to registry libraries and pass the selected mode".to_owned(),
+        );
+    }
+    if copied != source {
         problems.push(format!(
-            "the workspace stage copies {copied:?} but registry-workspace.sh lists {internal:?}"
+            "the workspace stage copies {copied:?} but registry-workspace.sh lists {internal:?} plus the two source libraries"
         ));
     }
     for name in NEVER_IN_IMAGE {
@@ -2846,6 +2859,61 @@ fn e3b_33_check_refuses_a_missing_copy_source() {
     assert_refused(
         &problems,
         "copies crates/stratum-reports, which does not exist",
+    );
+}
+
+/// Exercise the actual staging script, including its default and both explicit modes.
+#[test]
+fn deployment_libraries_are_local_only_on_explicit_request() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for mode in [None, Some("registry"), Some("source")] {
+        let dir = tempfile::tempdir().expect("temporary build directory");
+        let out = dir.path();
+        std::fs::copy(root.join("deploy/Cargo.lock"), out.join("Cargo.lock")).expect("stage lock");
+        let status = std::process::Command::new("sh")
+            .arg(root.join("deploy/registry-workspace.sh"))
+            .arg(&root)
+            .arg(out)
+            .args(mode)
+            .status()
+            .expect("stage deployment workspace");
+        assert!(status.success());
+        let manifest = std::fs::read_to_string(out.join("Cargo.toml")).expect("manifest");
+        let local = mode == Some("source");
+        for lib in SOURCE_LIBS {
+            let path = format!("crates/{lib}");
+            assert_eq!(out.join(&path).is_dir(), local, "{mode:?} {lib}");
+            assert_eq!(manifest.contains(&path), local, "{mode:?} {lib}");
+        }
+        for name in NEVER_IN_IMAGE {
+            assert!(!out.join("crates").join(name).exists());
+        }
+        if !local {
+            assert_eq!(
+                std::fs::read(out.join("Cargo.lock")).unwrap(),
+                std::fs::read(root.join("deploy/Cargo.lock")).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn image_library_selection_cannot_silently_change() {
+    assert_refused(
+        &image_violations_after(
+            "ARG STRATUM_LIBRARIES=registry",
+            "ARG STRATUM_LIBRARIES=source",
+        ),
+        "default to registry",
+    );
+    let registry = deploy_file("registry-workspace.sh").replacen(
+        "internal=\"stratum-store ",
+        "internal=\"stratum-node-core stratum-store ",
+        1,
+    );
+    assert_refused(
+        &check_images(&deploy_file("Dockerfile"), &registry),
+        "stratum-node-core is in the default registry workspace",
     );
 }
 
