@@ -130,3 +130,9 @@ The test checks catalogue approval, installation, readiness, responses, the inst
 
 
 For a shared tool with a `stratum_provider` argument, the external test checks the authenticated identity and argument binding for the CLI and MCP calls. By default a synthetic listener returns the expected object. To exercise an actual broker, set `STRATUM_TEST_PROVIDER_FIXTURE` to a trusted, offline executable. It receives one synthetic frame on standard input and writes its broker reply on standard output. No live accounts, credentials or destinations belong in this test.
+
+### Compose deployment of a provider
+
+Use a controller build with `STRATUM_PROVIDER_SOCKET` in the help for `stratumd serve`. Set `STRATUM_PROVIDER_DIR` to an absolute, private host directory containing only `broker.sock`. Add `-f deploy/compose.provider.yml` to the existing node Compose files and inspect the rendered configuration before rollout. The overlay keeps the existing command and adds a read-only bind to the controller alone. Compose refuses to create the source directory. An older controller can silently ignore the environment variable.
+
+For rootless Docker, check the controller's actual UID and GID maps before assigning socket ownership. Use mode 0700 for the directory and 0600 for the socket, with access restricted to the mapped controller identity and trusted host administration. Keep policy files, accounting and keys outside the mount. Start with an empty grant list. Verify an unauthorised call fails before enrolling any member. Stop the provider and remove the overlay to withdraw the route. Preserve the usage ledger across restarts and rollbacks.

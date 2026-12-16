@@ -1,0 +1,13 @@
+# Optional, controller-only Unix socket for a reviewed shared-tool broker.
+# Keep the existing node command, including federation and memory options.
+services:
+  node:
+    environment:
+      STRATUM_PROVIDER_SOCKET: /run/provider/broker.sock
+    volumes:
+      - type: bind
+        source: ${STRATUM_PROVIDER_DIR:?set the private broker directory on the node host}
+        target: /run/provider
+        read_only: true
+        bind:
+          create_host_path: false

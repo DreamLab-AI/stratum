@@ -133,7 +133,7 @@ struct ServeArgs {
     )]
     egress_socket_dir: Option<PathBuf>,
     /// Private operator broker for signed shared tools. Disabled by default.
-    #[arg(long, requires_all = ["runner_socket", "proxy_socket_dir"])]
+    #[arg(long, env = "STRATUM_PROVIDER_SOCKET", requires_all = ["runner_socket", "proxy_socket_dir"])]
     provider_socket: Option<PathBuf>,
     /// PEM CA bundle trusted for TLS 1.3 LAN federation relays (Step 4a).
     #[arg(long)]
@@ -756,6 +756,31 @@ mod tests {
     use clap::Parser as _;
 
     use super::{host_addresses_of, Cli};
+
+    #[test]
+    fn provider_is_opt_in_and_requires_isolated_work() {
+        let command = <Cli as clap::CommandFactory>::command();
+        let arg = command
+            .find_subcommand("serve")
+            .expect("serve")
+            .get_arguments()
+            .find(|arg| arg.get_id() == "provider_socket")
+            .expect("provider");
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("STRATUM_PROVIDER_SOCKET"))
+        );
+        assert!(arg.get_default_values().is_empty());
+        assert!(Cli::try_parse_from([
+            "stratumd",
+            "serve",
+            "--state-dir",
+            "state",
+            "--provider-socket",
+            "/run/provider/broker.sock"
+        ])
+        .is_err());
+    }
 
     fn cidrs(flags: &[&str], env: Option<&str>) -> Vec<String> {
         let flags: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
