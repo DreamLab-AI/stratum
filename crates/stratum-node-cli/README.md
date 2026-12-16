@@ -350,7 +350,10 @@ Press capital `C`, choose with `j` and `k` or the arrow keys, then press Enter
 to review. Press `y` to launch or Esc to cancel. With a local choice, the
 client runs `codex`, `claude`, `opencode` or `agy` from your PATH in the
 directory shown. The selected tool has your normal local permissions.
-Exit it to return to the operator interface.
+Exit it to return to the operator interface. Ctrl-C goes to the foreground
+tool. If Stratum receives a stop signal during the hand-off, it sends
+the tool group a hangup, then TERM after one second and KILL after three
+seconds if the tool still runs.
 
 For the workspace choice, add these flags to your usual `stratum tui` command.
 
@@ -360,7 +363,8 @@ For the workspace choice, add these flags to your usual `stratum tui` command.
 
 This opens a separate `stratum attach` through the HTTPS member gate.
 It requires an active membership and can start a workspace. It never
-defaults to the operator key. Select a work shell and run the tool you want
+defaults to the operator key. If both files are supplied, Stratum rejects
+matching public identities at startup. Select a work shell and run the tool you want
 there. The TUI sends no commands into a running session. Detach with
 Ctrl-b then d to return. See [workspace tabs](../../docs/workspace-defaults.md).
 

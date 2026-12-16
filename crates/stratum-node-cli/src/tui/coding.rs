@@ -8,7 +8,7 @@ use std::os::unix::{
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigSet, SigmaskHow, Signal as MaskSignal};
 use rustix::process::{kill_process_group, waitpid, Pid, Signal, WaitOptions};
@@ -141,11 +141,23 @@ impl Menu {
     }
 }
 
-/// Refuse the operator file even through a symlink or hard link. The member
-/// client independently validates key permissions and membership on attach.
-pub(super) fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    a == b
+/// Compare public identities as well as file aliases. Loading follows the
+/// CLI's normal owner, symlink and mode checks. No key bytes are retained.
+pub(super) fn same_key(a: &std::path::Path, b: &std::path::Path) -> Result<bool, crate::CliError> {
+    if a == b
         || matches!((a.metadata(), b.metadata()), (Ok(x),Ok(y)) if x.dev()==y.dev() && x.ino()==y.ino())
+    {
+        return Ok(true);
+    }
+    let public = |path: &std::path::Path| {
+        crate::key::load_key_file(path)
+            .map(|key| key.public())
+            .map_err(|source| crate::CliError::KeyFile {
+                path: path.to_owned(),
+                source,
+            })
+    };
+    Ok(public(a)? == public(b)?)
 }
 
 /// Give the tool its own foreground group. Ctrl-C while it is in cooked
@@ -176,12 +188,29 @@ fn foreground(mut command: Command, stop: &AtomicUsize) -> io::Result<ExitStatus
 }
 
 fn wait_tool(group: Pid, stop: &AtomicUsize) -> io::Result<ExitStatus> {
-    let mut stopping = false;
+    // Only an external stop of Stratum comes through this flag. Give the
+    // child group time to clean up, even if the leader ignores hangups.
+    let mut stopping = None;
+    let mut escalation = [(1, Signal::TERM), (3, Signal::KILL)]
+        .into_iter()
+        .peekable();
     loop {
-        if !stopping && stop.load(Ordering::Relaxed) != 0 {
-            stopping = true;
+        if stopping.is_none() && stop.load(Ordering::Relaxed) != 0 {
+            stopping = Some(Instant::now());
             let _ = kill_process_group(group, Signal::HUP);
             let _ = kill_process_group(group, Signal::CONT);
+        }
+        if let Some(start) = stopping {
+            let elapsed = start.elapsed().as_secs();
+            if let Some((_, signal)) = escalation.next_if(|(secs, _)| elapsed >= *secs) {
+                let _ = kill_process_group(group, signal);
+            }
+            if elapsed >= 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "coding tool did not stop",
+                ));
+            }
         }
         match waitpid(Some(group), WaitOptions::UNTRACED | WaitOptions::NOHANG) {
             Ok(Some((_, status))) if status.stopped() => {
@@ -206,11 +235,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("operator");
         let link = dir.path().join("member");
-        std::fs::write(&key, b"test").unwrap();
+        crate::key::generate_key_file(&key).unwrap();
         std::fs::hard_link(&key, &link).unwrap();
-        assert!(same_file(&key, &link));
-        assert!(same_file(&key, &key));
-        assert!(!same_file(&key, dir.path()));
+        assert!(same_key(&key, &link).unwrap());
+        assert!(same_key(&key, &key).unwrap());
+        let copy = dir.path().join("copy");
+        std::fs::copy(&key, &copy).unwrap();
+        assert!(same_key(&key, &copy).unwrap());
+        let distinct = dir.path().join("distinct");
+        crate::key::generate_key_file(&distinct).unwrap();
+        assert!(!same_key(&key, &distinct).unwrap());
+    }
+
+    #[test]
+    #[expect(
+        clippy::zombie_processes,
+        reason = "wait_tool reaps the child with waitpid"
+    )]
+    fn stopping_stratum_reaps_a_tool_that_ignores_hangup() {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' HUP; printf R; exec sleep 15"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = Pid::from_child(&child);
+        let mut ready = [0];
+        child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+        let result = wait_tool(group, &AtomicUsize::new(1)).unwrap();
+        assert_eq!(result.signal(), Some(signal_hook::consts::SIGTERM));
     }
 
     #[test]

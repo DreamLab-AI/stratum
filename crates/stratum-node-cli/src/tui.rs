@@ -1792,7 +1792,7 @@ impl Session {
         }
         if let (Ok(operator), Some(member)) = (self.key_path(), options.member_key_file.as_deref())
         {
-            if coding::same_file(operator, member) {
+            if coding::same_key(operator, member)? {
                 return Err(CliError::Local(
                     "Coding needs a member key separate from the operator key".into(),
                 ));
