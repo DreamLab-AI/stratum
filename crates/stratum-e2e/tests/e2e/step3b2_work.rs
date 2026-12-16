@@ -1081,6 +1081,14 @@ fn exercise_bridge(probe: &Probe, id: &str, invoke: impl FnOnce(&[u8]) -> std::p
     );
     let result = &responses[2]["result"];
     assert_ne!(result["isError"], true, "{result}");
+    if probe.tool.starts_with("shared_")
+        && probe.arguments["stratum_provider"]["response_type"] == "audio/wav"
+    {
+        let mut audio = probe.expected.clone();
+        audio["type"] = serde_json::json!("audio");
+        assert_eq!(result["content"], serde_json::json!([audio]));
+        return;
+    }
     let text = result["content"][0]["text"].as_str().expect("MCP reply");
     assert_eq!(
         serde_json::from_str::<Value>(text).expect("JSON result"),

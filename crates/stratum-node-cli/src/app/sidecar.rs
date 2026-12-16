@@ -177,6 +177,14 @@ impl Session {
             serve(io::stdin().lock(), io::stdout().lock(), |name, args| {
                 if let Some(tool) = name {
                     let reply = tenant.invoke(id, tool, &args, &operation_id(None)?)?;
+                    if !reply.failed && tool.starts_with("shared_")
+                        && args["stratum_provider"]["response_type"] == "audio/wav"
+                    {
+                        let data = reply.output["data"].as_str()
+                            .filter(|_| reply.output["mimeType"] == "audio/wav")
+                            .ok_or_else(|| CliError::Protocol("expected WAV reply".into()))?;
+                        return Ok(json!({"content":[{"type":"audio","mimeType":"audio/wav","data":data}],"isError":false}));
+                    }
                     let text = reply.output.to_string();
                     return Ok(json!({
                         "content":[{"type":"text","text":text}],
