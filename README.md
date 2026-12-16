@@ -141,7 +141,7 @@ Stewards can invite people. Operators can also suspend access and free a departe
 
 ## Maturity
 
-Stratum is **alpha software**. At publication, the new alpha.28 features still awaited their first live host run. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The vault trial covered a handful of notes on one machine. The time-zone trial awaits the 2027 clock changes. See the [external source review](docs/review/2026-12-external-review.md) for findings and their disposition.
+Stratum is **alpha software**. Three nodes [migrated to alpha.28](docs/evidence/step-5/alpha28-host-run.md), including one with two active calendar schedules. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The vault trial covered a handful of notes on one machine. The time-zone trial awaits the 2027 clock changes. See the [external source review](docs/review/2026-12-external-review.md) for findings and their disposition.
 
 **Upgrading from alpha.27? Back up first.** Alpha.28 moves the store from schema 10 to 11. The change is one way. Rollback requires restoring the backup. Upgrade `stratum` and `stratum-deploy` together if you use both. Read the [upgrade guide](deploy/README.md) and [outstanding host checks](deploy/README.md#what-has-not-been-run-on-a-host-alpha28).
 

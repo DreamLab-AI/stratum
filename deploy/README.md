@@ -321,7 +321,7 @@ After the identity and any requested host checks pass, a short splash shows STRA
 
 ### What has not been run on a host (alpha.28)
 
-The [alpha.28 run](../docs/evidence/step-5/alpha28-host-run.md) covered two store migrations, one unchanged running worker, audit reads and the operator TUI over SSH without `--exchange`. The [workspace image trial](../docs/evidence/step-5/harness-and-fast-exit.md) used a separate source revision and the alpha.27 deployment lock. The tagged alpha.28 harness image has yet to be built in a host trial. The two-node run did not reinstall the relay, run `stratum-host.sh check` or test a federated exchange.
+The [alpha.28 runs](../docs/evidence/step-5/alpha28-host-run.md) covered three store migrations, one running worker, two stopped workers, two active calendar schedules, audit reads and the operator TUI over SSH without `--exchange`. The [workspace image trial](../docs/evidence/step-5/harness-and-fast-exit.md) used a separate source revision and the alpha.27 deployment lock. The tagged alpha.28 harness image has yet to be built in a host trial. Neither run reinstalled the relay, ran `stratum-host.sh check` or tested a federated exchange.
 
 Still untested on a host are a migrated active calendar reaching its next occurrence, the clock hold and reset paths, an ensure that recreates a mismatched worker or keeps one with unreadable limits, a client displaying the runner’s end reason, `stratum connect`, `stratum-deploy check-node`, the TUI with `--exchange` and the new egress proxy unit. The base layout without federation, pods-only profile, `stratum-host.sh node-daemon`, rollback and an arm64 deployment also remain open. See the [earlier gaps](#what-has-been-run-on-a-host-alpha27-and-what-has-not).
 
@@ -1272,7 +1272,7 @@ A node that federates through a LAN relay of its own runs `stratum-relay`, a hos
 
 Files in the telemetry directory, all written by renaming a dot-named temporary into place: `<host>.json` (its modification time is the time the frame was taken, so a viewer tells an old frame from a live one) and `<host>.history.jsonl` (24 hours kept). File names come from the configured peer name for the verified sender DID, never from message content.
 
-Install, as root:
+For a **new installation**, run as root. For an existing service, [keep its settings](#updating-an-existing-telemetry-service).
 
 ```sh
 install -m 0755 stratum-telemetry /usr/local/bin/
@@ -1285,6 +1285,20 @@ systemctl enable --now stratum-telemetry.service
 A node with no telemetry mount still runs the daemon, so that its peers' viewers can see it; it only answers wants. The mount is runner-wide, so every workspace on a node that sets it sees host and peer hardware, and a multi-tenant node may prefer to leave it unset.
 
 Update every workspace's systemscape to 0.5.1 before starting the daemon. An older systemscape reads the files whether or not it is on screen, so an open federation tab would keep frames flowing all the time.
+
+### Updating an existing telemetry service
+
+For the System and Activity panels, build the CLI and daemon from the same source checkout. The [egress node upgrade](../docs/evidence/step-5/alpha28-host-run.md#16-december-egress-node) used `d7bc4590`. The published alpha.28 CLI predates these panels.
+
+```sh
+cargo build --release --locked -p stratum-node-cli -p stratum-telemetry
+```
+
+1. Keep `/etc/stratum/telemetry.env`, the operator key and the systemd drop-in that sets `User=` and `Group=`. Check the CLI path in `STRATUM_BIN`. Leave `TELEMETRY_ACTIVITY_PORT` unset to share hardware only. [Activity counts](../docs/crates/stratum-telemetry.md#activity-counts) require a separate opt-in.
+2. Back up both installed binaries. Replace the CLI at `STRATUM_BIN` with `target/release/stratum` and the daemon at `/usr/local/bin/stratum-telemetry` with `target/release/stratum-telemetry`. Stage each file beside its destination, preserve ownership and execute permissions, then rename it into place.
+3. Run `systemctl restart stratum-telemetry.service` as root. Check `systemctl status stratum-telemetry.service` and the journal for errors. In `TELEMETRY_DIR` (default `/var/lib/stratum-telemetry`), check for the empty `.activity` marker. With recording enabled, the modification time of `<LOCAL_NAME>.json` should advance. Use `stat` for this check because opening a frame signals viewer demand.
+
+If the telemetry update fails, restore the two saved binaries and restart the service. This leaves the controller and its store unchanged.
 
 ## Start order (3b-2)
 
