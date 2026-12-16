@@ -938,3 +938,35 @@ async fn e3b_10_a_gate_that_never_answers_is_504_after_the_upstream_bound() {
     assert_eq!(h.signer.calls().len(), 1, "signed once");
     assert_eq!(h.gate.requests().len(), 1, "sent once, not retried");
 }
+
+#[tokio::test]
+async fn sidecar_exchanges_require_the_live_socket_secret_and_cannot_choose_a_lease() {
+    let h = Harness::new(vec![lease(1), with_state(lease(2), ViewLeaseState::Ended)]).await;
+    let post = |n, body: &[u8]| {
+        request(
+            "POST",
+            "/_lease/v1/exchange",
+            Some(&bearer(n)),
+            &[("Content-Type", "application/json")],
+            Some(body),
+        )
+    };
+    let poll = br#"{"reply":null}"#;
+    assert_eq!(h.send(1, &post(2, poll)).await.status, 401);
+    assert_ne!(h.send(2, &post(2, poll)).await.status, 200);
+    assert_eq!(
+        h.send(1, &post(1, br#"{"lease":"other","reply":null}"#))
+            .await
+            .status,
+        400
+    );
+    assert_eq!(h.controller.results().len(), 0);
+    let response = h.send(1, &post(1, poll)).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.body, b"null");
+    let forwarded = h.controller.results();
+    assert_eq!(forwarded.len(), 1);
+    let frame: serde_json::Value = serde_json::from_slice(&forwarded[0]).expect("exchange");
+    assert_eq!(frame["lease"], lease_id(1).to_hex());
+    assert_eq!(frame["exchange"], serde_json::json!({"reply":null}));
+}

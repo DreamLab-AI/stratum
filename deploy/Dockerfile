@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # The BuildKit frontend, pinned by digest like the base images below (the digest of tag 1, which is 1.29.0 on 2026-12-13; Docker Hub registry API). Refresh it with the base images.
 #
-# Stratum images, Step 3b-2 / Step 4. Twelve runtime targets from one file:
+# Stratum runtime targets and the echo sidecar example:
 #
 #   node       stratumd, stratum-signer (for keymove) and the stratum client
 #   signer     stratum-signer alone
@@ -12,6 +12,7 @@
 #   runner     stratum-runner (tenant daemon, deploy/tenant-compose.yml)
 #   report     stratum-report, the report application (a job image)
 #   probe      stratum-probe, the test probe (a job image)
+#   echo-sidecar  SDK example for development nodes
 #   relay      stratum-relay (Step 4a federation relay)
 #   egress     stratum-egress-proxy (Step 4b/4c allowlist HTTPS CONNECT proxy)
 #   memory     stratum-memory (Step 4c external RuVector Postgres MCP sidecar)
@@ -95,9 +96,14 @@ RUN printf '%s\n' \
 # stratum-probe.
 FROM tools AS workspace
 ARG STRATUM_VERSION
+# For an unreleased controller, use --build-arg STRATUM_LIBRARIES=source.
+# This does not replace the pinned, published client in the node image.
+ARG STRATUM_LIBRARIES=registry
 
 WORKDIR /src
 COPY Cargo.toml ./
+COPY crates/stratum-node-core crates/stratum-node-core
+COPY crates/stratum-node-config crates/stratum-node-config
 COPY crates/stratum-store crates/stratum-store
 COPY crates/stratum-signer crates/stratum-signer
 COPY crates/stratum-federation crates/stratum-federation
@@ -120,8 +126,8 @@ COPY deploy/registry-workspace.sh deploy/Cargo.lock deploy/
 RUN grep -qx "version = \"${STRATUM_VERSION}\"" Cargo.toml \
  || { echo "Cargo.toml is not at version ${STRATUM_VERSION}" >&2; exit 1; }
 
-RUN sh deploy/registry-workspace.sh /src /build \
- && cp deploy/Cargo.lock /build/Cargo.lock
+RUN mkdir -p /build && cp deploy/Cargo.lock /build/Cargo.lock \
+ && sh deploy/registry-workspace.sh /src /build "$STRATUM_LIBRARIES"
 
 # /readyz reports the SHA-256 of this lock file as build.lock_sha256; the
 # controller reads it at compile time with option_env!. Only the launcher
@@ -294,6 +300,17 @@ COPY --from=workspace /build/target/release/stratum-report /usr/local/bin/stratu
 USER 65532:65532
 
 ENTRYPOINT ["/usr/local/bin/stratum-report"]
+
+
+# The SDK example uses the same restricted lease mount as a job.
+FROM workspace AS echo-builder
+RUN cargo auditable build --release --locked -p stratum-node-sdk --example echo_sidecar \
+ && assert-auditable target/release/examples/echo_sidecar
+
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS echo-sidecar
+COPY --from=echo-builder /build/target/release/examples/echo_sidecar /usr/local/bin/echo-sidecar
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/echo-sidecar"]
 
 
 # --- Job image: the test probe. With no command it runs the plan in the

@@ -141,12 +141,22 @@ pub(crate) fn check(
         }
         for m in &s.mcp {
             if !report.mcp.contains_key(m) {
-                let p = match registry.get(m) {
-                    Some(server) => probe_mcp(server),
-                    None => Probe {
-                        ok: false,
-                        detail: "not in the MCP registry".into(),
-                    },
+                let p = if let Some(id) = crate::profile::pod_server(m) {
+                    match crate::reach::capability(sidecar_dir, id) {
+                        Ok(()) => Probe {
+                            ok: true,
+                            detail: "pod application ready".into(),
+                        },
+                        Err(detail) => Probe { ok: false, detail },
+                    }
+                } else {
+                    match registry.get(m) {
+                        Some(server) => probe_mcp(server),
+                        None => Probe {
+                            ok: false,
+                            detail: "not in the MCP registry".into(),
+                        },
+                    }
                 };
                 report.mcp.insert(m.clone(), p);
             }
@@ -353,9 +363,9 @@ pub(crate) fn expand(s: &str) -> String {
     out
 }
 
-const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"stratum-skills-check","version":"1"}}}"#;
-const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-const LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+pub(crate) const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"stratum-skills-check","version":"1"}}}"#;
+pub(crate) const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+pub(crate) const LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
 
 /// `initialize`, then `tools/list`; reports the server name and tool count.
 pub(crate) fn probe_mcp(server: &Server) -> Probe {

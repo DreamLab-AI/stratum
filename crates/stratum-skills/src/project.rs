@@ -239,6 +239,7 @@ impl Outcome {
 struct Plan {
     report: Report,
     servers: usize,
+    live_pods: BTreeSet<String>,
     desired: BTreeMap<Target, Desired>,
 }
 
@@ -382,6 +383,12 @@ fn plan(
     let mut servers: BTreeMap<String, (String, Server)> = BTreeMap::new();
     for (name, server) in registry {
         if !contested.contains(name) {
+            if let Some(id) = crate::profile::pod_server(name) {
+                if let Err(reason) = reach(&Requirement::Capability(id.to_owned())) {
+                    report.notes.push(format!("omitted {name}: {reason}"));
+                    continue;
+                }
+            }
             servers.insert(name.clone(), (REGISTRY_FEATURE.to_owned(), server.clone()));
         }
     }
@@ -438,6 +445,11 @@ fn plan(
     }
     Plan {
         report,
+        live_pods: servers
+            .keys()
+            .filter(|name| crate::profile::pod_server(name).is_some())
+            .cloned()
+            .collect(),
         servers: count,
         desired,
     }
@@ -517,7 +529,7 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         )?);
     }
 
-    link_skills(inputs, &layered, mode, &mut out)?;
+    link_skills(inputs, &layered, mode, &plan.live_pods, &mut out)?;
     out.report.notes.extend(
         layered
             .clash_lines()
@@ -728,6 +740,7 @@ fn link_skills(
     inputs: &Inputs<'_>,
     layered: &Layered,
     mode: MemberSkills,
+    live_pods: &BTreeSet<String>,
     out: &mut Outcome,
 ) -> Result<()> {
     let store = inputs.paths.store;
@@ -739,9 +752,16 @@ fn link_skills(
             .map(|l| &l.entry)
             .filter(move |e| e.origin == origin)
     };
+    let usable = |skill: &IndexEntry| {
+        (inputs.usable)(skill)
+            && skill
+                .mcp
+                .iter()
+                .all(|m| crate::profile::pod_server(m).is_none() || live_pods.contains(m))
+    };
     let catalogued: Vec<&str> = of(Origin::Reviewed).map(|s| s.name.as_str()).collect();
     for s in of(Origin::Reviewed).filter(|s| s.tier0) {
-        if (inputs.usable)(s) {
+        if usable(s) {
             out.linked.push(s.name.clone());
         } else {
             out.unavailable_tier0.push(s.name.clone());
@@ -756,7 +776,7 @@ fn link_skills(
         });
     if let (Some(report), MemberSkills::Link) = (&mut member, mode) {
         for s in of(Origin::Member) {
-            if (inputs.usable)(s) {
+            if usable(s) {
                 report.linked.push(s.name.clone());
             } else {
                 report.unavailable.push(s.name.clone());

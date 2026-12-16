@@ -128,6 +128,8 @@ impl fmt::Display for Harness {
 /// A service a feature needs before it is applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Requirement {
+    /// A private Stratum bridge with a live tool list for this installation.
+    Capability(String),
     /// A Unix socket that must accept a connection.
     Socket(PathBuf),
     /// `<name>-<port>.sock` in the sidecar directory must accept a connection.
@@ -141,6 +143,18 @@ pub(crate) enum Requirement {
     Command(String),
 }
 
+fn installation(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// The reserved MCP name for an installation. Reject arbitrary paths.
+pub(crate) fn pod_server(name: &str) -> Option<&str> {
+    name.strip_prefix("pod-").filter(|id| installation(id))
+}
+
 impl FromStr for Requirement {
     type Err = anyhow::Error;
 
@@ -149,6 +163,7 @@ impl FromStr for Requirement {
             .split_once(':')
             .with_context(|| format!("requirement `{s}` is not `kind:value`"))?;
         match kind {
+            "capability" if installation(rest) => Ok(Self::Capability(rest.to_owned())),
             "socket" => {
                 ensure!(
                     rest.starts_with('/') && !rest.contains('\0'),
@@ -183,7 +198,7 @@ impl FromStr for Requirement {
                 Ok(Self::Command(rest.to_owned()))
             }
             other => {
-                bail!("unknown requirement kind `{other}` in `{s}` (socket, sidecar, command)")
+                bail!("unknown requirement kind `{other}` in `{s}` (socket, sidecar, command, capability with 32 lowercase hex digits)")
             }
         }
     }
@@ -192,6 +207,7 @@ impl FromStr for Requirement {
 impl fmt::Display for Requirement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Capability(id) => write!(f, "capability:{id}"),
             Self::Socket(p) => write!(f, "socket:{}", p.display()),
             Self::Sidecar { name, port } => write!(f, "sidecar:{name}:{port}"),
             Self::Command(c) => write!(f, "command:{c}"),
@@ -950,7 +966,7 @@ impl Feature {
             "feature name `{REGISTRY_FEATURE}` is reserved for the MCP registry"
         );
         let ctx = |what: &str| format!("feature `{name}`: {what}");
-        let requires = raw
+        let mut requires = raw
             .requires
             .iter()
             .map(|r| r.parse::<Requirement>())
@@ -978,6 +994,12 @@ impl Feature {
                     "mcp server name `{server}` is not [A-Za-z0-9][A-Za-z0-9._-]*"
                 ))
             );
+            if let Some(id) = pod_server(server) {
+                let requirement = Requirement::Capability(id.to_owned());
+                if !requires.contains(&requirement) {
+                    requires.push(requirement);
+                }
+            }
             def.validate(server).with_context(|| ctx("mcp"))?;
         }
         let instructions = raw

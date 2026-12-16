@@ -366,6 +366,7 @@ pub(crate) fn installation_view(
         None => GrantState::Offered,
     };
     Ok(InstallationView {
+        sidecar_enabled: summary.sidecar_enabled,
         installation: installation_id(installation.id())?,
         application: application_id(installation.application_id())?,
         owner: installation.owner(),

@@ -812,3 +812,105 @@ fn e3b_23_a_slow_start_for_one_member_does_not_block_another_member() {
     stack.wait_job(&a, &ia, 0, JOB, |job| job["state"] == "succeeded");
     stack.wait_job(&b, &ib, 0, JOB, |job| job["state"] == "succeeded");
 }
+
+/// Real signed discovery, stdio bridge and SDK, with only Docker simulated.
+#[test]
+fn sidecar_mcp_round_trip_through_the_gate_and_lease_proxy() {
+    use crate::support::{
+        binaries::{binaries, echo_sidecar},
+        ORIGIN,
+    };
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let image = JobImage::stand_in("echo", &echo_sidecar());
+    let stack = WorkStack::fresh_with(vec![image], &[]);
+    let mut manifest: Value = serde_json::from_str(include_str!(
+        "../../../stratum-node-sdk/examples/echo.manifest.json"
+    ))
+    .expect("manifest");
+    manifest["image_id"] = Value::String(image_id("echo"));
+    let application = stack.approve(&manifest);
+    let owner = stack.member("echo-user", b"hello");
+    stack
+        .node
+        .put(&owner, "echo-input/test.txt", b"example")
+        .ok();
+    let receipt = stack.install(&owner, &application, &[]);
+    let id = receipt["installation"].as_str().expect("installation");
+    let discover = || {
+        stack
+            .as_member(&owner, &["--json", "app", "capabilities"])
+            .ok()
+            .json()["services"][0]
+            .clone()
+    };
+    eventually("sidecar ready", JOB, || {
+        let service = discover();
+        std::thread::sleep(Duration::from_millis(250));
+        (service["state"] == "ready").then_some(())
+    });
+    let member_input = |args: &[&str], input: &[u8]| {
+        let mut client = Command::new(&binaries().stratum)
+            .arg("--key-file")
+            .arg(&owner.key)
+            .args(args)
+            .args([
+                "--origin",
+                ORIGIN,
+                "--connect",
+                &stack.node.gate().to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("client");
+        client
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input)
+            .expect("requests");
+        let out = client.wait_with_output().expect("client output");
+        assert!(out.status.success(), "{out:?}");
+        out
+    };
+    let direct = member_input(
+        &["--json", "app", "invoke", id, "echo", "--yes"],
+        br#"{"message":"private-echo-test"}"#,
+    );
+    let value: Value = serde_json::from_slice(&direct.stdout).expect("CLI reply");
+    assert_eq!(value["output"]["message"], "private-echo-test");
+    let frames=br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hello"}}}
+"#;
+    let out = member_input(&["app", "mcp", id], frames);
+    let responses = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("MCP frame"))
+        .collect::<Vec<_>>();
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    assert_eq!(
+        responses[1]["result"]["tools"][0]["name"], "echo",
+        "{responses:?}"
+    );
+    assert_eq!(responses[1]["result"]["_meta"]["installation"], id);
+    assert_eq!(
+        responses[2]["result"]["content"][0]["text"], r#"{"message":"hello"}"#,
+        "{responses:?}"
+    );
+    let audit = stack.audit();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|(action, _)| action == "sidecar.called")
+            .count(),
+        2
+    );
+    assert!(!format!("{audit:?}").contains("private-echo-test"));
+    stack.as_member(&owner, &["app", "stop", id, "--yes"]).ok();
+    assert_eq!(discover()["state"], "stopped");
+}

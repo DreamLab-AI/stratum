@@ -202,6 +202,9 @@ async fn pass(
     };
     let mut leases: HashMap<DidNostr, Vec<Lease>> = HashMap::new();
     for lease in snapshot {
+        if scope == PassScope::Full && expire_unresponsive(app, &lease).await {
+            continue;
+        }
         leases.entry(lease.owner()).or_default().push(lease);
     }
     if !leases.is_empty() {
@@ -270,6 +273,48 @@ async fn pass(
     }
     expire_past_deadline(app, ExpireFilter::All).await;
     true
+}
+
+/// Check only during a full reconciliation. Recheck the last exchange under
+/// the same store guard as expiry. Give a restarted controller a fresh grace
+/// period before treating missing heartbeats as evidence of a stalled worker.
+async fn expire_unresponsive(app: &App, lease: &Lease) -> bool {
+    if lease.state() != LeaseState::Started
+        || lease
+            .started_at()
+            .is_none_or(|start| app.clock.now().as_secs().saturating_sub(start.as_secs()) < 30)
+        || !app.work().broker.stalled(lease.id())
+    {
+        return false;
+    }
+    let Ok(id) = crate::convert::lease_id(lease.id()) else {
+        return false;
+    };
+    let owner = lease.owner();
+    let _guard = app.owners().lock(owner).await;
+    let installation = lease.installation_id().to_owned();
+    let node = app.clone();
+    let expired = with_store(app, move |store, now| {
+        let found = store.installation(&installation).ok()??;
+        let package = store.application(found.application_id()).ok()??;
+        let manifest = crate::convert::manifest(package.manifest_json()).ok()?;
+        let hex = id.to_hex();
+        if manifest.profile != stratum_node_core::ManifestProfile::Sidecar
+            || !node.work().broker.stalled(&hex)
+        {
+            return None;
+        }
+        store
+            .expire_lease(&hex, ExpiryCause::SidecarUnresponsive, now)
+            .ok()
+    })
+    .await;
+    if matches!(expired, Some(Some(_))) {
+        lease_left(app, id, owner);
+        true
+    } else {
+        false
+    }
 }
 
 /// Which past-deadline leases [`expire_past_deadline`] expires.

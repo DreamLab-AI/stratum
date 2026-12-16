@@ -271,7 +271,7 @@ impl<'de> Deserialize<'de> for MilliCpus {
     }
 }
 
-/// The job profile a manifest asks for. Only `"job"` exists.
+/// How a manifest runs, as a finite job or a supervised sidecar.
 ///
 /// # Examples
 ///
@@ -291,6 +291,8 @@ pub enum ManifestProfile {
     /// A job: started for one period, it runs until it reports a result or
     /// its timeout.
     Job,
+    /// A supervised, installation-private service with a bounded lease.
+    Sidecar,
 }
 
 /// The most workspace an application may be given, or an installation
@@ -824,8 +826,11 @@ pub struct Manifest {
     pub version: String,
     /// The image the runner starts.
     pub image_id: ImageId,
-    /// The job profile, always [`ManifestProfile::Job`].
+    /// The execution profile. A sidecar serves calls over its lease socket.
     pub profile: ManifestProfile,
+    /// Tool names for a sidecar. Empty and omitted for a one-shot job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
     /// One to eight granted containers.
     pub containers: Vec<ContainerGrant>,
     /// The most workspace the application may be given.
@@ -1018,7 +1023,7 @@ pub enum ManifestRule {
     Label,
     /// `image_id` is not `sha256:` and 64 lower-case hex digits.
     ImageId,
-    /// `profile` is not `"job"`.
+    /// Unknown profile, invalid tool list or incompatible profile options.
     Profile,
     /// Zero containers, or more than [`MAX_CONTAINERS`].
     ContainerCount,
@@ -1147,11 +1152,12 @@ impl ManifestError {
 }
 
 /// The members of a manifest, in order.
-const MANIFEST_MEMBERS: [&str; 11] = [
+const MANIFEST_MEMBERS: [&str; 12] = [
     "name",
     "version",
     "image_id",
     "profile",
+    "tools",
     "containers",
     "workspace",
     "max_body_bytes",
@@ -1241,6 +1247,15 @@ fn positive(value: &Value, field: &str, not_positive: ManifestRule) -> Result<u6
         .ok_or_else(|| ManifestError::new(not_positive, field))
 }
 
+/// A portable MCP tool suffix, namespaced by installation on discovery.
+pub fn valid_tool_name(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+}
+
 fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
     let map = value
         .as_object()
@@ -1253,6 +1268,7 @@ fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
         .map_err(|_| ManifestError::new(ManifestRule::ImageId, "image_id"))?;
     let profile = match string(required(map, "profile", "profile")?, "profile")? {
         "job" => ManifestProfile::Job,
+        "sidecar" => ManifestProfile::Sidecar,
         _ => return Err(ManifestError::new(ManifestRule::Profile, "profile")),
     };
     let containers = read_containers(required(map, "containers", "containers")?)?;
@@ -1279,11 +1295,48 @@ fn read_manifest(value: &Value) -> Result<Manifest, ManifestError> {
     {
         return Err(ManifestError::new(ManifestRule::Egress, "egress.actuates"));
     }
+    let tools = match profile {
+        ManifestProfile::Job if map.contains_key("tools") => {
+            return Err(ManifestError::new(ManifestRule::Profile, "tools"));
+        }
+        ManifestProfile::Job => Vec::new(),
+        ManifestProfile::Sidecar => {
+            // Sidecars are continuously supervised, never calendar-triggered.
+            // They keep state in granted pod containers, not a member's checkout.
+            if schedule.is_some() || workspace != WorkspaceMode::None {
+                return Err(ManifestError::new(
+                    ManifestRule::Profile,
+                    if schedule.is_some() {
+                        "schedule"
+                    } else {
+                        "workspace"
+                    },
+                ));
+            }
+            let bad = || ManifestError::new(ManifestRule::Profile, "tools");
+            let list = required(map, "tools", "tools")?
+                .as_array()
+                .ok_or_else(bad)?;
+            if !(1..=16).contains(&list.len()) {
+                return Err(bad());
+            }
+            let mut names = Vec::new();
+            for item in list {
+                let name = item.as_str().ok_or_else(bad)?;
+                if !valid_tool_name(name) || names.iter().any(|old| old == name) {
+                    return Err(bad());
+                }
+                names.push(name.to_owned());
+            }
+            names
+        }
+    };
     Ok(Manifest {
         name,
         version,
         image_id,
         profile,
+        tools,
         containers,
         workspace,
         max_body_bytes,

@@ -151,6 +151,9 @@ async fn handle(
         ));
     }
     let path = head.path();
+    if path == stratum_work_wire::proxy::LEASE_EXCHANGE_PATH {
+        return exchange_route(shared, lease_id, conn, &head).await;
+    }
     if path == LEASE_RESULT_PATH {
         if head.method == "POST" {
             return result_route(shared, lease_id, conn, &head).await;
@@ -180,6 +183,81 @@ fn check_state(shared: &Shared, lease: &ViewLease) -> Result<(), Refusal> {
     Ok(())
 }
 
+// Reverse RPC over the same lease socket. A job cannot supply a lease ID,
+// another member's identity, a route, headers, or a target address.
+async fn exchange_route(
+    shared: &Arc<Shared>,
+    lease: LeaseId,
+    conn: &mut Conn<UnixStream>,
+    head: &RequestHead,
+) -> Result<Finish, Refusal> {
+    use stratum_work_wire::proxy::{Exchange, WorkerExchange, EXCHANGE_PATH, MAX_EXCHANGE_BYTES};
+    if head.method != "POST" {
+        return Err(Refusal::method_not_allowed());
+    }
+    let length = head
+        .content_length
+        .ok_or_else(|| Refusal::bad_request("missing content length"))?;
+    if usize::try_from(length).map_or(true, |n| n > MAX_EXCHANGE_BYTES) {
+        return Err(Refusal::payload_too_large());
+    }
+    let _reservation = shared
+        .limiter
+        .reserve(lease, length)
+        .ok_or_else(Refusal::busy)?;
+    let current = look_up(shared, &lease)?;
+    check_state(shared, &current.lease)?;
+    shared
+        .limiter
+        .take_tokens(&current.lease.app_pk, shared.clock.monotonic())
+        .map_err(Refusal::rate_limited)?;
+    let Some(body) = read_body(shared, conn, length).await? else {
+        return Ok(Finish::Silent);
+    };
+    let call: Exchange = serde_json::from_slice(&body)
+        .map_err(|_| Refusal::bad_request("invalid sidecar exchange"))?;
+    check_state(shared, &look_up(shared, &lease)?.lease)?;
+    let body = serde_json::to_vec(&WorkerExchange {
+        lease,
+        exchange: call,
+    })
+    .map_err(|_| Refusal::bad_gateway())?;
+    let request = Outgoing {
+        method: "POST".into(),
+        target: EXCHANGE_PATH.into(),
+        headers: vec![
+            ("Content-Type", "application/json".into()),
+            ("Content-Length", body.len().to_string()),
+        ],
+        host: "localhost".into(),
+        body,
+    };
+    let answer = exchange(&shared.controller, &request, shared.timeouts.upstream)
+        .await
+        .map_err(|_| Refusal::bad_gateway())?;
+    match answer.head.status {
+        200 => {}
+        403 | 404 | 409 => return Err(Refusal::lease_revoked()),
+        _ => return Err(Refusal::bad_gateway()),
+    }
+    let body = read_limited(answer, MAX_EXCHANGE_BYTES, shared.timeouts.upstream)
+        .await
+        .map_err(|_| Refusal::bad_gateway())?
+        .ok_or_else(Refusal::bad_gateway)?;
+    check_state(shared, &look_up(shared, &lease)?.lease)?;
+    write_result_answer(
+        shared,
+        lease,
+        conn,
+        &CachedAnswer {
+            status: 200,
+            content_type: "application/json".into(),
+            body,
+        },
+    )
+    .await;
+    Ok(Finish::Relayed)
+}
 fn pod_method(method: &str) -> Option<PodMethod> {
     PodMethod::ALL.into_iter().find(|m| m.as_str() == method)
 }

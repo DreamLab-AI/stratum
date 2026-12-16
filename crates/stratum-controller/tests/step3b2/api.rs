@@ -1243,3 +1243,174 @@ fn a_stalled_signer_during_an_installations_resume_blocks_neither_readyz_nor_ano
     });
     wait_for("the resumed key listed", || listed(node, &id));
 }
+
+fn install_sidecar(work: &WorkNode) -> String {
+    let node = &work.node;
+    let image = image(0x71);
+    work.runner.add_image(image.clone(), Vec::new());
+    let mut package = manifest(&image, "none");
+    package["profile"] = json!("sidecar");
+    package["tools"] = json!(["echo"]);
+    let approval = approve_with(node, &op("approve"), &package);
+    assert_eq!(approval.status, 200, "{}", approval.text());
+    installed(
+        node,
+        &tenant_a(),
+        approval.json()["application"].as_str().expect("id"),
+    )
+}
+
+fn check_sidecar_dispatch(node: &Node, id: &str, exchange: &impl Fn(Value) -> Resp) {
+    let path = installation_path(id, "invoke");
+    let bad = json!({"operation_id":op("invoke"),"tool":"absent","arguments":{}});
+    assert_eq!(
+        tenant_post(node, &tenant_a(), &path, &bad).status,
+        404,
+        "undeclared tool"
+    );
+    let call = json!({"operation_id":op("invoke"),"tool":"echo","arguments":{"message":"hello"}});
+    assert_eq!(
+        tenant_post(node, &tenant_b(), &path, &call).status,
+        403,
+        "owner only"
+    );
+    let request = node.tenant_req(
+        &tenant_a(),
+        "POST",
+        &path,
+        Some(call.to_string().as_bytes()),
+    );
+    std::thread::scope(|scope| {
+        let result = scope.spawn(|| node.tenant(&request));
+        let start = Instant::now();
+        let command = loop {
+            let poll = exchange(Value::Null);
+            assert_eq!(poll.status, 200, "{}", poll.text());
+            if !poll.json().is_null() {
+                break poll.json();
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no dispatch");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(
+            command["arguments"], call["arguments"],
+            "arguments unchanged"
+        );
+        assert_eq!(command["tool"], "echo", "approved tool");
+        assert!(exchange(Value::Null).json().is_null(), "no redelivery");
+        let busy = json!({"operation_id":op("invoke"),"tool":"echo","arguments":{}});
+        assert_eq!(
+            tenant_post(node, &tenant_a(), &path, &busy).status,
+            409,
+            "no overlapping calls"
+        );
+        let wrong = json!({"id":"another","output":"bad","failed":false});
+        assert!(exchange(wrong).json().is_null(), "ignore mismatched reply");
+        let reply = json!({"id":command["id"],"output":"hello","failed":false});
+        assert_eq!(exchange(reply).status, 200, "valid reply");
+        let answer = result.join().expect("invoke");
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        assert_eq!(answer.json()["output"], "hello", "private return value");
+    });
+    assert_eq!(
+        tenant_post(node, &tenant_a(), &path, &call).status,
+        409,
+        "replay suppressed"
+    );
+}
+
+#[test]
+fn sidecar_dispatch_requires_a_live_lease_and_the_installation_owner() {
+    use crate::common::send_unix;
+    use stratum_work_wire::proxy::EXCHANGE_PATH;
+    let work = WorkNode::start();
+    let node = &work.node;
+    active(node, &tenant_a());
+    active(node, &tenant_b());
+    node.clock
+        .set(std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs());
+    let mut proxy = work.scripted_proxy(1);
+    proxy.poll(0).expect("proxy");
+    let id = install_sidecar(&work);
+    let list = "/api/v1/installations/capabilities";
+    let discover = || tenant_get(node, &tenant_a(), list).json()["services"][0].clone();
+    assert_eq!(discover()["tools"], json!([]));
+    assert_eq!(
+        tenant_get(node, &tenant_b(), list).json()["services"],
+        json!([])
+    );
+    let start = Instant::now();
+    let lease = loop {
+        proxy.poll(0).expect("hold");
+        if let Some(lease) = node
+            .store()
+            .current_leases_of(tenant_a().public())
+            .expect("leases")
+            .into_iter()
+            .find(|l| l.state() == stratum_store::LeaseState::Started)
+        {
+            break lease;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "no sidecar lease {:?} {:?}",
+            node.store()
+                .sidecars_due(stratum_node_core::UnixTime::from_secs(node.now())),
+            node.store().jobs_of(&id)
+        );
+        std::thread::sleep(Duration::from_millis(75));
+    };
+    let exchange = |reply: Value| {
+        let body = json!({"lease":lease.id(),"exchange":{"reply":reply}}).to_string();
+        send_unix(
+            &work.proxy_socket(),
+            &Req::post(EXCHANGE_PATH, body.as_bytes()),
+        )
+    };
+    let poll = exchange(Value::Null);
+    assert_eq!(poll.status, 200, "{}", poll.text());
+    assert_eq!(discover()["tools"], json!(["echo"]));
+    check_sidecar_dispatch(node, &id, &exchange);
+    let service = installation_path(&id, "service");
+    let stop = json!({"operation_id":op("stop"),"running":false});
+    assert_eq!(tenant_post(node, &tenant_b(), &service, &stop).status, 403);
+    assert_eq!(tenant_post(node, &tenant_a(), &service, &stop).status, 200);
+    assert_eq!(discover()["state"], "stopped");
+    assert_eq!(
+        tenant_get(node, &tenant_a(), &installation_path(&id, "")).json()["sidecar_enabled"],
+        false
+    );
+    wait_for("the paused container stopped", || {
+        work.runner
+            .containers()
+            .iter()
+            .all(|c| c.lease.to_hex() != lease.id() || !c.state.may_run())
+    });
+    node.clock.set(node.now() + 35);
+    assert_eq!(
+        node.store()
+            .sidecars_due(stratum_node_core::UnixTime::from_secs(node.now()))
+            .expect("due")
+            .len(),
+        0
+    );
+    assert_eq!(exchange(Value::Null).status, 409);
+    let resume = json!({"operation_id":op("resume"),"running":true});
+    assert_eq!(
+        tenant_post(node, &tenant_a(), &service, &resume).status,
+        200
+    );
+    assert_eq!(discover()["state"], "unavailable");
+    wait_for("the resumed sidecar gets a new lease", || {
+        let _ = proxy.poll(0);
+        node.store()
+            .current_leases_of(tenant_a().public())
+            .expect("leases")
+            .iter()
+            .any(|l| l.state() == stratum_store::LeaseState::Started && l.id() != lease.id())
+    });
+    assert_eq!(
+        exchange(json!({"id":"late","output":1,"failed":false})).status,
+        409
+    );
+}

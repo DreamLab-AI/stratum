@@ -63,6 +63,12 @@ pub(super) struct ReconnectSpec {
 /// Work for the worker.
 #[derive(Debug)]
 pub(super) enum Job {
+    Catalogue {
+        session: Session,
+        pinned: DidNostr,
+        application: stratum_node_core::ApplicationId,
+        action: crate::ApplicationAction,
+    },
     Fetch(FetchJob),
     /// Open the forward again and run the TU11 check on it.
     Reconnect {
@@ -84,6 +90,7 @@ pub(super) struct AuditPage {
 /// What a successful fetch brought.
 #[derive(Debug)]
 pub(super) enum Fetched {
+    Applications(Vec<stratum_node_core::ApplicationView>),
     Ready { ready: Box<Readyz>, raw: Value },
     Lines(Vec<String>),
     Audit(AuditPage),
@@ -137,6 +144,31 @@ pub(super) fn spawn(jobs: Receiver<Job>, msgs: Sender<Msg>) {
 /// Runs one job to its end.
 pub(super) fn run(job: Job) -> Msg {
     match job {
+        Job::Catalogue {
+            session,
+            pinned,
+            application,
+            action,
+        } => {
+            let result = (|| {
+                read_pinned(&session, pinned)?;
+                session
+                    .change_catalogue(pinned, application, action)
+                    .map_err(Outcome::Failed)?;
+                read_pinned(&session, pinned)?;
+                session
+                    .catalogue_view()
+                    .map(Fetched::Applications)
+                    .map_err(Outcome::Failed)
+            })();
+            Msg::Done {
+                screen: Screen::Applications,
+                outcome: match result {
+                    Ok(f) => Outcome::Fetched(f),
+                    Err(e) => e,
+                },
+            }
+        }
         Job::Fetch(job) => Msg::Done {
             screen: job.screen,
             outcome: fetch(&job),
@@ -191,6 +223,12 @@ fn fetch_signed(
     pinned: DidNostr,
     cursor: Option<u64>,
 ) -> Result<Fetched, Outcome> {
+    if screen == Screen::Applications {
+        return session
+            .catalogue_view()
+            .map(Fetched::Applications)
+            .map_err(Outcome::Failed);
+    }
     if screen == Screen::Audit {
         return fetch_audit(session, pinned, cursor).map(Fetched::Audit);
     }
@@ -208,6 +246,7 @@ fn fetch_lines(session: &Session, screen: Screen) -> Result<Vec<String>, CliErro
         Screen::Federation => peer_list_lines(&session.peer_list_view()?.value),
         Screen::Workspace => workspace_slot_lines(&session.workspace_slots_view()?.value),
         Screen::Audit
+        | Screen::Applications
         | Screen::Status
         | Screen::Upgrade
         | Screen::System

@@ -2371,3 +2371,42 @@ fn p8_a_deleted_gemini_settings_file_is_not_recreated_and_its_record_is_dropped(
         .get(".gemini/settings.json")
         .is_none());
 }
+
+#[test]
+fn pod_feature_and_reviewed_skill_follow_live_tools_together() {
+    let fx = Fx::with_reviewed_skills();
+    let id = "ab".repeat(16);
+    let server = format!("pod-{id}");
+    let path = fx.dir.path().join("store/index.json");
+    let mut index: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("parse");
+    for skill in index["skills"].as_array_mut().expect("skills") {
+        if skill["name"] == "pinned" {
+            skill["mcp"] = serde_json::json!([server]);
+        }
+    }
+    fs::write(path, index.to_string()).expect("update");
+    let profile = format!(
+        r#"schema = "stratum-profile/1"
+[[feature]]
+name = "notes"
+[feature.mcp.{server}]
+command = "stratum-ws-bridge"
+args = ["stdio", "--socket", "/run/member/{server}.sock"]
+"#
+    );
+    for live in [false, true, false] {
+        let out = fx
+            .run_with(Some(&profile), &|req| {
+                assert_eq!(req.to_string(), format!("capability:{id}"));
+                if live {
+                    Ok(())
+                } else {
+                    Err("offline".into())
+                }
+            })
+            .expect("project");
+        assert_eq!(fx.read(".codex/config.toml").contains(&server), live);
+        assert_eq!(fx.read(".claude.json").contains(&server), live);
+        assert_eq!(out.linked.iter().any(|s| s == "pinned"), live);
+    }
+}

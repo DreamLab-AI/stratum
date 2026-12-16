@@ -55,6 +55,7 @@ use crate::work::results::{self, RecordError, Recorded};
 pub(super) fn router() -> Router<App> {
     Router::new()
         .route(LEASES_PATH, get(leases).head(method_not_allowed))
+        .route(stratum_work_wire::proxy::EXCHANGE_PATH, post(exchange))
         .route(RESULTS_PATH, post(result))
         .route(SECRET_RELEASE_PATH, post(secret_release))
 }
@@ -250,4 +251,43 @@ async fn secret_release(State(app): State<App>, request: Request) -> Response {
         Ok(Err(err)) => ApiError::internal(&err).into_response(),
         Err(err) => ApiError::internal(&err).into_response(),
     }
+}
+
+async fn exchange(State(app): State<App>, request: Request) -> Response {
+    use stratum_work_wire::proxy::{WorkerExchange, MAX_EXCHANGE_BYTES};
+    let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_EXCHANGE_BYTES + 256).await
+    else {
+        return ApiError::payload_too_large().into_response();
+    };
+    let Ok(req) = serde_json::from_slice::<WorkerExchange>(&bytes) else {
+        return ApiError::bad_request("bad exchange").into_response();
+    };
+    super::installations::run(app, move |app, now| {
+        let lease_id = req.lease.to_string();
+        let core = app.core();
+        let lease = core
+            .store
+            .lease(&lease_id)?
+            .ok_or_else(ApiError::not_found)?;
+        if lease.deadline() <= now || !core.store.lease_serving(&lease_id)? {
+            return Err(ApiError::conflict("inactive lease").into());
+        }
+        let installation = core
+            .store
+            .installation(lease.installation_id())?
+            .ok_or_else(ApiError::not_found)?;
+        let package = core
+            .store
+            .application(installation.application_id())?
+            .ok_or_else(ApiError::not_found)?;
+        let manifest = crate::convert::manifest(package.manifest_json())?;
+        if manifest.profile != stratum_node_core::ManifestProfile::Sidecar
+            || installation.schedule_paused()
+        {
+            return Err(ApiError::forbidden("not a serving sidecar").into());
+        }
+        let next = app.work().broker.exchange(lease_id, req.exchange);
+        Ok(super::error::json(StatusCode::OK, &next))
+    })
+    .await
 }

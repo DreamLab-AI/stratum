@@ -396,6 +396,8 @@ fn decide_result(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ExpiryCause {
+    /// A started sidecar failed to exchange within the supervisor grace period.
+    SidecarUnresponsive,
     /// The deadline passed: a `claimed` or `started` lease, refused before
     /// its deadline.
     Deadline,
@@ -426,6 +428,7 @@ impl ExpiryCause {
     /// The cause as the `lease.expired` record names it.
     const fn as_str(self) -> &'static str {
         match self {
+            Self::SidecarUnresponsive => "sidecar_unresponsive",
             Self::Deadline => "deadline",
             Self::ClaimLost { .. } => "claim_lost",
             Self::LimitsNotApplied => "limits_not_applied",
@@ -1242,6 +1245,7 @@ impl Store {
     ) -> Result<Job, JobError> {
         let tx = self.write()?;
         let from: &[LeaseState] = match cause {
+            ExpiryCause::SidecarUnresponsive => &[LeaseState::Started],
             ExpiryCause::Deadline => &[LeaseState::Claimed, LeaseState::Started],
             ExpiryCause::ClaimLost { .. }
             | ExpiryCause::LimitsNotApplied
@@ -1572,6 +1576,19 @@ impl Store {
         if self.schema < STEP4_SCHEMA_VERSION {
             return Ok(false);
         }
+        self.lease_authorised(lease, "claimed")
+    }
+
+    /// Whether a started worker still holds its owner's current authority.
+    /// Also check the lease deadline before releasing a request or answer.
+    ///
+    /// # Errors
+    /// Returns a database error if the lease or its authority cannot be read.
+    pub fn lease_serving(&self, lease: &str) -> Result<bool, DatabaseError> {
+        self.lease_authorised(lease, "started")
+    }
+
+    fn lease_authorised(&self, lease: &str, state: &str) -> Result<bool, DatabaseError> {
         let ok: bool = self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM lease l \
              JOIN job j ON j.id = l.job_id \
@@ -1579,12 +1596,12 @@ impl Store {
              JOIN member m ON m.did = i.owner \
              JOIN application a ON a.id = i.application_id \
              JOIN app_key k ON k.pk = i.app_pk \
-             WHERE l.id = ?1 AND l.state = 'claimed' AND j.state = 'running' \
+             WHERE l.id = ?1 AND l.state = ?2 AND j.state = 'running' \
                AND i.state = 'active' AND i.generation = l.generation \
                AND m.state = 'active' AND m.generation = l.generation \
                AND a.state <> 'disabled' \
                AND k.enabled = 1 AND k.destroyed = 0 AND k.destroy_pending = 0)",
-            [lease],
+            params![lease, state],
             |row| row.get(0),
         )?;
         Ok(ok)

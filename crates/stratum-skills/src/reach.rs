@@ -13,7 +13,8 @@
 //! `<name>-<port>.sock` in the sidecar directory, probed the same way. A
 //! command requirement is met by an executable on `PATH`.
 //!
-//! Each requirement costs at most [`CONNECT_TIMEOUT`] + [`PEER_WAIT`], 800 ms,
+//! A capability allows up to three seconds for signed discovery.
+//! Each ordinary requirement costs at most [`CONNECT_TIMEOUT`] + [`PEER_WAIT`], 800 ms,
 //! which is under a second; requirements are probed one after another, so `N`
 //! of them cost at most `N` × 800 ms. A healthy peer that sends nothing costs
 //! the whole [`PEER_WAIT`].
@@ -41,6 +42,7 @@ pub(crate) const PEER_WAIT: Duration = Duration::from_millis(300);
 /// A short reason when the requirement is not met.
 pub(crate) fn probe(sidecars: &Path, requirement: &Requirement) -> Result<(), String> {
     match requirement {
+        Requirement::Capability(id) => capability(sidecars, id),
         Requirement::Socket(path) => connect(path),
         Requirement::Sidecar { name, port } => {
             connect(&sidecars.join(format!("{name}-{port}.sock")))
@@ -49,6 +51,46 @@ pub(crate) fn probe(sidecars: &Path, requirement: &Requirement) -> Result<(), St
             .map(|_| ())
             .ok_or_else(|| "not on PATH".to_owned()),
     }
+}
+
+/// Ask only the member's local socket. No command from a profile is run.
+pub(crate) fn capability(sidecars: &Path, id: &str) -> Result<(), String> {
+    let path = sidecars.join(format!("pod-{id}.sock"));
+    let (tx, rx) = mpsc::channel();
+    let expected = id.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send(list_tools(&path, &expected).unwrap_or(false));
+    });
+    if rx.recv_timeout(Duration::from_secs(3)) == Ok(true) {
+        Ok(())
+    } else {
+        Err(format!("no live tools from pod-{id}"))
+    }
+}
+
+fn list_tools(path: &Path, id: &str) -> std::io::Result<bool> {
+    use crate::check::{INIT, INITIALIZED, LIST};
+    use std::io::{BufRead, BufReader, Write};
+    let stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let mut peer = BufReader::new(stream);
+    writeln!(peer.get_mut(), "{INIT}")?;
+    let mut line = Vec::new();
+    peer.by_ref().take(4096).read_until(b'\n', &mut line)?;
+    let init: serde_json::Value = serde_json::from_slice(&line)?;
+    if init["id"] != 1 || init["result"]["serverInfo"]["name"] != "stratum-app" {
+        return Ok(false);
+    }
+    writeln!(peer.get_mut(), "{INITIALIZED}\n{LIST}")?;
+    line.clear();
+    peer.by_ref().take(16384).read_until(b'\n', &mut line)?;
+    let list: serde_json::Value = serde_json::from_slice(&line)?;
+    Ok(list["id"] == 2
+        && list["result"]["_meta"]["installation"] == id
+        && list["result"]["tools"].as_array().is_some_and(|t| {
+            !t.is_empty() && t.len() <= 16 && t.iter().all(|tool| tool["name"].is_string())
+        }))
 }
 
 fn connect(path: &Path) -> Result<(), String> {
@@ -168,5 +210,39 @@ mod tests {
         );
         drop(done);
         relay.join().expect("relay");
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn capability_needs_live_tools_for_the_requested_installation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = "ab".repeat(16);
+        assert!(capability(dir.path(), &id).is_err());
+        let sock = UnixListener::bind(dir.path().join(format!("pod-{id}.sock"))).expect("bind");
+        for (installation, tools, ready) in [
+            (id.clone(), serde_json::json!([]), false),
+            ("cd".repeat(16), serde_json::json!([{"name":"echo"}]), false),
+            (id.clone(), serde_json::json!([{"name":"echo"}]), true),
+        ] {
+            std::thread::scope(|scope| {
+                scope.spawn(||{
+                    let mut peer=BufReader::new(sock.accept().expect("accept").0);
+                    let mut line=String::new();
+                    peer.read_line(&mut line).expect("init");
+                    writeln!(peer.get_mut(),"{}",serde_json::json!({"id":1,"result":{"serverInfo":{"name":"stratum-app"}}})).expect("init");
+                    peer.read_line(&mut line).expect("notification");
+                    peer.read_line(&mut line).expect("tools/list");
+                    assert!(line.contains("tools/list"));
+                    writeln!(peer.get_mut(),"{}",serde_json::json!({"id":2,"result":{"tools":tools,"_meta":{"installation":installation}}})).expect("tools");
+                });
+                assert_eq!(capability(dir.path(), &id).is_ok(), ready);
+            });
+        }
     }
 }

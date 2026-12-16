@@ -82,6 +82,7 @@ use crate::work::parts::views;
 use crate::work::slots::{self, Finished};
 use crate::work::wake::WakeCause;
 
+mod sidecar;
 // ------------------------------------------------------------------ refusals
 
 /// A refusal of one of these routes: an [`ApiError`], or an error envelope
@@ -646,6 +647,13 @@ fn create_intent(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Intent, R
         return Ok(intent_from(stored));
     }
     let manifest = manifest_of(&core.store, &request.application.to_hex())?;
+    if manifest
+        .as_ref()
+        .is_some_and(|m| m.profile == stratum_node_core::ManifestProfile::Sidecar)
+        && (request.schedule_secs != 0 || request.schedule.is_some())
+    {
+        return Err(ApiError::bad_request("a supervised sidecar cannot take a schedule").into());
+    }
     check_workspace(app, &core.store, &request, manifest.as_ref())?;
     let config = core.runtime.running.config();
     let bounds = store::InstallBounds {
@@ -1216,6 +1224,17 @@ fn run_job(app: &App, ctx: &RequestCtx, now: UnixTime) -> Answer {
             Ok(posted) => posted,
             Err(stored) => return Ok(from_stored(stored)),
         };
+    if let Some(row) = core.store.installation(&id)? {
+        if row.owner() == signer
+            && manifest_of(&core.store, row.application_id())?
+                .is_some_and(|m| m.profile == stratum_node_core::ManifestProfile::Sidecar)
+        {
+            return Err(ApiError::bad_request(
+                "a supervised sidecar uses start and stop instead of run",
+            )
+            .into());
+        }
+    }
     let period = run_period(&core.store, &id, signer, &request, now)?;
     let new = store::NewJob {
         id: random_id()?,
@@ -1552,6 +1571,9 @@ pub(super) fn router() -> Router<App> {
     Router::new()
         .route("/api/v1/catalogue", get(catalogue_route))
         .route("/api/v1/installations", get(list_route).post(create_route))
+        .route("/api/v1/installations/capabilities", get(sidecar::discover))
+        .route("/api/v1/installations/{id}/service", post(sidecar::change))
+        .route("/api/v1/installations/{id}/invoke", post(sidecar::invoke))
         .route("/api/v1/installations/{id}", get(show_route))
         .route("/api/v1/installations/{id}/jobs", get(jobs_route))
         .route("/api/v1/installations/{id}/consent", post(consent_route))

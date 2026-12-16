@@ -202,6 +202,7 @@ impl Server {
             self.refresh();
             let mut commands = HashMap::new();
             let mut sidecars = HashMap::new();
+            let mut applications = HashMap::new();
             let mut map = BTreeMap::new();
             for d in &self.corpus.docs {
                 let mut missing = Vec::new();
@@ -219,6 +220,16 @@ impl Server {
                         .or_insert_with(|| probe_sidecar(&self.sidecars, s));
                     if !p.ok {
                         missing.push(format!("sidecar {s}: {}", p.detail));
+                    }
+                }
+                for name in &d.entry.mcp {
+                    if let Some(id) = crate::profile::pod_server(name) {
+                        let check = applications
+                            .entry(name.clone())
+                            .or_insert_with(|| crate::reach::capability(&self.sidecars, id));
+                        if let Err(reason) = check {
+                            missing.push(reason.clone());
+                        }
                     }
                 }
                 for v in &d.entry.credentials {

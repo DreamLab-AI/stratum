@@ -17,8 +17,8 @@ use stratum_node_cli::{
     KeyExchange, LoopbackUrl, MemoryAskOptions, MemoryGrantOptions, MemoryQuery, Output,
     OutputFormat, ProfileInitOptions, PutOptions, ReleaseWorkspaceOptions, RemoveOptions,
     ScheduleCommand, ScheduleOptions, Scheme, SecretDeleteOptions, SecretSetOptions, SecretSource,
-    Session, SetupOptions, StewardInviteOptions, SuspendOptions, TlsOptions, VaultOptions,
-    WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
+    ServiceAction, Session, SetupOptions, StewardInviteOptions, SuspendOptions, TlsOptions,
+    VaultOptions, WipeWorkspaceOptions, WriteCondition, DEFAULT_ENFORCEMENT_WAIT, DEFAULT_URL,
     DEFAULT_VAULT_NAME,
 };
 use stratum_node_core::{
@@ -605,6 +605,29 @@ struct AttachArgs {
 
 #[derive(Debug, Subcommand)]
 enum AppCommand {
+    /// Discover your services and the tools that are currently answering.
+    Capabilities {
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+    /// Resume supervision of an installed sidecar.
+    Start(InstallationArgs),
+    /// Stop supervision and revoke the running lease. Keeps the installation.
+    Stop(InstallationArgs),
+    /// Execute one approved tool as the member. Reads JSON arguments on stdin.
+    Invoke {
+        #[command(flatten)]
+        options: InstallationArgs,
+        /// Tool name from app capabilities.
+        tool: String,
+    },
+    /// Serve one installation's tools over MCP stdio. Each call executes as this member.
+    Mcp {
+        installation: InstallationId,
+        #[command(flatten)]
+        gate: GateArgs,
+    },
+
     /// List the applications this node has approved, with their manifests.
     Catalogue {
         #[command(flatten)]
@@ -2554,6 +2577,41 @@ fn run_app_secret(session: &Session, command: SecretCommand) -> Result<u8, CliEr
 /// Runs an `app` command.
 fn run_app(session: &Session, command: AppCommand) -> Result<u8, CliError> {
     match command {
+        AppCommand::Capabilities { gate } => session.app_capabilities(&gate.target()?),
+        AppCommand::Start(a) => {
+            let confirmation = a.confirmation();
+            session.app_service(
+                &a.gate.target()?,
+                &a.installation,
+                ServiceAction::Start,
+                a.operation_id.as_deref(),
+                confirmation,
+            )
+        }
+        AppCommand::Stop(a) => {
+            let confirmation = a.confirmation();
+            session.app_service(
+                &a.gate.target()?,
+                &a.installation,
+                ServiceAction::Stop,
+                a.operation_id.as_deref(),
+                confirmation,
+            )
+        }
+        AppCommand::Invoke { options: a, tool } => {
+            if !a.yes {
+                return Err(CliError::Usage(
+                    "app invoke reads JSON on stdin and requires --yes".into(),
+                ));
+            }
+            session.app_invoke(
+                &a.gate.target()?,
+                &a.installation,
+                &tool,
+                a.operation_id.as_deref(),
+            )
+        }
+        AppCommand::Mcp { installation, gate } => session.app_mcp(&gate.target()?, &installation),
         AppCommand::Catalogue { gate } => session.app_catalogue(&gate.target()?),
         AppCommand::Install(args) => {
             let confirmation = args.confirmation();

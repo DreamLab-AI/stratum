@@ -4,7 +4,8 @@
 //! `ratatui` and `crossterm` into the crate: a library consumer that does not
 //! want them depends on the crate with `default-features = false`.
 //!
-//! The administration screens call the shared read-only view functions in [`crate::views`]
+//! Applications supports confirmed catalogue changes. The other administration
+//! screens call the shared read-only view functions in [`crate::views`]
 //! (TU6) from a worker thread ([`worker`]), so the input loop never waits on the
 //! network, and passes every node-supplied string through [`safe_text`] (TU23)
 //! before it reaches a `ratatui` `Span`. Coding hands the terminal to a separate process after confirmation.
@@ -23,6 +24,7 @@
 //! detected for that one request, and a signed read that reached it could be
 //! replayed within its validity window (reads skip the replay table).
 
+mod catalogue;
 mod coding;
 mod hardware;
 mod host_check;
@@ -145,6 +147,7 @@ impl Default for TuiOptions {
 /// Operator screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Screen {
+    Applications,
     Status,
     Members,
     Invitations,
@@ -159,7 +162,7 @@ pub(crate) enum Screen {
 }
 
 impl Screen {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Status,
         Self::Members,
         Self::Invitations,
@@ -171,6 +174,7 @@ impl Screen {
         Self::System,
         Self::Activity,
         Self::Coding,
+        Self::Applications,
     ];
 
     const fn hardware(self) -> bool {
@@ -190,6 +194,7 @@ impl Screen {
             Self::System => "9:System",
             Self::Activity => "0:Activity",
             Self::Coding => "C:Coding",
+            Self::Applications => "A:Apps",
         }
     }
 
@@ -206,6 +211,7 @@ impl Screen {
             Self::System => "System · federated hardware",
             Self::Activity => "Activity · federation",
             Self::Coding => "Coding · choose where to work",
+            Self::Applications => "Applications · j/k select · Enter review",
         }
     }
 
@@ -221,13 +227,15 @@ impl Screen {
             Self::Upgrade => Self::System,
             Self::System => Self::Activity,
             Self::Activity => Self::Coding,
-            Self::Coding => Self::Status,
+            Self::Coding => Self::Applications,
+            Self::Applications => Self::Status,
         }
     }
 
     pub(crate) const fn prev(self) -> Self {
         match self {
-            Self::Status => Self::Coding,
+            Self::Status => Self::Applications,
+            Self::Applications => Self::Coding,
             Self::Coding => Self::Activity,
             Self::Activity => Self::System,
             Self::System => Self::Upgrade,
@@ -563,6 +571,7 @@ pub(crate) struct TuiState {
     pub(crate) invitations_lines: Vec<String>,
     pub(crate) backups_lines: Vec<String>,
     pub(crate) federation_lines: Vec<String>,
+    catalogue: catalogue::Menu,
     pub(crate) workspace_lines: Vec<String>,
     pub(crate) audit_lines: Vec<String>,
     pub(crate) audit_cursor: Option<u64>,
@@ -599,6 +608,7 @@ impl TuiState {
             invitations_lines: vec!["press r to load invitations".to_owned()],
             backups_lines: vec!["press r to load backups".to_owned()],
             federation_lines: vec!["press r to load federation peers".to_owned()],
+            catalogue: catalogue::Menu::default(),
             workspace_lines: vec!["press r to load workspace slots".to_owned()],
             audit_lines: vec!["press r to load audit checkpoint".to_owned()],
             audit_cursor: None,
@@ -725,6 +735,7 @@ impl TuiState {
         match fetched {
             Fetched::Ready { ready, raw } => self.apply_readyz(&ready, &raw)?,
             Fetched::Lines(lines) => *self.lines_mut(screen) = lines,
+            Fetched::Applications(rows) => self.catalogue.update(rows),
             Fetched::Audit(page) => self.apply_audit(page),
             Fetched::Hardware(batch) => {
                 self.hardware.update(batch);
@@ -750,6 +761,7 @@ impl TuiState {
             | Screen::Upgrade
             | Screen::System
             | Screen::Activity
+            | Screen::Applications
             | Screen::Coding => &mut self.status_lines,
             Screen::Members => &mut self.members_lines,
             Screen::Invitations => &mut self.invitations_lines,
@@ -813,6 +825,7 @@ impl TuiState {
             Screen::Invitations => self.invitations_lines.clone(),
             Screen::Backups => self.backups_lines.clone(),
             Screen::Federation => self.federation_lines.clone(),
+            Screen::Applications => self.catalogue.lines(),
             Screen::Workspace => self.workspace_lines.clone(),
             Screen::Audit => self.audit_lines.clone(),
             Screen::Coding => self.coding.lines(),
@@ -839,12 +852,17 @@ impl TuiState {
             }
             return Action::None;
         }
+        if self.screen == Screen::Applications && self.catalogue.handle(key.code) {
+            self.scroll = 0;
+            return Action::None;
+        }
         if self.screen == Screen::Coding && self.coding.confirm {
             self.coding.launch = key.code == KeyCode::Char('y');
             self.coding.confirm = false;
             return Action::None;
         }
         match key.code {
+            KeyCode::Char('A') => self.switch(Screen::Applications),
             KeyCode::Char('C') => self.switch(Screen::Coding),
             KeyCode::Enter if self.screen == Screen::Coding => {
                 self.coding.enter();
@@ -935,10 +953,10 @@ pub(crate) struct Binding {
 /// Every key the interface acts on. Ctrl-C quits as well.
 pub(crate) const BINDINGS: &[Binding] = &[
     Binding {
-        footer: "1-9/0:tabs C:code",
-        help_keys: "1..9, 0, C",
+        footer: "1-9/0:tabs C:code A:apps",
+        help_keys: "1..9, 0, C, A",
         help_text: "Switch screen (Status, Members, Invites, Backups, Federation, Workspace, \
-                    Audit, Upgrade, System, Activity, Coding)",
+                    Audit, Upgrade, System, Activity, Coding, Applications)",
         #[cfg(test)]
         keys: &[
             KeyCode::Char('1'),
@@ -952,6 +970,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
             KeyCode::Char('9'),
             KeyCode::Char('0'),
             KeyCode::Char('C'),
+            KeyCode::Char('A'),
         ],
     },
     Binding {
@@ -977,7 +996,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
     Binding {
         footer: "j/k:scroll",
         help_keys: "j/k, Up/Down",
-        help_text: "Scroll current screen",
+        help_text: "Scroll current screen. In Apps use j/k to select and arrows to scroll",
         #[cfg(test)]
         keys: &[
             KeyCode::Char('j'),
@@ -1062,7 +1081,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
     }
     help_lines.extend([
         Line::raw(""),
-        Line::raw("Coding launches a program only after confirmation."),
+        Line::raw("Coding and Apps require Enter then y to confirm changes."),
         Line::raw("DID pin note: /readyz DID is a label check; SSH host key is the trust anchor."),
     ]);
     frame.render_widget(Clear, popup);
@@ -1075,18 +1094,19 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    const SHORT: [&str; 11] = [
+    const SHORT: [&str; 12] = [
         "1:Status",
         "2:Members",
-        "3:Inv",
-        "4:Bak",
-        "5:Fed",
+        "3:I",
+        "4:B",
+        "5:F",
         "6:W",
         "7:A",
         "8:U",
         "9:System",
         "0:Activity",
         "C:Coding",
+        "A:Apps",
     ];
     let mut tab_spans = Vec::new();
     for (i, screen) in Screen::ALL.into_iter().enumerate() {
@@ -1107,7 +1127,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             }
         };
         tab_spans.push(Span::styled(
-            if area.width < 118 {
+            if area.width < 119 {
                 SHORT[i]
             } else {
                 screen.label()
@@ -1526,7 +1546,7 @@ impl Runner {
             return;
         }
         let request = match &job {
-            Job::Fetch(_) => Queued::Refresh,
+            Job::Fetch(_) | Job::Catalogue { .. } => Queued::Refresh,
             Job::Reconnect { .. } => Queued::Reconnect,
         };
         if self.jobs.send(job).is_ok() {
@@ -1688,6 +1708,26 @@ fn run_loop<B: Backend>(
                 Action::Refresh => runner.refresh(),
                 Action::Reconnect => runner.reconnect(),
                 Action::None => {}
+            }
+        }
+        if let Some((application, action)) = runner.state.catalogue.submit.take() {
+            if runner.state.host == HostState::Refused
+                || !matches!(runner.state.pin_state, PinState::Pinned(_))
+                || runner.state.disconnected
+                || runner.state.last_error.is_some()
+                || runner.in_flight.is_some()
+                || runner.worker_lost
+            {
+                runner.state.catalogue.notice =
+                    Some("Busy or disconnected. Refresh and review again.".into());
+            } else {
+                runner.state.catalogue.notice = Some("Submitting catalogue change…".into());
+                runner.send(Job::Catalogue {
+                    session: runner.session.clone(),
+                    pinned: runner.pinned,
+                    application,
+                    action,
+                });
             }
         }
         if runner.state.coding.launch {

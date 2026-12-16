@@ -274,6 +274,10 @@ impl Controller {
                 };
                 self.poll(query).await
             }
+            ("POST", "/internal/v1/exchange") => {
+                lock(&self.state).results.push(body);
+                response(200, &[("Content-Type", "application/json")], b"null")
+            }
             ("POST", "/internal/v1/results") => {
                 let mut state = lock(&self.state);
                 state.results.push(body);

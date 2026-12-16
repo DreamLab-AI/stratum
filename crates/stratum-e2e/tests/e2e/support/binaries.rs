@@ -173,6 +173,15 @@ fn cargo_bins(packages: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
     cargo_build(&selection)
 }
 
+/// Build the SDK example only for the sidecar scenario.
+pub(crate) fn echo_sidecar() -> PathBuf {
+    cargo_build(&["-p", "stratum-node-sdk", "--example", "echo_sidecar"])
+        .expect("build the SDK sidecar")
+        .into_iter()
+        .find_map(|(name, path)| (name == "echo_sidecar").then_some(path))
+        .expect("cargo reports the echo executable")
+}
+
 /// Runs `cargo build` with `selection` (packages, features, targets); the
 /// executables cargo reports by target name, or cargo's standard error.
 fn cargo_build(selection: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {

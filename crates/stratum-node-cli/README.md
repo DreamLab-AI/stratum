@@ -148,6 +148,10 @@ Nothing waits for the clock.
 | `stratum export -o <archive.tar.zst> [--force]` | Exports your own pod; see below. |
 | `stratum profile init [--replace]` | Writes your public profile document: the card `profile/card.jsonld` and the ACL beside it, changing nothing already right; see below. |
 | `stratum profile show <did>` | Prints any member's public profile, read with an unsigned `GET` (no key needed, even if one is configured). Exit 13 with "no public profile" when the gate answers 404. |
+| `stratum app capabilities` | List your active sidecar installations and the tools currently answering. |
+| `stratum app start\|stop <installation>` | Enable or pause supervision while keeping the grant. |
+| `stratum app invoke <installation> <tool> --yes` | Read a JSON object from stdin and call the tool. A timeout can leave the result unknown. |
+| `stratum app mcp <installation>` | Serve that installation's tools to a trusted MCP client over stdio. |
 | `stratum app catalogue` | Lists the applications the node has approved: name, version, image ID, each granted container with its modes and operations, and the most workspace it may be given. |
 | `stratum app install <application> [--schedule <secs> \| --calendar "<cron>"] [--tz <zone>] [--missed run-latest\|skip] [--workspace none\|read\|write] [--operation-id id] [--yes]` | Installs an application; see [Applications](#applications). `--schedule` is 0 (manual runs only, the default) or 300 to 604800 seconds. `--calendar` is five cron fields read in UTC, or in the IANA zone `--tz` names; see [Calendar schedules](#calendar-schedules). |
 | `stratum app list` | Your installations: state, application, grant, job counts, key-disable reasons and any ACL cleanup still pending. |
@@ -236,12 +240,12 @@ stratum tui --ssh alice@host.example --key-file ~/.config/stratum/operator.key  
 stratum tui --expect-node did:nostr:<hex> --key-file operator.key   # node on this machine
 ```
 
-The terminal interface has eleven screens. Status, Members, Invitations,
+The terminal interface has twelve screens. Status, Members, Invitations,
 Backups, Federation, Workspace, Audit and Upgrade use the same read functions
 as `stratum status`, `member list` and the rest. System and Activity show
-[telemetry](#hardware-panels). The admin views only read.
+[telemetry](#hardware-panels). Press `A` for Applications. Use `j` and `k` to select, Enter to review withdrawal or reapproval and `y` to sign the catalogue change.
 [Coding](#coding) launches a separate process after confirmation.
-Use `1` to `9`, `0`, `C` or Tab to change screen, `j`/`k` to
+Use `1` to `9`, `0`, `C`, `A` or Tab to change screen, `j`/`k` to
 scroll, `r` to refresh, `c` to reconnect the ssh forward and check the node
 again, `?` for help, `q` or Esc to quit. It needs a terminal of 80 by 24 and
 refuses `--json`, `TERM=dumb` and a pipe, naming the plain commands to use.

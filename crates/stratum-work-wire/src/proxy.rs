@@ -413,3 +413,64 @@ pub fn canonical_body_sha256(report: &ResultReport) -> Sha256Digest {
     let bytes = serde_json::to_vec(report).expect("a result report always serialises");
     Sha256Digest::from_bytes(Sha256::digest(&bytes).into())
 }
+
+/// A sidecar polls this route through its existing authenticated socket.
+pub const LEASE_EXCHANGE_PATH: &str = "/_lease/v1/exchange";
+/// Private pod-proxy to controller route.
+pub const EXCHANGE_PATH: &str = "/internal/v1/exchange";
+/// Maximum JSON frame in either direction, excluding the internal lease ID.
+pub const MAX_EXCHANGE_BYTES: usize = 32 * 1024;
+
+/// An invocation reserved by the member. Only one may be outstanding per lease.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invocation {
+    /// Fresh dispatch identifier, scoped to this lease.
+    pub id: String,
+    /// One name in the approved manifest.
+    pub tool: String,
+    /// Object supplied by the installation owner.
+    pub arguments: serde_json::Value,
+}
+
+/// An answer to a previously delivered invocation.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolReply {
+    /// Dispatch identifier from this lease.
+    pub id: String,
+    /// Successful value or an application-level error.
+    pub output: serde_json::Value,
+    /// Whether this answer represents an application error.
+    pub failed: bool,
+}
+
+/// A heartbeat, optionally completing an invocation. The controller
+/// derives the lease from the authenticated proxy, never the caller.
+#[derive(Default, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exchange {
+    /// A reply, or none when idle.
+    pub reply: Option<ToolReply>,
+}
+
+/// Internal message. Only the proxy supplies the lease identifier.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerExchange {
+    /// The lease of the accepting socket.
+    pub lease: LeaseId,
+    /// Bounded job-supplied body.
+    pub exchange: Exchange,
+}
+
+impl std::fmt::Debug for Invocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invocation").finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for ToolReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolReply").finish_non_exhaustive()
+    }
+}

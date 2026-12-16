@@ -31,6 +31,8 @@ use crate::wire::NoticeResponse;
 
 mod egress;
 mod secret;
+mod sidecar;
+pub use sidecar::ServiceAction;
 
 pub use egress::EGRESS_STATEMENT;
 pub use secret::{SecretDeleteOptions, SecretSetOptions, SecretSource, SECRET_STATEMENT};
@@ -521,6 +523,13 @@ impl Session {
     ) -> Result<u8, CliError> {
         self.with_tenant(target, |tenant| {
             let (view, _raw) = tenant.installation(installation)?;
+            if view.sidecar_enabled.is_some() {
+                self.output().json(
+                    &json!({"installation":installation,"sidecar_enabled":view.sidecar_enabled}),
+                )?;
+                self.output().line(&view_schedule_text(&view))?;
+                return Ok(exit::OK);
+            }
             let now = client::now()?;
             let next = view
                 .schedule
@@ -1420,6 +1429,12 @@ impl Tenant<'_> {
             format!("image: {}", manifest.image_id),
             format!("application key: {app}"),
         ];
+        if !manifest.tools.is_empty() {
+            preview.push(format!(
+                "Supervised sidecar: starts after consent and restarts automatically. Tools: {}",
+                sanitize(&manifest.tools.join(", "))
+            ));
+        }
         let next = match &options.calendar {
             Some(calendar) => next_runs(calendar, client::now()?),
             None => Vec::new(),
@@ -1431,6 +1446,7 @@ impl Tenant<'_> {
                 preview.push(format!("missed runs: {}", missed_text(policy)));
                 preview.push(SCHEDULE_STATEMENT.to_owned());
             }
+            _ if !manifest.tools.is_empty() => {}
             _ => preview.push(format!(
                 "schedule: {}",
                 interval_text(options.schedule_secs)
@@ -1457,6 +1473,7 @@ impl Tenant<'_> {
             "name": manifest.name,
             "version": manifest.version,
             "image_id": manifest.image_id,
+            "profile":manifest.profile, "tools":manifest.tools,
             "owner": self.owner,
             "app_did": app,
             "grant_sha256": grant.sha256,
@@ -2061,6 +2078,12 @@ fn describe_entry(entry: &CatalogueEntry) -> Vec<String> {
         manifest.image_id,
         manifest.workspace
     )];
+    if !manifest.tools.is_empty() {
+        lines.push(format!(
+            "  supervised sidecar · tools {}",
+            sanitize(&manifest.tools.join(", "))
+        ));
+    }
     for container in &manifest.containers {
         let modes: Vec<&str> = container.modes.iter().map(|m| m.as_str()).collect();
         let operations: Vec<&str> = container.operations.iter().map(|o| o.as_str()).collect();
@@ -2223,6 +2246,13 @@ fn interval_text(schedule_secs: u64) -> String {
 /// An installation's schedule on one line: its calendar text where it has
 /// one, with its zone, policy and pause, otherwise its interval.
 fn view_schedule_text(view: &InstallationView) -> String {
+    if let Some(enabled) = view.sidecar_enabled {
+        return if enabled {
+            "sidecar supervision enabled".into()
+        } else {
+            "sidecar supervision off".into()
+        };
+    }
     match &view.schedule {
         Some(schedule) => {
             let mut text = format!(
@@ -2279,7 +2309,9 @@ pub(crate) fn summary_line(view: &InstallationView) -> String {
         view.jobs.succeeded,
         view.jobs.failed,
     );
-    if view.schedule.is_some() {
+    if view.sidecar_enabled.is_some() {
+        let _ = write!(line, "  {}", view_schedule_text(view));
+    } else if view.schedule.is_some() {
         let _ = write!(line, "  schedule {}", view_schedule_text(view));
     }
     if !view.key_reasons.is_empty() {

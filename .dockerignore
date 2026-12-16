@@ -6,6 +6,8 @@
 *
 
 !Cargo.toml
+!crates/stratum-node-core
+!crates/stratum-node-config
 
 # The unpublished crates. Their tests/ stay in: the manifests name test
 # targets by path, and cargo checks those paths when it loads a manifest.

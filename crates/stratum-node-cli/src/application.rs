@@ -144,6 +144,12 @@ impl Session {
             sanitize(&shown.version)
         ))?;
         self.output().line(&format!("image: {}", shown.image_id))?;
+        if !shown.tools.is_empty() {
+            self.output().line(&format!(
+                "supervised sidecar · tools {}",
+                sanitize(&shown.tools.join(", "))
+            ))?;
+        }
         for container in &shown.containers {
             let modes: Vec<&str> = container.modes.iter().map(|m| m.as_str()).collect();
             self.output()
@@ -326,6 +332,12 @@ impl Session {
             self.output().line("no applications")?;
         }
         for view in &list.applications {
+            if !view.manifest.tools.is_empty() {
+                self.output().line(&format!(
+                    "sidecar · tools {}",
+                    sanitize(&view.manifest.tools.join(", "))
+                ))?;
+            }
             let egress = if view.manifest.egress.is_some() {
                 format!("  egress {}", approval_text(view.egress_approval))
             } else {
@@ -460,4 +472,40 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>, CliError> {
         return Err(fail(format!("is larger than {MAX_MANIFEST_BYTES} bytes")));
     }
     Ok(bytes)
+}
+
+#[cfg(feature = "tui")]
+impl Session {
+    pub(crate) fn catalogue_view(
+        &self,
+    ) -> Result<Vec<stratum_node_core::ApplicationView>, CliError> {
+        let (list, _): (ApplicationList, Json) = self
+            .client()?
+            .get(APPLICATIONS, Some(&self.key()?))?
+            .into_json()?;
+        Ok(list.applications)
+    }
+
+    // The background worker checks readyz immediately before the POST.
+    // Bind the signed body to the pin even if the forward changes.
+    pub(crate) fn change_catalogue(
+        &self,
+        node: stratum_node_core::DidNostr,
+        application: ApplicationId,
+        action: ApplicationAction,
+    ) -> Result<(), CliError> {
+        let body = to_body(&ApplicationActionRequest {
+            node,
+            operation_id: operation_id(None)?,
+        })?;
+        let path = format!("{APPLICATIONS}/{application}/{}", action.segment());
+        let (answer, _): (ApplicationStateResponse, Json) = self
+            .client()?
+            .post(&path, &body, Some(&self.key()?))?
+            .into_json()?;
+        if answer.state != action.expected() {
+            return Err(CliError::Refused("unexpected catalogue state".into()));
+        }
+        Ok(())
+    }
 }

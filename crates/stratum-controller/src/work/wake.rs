@@ -115,6 +115,7 @@ impl Wakeups {
 /// cheap, so a handler calls it inside `api::blocking` after its commit.
 #[derive(Debug, Default)]
 pub(crate) struct WorkHandles {
+    pub(crate) broker: crate::broker::Broker,
     /// Read by `scheduler::run` (engineer E).
     pub(crate) scheduler: Wakeups,
     /// Read by `reconcile::run` (engineer E).

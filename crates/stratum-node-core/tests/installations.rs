@@ -172,6 +172,7 @@ fn e3b_35_an_installation_view_reads_back_and_names_owner_as_did() {
     let mut jobs = JobCounts::default();
     jobs.add(JobState::Succeeded, 3);
     let view = InstallationView {
+        sidecar_enabled: None,
         installation: InstallationId::from_bytes([3; 16]),
         application: ApplicationId::from_bytes([4; 16]),
         owner,

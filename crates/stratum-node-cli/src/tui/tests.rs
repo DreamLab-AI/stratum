@@ -144,6 +144,18 @@ fn answer(mut stream: TcpStream, handler: &Handler, seen: &Mutex<Vec<Seen>>) -> 
         head.push(byte[0]);
     }
     let text = String::from_utf8_lossy(&head).into_owned();
+    if let Some(length) = text
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(key, value)| {
+            key.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+    {
+        let mut body = vec![0; length.min(65536)];
+        stream.read_exact(&mut body).ok()?;
+    }
     let mut lines = text.lines();
     let request_line = lines.next()?.to_owned();
     let authorization = lines
@@ -698,7 +710,7 @@ fn tu24_a_key_does_something_exactly_when_the_table_lists_it() {
 }
 
 #[test]
-fn tu24_no_key_makes_the_loop_send_anything_but_a_get() {
+fn tu24_navigation_without_catalogue_confirmation_sends_only_gets() {
     let node = node_answering(did(1), 0);
     let dir = tempfile::tempdir().expect("tempdir");
     let session = session_for(&node, Some(operator_key(dir.path())));
@@ -2489,7 +2501,7 @@ fn hardware_tabs_wrap_and_fit_the_minimum_terminal() {
         );
         assert_eq!(state.screen, screen);
         let rendered = render_to_string(&state, 80, 24);
-        for s in ["9:System", "0:Activity", "READY", screen.title()] {
+        for s in ["9:System", "0:Activity", "A:Apps", "READY", screen.title()] {
             assert!(rendered.contains(s), "{rendered}");
         }
         assert!(!frame_has_colour(&state));
@@ -2609,4 +2621,58 @@ fn coding_needs_a_separate_confirmation_and_never_defaults_to_the_operator() {
     press(&mut state, KeyCode::Enter);
     press(&mut state, KeyCode::Char('y'));
     assert!(state.coding.launch);
+}
+
+#[test]
+fn catalogue_changes_are_signed_only_after_the_pin_check_and_refresh_the_list() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = StandIn::start(
+        0,
+        Box::new(|path| match path {
+            "/readyz" => Some((200, readyz_body(did(1), Health::SignerUpPodUp))),
+            "/api/v1/applications" => Some((200, json!({"applications":[]}).to_string())),
+            p if p.ends_with("/withdraw") => Some((200, json!({"state":"withdrawn"}).to_string())),
+            _ => Some((404, "{}".to_owned())),
+        }),
+    );
+    let session = session_for(&node, Some(operator_key(dir.path())));
+    let perform = |pin| {
+        worker::run(Job::Catalogue {
+            session: session.clone(),
+            pinned: pin,
+            application: stratum_node_core::ApplicationId::from_bytes([0xab; 16]),
+            action: crate::ApplicationAction::Withdraw,
+        })
+    };
+    assert!(matches!(
+        perform(did(2)),
+        Msg::Done {
+            outcome: Outcome::Mismatch { .. },
+            ..
+        }
+    ));
+    assert_eq!(node.requests().len(), 1);
+    let answer = perform(did(1));
+    assert!(
+        matches!(
+            answer,
+            Msg::Done {
+                outcome: Outcome::Fetched(Fetched::Applications(_)),
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let seen = node.requests();
+    assert_eq!(seen.len(), 5);
+    assert!(seen[2].request_line.starts_with(&format!(
+        "POST /api/v1/applications/{}/withdraw ",
+        "ab".repeat(16)
+    )));
+    assert!(seen[2].authorization.is_some());
+    assert!(seen[3].request_line.starts_with("GET /readyz "));
+    assert!(seen[4]
+        .request_line
+        .starts_with("GET /api/v1/applications "));
+    assert!(seen[4].authorization.is_some());
 }

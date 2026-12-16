@@ -1,0 +1,13 @@
+{
+  "name": "echo-sidecar",
+  "version": "1.0.0",
+  "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "profile": "sidecar",
+  "tools": ["echo"],
+  "containers": [
+    { "path": "echo-input/", "modes": ["Read"], "operations": ["GET", "HEAD"] }
+  ],
+  "workspace": "none",
+  "max_body_bytes": 65536,
+  "limits": { "cpus": 0.5, "memory_bytes": 134217728, "pids": 32, "tmp_bytes": 16777216, "timeout_secs": 600 }
+}

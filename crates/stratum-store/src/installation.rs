@@ -497,7 +497,7 @@ impl Installation {
         self.missed
     }
 
-    /// Returns `true` while the member has paused the calendar schedule.
+    /// Returns `true` while the member has paused the calendar schedule or sidecar.
     pub fn schedule_paused(&self) -> bool {
         self.paused
     }
@@ -659,6 +659,8 @@ pub struct InstallationSummary {
     pub application_name: String,
     /// The application's version.
     pub application_version: String,
+    /// Desired supervision state. Absent for ordinary jobs.
+    pub sidecar_enabled: Option<bool>,
     /// The key, once attached.
     pub key: Option<AppKey>,
     /// The grant rows, in manifest order.
@@ -2188,6 +2190,16 @@ impl Store {
         Ok(InstallationSummary {
             application_name: application.name().to_owned(),
             application_version: application.version().to_owned(),
+            sidecar_enabled: serde_json::from_str::<stratum_node_core::Manifest>(
+                application.manifest_json(),
+            )
+            .ok()
+            .filter(|m| m.profile == stratum_node_core::ManifestProfile::Sidecar)
+            .map(|_| {
+                installation.state() == InstallationState::Active
+                    && !installation.schedule_paused()
+                    && application.state() != ApplicationState::Disabled
+            }),
             installation,
             key,
             grants,
@@ -2255,4 +2267,123 @@ fn lan_text(lan: &[stratum_node_core::LanDestination]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+// Sidecars have no interval or calendar. The same durable pause bit controls
+// their supervisor. This keeps recovery and backups on the existing schema.
+impl Store {
+    /// Active service installations due a new lease generation. Existing jobs
+    /// retain the runner's retry and settlement rules. Avoid a crash loop even
+    /// for an image which exits successfully without serving requests.
+    ///
+    /// # Errors
+    /// Returns a database error if the eligible installations cannot be read.
+    pub fn sidecars_due(&self, now: UnixTime) -> Result<Vec<(String, u64, u64)>, DatabaseError> {
+        if self.schema < STEP7_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut query = self.conn.prepare(
+            "SELECT i.id, i.generation, COALESCE(last.period,0)
+             FROM installation i JOIN application a ON i.application_id=a.id
+             JOIN member m ON m.did=i.owner JOIN app_key k ON k.pk=i.app_pk
+             LEFT JOIN job last ON last.installation_id=i.id AND last.period=(
+               SELECT MAX(j.period) FROM job j WHERE j.installation_id=i.id)
+             WHERE i.state='active' AND i.schedule_paused=0 AND i.schedule_cron IS NULL
+             AND i.schedule_secs=0 AND m.state='active' AND m.generation=i.generation
+             AND a.state <> 'disabled' AND k.enabled=1 AND k.destroyed=0 AND k.destroy_pending=0
+             AND CASE WHEN json_valid(a.manifest_json) THEN json_extract(a.manifest_json,'$.profile') END = 'sidecar'
+             AND (last.id IS NULL OR (last.updated_at <= ?1 AND last.state NOT IN ('pending','running')))
+             ORDER BY last.updated_at, i.id LIMIT 64")?;
+        let mut rows = query.query([time_to_sql(now)?.saturating_sub(30)])?;
+        let mut due = Vec::new();
+        while let Some(row) = rows.next()? {
+            due.push((
+                row.get(0)?,
+                from_sql_int(row.get(1)?, "generation")?,
+                from_sql_int(row.get(2)?, "period")? + 1,
+            ));
+        }
+        Ok(due)
+    }
+
+    /// Atomically stop (revoking leases and cancelling pending starts), start,
+    /// or reserve a member invocation of one sidecar. A replay can never
+    /// re-deliver a call. Only a receipt is stored, never tool inputs/outputs.
+    ///
+    /// # Errors
+    /// Rejects stale, unauthorised or invalid operations and failed writes.
+    pub fn sidecar_operation(
+        &mut self,
+        mutation: &Mutation,
+        id: &str,
+        operation: SidecarOperation<'_>,
+        response: StoredResponse,
+    ) -> Result<Outcome<()>, InstallationError> {
+        let tx = self.write()?;
+        let bound = bound_installation(mutation, id);
+        let action = match operation {
+            SidecarOperation::Call(_) => action::SIDECAR_CALLED,
+            SidecarOperation::SetRunning(_) => action::SIDECAR_CHANGED,
+        };
+        if let ReplayCheck::Replayed(stored) = mutation::check(&tx, &bound, action)? {
+            tx.commit()?;
+            return Ok(Outcome::Replayed(stored));
+        }
+        let found = fetch_installation(&tx, id)?.ok_or(InstallationError::UnknownInstallation)?;
+        let owner = require_owner(&tx, &bound, &found)?;
+        let application = fetch_application(&tx, found.application_id())?
+            .ok_or(InstallationError::UnknownApplication)?;
+        let manifest =
+            serde_json::from_str::<stratum_node_core::Manifest>(application.manifest_json()).ok();
+        let Some(manifest) =
+            manifest.filter(|m| m.profile == stratum_node_core::ManifestProfile::Sidecar)
+        else {
+            return Err(InstallationError::ScheduleFixed);
+        };
+        if found.state() != InstallationState::Active
+            || application.state() == ApplicationState::Disabled
+        {
+            return Err(InstallationError::InvalidTransition {
+                from: found.state(),
+            });
+        }
+        let actor = Actor::Principal(owner.did());
+        let mut detail = mutation_detail(&bound);
+        detail.insert("installation".into(), id.into());
+        match operation {
+            SidecarOperation::SetRunning(running) => {
+                tx.execute(
+                    "UPDATE installation SET schedule_paused=?2 WHERE id=?1",
+                    params![id, !running],
+                )?;
+                detail.insert("running".into(), running.to_string());
+                if !running {
+                    revoke_and_cancel(&tx, Scope::Installation(id), actor, &detail, bound.now())?;
+                }
+            }
+            SidecarOperation::Call(tool) => {
+                if found.paused || !manifest.tools.iter().any(|t| t == tool) {
+                    return Err(InstallationError::ScheduleFixed);
+                }
+                detail.insert("tool".into(), tool.into());
+            }
+        }
+        audit::append(&tx, bound.now(), actor, action, &detail)?;
+        mutation::record(&tx, &bound, action, &response)?;
+        tx.commit()?;
+        Ok(Outcome::Fresh {
+            value: (),
+            response,
+        })
+    }
+}
+
+/// Member operation for an installation-scoped service.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum SidecarOperation<'a> {
+    /// Change desired state without changing the owner's pod grant.
+    SetRunning(bool),
+    /// Reserve a single, declared tool invocation.
+    Call(&'a str),
 }

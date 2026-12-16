@@ -80,6 +80,8 @@ The workspace builds and passes its test suite in CI on a native arm64 Linux run
 
 ### How the images are built
 
+For [unreleased sidecars](../docs/pod-applications.md) use `--build-arg STRATUM_LIBRARIES=source` on workspace image builds. The current controller requires these local libraries until the next release. This development option keeps the pinned third-party dependency graph. The bundled CLI stays on the release version. The following list describes the default release build.
+
 - `stratum-node-core` and `stratum-node-config` come from crates.io, pinned by checksum in `deploy/Cargo.lock`. The internal crates come from this repository; `deploy/registry-workspace.sh` builds the workspace that joins the two.
 - `stratum` is installed from crates.io with its own lock file, and its archive is checked against `deploy/stratum-node-cli.sha256`.
 - The pod server's archive is downloaded from crates.io and checked against `deploy/solid-pod-rs-server.sha256` before it is unpacked. It is then built with the lock file it ships and its default features.

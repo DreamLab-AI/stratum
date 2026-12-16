@@ -103,6 +103,10 @@ pub mod action {
     pub const CONSENT_RECORDED: &str = "consent.recorded";
     /// A member's client reported grant cleanup for withdrawn containers.
     pub const GRANT_CLEANUP_REPORTED: &str = "grant.cleanup_reported";
+    /// A member changed the desired state of an installed sidecar.
+    pub const SIDECAR_CHANGED: &str = "sidecar.changed";
+    /// The broker reserved a call before exposing it to a worker.
+    pub const SIDECAR_CALLED: &str = "sidecar.called";
     /// A job was created for one installation and period.
     pub const JOB_CREATED: &str = "job.created";
     /// The scheduler recorded a period as skipped.
@@ -264,7 +268,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 81] = [
+    pub(crate) const RESERVED: [&str; 83] = [
         GENESIS,
         BACKUP_DELETED,
         NODE_DID_RECORDED,
@@ -303,6 +307,8 @@ pub mod action {
         INSTALLATION_RESUMED,
         CONSENT_RECORDED,
         GRANT_CLEANUP_REPORTED,
+        SIDECAR_CHANGED,
+        SIDECAR_CALLED,
         JOB_CREATED,
         JOB_SKIPPED,
         JOB_SUCCEEDED,

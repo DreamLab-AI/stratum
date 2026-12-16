@@ -111,6 +111,9 @@ pub(crate) async fn run(app: App) {
 
 /// One pass: periods, calendar occurrences, then claims.
 async fn pass(app: &App, launches: &mut JoinSet<launch::Ended>) {
+    if let Some(Err(err)) = with_store(app, supervise).await {
+        tracing::warn!(error = %err, "sidecar supervision failed");
+    }
     if let Some(Err(err)) = with_store(app, periods).await {
         tracing::warn!(error = %err, "the scheduler could not create period jobs");
     }
@@ -118,6 +121,23 @@ async fn pass(app: &App, launches: &mut JoinSet<launch::Ended>) {
         tracing::warn!(error = %err, "the scheduler could not consider calendar occurrences");
     }
     claims(app, launches).await;
+}
+
+// One long-lived service per consenting installation, in bounded epochs.
+// The store guard spans selection and creation. Recovery, per-member limits,
+// revocation and the settlement barrier are shared with ordinary launches.
+fn supervise(store: &mut Store, now: UnixTime) -> Result<(), JobError> {
+    for (installation, generation, period) in store.sidecars_due(now)? {
+        let new = stratum_store::NewJob {
+            id: new_id()?,
+            installation,
+            period,
+        };
+        if let Err(error) = store.create_job(&new, generation, stratum_store::Actor::System, now) {
+            tracing::warn!(%error, "could not prepare a sidecar epoch");
+        }
+    }
+    Ok(())
 }
 
 /// Considers the occurrences of every calendar installation up to `now`,

@@ -316,8 +316,8 @@ pub use installation::{
     CleanupRecorded, CleanupReport, Consent, Consented, GrantRecord, GrantState, InstallBounds,
     Installation, InstallationKey, InstallationState, InstallationSummary, InstallationTarget,
     KeyAttached, NewCalendar, NewInstallation, OfferedContainer, Resumed, ScheduleBounds,
-    ScheduleChange, Withdrawn, WorkspaceMode, MAX_GRANT_CONTAINERS, MAX_SCHEDULE_SECS,
-    MIN_SCHEDULE_SECS, SCHEDULE_CHANGES_PER_HOUR, SCHEDULE_CHANGE_WINDOW_SECS,
+    ScheduleChange, SidecarOperation, Withdrawn, WorkspaceMode, MAX_GRANT_CONTAINERS,
+    MAX_SCHEDULE_SECS, MIN_SCHEDULE_SECS, SCHEDULE_CHANGES_PER_HOUR, SCHEDULE_CHANGE_WINDOW_SECS,
 };
 pub use job::{
     Job, JobCounts, JobCreate, JobRef, JobState, NewJob, ResultKind, FIRST_RETRY_DELAY,

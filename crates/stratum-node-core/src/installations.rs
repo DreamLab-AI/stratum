@@ -1277,6 +1277,10 @@ pub struct ScheduleResponse {
 /// It never carries a result body.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InstallationView {
+    /// Whether sidecar supervision is enabled. Omitted for ordinary jobs.
+    /// Query capabilities to check whether a tool can be called right now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_enabled: Option<bool>,
     /// The installation.
     pub installation: InstallationId,
     /// Its application.

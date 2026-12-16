@@ -219,11 +219,11 @@ pub use lan::{
     parse_host_addresses, parse_lan_cidrs, Cidr, LanCidrError, HOST_ADDRESSES_ENV, MAX_LAN_CIDRS,
 };
 pub use manifest::{
-    AclMode, ContainerGrant, ContainerPath, ContainerPathError, ImageId, JobCeilings, JobLimits,
-    Manifest, ManifestError, ManifestLimits, ManifestProfile, ManifestRule, ManifestSchedule,
-    MilliCpus, ParseImageIdError, ParseNameError, PodMethod, ValidManifest, WorkspaceMode,
-    MAX_CONTAINERS, MAX_LABEL_CHARS, MAX_MANIFEST_SCHEDULE_INTERVAL_SECS, MEMORY_STEP_BYTES,
-    MIN_MEMORY_BYTES, MIN_TIMEOUT_SECS,
+    valid_tool_name, AclMode, ContainerGrant, ContainerPath, ContainerPathError, ImageId,
+    JobCeilings, JobLimits, Manifest, ManifestError, ManifestLimits, ManifestProfile, ManifestRule,
+    ManifestSchedule, MilliCpus, ParseImageIdError, ParseNameError, PodMethod, ValidManifest,
+    WorkspaceMode, MAX_CONTAINERS, MAX_LABEL_CHARS, MAX_MANIFEST_SCHEDULE_INTERVAL_SECS,
+    MEMORY_STEP_BYTES, MIN_MEMORY_BYTES, MIN_TIMEOUT_SECS,
 };
 pub use members::{
     ArchiveResponse, Enforcement, MemberActionRequest, MemberView, ParseRemovalArchiveError,

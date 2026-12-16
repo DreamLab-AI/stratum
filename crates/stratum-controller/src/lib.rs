@@ -345,6 +345,7 @@ mod archive;
 mod backup;
 mod backups;
 mod boot;
+mod broker;
 mod clock;
 mod configs;
 mod control;

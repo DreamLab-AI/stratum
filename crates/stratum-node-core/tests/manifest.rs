@@ -583,3 +583,34 @@ fn sj5_schedule_refusals_name_their_rule_and_member() {
         "name"
     );
 }
+
+#[test]
+fn sidecar_requires_unique_bounded_tool_names_and_no_workspace() {
+    let mut m = base();
+    m["tools"] = json!(["echo", "search_v2"]);
+    assert_eq!(refused(&m).0, ManifestRule::Profile);
+    m["profile"] = json!("sidecar");
+    let parsed = ValidManifest::from_value(&m, &JobCeilings::DEFAULT).expect("sidecar");
+    assert_eq!(parsed.manifest().tools, ["echo", "search_v2"]);
+    assert_eq!(
+        ValidManifest::parse(parsed.to_json().as_bytes(), &JobCeilings::DEFAULT)
+            .expect("roundtrip"),
+        parsed
+    );
+    m["workspace"] = json!("read");
+    assert_eq!(refused(&m).1, "workspace");
+    m["workspace"] = json!("none");
+    for tools in [
+        json!([]),
+        json!(["echo", "echo"]),
+        json!(["Upper"]),
+        json!(["1"]),
+        json!([""]),
+        json!(["a/b"]),
+        json!(["x".repeat(25)]),
+        json!((0..17).map(|n| format!("x{n}")).collect::<Vec<_>>()),
+    ] {
+        m["tools"] = tools;
+        assert_eq!(refused(&m).1, "tools");
+    }
+}

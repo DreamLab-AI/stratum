@@ -359,3 +359,37 @@ impl LeaseClient {
         serde_json::from_slice(response.body()).map_err(|err| JobError::Protocol(err.to_string()))
     }
 }
+
+impl LeaseClient {
+    /// Report readiness, return the preceding answer if any and ask for work.
+    /// Poll about once a second when idle. A delivery is never automatically
+    /// replayed. Keep durable effects idempotent and store state in the pod.
+    ///
+    /// # Errors
+    /// A refused or expired lease, failed exchange or malformed reply.
+    pub fn exchange(
+        &self,
+        reply: Option<stratum_work_wire::proxy::ToolReply>,
+    ) -> Result<Option<stratum_work_wire::proxy::Invocation>, JobError> {
+        use stratum_work_wire::proxy::{Exchange, LEASE_EXCHANGE_PATH, MAX_EXCHANGE_BYTES};
+        let idle = reply.is_none();
+        let body = serde_json::to_vec(&Exchange { reply })
+            .map_err(|e| JobError::Protocol(e.to_string()))?;
+        if body.len() > MAX_EXCHANGE_BYTES {
+            return Err(JobError::Protocol("oversized sidecar frame".into()));
+        }
+        let request = Request::new(Method::Post, LEASE_EXCHANGE_PATH)
+            .map_err(|e| JobError::Protocol(e.to_string()))?
+            .json(body);
+        let response = if idle {
+            self.send(&request)?
+        } else {
+            self.send_once(&request)
+                .map_err(|e| JobError::Protocol(e.to_string()))?
+        };
+        if response.status() != 200 {
+            return Err(JobError::unexpected(&response));
+        }
+        serde_json::from_slice(response.body()).map_err(|e| JobError::Protocol(e.to_string()))
+    }
+}

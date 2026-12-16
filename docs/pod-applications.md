@@ -1,0 +1,87 @@
+# Supervised pod applications
+
+A member can install a tool once and call it from the CLI, Codex, Claude Code or another MCP client. Each installation has its own pod grant, key, worker and call queue. The operator approves an immutable image. The member reviews the grant and chooses which assistants can call the tools. This first version serves members of the local node.
+
+## Try the echo application
+
+Use a **development node** with a runner. Build the controller and pod proxy from this checkout. The published alpha.28 libraries predate the sidecar profile. For the [image build](../deploy/README.md), pass `--build-arg STRATUM_LIBRARIES=source` for the workspace targets, including the node and proxy. Keep development tags separate from release tags. The CLI bundled inside the node image still comes from the pinned release. Build the operator and member CLI from this checkout with `cargo install --locked --path crates/stratum-node-cli`.
+
+In the tenant daemon's host shell, build the [SDK example](../crates/stratum-node-sdk/examples/echo_sidecar.rs). Replace the sample image ID with the one the runner sees.
+
+```sh
+docker build -f deploy/Dockerfile --target echo-sidecar \
+  --build-arg STRATUM_LIBRARIES=source -t stratum-echo:dev .
+image=$(docker image inspect --format '{{.Id}}' stratum-echo:dev)
+jq --arg id "$image" '.image_id = $id' \
+  crates/stratum-node-sdk/examples/echo.manifest.json > echo.json
+```
+
+Review the image ID and manifest on the operator machine. Run `stratum application add echo.json` using the usual operator key and admin connection. The example returns its input. The pod grant model requires at least one container, so give it a dedicated empty test folder. It has read access there even though the example never reads it.
+
+On the member machine, use the member's existing key with mode 0600 and the node's canonical origin. The application ID comes from the catalogue. The installation ID comes from the consent flow.
+
+```sh
+export STRATUM_ORIGIN=https://node.example.org
+export STRATUM_KEY_FILE="$HOME/.config/stratum/member.nsec"
+stratum app catalogue
+stratum app install "$APPLICATION"
+stratum app capabilities
+printf '%s\n' '{"message":"hello"}' | stratum app invoke "$INSTALLATION" echo --yes
+stratum app stop "$INSTALLATION"
+stratum app start "$INSTALLATION"
+```
+
+Consent starts supervision. Wait for `ready` in `app capabilities` before invoking. The result is `{"message":"hello"}`. A stopped or unreachable service exposes no tools. `app list` and `app show` report whether supervision is enabled. The controller may still be waiting for a slot, a key or a worker.
+
+| Action | Effect |
+|---|---|
+| Member runs `app stop` | Pause supervision, cancel pending launches, revoke current leases and stop the container. Keep the grant, key and pod data. |
+| Member runs `app start` | Enable supervision again. The next worker gets a fresh lease. |
+| Member runs `app withdraw` | End the installation and use the existing ACL cleanup and key destruction flow. |
+| Operator withdraws an application | Close the catalogue entry to new installations. Existing installations continue. |
+| Operator disables an application | Stop all its installations and disable their keys. This is final. |
+
+In `stratum tui`, press **A** for Applications. Use **j/k** to select an entry, **Enter** to review withdrawal or reapproval and **y** to confirm. A changed entry cancels confirmation. New manifests, egress changes and permanent disablement use the existing `stratum application` commands. Operator approval never grants access to a member's pod.
+
+## Connect an assistant
+
+For a trusted local MCP client, set its stdio command to `stratum` and arguments to `["app", "mcp", "<installation-id>"]`. Supply the same origin and key file settings as above. This authorises the client to invoke **every tool in that installation**. The bridge has no install, consent, lifecycle or administrative tools. Every call goes through signed member dispatch.
+
+For an isolated workspace, keep the key outside the workspace. Run a **member-private** [Stratum hub](../crates/stratum-hub/README.md) under a dedicated account with a private socket directory. Only that member's workspace may reach the socket. Never put it on a node-wide sidecar volume. Replace the example ID everywhere with the member's installation ID. The hub account must be able to read the member key and execute the source-built CLI.
+
+```toml
+socket_dir = "/run/member-apps"
+socket_mode = "600"
+
+[[server]]
+name = "pod-0123456789abcdef0123456789abcdef"
+kind = "per_connection"
+command = "/usr/local/bin/stratum"
+args = ["app", "mcp", "0123456789abcdef0123456789abcdef", "--origin", "https://node.example.org", "--key-file", "/etc/member/stratum.nsec"]
+max_connections = 4
+```
+
+Make the socket available at the private path in the workspace, mapping ownership to the workspace user. Use this profile, or append just the feature to an existing profile.
+
+```toml
+schema = "stratum-profile/1"
+
+[[feature]]
+name = "echo"
+
+[feature.mcp.pod-0123456789abcdef0123456789abcdef]
+command = "/usr/local/bin/stratum-ws-bridge"
+args = ["stdio", "--socket", "/run/member-apps/pod-0123456789abcdef0123456789abcdef.sock"]
+```
+
+Use `stratum-skills project --profile /etc/stratum/profile.toml --sidecars /run/member-apps` with the workspace's usual store, registry and home. Use the same socket directory for `check` and `serve`. A reviewed skill declares `mcp = ["pod-0123456789abcdef0123456789abcdef"]`. The reserved server name implies `requires = ["capability:0123456789abcdef0123456789abcdef"]`. Other features can use that requirement explicitly.
+
+Projection asks the bridge for its installation ID and live tool list without executing profile commands. Run projection again after availability changes to add or remove managed server entries and Tier 0 links. Skill search caches availability for 30 seconds. A client can retain stale tool names, but the controller checks each invocation again.
+
+## Worker contract and limits
+
+- Use `"profile":"sidecar"`, `"workspace":"none"` and one to sixteen distinct names in `tools`. Each name matches `[a-z][a-z0-9_-]{0,23}`. Calendar schedules, interval schedules and manual job runs are refused. The existing pod, secret, egress and resource checks still apply.
+- Poll `LeaseClient::exchange` roughly once a second. Send the last answer with its dispatch ID or send no answer when idle. Only the proxy identifies the lease. A worker needs no listening port, member key or direct controller access.
+- Discovery uses signed `GET /api/v1/installations/capabilities`. Signed `POST /api/v1/installations/{id}/service` takes `operation_id` and `running`. Signed `POST /api/v1/installations/{id}/invoke` takes `operation_id`, `tool` and an `arguments` object. One call can be outstanding per lease. Arguments are limited to 16 KiB, worker frames to 32 KiB and the reply wait to eight seconds.
+- An unanswered call **may have executed**. A repeated operation ID cannot redeliver the call during the node's replay retention window. A new ID is a new request. The audit log records the tool and installation. Arguments and results stay out of the operation journal. Keep durable state in granted pod folders.
+- Readiness expires after 12 seconds without a poll. A full reconciliation can expire a worker after 30 seconds of silence, allowing the same grace after controller restart. Workers share ordinary job limits, lease deadlines, retries and the wait for the previous container to stop. There is a 30-second cooldown after a terminal job. Expect gaps during replacement.

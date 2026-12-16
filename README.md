@@ -24,17 +24,18 @@ Use `stratum tui` to check a node without changing it. Start on **Status** to se
 
 [Open the animation at full size](assets/tour/tui.svg). The frames come from the terminal renderer with example data. At release time, the TUI tests used a simulated terminal and SSH connection. The tour slows down the splash so you can read it.
 
-### Federated System, Activity and Coding
+### Federated System, Activity, Coding and Applications
 
 | Key | View | What you can do |
 |---|---|---|
 | `9` | **System** | Follow 3D ridges of CPU, memory, GPU load and I/O. Open the detail view for temperatures, power and per-card VRAM. |
 | `0` | **Activity** | Compare load and, on peers that share them, counts of active, stuck and errored sessions, tool calls and failures. |
 | `C` | **Coding** | Start Codex, Claude Code, OpenCode or Antigravity locally, or attach to your private member workspace. |
+| `A` | **Applications** | Review grants and tools. Confirm withdrawal or reapproval of a catalogue entry. |
 
 Use `[` and `]` to change hosts, and `f` or Enter to switch between 3D and detail. Activity detail includes recent hardware samples and up to two hours of recorded history. [Coding and member keys](crates/stratum-node-cli/README.md#coding)
 
-These tabs are in the source build. The published alpha.28 client has eight tabs. To get all eleven, install from this repository and use your usual connection command.
+These tabs are in the source build. The published alpha.28 client has eight tabs. To get all twelve, install from this repository and use your usual connection command.
 
 ```sh
 cargo install --git https://github.com/DreamLab-AI/stratum --locked --force stratum-node-cli
@@ -105,6 +106,8 @@ Suppose you want a daily inventory of files. The bundled [report application](cr
 1. **The operator approves the image** by ID. You review the two changes to your pod's access rules and sign them on your device.
 2. **The runner starts the job** with a read-only root and no network interface. A socket connects it to a proxy that checks the run's lease. The signer holds a separate key for this installation.
 3. **You fetch the result** from `reports/`. Run `stratum app withdraw <installation>` to stop active work, remove the grant and destroy the installation key.
+
+**Supervised sidecars** in the source build let you keep a tool available between calls. Install it once, see when it is ready with `stratum app capabilities`, then call it from the CLI or an MCP client. You can stop it while keeping the grant. [Try the echo sidecar and connect an assistant](docs/pod-applications.md).
 
 The [quick start](docs/quick-start.md) walks through this example. Other apps can request [secrets](docs/scheduled-jobs.md#secrets) once per run. [Outbound access](docs/scheduled-jobs.md#approved-egress) defaults to off and requires a manifest declaration, operator approval, an enabled node and member consent.
 
