@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# One private tmux server per login. Each profile execs a member CLI.
+# Disconnecting an outer pane ends only its transport, not the remote tmux.
+set -euo pipefail
+umask 077
+
+if [[ ${1-} == --refresh ]]; then
+    # Let the inner tmux detach before closing its transport. Closing the
+    # websocket alone can leave a headless client watching a monitor.
+    while read -r pane node visible; do
+        [[ $node =~ ^[a-z][a-z0-9_-]*$ ]] || continue
+        if [[ $visible == 0 && -f $FLEET_RUN/state/$node ]]; then
+            if [[ ! -e $FLEET_RUN/state/$node.done ]]; then
+                tmux send-keys -t "$pane" C-b d
+                for _ in {1..30}; do
+                    [[ ! -e $FLEET_RUN/state/$node.done ]] || break
+                    sleep .05
+                done
+            fi
+            tmux respawn-pane -k -t "$pane" 'exec sleep infinity'
+            unlink "$FLEET_RUN/state/$node"
+        fi
+    done < <(tmux list-panes -a -F '#{pane_id} #{session_name} #{session_attached}')
+    # Only called by the private server. Reconcile from live state in case
+    # successive chooser events have already overtaken this hook.
+    while read -r pane node visible; do
+        [[ $node =~ ^[a-z][a-z0-9_-]*$ ]] || continue
+        if [[ $visible == 1 ]]; then
+            if [[ ! -f $FLEET_RUN/state/$node ]]; then
+                touch "$FLEET_RUN/state/$node"
+                tmux respawn-pane -k -t "$pane" /bin/bash "$FLEET_RUN/panel" "$node"
+            fi
+        fi
+    done < <(tmux list-panes -a -F '#{pane_id} #{session_name} #{session_attached}')
+    exit
+fi
+
+(( $# )) || { echo 'usage: stratum-fleet NODE [NODE ...]' >&2; exit 2; }
+export FLEET_PROFILES="${STRATUM_FLEET_DIR:-$HOME/.config/stratum/fleet}"
+for node; do
+    [[ $node =~ ^[a-z][a-z0-9_-]*$ && -x $FLEET_PROFILES/$node && -f $FLEET_PROFILES/$node ]] ||
+        { echo "Invalid or unavailable profile: $node" >&2; exit 2; }
+done
+unset TMUX TMUX_PANE
+FLEET_RUN=$(mktemp -d /tmp/stratum-fleet.XXXXXXXX)
+export FLEET_RUN
+mkdir "$FLEET_RUN/state"
+outer() { tmux -S "$FLEET_RUN/socket" -f /dev/null "$@"; }
+cleanup() {
+    TMUX="$FLEET_RUN/socket,0,0" bash "$FLEET_RUN/fleet" --refresh 2>/dev/null || true
+    outer kill-server 2>/dev/null || true
+    rm -r -- "$FLEET_RUN"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+cp -- "$0" "$FLEET_RUN/fleet"
+cat > "$FLEET_RUN/panel" <<'PANEL'
+while :; do
+    rm -f -- "$FLEET_RUN/state/$1.done"
+    "$FLEET_PROFILES/$1"
+    touch "$FLEET_RUN/state/$1.done"
+    printf '\n%s disconnected. Enter to reconnect, Ctrl-b s to select another node.\n' "$1"
+    read -r || exit
+done
+PANEL
+for node; do
+    outer new-session -d -s "$node" -n workspace 'exec sleep infinity'
+done
+outer set -g default-shell /bin/bash
+outer set -g default-terminal tmux-256color
+outer set -g status-position top
+outer set -g status-style 'bg=#133345,fg=#b9e8ec'
+outer set -g status-left-length 45
+outer set -g status-left '  #[bold]#S  '
+outer set -g status-right-length 80
+outer set -g status-right 'Ctrl-b s  nodes    Ctrl-b 0-7  tabs    Ctrl-b d  leave  '
+outer set -g window-status-current-format ''
+outer set -g allow-rename off
+outer set -s escape-time 10
+outer unbind -a
+outer bind s choose-tree -Zs -O index -F "#{?session_attached,selected,}"
+outer bind d detach-client
+outer bind C-b send-prefix
+for key in {0..9} c n p l w z x o q '[' ']' '%' '"' Left Right Up Down; do
+    outer bind "$key" send-keys C-b "$key"
+done
+outer set-hook -g client-session-changed 'run-shell "bash $FLEET_RUN/fleet --refresh"'
+outer set-hook -g client-attached 'run-shell "bash $FLEET_RUN/fleet --refresh"'
+outer attach-session -t "=$1"

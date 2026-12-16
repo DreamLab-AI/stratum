@@ -8,6 +8,27 @@ UID/GID `65532:65532`, fixed-size ext4 slot mounted at `/workspace`).
 
 This document specifies each default feature as it moves into Stratum.
 
+## Pick a node from one terminal
+
+Run [stratum-fleet](../deploy/workspace/stratum-fleet) on a trusted login machine with Bash and tmux. Each entry opens that member's real workspace on a different node. The login machine holds the member credentials. Never install the picker or its keys inside a tenant workspace. Use a separate login account per person.
+
+Each node needs an active membership, available workspace capacity and a reachable gate. A trusted federation peer does not automatically grant membership. Create a private directory at `~/.config/stratum/fleet` or set `STRATUM_FLEET_DIR`. Each profile is a trusted executable named for a node, starting with a lowercase letter and containing lowercase letters, digits, underscores or hyphens. Give the directory and profiles mode 0700. For example, a profile named `north` could contain
+
+```bash
+#!/usr/bin/env bash
+exec stratum --key-file "$HOME/.config/stratum/north.nsec" attach main --origin https://north.example.org
+```
+
+Run `stratum-fleet north south` after preparing both profiles. The first name opens initially. The top bar names the node and the lower bar lists its workspace tabs.
+
+* Press **Ctrl-b s** and choose a node by number or with the arrows and Enter.
+* **Ctrl-b 0–7** selects a tab on that node. **Ctrl-b w** opens its window list. For other inner commands, press **Ctrl-b Ctrl-b** followed by the command key.
+* **Ctrl-b d** disconnects the picker. Press Enter to retry a disconnected profile.
+
+Each login uses a private tmux socket. Switching nodes sends a detach to the previous inner tmux before closing the connection. An interrupted network connection can prevent a clean detach. The workspace persists subject to that node's worker lifetime. Other clients connected to the same inner session share its active tab. The picker does not copy projects, grant access to models or install monitoring tools. Available charts, telemetry feeds and coding assistants depend on each node's image and configuration.
+
+Run `bash deploy/workspace/check-fleet.sh` to test the keyboard flow in an isolated tmux server with synthetic profiles.
+
 ---
 
 ## 1. Coding Harnesses Included by Default
