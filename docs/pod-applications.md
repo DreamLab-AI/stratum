@@ -87,3 +87,33 @@ Projection asks the bridge for its installation ID and live tool list without ex
 - Discovery uses signed `GET /api/v1/installations/capabilities`. Signed `POST /api/v1/installations/{id}/service` takes `operation_id` and `running`. Signed `POST /api/v1/installations/{id}/invoke` takes `operation_id`, `tool` and an `arguments` object. One call can be outstanding per lease. Arguments are limited to 16 KiB, worker frames to 32 KiB and the reply wait to eight seconds.
 - An unanswered call **may have executed**. A repeated operation ID cannot redeliver the call during the node's replay retention window. A new ID is a new request. The audit log records the tool and installation. Arguments and results stay out of the operation journal. Keep durable state in granted pod folders.
 - Readiness expires after 12 seconds without a poll. A full reconciliation can expire a worker after 30 seconds of silence, allowing the same grace after controller restart. Workers share ordinary job limits, lease deadlines, retries and the wait for the previous container to stop. There is a 30-second cooldown after a terminal job. Expect gaps during replacement.
+
+## Check a local extension
+
+The opt-in test runs a **trusted binary directly as your account**. The simulated container engine provides no sandbox. Use synthetic data and a disposable test environment. The controller, gate, signer, lease proxy, pod server, CLI and MCP bridge are real local processes.
+
+Set `STRATUM_TEST_SIDECAR_DIR` to a directory containing these three files.
+
+- `worker` is an executable that accepts `--lease-dir PATH`, as in the echo example.
+- `manifest.json` declares a local sidecar with a dedicated writable or readable pod folder. The test sets the simulated image ID.
+- `probe.json` specifies one deterministic read-only call. The CLI and MCP bridge each issue it once. An optional `steps` array exercises further calls on the same installation, checking a JSON Pointer in each returned output.
+
+```json
+{
+  "tool": "echo",
+  "arguments": {"message":"hello"},
+  "expected": {"message":"hello"},
+  "steps": [
+    {"tool":"echo", "arguments":{"message":"again"}, "pointer":"/message", "expected":"again"}
+  ]
+}
+```
+
+Use the same `STRATUM_TEST_POD_SERVER` executable as the integration suite. Run from the Stratum checkout.
+
+```sh
+STRATUM_TEST_SIDECAR_DIR=/absolute/path/to/package \
+  cargo test --locked -p stratum-e2e --test e2e external_sidecar_contract -- --ignored
+```
+
+The test checks catalogue approval, installation, readiness, responses, the installation identifier, audit counts and stop. Test the pinned image on the tenant daemon separately before deployment.

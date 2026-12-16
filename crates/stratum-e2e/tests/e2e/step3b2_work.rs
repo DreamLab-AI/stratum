@@ -816,25 +816,77 @@ fn e3b_23_a_slow_start_for_one_member_does_not_block_another_member() {
 /// Real signed discovery, stdio bridge and SDK, with only Docker simulated.
 #[test]
 fn sidecar_mcp_round_trip_through_the_gate_and_lease_proxy() {
-    use crate::support::{
-        binaries::{binaries, echo_sidecar},
-        ORIGIN,
-    };
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let image = JobImage::stand_in("echo", &echo_sidecar());
-    let stack = WorkStack::fresh_with(vec![image], &[]);
-    let mut manifest: Value = serde_json::from_str(include_str!(
+    let manifest = serde_json::from_str(include_str!(
         "../../../stratum-node-sdk/examples/echo.manifest.json"
     ))
     .expect("manifest");
-    manifest["image_id"] = Value::String(image_id("echo"));
+    let probe = Probe {
+        steps: vec![],
+        tool: "echo".into(),
+        arguments: serde_json::json!({"message":"private-echo-test"}),
+        expected: serde_json::json!({"message":"private-echo-test"}),
+    };
+    exercise_sidecar(&crate::support::binaries::echo_sidecar(), manifest, &probe);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Probe {
+    #[serde(default)]
+    steps: Vec<ProbeStep>,
+    tool: String,
+    arguments: Value,
+    expected: Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeStep {
+    tool: String,
+    arguments: Value,
+    pointer: String,
+    expected: Value,
+}
+
+/// Only for a trusted local build. The fake engine launches a real host process.
+/// The probe is executed twice, so choose a deterministic, read-only call.
+#[test]
+#[ignore = "explicit local sidecar binary and probe required"]
+fn external_sidecar_contract() {
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("STRATUM_TEST_SIDECAR_DIR").expect("STRATUM_TEST_SIDECAR_DIR"),
+    )
+    .canonicalize()
+    .expect("sidecar directory");
+    let manifest = std::fs::read(directory.join("manifest.json")).expect("manifest.json");
+    let probe = std::fs::read(directory.join("probe.json")).expect("probe.json");
+    exercise_sidecar(
+        &directory.join("worker"),
+        serde_json::from_slice(&manifest).expect("manifest JSON"),
+        &serde_json::from_slice(&probe).expect("probe JSON"),
+    );
+}
+
+fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe) {
+    use crate::support::{binaries::binaries, ORIGIN};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    assert_eq!(
+        manifest["profile"], "sidecar",
+        "requires a supervised application"
+    );
+    assert!(probe.arguments.is_object(), "expected an argument object");
+    let image = JobImage::stand_in("extension", worker);
+    let stack = WorkStack::fresh_with(vec![image], &[]);
+    manifest["image_id"] = Value::String(image_id("extension"));
     let application = stack.approve(&manifest);
-    let owner = stack.member("echo-user", b"hello");
+    let owner = stack.member("extension-user", b"hello");
+    let folder = manifest["containers"][0]["path"]
+        .as_str()
+        .expect("input folder");
     stack
         .node
-        .put(&owner, "echo-input/test.txt", b"example")
+        .put(&owner, &format!("{folder}test.txt"), b"example")
         .ok();
     let receipt = stack.install(&owner, &application, &[]);
     let id = receipt["installation"].as_str().expect("installation");
@@ -876,41 +928,93 @@ fn sidecar_mcp_round_trip_through_the_gate_and_lease_proxy() {
         assert!(out.status.success(), "{out:?}");
         out
     };
-    let direct = member_input(
-        &["--json", "app", "invoke", id, "echo", "--yes"],
-        br#"{"message":"private-echo-test"}"#,
-    );
-    let value: Value = serde_json::from_slice(&direct.stdout).expect("CLI reply");
-    assert_eq!(value["output"]["message"], "private-echo-test");
-    let frames=br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/list"}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hello"}}}
-"#;
-    let out = member_input(&["app", "mcp", id], frames);
-    let responses = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("MCP frame"))
-        .collect::<Vec<_>>();
-    assert_eq!(responses.len(), 3, "{responses:?}");
-    assert_eq!(
-        responses[1]["result"]["tools"][0]["name"], "echo",
-        "{responses:?}"
-    );
-    assert_eq!(responses[1]["result"]["_meta"]["installation"], id);
-    assert_eq!(
-        responses[2]["result"]["content"][0]["text"], r#"{"message":"hello"}"#,
-        "{responses:?}"
-    );
+    exercise_calls(probe, id, member_input);
     let audit = stack.audit();
     assert_eq!(
         audit
             .iter()
             .filter(|(action, _)| action == "sidecar.called")
             .count(),
-        2
+        2 + probe.steps.len(),
+        "each invocation must be audited exactly once"
     );
-    assert!(!format!("{audit:?}").contains("private-echo-test"));
+    assert!(
+        !format!("{audit:?}").contains("private-echo-test"),
+        "audit leaked arguments"
+    );
     stack.as_member(&owner, &["app", "stop", id, "--yes"]).ok();
-    assert_eq!(discover()["state"], "stopped");
+    assert_eq!(
+        discover()["state"],
+        "stopped",
+        "paused service still available"
+    );
+}
+
+fn exercise_calls(
+    probe: &Probe,
+    id: &str,
+    member_input: impl Fn(&[&str], &[u8]) -> std::process::Output,
+) {
+    let direct = member_input(
+        &["--json", "app", "invoke", id, &probe.tool, "--yes"],
+        &serde_json::to_vec(&probe.arguments).expect("arguments"),
+    );
+    let value: Value = serde_json::from_slice(&direct.stdout).expect("CLI reply");
+    assert_eq!(
+        value.get("output"),
+        Some(&probe.expected),
+        "CLI reply: {value}"
+    );
+    exercise_bridge(probe, id, |frames| {
+        member_input(&["app", "mcp", id], frames)
+    });
+    for step in &probe.steps {
+        let call = member_input(
+            &["--json", "app", "invoke", id, &step.tool, "--yes"],
+            &serde_json::to_vec(&step.arguments).expect("arguments"),
+        );
+        let reply: Value = serde_json::from_slice(&call.stdout).expect("step reply");
+        assert_eq!(
+            reply["output"].pointer(&step.pointer),
+            Some(&step.expected),
+            "unexpected reply for {}: {reply}",
+            step.tool
+        );
+    }
+}
+
+fn exercise_bridge(probe: &Probe, id: &str, invoke: impl FnOnce(&[u8]) -> std::process::Output) {
+    use std::io::Write;
+    let mut frames = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+"#.to_vec();
+    let call = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":probe.tool,"arguments":probe.arguments}});
+    writeln!(frames, "{call}").expect("MCP call");
+    let out = invoke(&frames);
+    let responses = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("MCP frame"))
+        .collect::<Vec<_>>();
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    let tools = responses[1]["result"]["tools"]
+        .as_array()
+        .expect("tool list");
+    assert!(
+        tools.iter().any(|t| t["name"] == probe.tool),
+        "{responses:?}"
+    );
+    assert_eq!(
+        responses[1]["result"]["_meta"]["installation"], id,
+        "bridge crossed installations"
+    );
+    let result = &responses[2]["result"];
+    assert_ne!(result["isError"], true, "{result}");
+    let text = result["content"][0]["text"].as_str().expect("MCP reply");
+    assert_eq!(
+        serde_json::from_str::<Value>(text).expect("JSON result"),
+        probe.expected,
+        "unexpected MCP tool result"
+    );
 }
