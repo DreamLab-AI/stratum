@@ -28,7 +28,12 @@ focus = "alpha"
 [[sessions.tabs]]
 slug = "system"
 name = "System"
-command = ["/bin/bash", "-lc", "if timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then exec /usr/local/bin/systemscape; else exec top; fi"]
+command = ["/bin/bash", "-lc", '''
+for view in /usr/local/bin/systemscape /opt/stratum/bin/systemscape; do
+  if [ -x "$view" ] && timeout 5 "$view" --version >/dev/null 2>&1; then exec "$view"; fi
+done
+exec top
+''']
 
 [[sessions.tabs]]
 slug = "sessions"
@@ -49,7 +54,9 @@ done
 slug = "activity"
 name = "Activity"
 command = ["/bin/bash", "-lc", '''
-if timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then exec /usr/local/bin/systemscape --activity; fi
+for view in /usr/local/bin/systemscape /opt/stratum/bin/systemscape; do
+  if [ -x "$view" ] && timeout 5 "$view" --version >/dev/null 2>&1; then exec "$view" --activity; fi
+done
 while :; do
   clear
   echo '=== Stratum Workspace Activity ==='
@@ -62,7 +69,12 @@ done
 slug = "federation"
 name = "Federation"
 command = ["/bin/bash", "-lc", '''
-if [ -d /run/telemetry ] && timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then exec /usr/local/bin/systemscape --federation /run/telemetry; fi
+if [ -d /run/telemetry ]; then
+  export SYSTEMSCAPE_FEDERATION_VIEW=3d
+  for view in /usr/local/bin/systemscape /opt/stratum/bin/systemscape; do
+    if [ -x "$view" ] && timeout 5 "$view" --version >/dev/null 2>&1; then exec "$view" --federation /run/telemetry; fi
+  done
+fi
 while :; do
   clear
   echo '=== Stratum Federation Hardware Monitor ==='

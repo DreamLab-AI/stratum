@@ -60,6 +60,8 @@ same eight tabs from the script, as before.
 | `2` | `Activity` | `systemscape --activity` (falls back to live activity tail) | Live agent and workspace event stream scoped strictly to `/workspace` |
 | `3` | `Federation` | `systemscape --federation /run/telemetry` | Cross-federation hardware monitor comparing local and federated peer hosts (CPU, RAM, GPU, disk) synced over Stratum's TLS 1.3 `X25519MLKEM768` NIP-59 transport (`Tab` / `1-9` zooms into any host, `v` toggles comparison view) |
 
+Both launchers try the image-owned Systemscape binaries in `/usr/local/bin` and `/opt/stratum/bin`. The Federation tab requests `SYSTEMSCAPE_FEDERATION_VIEW=3d`. Older Systemscape builds open in comparison mode. If the heading reads **SYSTEMSCAPE COMPARE**, press `v` for the selected host, then use `Tab` to move between hosts. Press `f` to toggle flat detail. Give the pane at least 80 columns and 20 rows, with three more rows than the number of sensor channels. These workspace tabs are separate from the operator TUI's `9` and `0` panels.
+
 ### Default Work Tabs (4)
 
 | Index | Tab | Working Directory | Purpose |

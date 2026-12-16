@@ -379,9 +379,18 @@ fi
 # Fallback: an image without `stratum-sessions`, or an apply that left no
 # session. Seeds the same eight tabs imperatively.
 if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
+  # Only image-owned locations. The workhorse links its Nix tools in /opt.
+  VIEW_BIN=""
+  for view in /usr/local/bin/systemscape /opt/stratum/bin/systemscape; do
+    if [ -x "$view" ] && timeout 5 "$view" --version >/dev/null 2>&1; then
+      VIEW_BIN="$view"
+      break
+    fi
+  done
+
   # Tab 0: System (systemscape or top)
-  if timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then
-    SYS_CMD="exec /usr/local/bin/systemscape"
+  if [ -n "$VIEW_BIN" ]; then
+    SYS_CMD="exec $VIEW_BIN"
   else
     SYS_CMD="exec top"
   fi
@@ -398,8 +407,8 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:1" @stratum-owned 1
 
   # Tab 2: Activity (systemscape --activity or live workspace watcher)
-  if timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then
-    ACT_CMD="exec /usr/local/bin/systemscape --activity"
+  if [ -n "$VIEW_BIN" ]; then
+    ACT_CMD="exec $VIEW_BIN --activity"
   else
     ACT_CMD="while :; do clear; echo \"=== Stratum Workspace Activity ===\"; ps -eo pid,pcpu,pmem,etime,comm --sort=-pcpu | head -20; sleep 3; done"
   fi
@@ -408,8 +417,8 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
   tmux -S "$TMUX_SOCK" set-window-option -t "${SESSION}:2" @stratum-owned 1
 
   # Tab 3: Federation (systemscape --federation /run/telemetry across LAN peers)
-  if [ -d /run/telemetry ] && timeout 5 /usr/local/bin/systemscape --version >/dev/null 2>&1; then
-    FED_CMD="exec /usr/local/bin/systemscape --federation /run/telemetry"
+  if [ -d /run/telemetry ] && [ -n "$VIEW_BIN" ]; then
+    FED_CMD="export SYSTEMSCAPE_FEDERATION_VIEW=3d; exec $VIEW_BIN --federation /run/telemetry"
   else
     FED_CMD="while :; do clear; echo \"=== Stratum Federation Hardware Monitor ===\"; ls -la /run/telemetry 2>/dev/null || echo \"no /run/telemetry mount\"; sleep 3; done"
   fi
