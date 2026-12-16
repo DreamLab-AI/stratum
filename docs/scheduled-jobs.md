@@ -363,3 +363,24 @@ When the administrator later approves more for an application you already instal
 - **A launch waits for the egress service**: with the overlay but no running service, a job with approved egress is given no container and its lease expires; a job without egress is not delayed.
 - **The destination, not the content, is the control**: the service never sees a path or a header: for an external tunnel it reads the opening `ClientHello` to take the server name, and nothing after it.
 - **Existing runners refuse the new create.** A runner older than this slice answers a create that carries egress with 400 (it does not know the member): upgrade the runner before the controller.
+
+## Test a local calendar extension
+
+The optional `external_calendar_contract` test runs a trusted worker against a temporary controller, gate, pod server, runner and lease proxy. The container engine is simulated. **The worker runs directly as your local user.** Review its source before running the test. Use a directory with an executable `worker` and a `manifest.json` for a job with no workspace. The test supplies the image ID.
+
+This probe supports jobs that read JSON from `<first container>/<installation>.json` and update JSON at `<second container>/<installation>.json`. Provide a separate JSON fixture with the following fields.
+
+| Field | Meaning |
+|---|---|
+| `hour`, `minute` | Daily UTC time |
+| `input` | JSON document uploaded once after consent |
+| `first`, `next` | Nonempty maps from JSON pointers in the result to expected values |
+
+The fixture strings `$first` and `$next` in input or expected values expand to the scheduled Unix minutes. The test advances the controller clock to the first occurrence and then three days ahead. For each occurrence it stops the test runner, waits for a pending job and restores wall time before restarting the runner. This keeps lease deadlines within the real signer’s one-day limit. It checks that another member cannot read the output, verifies the two results against the node's recorded hashes and lengths, resubmits each period with a signed request, and checks that the latest missed occurrence alone ran. The probe does not exercise Docker resource limits.
+
+```sh
+export STRATUM_TEST_POD_SERVER=/path/to/solid-pod-rs-server
+export STRATUM_TEST_JOB_DIR=/path/to/verified-build
+export STRATUM_TEST_JOB_PROBE=/path/to/calendar.json
+cargo test --locked -p stratum-e2e --test e2e external_calendar_contract -- --ignored
+```

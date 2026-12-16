@@ -1086,7 +1086,11 @@ fn exercise_bridge(probe: &Probe, id: &str, invoke: impl FnOnce(&[u8]) -> std::p
     {
         let mut audio = probe.expected.clone();
         audio["type"] = serde_json::json!("audio");
-        assert_eq!(result["content"], serde_json::json!([audio]));
+        assert_eq!(
+            result["content"],
+            serde_json::json!([audio]),
+            "MCP should return only the approved audio item"
+        );
         return;
     }
     let text = result["content"][0]["text"].as_str().expect("MCP reply");
@@ -1095,4 +1099,197 @@ fn exercise_bridge(probe: &Probe, id: &str, invoke: impl FnOnce(&[u8]) -> std::p
         probe.expected,
         "unexpected MCP tool result"
     );
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalendarProbe {
+    hour: u64,
+    minute: u64,
+    input: Value,
+    first: std::collections::BTreeMap<String, Value>,
+    next: std::collections::BTreeMap<String, Value>,
+}
+
+fn substitute_periods(value: &mut Value, first: u64, next: u64) {
+    match value {
+        Value::String(s) if s == "$first" => *value = Value::from(first),
+        Value::String(s) if s == "$next" => *value = Value::from(next),
+        Value::Array(v) => v
+            .iter_mut()
+            .for_each(|v| substitute_periods(v, first, next)),
+        Value::Object(v) => v
+            .values_mut()
+            .for_each(|v| substitute_periods(v, first, next)),
+        _ => {}
+    }
+}
+
+/// Explicit trusted host binary only. Exercise two scheduled writes to the same
+/// installation resource, with two missed occurrences between them.
+#[test]
+#[ignore = "explicit local calendar worker and fixture required"]
+fn external_calendar_contract() {
+    let (image, mut manifest, mut probe) = calendar_fixture();
+    let mut stack =
+        WorkStack::fresh_with_clock(vec![image], &[], &crate::support::now_secs().to_string());
+    manifest["image_id"] = Value::String(image_id("calendar"));
+    let app = stack.approve(&manifest);
+    let member = stack.member("calendar-user", b"example");
+    let other = stack.member("calendar-other", b"private");
+    let input = manifest["containers"][0]["path"]
+        .as_str()
+        .expect("input folder");
+    let output = manifest["containers"][1]["path"]
+        .as_str()
+        .expect("output folder");
+    stack
+        .node
+        .put(&member, &format!("{input}seed.txt"), b"seed")
+        .ok();
+    let calendar = format!("{} {} * * *", probe.minute, probe.hour);
+    let id = installation_of(&stack.install(
+        &member,
+        &app,
+        &[
+            "--calendar",
+            &calendar,
+            "--tz",
+            "UTC",
+            "--missed",
+            "run-latest",
+        ],
+    ));
+    let now = stack.pinned_clock() / 60;
+    let today = now / 1440 * 1440 + 60 * probe.hour + probe.minute;
+    let first = if today > now { today } else { today + 1440 };
+    let next = first + 3 * 1440;
+    substitute_periods(&mut probe.input, first, next);
+    let bytes = serde_json::to_vec(&probe.input).expect("input");
+    stack
+        .node
+        .put(&member, &format!("{input}{id}.json"), &bytes)
+        .ok();
+    assert_eq!(
+        stack.jobs(&member, &id),
+        Vec::<Value>::new(),
+        "no jobs at installation"
+    );
+    for (period, checks) in [(first, probe.first), (next, probe.next)] {
+        let job = run_calendar_occurrence(&mut stack, &id, period);
+        let resource = member.pod(&format!("{output}{id}.json"));
+        let data = stack.node.get(&member, &resource).expect("read job result");
+        assert_eq!(
+            job.scheduled_for().expect("calendar").as_secs(),
+            period * 60,
+            "calendar time"
+        );
+        assert_eq!(
+            job.result_resource(),
+            Some(resource.as_str()),
+            "reported path"
+        );
+        assert_eq!(
+            job.result_length(),
+            Some(u64::try_from(data.len()).unwrap()),
+            "reported length"
+        );
+        assert_eq!(
+            job.result_sha256(),
+            Some(Sha256::digest(&data).into()),
+            "reported hash"
+        );
+        assert!(
+            stack.node.get(&other, &resource).is_err(),
+            "other member read the private allocation"
+        );
+        let result: Value = serde_json::from_slice(&data).expect("result JSON");
+        assert!(!checks.is_empty(), "missing result expectations");
+        for (pointer, mut expected) in checks {
+            substitute_periods(&mut expected, first, next);
+            assert_eq!(
+                result.pointer(&pointer),
+                Some(&expected),
+                "{pointer}: {result}"
+            );
+        }
+        check_calendar_replay(&stack, &member, &id, period, &job);
+    }
+    let store = stratum_store::Store::open_read_only(stack.node.dirs.state.join("stratum.db"))
+        .expect("read store");
+    assert_eq!(
+        store.jobs_of(&id).expect("jobs").len(),
+        2,
+        "only two occurrences should have run"
+    );
+}
+
+fn run_calendar_occurrence(stack: &mut WorkStack, id: &str, period: u64) -> stratum_store::Job {
+    use crate::support::work::Part;
+    let after = period * 60 + 1;
+    // Queue while the runner is offline. The signer uses real time and
+    // accepts windows at most one day ahead. Advance only the scheduler
+    // and return to wall time before allowing a claim.
+    stack.stop(Part::Runner);
+    stack.set_clock(&after.to_string());
+    stack.wait_store_job(id, period, JOB, |job| {
+        job.state() == stratum_store::JobState::Pending
+    });
+    let wall = crate::support::now_secs();
+    stack.set_clock(&wall.to_string());
+    stack.start(Part::Runner);
+    let job = stack.wait_store_job(id, period, JOB, |job| {
+        job.state() == stratum_store::JobState::Succeeded
+    });
+    assert_eq!(
+        stack.audited("job.succeeded", job.id()),
+        1,
+        "one success per job"
+    );
+    job
+}
+
+fn check_calendar_replay(
+    stack: &WorkStack,
+    member: &Tenant,
+    id: &str,
+    period: u64,
+    job: &stratum_store::Job,
+) {
+    let request = serde_json::json!({"operation_id":format!("repeat-{}",crate::support::random_hex16()),"period":period}).to_string();
+    let (status, again) = stack.tenant_signed_at(
+        member,
+        "POST",
+        &format!("/api/v1/installations/{id}/run"),
+        Some(request.as_bytes()),
+        stack.pinned_clock(),
+    );
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["job"], job.id(), "{again}");
+    assert_eq!(again["state"], "succeeded", "{again}");
+}
+
+fn calendar_fixture() -> (JobImage, Value, CalendarProbe) {
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("STRATUM_TEST_JOB_DIR").expect("STRATUM_TEST_JOB_DIR"),
+    )
+    .canonicalize()
+    .expect("job directory");
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(directory.join("manifest.json")).expect("job manifest"),
+    )
+    .expect("manifest JSON");
+    let probe: CalendarProbe = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("STRATUM_TEST_JOB_PROBE").expect("STRATUM_TEST_JOB_PROBE"))
+            .expect("fixture"),
+    )
+    .expect("calendar probe JSON");
+    assert!(probe.hour < 24 && probe.minute < 60, "invalid daily time");
+    assert_eq!(manifest["profile"], "job", "finite job required");
+    assert_eq!(
+        manifest["workspace"], "none",
+        "workspace access unsupported"
+    );
+    let image = JobImage::stand_in("calendar", &directory.join("worker"));
+    (image, manifest, probe)
 }
