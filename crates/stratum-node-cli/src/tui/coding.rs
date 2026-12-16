@@ -1,7 +1,18 @@
 //! Explicit hand-off to a local executable or a separately authenticated
 //! member workspace. The operator's SSH session never receives keystrokes.
+use std::io;
+use std::os::unix::{
+    fs::MetadataExt,
+    process::{CommandExt, ExitStatusExt},
+};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use nix::sys::signal::{SigSet, SigmaskHow, Signal as MaskSignal};
+use rustix::process::{kill_process_group, waitpid, Pid, Signal, WaitOptions};
+use rustix::termios::{tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, OptionalActions};
 
 use super::{safe_text, TuiOptions};
 
@@ -119,10 +130,10 @@ impl Menu {
         Ok(command)
     }
 
-    pub(super) fn run(&mut self) {
+    pub(super) fn run(&mut self, stop: &AtomicUsize) {
         self.launch = false;
         self.confirm = false;
-        self.note = match self.command().and_then(|mut command| command.status()) {
+        self.note = match self.command().and_then(|command| foreground(command, stop)) {
             Ok(status) if status.success() => "  Returned to Stratum.".to_owned(),
             Ok(status) => format!("  Exited with {status}."),
             Err(e) => format!("  Could not launch: {e}. Check the executable is on PATH."),
@@ -130,9 +141,77 @@ impl Menu {
     }
 }
 
+/// Refuse the operator file even through a symlink or hard link. The member
+/// client independently validates key permissions and membership on attach.
+pub(super) fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || matches!((a.metadata(), b.metadata()), (Ok(x),Ok(y)) if x.dev()==y.dev() && x.ino()==y.ino())
+}
+
+/// Give the tool its own foreground group. Ctrl-C while it is in cooked
+/// mode then reaches the tool without killing the client or SSH supervisor.
+fn foreground(mut command: Command, stop: &AtomicUsize) -> io::Result<ExitStatus> {
+    let tty = io::stdin();
+    let parent = tcgetpgrp(&tty)?;
+    let saved = tcgetattr(&tty)?;
+    let mut child = command.process_group(0).spawn()?;
+    let group = Pid::from_child(&child);
+    if let Err(err) = tcsetpgrp(&tty, group) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err.into());
+    }
+    let result = wait_tool(group, stop);
+    // A background process may only reclaim the terminal while SIGTTOU
+    // is blocked. Block it on this thread only, after spawning the tool.
+    let mut mask = SigSet::empty();
+    mask.add(MaskSignal::SIGTTOU);
+    let previous = mask.thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
+    let reclaim = tcsetpgrp(&tty, parent);
+    let restore = tcsetattr(&tty, OptionalActions::Now, &saved);
+    previous.thread_set_mask()?;
+    reclaim?;
+    restore?;
+    result
+}
+
+fn wait_tool(group: Pid, stop: &AtomicUsize) -> io::Result<ExitStatus> {
+    let mut stopping = false;
+    loop {
+        if !stopping && stop.load(Ordering::Relaxed) != 0 {
+            stopping = true;
+            let _ = kill_process_group(group, Signal::HUP);
+            let _ = kill_process_group(group, Signal::CONT);
+        }
+        match waitpid(Some(group), WaitOptions::UNTRACED | WaitOptions::NOHANG) {
+            Ok(Some((_, status))) if status.stopped() => {
+                // Includes a fast startup read (SIGTTIN) before tcsetpgrp.
+                // There is no background job list in the operator UI.
+                let _ = kill_process_group(group, Signal::CONT);
+            }
+            Ok(Some((_, status))) => return Ok(ExitStatus::from_raw(status.as_raw())),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_key_aliases_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("operator");
+        let link = dir.path().join("member");
+        std::fs::write(&key, b"test").unwrap();
+        std::fs::hard_link(&key, &link).unwrap();
+        assert!(same_file(&key, &link));
+        assert!(same_file(&key, &key));
+        assert!(!same_file(&key, dir.path()));
+    }
 
     #[test]
     fn coding_only_launches_named_tools_or_an_explicit_member_attach() {

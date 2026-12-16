@@ -1329,7 +1329,7 @@ fn default_action_hooks() -> Result<Arc<AtomicBool>, CliError> {
 
 /// Records which of SIGTERM, SIGHUP or SIGQUIT arrived (S3), so that the
 /// terminal can be restored before the process ends. Raw mode switches off the
-/// keys that raise signals, so only `kill` and a closed terminal arrive here.
+/// keys that raise signals. Coding gives the child its own foreground group.
 ///
 /// When this is dropped the recording hooks are removed and the signals act as
 /// their default action again: one hook per signal, registered the first time
@@ -1679,7 +1679,7 @@ fn run_loop<B: Backend>(
         let event = next_event(TICK).map_err(|e| CliError::Local(format!("event error: {e}")))?;
         match event {
             Some(Event::FocusLost) => runner.focused = false,
-            Some(Event::FocusGained) => runner.focused = true,
+            Some(Event::FocusGained | Event::Key(_)) => runner.focused = true,
             _ => {}
         }
         if let Some(Event::Key(key)) = event {
@@ -1789,6 +1789,14 @@ impl Session {
             return Err(CliError::Local(
                 "Coding requires an HTTPS member origin".into(),
             ));
+        }
+        if let (Ok(operator), Some(member)) = (self.key_path(), options.member_key_file.as_deref())
+        {
+            if coding::same_file(operator, member) {
+                return Err(CliError::Local(
+                    "Coding needs a member key separate from the operator key".into(),
+                ));
+            }
         }
         if let Some(dest) = &options.telemetry_ssh {
             crate::ssh::check_destination(dest)?;
@@ -2060,7 +2068,7 @@ fn run_interface(
             return Ok(quit);
         }
         drop(guard.take());
-        runner.state.coding.run();
+        runner.state.coding.run(&runner.stop);
         guard = Some(TerminalGuard::enter()?);
         // A new alternate screen needs a fresh back buffer. Terminal::clear
         // also asks for a cursor-position reply which some PTYs never send.

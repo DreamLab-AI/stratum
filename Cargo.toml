@@ -108,6 +108,7 @@ getrandom-wasm = { package = "getrandom", version = "0.4", features = ["wasm_js"
 # Operator terminal UI (guided deployment, slice G4; D4, TU1, TU2).
 crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
 gemini-engine = { version = "=1.2.1", default-features = false, features = ["3D"] }
+nix = { version = "0.31.3", default-features = false, features = ["signal"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 # Flags for SIGTERM, SIGHUP and SIGQUIT, so the TUI restores the terminal (S3).
 signal-hook = { version = "0.3.18", default-features = false }

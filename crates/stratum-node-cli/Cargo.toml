@@ -29,7 +29,7 @@ default = ["tui"]
 # Operator terminal UI (`stratum tui`, TU1). On by default, so a library
 # consumer compiles ratatui and crossterm too: depend on this crate with
 # `default-features = false` to leave them out.
-tui = ["dep:gemini-engine", "dep:ratatui", "dep:crossterm", "dep:signal-hook", "dep:semver"]
+tui = ["dep:nix", "dep:gemini-engine", "dep:ratatui", "dep:crossterm", "dep:signal-hook", "dep:semver"]
 
 [dependencies]
 # The client encrypts a secret to the signer's post-quantum recipient on
@@ -64,6 +64,7 @@ zstd.workspace = true
 oxttl = { version = "0.2.4", default-features = false }
 crossterm = { workspace = true, optional = true }
 gemini-engine = { workspace = true, optional = true }
+nix = { workspace = true, optional = true }
 ratatui = { workspace = true, optional = true }
 signal-hook = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }

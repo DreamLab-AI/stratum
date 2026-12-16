@@ -241,7 +241,13 @@ impl Host {
         }
     }
 
-    fn district(&self, mesh: &mut Mesh3D, legend: &mut Vec<Line<'static>>, depth: ColorDepth) {
+    fn district(
+        &self,
+        mesh: &mut Mesh3D,
+        legend: &mut Vec<Line<'static>>,
+        depth: ColorDepth,
+        now: u64,
+    ) {
         let s = self.current.sample(self.stamp);
         let mut tower = |x: f64, z: f64, level: f64, tint| {
             segment(
@@ -265,8 +271,11 @@ impl Host {
                 ));
             }
         }
-        if let Some(c) = &self.counts {
-            legend.push(Line::raw("  SESSIONS"));
+        if let Some(c) = self.recent_counts(now) {
+            legend.push(Line::raw(format!(
+                "  SESSIONS  {}s ago",
+                now.saturating_sub(self.counts_stamp)
+            )));
             for (x, label, n, tint) in [
                 (18., "Active", c.active, MINT),
                 (11., "Error", c.error, RED),
@@ -334,8 +343,8 @@ impl Panels {
         let mode = if screen == Screen::System {
             host.ridges(&mut mesh, &mut legend, depth, now)
         } else {
-            host.district(&mut mesh, &mut legend, depth);
-            if host.counts.is_some() {
+            host.district(&mut mesh, &mut legend, depth, now);
+            if host.recent_counts(now).is_some() {
                 "load %  /  log counts"
             } else {
                 "hardware load  /  no agent counts"

@@ -81,7 +81,7 @@ struct Snapshot {
 struct Frame {
     v: u32,
     snapshot: Snapshot,
-    activity: Option<Counts>,
+    activity: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -166,6 +166,7 @@ struct Host {
     stamp: u64,
     current: Snapshot,
     counts: Option<Counts>,
+    counts_stamp: u64,
     recorded: BTreeMap<u64, Slot>,
     samples: VecDeque<Slot>,
 }
@@ -216,7 +217,12 @@ impl Batch {
                 serde_json::from_slice::<Frame>(frame)
                     .ok()
                     .filter(|f| f.v == 1)
-                    .map(|f| (f.snapshot, f.activity))
+                    .map(|f| {
+                        (
+                            f.snapshot,
+                            f.activity.and_then(|v| serde_json::from_value(v).ok()),
+                        )
+                    })
             } else {
                 None
             };
@@ -240,6 +246,7 @@ impl Batch {
                 stamp,
                 current,
                 counts,
+                counts_stamp: stamp,
                 recorded,
                 samples: VecDeque::new(),
             });
@@ -298,6 +305,10 @@ impl Panels {
                 .find(|h| h.name == host.name && h.stamp <= host.stamp)
             {
                 host.samples = std::mem::take(&mut old.samples);
+                if host.counts.is_none() && host.stamp.saturating_sub(old.counts_stamp) <= STALE {
+                    host.counts = old.counts.take();
+                    host.counts_stamp = old.counts_stamp;
+                }
             }
             if host.samples.back().is_none_or(|s| s.t != host.stamp) {
                 host.samples.push_back(host.current.sample(host.stamp));
@@ -444,11 +455,21 @@ impl Host {
         }
     }
 
+    fn recent_counts(&self, now: u64) -> Option<&Counts> {
+        self.counts.as_ref().filter(|_| {
+            self.counts_stamp <= now.saturating_add(30)
+                && now.saturating_sub(self.counts_stamp) <= STALE
+        })
+    }
+
     fn activity(&self, lines: &mut Vec<Line<'static>>, depth: ColorDepth, now: u64) {
-        if let Some(c) = &self.counts {
+        if let Some(c) = self.recent_counts(now) {
             lines.push(Line::raw(format!(
-                "   Sessions  {} active  {} error  {} stuck",
-                c.active, c.error, c.stuck
+                "   Sessions ({}s ago)  {} active  {} error  {} stuck",
+                now.saturating_sub(self.counts_stamp),
+                c.active,
+                c.error,
+                c.stuck
             )));
             let display = |count: Option<u32>| count.map_or_else(|| "-".into(), |v| v.to_string());
             lines.push(Line::raw(format!(
@@ -624,6 +645,22 @@ mod tests {
         ));
         assert!(!panels.failed());
         assert!(show(&panels, Screen::Activity).contains("2 of 48"));
+    }
+
+    #[test]
+    fn bad_optional_activity_keeps_hardware_and_last_counts_until_stale() {
+        let mut panels = Panels::default();
+        for (stamp, counts) in [
+            (8840, r#"{"active":3,"error":1,"stuck":0}"#),
+            (8990, r#"{"active":"bad"}"#),
+        ] {
+            let wire = frame("test", stamp, "")
+                .replace(r#""v":1"#, &format!(r#""v":1,"activity":{counts}"#));
+            panels.update(Batch::decode("receiver".into(), wire.as_bytes()));
+        }
+        assert!(show(&panels, Screen::System).contains("35.0%"));
+        assert!(show(&panels, Screen::Activity).contains("160s ago)  3 active"));
+        assert!(panels.batch.hosts[0].recent_counts(9300).is_none());
     }
 
     #[test]
