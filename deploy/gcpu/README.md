@@ -22,10 +22,11 @@ socket settings, consent file and ledger. Check the complete file with
 | `default` | llama.cpp on 8085 | OpenCode and streaming tool calls |
 | `loom` | Loom on 8084 | Ontology scaffolding, whole JSON replies |
 
-Both serve the same GGUF: since 15 December 2026 DeepSeek V4.1 Flash (see
-[below](#deepseek-v41-flash-on-the-hp)), previously Qwen4. Its context of
-131,072 tokens still takes OpenCode's 32,000-token request at a 32,768 output
-limit (Qwen4 had 409,600). The gateway refuses a request whose `max_tokens`
+Both serve the same GGUF: Qwen4 since 16 December 2026, after DeepSeek V4.1
+Flash served them from 15 to 16 December (see
+[below](#deepseek-v41-flash-on-the-hp)). Qwen4's context on the HP is currently
+262,144 tokens (DeepSeek's was 131,072), and either takes OpenCode's
+32,000-token request at a 32,768 output limit. The gateway refuses a request whose `max_tokens`
 exceeds the route's limit, so the limit cannot be cut below what a client asks
 for. Loom's scaffold mode returned whole JSON even
 with `stream: true`. To stream through the façade, include
@@ -36,7 +37,9 @@ uses a 60 GB FP8 checkpoint. The HP has two 24 GiB cards and serves GGUF with ll
 
 ## DeepSeek V4.1 Flash on the HP
 
-Verified 15 December 2026. The model is
+Verified 15 and 16 December 2026. It served from the 15th to the 16th and is now
+kept on disk only; Qwen4 is live (see [Back to Qwen4](#back-to-qwen4) below).
+The model is
 [AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF)
 (MIT), build `IQ2_XXS-Engram-Q3_K`, 222.7 GB in 7 shards, checked against the
 repository's `SHA256SUMS`. It runs in the `loom-model` container on 8085 behind
@@ -73,23 +76,73 @@ probe, not an evaluation.
 
 Thermals: with most weights in system RAM, every token uses the CPU. At 24
 threads the Threadripper reached 93 °C (limit 95 °C) with its clock dropping from
-4.4 to 2.6 GHz, and it still read 86 to 87 °C at 97 % idle, which points to the
-cooler, not the load. At 6 threads with `--poll 0`, a short request peaked at
-91 °C, but the first task of the agentic eval reached 94 and then 95 °C within 20
-seconds and a guard stopped it, so cutting threads does not make sustained load
-safe. The HP was powered off on 15 December pending a cooling inspection; no
-sustained load or evals until the cooler is fixed. On power-on `loom-model`
-returns by itself with DeepSeek at 6 threads (restart policy `unless-stopped`),
-so consider `deploy/model-swap.sh qwen4-uncensored --force` first: Qwen4 runs on
-the GPUs, which stayed at 46 to 47 °C.
+4.4 to 2.6 GHz, and it read 86 to 87 °C at 97 % idle. At 6 threads with
+`--poll 0` the first agentic task reached 95 °C within 20 seconds and a guard
+stopped the run, twice. After a power-off and reboot on 16 December the machine
+idled at 47 to 62 °C, so the idle heat had cleared. Zen 4 boosts towards its
+limit under load by design, so a 95 °C peak is not by itself a fault. Capping the
+clock through sysfs `scaling_max_freq`, with a governor that stepped it up while
+Tctl stayed below 80 °C, settled at 3.6 to 3.8 GHz with Tctl at 83 to 85 °C under
+DeepSeek load and no guard stop. The cap resets on reboot (the original limit is
+5.36 GHz). The cooler has still not been inspected, so do not run sustained
+CPU-bound loads without a guard on Tctl. Qwen4 runs on the GPUs, which stayed at
+46 to 47 °C.
 
-Qwen4 filled both cards, so the swap is an outage of the shared door. The first
-attempt failed (out of memory on GPU 1), and a restart loop then raced the
-rollback for VRAM until the container was stopped and started clean. Trial
-profiles should set `restart: "no"`. To go back:
-`deploy/model-swap.sh qwen4-uncensored --force`, then restore
-`/var/lib/stratum-rollback/gateway-pre-dsv41-20261215.toml` to
-`/etc/stratum/gateway.toml`, check it and restart `stratum-gateway`.
+### Evaluation, 15 to 16 December 2026
+
+All single runs at temperature 0.7, graded by executing the answers. The recorded
+Qwen3.8 numbers come from the Loom evidence directory; Qwen4 and DeepSeek were run
+on this HP.
+
+| Suite | Qwen3.8 (record) | Qwen4 | DeepSeek, thinking on | DeepSeek, thinking off |
+|---|---|---|---|---|
+| Agentic uplift, in-domain (8 tasks) | raw 30.0, scaffold 80.0 | not run | raw 27.5, scaffold 70.0 | not run |
+| Agentic uplift, general control | 100 to 100 | not run | 100 to 100 | not run |
+| Easy coding, HC1 to HC5 | 4/5 (HC3 failed) | not run | HC1 to HC4 pass (HC5 not run) | 4/5 (HC1 failed) |
+| Hard coding, H1 to H5 | not run | 2/5 (H4, H5) | 4/5 (H1, H2, H4, H5) plus H3 out of budget | 3/5 (H3, H4, H5) |
+| Time for H1 to H5 | | about 7 minutes | about 73 minutes | about 8 minutes |
+
+The hard set is five tasks written for this comparison: a regular-expression
+matcher that must not backtrack, the median of two 2-million-element sorted
+lists, a strict JSON parser, a distinct-substring count for 100,000 characters,
+and an O(1) least-frequently-used cache. Each test is fuzzed against a reference
+and has a time or memory limit; the reference solutions pass them on the HP and
+naive solutions fail. DeepSeek's thinking-on H3 spent its whole 24,000-token
+budget reasoning and wrote no code, so it is reported as out of budget rather than
+wrong, and it took 44 minutes. With thinking off, the same server answered in
+seconds to minutes; the switch is the per-request
+`chat_template_kwargs {"enable_thinking": false}`, confirmed by empty reasoning
+text. Caveats: one run per cell, five tasks per suite, so differences of one task
+are within noise; the agentic baseline is Qwen3.8, not Qwen4; the graph-question
+and nonsense-pushback suites were not run.
+
+Qwen4 filled both cards, so each swap is an outage of the shared door. The first
+DeepSeek attempt failed (out of memory on GPU 1), and a restart loop then raced
+the rollback for VRAM until the container was stopped and started clean. Trial
+profiles should set `restart: "no"`.
+
+### Back to Qwen4
+
+A desktop session on the HP (Xorg, a window manager and Firefox) holds about 320
+MiB of GPU 0, and Qwen4's standard profile leaves only about 600 MiB there. Its
+first request failed with a cuBLAS allocation error (`CUDA error: the resource
+allocation failed`) and `model-swap.sh` rolled back to DeepSeek. A trial with
+`-ts 20,20` loaded but ran out of memory under a real request. The working
+profile is an untracked copy of `compose.model-qwen4-uncensored.yml` named
+`compose.model-qwen4-uncensored-c256.yml`, differing only in
+`LOOM_MODEL_PROFILE: qwen4-uncensored-c256` and `CTX_SIZE: "262144"` (instead of
+409,600). It leaves about 2.8 GiB free on GPU 0 and 5 GiB on GPU 1 and ran the
+full hard set with no restart. Closing the desktop session should allow the
+standard profile again. Both gateway upstreams name Qwen4's alias.
+
+To bring DeepSeek back: run `deploy/model-swap.sh dsv41-flash` from the Loom
+checkout (the profile file is untracked and stays on the HP beside the 223 GB of
+weights), set both upstreams in the gateway file to
+`dsv41-flash-iq2xxs-engram-q3k`, check it and restart `stratum-gateway`. The
+gateway file as it stood with DeepSeek live is saved on the HP at
+`/var/lib/stratum-rollback/gateway-dsv41-live-20261216.toml`, and the Qwen4
+version at `/var/lib/stratum-rollback/gateway-pre-dsv41-20261215.toml`. Gateway
+requests fail while the model and the upstream name disagree.
 
 ## Install the sandbox on the HP
 
