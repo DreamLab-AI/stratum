@@ -132,6 +132,9 @@ struct ServeArgs {
         requires_all = ["runner_socket", "proxy_socket_dir"]
     )]
     egress_socket_dir: Option<PathBuf>,
+    /// Private operator broker for signed shared tools. Disabled by default.
+    #[arg(long, requires_all = ["runner_socket", "proxy_socket_dir"])]
+    provider_socket: Option<PathBuf>,
     /// PEM CA bundle trusted for TLS 1.3 LAN federation relays (Step 4a).
     #[arg(long)]
     federation_ca_file: Option<PathBuf>,
@@ -159,7 +162,7 @@ struct ServeArgs {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Serve the loopback API and setup page.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Restore a backup into an absent or empty state directory and keys
     /// directory.
     ///
@@ -441,6 +444,13 @@ fn serve(args: ServeArgs) -> Result<()> {
     )?;
     let mut options = ServeOptions::new(args.state_dir, args.signer_admin_socket)
         .with_image_digests(image_digests()?);
+    if let Some(path) = args.provider_socket {
+        anyhow::ensure!(
+            path.is_absolute(),
+            "provider socket requires an absolute path"
+        );
+        options = options.with_provider_socket(path);
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = args.test_clock_file {
         let clock = stratum_controller::FileClock::open(&path)
@@ -645,7 +655,7 @@ fn pod_options(
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Serve(args) => serve(args).map(|()| ExitCode::SUCCESS),
+        Command::Serve(args) => serve(*args).map(|()| ExitCode::SUCCESS),
         Command::Restore {
             from,
             state_dir,

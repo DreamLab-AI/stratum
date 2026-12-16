@@ -877,7 +877,12 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
     );
     assert!(probe.arguments.is_object(), "expected an argument object");
     let image = JobImage::stand_in("extension", worker);
-    let stack = WorkStack::fresh_with(vec![image], &[]);
+    let tmp = tempfile::tempdir_in("/tmp").expect("private provider directory");
+    let path = tmp.path().join("provider.sock");
+    let shared =
+        probe.tool.starts_with("shared_") && probe.arguments.get("stratum_provider").is_some();
+    let mut stack = WorkStack::with_provider(vec![image], shared.then_some(path.as_path()));
+    stack.node.claim_fresh(&[]);
     manifest["image_id"] = Value::String(image_id("extension"));
     let application = stack.approve(&manifest);
     let owner = stack.member("extension-user", b"hello");
@@ -928,7 +933,20 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
         assert!(out.status.success(), "{out:?}");
         out
     };
-    exercise_calls(probe, id, member_input);
+    // The provider fixture accepts precisely the signed CLI and MCP calls.
+    // Assert the controller supplied the real identity and original request.
+    std::thread::scope(|scope| {
+        if shared {
+            let listener = std::os::unix::net::UnixListener::bind(path).expect("provider");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let pk = &owner.pk;
+            let application = &application;
+            scope.spawn(move || {
+                check_provider(&listener, pk, application, id, probe);
+            });
+        }
+        exercise_calls(probe, id, member_input);
+    });
     let audit = stack.audit();
     assert_eq!(
         audit
@@ -948,6 +966,58 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
         "stopped",
         "paused service still available"
     );
+}
+
+fn check_provider(
+    listener: &std::os::unix::net::UnixListener,
+    pk: &str,
+    application: &str,
+    id: &str,
+    probe: &Probe,
+) {
+    let mut previous = Value::Null;
+    for _ in 0..2 {
+        let mut peer = eventually(
+            "broker dispatch",
+            std::time::Duration::from_secs(20),
+            || listener.accept().ok().map(|(socket, _)| socket),
+        );
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .expect("timeout");
+        let call: Value = serde_json::from_reader(&peer).expect("broker frame");
+        assert_eq!(call["owner"], pk, "authenticated owner");
+        assert_eq!(call["application"], application, "approved release");
+        assert_eq!(call["installation"], id, "installation binding");
+        assert_eq!(call["tool"], probe.tool, "signed tool");
+        assert_eq!(
+            call["request"], probe.arguments,
+            "unaltered signed arguments"
+        );
+        assert_ne!(call["dispatch"], previous, "fresh dispatch");
+        assert_eq!(call["lease"].as_str().map(str::len), Some(32), "lease id");
+        assert!(call["generation"].is_u64(), "member generation");
+        previous = call["dispatch"].clone();
+        serde_json::to_writer(&mut peer, &provider_answer(&call, probe)).expect("broker response");
+    }
+}
+
+// A trusted fixture may exercise the publisher's actual broker on a synthetic
+// frame. The test never connects an application to production infrastructure.
+fn provider_answer(call: &Value, probe: &Probe) -> Value {
+    use std::process::{Command, Stdio};
+    let Some(program) = std::env::var_os("STRATUM_TEST_PROVIDER_FIXTURE") else {
+        return serde_json::json!({"dispatch":call["dispatch"],"output":probe.expected});
+    };
+    let mut fixture = Command::new(program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("provider fixture");
+    serde_json::to_writer(fixture.stdin.take().expect("fixture input"), call)
+        .expect("synthetic request");
+    let answer = fixture.wait_with_output().expect("provider fixture output");
+    assert!(answer.status.success(), "provider fixture failed");
+    serde_json::from_slice(&answer.stdout).expect("provider response")
 }
 
 fn exercise_calls(

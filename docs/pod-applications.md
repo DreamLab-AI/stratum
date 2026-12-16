@@ -88,6 +88,14 @@ Projection asks the bridge for its installation ID and live tool list without ex
 - An unanswered call **may have executed**. A repeated operation ID cannot redeliver the call during the node's replay retention window. A new ID is a new request. The audit log records the tool and installation. Arguments and results stay out of the operation journal. Keep durable state in granted pod folders.
 - Readiness expires after 12 seconds without a poll. A full reconciliation can expire a worker after 30 seconds of silence, allowing the same grace after controller restart. Workers share ordinary job limits, lease deadlines, retries and the wait for the previous container to stop. There is a 30-second cooldown after a terminal job. Expect gaps during replacement.
 
+## Shared tools
+
+This source build supports an optional operator broker. Start the controller with `--provider-socket /run/provider/broker.sock` only after reviewing its operator policy and verifying exclusive access. Give the controller access to just that socket through a private mount. Only the broker and controller may access its enclosing directory. Anyone who can connect can assert member identities. Keep the directory separate from the proxy, runner, signer, tenant, hub and workspace directories. The broker must reject requests when it cannot enforce policy.
+
+Reserve `shared_` tool names for calls which may disclose input to a provider. Review this access before approval and installation. Use the matching source-built CLI and disclose the destination, policy revision, permitted classes and cost to each member. A signed invocation opts into dispatch by including `stratum_provider` in its argument object on a shared tool. The worker can veto by returning an error. To continue, its entire successful output must equal `{"dispatch":true}`. The controller checks the live lease again and sends **the original signed arguments** to the broker. A worker cannot supply alternate input or receive the broker's answer. The answer goes to the invoking client after a further live lease check. Revocation cannot recall data already sent. Ordinary local calls use the existing exchange.
+
+The wire protocol uses one Unix stream per dispatch. The controller writes a UTF-8 JSON object then closes its write half. The fields are `owner` (member public key in lowercase hex), `generation` (integer), `application`, `installation`, `lease`, `dispatch` (four distinct identifier fields), `tool` and `request` (signed argument object). Brokers should match one explicit grant and debit durable per-member budgets before sending data. Treat the dispatch ID as single use. Return one JSON object containing the same `dispatch` and an object-valued `output`, then close. A refusal closes without a payload. There is a four-second broker deadline and 16 KiB response cap. Missing sockets, timeouts, mismatched replies and oversized responses fail the call. Do not retry an ambiguous result automatically. The application audit records invocation. Provider accounting belongs to the broker.
+
 ## Check a local extension
 
 The opt-in test runs a **trusted binary directly as your account**. The simulated container engine provides no sandbox. Use synthetic data and a disposable test environment. The controller, gate, signer, lease proxy, pod server, CLI and MCP bridge are real local processes.
@@ -117,3 +125,6 @@ STRATUM_TEST_SIDECAR_DIR=/absolute/path/to/package \
 ```
 
 The test checks catalogue approval, installation, readiness, responses, the installation identifier, audit counts and stop. Test the pinned image on the tenant daemon separately before deployment.
+
+
+For a shared tool with a `stratum_provider` argument, the external test checks the authenticated identity and argument binding for the CLI and MCP calls. By default a synthetic listener returns the expected object. To exercise an actual broker, set `STRATUM_TEST_PROVIDER_FIXTURE` to a trusted, offline executable. It receives one synthetic frame on standard input and writes its broker reply on standard output. No live accounts, credentials or destinations belong in this test.

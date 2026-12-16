@@ -32,6 +32,16 @@ use crate::wire::NoticeResponse;
 mod egress;
 mod secret;
 mod sidecar;
+
+pub(crate) const PROVIDER_NOTICE: &str = concat!(
+    "Shared tools may send signed arguments to an operator-approved provider and spend your budget. ",
+    "Only submit data approved for that provider."
+);
+
+pub(crate) fn has_shared(tools: &[String]) -> bool {
+    tools.iter().any(|tool| tool.starts_with("shared_"))
+}
+
 pub use sidecar::ServiceAction;
 
 pub use egress::EGRESS_STATEMENT;
@@ -1435,6 +1445,9 @@ impl Tenant<'_> {
                 sanitize(&manifest.tools.join(", "))
             ));
         }
+        if has_shared(&manifest.tools) {
+            preview.push(PROVIDER_NOTICE.to_string());
+        }
         let next = match &options.calendar {
             Some(calendar) => next_runs(calendar, client::now()?),
             None => Vec::new(),
@@ -1474,6 +1487,7 @@ impl Tenant<'_> {
             "version": manifest.version,
             "image_id": manifest.image_id,
             "profile":manifest.profile, "tools":manifest.tools,
+            "provider_statement":has_shared(&manifest.tools).then_some(PROVIDER_NOTICE),
             "owner": self.owner,
             "app_did": app,
             "grant_sha256": grant.sha256,
@@ -2083,6 +2097,9 @@ fn describe_entry(entry: &CatalogueEntry) -> Vec<String> {
             "  supervised sidecar · tools {}",
             sanitize(&manifest.tools.join(", "))
         ));
+    }
+    if has_shared(&manifest.tools) {
+        lines.push(PROVIDER_NOTICE.to_string());
     }
     for container in &manifest.containers {
         let modes: Vec<&str> = container.modes.iter().map(|m| m.as_str()).collect();

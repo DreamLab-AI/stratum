@@ -1275,9 +1275,17 @@ impl WorkStack {
     /// runner and the proxy start before the claim: `stratum setup` claims
     /// only an `unconfigured` node, and an unreachable runner degrades one.
     pub(crate) fn unclaimed_with(images: Vec<JobImage>) -> Self {
+        Self::with_provider(images, None)
+    }
+
+    pub(crate) fn with_provider(images: Vec<JobImage>, socket: Option<&std::path::Path>) -> Self {
         let dirs = WorkDirs::new();
         let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, images);
-        let node = Stack::start_unclaimed_with_controller_args(dirs.controller_args());
+        let mut flags = dirs.controller_args();
+        if let Some(path) = socket {
+            flags.extend(["--provider-socket".into(), path.as_os_str().to_owned()]);
+        }
+        let node = Stack::start_unclaimed_with_controller_args(flags);
         let mut stack = Self {
             fake,
             runner: Service::new("runner", &dirs.logs),

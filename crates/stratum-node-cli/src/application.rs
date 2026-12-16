@@ -150,6 +150,9 @@ impl Session {
                 sanitize(&shown.tools.join(", "))
             ))?;
         }
+        if crate::app::has_shared(&shown.tools) {
+            self.output().line(crate::app::PROVIDER_NOTICE)?;
+        }
         for container in &shown.containers {
             let modes: Vec<&str> = container.modes.iter().map(|m| m.as_str()).collect();
             self.output()

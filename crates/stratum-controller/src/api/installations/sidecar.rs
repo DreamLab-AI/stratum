@@ -122,7 +122,10 @@ pub(super) async fn change(State(app): State<App>, Extension(ctx): Ctx) -> Respo
     .await
 }
 
+mod provider;
+
 struct Wait {
+    shared: Option<serde_json::Value>,
     lease: String,
     answer: oneshot::Receiver<ToolReply>,
 }
@@ -166,6 +169,17 @@ fn submit(app: &App, ctx: &RequestCtx) -> Result<Wait, Refusal> {
         tool: request.tool.clone(),
         arguments: args,
     };
+    // Keep a separate copy of the signed request. The sandbox may veto
+    // dispatch but cannot replace the input, identity or destination.
+    let shared = (request.tool.starts_with("shared_")
+        && call.arguments.get("stratum_provider").is_some())
+    .then(|| {
+        serde_json::json!({
+            "owner":owner.to_hex(), "generation":row.generation(),
+            "application":row.application_id(),"installation":id,"lease":lease.id(),
+            "dispatch":call.id,"tool":call.tool,"request":call.arguments,
+        })
+    });
     let answer = app
         .work()
         .broker
@@ -187,6 +201,7 @@ fn submit(app: &App, ctx: &RequestCtx) -> Result<Wait, Refusal> {
         })?
         .ok_or_else(|| ApiError::conflict("sidecar busy or offline"))?;
     Ok(Wait {
+        shared,
         lease: lease.id().to_owned(),
         answer,
     })
@@ -199,9 +214,36 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
         Ok(Err(e)) => return e.into_response(),
         Err(e) => return ApiError::internal(&e).into_response(),
     };
-    let Ok(Ok(reply)) = tokio::time::timeout(crate::broker::TIMEOUT, wait.answer).await else {
+    let Ok(Ok(mut reply)) = tokio::time::timeout(crate::broker::TIMEOUT, wait.answer).await else {
         return ApiError::conflict("no answer, the operation may have run").into_response();
     };
+    if let Some(shared) = wait.shared.filter(|_| !reply.failed) {
+        if reply.output != serde_json::json!({"dispatch":true}) {
+            return ApiError::conflict("provider dispatch refused").into_response();
+        }
+        let Some(path) = &app.provider_socket else {
+            return ApiError::conflict("provider unavailable").into_response();
+        };
+        let check = app.clone();
+        let id = wait.lease.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || {
+                let core = check.core();
+                let Some(lease) = core.store.lease(&id).ok().flatten() else {
+                    return false;
+                };
+                live(&core.store, &check, &lease, check.clock.now()).unwrap_or(false)
+            })
+            .await,
+            Ok(true)
+        ) {
+            return ApiError::conflict("lease ended").into_response();
+        }
+        let Some(output) = provider::request(path, &shared).await else {
+            return ApiError::conflict("provider refused or unavailable").into_response();
+        };
+        reply.output = output;
+    }
     run(app, move |app, now| {
         let core = app.core();
         let lease = core

@@ -152,6 +152,9 @@ impl Session {
             self.output().note(&format!(
                 "operation id: {op} (a repeated operation will not be executed again)"
             ))?;
+            if tool.starts_with("shared_") {
+                self.output().note(super::PROVIDER_NOTICE)?;
+            }
             let answer = t.invoke(id, tool, &args, &op)?;
             self.output()
                 .json(&json!({"output":answer.output,"failed":answer.failed,"operation_id":op}))?;
@@ -182,9 +185,14 @@ impl Session {
                 }
                 let mut tools = Vec::new();
                 for tool in tenant.tools(id)? {
+                    let notice = if tool.starts_with("shared_") {
+                        super::PROVIDER_NOTICE
+                    } else {
+                        ""
+                    };
                     tools.push(json!({
                         "name":tool,
-                        "description":format!("Call {tool} on pod application {id}"),
+                        "description":format!("Call {tool} on pod application {id}. {notice}"),
                         "inputSchema":{"type":"object","additionalProperties":true}
                     }));
                 }

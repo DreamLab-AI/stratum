@@ -268,6 +268,7 @@ pub struct ServeOptions {
     memory_read_timeout: Duration,
     memory_prune_interval: Duration,
     host_addresses: Vec<stratum_node_core::Cidr>,
+    provider_socket: Option<PathBuf>,
 }
 
 impl ServeOptions {
@@ -300,7 +301,15 @@ impl ServeOptions {
             memory_read_timeout: crate::memory::MEMORY_READ_TIMEOUT,
             memory_prune_interval: crate::memory::MEMORY_PRUNE_INTERVAL,
             host_addresses: Vec::new(),
+            provider_socket: None,
         }
+    }
+
+    /// Enable member-signed shared tools via a private operator broker.
+    #[must_use]
+    pub fn with_provider_socket(mut self, path: PathBuf) -> Self {
+        self.provider_socket = Some(path);
+        self
     }
 
     /// Tells the controller the node host's own addresses (the same list
@@ -634,6 +643,7 @@ pub(crate) struct AppInner {
     /// The node host's own addresses, for refusing a LAN range that covers
     /// one when a configuration is applied. Empty when none were given.
     pub(crate) host_addresses: Vec<stratum_node_core::Cidr>,
+    pub(crate) provider_socket: Option<PathBuf>,
     /// The three work workers' wake-ups.
     pub(crate) work: WorkHandles,
     /// The work engine's in-memory facts for this start: leases launching
@@ -1138,6 +1148,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         proxy_view,
         egress,
         host_addresses: options.host_addresses.clone(),
+        provider_socket: options.provider_socket.clone(),
         work: WorkHandles::default(),
         work_state: Arc::default(),
         enforce_state: Arc::new(EnforceState::failing_scans(options.enforce_scan_failures)),
