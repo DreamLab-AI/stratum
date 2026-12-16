@@ -4,8 +4,8 @@
 //! A skill is available when every command it needs resolves on `PATH`,
 //! every sidecar it names answers (the relay socket accepts a connection, and
 //! the sidecar's name and port connect end to end through the in-container
-//! bridge), every MCP server it calls completes `initialize` and
-//! `tools/list`, and every credential variable it needs is set. Each probe
+//! bridge), every declared hub resident is running, registry MCP servers answer
+//! their probes, and every credential variable it needs is set. Each probe
 //! runs once and is shared by all skills that need it.
 //!
 //! Where there is a member store, its skills are read over the reviewed
@@ -98,6 +98,25 @@ pub(crate) struct Stores<'a> {
     pub(crate) member: Option<&'a Path>,
 }
 
+fn hub_probe(
+    hub: &crate::hub::Snapshot,
+    sidecar_dir: &Path,
+    m: &str,
+    registry: &BTreeMap<String, Server>,
+) -> Probe {
+    match hub.require(sidecar_dir, m) {
+        Ok(()) if registry.contains_key(m) => Probe {
+            ok: false,
+            detail: "hub route clashes with registry".into(),
+        },
+        Ok(()) => Probe {
+            ok: true,
+            detail: "hub resident running".into(),
+        },
+        Err(detail) => Probe { ok: false, detail },
+    }
+}
+
 /// Runs every probe the skills of both stores need, and judges each skill.
 ///
 /// # Errors
@@ -109,7 +128,10 @@ pub(crate) fn check(
     sidecar_dir: &Path,
     apps: &Path,
     mcp_registry: &Path,
+    profile: Option<&Path>,
 ) -> Result<Report> {
+    let hub_routes = crate::hub::load(stores.reviewed, profile)?;
+    let hub = crate::hub::Snapshot::default();
     let member = stores.member;
     let layered = layer::read(stores.reviewed, member)?;
     let registry = read_registry(mcp_registry)?;
@@ -147,6 +169,8 @@ pub(crate) fn check(
                         ok: false,
                         detail: format!("application {app} is not bound for this member"),
                     }
+                } else if hub_routes.contains(m) {
+                    hub_probe(&hub, sidecar_dir, m, &registry)
                 } else if let Some(id) = crate::profile::pod_server(m) {
                     match crate::reach::capability(apps, id) {
                         Ok(()) => Probe {

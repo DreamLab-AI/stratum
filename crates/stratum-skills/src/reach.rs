@@ -13,6 +13,7 @@
 //! `<name>-<port>.sock` in the sidecar directory, probed the same way. A
 //! command requirement is met by an executable on `PATH`.
 //!
+//! Hub requirements share one local health request with a one-second timeout.
 //! A capability allows up to three seconds for signed discovery.
 //! Each ordinary requirement costs at most [`CONNECT_TIMEOUT`] + [`PEER_WAIT`], 800 ms,
 //! which is under a second; requirements are probed one after another, so `N`
@@ -40,8 +41,13 @@ pub(crate) const PEER_WAIT: Duration = Duration::from_millis(300);
 /// # Errors
 ///
 /// A short reason when the requirement is not met.
-pub(crate) fn probe(sidecars: &Path, requirement: &Requirement) -> Result<(), String> {
+pub(crate) fn probe_with_hub(
+    hub: &crate::hub::Snapshot,
+    sidecars: &Path,
+    requirement: &Requirement,
+) -> Result<(), String> {
     match requirement {
+        Requirement::Hub(name) => hub.require(sidecars, name),
         Requirement::Capability(id) => capability(sidecars, id),
         Requirement::Socket(path) => connect(path),
         Requirement::Sidecar { name, port } => {
@@ -127,6 +133,11 @@ fn connect(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == ErrorKind::Interrupted => Ok(()),
         Err(e) => Err(format!("{} closed the connection ({e})", path.display())),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn probe(sidecars: &Path, requirement: &Requirement) -> Result<(), String> {
+    probe_with_hub(&crate::hub::Snapshot::default(), sidecars, requirement)
 }
 
 #[cfg(test)]

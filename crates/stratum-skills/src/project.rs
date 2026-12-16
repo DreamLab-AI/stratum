@@ -240,6 +240,7 @@ struct Plan {
     report: Report,
     servers: usize,
     live_pods: BTreeSet<String>,
+    missing_hub: BTreeSet<String>,
     desired: BTreeMap<Target, Desired>,
 }
 
@@ -437,20 +438,34 @@ fn plan(
             }
         }
     }
-    let count = servers.len();
+    finish_plan(report, &servers, desired, profile)
+}
+
+fn finish_plan(
+    report: Report,
+    servers: &BTreeMap<String, (String, Server)>,
+    mut desired: BTreeMap<Target, Desired>,
+    profile: Option<&Profile>,
+) -> Plan {
     for (target, d) in &mut desired {
         if target.has_servers() {
-            d.servers.clone_from(&servers);
+            d.servers.clone_from(servers);
         }
     }
     Plan {
         report,
+        missing_hub: profile
+            .map(crate::hub::routes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| !servers.contains_key(name))
+            .collect(),
         live_pods: servers
             .keys()
             .filter(|name| crate::profile::pod_server(name).is_some())
             .cloned()
             .collect(),
-        servers: count,
+        servers: servers.len(),
         desired,
     }
 }
@@ -529,7 +544,7 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         )?);
     }
 
-    link_skills(inputs, &layered, mode, &plan.live_pods, &mut out)?;
+    link_skills(inputs, &layered, mode, &plan, &mut out)?;
     out.report.notes.extend(
         layered
             .clash_lines()
@@ -740,7 +755,7 @@ fn link_skills(
     inputs: &Inputs<'_>,
     layered: &Layered,
     mode: MemberSkills,
-    live_pods: &BTreeSet<String>,
+    plan: &Plan,
     out: &mut Outcome,
 ) -> Result<()> {
     let store = inputs.paths.store;
@@ -756,7 +771,8 @@ fn link_skills(
         (inputs.usable)(skill)
             && skill.mcp.iter().all(|m| {
                 !m.starts_with("app:")
-                    && (crate::profile::pod_server(m).is_none() || live_pods.contains(m))
+                    && !plan.missing_hub.contains(m)
+                    && (crate::profile::pod_server(m).is_none() || plan.live_pods.contains(m))
             })
     };
     let catalogued: Vec<&str> = of(Origin::Reviewed).map(|s| s.name.as_str()).collect();

@@ -130,6 +130,8 @@ impl fmt::Display for Harness {
 pub(crate) enum Requirement {
     /// A private Stratum bridge with a live tool list for this installation.
     Capability(String),
+    /// A named resident on the workhorse hub.
+    Hub(String),
     /// A Unix socket that must accept a connection.
     Socket(PathBuf),
     /// `<name>-<port>.sock` in the sidecar directory must accept a connection.
@@ -163,6 +165,9 @@ impl FromStr for Requirement {
             .split_once(':')
             .with_context(|| format!("requirement `{s}` is not `kind:value`"))?;
         match kind {
+            "hub" if valid_feature_name(rest) && pod_server(rest).is_none() => {
+                Ok(Self::Hub(rest.to_owned()))
+            }
             "capability" if installation(rest) => Ok(Self::Capability(rest.to_owned())),
             "socket" => {
                 ensure!(
@@ -198,7 +203,7 @@ impl FromStr for Requirement {
                 Ok(Self::Command(rest.to_owned()))
             }
             other => {
-                bail!("unknown requirement kind `{other}` in `{s}` (socket, sidecar, command, capability with 32 lowercase hex digits)")
+                bail!("unknown requirement kind `{other}` in `{s}` (socket, sidecar, command, hub, capability with 32 lowercase hex digits)")
             }
         }
     }
@@ -207,6 +212,7 @@ impl FromStr for Requirement {
 impl fmt::Display for Requirement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Hub(name) => write!(f, "hub:{name}"),
             Self::Capability(id) => write!(f, "capability:{id}"),
             Self::Socket(p) => write!(f, "socket:{}", p.display()),
             Self::Sidecar { name, port } => write!(f, "sidecar:{name}:{port}"),
@@ -972,6 +978,21 @@ impl Feature {
             .map(|r| r.parse::<Requirement>())
             .collect::<Result<Vec<_>>>()
             .with_context(|| ctx("requires"))?;
+        for requirement in &requires {
+            if let Requirement::Hub(route) = requirement {
+                ensure!(
+                    requires.len() == 1
+                        && raw.mcp.len() == 1
+                        && raw
+                            .mcp
+                            .get(route)
+                            .is_some_and(|def| def.kind.as_deref() == Some("http")
+                                && def.url.as_deref()
+                                    == Some(&format!("http://stratum-hub:9720/{route}/mcp"))),
+                    "feature {name}: hub:{route} requires its own matching HTTP route"
+                );
+            }
+        }
         for v in &raw.env {
             ensure!(
                 valid_env_name(v),

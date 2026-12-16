@@ -2418,3 +2418,48 @@ args = ["stdio", "--socket", "/run/member/{server}.sock"]
         assert_eq!(out.linked.iter().any(|s| s == "pinned"), live);
     }
 }
+
+#[test]
+fn a_stopped_hub_route_removes_only_its_own_servers_and_links() {
+    let fx = Fx::with_reviewed_skills();
+    let path = fx.dir.path().join("store/index.json");
+    let mut index: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("parse");
+    for skill in index["skills"].as_array_mut().expect("skills") {
+        if skill["name"] == "pinned" {
+            skill["mcp"] = serde_json::json!(["perplexity"]);
+        }
+    }
+    fs::write(path, index.to_string()).expect("update");
+    let profile = include_str!("../../../../deploy/workhorse/profile.toml");
+    for live in [true, false, true] {
+        let out = fx
+            .run_with(Some(profile), &|req| match req {
+                Requirement::Hub(name)
+                    if name == "web-researcher" || (name == "perplexity" && live) =>
+                {
+                    Ok(())
+                }
+                _ => Err("absent".to_owned()),
+            })
+            .expect("project");
+        for file in [
+            ".claude.json",
+            ".mcp.json",
+            ".codex/config.toml",
+            ".gemini/config/mcp_config.json",
+            ".config/opencode/opencode.json",
+        ] {
+            let config = fx.read(file);
+            assert!(
+                config.contains("/web-researcher/mcp"),
+                "healthy route lost in {file}"
+            );
+            assert_eq!(config.contains("/perplexity/mcp"), live, "{file}");
+            assert!(
+                !config.contains("/consultant-codex/mcp"),
+                "absent route in {file}"
+            );
+        }
+        assert_eq!(out.linked.iter().any(|s| s == "pinned"), live);
+    }
+}

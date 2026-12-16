@@ -20,7 +20,7 @@
 //! and listed under `clashes`.
 //!
 //! Availability is the cheap part of `check` (commands, sidecar sockets and
-//! bridge, credentials), recomputed at most every 30 seconds, so a sidecar
+//! bridge, local hub health, pod discovery and credentials), recomputed at most every 30 seconds, so a sidecar
 //! that goes away takes its skills out of discovery on the next call without
 //! restarting anything. The same recompute re-reads the member store's index
 //! when it has changed, so a skill added or removed there appears or goes
@@ -75,6 +75,7 @@ struct Server {
     member: Option<PathBuf>,
     sidecars: PathBuf,
     apps: PathBuf,
+    hub_routes: std::collections::BTreeSet<String>,
     corpus: Corpus,
     /// The member index as last read, to tell when it changes.
     member_seen: Option<String>,
@@ -160,10 +161,17 @@ fn log_member_store(layered: &Layered) {
 }
 
 impl Server {
-    fn open(reviewed: &Path, member: Option<&Path>, sidecars: &Path, apps: &Path) -> Result<Self> {
+    fn open(
+        reviewed: &Path,
+        member: Option<&Path>,
+        sidecars: &Path,
+        apps: &Path,
+        profile: Option<&Path>,
+    ) -> Result<Self> {
         let layered = layer::read(reviewed, member)?;
         log_member_store(&layered);
         Ok(Self {
+            hub_routes: crate::hub::load(reviewed, profile)?,
             reviewed: reviewed.to_path_buf(),
             member: member.map(Path::to_path_buf),
             sidecars: sidecars.to_path_buf(),
@@ -204,6 +212,7 @@ impl Server {
             self.refresh();
             let mut commands = HashMap::new();
             let mut sidecars = HashMap::new();
+            let hub = crate::hub::Snapshot::default();
             let mut applications = HashMap::new();
             let mut map = BTreeMap::new();
             for d in &self.corpus.docs {
@@ -227,6 +236,10 @@ impl Server {
                 for name in &d.entry.mcp {
                     if let Some(app) = name.strip_prefix("app:") {
                         missing.push(format!("application {app} is not bound for this member"));
+                    } else if self.hub_routes.contains(name) {
+                        if let Err(reason) = hub.require(&self.sidecars, name) {
+                            missing.push(reason);
+                        }
                     } else if let Some(id) = crate::profile::pod_server(name) {
                         let check = applications
                             .entry(name.clone())
@@ -438,8 +451,9 @@ pub(crate) fn serve(
     member: Option<&Path>,
     sidecars: &Path,
     apps: &Path,
+    profile: Option<&Path>,
 ) -> Result<()> {
-    let mut server = Server::open(store, member, sidecars, apps)?;
+    let mut server = Server::open(store, member, sidecars, apps, profile)?;
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
     for line in stdin.lock().lines() {

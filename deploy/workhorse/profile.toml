@@ -11,38 +11,59 @@ schema = "stratum-profile/1"
 # MCP servers the node's own hub runs (stratum-hub, /etc/stratum/hub.toml,
 # kind = "resident"). The hub's socket is stratum-hub-9720.sock in the sidecar
 # directory; the workspace's extra hosts must name `stratum-hub`.
-[[feature]]
-name = "hub-services"
-requires = ["sidecar:stratum-hub:9720"]
 
+[[feature]]
+name = "hub-perplexity"
+requires = ["hub:perplexity"]
 [feature.mcp.perplexity]
 type = "http"
 url = "http://stratum-hub:9720/perplexity/mcp"
 
+[[feature]]
+name = "hub-web-researcher"
+requires = ["hub:web-researcher"]
 [feature.mcp.web-researcher]
 type = "http"
 url = "http://stratum-hub:9720/web-researcher/mcp"
 
+[[feature]]
+name = "hub-ruvnet-brain"
+requires = ["hub:ruvnet-brain"]
 [feature.mcp.ruvnet-brain]
 type = "http"
 url = "http://stratum-hub:9720/ruvnet-brain/mcp"
 
+[[feature]]
+name = "hub-harness-bridge"
+requires = ["hub:harness-bridge"]
 [feature.mcp.harness-bridge]
 type = "http"
 url = "http://stratum-hub:9720/harness-bridge/mcp"
 
+[[feature]]
+name = "hub-consultant-codex"
+requires = ["hub:consultant-codex"]
 [feature.mcp.consultant-codex]
 type = "http"
 url = "http://stratum-hub:9720/consultant-codex/mcp"
 
+[[feature]]
+name = "hub-consultant-antigravity"
+requires = ["hub:consultant-antigravity"]
 [feature.mcp.consultant-antigravity]
 type = "http"
 url = "http://stratum-hub:9720/consultant-antigravity/mcp"
 
+[[feature]]
+name = "hub-consultant-deepseek"
+requires = ["hub:consultant-deepseek"]
 [feature.mcp.consultant-deepseek]
 type = "http"
 url = "http://stratum-hub:9720/consultant-deepseek/mcp"
 
+[[feature]]
+name = "hub-consultant-perplexity"
+requires = ["hub:consultant-perplexity"]
 [feature.mcp.consultant-perplexity]
 type = "http"
 url = "http://stratum-hub:9720/consultant-perplexity/mcp"

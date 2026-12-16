@@ -90,6 +90,7 @@ impl Node {
             &self.tmp.path().join("no-sidecars"),
             &self.tmp.path().join("no-apps"),
             &self.registry,
+            None,
         )
         .expect("check")
     }

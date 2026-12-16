@@ -25,6 +25,7 @@ mod check;
 mod closure;
 mod edit;
 mod filter;
+mod hub;
 mod layer;
 mod ledger;
 mod lock;
@@ -127,6 +128,9 @@ enum Cmd {
     Build(BuildArgs),
     /// Check every skill in the store against this environment.
     Check {
+        /// Profile with resident routes. Defaults to the bound store or /etc/stratum/profile.toml.
+        #[arg(long)]
+        profile: Option<PathBuf>,
         /// The skill store.
         #[arg(long, default_value = "/run/skills")]
         store: PathBuf,
@@ -212,6 +216,9 @@ enum Cmd {
     },
     /// Serve `skills_search` / `skills_load` / `skills_list` over stdio MCP.
     Serve {
+        /// Profile with resident routes. Defaults to the bound store or /etc/stratum/profile.toml.
+        #[arg(long)]
+        profile: Option<PathBuf>,
         /// The skill store.
         #[arg(long, default_value = "/run/skills")]
         store: PathBuf,
@@ -371,6 +378,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         ),
         Cmd::Build(args) => run_build(&args),
         Cmd::Check {
+            profile,
             store,
             sockets,
             mcp,
@@ -385,10 +393,12 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             &sockets.sidecars,
             sockets.apps(&store),
             &mcp,
+            profile.as_deref(),
             json,
             markdown,
         ),
         Cmd::Serve {
+            profile,
             store,
             sockets,
             member_store: flag,
@@ -397,6 +407,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             member_store(flag).as_deref(),
             &sockets.sidecars,
             sockets.apps(&store),
+            profile.as_deref(),
         ),
         Cmd::Add(args) => run_add(args),
         Cmd::Remove {
@@ -594,10 +605,11 @@ fn run_check(
     sidecars: &Path,
     apps: &Path,
     mcp: &Path,
+    profile: Option<&Path>,
     json: Option<PathBuf>,
     markdown: Option<PathBuf>,
 ) -> Result<()> {
-    let report = check::check(stores, sidecars, apps, mcp)?;
+    let report = check::check(stores, sidecars, apps, mcp, profile)?;
     if let Some(path) = json {
         fs::write(&path, serde_json::to_string_pretty(&report)?)
             .with_context(|| format!("write {}", path.display()))?;
@@ -629,8 +641,10 @@ fn run_project(paths: &project::Paths<'_>, sidecars: &Path, apps: &Path) -> Resu
                 .iter()
                 .all(|v| std::env::var(v).is_ok_and(|x| !x.is_empty()))
     };
+    let snapshot = hub::Snapshot::default();
     let reach = |r: &profile::Requirement| {
-        reach::probe(
+        reach::probe_with_hub(
+            &snapshot,
             if matches!(r, profile::Requirement::Capability(_)) {
                 apps
             } else {

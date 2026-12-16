@@ -38,7 +38,7 @@ impl Node {
     }
 
     fn server(&self, member: Option<&Path>) -> Server {
-        Server::open(&self.reviewed, member, &self.sidecars, &self.sidecars).expect("open")
+        Server::open(&self.reviewed, member, &self.sidecars, &self.sidecars, None).expect("open")
     }
 }
 
@@ -269,4 +269,57 @@ fn s11_skills_list_says_what_the_member_store_holds_and_follows_it() {
         s.list(Listing::All)["member_store"],
         json!({"skills": 0, "bytes": 0})
     );
+}
+
+#[test]
+fn discovery_and_check_honour_a_bound_profiles_resident_requirements() {
+    use std::os::unix::net::UnixListener;
+
+    let n = node();
+    let index = n.reviewed.join("index.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&index).expect("read")).expect("index");
+    data["skills"][0]["mcp"] = json!(["perplexity"]);
+    fs::write(index, data.to_string()).expect("skill needs resident");
+    fs::write(
+        n.reviewed.join("profile.toml"),
+        include_str!("../../../../deploy/workhorse/profile.toml"),
+    )
+    .expect("profile");
+    let registry = n.reviewed.join("mcp.json");
+    fs::write(&registry, r#"{"mcpServers":{}}"#).expect("registry");
+    let check = || {
+        crate::check::check(
+            &crate::check::Stores {
+                reviewed: &n.reviewed,
+                member: None,
+            },
+            &n.sidecars,
+            &n.sidecars,
+            &registry,
+            None,
+        )
+        .expect("check")
+    };
+    let mut s = n.server(None);
+    fs::create_dir_all(&n.sidecars).expect("sidecars");
+    let listener = UnixListener::bind(n.sidecars.join("stratum-hub-9720.sock")).expect("bind");
+    let responder = crate::hub::tests::respond(listener, 2);
+    assert!(
+        check().skills[0].available,
+        "profile route missing from registry"
+    );
+    assert!(s.load("alpha", None).is_ok(), "healthy route unavailable");
+    responder.join().expect("respond");
+    let result = check();
+    assert!(!result.skills[0].available, "disconnected route offered");
+    assert!(
+        result.mcp["perplexity"].detail.contains("hub health"),
+        "hub status lost"
+    );
+    s.cache = None;
+    assert!(
+        s.load("alpha", None).is_err(),
+        "load allowed after withdrawal"
+    );
+    assert_eq!(s.list(Listing::AvailableOnly)["skills"], json!([]));
 }

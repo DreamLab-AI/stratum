@@ -13,8 +13,8 @@ A Stratum workspace is a hardened container a member attaches to. `stratum-skill
 | `audit <root>` | Records, per skill under `<root>`, the commands, MCP servers, endpoints, packages, host paths and credential variables it appears to need. The output feeds a reviewed table; nothing installs from it. |
 | `closure [--names-only] <paths>` | Lists the Nix runtime closure an image must carry, one entry per line with its size and then the total; `--names-only` prints the names alone, for copying. |
 | `build --source --catalogue --out [--overlay DIR] [--strict]` | Makes the content-addressed skill store from the reviewed catalogue. A skill that cannot be carried is left out and reported; `--strict` fails at the first one. |
-| `check [--store <dir>] [--sidecars <dir>] [--mcp <file>] [--json <file>] [--markdown <file>] [--member-store <dir>]` | Decides, inside a workspace, which skills can work there (commands on `PATH`, sidecar sockets, MCP servers that answer, credential variables set). Where there is a member store its skills are checked too, and every skill says its origin. |
-| `serve [--member-store <dir>]` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio, over the reviewed store and, when one is named, the member store. |
+| `check [--profile <file>] [--store <dir>] [--sidecars <dir>] [--mcp <file>] [--json <file>] [--markdown <file>] [--member-store <dir>]` | Decides, inside a workspace, which skills can work there (commands on `PATH`, sidecar sockets, MCP servers that answer, credential variables set). Where there is a member store its skills are checked too, and every skill says its origin. |
+| `serve [--profile <file>] [--member-store <dir>]` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio, over the reviewed store and, when one is named, the member store. |
 | `add <dir> [--name] [--store] [--member-store] [--member-max-bytes] [--member-max-skills]` | Adds one skill directory to the member store on a running node, unreviewed. Exits 3, adding nothing, when the store would grow past a limit. Described under [Skills added at run time](#skills-added-at-run-time). |
 | `remove <name> [--member-store]` | Removes a skill from the member store. It cannot touch the reviewed store. |
 | `project` | On every attach: writes the registry, the profile's features and the pinned skills into every harness. Described below. |
@@ -91,9 +91,30 @@ Hook events are a closed list (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, 
 - **Reserved name.** An MCP server may not be called `servers`, in a profile or in the registry: `OpenCode` keeps its servers in a table of that name.
 - **Pure and repeatable.** The files written are a function of the profile, the registry, the harness and which services answer now. A second run changes nothing, byte for byte, the ledger and the report included. JSON files the projector rewrites come back with sorted keys, because `serde_json` here keeps maps ordered; values are untouched.
 - **The registry is a feature.** `--mcp` works as before: its servers are the implicit feature `registry`, with no requirements. A server name defined by two features, the registry included, is a clash.
-- **Requirements.** A feature whose `requires` do not all answer is omitted whole, and what it wrote on an earlier run is removed. It is reported in the run's output, in the log line `feature <name> omitted: <why>` and in the report. `socket:` and `sidecar:` need a Unix socket that accepts a connection within 500 ms and then does not close it straight away: the probe waits up to 300 ms, and an immediate end of file or reset means "does not answer" (the sidecar relay accepts first and drops the client when its upstream is down), while a connection still open after the wait, or one that sends something, answers. A requirement therefore costs at most 800 ms, always under 1 s, and a healthy silent peer costs the full 300 ms (a sidecar is `<name>-<port>.sock` in `--sidecars`; the TCP leg that `check` also tries is not part of this). `command:` needs an executable on `PATH`. Unset `env` names are reported, never printed, and do not omit the feature.
+- **Requirements.** A feature whose `requires` do not all answer is omitted whole, and what it wrote on an earlier run is removed. It is reported in the run's output, in the log line `feature <name> omitted: <why>` and in the report. `socket:` and `sidecar:` need a Unix socket that accepts a connection within 500 ms and then does not close it straight away: the probe waits up to 300 ms, and an immediate end of file or reset means "does not answer" (the sidecar relay accepts first and drops the client when its upstream is down), while a connection still open after the wait, or one that sends something, answers. A socket or sidecar check therefore costs at most 800 ms, always under 1 s, and a healthy silent peer costs the full 300 ms (a sidecar is `<name>-<port>.sock` in `--sidecars`; the TCP leg that `check` also tries is not part of this). `command:` needs an executable on `PATH`. Unset `env` names are reported, never printed, and do not omit the feature.
 - **Single slots.** If several features set the same key in one harness, the profile must name one `owner`, or an ordered `chain` for a key whose values are all arrays (they are concatenated in order). An unresolved clash is an error naming every claimant: nothing is written for that slot (and what was written before is removed), everything else is projected, the report lists the clash, and `project` exits non-zero. A key lying inside another feature's key (`a` and `a.b`) is a clash no `[[resolve]]` can settle. If the owner (or every member of a chain) is omitted because a service does not answer, the slot is left empty and the report says so; no other claimant takes it over.
 - **The owner wins.** A server name the owner already defines, a settings key the owner already sets, and a key whose value the owner changed after it was written are left alone and reported (`left alone … in <file>`). The previous value is not saved and restored, because it is never overwritten. This is a change from the first version, which overwrote an owner's server of the same name as a registry server.
+
+### Individual hub services
+
+The workhorse profile gives each resident MCP server one feature. A skill that calls this example lists `mcp = ["search"]` and `sidecars = ["stratum-hub"]` in its catalogue entry.
+
+```toml
+[[feature]]
+name = "hub-search"
+requires = ["hub:search"]
+[feature.mcp.search]
+type = "http"
+url = "http://stratum-hub:9720/search/mcp"
+```
+
+Use the same resident name in the requirement, MCP key and URL. Each hub feature has one requirement and one server. Keep per-connection and private installation sockets separate.
+
+For each projection, dependency check or discovery refresh, the first hub requirement reads `/healthz` through `stratum-hub-9720.sock` in the sidecar directory. All routes share that result, including failures. The workspace uses curl with a one-second timeout and a 64 KiB response limit. Only running resident entries qualify. No provider query is sent. This check cannot establish provider credentials, quota or the availability of individual tools.
+
+`check` and `serve` use the profile supplied by `--profile`, otherwise the store’s profile.toml if present, then /etc/stratum/profile.toml. For a custom profile pass the same file to all three commands. Discovery refreshes on the first request after the 30-second cache expires. Reattach or rerun projection to update assistant configurations after a service changes state. A skill that needs several services requires all of them.
+
+Rebuild the workspace image and regenerate any combined member profiles together. Earlier binaries reject the new requirement. Existing profiles that only check for the hub socket keep their original behaviour.
 
 ## The ledger
 
