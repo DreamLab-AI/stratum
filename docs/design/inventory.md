@@ -1,5 +1,7 @@
 # Agentbox boundary inventory
 
+> Historical reference for [D22](agentbox-retirement.md). Reconcile it with each host before transfer. The [extension contract](extensions.md) defines what a new package may request.
+
 Recorded on 3 December 2026 from checkout `353a4e3f5a717f8621d7e2b6cd6208a151682c47`, its active manifest and read-only runtime listings. Declarations include optional components. Runtime listings describe this Docker daemon and supervisor at observation time.
 
 ## Source ownership and build surface
