@@ -12,7 +12,7 @@ A Stratum workspace is a hardened container a member attaches to. `stratum-skill
 |---|---|
 | `audit <root>` | Records, per skill under `<root>`, the commands, MCP servers, endpoints, packages, host paths and credential variables it appears to need. The output feeds a reviewed table; nothing installs from it. |
 | `closure [--names-only] <paths>` | Lists the Nix runtime closure an image must carry, one entry per line with its size and then the total; `--names-only` prints the names alone, for copying. |
-| `build --source --catalogue --out [--strict]` | Makes the content-addressed skill store from the reviewed catalogue. A skill that cannot be carried is left out and reported; `--strict` fails at the first one. |
+| `build --source --catalogue --out [--overlay DIR] [--strict]` | Makes the content-addressed skill store from the reviewed catalogue. A skill that cannot be carried is left out and reported; `--strict` fails at the first one. |
 | `check [--store <dir>] [--sidecars <dir>] [--mcp <file>] [--json <file>] [--markdown <file>] [--member-store <dir>]` | Decides, inside a workspace, which skills can work there (commands on `PATH`, sidecar sockets, MCP servers that answer, credential variables set). Where there is a member store its skills are checked too, and every skill says its origin. |
 | `serve [--member-store <dir>]` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio, over the reviewed store and, when one is named, the member store. |
 | `add <dir> [--name] [--store] [--member-store] [--member-max-bytes] [--member-max-skills]` | Adds one skill directory to the member store on a running node, unreviewed. Exits 3, adding nothing, when the store would grow past a limit. Described under [Skills added at run time](#skills-added-at-run-time). |
@@ -334,3 +334,16 @@ Because the filter is the process a harness starts, the grant holds in Claude Co
 | `src/filter.rs` | `tool-filter`: the groups file, the two directions of the filter, `--check` and `--audit`. |
 | `testdata/golden/` | Expected output per harness for the golden tests. |
 | `tests/cli.rs` | The binary run as a command: exit statuses, the limits' flags and variables, and unchanged output without a member store. |
+
+## Reviewed project replacements
+
+Use `--overlay` to ship project-owned versions of selected skills. Give it a directory containing a reviewed catalogue.toml and one complete directory per replacement. Each entry must use `action = "keep"` and match a carried name in the base catalogue. The replacement supplies the whole directory and the full requirements, including any tier0, commands, credentials, mcp, sidecars and egress_hosts. Review permission changes before distributing a store.
+
+```sh
+stratum-skills build --strict --source "$SOURCE" --catalogue deploy/skills/catalogue.toml \
+  --overlay "$PROJECT/stratum/skills" --out "$NEW_STORE"
+```
+
+Use trusted committed sources and a new output directory. The loader skips hidden paths, `__pycache__`, `node_modules` and `target` directories. A broken replacement fails the build even without `--strict`. Base files never fill holes in a replacement. The base catalogue still controls which names can ship. An ordinary `adapt` entry rewrites known memory and skill references and appends migration instructions. Review the actual commands before relying on them.
+
+Check the generated index, directory digests and egress list. Mount the new store read-only on a test workspace, run `stratum-skills check` there and exercise each affected workflow with a consenting test member. A passing dependency check does not exercise the workflow itself.

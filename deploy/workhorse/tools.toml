@@ -44,7 +44,7 @@ tools = ["ffmpeg=.ffmpeg-wrapped", "ffprobe=.ffprobe-wrapped", "magick", "conver
 
 [[layer]]
 name = "developer"
-tools = ["gh", "jj", "rust-analyzer", "gitleaks", "trivy", "semgrep", "manim", "splat-transform", "arnis", "mmdc", "sqlite3", "psql", "fd", "shellcheck", "tokei", "hyperfine", "just", "delta", "bat", "tree", "htop"]
+tools = ["gh", "jj", "selvedge", "rust-analyzer", "gitleaks", "trivy", "semgrep", "manim", "splat-transform", "arnis", "mmdc", "sqlite3", "psql", "fd", "shellcheck", "tokei", "hyperfine", "just", "delta", "bat", "tree", "htop"]
 
 [[layer]]
 name = "agentbox-tools"

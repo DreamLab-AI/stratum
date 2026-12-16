@@ -6,13 +6,13 @@
 
 Stratum turns a Linux host into a shared home for personal data, scheduled jobs and AI coding workspaces. The operator invites members and approves software. Each member signs in with a Nostr key that stays on their device. They choose which folders an app can use in their [Solid pod](https://solidproject.org/) and can withdraw access while a job is running. The operator has root and can read stored data. [Who you trust](#who-you-trust) explains the limits.
 
-**Rust** · **AGPL-3.0-only** · [Alpha.28 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.28) · [Set up a node](docs/quick-start.md) · [Open the TUI](#operator-tui) · [Host results](#wins-on-real-hosts)
+**Rust** · **AGPL-3.0-only** · [Alpha.28 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.28) · [Set up a node](docs/quick-start.md) · [Open the TUI](#operator-tui) · [Host results](#maturity)
 
 ## At a glance
 
 <img src="assets/tour/at-a-glance.svg" width="100%" alt="Six features on one host, from personal data and scheduled work to federation and recovery.">
 
-[Your pod](#your-pod-under-your-key) · [Vault sync](#notes-that-follow-you) · [Sealed jobs](#applications-as-sealed-jobs) · [AI workspaces](#ai-coding-workspaces) · [Federation](#nodes-that-talk-to-each-other) · [Operations](#operations-you-can-account-for)
+[Your pod](#your-pod-under-your-key) · [Vault sync](#notes-that-follow-you) · [Sealed jobs](#applications-as-sealed-jobs) · [AI workspaces](#ai-coding-workspaces) · [Skills and extensions](#skills-and-extensions) · [Federation](#nodes-that-talk-to-each-other) · [Operations](#operations-you-can-account-for)
 
 <a id="where-it-stands"></a>
 
@@ -125,6 +125,21 @@ Run `stratum attach` to open your own tmux session. A single [TOML profile](docs
 <p align="center"><img src="assets/tour/workspace.svg" width="800" alt="Four coding tools share one profile. Unix sockets connect the workspace to the egress proxy, sidecars, MCP hub, personal memory and model gateway."></p>
 
 The workspace has no network interface. The MCP hub runs tools on the host, and the model gateway holds provider keys and meters use per member. The [host trial](docs/evidence/step-4f/alpha20-host-run.md) saw three tools list the configured servers. It did not show agy doing so or a request reaching a model provider.
+
+### Skills and extensions
+
+A coding assistant can learn a workflow from a skill, call a tool in a sidecar or leave recurring work to a calendar job. The project can release each extension independently of the node.
+
+| When you need to… | Choose | Example |
+|---|---|---|
+| Teach several coding assistants the same procedure | [Workspace skill](docs/crates/stratum-skills.md) | Review a pull request against its exact commit |
+| Keep a tool ready for interactive use | [Supervised sidecar](docs/pod-applications.md) | Check a Markdown snapshot or compare paired test results |
+| Run a bounded task at a set time | [Calendar job](docs/scheduled-jobs.md) | Rotate a nightly review queue and save its cursor in the member’s pod |
+| Share an expensive local service | [Operator broker](docs/design/extensions.md) | Meter model or speech calls per installation |
+
+**What works in my workspace?** Run `stratum-skills check` inside a workhorse workspace. The report lists missing commands, credentials, MCP servers and sidecars. Use `stratum app capabilities` on the member client to see which installed services are ready. A skill cannot grant itself access to an application or a pod folder.
+
+The [reviewed catalogue](deploy/skills/catalogue.toml) includes procedures adapted from Agentbox. With the current source build, operators can [replace an entire skill](docs/crates/stratum-skills.md#reviewed-project-replacements) with their own instructions, supporting files and requirements. The examples above describe optional integrations. Availability depends on the node, the workspace image and member consent.
 
 ### Nodes that talk to each other
 

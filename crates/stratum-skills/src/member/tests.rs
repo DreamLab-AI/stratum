@@ -61,7 +61,7 @@ fn node() -> Node {
         egress_hosts: vec![],
         rewrites: vec![],
     };
-    build::build(&src, &[entry], &reviewed, Broken::Stop).expect("build");
+    build::build(&src, &[entry], &reviewed, Broken::Stop, None).expect("build");
     let member = tmp.path().join("member");
     let work = tmp.path().join("work");
     fs::create_dir_all(&work).expect("mkdir");

@@ -66,7 +66,7 @@ fn node() -> Node {
         egress_hosts: vec![],
         rewrites: vec![],
     };
-    build::build(&src, &[entry], &reviewed, Broken::Stop).expect("build");
+    build::build(&src, &[entry], &reviewed, Broken::Stop, None).expect("build");
     Node {
         reviewed,
         member: tmp.path().join("member"),

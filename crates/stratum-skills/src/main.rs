@@ -79,6 +79,9 @@ enum Cmd {
         /// Directory holding one subdirectory per skill.
         #[arg(long)]
         source: PathBuf,
+        /// Reviewed replacements with their own catalogue.toml and complete skill directories.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
         /// The reviewed catalogue (TOML).
         #[arg(long)]
         catalogue: PathBuf,
@@ -339,11 +342,13 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         ),
         Cmd::Build {
             source,
+            overlay,
             catalogue,
             out,
             strict,
         } => run_build(
             &source,
+            overlay.as_deref(),
             &catalogue,
             &out,
             if strict {
@@ -484,9 +489,15 @@ fn run_closure(roots: &[PathBuf], view: ClosureView) -> Result<()> {
 /// Exits 0 when the store was written, whether or not skills were left out:
 /// each one is named on standard error and counted in the summary line.
 /// `--strict` turns the first of them into a failure.
-fn run_build(source: &Path, catalogue: &Path, out: &Path, broken: build::Broken) -> Result<()> {
+fn run_build(
+    source: &Path,
+    overlay: Option<&Path>,
+    catalogue: &Path,
+    out: &Path,
+    broken: build::Broken,
+) -> Result<()> {
     let entries = catalogue::load(catalogue)?;
-    let report = build::build(source, &entries, out, broken)?;
+    let report = build::build(source, &entries, out, broken, overlay)?;
     {
         let mut stderr = io::stderr().lock();
         for (name, why) in &report.failed {

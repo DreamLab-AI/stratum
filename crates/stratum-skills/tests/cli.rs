@@ -731,3 +731,64 @@ fn tool_filter_audit_compares_the_server_with_the_file_and_check_reads_the_file_
     );
     assert_eq!(fresh.seen(), "", "`--check` starts nothing");
 }
+
+#[test]
+fn a_native_port_replaces_the_whole_tree_and_its_requirements() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["base", "native"] {
+        fs::create_dir_all(root.join(name).join("demo")).unwrap();
+        fs::write(
+            root.join(name).join("catalogue.toml"),
+            format!(
+                "[[skill]]\nname='demo'\naction='keep'\nclass='toolchain'\ncommands=['{name}']\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join(name).join("demo/SKILL.md"),
+            format!("---\nname: demo\n---\n{name} instructions"),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("base/demo/legacy.sh"), "obsolete").unwrap();
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_stratum-skills"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--source",
+                "base",
+                "--catalogue",
+                "base/catalogue.toml",
+                "--overlay",
+                "native",
+                "--out",
+                "store",
+            ])
+            .output()
+            .unwrap()
+    };
+    let result = build();
+    assert!(result.status.success(), "{result:?}");
+    let text = fs::read_to_string(root.join("store/demo/SKILL.md")).unwrap();
+    assert!(
+        text.contains("native instructions") && text.contains("requires_tools: [\"native\"]"),
+        "{text}"
+    );
+    assert!(
+        !root.join("store/demo/legacy.sh").exists(),
+        "legacy files mixed into port"
+    );
+    fs::remove_file(root.join("native/demo/SKILL.md")).unwrap();
+    assert!(!build().status.success(), "missing port silently fell back");
+    fs::write(
+        root.join("native/catalogue.toml"),
+        "[[skill]]\nname='unknown'\naction='keep'\nclass='prompt'",
+    )
+    .unwrap();
+    assert!(
+        stderr(&build()).contains("existing carried skill"),
+        "unknown entry accepted"
+    );
+}

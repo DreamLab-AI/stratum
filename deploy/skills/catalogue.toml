@@ -2074,3 +2074,30 @@ credentials = []
 egress_hosts = ["www.youtube.com", "youtu.be", "i.ytimg.com", "*.googlevideo.com"]
 rewrites = ["Replace the `yt-transcript-archive` / `youtube-archive` Rust binary with an explicit yt-dlp recipe (--dump-json for metadata, --write-auto-subs --convert-subs srt for transcripts) and a small python3 or jq assembly step", "Remove the ~/.local/lib/python3.12 yt-dlp path", "Remove 'Haiku' and the Claude-only/Codex notes; enrichment cross-check is just a sub-agent or model call", "Absorb podcast-bulk-ingest's date-range backfill and resume-state notes"]
 notes = "Survivor of the merge with podcast-bulk-ingest. yt-dlp against YouTube from a proxied container may be blocked or rate-limited; googlevideo.com host is a guess for subtitle/media fetches."
+
+# New and consolidated sources in the December Agentbox snapshot.
+[[skill]]
+name = "agentdb"
+action = "drop"
+class = "agentbox"
+notes = "Consolidates the three retired AgentDB entries. The workspace uses member memory and has no AgentDB service or LAN sync."
+
+[[skill]]
+name = "selvedge"
+action = "adapt"
+class = "toolchain"
+commands = ["selvedge"]
+rewrites = ["Use only model files granted to this workspace. Keep manifests and receipts private. Ask the operator to provision a missing executable in the workspace image."]
+
+[[skill]]
+name = "weight-space-programming"
+action = "adapt"
+class = "toolchain"
+commands = ["wsp-cli", "wsp-route"]
+rewrites = ["Use the operator-provisioned commands on PATH. Store the registry and evidence under a member-owned directory in /workspace. Never infer approval from a proposal."]
+
+[[skill]]
+name = "unsloth"
+action = "drop"
+class = "sidecar"
+notes = "The source client assumes a shared runner token and a host file exchange. A member-scoped job interface and private model storage are still required."

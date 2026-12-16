@@ -117,7 +117,24 @@ pub(crate) fn build(
     entries: &[Entry],
     out: &Path,
     broken: Broken,
+    overlay: Option<&Path>,
 ) -> Result<Report> {
+    let mut replacements = BTreeMap::new();
+    if let Some(dir) = overlay {
+        for e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
+            if e.action != Action::Keep
+                || !entries
+                    .iter()
+                    .any(|base| base.name == e.name && base.action.carried())
+            {
+                bail!(
+                    "{}: replacements must keep an existing carried skill",
+                    e.name
+                );
+            }
+            replacements.insert(e.name.clone(), (dir, e));
+        }
+    }
     fs::create_dir_all(out.join("sha256")).with_context(|| format!("create {}", out.display()))?;
     let carried_names: Vec<&str> = entries
         .iter()
@@ -138,14 +155,18 @@ pub(crate) fn build(
             ));
             continue;
         }
+        // Replace both text and declared requirements. Never mix legacy
+        // references or tools into a native port, even on a partial build.
+        let replacement = replacements.get(&entry.name);
+        let (root, entry) = replacement.map_or((source, entry), |(root, e)| (*root, e));
         let staged = match stage(
-            &source.join(&entry.name),
+            &root.join(&entry.name),
             entry,
             &carried_names,
             Intake::Reviewed,
         ) {
             Ok(staged) => staged,
-            Err(e) if broken == Broken::Skip => {
+            Err(e) if broken == Broken::Skip && replacement.is_none() => {
                 let why = format!("{e:#}");
                 let why = why
                     .strip_prefix(&format!("{}: ", entry.name))
@@ -287,7 +308,21 @@ fn read_skill(
     };
     let mut files = Files::new();
     let mut rewrites = 0usize;
-    for item in WalkDir::new(dir).follow_links(true).sort_by_file_name() {
+    // Prune generated directories before descending. A local build can otherwise
+    // add gigabytes of dependency files and change an unchanged skill's digest.
+    let walk = WalkDir::new(dir)
+        .follow_links(true)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|item| {
+            if item.depth() == 0 || !item.file_type().is_dir() {
+                return true;
+            }
+            let name = item.file_name().to_string_lossy();
+            !name.starts_with('.')
+                && !matches!(name.as_ref(), "target" | "node_modules" | "__pycache__")
+        });
+    for item in walk {
         let item = item.with_context(|| format!("walk {}", dir.display()))?;
         let rel = item.path().strip_prefix(dir).unwrap_or(item.path());
         if rel.as_os_str().is_empty() {
@@ -651,6 +686,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn generated_trees_do_not_change_the_skill_digest() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        fs::write(root.join("SKILL.md"), "guide").expect("skill");
+        fs::write(root.join("target"), "a legitimate file").expect("fixture");
+        let input = carried("demo");
+        let build = || {
+            stage(root, &input, &["demo"], Intake::Reviewed)
+                .expect("stage")
+                .digest
+        };
+        let before = build();
+        for folder in ["tools/target", "node_modules", "pkg/__pycache__", ".cache"] {
+            fs::create_dir_all(root.join(folder)).expect("mkdir");
+            fs::write(root.join(folder).join("output"), "compiled").expect("write");
+            symlink(
+                "/nonexistent/stratum-test",
+                root.join(folder).join("broken"),
+            )
+            .expect("symlink");
+        }
+        assert_eq!(
+            before,
+            build(),
+            "skip generated trees before following their links"
+        );
+        fs::write(root.join("target"), "changed").expect("edit");
+        assert_ne!(before, build(), "ordinary files remain part of the digest");
+    }
+
     /// A source with one good skill and three broken ones.
     fn mixed_source() -> (tempfile::TempDir, Vec<Entry>) {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -679,7 +745,7 @@ mod tests {
     fn a_broken_entry_is_skipped_and_reported_and_the_rest_is_built() {
         let (tmp, entries) = mixed_source();
         let out = tmp.path().join("store");
-        let report = build(&tmp.path().join("src"), &entries, &out, Broken::Skip)
+        let report = build(&tmp.path().join("src"), &entries, &out, Broken::Skip, None)
             .expect("a tolerant build succeeds");
         let carried: Vec<&str> = report.carried.iter().map(|c| c.0.as_str()).collect();
         assert_eq!(carried, ["good"]);
@@ -706,7 +772,7 @@ mod tests {
     fn a_strict_build_stops_at_the_first_broken_entry() {
         let (tmp, entries) = mixed_source();
         let out = tmp.path().join("store");
-        let err = build(&tmp.path().join("src"), &entries, &out, Broken::Stop)
+        let err = build(&tmp.path().join("src"), &entries, &out, Broken::Stop, None)
             .expect_err("a strict build fails");
         assert!(format!("{err:#}").contains("absent"), "error: {err:#}");
         assert!(!out.join("index.json").exists(), "no index is written");

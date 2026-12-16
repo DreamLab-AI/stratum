@@ -1453,7 +1453,14 @@ impl Fx {
                 }
             })
             .collect();
-        build::build(&src, &entries, &fx.dir.path().join("store"), Broken::Stop).expect("build");
+        build::build(
+            &src,
+            &entries,
+            &fx.dir.path().join("store"),
+            Broken::Stop,
+            None,
+        )
+        .expect("build");
         fx
     }
 
