@@ -1111,16 +1111,17 @@ struct CalendarProbe {
     next: std::collections::BTreeMap<String, Value>,
 }
 
-fn substitute_periods(value: &mut Value, first: u64, next: u64) {
+fn expand_calendar_values(value: &mut Value, first: u64, next: u64, id: &str) {
     match value {
+        Value::String(s) if s == "$installation" => *value = Value::from(id),
         Value::String(s) if s == "$first" => *value = Value::from(first),
         Value::String(s) if s == "$next" => *value = Value::from(next),
         Value::Array(v) => v
             .iter_mut()
-            .for_each(|v| substitute_periods(v, first, next)),
+            .for_each(|v| expand_calendar_values(v, first, next, id)),
         Value::Object(v) => v
             .values_mut()
-            .for_each(|v| substitute_periods(v, first, next)),
+            .for_each(|v| expand_calendar_values(v, first, next, id)),
         _ => {}
     }
 }
@@ -1164,7 +1165,7 @@ fn external_calendar_contract() {
     let today = now / 1440 * 1440 + 60 * probe.hour + probe.minute;
     let first = if today > now { today } else { today + 1440 };
     let next = first + 3 * 1440;
-    substitute_periods(&mut probe.input, first, next);
+    expand_calendar_values(&mut probe.input, first, next, &id);
     let bytes = serde_json::to_vec(&probe.input).expect("input");
     stack
         .node
@@ -1206,7 +1207,7 @@ fn external_calendar_contract() {
         let result: Value = serde_json::from_slice(&data).expect("result JSON");
         assert!(!checks.is_empty(), "missing result expectations");
         for (pointer, mut expected) in checks {
-            substitute_periods(&mut expected, first, next);
+            expand_calendar_values(&mut expected, first, next, &id);
             assert_eq!(
                 result.pointer(&pointer),
                 Some(&expected),

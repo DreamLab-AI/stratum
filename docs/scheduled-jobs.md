@@ -376,7 +376,7 @@ This probe supports jobs that read JSON from `<first container>/<installation>.j
 | `input` | JSON document uploaded once after consent |
 | `first`, `next` | Nonempty maps from JSON pointers in the result to expected values |
 
-The fixture strings `$first` and `$next` in input or expected values expand to the scheduled Unix minutes. The test advances the controller clock to the first occurrence and then three days ahead. For each occurrence it stops the test runner, waits for a pending job and restores wall time before restarting the runner. This keeps lease deadlines within the real signer’s one-day limit. It checks that another member cannot read the output, verifies the two results against the node's recorded hashes and lengths, resubmits each period with a signed request, and checks that the latest missed occurrence alone ran. The probe does not exercise Docker resource limits.
+The fixture strings `$first` and `$next` in input or expected values expand to the scheduled Unix minutes. The string `$installation` expands to the installation ID assigned to the test member. The test advances the controller clock to the first occurrence and then three days ahead. For each occurrence it stops the test runner, waits for a pending job and restores wall time before restarting the runner. This keeps lease deadlines within the real signer’s one-day limit. It checks that another member cannot read the output, verifies the two results against the node's recorded hashes and lengths, resubmits each period with a signed request, and checks that the latest missed occurrence alone ran. The probe does not exercise Docker resource limits.
 
 ```sh
 export STRATUM_TEST_POD_SERVER=/path/to/solid-pod-rs-server
