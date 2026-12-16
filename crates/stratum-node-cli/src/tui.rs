@@ -23,6 +23,7 @@
 //! detected for that one request, and a signed read that reached it could be
 //! replayed within its validity window (reads skip the replay table).
 
+mod hardware;
 mod host_check;
 mod known_nodes;
 mod palette;
@@ -76,7 +77,7 @@ pub(crate) const MIN_WIDTH: u16 = 80;
 /// Minimum terminal height (TU4).
 pub(crate) const MIN_HEIGHT: u16 = 24;
 
-/// How often the Status and Audit views refresh automatically.
+/// How often the live views refresh automatically.
 const STATUS_REFRESH: Duration = Duration::from_secs(5);
 
 /// The longest wait between automatic retries of a node that does not answer.
@@ -115,6 +116,8 @@ pub struct TuiOptions {
     pub ssh_program: Option<std::path::PathBuf>,
     /// Skip the start-up splash (`--no-splash`, TU50).
     pub no_splash: bool,
+    /// Optional SSH destination of a separate Systemscape telemetry receiver.
+    pub telemetry_ssh: Option<String>,
 }
 
 impl Default for TuiOptions {
@@ -127,11 +130,12 @@ impl Default for TuiOptions {
             debug_log: None,
             ssh_program: None,
             no_splash: false,
+            telemetry_ssh: None,
         }
     }
 }
 
-/// The eight read-only screens of G4 (TU20, TU21, TU22).
+/// Read-only operator screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Screen {
     Status,
@@ -142,10 +146,12 @@ pub(crate) enum Screen {
     Workspace,
     Audit,
     Upgrade,
+    System,
+    Activity,
 }
 
 impl Screen {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Status,
         Self::Members,
         Self::Invitations,
@@ -154,7 +160,13 @@ impl Screen {
         Self::Workspace,
         Self::Audit,
         Self::Upgrade,
+        Self::System,
+        Self::Activity,
     ];
+
+    const fn hardware(self) -> bool {
+        matches!(self, Self::System | Self::Activity)
+    }
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -166,6 +178,8 @@ impl Screen {
             Self::Workspace => "6:Workspace",
             Self::Audit => "7:Audit",
             Self::Upgrade => "8:Upgrade",
+            Self::System => "9:System",
+            Self::Activity => "0:Activity",
         }
     }
 
@@ -179,6 +193,8 @@ impl Screen {
             Self::Workspace => "Workspace Slots",
             Self::Audit => "Audit Checkpoint",
             Self::Upgrade => "Upgrade State",
+            Self::System => "System · federated hardware",
+            Self::Activity => "Activity · hardware history",
         }
     }
 
@@ -191,13 +207,17 @@ impl Screen {
             Self::Federation => Self::Workspace,
             Self::Workspace => Self::Audit,
             Self::Audit => Self::Upgrade,
-            Self::Upgrade => Self::Status,
+            Self::Upgrade => Self::System,
+            Self::System => Self::Activity,
+            Self::Activity => Self::Status,
         }
     }
 
     pub(crate) const fn prev(self) -> Self {
         match self {
-            Self::Status => Self::Upgrade,
+            Self::Status => Self::Activity,
+            Self::Activity => Self::System,
+            Self::System => Self::Upgrade,
             Self::Members => Self::Status,
             Self::Invitations => Self::Members,
             Self::Backups => Self::Invitations,
@@ -534,6 +554,7 @@ pub(crate) struct TuiState {
     pub(crate) audit_lines: Vec<String>,
     pub(crate) audit_cursor: Option<u64>,
     pub(crate) audit_records: Vec<String>,
+    hardware: hardware::Panels,
 }
 
 impl TuiState {
@@ -568,6 +589,7 @@ impl TuiState {
             audit_lines: vec!["press r to load audit checkpoint".to_owned()],
             audit_cursor: None,
             audit_records: Vec::new(),
+            hardware: hardware::Panels::default(),
         }
     }
 
@@ -689,6 +711,12 @@ impl TuiState {
             Fetched::Ready { ready, raw } => self.apply_readyz(&ready, &raw)?,
             Fetched::Lines(lines) => *self.lines_mut(screen) = lines,
             Fetched::Audit(page) => self.apply_audit(page),
+            Fetched::Hardware(batch) => {
+                self.hardware.update(batch);
+                if self.screen.hardware() && self.scroll >= self.active_lines().len() {
+                    self.scroll = 0;
+                }
+            }
         }
         // The worker checked the DID before this answer: a node that is the
         // pinned one again is no longer a mismatch, on whichever screen.
@@ -703,7 +731,9 @@ impl TuiState {
     /// The stored lines of `screen`.
     fn lines_mut(&mut self, screen: Screen) -> &mut Vec<String> {
         match screen {
-            Screen::Status | Screen::Upgrade => &mut self.status_lines,
+            Screen::Status | Screen::Upgrade | Screen::System | Screen::Activity => {
+                &mut self.status_lines
+            }
             Screen::Members => &mut self.members_lines,
             Screen::Invitations => &mut self.invitations_lines,
             Screen::Backups => &mut self.backups_lines,
@@ -769,6 +799,12 @@ impl TuiState {
             Screen::Workspace => self.workspace_lines.clone(),
             Screen::Audit => self.audit_lines.clone(),
             Screen::Upgrade => upgrade_lines(self.node_version.as_deref()),
+            Screen::System | Screen::Activity => self
+                .hardware
+                .lines(self.screen, ColorDepth::None)
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect(),
         }
     }
 
@@ -801,6 +837,8 @@ impl TuiState {
             KeyCode::Char('6') => self.switch(Screen::Workspace),
             KeyCode::Char('7') => self.switch(Screen::Audit),
             KeyCode::Char('8') => self.switch(Screen::Upgrade),
+            KeyCode::Char('9') => self.switch(Screen::System),
+            KeyCode::Char('0') => self.switch(Screen::Activity),
             KeyCode::Tab => self.switch(self.screen.next()),
             KeyCode::BackTab => self.switch(self.screen.prev()),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -852,10 +890,10 @@ pub(crate) struct Binding {
 /// Every key the interface acts on. Ctrl-C quits as well.
 pub(crate) const BINDINGS: &[Binding] = &[
     Binding {
-        footer: "1-8:screen",
-        help_keys: "1..8",
+        footer: "1-9/0:screen",
+        help_keys: "1..9, 0",
         help_text: "Switch screen (Status, Members, Invites, Backups, Federation, Workspace, \
-                    Audit, Upgrade)",
+                    Audit, Upgrade, System, Activity)",
         #[cfg(test)]
         keys: &[
             KeyCode::Char('1'),
@@ -866,6 +904,8 @@ pub(crate) const BINDINGS: &[Binding] = &[
             KeyCode::Char('6'),
             KeyCode::Char('7'),
             KeyCode::Char('8'),
+            KeyCode::Char('9'),
+            KeyCode::Char('0'),
         ],
     },
     Binding {
@@ -976,8 +1016,20 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let mut tab_spans: Vec<Span<'_>> = Vec::new();
-    for screen in Screen::ALL {
+    const SHORT: [&str; 10] = [
+        "1:Status",
+        "2:Members",
+        "3:Inv",
+        "4:Bak",
+        "5:Fed",
+        "6:Work",
+        "7:Log",
+        "8:Up",
+        "9:System",
+        "0:Activity",
+    ];
+    let mut tab_spans = Vec::new();
+    for (i, screen) in Screen::ALL.into_iter().enumerate() {
         let style = if screen == state.screen {
             match state.color_mode {
                 ColorMode::NoColor => {
@@ -994,7 +1046,14 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 ColorMode::Color => state.depth.fg(palette::MUTED),
             }
         };
-        tab_spans.push(Span::styled(screen.label(), style));
+        tab_spans.push(Span::styled(
+            if area.width < 106 {
+                SHORT[i]
+            } else {
+                screen.label()
+            },
+            style,
+        ));
         tab_spans.push(Span::raw(" "));
     }
     let conn_word = if state.host == HostState::Refused {
@@ -1007,8 +1066,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             style_accent(state.color_mode, Color::Green),
         )
     };
-    tab_spans.push(Span::raw("| "));
-    tab_spans.push(conn_word);
+
     // The name, one stratum colour a letter, then the target.
     let name = "STRATUM";
     let mut title: Vec<Span<'_>> = name
@@ -1023,7 +1081,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             Span::styled(ch.to_string(), style)
         })
         .collect();
-    title.push(Span::raw(format!(" TUI [{}]", state.target_label)));
+    title.push(Span::raw(" TUI  "));
+    title.push(conn_word);
+    title.push(Span::raw(format!("  [{}]", state.target_label)));
     let rule = match state.color_mode {
         ColorMode::NoColor => Style::default(),
         ColorMode::Color => state.depth.fg(palette::RULE),
@@ -1046,8 +1106,12 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         )));
         body_lines.push(Line::raw(""));
     }
-    for line in state.active_lines() {
-        body_lines.push(Line::raw(safe_text(&line, MAX_LINE_CHARS)));
+    if state.screen.hardware() {
+        body_lines.extend(state.hardware.lines(state.screen, state.depth));
+    } else {
+        for line in state.active_lines() {
+            body_lines.push(Line::raw(safe_text(&line, MAX_LINE_CHARS)));
+        }
     }
     let scroll_u16 = u16::try_from(state.scroll).unwrap_or(u16::MAX);
     let body = Paragraph::new(body_lines)
@@ -1268,6 +1332,7 @@ struct Runner {
     tunnel: Option<Tunnel>,
     pinned: DidNostr,
     reconnect: Option<ReconnectSpec>,
+    hardware_source: Option<Arc<hardware::Source>>,
     jobs: Sender<Job>,
     msgs: Receiver<Msg>,
     ssh_lines: Receiver<String>,
@@ -1294,6 +1359,7 @@ impl Runner {
             tunnel: parts.tunnel,
             pinned: parts.pinned,
             reconnect: parts.reconnect,
+            hardware_source: None,
             jobs,
             msgs,
             ssh_lines: parts.ssh_lines,
@@ -1325,6 +1391,7 @@ impl Runner {
             screen: self.state.screen,
             pinned: self.pinned,
             audit_cursor: self.state.audit_cursor,
+            source: self.hardware_source.clone(),
         });
         self.send(job);
     }
@@ -1473,12 +1540,13 @@ impl Runner {
         }
     }
 
-    /// Whether an automatic refresh is due: the Status and Audit screens
+    /// Whether an automatic refresh is due: Status, Audit and hardware screens
     /// follow the node, and a node that does not answer is retried on any
     /// screen, backing off.
     fn auto_due(&self) -> bool {
-        let follows =
-            matches!(self.state.screen, Screen::Status | Screen::Audit) || self.state.disconnected;
+        let follows = matches!(self.state.screen, Screen::Status | Screen::Audit)
+            || (self.state.screen.hardware() && !self.state.show_help)
+            || self.state.disconnected;
         follows && self.last_done.elapsed() >= retry_delay(self.failures)
     }
 
@@ -1615,6 +1683,9 @@ impl Session {
             stdin_tty: io::stdin().is_terminal(),
             stdout_tty: io::stdout().is_terminal(),
         })?;
+        if let Some(dest) = &options.telemetry_ssh {
+            crate::ssh::check_destination(dest)?;
+        }
         let log = open_debug_log(options)?;
         let sink = StderrSink::terminal();
         let (link, initial, source) = self.before_the_screen(options, log.as_ref(), &sink)?;
@@ -1849,6 +1920,7 @@ fn run_interface(
         stop,
         log,
     });
+    runner.hardware_source = Some(Arc::new(hardware::Source::new(options, sink)));
     // The splash runs inside the guard, so the restore, the panic hook and the
     // signal flags cover it (TU56).
     let env_str = |name: &str| std::env::var(name).ok();

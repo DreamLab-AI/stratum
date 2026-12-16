@@ -24,6 +24,18 @@ Use `stratum tui` to check a node without changing it. Start on **Status** to se
 
 [Open the animation at full size](assets/tour/tui.svg). The frames come from the terminal renderer with example data. At release time, the TUI tests used a simulated terminal and SSH connection. The tour slows down the splash so you can read it.
 
+### Federated hardware
+
+Press **9** for **System** to compare CPU, memory, GPUs, temperatures and I/O across hosts. Press **0** for **Activity** to see recent samples and up to two hours of recorded peaks. Each host shows the age of its last reading.
+
+These tabs are in the source build. The published alpha.28 client has eight tabs. To get all ten, install from this repository and use your usual connection command.
+
+```sh
+cargo install --git https://github.com/DreamLab-AI/stratum --locked --force stratum-node-cli
+```
+
+By default the panels read the SSH host. A Linux host without a feed shows its own counters. If another host collects peer readings, add `--telemetry-ssh receiver.example` to your usual `stratum tui` command. [Hardware sources and trust](crates/stratum-node-cli/README.md#hardware-panels)
+
 ### Connect to an existing node
 
 Install the client on your own machine. Use a terminal at least 80 columns by 24 rows. Verify the SSH host key and get the node DID from a trusted record. Replace the example login, DID and path with your own. Keep the operator key on your machine with mode `0600`.

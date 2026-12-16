@@ -2751,6 +2751,10 @@ struct TuiArgs {
     /// The TUI requires interactive input and output and refuses `TERM=dumb`.
     #[arg(long)]
     no_splash: bool,
+
+    /// Read the System and Activity panels from this SSH host instead of the node host.
+    #[arg(long, value_name = "DESTINATION")]
+    telemetry_ssh: Option<String>,
 }
 
 #[cfg(feature = "tui")]
@@ -2762,5 +2766,6 @@ fn run_tui(session: &Session, args: &TuiArgs) -> Result<u8, CliError> {
     options.expect_node = args.expect_node;
     options.debug_log.clone_from(&args.debug_log);
     options.no_splash = args.no_splash;
+    options.telemetry_ssh.clone_from(&args.telemetry_ssh);
     session.tui(&options)
 }

@@ -6,6 +6,8 @@ The host daemon that carries federated hardware telemetry between Stratum nodes,
 
 `systemscape --federation /run/telemetry` shows the hardware of every federated node. The runner mounts the host's telemetry directory at `/run/telemetry` read-only (`STRATUM_WORKSPACE_TELEMETRY_DIR`). This daemon fills that directory with the local host's frame and with the frames of its peers, which it asks for over Stratum federation messages. Reading a frame file is the only signal that someone is watching; with nobody watching on either side the only traffic is one read of the local node's message list a minute.
 
+The [Stratum TUI hardware panels](../../crates/stratum-node-cli/README.md#hardware-panels) also read this directory. Opening System or Activity signals demand in the same way as opening Systemscape.
+
 ## Command
 
 | Flag | Variable | Default | Meaning |
