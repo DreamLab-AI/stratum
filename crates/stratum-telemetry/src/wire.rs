@@ -39,6 +39,8 @@ pub(crate) enum Message {
     Want {
         /// Unix second of the newest slot the requester already holds.
         since: i64,
+        /// Include aggregate activity in the next due frame only.
+        activity: bool,
     },
     /// Recorded slots, each a [`valid_row`].
     History(Vec<Value>),
@@ -62,7 +64,10 @@ pub(crate) fn parse(content: &str) -> Option<Message> {
         WANT => value
             .get("since")
             .and_then(Value::as_i64)
-            .map(|since| Message::Want { since }),
+            .map(|since| Message::Want {
+                since,
+                activity: value.get("activity").and_then(Value::as_bool) == Some(true),
+            }),
         _ => {
             let rows = value.get("rows")?.as_array()?;
             Some(Message::History(
@@ -101,8 +106,16 @@ pub(crate) fn frame(name: &str, line: &str) -> Option<String> {
 }
 
 /// A want message.
-pub(crate) fn want(name: &str, since: i64) -> String {
-    format!("{WANT}{name}:{}", json!({"v": VERSION, "since": since}))
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "encodes the optional activity bit on a want"
+)]
+pub(crate) fn want(name: &str, since: i64, activity: bool) -> String {
+    let mut body = json!({"v": VERSION, "since": since});
+    if activity {
+        body["activity"] = json!(true);
+    }
+    format!("{WANT}{name}:{body}")
 }
 
 /// History messages carrying `rows` in order, each packed as full as the
@@ -163,9 +176,10 @@ mod tests {
         );
         assert_eq!(parse(&sent), Some(Message::Frame(line.into())));
         assert_eq!(
-            parse(&want("peer-a", 1_795_000_000)),
+            parse(&want("peer-a", 1_795_000_000, false)),
             Some(Message::Want {
-                since: 1_795_000_000
+                since: 1_795_000_000,
+                activity: false
             })
         );
         let rows: Vec<Value> = (0..3).map(|i| row(1_795_000_000 + i * 150)).collect();

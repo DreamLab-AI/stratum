@@ -584,6 +584,7 @@ fn tu23_members_peers_and_audit_fields_are_escaped_through_the_refresh_path() {
             screen,
             pinned: node,
             audit_cursor: None,
+            source: None,
         });
         assert!(
             matches!(outcome, Outcome::Fetched(_)),
@@ -636,7 +637,12 @@ fn tu24_the_footer_and_the_help_show_every_binding_of_the_table() {
 /// A state in which each key that does anything changes something visible.
 fn state_for_key_probe(code: KeyCode) -> TuiState {
     let mut state = TuiState::new("x", ColorMode::NoColor);
-    state.screen = if code == KeyCode::Char('8') {
+    state.screen = if matches!(code, KeyCode::Enter | KeyCode::Char('[' | ']' | 'f')) {
+        Screen::System
+    } else if code == KeyCode::Char('y') {
+        state.coding.confirm = true;
+        Screen::Coding
+    } else if code == KeyCode::Char('8') {
         Screen::Status
     } else {
         Screen::Upgrade
@@ -680,6 +686,7 @@ fn tu24_a_key_does_something_exactly_when_the_table_lists_it() {
         let acted = action != Action::None
             || state.screen != screen
             || state.scroll != scroll
+            || state.coding.launch
             || state.show_help;
         assert_eq!(
             acted,
@@ -901,6 +908,7 @@ fn tu11_a_node_swapped_mid_session_gets_no_signed_request() {
         screen,
         pinned: first,
         audit_cursor: None,
+        source: None,
     };
 
     let ok = worker::fetch(&job(Screen::Members));
@@ -1576,6 +1584,7 @@ fn sa_each_signed_request_of_the_audit_screen_is_preceded_by_its_own_did_check()
         screen: Screen::Audit,
         pinned: first,
         audit_cursor: None,
+        source: None,
     };
     let outcome = worker::fetch(&job);
     let signed = node
@@ -1633,6 +1642,7 @@ fn sa2_the_second_tail_request_of_the_audit_screen_is_preceded_by_its_own_did_ch
         screen: Screen::Audit,
         pinned: first,
         audit_cursor: None,
+        source: None,
     };
     let outcome = worker::fetch(&job);
     let signed = node
@@ -1975,6 +1985,7 @@ fn connect_then_first_signed_request(
         screen: Screen::Audit,
         pinned: initial.ready.node_did,
         audit_cursor: None,
+        source: None,
     });
     Ok(())
 }
@@ -2466,4 +2477,136 @@ fn repeated_reconnect_keys_share_the_running_reconnect() {
     runner.tick();
     assert_eq!(runner.in_flight, Some(Queued::Refresh));
     assert_eq!(runner.queued, None);
+}
+
+#[test]
+fn hardware_tabs_wrap_and_fit_the_minimum_terminal() {
+    let mut state = state_with_readyz(Health::SignerUpPodUp, ColorMode::NoColor);
+    for (c, screen) in [('9', Screen::System), ('0', Screen::Activity)] {
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
+            Action::Refresh
+        );
+        assert_eq!(state.screen, screen);
+        let rendered = render_to_string(&state, 80, 24);
+        for s in ["9:System", "0:Activity", "READY", screen.title()] {
+            assert!(rendered.contains(s), "{rendered}");
+        }
+        assert!(!frame_has_colour(&state));
+    }
+    assert_eq!(state.screen.next(), Screen::Coding);
+    for screen in Screen::ALL {
+        assert_eq!(screen.prev().next(), screen);
+    }
+}
+
+#[test]
+fn hardware_ssh_is_noninteractive_bounded_by_the_pin_and_never_uses_the_operator_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node_answering(did(1), 0);
+    let session = session_for(&node, None);
+    let program = dir.path().join("ssh");
+    let marker = dir.path().join("args");
+    fs::write(&program,format!(r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+cat >/dev/null
+printf 'peer\000%s\000%s\000\000' 1200 '{{"v":1,"snapshot":{{"cpu_pct":17,"gpus":[{{"util":50}}]}}}}'
+"#,marker.display())).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let options = TuiOptions {
+        ssh: Some("original".into()),
+        telemetry_ssh: Some("receiver".into()),
+        ssh_program: Some(program),
+        ..TuiOptions::default()
+    };
+    let source = Arc::new(hardware::Source::new(&options, &StderrSink::terminal()));
+    let job = |pinned, screen| FetchJob {
+        session: session.clone(),
+        pinned,
+        screen,
+        audit_cursor: None,
+        source: Some(Arc::clone(&source)),
+    };
+    assert!(matches!(
+        worker::fetch(&job(did(2), Screen::System)),
+        Outcome::Mismatch { .. }
+    ));
+    assert!(!marker.exists());
+    let mut state = TuiState::new("example", ColorMode::NoColor);
+    state.pin(did(1), PinSource::ExpectNode);
+    for screen in [Screen::System, Screen::Activity] {
+        state.screen = screen;
+        assert!(state.apply_outcome(screen, worker::fetch(&job(did(1), screen))));
+        let rendered = render_to_string(&state, 100, 28);
+        for text in ["peer", "17.0%", "GPU", "50.0%", "STALE", "0:Activity"] {
+            assert!(rendered.contains(text), "{rendered}");
+        }
+        assert!(!frame_has_colour(&state));
+    }
+    let args = fs::read_to_string(marker).unwrap();
+    for arg in [
+        "BatchMode=yes",
+        "ForwardAgent=no",
+        "ClearAllForwardings=yes",
+        "receiver",
+    ] {
+        assert!(args.lines().any(|s| s == arg), "{args}");
+    }
+    assert!(!args.contains("original"));
+    assert!(node
+        .requests()
+        .iter()
+        .all(|r| r.authorization.is_none() && r.request_line.contains("/readyz")));
+}
+
+#[test]
+fn hardware_auto_refresh_stops_off_screen() {
+    let node = node_answering(did(1), 0);
+    let (mut runner, _) = runner_for(session_for(&node, None), did(1), None);
+    runner.last_done = Instant::now().checked_sub(Duration::from_secs(15)).unwrap();
+    for screen in [Screen::System, Screen::Activity] {
+        runner.state.screen = screen;
+        assert!(runner.auto_due());
+        runner.state.show_help = true;
+        assert!(!runner.auto_due());
+        runner.state.show_help = false;
+        runner.focused = false;
+        assert!(!runner.auto_due());
+        runner.focused = true;
+        runner.failures = 1;
+        assert!(!runner.auto_due());
+        runner.failures = 0;
+    }
+    runner.state.screen = Screen::Members;
+    assert!(!runner.auto_due());
+}
+
+#[test]
+fn coding_needs_a_separate_confirmation_and_never_defaults_to_the_operator() {
+    let mut state = state_with_readyz(Health::SignerUpPodUp, ColorMode::NoColor);
+    let press =
+        |state: &mut TuiState, code| state.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    press(&mut state, KeyCode::Char('C'));
+    let text = render_to_string(&state, 80, 24);
+    for label in [
+        "C:Coding",
+        "Codex",
+        "Claude Code",
+        "OpenCode",
+        "Antigravity",
+        "--member-key-file",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    press(&mut state, KeyCode::Enter);
+    assert!(state.coding.confirm && !state.coding.launch);
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.coding.confirm && !state.coding.launch);
+    press(&mut state, KeyCode::Up);
+    press(&mut state, KeyCode::Enter);
+    assert!(!state.coding.confirm && !state.coding.launch);
+    press(&mut state, KeyCode::Down);
+    press(&mut state, KeyCode::Enter);
+    press(&mut state, KeyCode::Char('y'));
+    assert!(state.coding.launch);
 }

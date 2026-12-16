@@ -254,7 +254,7 @@ fn run_local(script: &str) -> Result<(i32, Vec<u8>), CliError> {
         Path::new("sh"),
         &["-c".to_owned(), script.to_owned()],
         b"",
-        MAX_NODE_CHECK_BYTES,
+        (MAX_NODE_CHECK_BYTES, COMMAND_LIMIT),
         "sh",
         CliError::TimedOut("the host check did not finish within the time allowed".to_owned()),
         &StderrSink::terminal(),
@@ -323,56 +323,7 @@ impl SshRemote {
     /// # Errors
     /// [`CliError::Local`] if `script` holds a single quote or a backslash.
     pub(crate) fn arguments(&self, script: &str) -> Result<Vec<String>, CliError> {
-        // The login's own shell may not be POSIX (fish, csh): the one word the
-        // remote shell sees is `sh -c '<script>'`, and a script holds no single
-        // quote and no backslash, so every shell reads it the same way. This is
-        // checked in every build, not asserted.
-        if script.contains(['\'', '\\']) {
-            return Err(CliError::Local(
-                "internal error: a remote script held a quote or a backslash; nothing was run"
-                    .to_owned(),
-            ));
-        }
-        // The user's own ssh configuration may forward an agent or X11, or
-        // forward ports, for this host: a host that is not trusted gets none of
-        // that from these short commands.
-        let mut args: Vec<String> = [
-            "-T",
-            "-o",
-            "ConnectTimeout=15",
-            "-o",
-            "ServerAliveInterval=5",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "ForwardAgent=no",
-            "-o",
-            "ForwardX11=no",
-            "-o",
-            "ClearAllForwardings=yes",
-            // A user's `ControlMaster auto` with `ControlPersist` would leave a
-            // connection to the host running after this command has ended.
-            "-o",
-            "ControlPath=none",
-            "-o",
-            "ControlMaster=no",
-            "--",
-        ]
-        .map(str::to_owned)
-        .into();
-        // Before `--`, so it is an option and never the destination. With
-        // `Never`, ssh fails instead of asking for a password, a passphrase or
-        // a host-key decision, which nobody could answer over the screen.
-        if self.prompting == Prompting::Never {
-            let dashes = args.len() - 1;
-            args.splice(
-                dashes..dashes,
-                ["-o".to_owned(), "BatchMode=yes".to_owned()],
-            );
-        }
-        args.push(self.destination.clone());
-        args.push(format!("sh -c '{script}'"));
-        Ok(args)
+        command_arguments(&self.destination, self.prompting, script)
     }
 
     /// Runs `script` remotely with `stdin`, reading at most `max_out + 1`
@@ -382,7 +333,7 @@ impl SshRemote {
             &self.program,
             &self.arguments(script)?,
             stdin,
-            max_out,
+            (max_out, COMMAND_LIMIT),
             "ssh",
             CliError::TimedOut(format!(
                 "ssh did not finish within {} seconds; check that `ssh {}` works from this \
@@ -567,6 +518,63 @@ pub(crate) fn private_directory_ok(path: &Path) -> bool {
 /// Single-quotes `text` for a POSIX shell.
 pub(crate) fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn command_arguments(
+    destination: &str,
+    prompting: Prompting,
+    script: &str,
+) -> Result<Vec<String>, CliError> {
+    // The login's own shell may not be POSIX (fish, csh): the one word the
+    // remote shell sees is `sh -c '<script>'`, and a script holds no single
+    // quote and no backslash, so every shell reads it the same way. This is
+    // checked in every build, not asserted.
+    if script.contains(['\'', '\\']) {
+        return Err(CliError::Local(
+            "internal error: a remote script held a quote or a backslash; nothing was run"
+                .to_owned(),
+        ));
+    }
+    // The user's own ssh configuration may forward an agent or X11, or
+    // forward ports, for this host: a host that is not trusted gets none of
+    // that from these short commands.
+    let mut args: Vec<String> = [
+        "-T",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        // A user's `ControlMaster auto` with `ControlPersist` would leave a
+        // connection to the host running after this command has ended.
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ControlMaster=no",
+        "--",
+    ]
+    .map(str::to_owned)
+    .into();
+    // Before `--`, so it is an option and never the destination. With
+    // `Never`, ssh fails instead of asking for a password, a passphrase or
+    // a host-key decision, which nobody could answer over the screen.
+    if prompting == Prompting::Never {
+        let dashes = args.len() - 1;
+        args.splice(
+            dashes..dashes,
+            ["-o".to_owned(), "BatchMode=yes".to_owned()],
+        );
+    }
+    args.push(destination.to_owned());
+    args.push(format!("sh -c '{script}'"));
+    Ok(args)
 }
 
 /// An ssh destination: a host, `user@host`, or a name from the operator's
@@ -846,7 +854,7 @@ fn run_bounded(
     program: &Path,
     args: &[String],
     stdin: &[u8],
-    max_out: usize,
+    (max_out, timeout): (usize, Duration),
     what: &str,
     timed_out: CliError,
     sink: &StderrSink,
@@ -901,7 +909,7 @@ fn run_bounded(
         if let Some(status) = child.try_wait().ok().flatten() {
             break if over { None } else { status.code() };
         }
-        if started.elapsed() >= COMMAND_LIMIT {
+        if started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
             let _ = writer.join();
@@ -1335,4 +1343,46 @@ fn private_run_directory() -> Result<PathBuf, CliError> {
         ));
     }
     Ok(dir)
+}
+
+/// Run the fixed telemetry reader, with the same transport restrictions and
+/// output bounds as the host checks. Never ask for input over the TUI.
+#[cfg(feature = "tui")]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "matches the activity flag on the wire"
+)]
+pub(crate) fn hardware_read(
+    remote: Option<(&Path, &str)>,
+    activity: bool,
+    sink: &StderrSink,
+) -> Result<Vec<u8>, CliError> {
+    const LIMIT: usize = 1024 * 1024;
+    let (program, args) = match remote {
+        Some((program, dest)) => {
+            check_destination(dest)?;
+            (
+                program,
+                command_arguments(dest, Prompting::Never, "exec sh -s")?,
+            )
+        }
+        None => (Path::new("/bin/sh"), vec!["-s".to_owned()]),
+    };
+    let (code, bytes) = run_bounded(
+        program,
+        &args,
+        if activity {
+            concat!("activity=1\n", include_str!("tui/hardware.sh")).as_bytes()
+        } else {
+            concat!("activity=0\n", include_str!("tui/hardware.sh")).as_bytes()
+        },
+        (LIMIT, Duration::from_secs(7)),
+        "telemetry reader",
+        CliError::TimedOut("telemetry reader timed out".into()),
+        sink,
+    )?;
+    if code != 0 || bytes.len() > LIMIT {
+        return Err(CliError::Local("cannot read host telemetry".into()));
+    }
+    Ok(bytes)
 }

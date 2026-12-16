@@ -24,6 +24,24 @@ Use `stratum tui` to check a node without changing it. Start on **Status** to se
 
 [Open the animation at full size](assets/tour/tui.svg). The frames come from the terminal renderer with example data. At release time, the TUI tests used a simulated terminal and SSH connection. The tour slows down the splash so you can read it.
 
+### Federated System, Activity and Coding
+
+| Key | View | What you can do |
+|---|---|---|
+| `9` | **System** | Follow 3D ridges of CPU, memory, GPU load and I/O. Open the detail view for temperatures, power and per-card VRAM. |
+| `0` | **Activity** | Compare load and, on peers that share them, counts of active, stuck and errored sessions, tool calls and failures. |
+| `C` | **Coding** | Start Codex, Claude Code, OpenCode or Antigravity locally, or attach to your private member workspace. |
+
+Use `[` and `]` to change hosts, and `f` or Enter to switch between 3D and detail. Activity detail includes recent hardware samples and up to two hours of recorded history. [Coding and member keys](crates/stratum-node-cli/README.md#coding)
+
+These tabs are in the source build. The published alpha.28 client has eight tabs. To get all eleven, install from this repository and use your usual connection command.
+
+```sh
+cargo install --git https://github.com/DreamLab-AI/stratum --locked --force stratum-node-cli
+```
+
+By default the panels read the SSH host. A Linux host without a feed shows its own counters. If another host collects peer readings, add `--telemetry-ssh receiver.example` to your usual `stratum tui` command. [Hardware sources and trust](crates/stratum-node-cli/README.md#hardware-panels)
+
 ### Connect to an existing node
 
 Install the client on your own machine. Use a terminal at least 80 columns by 24 rows. Verify the SSH host key and get the node DID from a trusted record. Replace the example login, DID and path with your own. Keep the operator key on your machine with mode `0600`.

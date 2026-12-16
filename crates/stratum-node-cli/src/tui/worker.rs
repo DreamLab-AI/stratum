@@ -44,6 +44,7 @@ pub(super) struct FetchJob {
     pub(super) screen: Screen,
     pub(super) pinned: DidNostr,
     pub(super) audit_cursor: Option<u64>,
+    pub(super) source: Option<std::sync::Arc<super::hardware::Source>>,
 }
 
 /// What it takes to open the `ssh` forward again.
@@ -86,6 +87,7 @@ pub(super) enum Fetched {
     Ready { ready: Box<Readyz>, raw: Value },
     Lines(Vec<String>),
     Audit(AuditPage),
+    Hardware(super::hardware::Batch),
 }
 
 /// How a job ended.
@@ -161,7 +163,16 @@ pub(super) fn fetch(job: &FetchJob) -> Outcome {
         Ok(view) => view,
         Err(outcome) => return outcome,
     };
-    if matches!(job.screen, Screen::Status | Screen::Upgrade) {
+    if job.screen.hardware() {
+        let Some(source) = &job.source else {
+            return Outcome::Failed(CliError::Local("missing telemetry source".into()));
+        };
+        return Outcome::Fetched(Fetched::Hardware(source.read(job.screen)));
+    }
+    if matches!(
+        job.screen,
+        Screen::Status | Screen::Upgrade | Screen::Coding
+    ) {
         return Outcome::Fetched(Fetched::Ready {
             ready: Box::new(view.ready),
             raw: view.raw,
@@ -196,7 +207,12 @@ fn fetch_lines(session: &Session, screen: Screen) -> Result<Vec<String>, CliErro
         Screen::Backups => backup_list_lines(&session.backup_list_view()?.value),
         Screen::Federation => peer_list_lines(&session.peer_list_view()?.value),
         Screen::Workspace => workspace_slot_lines(&session.workspace_slots_view()?.value),
-        Screen::Audit | Screen::Status | Screen::Upgrade => {
+        Screen::Audit
+        | Screen::Status
+        | Screen::Upgrade
+        | Screen::System
+        | Screen::Activity
+        | Screen::Coding => {
             return Err(CliError::Local(
                 "this screen has no signed list to read".to_owned(),
             ))

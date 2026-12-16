@@ -1,13 +1,13 @@
-//! Read-only operator terminal UI (`stratum tui`, guided deployment slice G4).
+//! Operator terminal UI (`stratum tui`, guided deployment slice G4).
 //!
 //! Built behind the default-on `tui` Cargo feature (TU1), which compiles
 //! `ratatui` and `crossterm` into the crate: a library consumer that does not
 //! want them depends on the crate with `default-features = false`.
 //!
-//! Every screen calls the shared read-only view functions in [`crate::views`]
+//! The administration screens call the shared read-only view functions in [`crate::views`]
 //! (TU6) from a worker thread ([`worker`]), so the input loop never waits on the
 //! network, and passes every node-supplied string through [`safe_text`] (TU23)
-//! before it reaches a `ratatui` `Span`. No key writes to the node.
+//! before it reaches a `ratatui` `Span`. Coding hands the terminal to a separate process after confirmation.
 //!
 //! The interface opens with a start-up splash ([`splash`], TU50 to TU57) that
 //! runs inside the terminal guard and gives way to any key, to an error and to
@@ -23,6 +23,8 @@
 //! detected for that one request, and a signed read that reached it could be
 //! replayed within its validity window (reads skip the replay table).
 
+mod coding;
+mod hardware;
 mod host_check;
 mod known_nodes;
 mod palette;
@@ -76,7 +78,7 @@ pub(crate) const MIN_WIDTH: u16 = 80;
 /// Minimum terminal height (TU4).
 pub(crate) const MIN_HEIGHT: u16 = 24;
 
-/// How often the Status and Audit views refresh automatically.
+/// How often the live views refresh automatically.
 const STATUS_REFRESH: Duration = Duration::from_secs(5);
 
 /// The longest wait between automatic retries of a node that does not answer.
@@ -115,6 +117,12 @@ pub struct TuiOptions {
     pub ssh_program: Option<std::path::PathBuf>,
     /// Skip the start-up splash (`--no-splash`, TU50).
     pub no_splash: bool,
+    /// Optional SSH destination of a separate Systemscape telemetry receiver.
+    pub telemetry_ssh: Option<String>,
+    /// Member HTTPS origin for an explicit workspace attach from Coding.
+    pub member_origin: Option<crate::CanonicalOrigin>,
+    /// Member key path for that attach. Never defaults to the operator key.
+    pub member_key_file: Option<std::path::PathBuf>,
 }
 
 impl Default for TuiOptions {
@@ -127,11 +135,14 @@ impl Default for TuiOptions {
             debug_log: None,
             ssh_program: None,
             no_splash: false,
+            telemetry_ssh: None,
+            member_origin: None,
+            member_key_file: None,
         }
     }
 }
 
-/// The eight read-only screens of G4 (TU20, TU21, TU22).
+/// Operator screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Screen {
     Status,
@@ -142,10 +153,13 @@ pub(crate) enum Screen {
     Workspace,
     Audit,
     Upgrade,
+    System,
+    Activity,
+    Coding,
 }
 
 impl Screen {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Status,
         Self::Members,
         Self::Invitations,
@@ -154,7 +168,14 @@ impl Screen {
         Self::Workspace,
         Self::Audit,
         Self::Upgrade,
+        Self::System,
+        Self::Activity,
+        Self::Coding,
     ];
+
+    const fn hardware(self) -> bool {
+        matches!(self, Self::System | Self::Activity)
+    }
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -166,6 +187,9 @@ impl Screen {
             Self::Workspace => "6:Workspace",
             Self::Audit => "7:Audit",
             Self::Upgrade => "8:Upgrade",
+            Self::System => "9:System",
+            Self::Activity => "0:Activity",
+            Self::Coding => "C:Coding",
         }
     }
 
@@ -179,6 +203,9 @@ impl Screen {
             Self::Workspace => "Workspace Slots",
             Self::Audit => "Audit Checkpoint",
             Self::Upgrade => "Upgrade State",
+            Self::System => "System · federated hardware",
+            Self::Activity => "Activity · federation",
+            Self::Coding => "Coding · choose where to work",
         }
     }
 
@@ -191,13 +218,19 @@ impl Screen {
             Self::Federation => Self::Workspace,
             Self::Workspace => Self::Audit,
             Self::Audit => Self::Upgrade,
-            Self::Upgrade => Self::Status,
+            Self::Upgrade => Self::System,
+            Self::System => Self::Activity,
+            Self::Activity => Self::Coding,
+            Self::Coding => Self::Status,
         }
     }
 
     pub(crate) const fn prev(self) -> Self {
         match self {
-            Self::Status => Self::Upgrade,
+            Self::Status => Self::Coding,
+            Self::Coding => Self::Activity,
+            Self::Activity => Self::System,
+            Self::System => Self::Upgrade,
             Self::Members => Self::Status,
             Self::Invitations => Self::Members,
             Self::Backups => Self::Invitations,
@@ -534,6 +567,8 @@ pub(crate) struct TuiState {
     pub(crate) audit_lines: Vec<String>,
     pub(crate) audit_cursor: Option<u64>,
     pub(crate) audit_records: Vec<String>,
+    hardware: hardware::Panels,
+    coding: coding::Menu,
 }
 
 impl TuiState {
@@ -568,6 +603,8 @@ impl TuiState {
             audit_lines: vec!["press r to load audit checkpoint".to_owned()],
             audit_cursor: None,
             audit_records: Vec::new(),
+            hardware: hardware::Panels::default(),
+            coding: coding::Menu::default(),
         }
     }
 
@@ -635,7 +672,7 @@ impl TuiState {
     fn apply_outcome(&mut self, screen: Screen, outcome: Outcome) -> bool {
         match outcome {
             Outcome::Fetched(fetched) => match self.apply_fetched(screen, fetched) {
-                Ok(()) => true,
+                Ok(()) => !screen.hardware() || !self.hardware.failed(),
                 Err(err) => {
                     self.fail(&err);
                     false
@@ -689,6 +726,12 @@ impl TuiState {
             Fetched::Ready { ready, raw } => self.apply_readyz(&ready, &raw)?,
             Fetched::Lines(lines) => *self.lines_mut(screen) = lines,
             Fetched::Audit(page) => self.apply_audit(page),
+            Fetched::Hardware(batch) => {
+                self.hardware.update(batch);
+                if self.screen.hardware() && self.scroll >= self.active_lines().len() {
+                    self.scroll = 0;
+                }
+            }
         }
         // The worker checked the DID before this answer: a node that is the
         // pinned one again is no longer a mismatch, on whichever screen.
@@ -703,7 +746,11 @@ impl TuiState {
     /// The stored lines of `screen`.
     fn lines_mut(&mut self, screen: Screen) -> &mut Vec<String> {
         match screen {
-            Screen::Status | Screen::Upgrade => &mut self.status_lines,
+            Screen::Status
+            | Screen::Upgrade
+            | Screen::System
+            | Screen::Activity
+            | Screen::Coding => &mut self.status_lines,
             Screen::Members => &mut self.members_lines,
             Screen::Invitations => &mut self.invitations_lines,
             Screen::Backups => &mut self.backups_lines,
@@ -768,7 +815,14 @@ impl TuiState {
             Screen::Federation => self.federation_lines.clone(),
             Screen::Workspace => self.workspace_lines.clone(),
             Screen::Audit => self.audit_lines.clone(),
+            Screen::Coding => self.coding.lines(),
             Screen::Upgrade => upgrade_lines(self.node_version.as_deref()),
+            Screen::System | Screen::Activity => self
+                .hardware
+                .lines(self.screen, ColorDepth::None)
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect(),
         }
     }
 
@@ -785,7 +839,34 @@ impl TuiState {
             }
             return Action::None;
         }
+        if self.screen == Screen::Coding && self.coding.confirm {
+            self.coding.launch = key.code == KeyCode::Char('y');
+            self.coding.confirm = false;
+            return Action::None;
+        }
         match key.code {
+            KeyCode::Char('C') => self.switch(Screen::Coding),
+            KeyCode::Enter if self.screen == Screen::Coding => {
+                self.coding.enter();
+                Action::None
+            }
+            KeyCode::Down | KeyCode::Up | KeyCode::Char('j' | 'k')
+                if self.screen == Screen::Coding =>
+            {
+                self.coding
+                    .select(matches!(key.code, KeyCode::Down | KeyCode::Char('j')));
+                Action::None
+            }
+            KeyCode::Enter | KeyCode::Char('f') if self.screen.hardware() => {
+                self.hardware.flat = !self.hardware.flat;
+                self.scroll = 0;
+                Action::None
+            }
+            KeyCode::Char('[' | ']') if self.screen.hardware() => {
+                self.hardware.cycle(key.code == KeyCode::Char(']'));
+                self.scroll = 0;
+                Action::None
+            }
             KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
             KeyCode::Char('?') => {
                 self.show_help = true;
@@ -801,6 +882,8 @@ impl TuiState {
             KeyCode::Char('6') => self.switch(Screen::Workspace),
             KeyCode::Char('7') => self.switch(Screen::Audit),
             KeyCode::Char('8') => self.switch(Screen::Upgrade),
+            KeyCode::Char('9') => self.switch(Screen::System),
+            KeyCode::Char('0') => self.switch(Screen::Activity),
             KeyCode::Tab => self.switch(self.screen.next()),
             KeyCode::BackTab => self.switch(self.screen.prev()),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -829,7 +912,7 @@ impl TuiState {
     }
 }
 
-/// What a key asks the loop to do. None of them writes to the node.
+/// Navigation and read actions. Coding confirms a separate hand-off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     None,
@@ -852,10 +935,10 @@ pub(crate) struct Binding {
 /// Every key the interface acts on. Ctrl-C quits as well.
 pub(crate) const BINDINGS: &[Binding] = &[
     Binding {
-        footer: "1-8:screen",
-        help_keys: "1..8",
+        footer: "1-9/0:tabs C:code",
+        help_keys: "1..9, 0, C",
         help_text: "Switch screen (Status, Members, Invites, Backups, Federation, Workspace, \
-                    Audit, Upgrade)",
+                    Audit, Upgrade, System, Activity, Coding)",
         #[cfg(test)]
         keys: &[
             KeyCode::Char('1'),
@@ -866,10 +949,26 @@ pub(crate) const BINDINGS: &[Binding] = &[
             KeyCode::Char('6'),
             KeyCode::Char('7'),
             KeyCode::Char('8'),
+            KeyCode::Char('9'),
+            KeyCode::Char('0'),
+            KeyCode::Char('C'),
         ],
     },
     Binding {
-        footer: "Tab/Shift-Tab:next/prev",
+        footer: "f/Enter:3D [ ]:host",
+        help_keys: "f/Enter, [ ]",
+        help_text: "3D/detail, previous/next host. Coding: Enter then y to launch",
+        #[cfg(test)]
+        keys: &[
+            KeyCode::Char('f'),
+            KeyCode::Enter,
+            KeyCode::Char('['),
+            KeyCode::Char(']'),
+            KeyCode::Char('y'),
+        ],
+    },
+    Binding {
+        footer: "Tab:next",
         help_keys: "Tab/Shift-Tab",
         help_text: "Next / previous screen",
         #[cfg(test)]
@@ -963,7 +1062,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
     }
     help_lines.extend([
         Line::raw(""),
-        Line::raw("Nothing here changes the node: every key only reads or navigates."),
+        Line::raw("Coding launches a program only after confirmation."),
         Line::raw("DID pin note: /readyz DID is a label check; SSH host key is the trust anchor."),
     ]);
     frame.render_widget(Clear, popup);
@@ -976,8 +1075,21 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let mut tab_spans: Vec<Span<'_>> = Vec::new();
-    for screen in Screen::ALL {
+    const SHORT: [&str; 11] = [
+        "1:Status",
+        "2:Members",
+        "3:Inv",
+        "4:Bak",
+        "5:Fed",
+        "6:W",
+        "7:A",
+        "8:U",
+        "9:System",
+        "0:Activity",
+        "C:Coding",
+    ];
+    let mut tab_spans = Vec::new();
+    for (i, screen) in Screen::ALL.into_iter().enumerate() {
         let style = if screen == state.screen {
             match state.color_mode {
                 ColorMode::NoColor => {
@@ -994,7 +1106,14 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 ColorMode::Color => state.depth.fg(palette::MUTED),
             }
         };
-        tab_spans.push(Span::styled(screen.label(), style));
+        tab_spans.push(Span::styled(
+            if area.width < 118 {
+                SHORT[i]
+            } else {
+                screen.label()
+            },
+            style,
+        ));
         tab_spans.push(Span::raw(" "));
     }
     let conn_word = if state.host == HostState::Refused {
@@ -1007,8 +1126,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             style_accent(state.color_mode, Color::Green),
         )
     };
-    tab_spans.push(Span::raw("| "));
-    tab_spans.push(conn_word);
+
     // The name, one stratum colour a letter, then the target.
     let name = "STRATUM";
     let mut title: Vec<Span<'_>> = name
@@ -1023,7 +1141,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             Span::styled(ch.to_string(), style)
         })
         .collect();
-    title.push(Span::raw(format!(" TUI [{}]", state.target_label)));
+    title.push(Span::raw(" TUI  "));
+    title.push(conn_word);
+    title.push(Span::raw(format!("  [{}]", state.target_label)));
     let rule = match state.color_mode {
         ColorMode::NoColor => Style::default(),
         ColorMode::Color => state.depth.fg(palette::RULE),
@@ -1038,6 +1158,15 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 }
 
 fn draw_body(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    if state.screen.hardware()
+        && state.last_error.is_none()
+        && !state.show_help
+        && state
+            .hardware
+            .draw_3d(frame, area, state.screen, state.depth)
+    {
+        return;
+    }
     let mut body_lines: Vec<Line<'_>> = Vec::new();
     if let Some(err) = &state.last_error {
         body_lines.push(Line::from(Span::styled(
@@ -1046,8 +1175,12 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         )));
         body_lines.push(Line::raw(""));
     }
-    for line in state.active_lines() {
-        body_lines.push(Line::raw(safe_text(&line, MAX_LINE_CHARS)));
+    if state.screen.hardware() {
+        body_lines.extend(state.hardware.lines(state.screen, state.depth));
+    } else {
+        for line in state.active_lines() {
+            body_lines.push(Line::raw(safe_text(&line, MAX_LINE_CHARS)));
+        }
     }
     let scroll_u16 = u16::try_from(state.scroll).unwrap_or(u16::MAX);
     let body = Paragraph::new(body_lines)
@@ -1135,7 +1268,12 @@ type PanicHook = dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static;
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    let _ = execute!(
+        io::stdout(),
+        event::DisableFocusChange,
+        LeaveAlternateScreen,
+        Show
+    );
 }
 
 impl TerminalGuard {
@@ -1148,7 +1286,7 @@ impl TerminalGuard {
         }));
         let guard = Self { previous_hook };
         enable_raw_mode().map_err(|e| CliError::Local(format!("cannot enable raw mode: {e}")))?;
-        execute!(io::stdout(), EnterAlternateScreen)
+        execute!(io::stdout(), EnterAlternateScreen, event::EnableFocusChange)
             .map_err(|e| CliError::Local(format!("cannot enter alternate screen: {e}")))?;
         Ok(guard)
     }
@@ -1191,7 +1329,7 @@ fn default_action_hooks() -> Result<Arc<AtomicBool>, CliError> {
 
 /// Records which of SIGTERM, SIGHUP or SIGQUIT arrived (S3), so that the
 /// terminal can be restored before the process ends. Raw mode switches off the
-/// keys that raise signals, so only `kill` and a closed terminal arrive here.
+/// keys that raise signals. Coding gives the child its own foreground group.
 ///
 /// When this is dropped the recording hooks are removed and the signals act as
 /// their default action again: one hook per signal, registered the first time
@@ -1268,6 +1406,8 @@ struct Runner {
     tunnel: Option<Tunnel>,
     pinned: DidNostr,
     reconnect: Option<ReconnectSpec>,
+    focused: bool,
+    hardware_source: Option<Arc<hardware::Source>>,
     jobs: Sender<Job>,
     msgs: Receiver<Msg>,
     ssh_lines: Receiver<String>,
@@ -1294,6 +1434,8 @@ impl Runner {
             tunnel: parts.tunnel,
             pinned: parts.pinned,
             reconnect: parts.reconnect,
+            focused: true,
+            hardware_source: None,
             jobs,
             msgs,
             ssh_lines: parts.ssh_lines,
@@ -1320,11 +1462,16 @@ impl Runner {
             self.queue(Queued::Refresh);
             return;
         }
+        if self.state.screen.hardware() && (!self.focused || self.state.show_help) {
+            self.drop_queued_refresh();
+            return;
+        }
         let job = Job::Fetch(FetchJob {
             session: self.session.clone(),
             screen: self.state.screen,
             pinned: self.pinned,
             audit_cursor: self.state.audit_cursor,
+            source: self.hardware_source.clone(),
         });
         self.send(job);
     }
@@ -1473,13 +1620,22 @@ impl Runner {
         }
     }
 
-    /// Whether an automatic refresh is due: the Status and Audit screens
+    /// Whether an automatic refresh is due: Status, Audit and hardware screens
     /// follow the node, and a node that does not answer is retried on any
     /// screen, backing off.
     fn auto_due(&self) -> bool {
-        let follows =
-            matches!(self.state.screen, Screen::Status | Screen::Audit) || self.state.disconnected;
-        follows && self.last_done.elapsed() >= retry_delay(self.failures)
+        if self.state.screen.hardware() && (!self.focused || self.state.show_help) {
+            return false;
+        }
+        let follows = matches!(self.state.screen, Screen::Status | Screen::Audit)
+            || self.state.screen.hardware()
+            || self.state.disconnected;
+        let interval = if self.state.screen.hardware() && !self.state.disconnected {
+            Duration::from_secs(15_u64 << self.failures.min(2))
+        } else {
+            retry_delay(self.failures)
+        };
+        follows && self.last_done.elapsed() >= interval
     }
 
     fn tick(&mut self) {
@@ -1512,13 +1668,20 @@ fn run_loop<B: Backend>(
     next_event: &mut dyn FnMut(Duration) -> io::Result<Option<Event>>,
 ) -> Result<bool, CliError> {
     loop {
-        terminal
-            .draw(|frame| draw(frame, &runner.state))
-            .map_err(|e| CliError::Local(format!("draw error: {e}")))?;
+        if runner.focused || !runner.state.screen.hardware() {
+            terminal
+                .draw(|frame| draw(frame, &runner.state))
+                .map_err(|e| CliError::Local(format!("draw error: {e}")))?;
+        }
         if runner.stop.load(Ordering::Relaxed) != 0 {
             return Ok(false);
         }
         let event = next_event(TICK).map_err(|e| CliError::Local(format!("event error: {e}")))?;
+        match event {
+            Some(Event::FocusLost) => runner.focused = false,
+            Some(Event::FocusGained | Event::Key(_)) => runner.focused = true,
+            _ => {}
+        }
         if let Some(Event::Key(key)) = event {
             match runner.state.handle_key(key) {
                 Action::Quit => return Ok(true),
@@ -1526,6 +1689,9 @@ fn run_loop<B: Backend>(
                 Action::Reconnect => runner.reconnect(),
                 Action::None => {}
             }
+        }
+        if runner.state.coding.launch {
+            return Ok(true);
         }
         runner.pump();
         runner.tick();
@@ -1595,7 +1761,7 @@ fn establish_pin(
 }
 
 impl Session {
-    /// `stratum tui`: read-only operator terminal UI (TU1-TU24).
+    /// `stratum tui`: operator terminal UI (TU1-TU24, TU50-TU59).
     ///
     /// # Errors
     ///
@@ -1615,6 +1781,26 @@ impl Session {
             stdin_tty: io::stdin().is_terminal(),
             stdout_tty: io::stdout().is_terminal(),
         })?;
+        if options
+            .member_origin
+            .as_ref()
+            .is_some_and(|origin| origin.scheme() != crate::Scheme::Https)
+        {
+            return Err(CliError::Local(
+                "Coding requires an HTTPS member origin".into(),
+            ));
+        }
+        if let (Ok(operator), Some(member)) = (self.key_path(), options.member_key_file.as_deref())
+        {
+            if coding::same_key(operator, member)? {
+                return Err(CliError::Local(
+                    "Coding needs a member key separate from the operator key".into(),
+                ));
+            }
+        }
+        if let Some(dest) = &options.telemetry_ssh {
+            crate::ssh::check_destination(dest)?;
+        }
         let log = open_debug_log(options)?;
         let sink = StderrSink::terminal();
         let (link, initial, source) = self.before_the_screen(options, log.as_ref(), &sink)?;
@@ -1836,7 +2022,7 @@ fn run_interface(
     sink.route_to(ssh_tx);
     let signals = Signals::install()?;
     let stop = signals.which();
-    let guard = TerminalGuard::enter()?;
+    let mut guard = Some(TerminalGuard::enter()?);
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .map_err(|e| CliError::Local(format!("cannot create terminal: {e}")))?;
     let mut runner = Runner::new(RunnerParts {
@@ -1849,6 +2035,8 @@ fn run_interface(
         stop,
         log,
     });
+    runner.state.coding.configure(options);
+    runner.hardware_source = Some(Arc::new(hardware::Source::new(options, sink)));
     // The splash runs inside the guard, so the restore, the panic hook and the
     // signal flags cover it (TU56).
     let env_str = |name: &str| std::env::var(name).ok();
@@ -1874,8 +2062,19 @@ fn run_interface(
         Some(depth) => splash::play(&mut terminal, &mut runner, &mut terminal_event, depth),
         None => Ok(splash::End::Skipped),
     };
-    let result = after_splash(played, || {
-        run_loop(&mut terminal, &mut runner, &mut terminal_event)
+    let result = after_splash(played, || loop {
+        let quit = run_loop(&mut terminal, &mut runner, &mut terminal_event)?;
+        if !runner.state.coding.launch || !quit {
+            return Ok(quit);
+        }
+        drop(guard.take());
+        runner.state.coding.run(&runner.stop);
+        guard = Some(TerminalGuard::enter()?);
+        // A new alternate screen needs a fresh back buffer. Terminal::clear
+        // also asks for a cursor-position reply which some PTYs never send.
+        terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
+            .map_err(|e| CliError::Local(format!("restore screen: {e}")))?;
+        runner.focused = true;
     });
     let signal = runner.stop.load(Ordering::SeqCst);
     drop(terminal);

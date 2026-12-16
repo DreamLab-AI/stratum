@@ -157,7 +157,7 @@ enum Command {
     /// needs root. The key never leaves this machine and the bootstrap token
     /// never reaches it.
     Connect(ConnectArgs),
-    /// Open the read-only operator terminal UI (requires the `tui` feature).
+    /// Open the operator terminal UI (requires the `tui` feature).
     #[cfg(feature = "tui")]
     Tui(TuiArgs),
     /// Sign a claim body offline and print the Authorization header value.
@@ -2751,6 +2751,16 @@ struct TuiArgs {
     /// The TUI requires interactive input and output and refuses `TERM=dumb`.
     #[arg(long)]
     no_splash: bool,
+
+    /// Read the System and Activity panels from this SSH host instead of the node host.
+    #[arg(long, value_name = "DESTINATION")]
+    telemetry_ssh: Option<String>,
+    /// HTTPS member gate to open from the Coding tab.
+    #[arg(long, requires = "member_key_file")]
+    member_origin: Option<CanonicalOrigin>,
+    /// Member key for Coding workspace attach, separate from the operator key.
+    #[arg(long, requires = "member_origin", value_name = "FILE")]
+    member_key_file: Option<PathBuf>,
 }
 
 #[cfg(feature = "tui")]
@@ -2762,5 +2772,8 @@ fn run_tui(session: &Session, args: &TuiArgs) -> Result<u8, CliError> {
     options.expect_node = args.expect_node;
     options.debug_log.clone_from(&args.debug_log);
     options.no_splash = args.no_splash;
+    options.telemetry_ssh.clone_from(&args.telemetry_ssh);
+    options.member_origin.clone_from(&args.member_origin);
+    options.member_key_file.clone_from(&args.member_key_file);
     session.tui(&options)
 }
