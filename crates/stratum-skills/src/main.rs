@@ -16,6 +16,7 @@
 //!   tools a profile grants.
 
 mod audit;
+mod bindings;
 mod blocks;
 mod build;
 mod bundle;
@@ -54,6 +55,54 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Debug, clap::Args)]
+struct BuildArgs {
+    /// Directory holding one subdirectory per skill.
+    #[arg(long)]
+    source: PathBuf,
+    /// Reviewed replacements with their own catalogue.toml and complete skill directories.
+    #[arg(long)]
+    overlay: Option<PathBuf>,
+    /// Member-private directory containing the reviewed application catalogue, profile and skills.
+    #[arg(long, requires = "base_profile")]
+    bindings: Option<PathBuf>,
+    /// Existing profile to combine with the bound applications in OUT/profile.toml.
+    #[arg(long, requires = "bindings")]
+    base_profile: Option<PathBuf>,
+    /// The reviewed catalogue (TOML).
+    #[arg(long)]
+    catalogue: PathBuf,
+    /// The store directory to write (created if absent).
+    #[arg(long)]
+    out: PathBuf,
+    /// Fail at the first skill that cannot be carried, instead of
+    /// leaving it out and reporting it.
+    #[arg(long)]
+    strict: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct Sockets {
+    /// The sidecar relay socket directory.
+    #[arg(long, default_value = "/run/sidecars")]
+    sidecars: PathBuf,
+    /// Private pod sockets. Defaults to /run/member-apps for bound stores, otherwise --sidecars.
+    #[arg(long)]
+    member_apps: Option<PathBuf>,
+}
+
+impl Sockets {
+    fn apps(&self, store: &Path) -> &Path {
+        self.member_apps.as_deref().unwrap_or_else(|| {
+            if store.join("profile.toml").is_file() {
+                Path::new("/run/member-apps")
+            } else {
+                &self.sidecars
+            }
+        })
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Cmd {
     /// Record what each skill under ROOT appears to need, as JSON.
@@ -75,32 +124,14 @@ enum Cmd {
         names_only: bool,
     },
     /// Make the content-addressed skill store from SOURCE and the catalogue.
-    Build {
-        /// Directory holding one subdirectory per skill.
-        #[arg(long)]
-        source: PathBuf,
-        /// Reviewed replacements with their own catalogue.toml and complete skill directories.
-        #[arg(long)]
-        overlay: Option<PathBuf>,
-        /// The reviewed catalogue (TOML).
-        #[arg(long)]
-        catalogue: PathBuf,
-        /// The store directory to write (created if absent).
-        #[arg(long)]
-        out: PathBuf,
-        /// Fail at the first skill that cannot be carried, instead of
-        /// leaving it out and reporting it.
-        #[arg(long)]
-        strict: bool,
-    },
+    Build(BuildArgs),
     /// Check every skill in the store against this environment.
     Check {
         /// The skill store.
         #[arg(long, default_value = "/run/skills")]
         store: PathBuf,
-        /// The sidecar relay socket directory.
-        #[arg(long, default_value = "/run/sidecars")]
-        sidecars: PathBuf,
+        #[command(flatten)]
+        sockets: Sockets,
         /// The MCP registry (`mcpServers` JSON).
         #[arg(long, default_value = "/etc/stratum/mcp.json")]
         mcp: PathBuf,
@@ -128,9 +159,8 @@ enum Cmd {
         /// The skill store.
         #[arg(long, default_value = "/run/skills")]
         store: PathBuf,
-        /// The sidecar relay socket directory.
-        #[arg(long, default_value = "/run/sidecars")]
-        sidecars: PathBuf,
+        #[command(flatten)]
+        sockets: Sockets,
         /// Where the ownership ledger (what this projected, per file) is
         /// kept, beside the persistent harness configs. The older list of
         /// server names found there is migrated.
@@ -185,9 +215,8 @@ enum Cmd {
         /// The skill store.
         #[arg(long, default_value = "/run/skills")]
         store: PathBuf,
-        /// The sidecar relay socket directory.
-        #[arg(long, default_value = "/run/sidecars")]
-        sidecars: PathBuf,
+        #[command(flatten)]
+        sockets: Sockets,
         /// The member store layered over the skill store; without it (and
         /// without `STRATUM_SKILLS_MEMBER_STORE`) only the skill store is
         /// served.
@@ -340,26 +369,10 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 ClosureView::Sized
             },
         ),
-        Cmd::Build {
-            source,
-            overlay,
-            catalogue,
-            out,
-            strict,
-        } => run_build(
-            &source,
-            overlay.as_deref(),
-            &catalogue,
-            &out,
-            if strict {
-                build::Broken::Stop
-            } else {
-                build::Broken::Skip
-            },
-        ),
+        Cmd::Build(args) => run_build(&args),
         Cmd::Check {
             store,
-            sidecars,
+            sockets,
             mcp,
             json,
             markdown,
@@ -369,16 +382,22 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 reviewed: &store,
                 member: member_store(flag).as_deref(),
             },
-            &sidecars,
+            &sockets.sidecars,
+            sockets.apps(&store),
             &mcp,
             json,
             markdown,
         ),
         Cmd::Serve {
             store,
-            sidecars,
+            sockets,
             member_store: flag,
-        } => serve::serve(&store, member_store(flag).as_deref(), &sidecars),
+        } => serve::serve(
+            &store,
+            member_store(flag).as_deref(),
+            &sockets.sidecars,
+            sockets.apps(&store),
+        ),
         Cmd::Add(args) => run_add(args),
         Cmd::Remove {
             name,
@@ -391,7 +410,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             home,
             mcp,
             store,
-            sidecars,
+            sockets,
             state,
             profile,
             report,
@@ -406,7 +425,8 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 ledger: &state,
                 report: report.as_deref(),
             },
-            &sidecars,
+            &sockets.sidecars,
+            sockets.apps(&store),
         ),
         Cmd::Bundle {
             tools,
@@ -489,15 +509,29 @@ fn run_closure(roots: &[PathBuf], view: ClosureView) -> Result<()> {
 /// Exits 0 when the store was written, whether or not skills were left out:
 /// each one is named on standard error and counted in the summary line.
 /// `--strict` turns the first of them into a failure.
-fn run_build(
-    source: &Path,
-    overlay: Option<&Path>,
-    catalogue: &Path,
-    out: &Path,
-    broken: build::Broken,
-) -> Result<()> {
+fn run_build(args: &BuildArgs) -> Result<()> {
+    let source = &args.source;
+    let overlay = args.overlay.as_deref();
+    let bound = args.bindings.as_deref().zip(args.base_profile.as_deref());
+    let catalogue = &args.catalogue;
+    let out = &args.out;
+    let broken = if args.strict {
+        build::Broken::Stop
+    } else {
+        build::Broken::Skip
+    };
     let entries = catalogue::load(catalogue)?;
-    let report = build::build(source, &entries, out, broken, overlay)?;
+    let bindings = bound
+        .map(|(dir, base)| bindings::Bindings::load(dir, base, &entries))
+        .transpose()?;
+    if bindings.is_some() {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(out)?;
+    }
+    let report = build::build(source, &entries, out, broken, overlay, bindings.as_ref())?;
+    if let Some(b) = bindings {
+        fs::write(out.join("profile.toml"), b.profile)?;
+    }
     {
         let mut stderr = io::stderr().lock();
         for (name, why) in &report.failed {
@@ -558,11 +592,12 @@ fn run_add(args: AddArgs) -> Result<()> {
 fn run_check(
     stores: &check::Stores<'_>,
     sidecars: &Path,
+    apps: &Path,
     mcp: &Path,
     json: Option<PathBuf>,
     markdown: Option<PathBuf>,
 ) -> Result<()> {
-    let report = check::check(stores, sidecars, mcp)?;
+    let report = check::check(stores, sidecars, apps, mcp)?;
     if let Some(path) = json {
         fs::write(&path, serde_json::to_string_pretty(&report)?)
             .with_context(|| format!("write {}", path.display()))?;
@@ -584,7 +619,7 @@ fn run_check(
     Ok(())
 }
 
-fn run_project(paths: &project::Paths<'_>, sidecars: &Path) -> Result<()> {
+fn run_project(paths: &project::Paths<'_>, sidecars: &Path, apps: &Path) -> Result<()> {
     let usable = |s: &catalogue::IndexEntry| {
         s.commands.iter().all(|c| check::probe_command(c).ok)
             && s.sidecars
@@ -594,7 +629,16 @@ fn run_project(paths: &project::Paths<'_>, sidecars: &Path) -> Result<()> {
                 .iter()
                 .all(|v| std::env::var(v).is_ok_and(|x| !x.is_empty()))
     };
-    let reach = |r: &profile::Requirement| reach::probe(sidecars, r);
+    let reach = |r: &profile::Requirement| {
+        reach::probe(
+            if matches!(r, profile::Requirement::Capability(_)) {
+                apps
+            } else {
+                sidecars
+            },
+            r,
+        )
+    };
     let out = project::project(&project::Inputs {
         paths,
         usable: &usable,

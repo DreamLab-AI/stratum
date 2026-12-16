@@ -792,3 +792,92 @@ fn a_native_port_replaces_the_whole_tree_and_its_requirements() {
         "unknown entry accepted"
     );
 }
+
+#[test]
+fn bound_store_preserves_base_and_rejects_conflicting_or_incomplete_inputs() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let id = "ab".repeat(16);
+    let server = format!("pod-{id}");
+    let base = "schema='stratum-profile/1'\n[[feature]]\nname='existing'\n";
+    let entry = format!(
+        "[[skill]]\nname='notes'\nclass='sidecar'\naction='keep'\ntier0=true\nmcp=['{server}']\n"
+    );
+    let profile = format!("schema='stratum-profile/1'\n[[feature]]\nname='notes'\n[feature.mcp.{server}]\ncommand='/usr/local/bin/stratum-ws-bridge'\nargs=['stdio','--socket','/run/member-apps/{server}.sock']\n");
+    for dir in ["base/local", "native/local", "bound/skills/notes"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("SKILL.md"), dir).unwrap();
+    }
+    for dir in ["base", "native"] {
+        fs::write(
+            root.join(dir).join("catalogue.toml"),
+            "[[skill]]\nname='local'\naction='keep'\nclass='prompt'\n",
+        )
+        .unwrap();
+    }
+    let write = |path: &str, contents: &str| fs::write(root.join(path), contents).unwrap();
+    write("base/profile.toml", base);
+    write("bound/catalogue.toml", &entry);
+    write("bound/profile.toml", &profile);
+    let build = |out: &str| {
+        Command::new(env!("CARGO_BIN_EXE_stratum-skills"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--source",
+                "base",
+                "--catalogue",
+                "base/catalogue.toml",
+                "--overlay",
+                "native",
+                "--bindings",
+                "bound",
+                "--base-profile",
+                "base/profile.toml",
+                "--out",
+                out,
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = build("store");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::metadata(root.join("store"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let combined = fs::read_to_string(root.join("store/profile.toml")).unwrap();
+    assert!(combined.starts_with(base) && combined.contains(&server));
+    assert!(fs::read_to_string(root.join("store/local/SKILL.md"))
+        .unwrap()
+        .contains("native/local"));
+    assert!(fs::read_to_string(root.join("store/notes/SKILL.md"))
+        .unwrap()
+        .contains(&server));
+    assert!(!build("store").status.success());
+    write(
+        "bound/profile.toml",
+        &profile.replace("/run/member-apps", "/run/sidecars"),
+    );
+    assert!(!build("wrong-path").status.success());
+    write("bound/profile.toml", &profile);
+    write("bound/catalogue.toml", &entry.replace("notes", "local"));
+    assert!(!build("duplicate-skill").status.success());
+    write(
+        "bound/catalogue.toml",
+        &format!("{entry}{}", entry.replace("notes", "other")),
+    );
+    assert!(!build("duplicate-id").status.success());
+    write("bound/catalogue.toml", &entry);
+    write("base/profile.toml", &base.replace("existing", "notes"));
+    assert!(!build("duplicate-feature").status.success());
+    write("base/profile.toml", base);
+    fs::remove_file(root.join("bound/skills/notes/SKILL.md")).unwrap();
+    assert!(!build("missing").status.success());
+    assert!(!root.join("missing/index.json").exists());
+}

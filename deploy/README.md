@@ -1217,6 +1217,8 @@ For multi-repo workspaces, build the image with `docker build --build-arg WITH_M
    STRATUM_WORKSPACE_CPUS=32  STRATUM_RUNNER_MAX_CPUS=32                      # and the memory, pids and tmp pairs
    ```
 
+   To include private pod applications, follow [per-member workhorse stores](../docs/pod-applications.md#per-member-workhorse-stores) before switching from `STRATUM_WORKSPACE_SKILLS_DIR` to `STRATUM_WORKSPACE_BINDINGS_ROOT`. Use the matching source-built runner with this Compose override.
+
    The worker sizes are still capped by the runner's own `STRATUM_RUNNER_MAX_*` ceilings, so raise both.
 5. Credentials a skill or MCP server needs (an API key, the email gateway's token) go in `<auth-root>/<slot>/env` (the worker's `/workspace/.stratum-auth/env`) as `KEY=value` lines, mode 0600. The attach script loads it and passes the names to the tmux panes; nothing is baked into the image.
 6. For the profile's hub features, install `stratum-hub` (a static binary: `cargo build --release --target x86_64-unknown-linux-musl -p stratum-hub`) and `deploy/host/stratum-hub.service`. Write `/etc/stratum/hub.toml` from `deploy/examples/hub.example.toml` with the same `socket_dir` and `socket_owner` as the relay, check it with `stratum-hub --check --config /etc/stratum/hub.toml`, and start the unit. Add `stratum-hub:<a free 127.0.10.x>` to `STRATUM_WORKSPACE_EXTRA_HOSTS` and recreate the runner. Check the profile before it goes into an image, because an invalid profile stops projection in every workspace that carries it: `stratum-skills profile check --profile deploy/workhorse/profile.toml --mcp deploy/workhorse/mcp.json`. On an arm64 host use `aarch64-unknown-linux-musl` in place of `x86_64-unknown-linux-musl`.

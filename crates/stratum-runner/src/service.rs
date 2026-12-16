@@ -301,6 +301,8 @@ pub struct WorkspaceExtras {
     pub sidecar_dir: Option<String>,
     /// Host path to the read-only skill store.
     pub skills_dir: Option<String>,
+    /// Optional operator-managed root containing per-owner skills and application sockets.
+    pub bindings_root: Option<String>,
     /// Host path to the floor instruction file, mounted read-only into
     /// workspaces only.
     pub floor_file: Option<String>,

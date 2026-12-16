@@ -5709,3 +5709,63 @@ async fn g41_a_member_without_a_gateway_directory_is_refused_with_the_cause() {
         );
     }
 }
+
+#[tokio::test]
+async fn bound_applications_follow_the_owner_and_stay_out_of_jobs() {
+    let site = Site::new();
+    let runner = site
+        .workspace_runner(WorkspaceExtras {
+            bindings_root: Some("/srv/bindings/".into()),
+            sidecar_dir: Some("/srv/shared".into()),
+            ..WorkspaceExtras::default()
+        })
+        .await;
+    for (owner, slot) in [(did(2), "slot0"), (did(3), "slot1")] {
+        site.plant_marker(&marker_for(slot, owner, 1));
+        runner
+            .ensure_workspace(&WorkspaceEnsureRequest {
+                owner,
+                generation: 1,
+                slot: slot.to_owned(),
+            })
+            .await
+            .expect("workspace");
+    }
+    runner
+        .create(create_with(did(2), lease(1), "slot0", WorkspaceMode::Write))
+        .await
+        .expect("job");
+    let specs = site.backend.created_specs();
+    let mut count = 0;
+    let mut jobs = 0;
+    for spec in specs.iter().filter(|s| s.labels.contains_key(LABEL_OWNER)) {
+        let private: Vec<_> = spec
+            .mounts
+            .iter()
+            .filter(|m| m.source.starts_with("/srv/bindings/"))
+            .collect();
+        if spec
+            .labels
+            .get(LABEL_ROLE)
+            .is_some_and(|r| r == ROLE_WORKSPACE)
+        {
+            count += 1;
+            assert_eq!(private.len(), 2);
+            for (dir, target) in [("skills", "/run/skills"), ("sockets", "/run/member-apps")] {
+                let expected = format!("/srv/bindings/{}/{dir}", spec.labels[LABEL_OWNER]);
+                assert!(private
+                    .iter()
+                    .any(|m| m.source == expected && m.target == target && m.read_only));
+            }
+            assert!(spec
+                .mounts
+                .iter()
+                .any(|m| m.target == "/run/sidecars" && m.source == "/srv/shared"));
+        } else {
+            jobs += 1;
+            assert_eq!(private.len(), 0);
+        }
+    }
+    assert_eq!(count, 2);
+    assert_eq!(jobs, 1);
+}

@@ -118,6 +118,7 @@ pub(crate) fn build(
     out: &Path,
     broken: Broken,
     overlay: Option<&Path>,
+    bindings: Option<&crate::bindings::Bindings>,
 ) -> Result<Report> {
     let mut replacements = BTreeMap::new();
     if let Some(dir) = overlay {
@@ -132,18 +133,27 @@ pub(crate) fn build(
                     e.name
                 );
             }
+            if bindings.is_some_and(|b| {
+                b.entries
+                    .iter()
+                    .any(|app| e.mcp.iter().any(|server| app.mcp.contains(server)))
+            }) {
+                bail!("{}: replacement reuses a bound installation", e.name);
+            }
             replacements.insert(e.name.clone(), (dir, e));
         }
     }
+    let bound = bindings.map_or(&[][..], |b| b.entries.as_slice());
+    let all = entries.iter().chain(bound);
     fs::create_dir_all(out.join("sha256")).with_context(|| format!("create {}", out.display()))?;
-    let carried_names: Vec<&str> = entries
-        .iter()
+    let carried_names: Vec<&str> = all
+        .clone()
         .filter(|e| e.action.carried())
         .map(|e| e.name.as_str())
         .collect();
     let mut report = Report::default();
     let mut index = Vec::new();
-    for entry in entries {
+    for entry in all {
         if !entry.action.carried() {
             report.skipped.push((
                 entry.name.clone(),
@@ -159,6 +169,8 @@ pub(crate) fn build(
         // references or tools into a native port, even on a partial build.
         let replacement = replacements.get(&entry.name);
         let (root, entry) = replacement.map_or((source, entry), |(root, e)| (*root, e));
+        let binding = bindings.filter(|b| b.entries.iter().any(|e| e.name == entry.name));
+        let root = binding.map_or(root, |b| b.source.as_path());
         let staged = match stage(
             &root.join(&entry.name),
             entry,
@@ -166,7 +178,7 @@ pub(crate) fn build(
             Intake::Reviewed,
         ) {
             Ok(staged) => staged,
-            Err(e) if broken == Broken::Skip && replacement.is_none() => {
+            Err(e) if broken == Broken::Skip && replacement.is_none() && binding.is_none() => {
                 let why = format!("{e:#}");
                 let why = why
                     .strip_prefix(&format!("{}: ", entry.name))
@@ -745,8 +757,15 @@ mod tests {
     fn a_broken_entry_is_skipped_and_reported_and_the_rest_is_built() {
         let (tmp, entries) = mixed_source();
         let out = tmp.path().join("store");
-        let report = build(&tmp.path().join("src"), &entries, &out, Broken::Skip, None)
-            .expect("a tolerant build succeeds");
+        let report = build(
+            &tmp.path().join("src"),
+            &entries,
+            &out,
+            Broken::Skip,
+            None,
+            None,
+        )
+        .expect("a tolerant build succeeds");
         let carried: Vec<&str> = report.carried.iter().map(|c| c.0.as_str()).collect();
         assert_eq!(carried, ["good"]);
         let failed: Vec<&str> = report.failed.iter().map(|f| f.0.as_str()).collect();
@@ -772,8 +791,15 @@ mod tests {
     fn a_strict_build_stops_at_the_first_broken_entry() {
         let (tmp, entries) = mixed_source();
         let out = tmp.path().join("store");
-        let err = build(&tmp.path().join("src"), &entries, &out, Broken::Stop, None)
-            .expect_err("a strict build fails");
+        let err = build(
+            &tmp.path().join("src"),
+            &entries,
+            &out,
+            Broken::Stop,
+            None,
+            None,
+        )
+        .expect_err("a strict build fails");
         assert!(format!("{err:#}").contains("absent"), "error: {err:#}");
         assert!(!out.join("index.json").exists(), "no index is written");
     }

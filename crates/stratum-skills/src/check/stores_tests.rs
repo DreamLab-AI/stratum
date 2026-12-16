@@ -48,7 +48,7 @@ fn node() -> Node {
         entry("beta", false, &["stratum-test-absent-tool"]),
     ];
     let reviewed = tmp.path().join("reviewed");
-    build::build(&src, &entries, &reviewed, Broken::Stop, None).expect("build");
+    build::build(&src, &entries, &reviewed, Broken::Stop, None, None).expect("build");
     let registry = tmp.path().join("mcp.json");
     fs::write(&registry, r#"{"mcpServers":{}}"#).expect("write");
     Node {
@@ -88,6 +88,7 @@ impl Node {
                 member,
             },
             &self.tmp.path().join("no-sidecars"),
+            &self.tmp.path().join("no-apps"),
             &self.registry,
         )
         .expect("check")

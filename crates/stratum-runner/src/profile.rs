@@ -409,6 +409,8 @@ pub struct WorkspaceSockets {
     /// Host path to the node's content-addressed skill store (mounted
     /// read-only at `/run/skills`).
     pub skills_dir: Option<String>,
+    /// This owner’s private directory of pod sockets, mounted read-only at /run/member-apps.
+    pub member_apps_dir: Option<String>,
     /// Host path to the node's floor instruction file (mounted read-only at
     /// [`WORKSPACE_FLOOR_POLICY_TARGET`] and [`WORKSPACE_FLOOR_TARGET`]).
     pub floor_file: Option<String>,
@@ -581,29 +583,20 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
             options: BindOptions::Default,
         });
     }
-    if let Some(ref telemetry) = sockets.telemetry_dir {
-        mounts.push(BindMount {
-            source: telemetry.clone(),
-            target: "/run/telemetry".to_owned(),
-            read_only: true,
-            options: BindOptions::Default,
-        });
-    }
-    if let Some(ref dir) = sockets.sidecar_dir {
-        mounts.push(BindMount {
-            source: dir.clone(),
-            target: WORKSPACE_SIDECARS_TARGET.to_owned(),
-            read_only: false,
-            options: BindOptions::Default,
-        });
-    }
-    if let Some(ref dir) = sockets.skills_dir {
-        mounts.push(BindMount {
-            source: dir.clone(),
-            target: WORKSPACE_SKILLS_TARGET.to_owned(),
-            read_only: true,
-            options: BindOptions::Default,
-        });
+    for (dir, target, read_only) in [
+        (&sockets.telemetry_dir, "/run/telemetry", true),
+        (&sockets.sidecar_dir, WORKSPACE_SIDECARS_TARGET, false),
+        (&sockets.member_apps_dir, "/run/member-apps", true),
+        (&sockets.skills_dir, WORKSPACE_SKILLS_TARGET, true),
+    ] {
+        if let Some(source) = dir {
+            mounts.push(BindMount {
+                source: source.clone(),
+                target: target.to_owned(),
+                read_only,
+                options: BindOptions::Default,
+            });
+        }
     }
     if let Some(ref file) = sockets.floor_file {
         for target in [WORKSPACE_FLOOR_POLICY_TARGET, WORKSPACE_FLOOR_TARGET] {

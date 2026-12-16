@@ -74,6 +74,7 @@ struct Server {
     reviewed: PathBuf,
     member: Option<PathBuf>,
     sidecars: PathBuf,
+    apps: PathBuf,
     corpus: Corpus,
     /// The member index as last read, to tell when it changes.
     member_seen: Option<String>,
@@ -159,13 +160,14 @@ fn log_member_store(layered: &Layered) {
 }
 
 impl Server {
-    fn open(reviewed: &Path, member: Option<&Path>, sidecars: &Path) -> Result<Self> {
+    fn open(reviewed: &Path, member: Option<&Path>, sidecars: &Path, apps: &Path) -> Result<Self> {
         let layered = layer::read(reviewed, member)?;
         log_member_store(&layered);
         Ok(Self {
             reviewed: reviewed.to_path_buf(),
             member: member.map(Path::to_path_buf),
             sidecars: sidecars.to_path_buf(),
+            apps: apps.to_path_buf(),
             corpus: Corpus::new(layered),
             member_seen: member.and_then(member_index_text),
             member_usage: member.and_then(member::usage),
@@ -226,7 +228,7 @@ impl Server {
                     if let Some(id) = crate::profile::pod_server(name) {
                         let check = applications
                             .entry(name.clone())
-                            .or_insert_with(|| crate::reach::capability(&self.sidecars, id));
+                            .or_insert_with(|| crate::reach::capability(&self.apps, id));
                         if let Err(reason) = check {
                             missing.push(reason.clone());
                         }
@@ -429,8 +431,13 @@ fn text_result(text: &str, outcome: Outcome) -> Value {
 /// # Errors
 ///
 /// When the reviewed store's index cannot be read, or standard output fails.
-pub(crate) fn serve(store: &Path, member: Option<&Path>, sidecars: &Path) -> Result<()> {
-    let mut server = Server::open(store, member, sidecars)?;
+pub(crate) fn serve(
+    store: &Path,
+    member: Option<&Path>,
+    sidecars: &Path,
+    apps: &Path,
+) -> Result<()> {
+    let mut server = Server::open(store, member, sidecars, apps)?;
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
     for line in stdin.lock().lines() {

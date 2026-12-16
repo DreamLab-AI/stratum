@@ -38,7 +38,7 @@ impl Node {
     }
 
     fn server(&self, member: Option<&Path>) -> Server {
-        Server::open(&self.reviewed, member, &self.sidecars).expect("open")
+        Server::open(&self.reviewed, member, &self.sidecars, &self.sidecars).expect("open")
     }
 }
 
@@ -66,7 +66,7 @@ fn node() -> Node {
         egress_hosts: vec![],
         rewrites: vec![],
     };
-    build::build(&src, &[entry], &reviewed, Broken::Stop, None).expect("build");
+    build::build(&src, &[entry], &reviewed, Broken::Stop, None, None).expect("build");
     Node {
         reviewed,
         member: tmp.path().join("member"),

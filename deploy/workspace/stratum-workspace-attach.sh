@@ -194,6 +194,10 @@ if [ "$WORKHORSE" = 1 ]; then
   fi
   if [ -f "$SKILLS_STORE/index.json" ]; then
     # The profile is optional: without one, only the registry is projected.
+    # Only the read-only, operator-reviewed store can supply a combined profile.
+    if [ -d /run/member-apps ] && [ -f "$SKILLS_STORE/profile.toml" ]; then
+      PROFILE="$SKILLS_STORE/profile.toml"
+    fi
     PROFILE_ARGS=""
     [ -f "$PROFILE" ] && PROFILE_ARGS="--profile $PROFILE"
     # shellcheck disable=SC2086

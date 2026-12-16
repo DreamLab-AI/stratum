@@ -669,7 +669,14 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             gateway_socket,
             telemetry_dir: self.workspace_telemetry_dir.clone(),
             sidecar_dir: extras.sidecar_dir.clone(),
-            skills_dir: extras.skills_dir.clone(),
+            member_apps_dir: extras
+                .bindings_root
+                .as_ref()
+                .map(|root| owner_socket(root, owner, "sockets")),
+            skills_dir: extras.bindings_root.as_ref().map_or_else(
+                || extras.skills_dir.clone(),
+                |root| Some(owner_socket(root, owner, "skills")),
+            ),
             floor_file: extras.floor_file.clone(),
             // One directory per slot, as one slot per owner: the cache,
             // the credentials and the member skill store follow the slot,

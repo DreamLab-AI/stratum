@@ -93,7 +93,12 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
 }
 
 /// Names a store keeps for its own files, which no skill may take.
-const RESERVED_NAMES: [&str; 3] = ["sha256", "index.json", "egress-allowlist.txt"];
+const RESERVED_NAMES: [&str; 4] = [
+    "profile.toml",
+    "sha256",
+    "index.json",
+    "egress-allowlist.txt",
+];
 /// Longest skill name, in bytes.
 const MAX_NAME_BYTES: usize = 64;
 

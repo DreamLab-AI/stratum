@@ -487,6 +487,7 @@ fn pm8_every_fixed_mount_target_is_reserved() {
         telemetry_dir: Some("/h/telemetry".to_owned()),
         sidecar_dir: Some("/h/sidecars".to_owned()),
         skills_dir: Some("/h/skills".to_owned()),
+        member_apps_dir: Some("/h/apps".to_owned()),
         floor_file: Some("/h/floor.md".to_owned()),
         cache_source: Some("/h/cache/slot0".to_owned()),
         auth_source: Some("/h/auth/slot0".to_owned()),

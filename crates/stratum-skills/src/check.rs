@@ -107,6 +107,7 @@ pub(crate) struct Stores<'a> {
 pub(crate) fn check(
     stores: &Stores<'_>,
     sidecar_dir: &Path,
+    apps: &Path,
     mcp_registry: &Path,
 ) -> Result<Report> {
     let member = stores.member;
@@ -142,7 +143,7 @@ pub(crate) fn check(
         for m in &s.mcp {
             if !report.mcp.contains_key(m) {
                 let p = if let Some(id) = crate::profile::pod_server(m) {
-                    match crate::reach::capability(sidecar_dir, id) {
+                    match crate::reach::capability(apps, id) {
                         Ok(()) => Probe {
                             ok: true,
                             detail: "pod application ready".into(),

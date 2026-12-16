@@ -55,7 +55,7 @@ enum Command {
     /// Check a project mounts file on the host, as root: everything the
     /// runner checks at start, and that each source exists, is a directory,
     /// has no symlink component and is canonical.
-    CheckProjectMounts(CheckProjectMountsArgs),
+    CheckProjectMounts(Box<CheckProjectMountsArgs>),
 }
 
 fn main() -> ExitCode {

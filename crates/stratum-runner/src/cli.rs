@@ -195,6 +195,10 @@ pub struct WorkspaceHostPaths {
     /// into `workspace/1` containers at `/run/skills`.
     #[arg(long, default_value = "")]
     pub workspace_skills_dir: String,
+    /// Operator-managed per-owner stores and private pod sockets under
+    /// ROOT/<owner-hex>/{skills,sockets}. Replaces --workspace-skills-dir.
+    #[arg(long, default_value = "")]
+    pub workspace_bindings_root: String,
     /// Optional host path to the floor instruction file: one regular file,
     /// not a symlink, not empty, at most 64 KiB, not writable by group or
     /// others. Bind-mounted read-only into `workspace/1` containers (never
@@ -297,8 +301,36 @@ impl WorkspaceHostPaths {
         problems
     }
 
+    // Never let another mount expose a different owner's sockets or profile.
+    // The daemon sees the host filesystem, so these checks are lexical.
+    fn check_bindings_root(&self) -> anyhow::Result<()> {
+        let Some(root) = lexical_absolute(&self.workspace_bindings_root) else {
+            return Ok(());
+        };
+        if root == Path::new("/") || !self.workspace_skills_dir.is_empty() {
+            bail!("--workspace-bindings-root needs a dedicated directory and replaces --workspace-skills-dir");
+        }
+        for (flag, value) in self.mounted() {
+            if flag == "--workspace-bindings-root" {
+                continue;
+            }
+            let Some(mut other) = lexical_absolute(value) else {
+                continue;
+            };
+            if flag == "--workspace-egress-socket"
+                && other.parent().is_some_and(|dir| dir != Path::new("/"))
+            {
+                other.pop();
+            }
+            if root.starts_with(&other) || other.starts_with(&root) {
+                bail!("--workspace-bindings-root overlaps {flag}");
+            }
+        }
+        Ok(())
+    }
+
     /// Every workspace flag that names a host path, with its value.
-    fn mounted(&self) -> [(&'static str, &str); 11] {
+    fn mounted(&self) -> [(&'static str, &str); 12] {
         [
             (
                 "--workspace-source",
@@ -310,6 +342,7 @@ impl WorkspaceHostPaths {
             ("--workspace-telemetry-dir", &self.workspace_telemetry_dir),
             ("--workspace-sidecar-dir", &self.workspace_sidecar_dir),
             ("--workspace-skills-dir", &self.workspace_skills_dir),
+            ("--workspace-bindings-root", &self.workspace_bindings_root),
             ("--workspace-floor-file", &self.workspace_floor_file),
             ("--workspace-cache-root", &self.workspace_cache_root),
             ("--workspace-auth-root", &self.workspace_auth_root),
@@ -351,7 +384,7 @@ impl WorkspaceHostPaths {
         if let Some(bridge) = egress_bridge.filter(|bridge| bridge.starts_with('/')) {
             paths.push(ProtectedPath::new("--egress-bridge", bridge));
         }
-        let flags: [(&'static str, Option<&str>); 11] = [
+        let flags: [(&'static str, Option<&str>); 12] = [
             ("--workspace-source", self.workspace_source.as_deref()),
             (
                 "--workspace-egress-socket",
@@ -365,6 +398,10 @@ impl WorkspaceHostPaths {
             ),
             ("--workspace-sidecar-dir", Some(&self.workspace_sidecar_dir)),
             ("--workspace-skills-dir", Some(&self.workspace_skills_dir)),
+            (
+                "--workspace-bindings-root",
+                Some(&self.workspace_bindings_root),
+            ),
             ("--workspace-floor-file", Some(&self.workspace_floor_file)),
             ("--workspace-cache-root", Some(&self.workspace_cache_root)),
             ("--workspace-auth-root", Some(&self.workspace_auth_root)),
@@ -479,10 +516,15 @@ impl ServeArgs {
         {
             bail!("every workspace size must be above zero");
         }
+        self.host_paths.check_bindings_root()?;
         Ok(WorkspaceExtras {
             sidecar_dir: path(
                 "workspace-sidecar-dir",
                 &self.host_paths.workspace_sidecar_dir,
+            )?,
+            bindings_root: path(
+                "workspace-bindings-root",
+                &self.host_paths.workspace_bindings_root,
             )?,
             skills_dir: path(
                 "workspace-skills-dir",
@@ -1174,6 +1216,7 @@ mod tests {
                 ("--workspace-sidecar-dir", bridge.to_owned()),
                 ("--workspace-sidecar-dir", format!("{bridge}/")),
                 ("--workspace-skills-dir", inside.clone()),
+                ("--workspace-bindings-root", inside.clone()),
                 ("--workspace-sidecar-dir", "/srv/b/stratum".to_owned()),
                 ("--workspace-skills-dir", "/".to_owned()),
                 ("--workspace-sidecar-dir", format!("{bridge}/x/..")),
@@ -1387,6 +1430,20 @@ mod tests {
         let extras = args.workspace_extras().expect("defaults are valid");
         assert_eq!(extras.sidecar_dir, None);
         assert_eq!(extras.skills_dir, None);
+        assert_eq!(extras.bindings_root, None);
+        let bound = parse(&[
+            "--workspace-bindings-root=/srv/bound",
+            "--workspace-skills-dir=",
+        ])
+        .expect("compose flags");
+        assert_eq!(
+            bound
+                .workspace_extras()
+                .expect("bindings")
+                .bindings_root
+                .as_deref(),
+            Some("/srv/bound")
+        );
         assert_eq!(extras.floor_file, None);
         assert_eq!(extras.cache_root, None);
         assert_eq!(extras.auth_root, None);
@@ -1471,6 +1528,20 @@ mod tests {
             vec!["--workspace-extra-host", "a.b:127.0.0.2"],
             vec!["--workspace-extra-host=x:127.0.0.2,X:127.0.0.3"],
             vec!["--workspace-skills-dir", "relative/path"],
+            vec!["--workspace-bindings-root", "relative/path"],
+            vec!["--workspace-bindings-root=/"],
+            vec![
+                "--workspace-bindings-root=/srv/shared/apps",
+                "--workspace-sidecar-dir=/srv/shared",
+            ],
+            vec![
+                "--workspace-bindings-root=/srv/private",
+                "--workspace-egress-socket=/srv/egress.sock",
+            ],
+            vec![
+                "--workspace-bindings-root=/srv/apps",
+                "--workspace-skills-dir=/srv/skills",
+            ],
             vec!["--workspace-cache-root", "/a/../b"],
             vec!["--workspace-member-skills-root", "skills-member"],
             vec!["--workspace-member-skills-root", "/var/lib/../etc"],
