@@ -24,11 +24,17 @@ Use `stratum tui` to check a node without changing it. Start on **Status** to se
 
 [Open the animation at full size](assets/tour/tui.svg). The frames come from the terminal renderer with example data. At release time, the TUI tests used a simulated terminal and SSH connection. The tour slows down the splash so you can read it.
 
-### Federated hardware
+### Federated System, Activity and Coding
 
-Press **9** for **System** to compare CPU, memory, GPUs, temperatures and I/O across hosts. Press **0** for **Activity** to see recent samples and up to two hours of recorded peaks. Each host shows the age of its last reading.
+| Key | View | What you can do |
+|---|---|---|
+| `9` | **System** | Follow 3D ridges of CPU, memory, GPU load and I/O. Open the detail view for temperatures, power and per-card VRAM. |
+| `0` | **Activity** | Compare load and, on peers that share them, counts of active, stuck and errored sessions, tool calls and failures. |
+| `C` | **Coding** | Start Codex, Claude Code, OpenCode or Antigravity locally, or attach to your private member workspace. |
 
-These tabs are in the source build. The published alpha.28 client has eight tabs. To get all ten, install from this repository and use your usual connection command.
+Use `[` and `]` to change hosts, and `f` or Enter to switch between 3D and detail. Activity detail includes recent hardware samples and up to two hours of recorded history. [Coding and member keys](crates/stratum-node-cli/README.md#coding)
+
+These tabs are in the source build. The published alpha.28 client has eight tabs. To get all eleven, install from this repository and use your usual connection command.
 
 ```sh
 cargo install --git https://github.com/DreamLab-AI/stratum --locked --force stratum-node-cli

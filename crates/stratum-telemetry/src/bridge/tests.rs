@@ -154,7 +154,10 @@ fn a_viewer_asks_each_peer_and_repeats_until_it_leaves() {
     assert_eq!(sent[0].0, did(PEER_A));
     assert_eq!(
         wire::parse(&sent[0].1),
-        Some(Message::Want { since: NOW - 300 }),
+        Some(Message::Want {
+            since: NOW - 300,
+            activity: false
+        }),
         "the want names the newest slot already held"
     );
     let own = std::fs::read_to_string(dir.path().join("ws-node.json")).unwrap();
@@ -188,7 +191,7 @@ fn a_peer_want_gets_missing_history_once_and_frames_until_it_lapses() {
     let mut b = bridge(dir.path(), Some(record));
     let start = Instant::now();
     let since = NOW - 5400;
-    node.receive(PEER_A, "w1", &wire::want("peer-a", since), T0, T0);
+    node.receive(PEER_A, "w1", &wire::want("peer-a", since, false), T0, T0);
 
     let frame = (start, r#"{"v":1,"snapshot":{}}"#.to_owned());
     let log = run(&mut b, &mut node, start, T0, 0, 1, false, Some(&frame));
@@ -312,4 +315,74 @@ fn history_batches_merge_into_the_peer_file() {
         (1..=5).rev().map(|k| NOW - k * 150).collect::<Vec<_>>(),
         "merged, deduplicated, old dropped"
     );
+}
+
+#[test]
+fn only_an_activity_open_requests_counts_and_grace_never_repeats_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = FakeNode::default();
+    let mut b = bridge(dir.path(), None);
+    let start = Instant::now();
+    b.request_activity(start);
+    run(&mut b, &mut node, start, T0, 0, 1, true, None);
+    let sent = node.take();
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        wire::parse(&sent[0].1),
+        Some(Message::Want { activity: true, .. })
+    ));
+    let next = (start + WANT_EVERY)
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    b.request_activity(next);
+    run(&mut b, &mut node, start, T0, 119, 1, true, None);
+    run(&mut b, &mut node, start, T0, 120, 61, false, None);
+    for (_, msg) in node.take() {
+        assert!(!msg.contains("activity"), "{msg}");
+    }
+}
+
+#[test]
+fn activity_is_one_shot_inside_a_due_frame_for_the_requesting_peer() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = FakeNode::default();
+    let mut b = bridge(dir.path(), None);
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    b.activity.port = Some(server.local_addr().unwrap().port());
+    let handle = std::thread::spawn(move || {
+        let (mut conn, _) = server.accept().unwrap();
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            conn.read_exact(&mut byte).unwrap();
+            line.push(byte[0]);
+        }
+        assert!(line.starts_with(b"GET /metrics "));
+        conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nsystemscape_activity_sessions{state=\"active\"} 7\nsystemscape_activity_sessions{state=\"stuck\"} 0\nsystemscape_activity_sessions{state=\"error\"} 2\nprivate text\n# EOF\n").unwrap();
+    });
+    let start = Instant::now();
+    node.receive(PEER_A, "w1", &wire::want("peer-a", NOW, true), T0, T0);
+    for offset in [0, 150] {
+        let frame = (
+            start + Duration::from_secs(offset),
+            r#"{"v":1,"snapshot":{"cpu_pct":4}}"#.into(),
+        );
+        run(&mut b, &mut node, start, T0, offset, 1, false, Some(&frame));
+        let sent = node.take();
+        assert_eq!(sent.len(), 1);
+        let Some(Message::Frame(text)) = wire::parse(&sent[0].1) else {
+            panic!("expected frame")
+        };
+        let data: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(data["snapshot"]["cpu_pct"], 4);
+        if offset == 0 {
+            assert_eq!(data["activity"]["active"], 7);
+        } else {
+            assert!(data.get("activity").is_none());
+        }
+        assert!(!text.contains("private"));
+    }
+    handle.join().unwrap();
 }

@@ -167,9 +167,12 @@ pub(super) fn fetch(job: &FetchJob) -> Outcome {
         let Some(source) = &job.source else {
             return Outcome::Failed(CliError::Local("missing telemetry source".into()));
         };
-        return Outcome::Fetched(Fetched::Hardware(source.read()));
+        return Outcome::Fetched(Fetched::Hardware(source.read(job.screen)));
     }
-    if matches!(job.screen, Screen::Status | Screen::Upgrade) {
+    if matches!(
+        job.screen,
+        Screen::Status | Screen::Upgrade | Screen::Coding
+    ) {
         return Outcome::Fetched(Fetched::Ready {
             ready: Box::new(view.ready),
             raw: view.raw,
@@ -204,7 +207,12 @@ fn fetch_lines(session: &Session, screen: Screen) -> Result<Vec<String>, CliErro
         Screen::Backups => backup_list_lines(&session.backup_list_view()?.value),
         Screen::Federation => peer_list_lines(&session.peer_list_view()?.value),
         Screen::Workspace => workspace_slot_lines(&session.workspace_slots_view()?.value),
-        Screen::Audit | Screen::Status | Screen::Upgrade | Screen::System | Screen::Activity => {
+        Screen::Audit
+        | Screen::Status
+        | Screen::Upgrade
+        | Screen::System
+        | Screen::Activity
+        | Screen::Coding => {
             return Err(CliError::Local(
                 "this screen has no signed list to read".to_owned(),
             ))

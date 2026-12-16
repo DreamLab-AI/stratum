@@ -637,7 +637,12 @@ fn tu24_the_footer_and_the_help_show_every_binding_of_the_table() {
 /// A state in which each key that does anything changes something visible.
 fn state_for_key_probe(code: KeyCode) -> TuiState {
     let mut state = TuiState::new("x", ColorMode::NoColor);
-    state.screen = if code == KeyCode::Char('8') {
+    state.screen = if matches!(code, KeyCode::Enter | KeyCode::Char('[' | ']' | 'f')) {
+        Screen::System
+    } else if code == KeyCode::Char('y') {
+        state.coding.confirm = true;
+        Screen::Coding
+    } else if code == KeyCode::Char('8') {
         Screen::Status
     } else {
         Screen::Upgrade
@@ -681,6 +686,7 @@ fn tu24_a_key_does_something_exactly_when_the_table_lists_it() {
         let acted = action != Action::None
             || state.screen != screen
             || state.scroll != scroll
+            || state.coding.launch
             || state.show_help;
         assert_eq!(
             acted,
@@ -2488,7 +2494,7 @@ fn hardware_tabs_wrap_and_fit_the_minimum_terminal() {
         }
         assert!(!frame_has_colour(&state));
     }
-    assert_eq!(state.screen.next(), Screen::Status);
+    assert_eq!(state.screen.next(), Screen::Coding);
     for screen in Screen::ALL {
         assert_eq!(screen.prev().next(), screen);
     }
@@ -2557,14 +2563,50 @@ printf 'peer\000%s\000%s\000\000' 1200 '{{"v":1,"snapshot":{{"cpu_pct":17,"gpus"
 fn hardware_auto_refresh_stops_off_screen() {
     let node = node_answering(did(1), 0);
     let (mut runner, _) = runner_for(session_for(&node, None), did(1), None);
-    runner.last_done = Instant::now().checked_sub(STATUS_REFRESH).unwrap();
+    runner.last_done = Instant::now().checked_sub(Duration::from_secs(15)).unwrap();
     for screen in [Screen::System, Screen::Activity] {
         runner.state.screen = screen;
         assert!(runner.auto_due());
         runner.state.show_help = true;
         assert!(!runner.auto_due());
         runner.state.show_help = false;
+        runner.focused = false;
+        assert!(!runner.auto_due());
+        runner.focused = true;
+        runner.failures = 1;
+        assert!(!runner.auto_due());
+        runner.failures = 0;
     }
     runner.state.screen = Screen::Members;
     assert!(!runner.auto_due());
+}
+
+#[test]
+fn coding_needs_a_separate_confirmation_and_never_defaults_to_the_operator() {
+    let mut state = state_with_readyz(Health::SignerUpPodUp, ColorMode::NoColor);
+    let press =
+        |state: &mut TuiState, code| state.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    press(&mut state, KeyCode::Char('C'));
+    let text = render_to_string(&state, 80, 24);
+    for label in [
+        "C:Coding",
+        "Codex",
+        "Claude Code",
+        "OpenCode",
+        "Antigravity",
+        "--member-key-file",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    press(&mut state, KeyCode::Enter);
+    assert!(state.coding.confirm && !state.coding.launch);
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.coding.confirm && !state.coding.launch);
+    press(&mut state, KeyCode::Up);
+    press(&mut state, KeyCode::Enter);
+    assert!(!state.coding.confirm && !state.coding.launch);
+    press(&mut state, KeyCode::Down);
+    press(&mut state, KeyCode::Enter);
+    press(&mut state, KeyCode::Char('y'));
+    assert!(state.coding.launch);
 }

@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+mod terrain;
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -38,10 +40,10 @@ impl Source {
         }
     }
 
-    pub(super) fn read(&self) -> Batch {
+    pub(super) fn read(&self, screen: Screen) -> Batch {
         let remote = self.remote.as_ref().map(|(p, d)| (p.as_path(), d.as_str()));
         let label = remote.map_or_else(|| "local machine".to_owned(), |(_, d)| safe_text(d, 38));
-        match crate::ssh::hardware_read(remote, &self.sink) {
+        match crate::ssh::hardware_read(remote, screen == Screen::Activity, &self.sink) {
             Ok(bytes) => Batch::decode(label, &bytes),
             Err(_) => Batch {
                 label,
@@ -79,6 +81,16 @@ struct Snapshot {
 struct Frame {
     v: u32,
     snapshot: Snapshot,
+    activity: Option<Counts>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Counts {
+    active: u32,
+    error: u32,
+    stuck: u32,
+    tools: Option<u32>,
+    failures: Option<u32>,
 }
 
 /// Systemscape records peaks, except power which is a mean.
@@ -153,6 +165,7 @@ struct Host {
     name: String,
     stamp: u64,
     current: Snapshot,
+    counts: Option<Counts>,
     recorded: BTreeMap<u64, Slot>,
     samples: VecDeque<Slot>,
 }
@@ -193,7 +206,7 @@ impl Batch {
             };
             let linux = name == "@linux";
             let current = if linux {
-                Snapshot::linux(frame)
+                Snapshot::linux(frame).map(|s| (s, None))
             } else if name.len() <= 16
                 && !name.starts_with('.')
                 && name
@@ -203,11 +216,11 @@ impl Batch {
                 serde_json::from_slice::<Frame>(frame)
                     .ok()
                     .filter(|f| f.v == 1)
-                    .map(|f| f.snapshot)
+                    .map(|f| (f.snapshot, f.activity))
             } else {
                 None
             };
-            let Some(current) = current else {
+            let Some((current, counts)) = current else {
                 batch.skipped += 1;
                 continue;
             };
@@ -226,6 +239,7 @@ impl Batch {
                 },
                 stamp,
                 current,
+                counts,
                 recorded,
                 samples: VecDeque::new(),
             });
@@ -241,10 +255,41 @@ impl Batch {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Panels {
     batch: Batch,
+    pub(super) flat: bool,
+    selected: usize,
+    start: Option<Instant>,
 }
 
 impl Panels {
+    pub(super) fn failed(&self) -> bool {
+        self.batch.error.is_some()
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "binary navigation direction"
+    )]
+    pub(super) fn cycle(&mut self, forward: bool) {
+        let n = self.batch.hosts.len().max(1);
+        self.selected = (self.selected + if forward { 1 } else { n - 1 }) % n;
+    }
+
     pub(super) fn update(&mut self, mut next: Batch) {
+        if next.error.is_some() && !self.batch.hosts.is_empty() {
+            self.batch.error = next.error;
+            return;
+        }
+        self.start.get_or_insert_with(Instant::now);
+        let old_name = self.batch.hosts.get(self.selected).map(|h| &h.name);
+        self.selected = old_name
+            .and_then(|name| next.hosts.iter().position(|h| &h.name == name))
+            .unwrap_or_else(|| {
+                next.hosts
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, h)| h.stamp)
+                    .map_or(0, |(i, _)| i)
+            });
         for host in &mut next.hosts {
             if let Some(old) = self
                 .batch
@@ -300,7 +345,13 @@ impl Panels {
                 " No federation feed here. Use --telemetry-ssh with a telemetry receiver.",
             ));
         }
-        for host in &batch.hosts {
+        for host in batch
+            .hosts
+            .iter()
+            .cycle()
+            .skip(self.selected)
+            .take(batch.hosts.len())
+        {
             let age = now.saturating_sub(host.stamp);
             let (state, colour) = if host.stamp > now.saturating_add(30) {
                 ("CLOCK SKEW".to_owned(), palette::HORIZON)
@@ -394,6 +445,22 @@ impl Host {
     }
 
     fn activity(&self, lines: &mut Vec<Line<'static>>, depth: ColorDepth, now: u64) {
+        if let Some(c) = &self.counts {
+            lines.push(Line::raw(format!(
+                "   Sessions  {} active  {} error  {} stuck",
+                c.active, c.error, c.stuck
+            )));
+            let display = |count: Option<u32>| count.map_or_else(|| "-".into(), |v| v.to_string());
+            lines.push(Line::raw(format!(
+                "   Today UTC (retained)  {} tools  {} failures",
+                display(c.tools),
+                display(c.failures)
+            )));
+        } else {
+            lines.push(Line::raw(
+                "   No session counts in this frame. Showing hardware activity.",
+            ));
+        }
         let end = now / SLOT * SLOT;
         let slots: Vec<_> = (1..=u64::try_from(WINDOW).unwrap_or(48))
             .rev()
@@ -538,6 +605,25 @@ mod tests {
             ));
         }
         assert_eq!(panels.batch.hosts[0].samples.len(), WINDOW);
+    }
+
+    #[test]
+    fn a_failed_read_preserves_the_last_frame_and_recovery_keeps_the_window() {
+        let mut panels = Panels::default();
+        panels.update(Batch::decode(
+            "example".into(),
+            frame("alpha", 8980, "").as_bytes(),
+        ));
+        panels.update(Batch::decode("example".into(), b""));
+        assert!(panels.failed());
+        let text = show(&panels, Screen::System);
+        assert!(text.contains("No usable") && text.contains("35.0%"));
+        panels.update(Batch::decode(
+            "example".into(),
+            frame("alpha", 8990, "").as_bytes(),
+        ));
+        assert!(!panels.failed());
+        assert!(show(&panels, Screen::Activity).contains("2 of 48"));
     }
 
     #[test]

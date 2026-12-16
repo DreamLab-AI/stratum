@@ -236,11 +236,12 @@ stratum tui --ssh alice@host.example --key-file ~/.config/stratum/operator.key  
 stratum tui --expect-node did:nostr:<hex> --key-file operator.key   # node on this machine
 ```
 
-The read-only terminal interface has ten screens. Status, Members, Invitations,
+The terminal interface has eleven screens. Status, Members, Invitations,
 Backups, Federation, Workspace, Audit and Upgrade use the same read functions
 as `stratum status`, `member list` and the rest. System and Activity show
-[hardware readings](#hardware-panels). No key writes to the node, and
-no screen takes text. Use `1` to `9`, `0` or Tab to change screen, `j`/`k` to
+[telemetry](#hardware-panels). The admin views only read.
+[Coding](#coding) launches a separate process after confirmation.
+Use `1` to `9`, `0`, `C` or Tab to change screen, `j`/`k` to
 scroll, `r` to refresh, `c` to reconnect the ssh forward and check the node
 again, `?` for help, `q` or Esc to quit. It needs a terminal of 80 by 24 and
 refuses `--json`, `TERM=dumb` and a pipe, naming the plain commands to use.
@@ -301,18 +302,30 @@ Requests run on a worker thread, so a node that does not answer never stops
 
 ### Hardware panels
 
-**9 System** shows each host's CPU and memory use, per-GPU load and VRAM,
+`[` and `]` select a host. The 3D views use `gemini-engine` with a
+supersampled half-block renderer. Press `f` or Enter for detail and again
+to return. `NO_COLOR` selects detail automatically. The camera moves
+locally without increasing the rate of telemetry requests.
+
+**9 System** draws one ridge per sensor channel, with the newest sample
+on the right. The detail view shows each host's CPU and memory use, per-GPU load and VRAM,
 temperatures, power draw, disk and network throughput where available.
 A dash indicates a missing reading. The host label shows the age of the frame,
 flags readings older than six minutes as stale and warns of clock skew.
 
-**0 Activity** charts the last 48 distinct samples seen during the session.
+**0 Activity** draws towers for CPU, memory and GPU load. When a peer opts
+in, it adds active, error and stuck session counts and retained tool and
+failure counts for today (UTC). Counts use a logarithmic scale. A missing
+feed is labelled. The detail view charts the last 48 distinct hardware
+samples seen during the session.
 Where the receiver has recorded history, it also shows the last two hours
 in 150-second intervals. Each interval shows peaks except for power, which
 uses the mean. Blanks mark gaps and a dot marks zero. The charts show
 hardware use only. Use Audit for node events.
 
-The panels refresh every five seconds while open. They read up to 16
+The panels refresh every 15 seconds while open, backing off to 60 seconds
+after errors. Help pauses polling, as does focus loss where the terminal
+reports it. They read up to 16
 Systemscape v1 frames and their history from `/run/telemetry` if that directory
 exists, otherwise from `/var/lib/stratum-telemetry`. Opening frames signals
 demand to an existing [telemetry daemon](../../docs/crates/stratum-telemetry.md)
@@ -330,6 +343,26 @@ connection. Verify the receiver's SSH host key and set up batch login first.
 The node DID check precedes the read. The receiver is identified by SSH,
 and its readings depend on its own peer configuration. The client sends
 no operator key or signed admin request to the receiver.
+
+### Coding
+
+Press capital `C`, choose with `j` and `k` or the arrow keys, then press Enter
+to review. Press `y` to launch or Esc to cancel. With a local choice, the
+client runs `codex`, `claude`, `opencode` or `agy` from your PATH in the
+directory shown. The selected tool has your normal local permissions.
+Exit it to return to the operator interface.
+
+For the workspace choice, add these flags to your usual `stratum tui` command.
+
+```sh
+--member-origin https://node.example --member-key-file ~/.config/stratum/member.nsec
+```
+
+This opens a separate `stratum attach` through the HTTPS member gate.
+It requires an active membership and can start a workspace. It never
+defaults to the operator key. Select a work shell and run the tool you want
+there. The TUI sends no commands into a running session. Detach with
+Ctrl-b then d to return. See [workspace tabs](../../docs/workspace-defaults.md).
 
 ## Bootstrap walk-through
 

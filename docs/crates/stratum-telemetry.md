@@ -19,9 +19,34 @@ The [Stratum TUI hardware panels](../../crates/stratum-node-cli/README.md#hardwa
 | `--dir` | `TELEMETRY_DIR` | `/var/lib/stratum-telemetry` | The frame and history files, mounted into workspaces. Made `0755`. |
 | `--state-dir` | `TELEMETRY_STATE_DIR` | `/var/lib/stratum-telemetry-state` | Private state: the probe's own slot recording. Made `0700`. |
 | `--peer NAME=DID` | `TELEMETRY_PEERS` | at least one | A peer, by the name it has in the directory and its node DID. Repeat the flag or comma-separate the variable. A repeated name or DID, the local name, or a bad DID refuses the start. |
+| `--activity-port` | `TELEMETRY_ACTIVITY_PORT` | off | Read numeric activity gauges on request from a local Systemscape OpenMetrics exporter at this loopback port. |
 | `--no-record` | none | off | Do not record this host's slots; peers then get no catch-up history. |
 
 The unit is `deploy/host/stratum-telemetry.service`; the example environment file, `deploy/examples/telemetry.example.env`, lists the variables with no values.
+
+## Activity counts
+
+Activity uses the existing frame-open demand watch. Only that tab also
+opens the empty `.activity` marker. On a due want the daemon can set
+`"activity":true`. A peer that opts in includes one summary in the next
+scheduled frame when there is room. There are no extra federation messages
+or activity history batches. Allow a want and a frame interval for the first
+peer counts. Old peers continue to send hardware. A request already sent
+can receive its one reply after the viewer leaves.
+
+To share counts, run `systemscape --metrics 127.0.0.1:9464` under the
+account whose activity should be counted. Configure that host's telemetry
+daemon with `TELEMETRY_ACTIVITY_PORT=9464`. Leave it unset to keep sharing
+hardware only. Check who can read the telemetry directory and which peers
+are configured before enabling this. Frames are visible to all users with
+read access, including workspaces with the directory mounted.
+
+The daemon reads at most 64 KiB from loopback at most once per 30 seconds
+on demand. Only five numeric gauges can enter the optional `activity`
+object. They count active, errored and stuck sessions, plus retained tool
+and failure records for the current UTC day. The daemon drops all text,
+including project, session and file names. A missing or slow exporter
+leaves the hardware frame usable. The same escaped 4,096-byte limit applies.
 
 ## Messages
 
@@ -29,8 +54,8 @@ Three message kinds, each `<PREFIX><sender name>:<JSON>`, at most the federation
 
 | Prefix | Body | Meaning |
 |---|---|---|
-| `STRATUM_TELEMETRY:` | a `systemscape --probe` frame, `{"v":1,…}` | A live frame, unchanged from the timer script that this daemon replaced, so an older peer still reads it. |
-| `STRATUM_TELEMETRY_WANT:` | `{"v":1,"since":T}` | Someone on the sender is watching: send frames, and every recorded slot that opened after `T`. |
+| `STRATUM_TELEMETRY:` | a `systemscape --probe` frame, `{"v":1,…}` | A live v1 frame with optional activity counts. |
+| `STRATUM_TELEMETRY_WANT:` | `{"v":1,"since":T}` | Send frames and slots opened after `T`. The optional `activity` flag requests counts once. |
 | `STRATUM_TELEMETRY_HISTORY:` | `{"v":1,"rows":[…]}` | Recorded 150-second slots in `systemscape --record` row format, merged by slot time on arrival. |
 
 The sender name inside a message is informational. The receiver names files after the peer it configured for the verified sender DID, never after the content.

@@ -71,6 +71,7 @@ pub(crate) struct Tick<'a> {
 struct PeerWant {
     rumor_id: String,
     received_at: u64,
+    activity: bool,
 }
 
 /// Per-peer progress.
@@ -90,6 +91,8 @@ pub(crate) struct Bridge {
     peers: Vec<Peer>,
     state: Vec<PeerState>,
     demand_at: Option<Instant>,
+    activity_at: Option<Instant>,
+    pub(crate) activity: crate::activity::Activity,
     watching: bool,
     want_sent_at: Option<Instant>,
     polled_at: Option<Instant>,
@@ -115,6 +118,8 @@ impl Bridge {
             peers,
             state,
             demand_at: None,
+            activity_at: None,
+            activity: crate::activity::Activity::default(),
             watching: false,
             want_sent_at: None,
             polled_at: None,
@@ -122,6 +127,15 @@ impl Bridge {
             exported_at: None,
             last_error: None,
         }
+    }
+
+    pub(crate) fn request_activity(&mut self, now: Instant) {
+        self.activity_at = Some(now);
+    }
+
+    fn activity_requested(&self, now: Instant) -> bool {
+        self.activity_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(20))
     }
 
     fn is_watching(&self, now: Instant) -> bool {
@@ -173,13 +187,17 @@ impl Bridge {
             // a view with no file to read never signals that it is watching.
             self.write_local_frame(tick, &mut log);
         }
+        // While an Activity viewer is present, renew on its next actual
+        // read. A grace-period tick alone must never request agent counts.
+        let activity_read = self.activity_at == Some(tick.now);
         if watching
+            && (activity_read || !self.activity_requested(tick.now))
             && self
                 .want_sent_at
                 .is_none_or(|at| tick.now.duration_since(at) >= WANT_EVERY)
         {
             self.want_sent_at = Some(tick.now);
-            self.send_wants(node, &mut log);
+            self.send_wants(node, &mut log, tick.now);
         }
         let interval = if watching || self.is_serving(tick.unix) {
             POLL_ACTIVE
@@ -219,6 +237,12 @@ impl Bridge {
             if self.local_written != Some(*at) {
                 self.local_written = Some(*at);
                 let name = format!("{}.json", self.name);
+                let enriched = if self.activity_requested(tick.now) {
+                    self.activity.enrich(line, tick.now)
+                } else {
+                    None
+                };
+                let line = enriched.as_deref().unwrap_or(line);
                 if let Err(e) =
                     files::write_atomic(&self.dir, &name, format!("{line}\n").as_bytes(), None)
                 {
@@ -260,10 +284,11 @@ impl Bridge {
             .unwrap_or(0)
     }
 
-    fn send_wants(&mut self, node: &mut dyn Node, log: &mut Vec<String>) {
+    fn send_wants(&mut self, node: &mut dyn Node, log: &mut Vec<String>, now: Instant) {
+        let activity = self.activity_at == Some(now);
         for i in 0..self.peers.len() {
             let since = self.held_since(&self.peers[i]);
-            let content = wire::want(&self.name, since);
+            let content = wire::want(&self.name, since, activity);
             if let Err(e) = node.send(&self.peers[i].did, &content) {
                 let why = format!("want to {}: {e:#}", self.peers[i].name);
                 self.error(why, log);
@@ -307,7 +332,7 @@ impl Bridge {
                         }
                     }
                 }
-                Some(Message::Want { since }) if !want_seen[i] => {
+                Some(Message::Want { since, activity }) if !want_seen[i] => {
                     want_seen[i] = true;
                     let seen_before = self.state[i]
                         .want
@@ -318,6 +343,7 @@ impl Bridge {
                         self.state[i].want = Some(PeerWant {
                             rumor_id: entry.rumor_id.clone(),
                             received_at,
+                            activity,
                         });
                         if unix.saturating_sub(received_at) < WANT_TTL_SECS {
                             self.send_history(i, since, unix, node, log);
@@ -406,7 +432,16 @@ impl Bridge {
             if !due || tick.now.duration_since(*at) > FRAME_FRESH {
                 continue;
             }
-            let Some(content) = wire::frame(&self.name, line) else {
+            let requested = self.state[i]
+                .want
+                .as_mut()
+                .is_some_and(|w| std::mem::take(&mut w.activity));
+            let content = requested
+                .then(|| self.activity.enrich(line, tick.now))
+                .flatten()
+                .and_then(|frame| wire::frame(&self.name, &frame))
+                .or_else(|| wire::frame(&self.name, line));
+            let Some(content) = content else {
                 self.error("frame too large for one message".into(), log);
                 continue;
             };

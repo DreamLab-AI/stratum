@@ -16,6 +16,7 @@ use inotify::{EventMask, Inotify, WatchMask};
 pub(crate) struct Demand {
     inotify: Inotify,
     buffer: Vec<u8>,
+    pub(crate) activity: bool,
 }
 
 impl Demand {
@@ -28,6 +29,7 @@ impl Demand {
             .with_context(|| format!("watch {}", dir.display()))?;
         Ok(Self {
             inotify,
+            activity: false,
             buffer: vec![0; 4096],
         })
     }
@@ -35,6 +37,7 @@ impl Demand {
     /// Drain pending events without blocking; true when any was a viewer
     /// opening a frame file since the last call.
     pub(crate) fn seen(&mut self) -> Result<bool> {
+        self.activity = false;
         let mut seen = false;
         loop {
             match self.inotify.read_events(&mut self.buffer) {
@@ -42,6 +45,7 @@ impl Demand {
                     let mut any = false;
                     for event in events {
                         any = true;
+                        self.activity |= event.name == Some(OsStr::new(".activity"));
                         seen |= !event.mask.contains(EventMask::ISDIR)
                             && event.name.is_some_and(is_frame_file);
                     }
@@ -95,5 +99,12 @@ mod tests {
         let _ = std::fs::read(dir.path().join("peer-a.json")).unwrap();
         assert!(demand.seen().unwrap(), "a viewer read");
         assert!(!demand.seen().unwrap(), "drained");
+        assert!(!demand.activity);
+        crate::files::write_atomic(dir.path(), ".activity", b"", None).unwrap();
+        let _ = std::fs::read(dir.path().join(".activity")).unwrap();
+        assert!(!demand.seen().unwrap());
+        assert!(demand.activity);
+        assert!(!demand.seen().unwrap());
+        assert!(!demand.activity);
     }
 }

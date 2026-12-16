@@ -16,6 +16,7 @@
 //! it writes to local disk only. `--no-record` stops the probe whenever no
 //! frames are needed, at the price of no catch-up.
 
+mod activity;
 mod bridge;
 mod demand;
 mod files;
@@ -81,6 +82,9 @@ struct Args {
     /// Do not record this host's slots; peers then get no catch-up history.
     #[arg(long)]
     no_record: bool,
+    /// Share aggregate activity on request from Systemscape metrics on 127.0.0.1.
+    #[arg(long, env = "TELEMETRY_ACTIVITY_PORT")]
+    activity_port: Option<u16>,
 }
 
 fn main() -> ExitCode {
@@ -152,6 +156,7 @@ fn run(args: Args) -> Result<()> {
         .with_context(|| format!("create {}", args.state_dir.display()))?;
     fs::set_permissions(&args.state_dir, fs::Permissions::from_mode(0o700))?;
 
+    files::write_atomic(&args.dir, ".activity", b"", None)?;
     let mut demand = demand::Demand::watch(&args.dir)?;
     let recording = if args.no_record {
         probe::Recording::Off
@@ -172,6 +177,7 @@ fn run(args: Args) -> Result<()> {
         if args.no_record { "off" } else { "on" }
     );
     let mut bridge = Bridge::new(args.name, args.dir, probe.record_path(), peers);
+    bridge.activity.port = args.activity_port;
     let mut demand_error = false;
     loop {
         let seen = match demand.seen() {
@@ -189,6 +195,9 @@ fn run(args: Args) -> Result<()> {
         };
         let now = Instant::now();
         let unix = unix_now();
+        if demand.activity {
+            bridge.request_activity(now);
+        }
         let changed = if bridge.needs_probe(now, unix) {
             probe.ensure_running(now)
         } else {

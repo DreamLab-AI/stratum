@@ -3,6 +3,9 @@
 export LC_ALL=C
 dir=/var/lib/stratum-telemetry
 [ -d /run/telemetry ] && dir=/run/telemetry
+if [ "$activity" = 1 ] && [ -f "$dir/.activity" ] && [ ! -L "$dir/.activity" ]; then
+    dd if="$dir/.activity" iflag=nofollow,nonblock bs=1 count=1 status=none >/dev/null
+fi
 n=0
 for frame in "$dir"/*.json; do
     [ -f "$frame" ] && [ ! -L "$frame" ] || continue
@@ -12,7 +15,7 @@ for frame in "$dir"/*.json; do
     [ "${#name}" -le 16 ] || continue
     stamp=$(stat -c %Y "$frame" 2>/dev/null) || continue
     printf '%s\0%s\0' "$name" "$stamp"
-    dd if="$frame" iflag=nofollow,nonblock bs=8192 count=1 status=none
+    dd if="$frame" iflag=nofollow,nonblock bs=32768 count=1 status=none
     printf '\0'
     history="$dir/$name.history.jsonl"
     if [ -f "$history" ] && [ ! -L "$history" ]; then

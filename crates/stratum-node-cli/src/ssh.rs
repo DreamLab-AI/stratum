@@ -254,7 +254,7 @@ fn run_local(script: &str) -> Result<(i32, Vec<u8>), CliError> {
         Path::new("sh"),
         &["-c".to_owned(), script.to_owned()],
         b"",
-        MAX_NODE_CHECK_BYTES,
+        (MAX_NODE_CHECK_BYTES, COMMAND_LIMIT),
         "sh",
         CliError::TimedOut("the host check did not finish within the time allowed".to_owned()),
         &StderrSink::terminal(),
@@ -333,7 +333,7 @@ impl SshRemote {
             &self.program,
             &self.arguments(script)?,
             stdin,
-            max_out,
+            (max_out, COMMAND_LIMIT),
             "ssh",
             CliError::TimedOut(format!(
                 "ssh did not finish within {} seconds; check that `ssh {}` works from this \
@@ -854,7 +854,7 @@ fn run_bounded(
     program: &Path,
     args: &[String],
     stdin: &[u8],
-    max_out: usize,
+    (max_out, timeout): (usize, Duration),
     what: &str,
     timed_out: CliError,
     sink: &StderrSink,
@@ -909,7 +909,7 @@ fn run_bounded(
         if let Some(status) = child.try_wait().ok().flatten() {
             break if over { None } else { status.code() };
         }
-        if started.elapsed() >= COMMAND_LIMIT {
+        if started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
             let _ = writer.join();
@@ -1348,11 +1348,16 @@ fn private_run_directory() -> Result<PathBuf, CliError> {
 /// Run the fixed telemetry reader, with the same transport restrictions and
 /// output bounds as the host checks. Never ask for input over the TUI.
 #[cfg(feature = "tui")]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "matches the activity flag on the wire"
+)]
 pub(crate) fn hardware_read(
     remote: Option<(&Path, &str)>,
+    activity: bool,
     sink: &StderrSink,
 ) -> Result<Vec<u8>, CliError> {
-    const LIMIT: usize = 512 * 1024;
+    const LIMIT: usize = 1024 * 1024;
     let (program, args) = match remote {
         Some((program, dest)) => {
             check_destination(dest)?;
@@ -1366,8 +1371,12 @@ pub(crate) fn hardware_read(
     let (code, bytes) = run_bounded(
         program,
         &args,
-        include_bytes!("tui/hardware.sh"),
-        LIMIT,
+        if activity {
+            concat!("activity=1\n", include_str!("tui/hardware.sh")).as_bytes()
+        } else {
+            concat!("activity=0\n", include_str!("tui/hardware.sh")).as_bytes()
+        },
+        (LIMIT, Duration::from_secs(7)),
         "telemetry reader",
         CliError::TimedOut("telemetry reader timed out".into()),
         sink,
