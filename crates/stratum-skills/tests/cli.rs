@@ -841,8 +841,11 @@ fn bound_store_preserves_base_and_rejects_conflicting_or_incomplete_inputs() {
             .output()
             .unwrap()
     };
+    check_named_requirements(root, &server, build);
     let output = build("store");
     assert!(output.status.success(), "{output:?}");
+    let text = fs::read_to_string(root.join("store/local/SKILL.md")).unwrap();
+    assert!(text.contains(&server) && !text.contains("app:notes"));
     assert_eq!(
         fs::metadata(root.join("store"))
             .unwrap()
@@ -880,4 +883,67 @@ fn bound_store_preserves_base_and_rejects_conflicting_or_incomplete_inputs() {
     fs::remove_file(root.join("bound/skills/notes/SKILL.md")).unwrap();
     assert!(!build("missing").status.success());
     assert!(!root.join("missing/index.json").exists());
+}
+
+fn check_named_requirements(
+    root: &std::path::Path,
+    server: &str,
+    build: impl Fn(&str) -> std::process::Output,
+) {
+    let write = |path: &str, contents: &str| {
+        fs::write(root.join(path), contents).expect("write native catalogue");
+    };
+    let native = "[[skill]]\nname='local'\naction='keep'\nclass='sidecar'\nmcp=['app:notes']\n";
+    write(
+        "native/catalogue.toml",
+        &native.replace("app:notes", "app:../invalid"),
+    );
+    assert!(
+        !build("invalid").status.success(),
+        "unexpected build status for application requirement"
+    );
+    write(
+        "native/catalogue.toml",
+        &native.replace("app:notes", server),
+    );
+    assert!(
+        !build("raw").status.success(),
+        "unexpected build status for application requirement"
+    );
+    write(
+        "native/catalogue.toml",
+        &native.replace("app:notes", "app:absent"),
+    );
+    assert!(
+        build("unbound").status.success(),
+        "unexpected build status for application requirement"
+    );
+    assert!(
+        fs::read_to_string(root.join("unbound/local/SKILL.md"))
+            .expect("read unbound skill")
+            .contains("app:absent"),
+        "missing requirement was lost"
+    );
+    write(
+        "registry.json",
+        r#"{"mcpServers":{"app:absent":{"command":"true"}}}"#,
+    );
+    let checked = Command::new(env!("CARGO_BIN_EXE_stratum-skills"))
+        .current_dir(root)
+        .args([
+            "check",
+            "--store",
+            "unbound",
+            "--mcp",
+            "registry.json",
+            "--sidecars",
+            "none",
+        ])
+        .output()
+        .expect("check unresolved application");
+    assert!(
+        checked.status.success() && stdout(&checked).contains("application absent is not bound"),
+        "{checked:?}"
+    );
+    write("native/catalogue.toml", native);
 }

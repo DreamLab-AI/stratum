@@ -142,7 +142,12 @@ pub(crate) fn check(
         }
         for m in &s.mcp {
             if !report.mcp.contains_key(m) {
-                let p = if let Some(id) = crate::profile::pod_server(m) {
+                let p = if let Some(app) = m.strip_prefix("app:") {
+                    Probe {
+                        ok: false,
+                        detail: format!("application {app} is not bound for this member"),
+                    }
+                } else if let Some(id) = crate::profile::pod_server(m) {
                     match crate::reach::capability(apps, id) {
                         Ok(()) => Probe {
                             ok: true,

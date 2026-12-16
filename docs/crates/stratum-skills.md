@@ -347,3 +347,15 @@ stratum-skills build --strict --source "$SOURCE" --catalogue deploy/skills/catal
 Use trusted committed sources and a new output directory. The loader skips hidden paths, `__pycache__`, `node_modules` and `target` directories. A broken replacement fails the build even without `--strict`. Base files never fill holes in a replacement. The base catalogue still controls which names can ship. An ordinary `adapt` entry rewrites known memory and skill references and appends migration instructions. Review the actual commands before relying on them.
 
 Check the generated index, directory digests and egress list. Mount the new store read-only on a test workspace, run `stratum-skills check` there and exercise each affected workflow with a consenting test member. A passing dependency check does not exercise the workflow itself.
+
+### Named applications
+
+A replacement can depend on an application skill by name. For example, when replacing an existing review workflow, add this line to its overlay catalogue entry.
+
+```toml
+mcp = ["app:notes"]
+```
+
+Build with the [member’s bindings and base profile](../pod-applications.md#per-member-workhorse-stores). The builder looks up the exact application skill name in the validated bindings and records its private pod server in the replacement. Several workflows can use the same installation. The binding grants no additional tools or pod access.
+
+Without a matching binding, the requirement stays visible in the index. The dependency report explains what is missing, the skill server marks the workflow unavailable and projection skips its link. A shared MCP entry of the same name cannot satisfy it. Rebuild after installing or replacing the application. Keep each resulting store private to its member and use the current source build of stratum-skills for both building and serving.

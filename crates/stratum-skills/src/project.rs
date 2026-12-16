@@ -754,10 +754,10 @@ fn link_skills(
     };
     let usable = |skill: &IndexEntry| {
         (inputs.usable)(skill)
-            && skill
-                .mcp
-                .iter()
-                .all(|m| crate::profile::pod_server(m).is_none() || live_pods.contains(m))
+            && skill.mcp.iter().all(|m| {
+                !m.starts_with("app:")
+                    && (crate::profile::pod_server(m).is_none() || live_pods.contains(m))
+            })
     };
     let catalogued: Vec<&str> = of(Origin::Reviewed).map(|s| s.name.as_str()).collect();
     for s in of(Origin::Reviewed).filter(|s| s.tier0) {

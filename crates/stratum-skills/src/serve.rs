@@ -225,7 +225,9 @@ impl Server {
                     }
                 }
                 for name in &d.entry.mcp {
-                    if let Some(id) = crate::profile::pod_server(name) {
+                    if let Some(app) = name.strip_prefix("app:") {
+                        missing.push(format!("application {app} is not bound for this member"));
+                    } else if let Some(id) = crate::profile::pod_server(name) {
                         let check = applications
                             .entry(name.clone())
                             .or_insert_with(|| crate::reach::capability(&self.apps, id));

@@ -122,7 +122,7 @@ pub(crate) fn build(
 ) -> Result<Report> {
     let mut replacements = BTreeMap::new();
     if let Some(dir) = overlay {
-        for e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
+        for mut e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
             if e.action != Action::Keep
                 || !entries
                     .iter()
@@ -139,6 +139,20 @@ pub(crate) fn build(
                     .any(|app| e.mcp.iter().any(|server| app.mcp.contains(server)))
             }) {
                 bail!("{}: replacement reuses a bound installation", e.name);
+            }
+            // Only a validated member binding can satisfy a named application.
+            // Preserve unresolved requirements so diagnostics can explain the omission.
+            for server in &mut e.mcp {
+                if let Some(name) = server.strip_prefix("app:") {
+                    crate::catalogue::check_name(name).map_err(|why| {
+                        anyhow::anyhow!("{}: invalid application {name}: {why}", e.name)
+                    })?;
+                    if let Some(app) =
+                        bindings.and_then(|b| b.entries.iter().find(|a| a.name == name))
+                    {
+                        server.clone_from(&app.mcp[0]);
+                    }
+                }
             }
             replacements.insert(e.name.clone(), (dir, e));
         }
