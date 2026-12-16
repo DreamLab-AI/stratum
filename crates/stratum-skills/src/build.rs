@@ -122,7 +122,7 @@ pub(crate) fn build(
 ) -> Result<Report> {
     let mut replacements = BTreeMap::new();
     if let Some(dir) = overlay {
-        for mut e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
+        for e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
             if e.action != Action::Keep
                 || !entries
                     .iter()
@@ -139,20 +139,6 @@ pub(crate) fn build(
                     .any(|app| e.mcp.iter().any(|server| app.mcp.contains(server)))
             }) {
                 bail!("{}: replacement reuses a bound installation", e.name);
-            }
-            // Only a validated member binding can satisfy a named application.
-            // Preserve unresolved requirements so diagnostics can explain the omission.
-            for server in &mut e.mcp {
-                if let Some(name) = server.strip_prefix("app:") {
-                    crate::catalogue::check_name(name).map_err(|why| {
-                        anyhow::anyhow!("{}: invalid application {name}: {why}", e.name)
-                    })?;
-                    if let Some(app) =
-                        bindings.and_then(|b| b.entries.iter().find(|a| a.name == name))
-                    {
-                        server.clone_from(&app.mcp[0]);
-                    }
-                }
             }
             replacements.insert(e.name.clone(), (dir, e));
         }
@@ -183,6 +169,13 @@ pub(crate) fn build(
         // references or tools into a native port, even on a partial build.
         let replacement = replacements.get(&entry.name);
         let (root, entry) = replacement.map_or((source, entry), |(root, e)| (*root, e));
+        let resolved;
+        let entry = if entry.mcp.iter().any(|m| m.starts_with("app:")) {
+            resolved = resolve_applications(entry.clone(), bindings)?;
+            &resolved
+        } else {
+            entry
+        };
         let binding = bindings.filter(|b| b.entries.iter().any(|e| e.name == entry.name));
         let root = binding.map_or(root, |b| b.source.as_path());
         let staged = match stage(
@@ -223,6 +216,25 @@ pub(crate) fn build(
     fs::write(out.join("egress-allowlist.txt"), allow)?;
     write_index(out, index)?;
     Ok(report)
+}
+
+fn resolve_applications(
+    mut entry: Entry,
+    bindings: Option<&crate::bindings::Bindings>,
+) -> Result<Entry> {
+    // Only a validated member binding can satisfy a named application.
+    // Preserve unresolved requirements so diagnostics can explain the omission.
+    for server in &mut entry.mcp {
+        if let Some(name) = server.strip_prefix("app:") {
+            crate::catalogue::check_name(name).map_err(|why| {
+                anyhow::anyhow!("{}: invalid application {name}: {why}", entry.name)
+            })?;
+            if let Some(app) = bindings.and_then(|b| b.entries.iter().find(|a| a.name == name)) {
+                server.clone_from(&app.mcp[0]);
+            }
+        }
+    }
+    Ok(entry)
 }
 
 /// Reads the skill in `dir` as `entry` describes it and addresses the result.

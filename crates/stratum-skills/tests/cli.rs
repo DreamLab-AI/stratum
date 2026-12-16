@@ -946,4 +946,29 @@ fn check_named_requirements(
         "{checked:?}"
     );
     write("native/catalogue.toml", native);
+    let standalone = Command::new(env!("CARGO_BIN_EXE_stratum-skills"))
+        .current_dir(root)
+        .args([
+            "build",
+            "--strict",
+            "--source",
+            "native",
+            "--catalogue",
+            "native/catalogue.toml",
+            "--bindings",
+            "bound",
+            "--base-profile",
+            "base/profile.toml",
+            "--out",
+            "standalone",
+        ])
+        .output()
+        .expect("build native catalogue without overlay");
+    assert!(standalone.status.success(), "{standalone:?}");
+    let skill =
+        fs::read_to_string(root.join("standalone/local/SKILL.md")).expect("standalone workflow");
+    assert!(
+        skill.contains(server) && !skill.contains("app:notes"),
+        "standalone binding missing"
+    );
 }

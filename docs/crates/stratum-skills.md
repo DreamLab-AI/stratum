@@ -350,12 +350,21 @@ Check the generated index, directory digests and egress list. Mount the new stor
 
 ### Named applications
 
-A replacement can depend on an application skill by name. For example, when replacing an existing review workflow, add this line to its overlay catalogue entry.
+A reviewed workflow can depend on an application skill by name. Add this line to its catalogue entry in either a standalone project or a replacement overlay.
 
 ```toml
 mcp = ["app:notes"]
 ```
 
-Build with the [member’s bindings and base profile](../pod-applications.md#per-member-workhorse-stores). The builder looks up the exact application skill name in the validated bindings and records its private pod server in the replacement. Several workflows can use the same installation. The binding grants no additional tools or pod access.
+A project that owns all its skill directories can build directly from its own catalogue. Set PROJECT_SKILLS to the directory containing catalogue.toml and the skill directories. Use a fresh destination for each member.
+
+```sh
+stratum-skills build --strict --source "$PROJECT_SKILLS" \
+  --catalogue "$PROJECT_SKILLS/catalogue.toml" \
+  --bindings "$BINDINGS" --base-profile deploy/workhorse/profile.toml \
+  --out "$NEW_STORE"
+```
+
+Build with the [member’s bindings and base profile](../pod-applications.md#per-member-workhorse-stores). The builder looks up the exact application skill name in the validated bindings and records its private pod server in the workflow. Several workflows can use the same installation. The binding grants no additional tools or pod access.
 
 Without a matching binding, the requirement stays visible in the index. The dependency report explains what is missing, the skill server marks the workflow unavailable and projection skips its link. A shared MCP entry of the same name cannot satisfy it. Rebuild after installing or replacing the application. Keep each resulting store private to its member and use the current source build of stratum-skills for both building and serving.
