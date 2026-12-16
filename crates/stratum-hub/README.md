@@ -26,7 +26,9 @@ The workspace's socket bridge turns a socket named `<name>-<port>.sock` into
 `<name>:<port>`, so a resident server is `http://stratum-hub:9720/<name>/mcp`
 inside the workspace. A per-connection socket has no `-<port>` suffix, so the
 bridge's TCP scan ignores it; reach it with the bridge's `stdio --socket`
-mode.
+mode. The exact name `pod-<32 lowercase hex digits>` is reserved for a private
+installation, including IDs made entirely of digits. Use a separate socket
+directory for each member and keep it out of the shared TCP relay directory.
 
 ## Install and run
 

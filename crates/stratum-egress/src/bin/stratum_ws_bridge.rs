@@ -79,6 +79,11 @@ fn sidecar_sockets(dir: &Path) -> Vec<(String, u16, PathBuf)> {
             let file = e.file_name().to_string_lossy().into_owned();
             let stem = file.strip_suffix(".sock")?;
             let (name, port) = stem.rsplit_once('-')?;
+            // The hub permits numeric installation IDs. Even a zero-padded
+            // ID that parses as u16 belongs exclusively to the stdio bridge.
+            if name == "pod" && port.len() == 32 {
+                return None;
+            }
             let port: u16 = port.parse().ok()?;
             let valid = !name.is_empty()
                 && name
@@ -271,6 +276,19 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
+
+    #[test]
+    fn numeric_installations_are_never_exposed_as_tcp_ports() {
+        let dir = tempfile::tempdir().expect("directory");
+        for name in [format!("pod-{:032}.sock", 8080), "pod-8080.sock".to_owned()] {
+            std::os::unix::net::UnixListener::bind(dir.path().join(name)).expect("bind");
+        }
+        let sockets = sidecar_sockets(dir.path());
+        assert_eq!(
+            sockets,
+            vec![("pod".into(), 8080, dir.path().join("pod-8080.sock"))]
+        );
+    }
 
     fn pair(name: &str) -> (UnixListener, PathBuf) {
         let dir = std::env::temp_dir().join(format!("wsb-{}-{name}", std::process::id()));

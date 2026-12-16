@@ -477,8 +477,12 @@ pub(crate) fn is_valid_name(name: &str) -> bool {
 /// The workspace bridge exposes `<name>-<port>.sock`; a per-connection
 /// socket must never look like one.
 fn looks_like_bridge_socket(name: &str) -> bool {
-    name.rsplit_once('-')
-        .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+    // Installation IDs may consist entirely of digits. The workspace
+    // bridge reserves the exact pod-<32 hex digits> form for private stdio.
+    name.rsplit_once('-').is_some_and(|(prefix, tail)| {
+        !(tail.is_empty() || prefix == "pod" && tail.len() == 32)
+            && tail.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 fn has_nul(text: &str) -> bool {
@@ -820,7 +824,13 @@ mod tests {
 
     #[test]
     fn a_per_connection_name_must_not_look_like_a_bridge_socket() {
-        for name in ["memory-8080", "stratum-hub-9720", "x-1"] {
+        for name in [
+            "memory-8080",
+            "stratum-hub-9720",
+            "x-1",
+            "pod-00080",
+            "other-00000000000000000000000000000001",
+        ] {
             let text = base(&format!(
                 "[[server]]\nname = \"{name}\"\nkind = \"per_connection\"\ncommand = \"/bin/sh\"\n"
             ));
@@ -833,6 +843,11 @@ mod tests {
             "[[server]]\nname = \"memory-v2\"\nkind = \"per_connection\"\ncommand = \"/bin/sh\"\n",
         );
         assert!(Config::parse(&ok).is_ok(), "a non-numeric suffix is fine");
+        let pod = ok.replace("memory-v2", &format!("pod-{:032}", 8080));
+        assert!(
+            Config::parse(&pod).is_ok(),
+            "a numeric installation is valid"
+        );
     }
 
     #[test]

@@ -164,7 +164,7 @@ const FAKE_SLOTS_RUNNER: &str = "stratum-runner-fake-slots";
 
 /// Runs `cargo build --bins` for `packages`; the executables cargo reports
 /// by target name, or cargo's standard error.
-fn cargo_bins(packages: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
+pub(crate) fn cargo_bins(packages: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
     let mut selection: Vec<&str> = Vec::new();
     for package in packages {
         selection.extend(["-p", package]);

@@ -27,6 +27,8 @@
 //!   a result body, and cannot act on a member's installation.
 //! - E3b.30: no lease secret or signing key anywhere after a scenario.
 
+mod private_hub;
+
 use std::time::Duration;
 
 use serde_json::Value;
@@ -933,6 +935,8 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
         assert!(out.status.success(), "{out:?}");
         out
     };
+    let hub = private_hub::PrivateHub::start(&owner.key, stack.node.gate(), id, worker);
+    hub.assert_available(private_hub::State::Ready);
     // The provider fixture accepts precisely the signed CLI and MCP calls.
     // Assert the controller supplied the real identity and original request.
     std::thread::scope(|scope| {
@@ -945,8 +949,23 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
                 check_provider(&listener, pk, application, id, probe);
             });
         }
-        exercise_calls(probe, id, member_input);
+        exercise_calls(probe, id, member_input, &hub);
     });
+    // Even a hub pointed at a known installation cannot sign for another owner.
+    let other = stack.member("other-extension-user", b"separate");
+    let foreign = private_hub::PrivateHub::start(&other.key, stack.node.gate(), id, worker);
+    assert_bridge_denied(probe, &foreign);
+    stack.as_member(&owner, &["app", "stop", id, "--yes"]).ok();
+    assert_eq!(
+        discover()["state"],
+        "stopped",
+        "paused service still available"
+    );
+    assert_bridge_denied(probe, &hub);
+    assert_sidecar_audit(&stack, probe);
+}
+
+fn assert_sidecar_audit(stack: &WorkStack, probe: &Probe) {
     let audit = stack.audit();
     assert_eq!(
         audit
@@ -959,12 +978,6 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
     assert!(
         !format!("{audit:?}").contains("private-echo-test"),
         "audit leaked arguments"
-    );
-    stack.as_member(&owner, &["app", "stop", id, "--yes"]).ok();
-    assert_eq!(
-        discover()["state"],
-        "stopped",
-        "paused service still available"
     );
 }
 
@@ -1024,6 +1037,7 @@ fn exercise_calls(
     probe: &Probe,
     id: &str,
     member_input: impl Fn(&[&str], &[u8]) -> std::process::Output,
+    hub: &private_hub::PrivateHub,
 ) {
     let direct = member_input(
         &["--json", "app", "invoke", id, &probe.tool, "--yes"],
@@ -1035,9 +1049,7 @@ fn exercise_calls(
         Some(&probe.expected),
         "CLI reply: {value}"
     );
-    exercise_bridge(probe, id, |frames| {
-        member_input(&["app", "mcp", id], frames)
-    });
+    exercise_bridge(probe, id, |frames| hub.invoke(frames));
     for step in &probe.steps {
         let call = member_input(
             &["--json", "app", "invoke", id, &step.tool, "--yes"],
@@ -1053,7 +1065,7 @@ fn exercise_calls(
     }
 }
 
-fn exercise_bridge(probe: &Probe, id: &str, invoke: impl FnOnce(&[u8]) -> std::process::Output) {
+fn bridge_requests(probe: &Probe) -> Vec<u8> {
     use std::io::Write;
     let mut frames = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
@@ -1062,7 +1074,26 @@ fn exercise_bridge(probe: &Probe, id: &str, invoke: impl FnOnce(&[u8]) -> std::p
     let call = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":probe.tool,"arguments":probe.arguments}});
     writeln!(frames, "{call}").expect("MCP call");
-    let out = invoke(&frames);
+    frames
+}
+
+fn assert_bridge_denied(probe: &Probe, hub: &private_hub::PrivateHub) {
+    hub.assert_available(private_hub::State::Unavailable);
+    let out = hub.invoke(&bridge_requests(probe));
+    let replies = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("MCP denial"))
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    for (reply, id, code) in [(&replies[1], 2, -32002), (&replies[2], 3, -32003)] {
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+        assert!(reply.get("result").is_none(), "unexpected result: {reply}");
+    }
+}
+
+fn exercise_bridge(probe: &Probe, id: &str, invoke: impl FnOnce(&[u8]) -> std::process::Output) {
+    let out = invoke(&bridge_requests(probe));
     let responses = String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("MCP frame"))

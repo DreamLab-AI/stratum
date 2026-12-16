@@ -145,7 +145,9 @@ STRATUM_TEST_SIDECAR_DIR=/absolute/path/to/package \
   cargo test --locked -p stratum-e2e --test e2e external_sidecar_contract -- --ignored
 ```
 
-The test checks catalogue approval, installation, readiness, responses, the installation identifier, audit counts and stop. Test the pinned image on the tenant daemon separately before deployment.
+The test installs the application for a temporary member and starts a private hub. It checks the reviewed skill store and all four harness configurations, then compares the signed CLI response with the response through the workspace stdio bridge. It checks that a second member who knows the installation ID can neither list nor invoke the tools. It repeats those checks as the owner after stopping the application, verifies the audit count and checks that reprojection removes the server and skill links. Test the pinned image on the tenant daemon separately before deployment.
+
+To test the publisher’s actual skill, set `STRATUM_TEST_SIDECAR_BINDER` to a trusted executable that supports `bind NEW_DIRECTORY PACKAGE_DIRECTORY BUILD_SHA256 INSTALLATION_ID`. The test computes the digest of the package’s build.json and supplies the temporary installation ID. The binder must produce the [private binding inputs](#per-member-workhorse-stores). Without this option the test uses a minimal skill. A digest computed inside the test cannot replace independent release approval.
 
 
 For a shared tool with a `stratum_provider` argument, the external test checks the authenticated identity and argument binding for the CLI and MCP calls. By default a synthetic listener returns the expected object. To exercise an actual broker, set `STRATUM_TEST_PROVIDER_FIXTURE` to a trusted, offline executable. It receives one synthetic frame on standard input and writes its broker reply on standard output. No live accounts, credentials or destinations belong in this test.

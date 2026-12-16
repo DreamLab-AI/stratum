@@ -231,6 +231,9 @@ pub(crate) fn probe_sidecar(dir: &Path, name: &str) -> Probe {
         .filter_map(Result::ok)
         .filter_map(|e| {
             let f = e.file_name().to_string_lossy().into_owned();
+            if crate::profile::pod_server(f.strip_suffix(".sock")?).is_some() {
+                return None;
+            }
             let port = f
                 .strip_prefix(&prefix)?
                 .strip_suffix(".sock")?
