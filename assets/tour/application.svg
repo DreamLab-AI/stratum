@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="322" viewBox="0 0 1100 322" role="img" aria-labelledby="title desc">
+<title id="title">One tool, two installations</title>
+<desc id="desc">Two members use the same catalogue entry. Each has a separate application worker and can reach only the folder named in that installation's grant.</desc>
+<defs>
+  <linearGradient id="sky" x2="1" y2="1"><stop stop-color="#100c25"/><stop offset="1" stop-color="#1a1432"/></linearGradient>
+  <path id="file" d="M0 0h22l8 8h26v34H0Z" stroke-width="2" fill="none"/>
+</defs>
+<style>
+text{font-family:DejaVu Sans,sans-serif;font-size:19px;fill:#eaeaff}
+.label{font-family:monospace;font-size:16px;fill:#aeaace;letter-spacing:2px}
+.a{stroke:#52e6d4}.b{stroke:#c29bff}
+.flow{stroke-width:3;stroke-dasharray:6 12;fill:none}
+@media(prefers-reduced-motion:no-preference){.flow{animation:run 4s linear infinite}}
+@keyframes run{to{stroke-dashoffset:-90}}
+</style>
+<rect width="1100" height="322" rx="21" fill="url(#sky)"/>
+<g class="label"><text class="label" x="46" y="48">MEMBER</text><text class="label" x="281" y="48">SAME TOOL</text><text class="label" x="563" y="48">PRIVATE WORKER</text><text class="label" x="856" y="48">POD GRANT</text></g>
+<rect x="250" y="71" width="198" height="213" rx="17" fill="#241d43" stroke="#514575"/>
+<path class="a flow" d="M157 122H856"/><path class="b flow" d="M157 232H856"/>
+<g fill="#112d37" class="a"><circle cx="67" cy="122" r="19"/><rect x="530" y="85" width="213" height="74" rx="12"/><use href="#file" x="854" y="101"/></g>
+<g fill="#34234f" class="b"><circle cx="67" cy="232" r="19"/><rect x="530" y="195" width="213" height="74" rx="12"/><use href="#file" x="854" y="211"/></g>
+<text x="101" y="129">Ada</text><text x="101" y="239">Sam</text>
+<text x="349" y="184" text-anchor="middle">Review notes</text>
+<text x="636" text-anchor="middle" y="129">Ada’s key + queue</text><text x="636" text-anchor="middle" y="239">Sam’s key + queue</text>
+<text x="930" y="129">drafts/</text><text x="930" y="239">reports/</text>
+</svg>
