@@ -144,7 +144,9 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Grant only the actions a task needs.** A project can give a reviewer browser snapshots, Blender viewport captures and ComfyUI queue status. Form input, Python execution and render submission each require separate grants. Service credentials for search and private mail can stay on the host.
 
-**Choose tools independently.** The [workhorse profile](deploy/workhorse/profile.toml) supports three optional workspace commands. ImageMagick processes local files. Web summaries use the member’s model gateway. Gemini URL analysis sends approved public material to Google using the member’s own account. Each needs a separately installed binary and a reviewed project skill for the workflow. The profile checks commands and sockets at attach. Provider access and billing still depend on the account and node policy.
+**Choose tools independently.** The [workhorse profile](deploy/workhorse/profile.toml) supports three optional workspace MCP commands. ImageMagick processes local files. Web summaries use the member’s model gateway. Gemini URL analysis sends approved public material to Google using the member’s own account. Each needs a separately installed binary and a reviewed project skill for the workflow. The profile checks commands and sockets at attach. Provider access and billing still depend on the account and node policy.
+
+A project can also [bundle its own command](deploy/README.md#workhorse-toolchain-images) and declare it in a skill. For example, a strategy map can render locally with a single executable. A report that embeds the map can require the TeX toolchain separately.
 
 **Reuse a workhorse toolchain.** [Stage the workspace](deploy/README.md#workhorse-toolchain-images) from a trusted image digest and the project's own skills. You can update the workspace binaries, profiles and applications without installing the original build host's tools.
 

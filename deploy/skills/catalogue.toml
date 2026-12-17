@@ -1364,19 +1364,9 @@ notes = "Pure UX design guidance with reference files."
 
 [[skill]]
 name = "report-builder"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["pdflatex", "latexmk", "biber", "makeglossaries", "makeindex", "mmdc", "python3", "git"]
-python = ["matplotlib", "seaborn", "pandas", "numpy"]
-node = []
-sidecars = ["stratum-hub"]
-mcp = ["perplexity", "web-researcher"]
-credentials = []
-egress_hosts = []
-rewrites = ["report-preflight (agentbox-ops crate) -> scripts/asset_audit.sh or an inline check of tools and MCP availability", "drop 'hierarchical mesh swarm' wording: use harness subagents", "drop <an Agentbox workspace path> paths: reports under /workspace/report", "npx mmdc -> mmdc on PATH (no npx fetch)"]
-notes = "Six-phase LaTeX report pipeline: research (Perplexity via hub), matplotlib charts, TikZ/Mermaid diagrams, biber, four reviewer agents. Optional Gemini 'Nano Banana' infographics and cross-LLM review degrade gracefully."
+notes = "Compile a clean project report and verify the bibliography, assets and rendered pages."
 
 [[skill]]
 name = "rust-development"
@@ -1826,19 +1816,9 @@ notes = "Writes verified helpers into the code-harness RuVector namespace throug
 
 [[skill]]
 name = "wardley-maps"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["mmdc", "magick", "jq"]
-python = []
-node = ["@mermaid-js/mermaid-cli"]
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["Remove wardley-generate / wardley-mapper / wardley-heuristics / wardley-interactive / wardley-quick-map (Rust services/skill-tools binaries) or ship them in the image", "Default to Mermaid wardley-beta via mmdc; replace 'Pele-backed' and the mermaid-diagrams skill reference with plain mermaid-cli", "Drop tools/advanced_nlp_parser.py and its spacy/tensorflow/boto3 imports (heavy, optional)", "Remove the code-interpreter MCP mention"]
-notes = "Mapping method is prompt-only; rendering needs mmdc, which in turn needs a headless Chromium (puppeteer) in the image, unconfirmed. .owm output needs no tooling."
+notes = "Render the strategy graph locally with the project map command."
 
 [[skill]]
 name = "wasm-js"
