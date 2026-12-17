@@ -1048,19 +1048,9 @@ notes = "Use the project workflow and member-provisioned commands."
 
 [[skill]]
 name = "token-audit"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Audits Claude Code transcripts under ~/.claude/projects and Agentbox ruflo daemons via a baked binary; harness-specific and not in the target."
+action = "overlay"
+class = "toolchain"
+notes = "Audit selected Claude and Codex logs with the project command. Process correlation is local and optional."
 
 [[skill]]
 name = "toprank"
