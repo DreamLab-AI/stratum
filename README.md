@@ -148,6 +148,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 - Solar planners can size an array offline, then use a private Blender scene to check winter shadows.
 - Editors can cut footage and time captions from local recordings. They can request synthetic narration separately through an approved speech application.
 - Researchers can index a collection of local captions offline and request public source searches separately.
+- Developers can ask a local model to select a category or score evidence. Sending public inputs to an external model needs a separate grant.
 
 **Grant only the actions a task needs.** A project can give a reviewer browser snapshots, Blender viewport captures and ComfyUI queue status. Form input, Python execution and render submission each require separate grants. Service credentials for search and private mail can stay on the host.
 

@@ -1463,20 +1463,9 @@ notes = "Entirely claude-flow swarm tooling (mcp__claude-flow__* swarm tools and
 
 [[skill]]
 name = "system-one"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "sidecar"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = ["systemone"]
-mcp = []
-credentials = []
-egress_hosts = ["api.typesafe.ai", "docs.typesafe.ai"]
-rewrites = ["default base URL: http://systemone:8097/v1/systemone (local engine, no key); https://api.typesafe.ai/v1/systemone only with TYPESAFE_API_KEY"]
-notes = "Guidance for building on the TypeSafe System One API, reading live docs per task with WebFetch/curl; it is not the `systemone` sidecar skill picker. Needs TYPESAFE_API_KEY and an egress decision per data-boundary.md."
-override = "the systemone sidecar serves the same POST /v1/systemone API locally; TypeSafe cloud stays optional"
+notes = "The project binds decision-tools per member. Local inference and external public inference use different grants."
 
 [[skill]]
 name = "terracraft"
