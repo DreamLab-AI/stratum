@@ -386,47 +386,62 @@ fn loading_a_pod_skill_rechecks_live_tools_without_waiting_for_the_listing_cache
     let node = node();
     let mut server = node.server(None);
     let id = "ab".repeat(16);
-    server.corpus.docs[0].entry.mcp.push(format!("pod-{id}"));
+    server.corpus.docs[0]
+        .entry
+        .mcp
+        .push(format!("pod-{id}/echo"));
     let available = |s: &mut Server| s.list(Listing::All)["skills"][0]["available"].clone();
     assert_eq!(available(&mut server), false);
     let cached = server.cache.as_ref().unwrap().0;
     fs::create_dir_all(&node.sidecars).unwrap();
     let listener = UnixListener::bind(node.sidecars.join(format!("pod-{id}.sock"))).unwrap();
     listener.set_nonblocking(true).unwrap();
-    std::thread::scope(|scope| {
-        let load = scope.spawn(|| server.load("alpha", None));
-        let mut peer = loop {
-            match listener.accept() {
-                Ok((peer, _)) => break BufReader::new(peer),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(!load.is_finished(), "load used the stale negative result");
-                    std::thread::sleep(Duration::from_millis(5));
+    let probe = |server: &mut Server, tool: &str| {
+        std::thread::scope(|scope| {
+            let load = scope.spawn(|| server.load("alpha", None));
+            let mut peer = loop {
+                match listener.accept() {
+                    Ok((peer, _)) => break BufReader::new(peer),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(!load.is_finished(), "load used the stale negative result");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("{e}"),
                 }
-                Err(e) => panic!("{e}"),
-            }
-        };
-        peer.get_mut()
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            };
+            peer.get_mut()
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut line = String::new();
+            peer.read_line(&mut line).unwrap();
+            writeln!(
+                peer.get_mut(),
+                "{}",
+                json!({"id":1,"result":{"serverInfo":{"name":"stratum-app"}}})
+            )
             .unwrap();
-        let mut line = String::new();
-        peer.read_line(&mut line).unwrap();
-        writeln!(
-            peer.get_mut(),
-            "{}",
-            json!({"id":1,"result":{"serverInfo":{"name":"stratum-app"}}})
-        )
-        .unwrap();
-        peer.read_line(&mut line).unwrap();
-        peer.read_line(&mut line).unwrap();
-        assert!(line.contains("tools/list"));
-        writeln!(
-            peer.get_mut(),
-            "{}",
-            json!({"id":2,"result":{"tools":[{"name":"echo"}],"_meta":{"installation":id}}})
-        )
-        .unwrap();
-        assert!(load.join().unwrap().unwrap().contains("# Alpha"));
-    });
+            peer.read_line(&mut line).unwrap();
+            peer.read_line(&mut line).unwrap();
+            assert!(line.contains("tools/list"));
+            writeln!(
+                peer.get_mut(),
+                "{}",
+                json!({"id":2,"result":{"tools":[{"name":tool}],"_meta":{"installation":id}}})
+            )
+            .unwrap();
+            load.join().unwrap()
+        })
+    };
+    assert!(probe(&mut server, "other")
+        .unwrap_err()
+        .contains("does not offer echo"));
+    assert!(probe(&mut server, "echo").unwrap().contains("# Alpha"));
+    assert_eq!(available(&mut server), true);
+    assert!(probe(&mut server, "echo_other")
+        .unwrap_err()
+        .contains("does not offer echo"));
+    assert_eq!(available(&mut server), false);
+    assert!(probe(&mut server, "echo").is_ok());
     drop(listener);
     assert_eq!(available(&mut server), true);
     let reason = server.load("alpha", Some("SKILL.md")).unwrap_err();

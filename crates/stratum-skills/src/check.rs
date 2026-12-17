@@ -127,6 +127,7 @@ pub(crate) fn check(
     let layered = layer::read(stores.reviewed, member)?;
     let registry = read_registry(mcp_registry)?;
     discovery.declare(registry.keys());
+    let applications = crate::reach::Applications::default();
     let mut report = Report {
         commands: BTreeMap::new(),
         sidecars: BTreeMap::new(),
@@ -139,7 +140,6 @@ pub(crate) fn check(
             notes: layered.notes.clone(),
         }),
     };
-    let with_origin = report.member_store.is_some();
     let entries = || layered.skills.iter().map(|l| &l.entry);
     for s in entries() {
         for c in &s.commands {
@@ -154,8 +154,9 @@ pub(crate) fn check(
                 .entry(sc.clone())
                 .or_insert_with(|| probe_sidecar(sidecar_dir, sc));
         }
-        for m in &s.mcp {
-            if !report.mcp.contains_key(m) {
+        for spec in &s.mcp {
+            if !report.mcp.contains_key(spec) {
+                let (m, tool) = crate::profile::dependency(spec);
                 let p = if let Some(app) = m.strip_prefix("app:") {
                     Probe {
                         ok: false,
@@ -171,7 +172,10 @@ pub(crate) fn check(
                 } else if let Some(status) = discovery.workspace(m, sidecar_dir) {
                     readiness(status, "workspace prerequisites present")
                 } else if let Some(id) = crate::profile::pod_server(m) {
-                    readiness(crate::reach::capability(apps, id), "pod application ready")
+                    readiness(
+                        applications.require(apps, id, tool),
+                        "pod application ready",
+                    )
                 } else {
                     match registry.get(m) {
                         Some(server) => probe_mcp(server),
@@ -181,45 +185,52 @@ pub(crate) fn check(
                         },
                     }
                 };
-                report.mcp.insert(m.clone(), p);
+                report.mcp.insert(spec.clone(), p);
             }
         }
         for v in &s.credentials {
-            report.credentials.entry(v.clone()).or_insert_with(|| {
-                let set = env::var(v).is_ok_and(|x| !x.is_empty());
-                Probe {
-                    ok: set,
-                    detail: if set { "set".into() } else { "not set".into() },
-                }
-            });
+            report
+                .credentials
+                .entry(v.clone())
+                .or_insert_with(|| probe_credential(v));
         }
     }
-    for s in entries() {
-        let mut missing = Vec::new();
-        let mut need = |kind: &str, names: &[String], probes: &BTreeMap<String, Probe>| {
-            for n in names {
-                if let Some(p) = probes.get(n) {
-                    if !p.ok {
-                        missing.push(format!("{kind} {n}: {}", p.detail));
-                    }
+    report.skills = entries().map(|s| skill_status(s, &report)).collect();
+    Ok(report)
+}
+
+fn skill_status(s: &crate::catalogue::IndexEntry, report: &Report) -> SkillResult {
+    let mut missing = Vec::new();
+    let mut need = |kind: &str, names: &[String], probes: &BTreeMap<String, Probe>| {
+        for n in names {
+            if let Some(p) = probes.get(n) {
+                if !p.ok {
+                    missing.push(format!("{kind} {n}: {}", p.detail));
                 }
             }
-        };
-        need("command", &s.commands, &report.commands);
-        need("sidecar", &s.sidecars, &report.sidecars);
-        need("mcp", &s.mcp, &report.mcp);
-        need("credential", &s.credentials, &report.credentials);
-        report.skills.push(SkillResult {
-            name: s.name.clone(),
-            digest: s.digest.clone(),
-            tier0: s.tier0,
-            available: missing.is_empty(),
-            missing,
-            origin: with_origin.then_some(s.origin),
-            added: s.added.clone(),
-        });
+        }
+    };
+    need("command", &s.commands, &report.commands);
+    need("sidecar", &s.sidecars, &report.sidecars);
+    need("mcp", &s.mcp, &report.mcp);
+    need("credential", &s.credentials, &report.credentials);
+    SkillResult {
+        name: s.name.clone(),
+        digest: s.digest.clone(),
+        tier0: s.tier0,
+        available: missing.is_empty(),
+        missing,
+        origin: report.member_store.is_some().then_some(s.origin),
+        added: s.added.clone(),
     }
-    Ok(report)
+}
+
+fn probe_credential(name: &str) -> Probe {
+    let set = env::var(name).is_ok_and(|x| !x.is_empty());
+    Probe {
+        ok: set,
+        detail: if set { "set".into() } else { "not set".into() },
+    }
 }
 
 /// Is `name` an executable file on `PATH`?

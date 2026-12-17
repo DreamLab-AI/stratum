@@ -59,22 +59,48 @@ pub(crate) fn probe_with_hub(
     }
 }
 
+/// One bounded tools/list per installation within a check, projection or load.
+#[derive(Default)]
+pub(crate) struct Applications {
+    lists: std::cell::RefCell<std::collections::HashMap<String, Result<Vec<String>, String>>>,
+}
+
+impl Applications {
+    pub(crate) fn require(&self, apps: &Path, id: &str, tool: Option<&str>) -> Result<(), String> {
+        let mut lists = self.lists.borrow_mut();
+        let tools = lists
+            .entry(id.to_owned())
+            .or_insert_with(|| live_tools(apps, id))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        if let Some(name) = tool {
+            if !tools.iter().any(|t| t == name) {
+                return Err(format!("pod-{id} does not offer {name}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Ask only the member's local socket. No command from a profile is run.
-pub(crate) fn capability(sidecars: &Path, id: &str) -> Result<(), String> {
+fn capability(sidecars: &Path, id: &str) -> Result<(), String> {
+    live_tools(sidecars, id).map(|_| ())
+}
+
+fn live_tools(sidecars: &Path, id: &str) -> Result<Vec<String>, String> {
     let path = sidecars.join(format!("pod-{id}.sock"));
     let (tx, rx) = mpsc::channel();
     let expected = id.to_owned();
     std::thread::spawn(move || {
-        let _ = tx.send(list_tools(&path, &expected).unwrap_or(false));
+        let _ = tx.send(list_tools(&path, &expected).ok().flatten());
     });
-    if rx.recv_timeout(Duration::from_secs(3)) == Ok(true) {
-        Ok(())
-    } else {
-        Err(format!("no live tools from pod-{id}"))
-    }
+    rx.recv_timeout(Duration::from_secs(3))
+        .ok()
+        .flatten()
+        .ok_or_else(|| format!("no live tools from pod-{id}"))
 }
 
-fn list_tools(path: &Path, id: &str) -> std::io::Result<bool> {
+fn list_tools(path: &Path, id: &str) -> std::io::Result<Option<Vec<String>>> {
     use crate::check::{INIT, INITIALIZED, LIST};
     use std::io::{BufRead, BufReader, Write};
     let stream = UnixStream::connect(path)?;
@@ -86,16 +112,31 @@ fn list_tools(path: &Path, id: &str) -> std::io::Result<bool> {
     peer.by_ref().take(4096).read_until(b'\n', &mut line)?;
     let init: serde_json::Value = serde_json::from_slice(&line)?;
     if init["id"] != 1 || init["result"]["serverInfo"]["name"] != "stratum-app" {
-        return Ok(false);
+        return Ok(None);
     }
     writeln!(peer.get_mut(), "{INITIALIZED}\n{LIST}")?;
     line.clear();
     peer.by_ref().take(16384).read_until(b'\n', &mut line)?;
     let list: serde_json::Value = serde_json::from_slice(&line)?;
-    Ok(list["id"] == 2
-        && list["result"]["_meta"]["installation"] == id
-        && list["result"]["tools"].as_array().is_some_and(|t| {
-            !t.is_empty() && t.len() <= 16 && t.iter().all(|tool| tool["name"].is_string())
+    if list["id"] != 2
+        || list["result"]["_meta"]["installation"] != id
+        || list.get("error").is_some()
+    {
+        return Ok(None);
+    }
+    Ok(list["result"]["tools"]
+        .as_array()
+        .filter(|t| (1..=16).contains(&t.len()))
+        .and_then(|tools| {
+            tools
+                .iter()
+                .map(|t| {
+                    t["name"]
+                        .as_str()
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
         }))
 }
 
@@ -251,7 +292,10 @@ mod capability_tests {
                     assert!(line.contains("tools/list"));
                     writeln!(peer.get_mut(),"{}",serde_json::json!({"id":2,"result":{"tools":tools,"_meta":{"installation":installation}}})).expect("tools");
                 });
-                assert_eq!(capability(dir.path(), &id).is_ok(), ready);
+                let apps = Applications::default();
+                assert_eq!(apps.require(dir.path(), &id, None).is_ok(), ready);
+                assert_eq!(apps.require(dir.path(), &id, Some("echo")).is_ok(), ready);
+                assert!(apps.require(dir.path(), &id, Some("extra")).is_err());
             });
         }
     }

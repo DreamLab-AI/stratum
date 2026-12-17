@@ -755,10 +755,9 @@ fn link_skills(
     };
     let usable = |skill: &IndexEntry| {
         (inputs.usable)(skill)
-            && skill
-                .mcp
-                .iter()
-                .all(|m| !m.starts_with("app:") && plan.servers.contains(m))
+            && skill.mcp.iter().all(|m| {
+                !m.starts_with("app:") && plan.servers.contains(crate::profile::dependency(m).0)
+            })
     };
     let catalogued: Vec<&str> = of(Origin::Reviewed).map(|s| s.name.as_str()).collect();
     for s in of(Origin::Reviewed).filter(|s| s.tier0) {

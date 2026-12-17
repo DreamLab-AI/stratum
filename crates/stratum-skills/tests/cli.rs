@@ -841,6 +841,7 @@ fn bound_store_preserves_base_and_rejects_conflicting_or_incomplete_inputs() {
             .output()
             .unwrap()
     };
+    check_tool_projection(root, &server, build);
     check_named_requirements(root, &server, build);
     let output = build("store");
     assert!(output.status.success(), "{output:?}");
@@ -883,6 +884,90 @@ fn bound_store_preserves_base_and_rejects_conflicting_or_incomplete_inputs() {
     fs::remove_file(root.join("bound/skills/notes/SKILL.md")).unwrap();
     assert!(!build("missing").status.success());
     assert!(!root.join("missing/index.json").exists());
+}
+
+fn check_tool_projection(root: &Path, server: &str, build: impl Fn(&str) -> Output) {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let catalogue = root.join("native/catalogue.toml");
+    let spec = "[[skill]]\nname='local'\naction='keep'\nclass='sidecar'\ntier0=true\nmcp=['app:notes/read','app:notes/search']\n";
+    fs::write(&catalogue, spec.replace("/search", "/../bad")).expect("write bad catalogue");
+    assert!(!build("bad-tool").status.success(), "invalid tool accepted");
+    fs::write(&catalogue, spec).expect("write catalogue");
+    let output = build("tools");
+    assert!(output.status.success(), "{output:?}");
+    fs::create_dir(root.join("home")).expect("create home");
+    fs::write(root.join("empty.json"), r#"{"mcpServers":{}}"#).expect("write registry");
+    let socket = UnixListener::bind(root.join(format!("{server}.sock"))).expect("bind bridge");
+    socket.set_nonblocking(true).expect("set nonblocking");
+    for ready in [false, true, false] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_stratum-skills"))
+            .current_dir(root)
+            .args(["project", "--home"])
+            .arg(root.join("home"))
+            .arg("--store")
+            .arg(root.join("tools"))
+            .args([
+                "--profile",
+                "tools/profile.toml",
+                "--mcp",
+                "empty.json",
+                "--member-apps",
+                ".",
+                "--state",
+                "state.json",
+            ])
+            .spawn()
+            .expect("run projection");
+        let mut peer = loop {
+            match socket.accept() {
+                Ok((stream, _)) => break BufReader::new(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        child.try_wait().expect("poll child").is_none(),
+                        "project exited before tools/list"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let mut line = String::new();
+        peer.read_line(&mut line).expect("read init");
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":1,"result":{"serverInfo":{"name":"stratum-app"}}})
+        )
+        .expect("write init");
+        peer.read_line(&mut line).expect("read notification");
+        peer.read_line(&mut line).expect("read request");
+        let tools = if ready {
+            json!([{"name":"read"},{"name":"search"}])
+        } else {
+            json!([{"name":"read"}])
+        };
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":2,"result":{"tools":tools,"_meta":{"installation":&server[4..]}}})
+        )
+        .expect("write tools");
+        assert!(
+            child.wait().expect("wait for projection").success(),
+            "projection failed"
+        );
+        assert!(
+            root.join("home/.codex/skills/notes").is_symlink(),
+            "package hidden"
+        );
+        assert_eq!(
+            root.join("home/.codex/skills/local").is_symlink(),
+            ready,
+            "incorrect tool readiness"
+        );
+    }
 }
 
 fn check_named_requirements(

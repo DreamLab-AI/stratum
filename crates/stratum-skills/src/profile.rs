@@ -157,6 +157,14 @@ pub(crate) fn pod_server(name: &str) -> Option<&str> {
     name.strip_prefix("pod-").filter(|id| installation(id))
 }
 
+/// Only private installation dependencies may qualify an MCP server by tool.
+pub(crate) fn dependency(spec: &str) -> (&str, Option<&str>) {
+    match spec.split_once('/') {
+        Some((server, tool)) if pod_server(server).is_some() => (server, Some(tool)),
+        _ => (spec, None),
+    }
+}
+
 impl FromStr for Requirement {
     type Err = anyhow::Error;
 

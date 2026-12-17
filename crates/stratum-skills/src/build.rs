@@ -225,12 +225,18 @@ fn resolve_applications(
     // Only a validated member binding can satisfy a named application.
     // Preserve unresolved requirements so diagnostics can explain the omission.
     for server in &mut entry.mcp {
-        if let Some(name) = server.strip_prefix("app:") {
+        if let Some(spec) = server.strip_prefix("app:") {
+            let (name, suffix) = spec.split_at(spec.find('/').unwrap_or(spec.len()));
+            if let Some(tool) = suffix.strip_prefix('/') {
+                crate::catalogue::check_name(tool).map_err(|why| {
+                    anyhow::anyhow!("{}: invalid application tool {tool}: {why}", entry.name)
+                })?;
+            }
             crate::catalogue::check_name(name).map_err(|why| {
                 anyhow::anyhow!("{}: invalid application {name}: {why}", entry.name)
             })?;
             if let Some(app) = bindings.and_then(|b| b.entries.iter().find(|a| a.name == name)) {
-                server.clone_from(&app.mcp[0]);
+                *server = format!("{}{suffix}", app.mcp[0]);
             }
         }
     }

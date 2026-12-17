@@ -645,8 +645,13 @@ fn run_check(
 }
 
 fn run_project(paths: &project::Paths<'_>, sidecars: &Path, apps: &Path) -> Result<()> {
+    let applications = reach::Applications::default();
     let usable = |s: &catalogue::IndexEntry| {
-        s.commands.iter().all(|c| check::probe_command(c).ok)
+        s.mcp.iter().all(|m| {
+            let (server, tool) = profile::dependency(m);
+            profile::pod_server(server)
+                .is_none_or(|id| applications.require(apps, id, tool).is_ok())
+        }) && s.commands.iter().all(|c| check::probe_command(c).ok)
             && s.sidecars
                 .iter()
                 .all(|x| check::probe_sidecar(sidecars, x).ok)
@@ -656,15 +661,11 @@ fn run_project(paths: &project::Paths<'_>, sidecars: &Path, apps: &Path) -> Resu
     };
     let snapshot = hub::Snapshot::default();
     let reach = |r: &profile::Requirement| {
-        reach::probe_with_hub(
-            &snapshot,
-            if matches!(r, profile::Requirement::Capability(_)) {
-                apps
-            } else {
-                sidecars
-            },
-            r,
-        )
+        if let profile::Requirement::Capability(id) = r {
+            applications.require(apps, id, None)
+        } else {
+            reach::probe_with_hub(&snapshot, sidecars, r)
+        }
     };
     let out = project::project(&project::Inputs {
         paths,

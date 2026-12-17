@@ -224,17 +224,16 @@ impl Server {
         let selected = loading.and_then(|name| {
             self.corpus.docs.iter().find(|d| {
                 d.entry.name == name
-                    && d.entry
-                        .mcp
-                        .iter()
-                        .any(|n| crate::profile::pod_server(n).is_some())
+                    && d.entry.mcp.iter().any(|n| {
+                        crate::profile::pod_server(crate::profile::dependency(n).0).is_some()
+                    })
             })
         });
         if stale || selected.is_some() {
             let mut commands = HashMap::new();
             let mut sidecars = HashMap::new();
             let hub = crate::hub::Snapshot::default();
-            let mut applications = HashMap::new();
+            let applications = crate::reach::Applications::default();
             let mut map = BTreeMap::new();
             let docs = if stale {
                 self.corpus.docs.as_slice()
@@ -259,7 +258,8 @@ impl Server {
                         missing.push(format!("sidecar {s}: {}", p.detail));
                     }
                 }
-                for name in &d.entry.mcp {
+                for spec in &d.entry.mcp {
+                    let (name, tool) = crate::profile::dependency(spec);
                     if let Some(app) = name.strip_prefix("app:") {
                         missing.push(format!("application {app} is not bound for this member"));
                     } else if self.discovery.duplicates.contains(name) {
@@ -273,11 +273,8 @@ impl Server {
                             missing.push(reason);
                         }
                     } else if let Some(id) = crate::profile::pod_server(name) {
-                        let check = applications
-                            .entry(name.clone())
-                            .or_insert_with(|| crate::reach::capability(&self.apps, id));
-                        if let Err(reason) = check {
-                            missing.push(reason.clone());
+                        if let Err(reason) = applications.require(&self.apps, id, tool) {
+                            missing.push(reason);
                         }
                     } else if !self.discovery.declared.contains(name) {
                         missing.push(format!(

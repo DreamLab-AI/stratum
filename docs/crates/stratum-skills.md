@@ -397,6 +397,14 @@ A reviewed workflow can depend on an application skill by name. Add this line to
 mcp = ["app:notes"]
 ```
 
+When a workflow needs specific operations, qualify each dependency with the exact tool name.
+
+```toml
+mcp = ["app:notes/read_note", "app:notes/search_notes"]
+```
+
+Both operations must appear in the member bridge’s live `tools/list` for that installation. An older worker can still support workflows that need only `read_note`. A check, projection or discovery pass shares one list per installation. Loading a skill checks again immediately. The server configuration keeps the plain installation name. Tool discovery does not authorise a call or verify provider budgets.
+
 A project that owns all its skill directories can build directly from its own catalogue. Set PROJECT_SKILLS to the directory containing catalogue.toml and the skill directories. Use a fresh destination for each member.
 
 ```sh

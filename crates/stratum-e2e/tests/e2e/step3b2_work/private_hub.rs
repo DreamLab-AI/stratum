@@ -169,13 +169,16 @@ max_connections = 4
         )
         .expect("decode index");
         let entries = report["skills"].as_array().expect("skill statuses");
-        let prefix = format!("mcp {}:", self.server);
         let mut bound = None;
         for entry in index["skills"].as_array().expect("skills") {
-            if !entry["mcp"]
+            let dependencies: Vec<_> = entry["mcp"]
                 .as_array()
-                .is_some_and(|mcp| mcp.iter().any(|m| m == &self.server))
-            {
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.as_str())
+                .filter(|m| m.split('/').next() == Some(self.server.as_str()))
+                .collect();
+            if dependencies.is_empty() {
                 continue;
             }
             let name = entry["name"].as_str().expect("skill name");
@@ -183,15 +186,18 @@ max_connections = 4
                 .iter()
                 .find(|item| item["name"] == name)
                 .expect("skill status");
-            let missing = status["missing"]
-                .as_array()
-                .expect("requirements")
-                .iter()
-                .any(|m| m.as_str().is_some_and(|text| text.starts_with(&prefix)));
-            assert_eq!(
-                missing, !ready,
-                "incorrect installation status for {name}: {status}"
-            );
+            for dependency in dependencies {
+                let prefix = format!("mcp {dependency}:");
+                let missing = status["missing"]
+                    .as_array()
+                    .expect("requirements")
+                    .iter()
+                    .any(|m| m.as_str().is_some_and(|text| text.starts_with(&prefix)));
+                assert_eq!(
+                    missing, !ready,
+                    "incorrect installation status for {name}: {status}"
+                );
+            }
             if self
                 .dir
                 .path()
