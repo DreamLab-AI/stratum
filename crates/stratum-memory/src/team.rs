@@ -124,7 +124,7 @@ impl Request {
         ensure!(hex(s, 32), "invalid id or version");
         Ok(s)
     }
-    async fn vector(&self, s: &MemoryState, k: &str) -> Result<Vec<f64>> {
+    fn text(&self, k: &str) -> Result<&str> {
         let text = self.field(k)?;
         ensure!(
             !text.trim().is_empty()
@@ -134,6 +134,17 @@ impl Request {
                     .any(|c| c.is_control() && !c.is_ascii_whitespace()),
             "invalid text"
         );
+        if k == "value" {
+            // Five hits including JSON escapes and attribution must fit a 16 KiB reply.
+            ensure!(
+                serde_json::to_vec(text)?.len() <= 2402,
+                "encoded value too large"
+            );
+        }
+        Ok(text)
+    }
+    async fn vector(&self, s: &MemoryState, k: &str) -> Result<Vec<f64>> {
+        let text = self.text(k)?;
         let vector = fetch_embedding_with(
             s.embed_url.as_deref().context("no embedder")?,
             &s.embed_model,
@@ -162,6 +173,7 @@ pub(super) async fn call(s: &MemoryState, name: &str, args: Value) -> Result<Val
     let fields: &[&str] = match r.op.as_str() {
         "access" => &[],
         "get" => &["id"],
+        "lookup" => &["value"],
         "search" => &["query", "limit"],
         "put" if r.role != "reader" => &["id", "version", "value", "ttl"],
         "delete" if r.role != "reader" => &["id", "version"],
@@ -188,6 +200,7 @@ pub(super) async fn call(s: &MemoryState, name: &str, args: Value) -> Result<Val
                 .await?;
             Ok(json!({"entry":row.as_ref().map(entry)}))
         }
+        "lookup" => lookup(s, &r).await,
         "search" => {
             let limit = r
                 .input
@@ -236,6 +249,26 @@ pub(super) async fn call(s: &MemoryState, name: &str, args: Value) -> Result<Val
     }
 }
 
+async fn lookup(s: &MemoryState, r: &Request) -> Result<Value> {
+    // A lost acknowledgement is ambiguous. Never pick among duplicates.
+    let rows =
+        s.db.query(
+            "SELECT id,version FROM public.team_entries
+                 WHERE author=$1 AND generation=$2 AND body COLLATE \"C\"=$3
+                 AND (expires IS NULL OR expires>now()) LIMIT 2",
+            &[&r.actor, &r.generation, &r.text("value")?],
+        )
+        .await?;
+    r.active()?;
+    Ok(match rows.as_slice() {
+        [] => json!({"match":"none"}),
+        [row] => {
+            json!({"match":"one","id":row.get::<_, &str>(0),"version":row.get::<_, &str>(1)})
+        }
+        _ => json!({"match":"multiple"}),
+    })
+}
+
 async fn put(s: &MemoryState, r: &Request) -> Result<Value> {
     let ttl: Option<i64> = r
         .input
@@ -252,11 +285,6 @@ async fn put(s: &MemoryState, r: &Request) -> Result<Value> {
     } else {
         (r.dispatch.as_str(), "")
     };
-    // Five hits including JSON escapes and attribution must fit a 16 KiB reply.
-    ensure!(
-        serde_json::to_vec(r.field("value")?)?.len() <= 2402,
-        "encoded value too large"
-    );
     let v = r.vector(s, "value").await?;
     let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
         &id,

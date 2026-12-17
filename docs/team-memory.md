@@ -24,9 +24,12 @@ The only MCP tool is `team_memory`. Send one JSON-RPC tools/call line. Supply th
 | access | Empty object | reader |
 | search | query and optional limit from 1 to 5 | reader |
 | get | id | reader |
+| lookup | value | reader, own generation only |
 | put | value, optional ttl, both id and version when replacing | contributor, own generation only |
 | delete | id and version | contributor for own generation, curator for others |
 
 A write returns an id and version. Both are opaque. Changing a note requires its current version. Queries and values allow 1,800 UTF-8 bytes each. Values also have a 2,400-byte limit after JSON escaping. Results include author and generation. TTL is 1 to 31,536,000 seconds from the last write. Omitting it makes that version persistent. Expiry hides rows and does not erase backups or reclaim storage. Budget database space separately. Revoking a grant prevents future requests, leaves authored notes available to the team and cannot undo an already dispatched mutation.
+
+For a lost write response, `lookup` compares the complete stored text byte for byte within the caller’s current generation and space. It ignores expired notes and needs no embedding call. Only a unique match returns `id` and `version` with `match` set to `one`. Otherwise `match` is `none` or `multiple`. The broker must apply the same privacy filter as for a write. Identical text can come from different operations or from redaction. This check cannot prove which operation ran or whether another write is still pending.
 
 Search ranks all visible notes by exact cosine similarity over pinned 384-dimensional vectors. Measure latency at the intended corpus size before rollout. There is no index, replication, automatic import, dual write or fallback to another corpus.
