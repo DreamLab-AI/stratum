@@ -226,19 +226,9 @@ notes = "Document templates plus three shell scripts (init, new-adr, new-sprint)
 
 [[skill]]
 name = "blender"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "sidecar"
-tier0 = false
-commands = ["node", "ffmpeg"]
-python = []
-node = []
-sidecars = ["gui-tools-service"]
-mcp = ["blender-mcp"]
-credentials = []
-egress_hosts = []
-rewrites = ["localhost:9876 proxy -> gui-tools-service:9876 directly (drop blender-mcp-proxy.js)", "/opt/agentbox/skills/blender/tools/... -> $SKILL_DIR/tools/...", "drop ./agentbox.sh gui-tools up and the <Agentbox gui-tools path> <-> exchange path mapping; stage files via a path the sidecar can see or inline in execute_code", "drop blender-batch.sh (no local Blender) and the blender-course-assets path", "register blender-mcp as node $SKILL_DIR/tools/mcp-blender-client.js in the harness MCP config"]
-notes = "Drives Blender in the gui-tools sidecar over TCP 9876 through a node stdio bridge; heavy GPU work stays in the sidecar. The shared exchange volume and blender-job.js staging depend on Agentbox's host layout."
+notes = "Supply a reviewed member workflow for a dedicated Blender session. Grant Python separately from scene inspection and frame changes."
 
 [[skill]]
 name = "book-publishing"

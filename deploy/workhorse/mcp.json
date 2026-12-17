@@ -28,16 +28,6 @@
         "CBM_CACHE_DIR": "/cache/codebase-memory",
         "CBM_RUNTIME_DIR": "/home/stratum/.cbm-run"
       }
-    },
-    "blender-mcp": {
-      "command": "node",
-      "args": [
-        "/run/skills/blender/tools/mcp-blender-client.js"
-      ],
-      "env": {
-        "BLENDER_HOST": "gui-tools-service",
-        "BLENDER_PORT": "9876"
-      }
     }
   }
 }
