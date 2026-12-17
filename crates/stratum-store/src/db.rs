@@ -55,6 +55,16 @@ impl DatabaseError {
         self
     }
 
+    /// Whether the error is about one row's contents: a value that does not
+    /// decode, or a column whose type or text encoding is wrong. Narrower
+    /// than [`is_corrupt`](Self::is_corrupt): a failure SQLite reported with
+    /// a result code (a busy, unreadable or damaged file) and any other
+    /// driver failure (a column index that does not exist) are not, since
+    /// they say nothing about which rows are sound.
+    pub(crate) fn is_row_decode(&self) -> bool {
+        matches!(self.kind, Kind::Corrupt { .. })
+    }
+
     pub(crate) fn out_of_range() -> Self {
         Self {
             kind: Kind::OutOfRange,
@@ -132,7 +142,8 @@ impl From<rusqlite::Error> for DatabaseError {
             None => match &error {
                 rusqlite::Error::FromSqlConversionFailure(..)
                 | rusqlite::Error::IntegralValueOutOfRange(..)
-                | rusqlite::Error::InvalidColumnType(..) => Kind::Corrupt {
+                | rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::Utf8Error(..) => Kind::Corrupt {
                     what: "column value",
                     row_id: None,
                 },

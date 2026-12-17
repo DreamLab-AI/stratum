@@ -169,10 +169,18 @@ struct DirectoryResponse {
 fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, ApiError> {
     let core = app.core();
     let config = core.runtime.running.config();
-    let members = core
+    // Issue #99: a member row that does not decode is left out and reported,
+    // so the directory keeps moving for every other member. Left out is
+    // refused: the gate admits only an owner the directory lists.
+    let rows = core
         .store
-        .members()
-        .map_err(|e| ApiError::internal(&e))?
+        .members_lenient()
+        .map_err(|e| ApiError::internal(&e))?;
+    for err in rows.undecodable() {
+        tracing::error!(error = %err, "a member row does not decode; the member is left out of the gate's directory and refused until the row is repaired");
+    }
+    let members = rows
+        .into_members()
         .into_iter()
         .filter(|m| m.state().is_listed())
         .map(|m| DirectoryMember {

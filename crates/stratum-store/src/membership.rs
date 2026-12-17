@@ -185,6 +185,42 @@ pub struct NewInvitation {
     pub workspace: WorkspaceEvidence,
 }
 
+/// What [`Store::members_lenient`](crate::Store::members_lenient) read: the
+/// memberships that decode, and an error for each row that does not.
+///
+/// A row that does not decode is a member whose state is unknown. It is not
+/// in [`members`](Self::members), and a reader must not take that absence to
+/// mean the member does not exist or is in good standing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemberRows {
+    members: Vec<Member>,
+    undecodable: Vec<DatabaseError>,
+}
+
+impl MemberRows {
+    /// The memberships that decode, oldest first.
+    pub fn members(&self) -> &[Member] {
+        &self.members
+    }
+
+    /// One error for each row that does not decode. Its text names the row
+    /// (the member's DID, with control characters removed) where the row's
+    /// identifier itself could be read.
+    pub fn undecodable(&self) -> &[DatabaseError] {
+        &self.undecodable
+    }
+
+    /// Whether every row decoded.
+    pub fn is_complete(&self) -> bool {
+        self.undecodable.is_empty()
+    }
+
+    /// The memberships that decode, by value.
+    pub fn into_members(self) -> Vec<Member> {
+        self.members
+    }
+}
+
 /// One membership as stored.
 ///
 /// Times other than [`reserved_at`](Self::reserved_at) are those of the
@@ -1274,6 +1310,41 @@ impl Store {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             out.push(member_from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Returns every membership that decodes, oldest first, and one error
+    /// for each row that does not (issue #99).
+    ///
+    /// [`members`](Self::members) fails as a whole on one such row, which is
+    /// right for a reader that must see every member (a restore) and wrong
+    /// for one that serves the others (the gate's directory). A reader of
+    /// this form must do two things with [`MemberRows::undecodable`]: report
+    /// it, and never treat a member that is missing from
+    /// [`MemberRows::members`] as absent, admitted or not suspended. Only a
+    /// row whose contents do not decode is set aside; a failure of the read
+    /// itself is still an error.
+    ///
+    /// # Errors
+    ///
+    /// A [`DatabaseError`] when the read fails.
+    pub fn members_lenient(&self) -> Result<MemberRows, DatabaseError> {
+        let mut out = MemberRows::default();
+        if self.schema < 2 {
+            return Ok(out);
+        }
+        let columns = self.member_columns();
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT {columns} FROM member ORDER BY reserved_at, did"
+        ))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            match member_from_row(row) {
+                Ok(member) => out.members.push(member),
+                Err(err) if err.is_row_decode() => out.undecodable.push(err),
+                Err(err) => return Err(err),
+            }
         }
         Ok(out)
     }

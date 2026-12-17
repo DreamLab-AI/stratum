@@ -112,15 +112,27 @@ async fn pass(app: &App) -> Pass {
     let reader = app.clone();
     let listed = tokio::task::spawn_blocking(move || {
         let origin = reader.canonical_origin();
-        let members = reader.core().store.members();
+        let members = reader.core().store.members_lenient();
         (origin, members)
     })
     .await;
+    // Issue #99: a member row that does not decode may be a reserved member.
+    // The others are provisioned and the pass is retried, so that member is
+    // picked up once the row is repaired.
+    let mut settled = Pass::Settled;
     let (origin, pending) = match listed {
-        Ok((origin, Ok(members))) => (
+        Ok((origin, Ok(rows))) => (
             origin,
-            members
-                .into_iter()
+            {
+                for err in rows.undecodable() {
+                    tracing::error!(error = %err, "reconciler cannot read a member row; that member is not provisioned");
+                }
+                if !rows.is_complete() {
+                    settled = Pass::Retry;
+                }
+                rows.into_members()
+            }
+            .into_iter()
                 .filter(|m| m.state() == MemberState::Reserved)
                 .map(|m| Pending {
                     did: m.did(),
@@ -136,7 +148,7 @@ async fn pass(app: &App) -> Pass {
         Err(_) => return Pass::Retry,
     };
     if pending.is_empty() {
-        return Pass::Settled;
+        return settled;
     }
     let Some(origin) = origin else {
         tracing::warn!(
@@ -144,7 +156,7 @@ async fn pass(app: &App) -> Pass {
         );
         return Pass::Retry;
     };
-    let mut outcome = Pass::Settled;
+    let mut outcome = settled;
     for member in pending {
         if *app.shutdown.borrow() {
             return Pass::Stop;

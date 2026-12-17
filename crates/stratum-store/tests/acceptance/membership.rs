@@ -801,3 +801,60 @@ fn k08_operation_id_reused_on_another_target_is_a_conflict() {
         "C is untouched"
     );
 }
+
+/// Issue #99: one member row that does not decode fails the strict read as a
+/// whole, and is set aside by the lenient one with an error that names it.
+/// The other member is still read, and the bad row is never among the
+/// members.
+#[test]
+fn issue_99_a_row_that_does_not_decode_is_set_aside_by_the_lenient_read() {
+    let fx = fixture();
+    let (mut store, _) = bound(&fx.path);
+    for (event, id, byte) in [(50, 1, 20), (51, 2, 21)] {
+        issue(&mut store, event, invitation_id(id), tenant(byte), 3600);
+        let outcome = redeem(
+            &mut store,
+            event + 10,
+            tenant(byte),
+            &admission(invitation_id(id), tenant(byte), 2),
+        )
+        .expect("redeem");
+        assert!(matches!(outcome, Redemption::Admitted { .. }), "admitted");
+    }
+    let sound = store.members_lenient().expect("lenient read");
+    assert!(sound.is_complete(), "every row decodes");
+    assert_eq!(sound.members(), store.members().expect("strict read"));
+
+    // The state column has a CHECK constraint, so the row is damaged with
+    // the checks off, as a damaged file or a foreign writer would leave it.
+    let conn = raw(store.path());
+    conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .expect("pragma");
+    let changed = conn
+        .execute(
+            "UPDATE member SET state = 'bogus' WHERE did = ?1",
+            [tenant(20).to_string()],
+        )
+        .expect("damage the row");
+    assert_eq!(changed, 1, "one row damaged");
+    drop(conn);
+
+    let strict = store.members().expect_err("the strict read fails");
+    assert!(strict.is_corrupt(), "{strict}");
+
+    let read = store.members_lenient().expect("lenient read");
+    assert!(!read.is_complete());
+    let dids: Vec<_> = read
+        .members()
+        .iter()
+        .map(stratum_store::Member::did)
+        .collect();
+    assert_eq!(dids, [tenant(21)], "only the sound member is read");
+    assert_eq!(read.undecodable().len(), 1);
+    let text = read.undecodable()[0].to_string();
+    assert!(
+        text.contains(&tenant(20).to_string()),
+        "the error names the row: {text}"
+    );
+    assert_eq!(read.into_members().len(), 1);
+}
