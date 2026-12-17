@@ -1,6 +1,6 @@
 # Forum tier expectations: a Stratum node as the forum's private pod tier
 
-Decisions touched: D03 (who issues invitations) and D04 (what the gate serves) in [ADR](../design/ADR.md); the Membership context in [DDD](../design/DDD.md). Surface: [web surface](../web-surface.md). Release: `0.1.0-alpha.14`.
+Decisions touched: D03 (who issues invitations) and D04 (what the gate serves) in [ADR](../design/ADR.md); the Membership context in [DDD](../design/DDD.md). Surface: [web surface](../guides/web-surface.md). Release: `0.1.0-alpha.14`.
 
 ## Status of this contract
 

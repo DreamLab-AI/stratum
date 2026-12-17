@@ -176,7 +176,7 @@ Three things in tmux's handling of arguments needed care, each measured on tmux 
 
 ## The default and the attach script
 
-`deploy/workspace/sessions.toml` is the node's default: the same eight tabs, names, indexes, working directory and focus as the imperative seeding it replaces ([workspace defaults](../workspace-defaults.md#2-default-8-tab-tmux-layout)). It is installed at `/etc/stratum/sessions.toml` and built into the binary.
+`deploy/workspace/sessions.toml` is the node's default: the same eight tabs, names, indexes, working directory and focus as the imperative seeding it replaces ([workspace defaults](../guides/workspace-defaults.md#2-default-8-tab-tmux-layout)). It is installed at `/etc/stratum/sessions.toml` and built into the binary.
 
 Two differences from the old seeding, both in what a tab's command line is, not in what runs:
 

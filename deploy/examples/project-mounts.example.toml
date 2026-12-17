@@ -1,4 +1,4 @@
-# Stratum project mounts (D17, docs/project-mounts.md): host directories
+# Stratum project mounts (D17, docs/guides/project-mounts.md): host directories
 # bound into one member's interactive workspace each. The runner reads this
 # file once at start and refuses to start on any fault, naming the entry.
 #
@@ -24,7 +24,7 @@
 #
 # An "rw" entry lets code in the workspace plant git hooks, git config and
 # build scripts that run as whoever next uses the checkout on the host:
-# read docs/project-mounts.md, "What rw gives the workspace", first.
+# read docs/guides/project-mounts.md, "What rw gives the workspace", first.
 
 version = 1
 

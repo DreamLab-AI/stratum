@@ -2,7 +2,7 @@
 
 A node's configuration has 37 fields, 22 of which a proposal may set (`stratum guide describe` marks each one `guided: true` or `guided: false`, so that is the list to trust if this page ever falls behind). If you would rather talk it through with a model than read the schema, `stratum guide` lets a model in a harness you already use propose values, while the checking and the applying stay with `stratum` and with you.
 
-**Status: built and run on a host in part.** The commands are in the client, tested against its fake node, and were run against a live node on 8 December 2026, with proposals written by hand: [record](evidence/guided-setup/host-run.md). Not run: a proposal written by a model, the four harnesses of GS16, the racing-409 clause of GS15, exit 52 against an older configuration and a `restart`-class change. They were released in `0.1.0-alpha.12`.
+**Status: built and run on a host in part.** The commands are in the client, tested against its fake node, and were run against a live node on 8 December 2026, with proposals written by hand: [record](../evidence/guided-setup/host-run.md). Not run: a proposal written by a model, the four harnesses of GS16, the racing-409 clause of GS15, exit 52 against an older configuration and a `restart`-class change. They were released in `0.1.0-alpha.12`.
 
 Stratum starts no model, holds no model credential and makes no network call for this beyond the loopback requests to your node. A node configured this way is identical to one configured with `stratum config apply --set`.
 
@@ -79,4 +79,4 @@ After a successful apply the plan is spent. Running it again asks the node wheth
 | 52 | `apply`: the plan is stale; nothing was applied |
 | 64 | Invalid command line, including `--yes` without `--plan-sha256` |
 
-The others are the client's [usual codes](crates/stratum-node-cli.md).
+The others are the client's [usual codes](../crates/stratum-node-cli.md).

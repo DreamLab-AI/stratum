@@ -142,7 +142,7 @@ Nothing waits for the clock.
 | `stratum pod get <path> [-o <file>]` | Reads a resource. With `-o`, writes the bytes to a new file (mode `0600`; an existing file is never overwritten); otherwise to standard output, unchanged into a pipe and with control characters escaped on a terminal. `--json` needs `-o`. |
 | `stratum pod put <path> <file> [--content-type …] [--if-match <etag> \| --create-only]` | Writes a file (at most 1 GiB; the node refuses a body over its `limits.max_pod_body_bytes`, 16 MiB by default) to a resource. The content type is guessed from the file name unless given. `--if-match` writes only over that entity tag; `--create-only` only where nothing is (`If-None-Match: *`). |
 | `stratum pod rm <path> [--yes]` | Deletes a resource or an empty container. Asks first. The root ACL is never deleted: that would lock everyone out, the owner included. |
-| `stratum vault push\|pull\|sync\|status\|repair <dir> [--name NAME] [--include-obsidian-config]` | Mirrors a folder that a note editor such as Obsidian edits into your own pod under `vault/<name>/`, signed with your own key. Every write is conditional; a revision is a manifest written last, so a reader sees only complete revisions; a conflict keeps both versions (`<name>.conflict-<8 hex>.<ext>`); a rename moves no data. `push` refuses (exit 31) when the pod holds a newer revision; `pull` never writes to the pod; `status` writes nothing; `repair` writes again a blob the pod has lost, from the files of this folder. Exit 69: finished, but a conflict was kept or a file skipped. The pod copy is a manifest and content-named blobs, so it cannot be browsed by note name. See the [member guide](https://github.com/DreamLab-AI/stratum/blob/main/docs/vault-sync.md). |
+| `stratum vault push\|pull\|sync\|status\|repair <dir> [--name NAME] [--include-obsidian-config]` | Mirrors a folder that a note editor such as Obsidian edits into your own pod under `vault/<name>/`, signed with your own key. Every write is conditional; a revision is a manifest written last, so a reader sees only complete revisions; a conflict keeps both versions (`<name>.conflict-<8 hex>.<ext>`); a rename moves no data. `push` refuses (exit 31) when the pod holds a newer revision; `pull` never writes to the pod; `status` writes nothing; `repair` writes again a blob the pod has lost, from the files of this folder. Exit 69: finished, but a conflict was kept or a file skipped. The pod copy is a manifest and content-named blobs, so it cannot be browsed by note name. See the [member guide](https://github.com/DreamLab-AI/stratum/blob/main/docs/guides/vault-sync.md). |
 | `stratum pod acl get [<path>] [-o <file>]` | Reads the ACL beside a resource or container: `x.txt.acl` for `x.txt`, `docs.acl` for `docs/`, and the root ACL `/pods/<pk>.acl` for the pod root. |
 | `stratum pod acl put <path> <file> [--content-type …] [--if-match … \| --create-only]` | Writes the ACL beside a resource or container (`text/turtle` unless given; `""` is the pod root). |
 | `stratum export -o <archive.tar.zst> [--force]` | Exports your own pod; see below. |
@@ -166,7 +166,7 @@ Nothing waits for the clock.
 | `stratum app secret list <installation>`, `set <installation> <name> --node <DID> [--file PATH]`, `delete <installation> <name>` | The secrets an application declares. `set` reads the value from a file or standard input, never from an argument, and encrypts it here to the node's signer after the node's signature over its recipient verifies against `--node`; no command prints a value. `list` exits 66 when a required secret has none; a refused secret exits 65. |
 | `stratum app egress <installation>` | Shows the egress an installation consented to: the destinations its jobs may reach, the secret names the consent covered, what is in force now and the bytes carried today. Exit 68 when you consented to destinations and none is in force now. |
 | `stratum app egress-consent <installation> [--yes]` | Consents again to the egress the node now offers an installation: shows the terms on offer, checks them against the application's manifest, asks, and sends the hash of what it showed. Exit 67 when the terms are not the ones shown. |
-| `stratum memory grant create --peer <did> --grantee <did> --namespace <name>… (--expires-in <d> \| --expires-at <unix>) [--operation-id id] [--yes]` | Grants a principal on a trusted peer node read access to named namespaces of your memory, at most 90 days. Notes what a grant cannot promise (with `--yes` too), asks, and prints the grant and the command the grantee runs. To retry, pass the printed `--operation-id` and `--expires-at`. See [memory grants](https://github.com/DreamLab-AI/stratum/blob/main/docs/memory-grants.md). |
+| `stratum memory grant create --peer <did> --grantee <did> --namespace <name>… (--expires-in <d> \| --expires-at <unix>) [--operation-id id] [--yes]` | Grants a principal on a trusted peer node read access to named namespaces of your memory, at most 90 days. Notes what a grant cannot promise (with `--yes` too), asks, and prints the grant and the command the grantee runs. To retry, pass the printed `--operation-id` and `--expires-at`. See [memory grants](https://github.com/DreamLab-AI/stratum/blob/main/docs/guides/memory-grants.md). |
 | `stratum memory grant list`, `stratum memory grant revoke <grant> [--yes]` | Your grants, live and revoked, newest first; revokes one (asks first). |
 | `stratum memory remote search <query> [--limit n]`, `stratum memory remote retrieve <key>`, with `--peer <did> --grantor <did> --grantor-origin <origin> --namespace <name> [--wait-secs n]` | Asks a granting node, through your node, under a grant to your key. The request is signed for `<grantor origin>/api/v1/memory/federated` and carried over federation (kinds 24510 and 24511, provisional). Waits up to `--wait-secs` (default 30, at most 120) and prints the answer, escaped. Exit 53 to 57 for the outcomes other than an answer. |
 | `stratum memory remote show <id>` | A request you sent: pending, answered (shown once) or expired. |
@@ -370,7 +370,7 @@ It requires an active membership and can start a workspace. It never
 defaults to the operator key. If both files are supplied, Stratum rejects
 matching public identities at startup. Select a work shell and run the tool you want
 there. The TUI sends no commands into a running session. Detach with
-Ctrl-b then d to return. See [workspace tabs](../../docs/workspace-defaults.md).
+Ctrl-b then d to return. See [workspace tabs](../../docs/guides/workspace-defaults.md).
 
 ## Bootstrap walk-through
 
@@ -778,7 +778,7 @@ stratum app run <installation>
   hold the most installations the node allows a member (`member_limit`).
 
 The full account, for members, authors and administrators, is in the
-repository's `docs/scheduled-jobs.md`.
+repository's `docs/guides/scheduled-jobs.md`.
 
 ## Steward invitations
 

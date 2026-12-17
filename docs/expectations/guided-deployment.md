@@ -1,6 +1,6 @@
 # Guided deployment and the operator terminal UI: expectations
 
-Roadmap: [guided deployment](../design/roadmap.md). Related: [guided setup](guided-setup.md) (GS rows), [public origin](public-origin.md), [Step 5](step-5.md) (backups, the restore hold). Operator guides: [quick start](../quick-start.md), [deploy guide](../../deploy/README.md), [host preparation](../../deploy/host/README.md). Crates: [`stratum-node-cli`](../crates/stratum-node-cli.md), and a new unpublished crate, `stratum-deploy`.
+Roadmap: [guided deployment](../design/roadmap.md). Related: [guided setup](guided-setup.md) (GS rows), [public origin](public-origin.md), [Step 5](step-5.md) (backups, the restore hold). Operator guides: [quick start](../guides/quick-start.md), [deploy guide](../../deploy/README.md), [host preparation](../../deploy/host/README.md). Crates: [`stratum-node-cli`](../crates/stratum-node-cli.md), and a new unpublished crate, `stratum-deploy`.
 
 **Guided deployment is not guided setup.** Guided deployment takes a fresh host to a claimed, healthy node with one member able to sign in. Guided setup (`stratum guide`) lets a model propose configuration for a node that is already claimed. The guided deployment's last screen points at `stratum guide` for further tuning, and neither one calls the other.
 

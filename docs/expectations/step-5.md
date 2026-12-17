@@ -120,7 +120,7 @@ The node makes backups and, until this slice, never listed or deleted them: each
 
 ## 5b: vault sync
 
-A member mirrors a local folder that a note editor (Obsidian) edits into their own pod with `stratum vault push|pull|sync|status|repair <dir>`, signed by their own key file like every other member command. No node change, no gate change, no change to `stratum-node-core` (decision Q2: `PodPath` is not widened; the client maps names). Member guide: [Vault sync](../vault-sync.md). Client reference: [`stratum-node-cli`](../crates/stratum-node-cli.md#step-5b-additions-vault-sync).
+A member mirrors a local folder that a note editor (Obsidian) edits into their own pod with `stratum vault push|pull|sync|status|repair <dir>`, signed by their own key file like every other member command. No node change, no gate change, no change to `stratum-node-core` (decision Q2: `PodPath` is not widened; the client maps names). Member guide: [Vault sync](../guides/vault-sync.md). Client reference: [`stratum-node-cli`](../crates/stratum-node-cli.md#step-5b-additions-vault-sync).
 
 ### Decision taken for the operator, and open to being overturned
 

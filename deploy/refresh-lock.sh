@@ -60,7 +60,7 @@ if [ -f "$host_readme" ]; then
     # Only the first one: the tenant release directory further down is deliberately older.
     add_stale "$(grep -n '^STRATUM_RELEASE_DIR=' "$host_readme" | head -n 1 | sed "s|^|$host_readme:|" | grep -v "/v$version\$" || true)"
 fi
-quick=$repo/docs/quick-start.md
+quick=$repo/docs/guides/quick-start.md
 if [ -f "$quick" ]; then
     add_stale "$(grep -no 'stratum-\(runner\|report\|node\):[0-9][0-9A-Za-z.+-]*' "$quick" | sed "s|^|$quick:|" | grep -v ":$version\$" || true)"
 fi

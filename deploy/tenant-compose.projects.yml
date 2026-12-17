@@ -1,6 +1,6 @@
 # Stratum, D17: the project mounts override for the tenant project. Use it
 # only on a node whose operator binds host project directories into members'
-# workspaces (docs/project-mounts.md), after the other tenant files:
+# workspaces (docs/guides/project-mounts.md), after the other tenant files:
 #
 #   docker compose -f deploy/tenant-compose.yml \
 #     -f deploy/tenant-compose.workspace.yml \
@@ -28,7 +28,7 @@
 #                                       the target below
 #
 # Check the file on the host first, as root, with the runner's path flags
-# (docs/project-mounts.md, step 2):
+# (docs/guides/project-mounts.md, step 2):
 #   stratum-runner check-project-mounts --file "$STRATUM_PROJECT_MOUNTS_FILE" ...
 # The runner, in its container, sees neither the sources nor the file's real
 # owner: it refuses only an owner host root cannot show as.

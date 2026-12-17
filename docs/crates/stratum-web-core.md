@@ -1,6 +1,6 @@
 # stratum-web-core
 
-The pure logic of [the web front page](../web-surface.md). Unpublished (`publish = false`): it is compiled into the page's WebAssembly module and nowhere else.
+The pure logic of [the web front page](../guides/web-surface.md). Unpublished (`publish = false`): it is compiled into the page's WebAssembly module and nowhere else.
 
 Contract: [web surface expectations](../expectations/web-surface.md).
 
