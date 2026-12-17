@@ -249,7 +249,7 @@ log_lacks() { if grep -qF -- "$1" "$LOG"; then printf 1; else printf 0; fi; }
 no_changes_logged() {
     if grep -qE '^(loginctl|as_node (/bin/mkdir|/bin/sh|/bin/ln|.*setuptool))|^daemon_node load' "$LOG"; then printf 1; else printf 0; fi
 }
-no_esc() { if printf '%s' "$OUT" | LC_ALL=C grep -q $'\033'; then printf 1; else printf 0; fi; }
+no_esc() { if LC_ALL=C grep -q $'\033' <<<"$OUT"; then printf 1; else printf 0; fi; }
 state_has_rec() { t grep -qF -- "$1" "$STATE/stratum-node-daemon.state"; }
 
 # A daemon made by hand: the unit, the data root and the socket exist, and the

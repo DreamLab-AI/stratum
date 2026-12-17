@@ -69,7 +69,9 @@ END
 \$\$;
 SQL
 
-if ! docker exec "$PG_CONTAINER" psql -U stratum_admin -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${DB}'" | grep -qx 1; then
+# Captured, not piped to `grep -q`: under pipefail that exit code can race.
+db_exists=$(docker exec "$PG_CONTAINER" psql -U stratum_admin -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${DB}'" || true)
+if [ "$db_exists" != 1 ]; then
   docker exec "$PG_CONTAINER" psql -U stratum_admin -d postgres -v ON_ERROR_STOP=1 \
     -c "CREATE DATABASE \"${DB}\" OWNER \"${ROLE}\";"
 fi
