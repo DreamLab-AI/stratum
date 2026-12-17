@@ -7,7 +7,7 @@ pub mod proxy;
 pub mod stop;
 
 pub use policy::{default_allowlist, is_public_ip, Allowlist};
-pub use proxy::{serve_listener, serve_unix, Limits};
+pub use proxy::{descriptor_shortfall, serve_listener, serve_unix, Limits, MAX_CONNECTIONS};
 pub use stop::StopSignals;
 
 // `jobs` is the job egress service (Step 4f, slice 3); `proxy` and `policy`
