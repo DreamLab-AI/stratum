@@ -223,7 +223,7 @@ These limits apply even when the node is working as intended.
 
 ## Resources
 
-- [Deployment and recovery guide](deploy/README.md) · [Command-line reference](crates/stratum-node-cli/README.md) · [Crate documentation](docs/crates/)
+- [Documentation index](docs/README.md) · [Deployment and recovery guide](deploy/README.md) · [Command-line reference](crates/stratum-node-cli/README.md) · [Crate documentation](docs/crates/)
 - [Capabilities in full](docs/capabilities.md) · [Host status ledger](docs/status.md)
 - [Design decisions](docs/design/ADR.md) · [Domain model](docs/design/DDD.md) · [Earlier architecture diagrams](https://github.com/DreamLab-AI/VisionFlow/tree/main/docs/diagrams/stratum)
 - [Releases](https://github.com/DreamLab-AI/stratum/releases) · [Security reporting](SECURITY.md) · [Licence](LICENSE)
