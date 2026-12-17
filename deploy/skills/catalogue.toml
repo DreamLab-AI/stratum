@@ -240,19 +240,9 @@ notes = "Self-contained Node matcher (no npm deps seen); pandoc and poppler conv
 
 [[skill]]
 name = "codeact"
-action = "drop"
-merge_into = ""
-class = "sidecar"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = ["code-interpreter"]
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Depends on the code-interpreter MCP (persistent kernel), which is not in the target's hub or sidecar list; plain python3 via Bash covers the stateless case."
+action = "overlay"
+class = "toolchain"
+notes = "The member notebook environment supplies a named private Python kernel over local IPC."
 
 [[skill]]
 name = "codebase-memory"

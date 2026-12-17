@@ -164,7 +164,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 - Teams can render Mermaid diagrams offline and check each code citation against the Git revision a diagram describes. Before requesting an independent model review, members can inspect the exact diagrams and call count.
 - Publishing teams can review local search reports and page metadata. An optional read-only client can collect Search Console data through the workspace proxy.
 - Members with an approved Reddit application can read public threads through an optional workspace tool. The glossary works offline.
-- Researchers can run a notebook in a fresh kernel, cross-check statistics, typeset the results and detect changes to the data behind a published claim. Authors can also check citations and the contents of a submission package.
+- Researchers can keep variables across Python experiments in a private kernel, verify results in a fresh notebook, cross-check statistics, typeset the results and detect changes to the data behind a published claim. Authors can also check citations and the contents of a submission package.
 - Building designers can estimate floor area from a seat count and check furniture schedules locally without connecting a shared spreadsheet.
 - Coding assistants can load a project’s engineering guidance at startup. Planning and design review work even when a workspace lacks the compiler needed for implementation.
 - Engineers can check that each task links to a specification, then benchmark a change in their own workspace. The experiment journal keeps measurements separate from the source code.
