@@ -1130,19 +1130,9 @@ notes = "Engineering evidence, ADRs and review gates with optional member tools.
 
 [[skill]]
 name = "voyager-skill-library"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Writes verified helpers into the code-harness RuVector namespace through the code-interpreter kernel and VerificationGate; none exist in the target."
+action = "overlay"
+class = "toolchain"
+notes = "Verify reviewed Python helpers locally. Optional persistence uses only the member memory MCP socket."
 
 [[skill]]
 name = "wardley-maps"
