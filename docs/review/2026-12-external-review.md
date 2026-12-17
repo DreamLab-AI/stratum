@@ -191,7 +191,7 @@ The row for N7 above cites `e3b_29_a_release_that_finished_for_this_members_slot
 - A federation replay skips events evicted while it is paused; a live event published twice is still fanned out twice (finding 5).
 - A store read that hangs blocks the enforcement worker's shutdown (finding 4; it predates the finding).
 - Findings 2 and 3's checks are point-in-time, and none of the host script changes has had a real root, loop and `mkfs.ext4` run, a real ACL case or a real tenant install.
-- Open follow-ups from the alpha.22 whole-release review, tracked in [#76](https://github.com/DreamLab-AI/stratum/issues/76): enforcement work for Removed members grows without bound; the egress proxy unit's `TasksMax=512` against a 1024-connection cap; the older `pod put` busy retry also retries a 503 relayed from the pod server.
+- Open follow-ups from the alpha.22 whole-release review, tracked in [#76](https://github.com/DreamLab-AI/stratum/issues/76): enforcement work for Removed members grows without bound; the egress proxy unit's `TasksMax=512` against a 1024-connection cap; the older `pod put` busy retry also retries a 503 relayed from the pod server. Afterwards: the `TasksMax` value was raised to 1536 (#152) and a pod write is no longer replayed on an upstream 503 (#167).
 
 ## What has not been done
 
