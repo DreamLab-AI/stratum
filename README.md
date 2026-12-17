@@ -250,6 +250,8 @@ Each administrator signs an introduction naming the peer, direction and message 
 
 <p align="center"><img src="assets/tour/nodes.svg" width="800" alt="A named person on node B signs a request. Node A checks the memory grant and sends a wrapped answer through the relay. Node B deletes the answer after it is read."></p>
 
+For temporary notes in native tenant memory, set [a lifetime in seconds](docs/crates/stratum-memory.md#tenant-entry-expiry) with `memory_store`. Expiry hides the entry from future reads, including grant requests. Stored copies can remain in backups.
+
 With a [memory grant](docs/memory-grants.md), you choose one person, the namespaces they may read and an expiry. The asking node holds the answer in plaintext until it is read. Share only material you would entrust to that operator.
 
 ### Operations you can account for

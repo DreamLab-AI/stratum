@@ -10,8 +10,24 @@ An agent in a pod reads and writes durable notes through six tools: `memory_stor
 
 `--schema` (`STRATUM_MEMORY_SCHEMA`) is `auto` (default), `stratum` or `agentbox`. `auto` picks `agentbox` when `public.memory_entries` already has an `embedding` column, otherwise `stratum`.
 
-- **`stratum`**: this server's own table `memory_entries(namespace, key, value text, tags text[], created_at, updated_at, tsv)`, created at start if absent. Search is full text plus `ILIKE`. The table has **no vector column**, so this mode never embeds; reads and writes are allowed.
+- **`stratum`**: this server's own table `memory_entries(namespace, key, value text, tags text[], created_at, updated_at, tsv, expires_at)`, created at start if absent. Search is full text plus `ILIKE`. The table has **no vector column**, so this mode never embeds; reads and writes are allowed.
 - **`agentbox`**: a table **shared** with an older, governed memory server (`id`, `value jsonb`, `metadata jsonb`, `embedding ruvector(384)`). The governed server enforces many rules this one does not, so under decision D16 this mode is **read-only** here until a conformance suite passes.
+
+## Tenant entry expiry
+
+In native `stratum` mode, give `memory_store` a lifetime in whole seconds when an entry should be temporary.
+
+```json
+{"namespace":"notes","key":"build-status","value":"Waiting for review","ttl":3600}
+```
+
+Use either `ttl` or its compatibility alias `ttl_seconds`. Supplying both, a non-integer or a value outside 1–2,147,483,647 fails before writing. Each successful store replaces the entire entry. A new lifetime starts at the database write. Omitting it on replacement makes that entry persistent.
+
+The server adds a nullable deadline to existing native tables at startup. Existing entries remain persistent. The database clock controls visibility. At the deadline, retrieval, search, list and the native health count exclude the entry. Grant socket reads use the same deadline. A grant can expire earlier. Neither expiry recalls an answer already sent.
+
+Expired rows remain on disk and in backups until removed. The owner can still delete or overwrite the key. Keep backups private and use an expiry-aware server after restoring a database. An older binary can expose expired rows. A backup taken before deadlines were introduced cannot reconstruct them.
+
+The server refuses forced native mode on a detected shared embedding table. The `agentbox` layout retains its separate metadata rules. This server refuses TTL arguments on that layout even when writes are explicitly enabled.
 
 ## What is refused, and why
 
@@ -91,7 +107,15 @@ Deliberately not closed (writes are refused by default, so most only matter with
 
 ## Verification status
 
-The policy, result shaping, namespace binding, expiry rule and embedding rule are unit-tested without a database (`cargo test -p stratum-memory`). The expiry rule is tested through a Rust model of the shapes the governed writer produces. The three semantic search forms and the expiry predicate were run once, in a read-only transaction, against a shared corpus of about two million rows (7 December 2026): `"*"` returned a full page with no protected namespace in 1.8 s, a named namespace in under 0.1 s, and the unfiltered form in about 0.1 s. The retrieve, list and keyword queries, and every write path, have **not** been run against Postgres. The grant socket's admission, its limits, the shaping of its results, the refusal on a shared schema and the socket's mode are unit-tested without a database; the grant socket has **not** been run against Postgres or with a controller connected.
+The policy, result shaping, namespace binding, expiry rule and embedding rule are unit-tested without a database (`cargo test -p stratum-memory`). The expiry rule is tested through a Rust model of the shapes the governed writer produces. The three semantic search forms and the expiry predicate were run once, in a read-only transaction, against a shared corpus of about two million rows (7 December 2026): `"*"` returned a full page with no protected namespace in 1.8 s, a named namespace in under 0.1 s, and the unfiltered form in about 0.1 s. That historical check did not cover shared-schema writes.
+
+For native tenant expiry, run as a non-root user with `initdb` and `pg_ctl` on PATH. Optionally set `STRATUM_TEST_PREVIOUS_MEMORY` to the absolute path of a trusted earlier binary supporting the grant socket. This exercises an upgrade from its schema. Otherwise the test restarts the current build.
+
+```sh
+cargo test --locked -p stratum-memory --test tenant_expiry -- --ignored
+```
+
+The test creates a disposable PostgreSQL instance in a private directory with TCP disabled. It uses MCP for all memory operations. It checks existing entries, rejected lifetimes, replacement, expiry across restart, both member and grant reads and native health counts. It does not exercise a remote controller, the shared writer or vector search.
 
 ## Flags and environment
 

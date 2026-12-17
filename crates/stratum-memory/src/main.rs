@@ -549,8 +549,8 @@ async fn init_schema(db: &Client, requested: SchemaArg) -> anyhow::Result<(bool,
              )",
             &[],
         )
-        .await
-        .is_ok_and(|row| row.get(0));
+        .await?
+        .get(0);
 
     let mode = match requested {
         SchemaArg::Auto => {
@@ -559,6 +559,9 @@ async fn init_schema(db: &Client, requested: SchemaArg) -> anyhow::Result<(bool,
             } else {
                 SchemaMode::Stratum
             }
+        }
+        SchemaArg::Stratum if has_agentbox_embedding => {
+            anyhow::bail!("refusing tenant schema changes on an agentbox table")
         }
         SchemaArg::Stratum => SchemaMode::Stratum,
         SchemaArg::Agentbox => SchemaMode::AgentBox,
@@ -578,6 +581,7 @@ async fn init_schema(db: &Client, requested: SchemaArg) -> anyhow::Result<(bool,
                 ) STORED,
                 PRIMARY KEY (namespace, key)
             );
+            ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
             CREATE INDEX IF NOT EXISTS memory_entries_tsv_idx ON memory_entries USING GIN (tsv);
             CREATE INDEX IF NOT EXISTS memory_entries_updated_idx ON memory_entries (namespace, updated_at DESC);",
         )
@@ -682,7 +686,7 @@ async fn handle_rpc(
             "jsonrpc": "2.0",
             "id": id,
             "result": { "tools": match surface {
-                Surface::Member => tool_definitions(),
+                Surface::Member => tool_definitions(state.schema_mode),
                 Surface::Grant => grant_tool_definitions(),
             } }
         }),
@@ -710,8 +714,8 @@ async fn handle_rpc(
     }
 }
 
-fn tool_definitions() -> Value {
-    json!([
+fn tool_definitions(mode: SchemaMode) -> Value {
+    let mut tools = json!([
         {
             "name": "memory_store",
             "description": "Store or update a durable memory entry in RuVector Postgres.",
@@ -779,7 +783,14 @@ fn tool_definitions() -> Value {
             "description": "Report memory database status, schema mode, entry count, RuVector extension state, and embedding status.",
             "inputSchema": { "type": "object", "properties": {} }
         }
-    ])
+    ]);
+    if mode == SchemaMode::Stratum {
+        tools[0]["inputSchema"]["properties"]["ttl"] = json!({
+            "type":"integer","minimum":1,"maximum":i32::MAX,
+            "description":"Seconds until the entry becomes unreadable. Omitting ttl on replacement clears the deadline."
+        });
+    }
+    tools
 }
 
 /// The tools the grant socket lists: the two it admits, with the namespace
@@ -850,9 +861,26 @@ async fn call_tool(state: &MemoryState, name: &str, args: &Value) -> anyhow::Res
     }
 }
 
+fn store_ttl(mode: SchemaMode, args: &Value) -> anyhow::Result<Option<i32>> {
+    let seconds = match (args.get("ttl"), args.get("ttl_seconds")) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => anyhow::bail!("supply only one of ttl and ttl_seconds"),
+        (Some(v), None) | (None, Some(v)) => v,
+    };
+    anyhow::ensure!(
+        mode == SchemaMode::Stratum,
+        "TTL requires the native tenant schema"
+    );
+    match seconds.as_i64().and_then(|v| i32::try_from(v).ok()) {
+        Some(v) if v > 0 => Ok(Some(v)),
+        _ => anyhow::bail!("ttl must be a positive integer number of seconds up to 2147483647"),
+    }
+}
+
 async fn tool_store(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
     let key = req_str(args, "key")?;
     let value = req_str(args, "value")?;
+    let ttl = store_ttl(state.schema_mode, args)?;
     let ns = args
         .get("namespace")
         .and_then(Value::as_str)
@@ -873,11 +901,11 @@ async fn tool_store(state: &MemoryState, args: &Value) -> anyhow::Result<Value> 
             state
                 .db
                 .execute(
-                    "INSERT INTO memory_entries (namespace, key, value, tags) \
-                     VALUES ($1, $2, $3, $4) \
+                    "INSERT INTO memory_entries (namespace, key, value, tags, expires_at) \
+                     VALUES ($1, $2, $3, $4, now() + $5::int * interval '1 second') \
                      ON CONFLICT (namespace, key) DO UPDATE SET \
-                       value = EXCLUDED.value, tags = EXCLUDED.tags, updated_at = now()",
-                    &[&ns, &key, &value, &tags],
+                       value = EXCLUDED.value, tags = EXCLUDED.tags, expires_at = EXCLUDED.expires_at, updated_at = now()",
+                    &[&ns, &key, &value, &tags, &ttl],
                 )
                 .await?;
             Ok(json!({ "stored": true, "namespace": ns, "key": key }))
@@ -946,7 +974,7 @@ async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Valu
             let row = state
                 .db
                 .query_opt(
-                    "SELECT namespace, key, value, tags FROM memory_entries WHERE namespace = $1 AND key = $2",
+                    "SELECT namespace, key, value, tags FROM memory_entries WHERE namespace = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > now())",
                     &[&ns, &key],
                 )
                 .await?;
@@ -1021,7 +1049,7 @@ async fn tool_search_stratum(
                 "SELECT namespace, key, value, tags, \
                         ts_rank(tsv, plainto_tsquery('english', $1))::float8 AS rank \
                  FROM memory_entries \
-                 WHERE namespace = $2 \
+                 WHERE namespace = $2 AND (expires_at IS NULL OR expires_at > now()) \
                    AND (tsv @@ plainto_tsquery('english', $1) OR key ILIKE $3 OR value ILIKE $3) \
                  ORDER BY rank DESC, updated_at DESC LIMIT $4",
                 &[&query, &ns, &like, &limit],
@@ -1034,7 +1062,7 @@ async fn tool_search_stratum(
                 "SELECT namespace, key, value, tags, \
                         ts_rank(tsv, plainto_tsquery('english', $1))::float8 AS rank \
                  FROM memory_entries \
-                 WHERE tsv @@ plainto_tsquery('english', $1) OR key ILIKE $2 OR value ILIKE $2 \
+                 WHERE (expires_at IS NULL OR expires_at > now()) AND (tsv @@ plainto_tsquery('english', $1) OR key ILIKE $2 OR value ILIKE $2) \
                  ORDER BY rank DESC, updated_at DESC LIMIT $3",
                 &[&query, &like, &limit],
             )
@@ -1127,7 +1155,7 @@ async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
                     .db
                     .query(
                         "SELECT namespace, key, value, tags FROM memory_entries \
-                         WHERE namespace = $1 ORDER BY updated_at DESC LIMIT $2",
+                         WHERE namespace = $1 AND (expires_at IS NULL OR expires_at > now()) ORDER BY updated_at DESC LIMIT $2",
                         &[&ns, &limit],
                     )
                     .await?
@@ -1136,7 +1164,7 @@ async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
                     .db
                     .query(
                         "SELECT namespace, key, value, tags FROM memory_entries \
-                         ORDER BY updated_at DESC LIMIT $1",
+                         WHERE expires_at IS NULL OR expires_at > now() ORDER BY updated_at DESC LIMIT $1",
                         &[&limit],
                     )
                     .await?
@@ -1200,11 +1228,13 @@ async fn tool_delete(state: &MemoryState, args: &Value) -> anyhow::Result<Value>
 }
 
 async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
-    let count: i64 = state
-        .db
-        .query_one("SELECT count(*) FROM memory_entries", &[])
-        .await?
-        .get(0);
+    let count_sql = match state.schema_mode {
+        SchemaMode::Stratum => {
+            "SELECT count(*) FROM memory_entries WHERE expires_at IS NULL OR expires_at > now()"
+        }
+        SchemaMode::AgentBox => "SELECT count(*) FROM memory_entries",
+    };
+    let count: i64 = state.db.query_one(count_sql, &[]).await?.get(0);
     // Asked, not assumed: a configured endpoint that does not answer is
     // reported as unreachable, not as active.
     let embeddings = match &state.embed_url {
@@ -1452,6 +1482,39 @@ fn req_str<'a>(args: &'a Value, field: &str) -> anyhow::Result<&'a str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ttl_is_explicit_and_only_offered_on_native_tenant_storage() {
+        let mode = SchemaMode::Stratum;
+        assert_eq!(store_ttl(mode, &json!({})).expect("absent"), None);
+        for name in ["ttl", "ttl_seconds"] {
+            assert_eq!(
+                store_ttl(mode, &json!({(name):42})).expect("seconds"),
+                Some(42)
+            );
+            for bad in [
+                json!(null),
+                json!(0),
+                json!(-1),
+                json!(1.2),
+                json!("1"),
+                json!(2_147_483_648_u64),
+            ] {
+                assert!(store_ttl(mode, &json!({(name):bad})).is_err());
+            }
+        }
+        assert!(store_ttl(mode, &json!({"ttl":1,"ttl_seconds":2})).is_err());
+        assert!(store_ttl(SchemaMode::AgentBox, &json!({"ttl":42})).is_err());
+        assert_eq!(
+            tool_definitions(mode)[0]["inputSchema"]["properties"]["ttl"]["minimum"],
+            1
+        );
+        assert!(
+            tool_definitions(SchemaMode::AgentBox)[0]["inputSchema"]["properties"]
+                .get("ttl")
+                .is_none()
+        );
+    }
+
     const BASE: [&str; 9] = [
         "stratum-memory",
         "--socket",
@@ -1678,7 +1741,7 @@ mod tests {
             );
         }
         assert_eq!(
-            names(&tool_definitions()).len(),
+            names(&tool_definitions(SchemaMode::Stratum)).len(),
             6,
             "member socket unchanged"
         );
