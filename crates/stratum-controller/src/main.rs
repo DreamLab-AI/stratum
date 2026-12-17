@@ -770,7 +770,8 @@ mod tests {
             arg.get_env(),
             Some(std::ffi::OsStr::new("STRATUM_PROVIDER_SOCKET"))
         );
-        assert_eq!(arg.get_default_values().len(), 0);
+        let none: &[std::ffi::OsString] = &[];
+        assert_eq!(arg.get_default_values(), none);
         assert!(Cli::try_parse_from([
             "stratumd",
             "serve",
