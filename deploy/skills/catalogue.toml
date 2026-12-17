@@ -660,19 +660,9 @@ notes = "Post-task hook that calls the expel-distil binary and claude-flow hooks
 
 [[skill]]
 name = "explainer"
-action = "adapt"
-merge_into = ""
-class = "sidecar"
-tier0 = false
-commands = ["node", "git", "rg", "ffmpeg", "mmdc"]
-python = []
-node = []
-sidecars = ["loom", "browsercontainer"]
-mcp = ["stratum-memory"]
-credentials = []
-egress_hosts = []
-rewrites = ["mcp__claude-flow__memory_store and the RuVector memory_entries/SQL recipe in kb-recipe.md -> mcp__stratum-memory__memory_store (no direct postgres or bulk script)", "explainer-loom-draft baked binary -> curl to the loom sidecar with loom_options.scaffold=false (or drop the local-model posture option if loom is down)", "~/.claude/skills and /opt/agentbox paths -> $SKILL_DIR; drop the nostr-mirror and OpenCode loom-agent profile sections", "video delivery stays a hand-off to codebase-video; ffmpeg only needed there"]
-notes = "Large skill (48 files, Node scripts with no npm deps beyond marked). Microsite journeys need the browser sidecar; the posture question uses the harness's ask tool."
+action = "overlay"
+class = "toolchain"
+notes = "Project workflow for local documentation, citation checks and optional member services."
 
 [[skill]]
 name = "ffmpeg-processing"
