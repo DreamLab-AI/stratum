@@ -692,7 +692,7 @@ pub(crate) struct WorkDirs {
 impl WorkDirs {
     /// Turns the start gate on: the runner is started with `--start-gate`
     /// naming a file the runner's check accepts (a regular file owned by
-    /// root with mode 0755; the fake engine never executes it, its gate is
+    /// root with mode 0755 or 0555, found through any symlink; the fake engine never executes it, its gate is
     /// the engine's own hold mode) and `--start-gate-dir` naming a fresh
     /// directory.
     ///
@@ -709,15 +709,17 @@ impl WorkDirs {
             "/usr/bin/sh",
         ]
         .into_iter()
-        .map(PathBuf::from)
+        .filter_map(|path| std::fs::canonicalize(path).ok())
         .find(|path| {
             std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                let mode = meta.permissions().mode();
                 meta.file_type().is_file()
                     && meta.uid() == 0
-                    && meta.permissions().mode() & 0o7777 == 0o755
+                    && mode & 0o7022 == 0
+                    && mode & 0o555 == 0o555
             })
         })
-        .expect("a root-owned regular file of mode 0755 for the start gate shim");
+        .expect("a root-owned regular file of mode 0755 or 0555 for the start gate shim");
         let dir = self.root.path().join("gate");
         std::fs::create_dir(&dir).expect("create the start gate directory");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))

@@ -71,8 +71,8 @@ pub struct ServeArgs {
     )]
     pub egress_bridge_dir: PathBuf,
     /// The start gate shim (issue 129), as the tenant daemon resolves it:
-    /// the `stratum-start-gate` binary, a regular file owned by root with
-    /// mode 0755. With `--start-gate-dir` a job is created behind it, held
+    /// the `stratum-start-gate` binary, a regular file owned by root,
+    /// mode 0755 or 0555. With `--start-gate-dir` a job is created behind it, held
     /// until the controller releases it. Both flags or neither; absent, a
     /// job starts as it always has. Off by default until the real-engine
     /// test has passed.

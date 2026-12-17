@@ -6,8 +6,10 @@
 //! runner does on the host for that:
 //!
 //! - it checks the shim file once at start: a regular file, owned by root,
-//!   mode `0755`, so no one but root can change what the job is launched
-//!   by;
+//!   readable and executable by everyone and writable by no one but root
+//!   (mode `0755`, or `0555` for a file in a read-only store), with no
+//!   setuid, setgid or sticky bit, so no one but root can change what the
+//!   job is launched by;
 //! - it makes one directory per lease under the gate directory with
 //!   `mkdirat` and works through descriptors, as [`crate::egress_dir`] does;
 //! - it releases a job by writing `go` atomically: a temporary file in the
@@ -72,7 +74,8 @@ pub enum GateFault {
     ShimNotAFile,
     /// The shim is not owned by root.
     ShimNotRoot,
-    /// The shim's mode is not `0755`.
+    /// The shim is writable by its group or others, has a setuid, setgid or
+    /// sticky bit, or is not readable and executable by everyone.
     ShimMode,
     /// The gate directory is missing, is a symlink or is not a directory.
     DirNotADirectory,
@@ -98,7 +101,7 @@ impl GateFault {
         match self {
             Self::ShimNotAFile => "the start gate shim is missing or is not a regular file",
             Self::ShimNotRoot => "the start gate shim is not owned by root",
-            Self::ShimMode => "the start gate shim is not mode 0755",
+            Self::ShimMode => "the start gate shim is not mode 0755 or 0555",
             Self::DirNotADirectory => "the start gate directory is missing or is not a directory",
             Self::DirWrongOwner => {
                 "the start gate directory is owned by neither the runner's user nor root"
@@ -122,13 +125,15 @@ impl From<GateFault> for Refusal {
 }
 
 /// What is wrong with the shim, judged from its descriptor's `fstat`: a
-/// regular file, owned by root, mode exactly `0755`.
+/// regular file, owned by root, readable and executable by everyone,
+/// writable by no one but root, and with no setuid, setgid or sticky bit.
+/// That is mode `0755`, or `0555` for a file in a read-only store.
 pub fn shim_fault(kind: FileType, uid: u32, mode: u32) -> Option<GateFault> {
     if kind != FileType::RegularFile {
         Some(GateFault::ShimNotAFile)
     } else if uid != 0 {
         Some(GateFault::ShimNotRoot)
-    } else if mode & 0o7777 != 0o755 {
+    } else if mode & 0o7022 != 0 || mode & 0o555 != 0o555 {
         Some(GateFault::ShimMode)
     } else {
         None
@@ -408,8 +413,13 @@ mod tests {
     }
 
     #[test]
-    fn g129_the_shim_must_be_a_root_owned_regular_file_of_mode_0755() {
+    fn g129_the_shim_must_be_a_root_owned_regular_file_of_mode_0755_or_0555() {
         assert_eq!(shim_fault(FileType::RegularFile, 0, 0o100_755), None, "ok");
+        assert_eq!(
+            shim_fault(FileType::RegularFile, 0, 0o100_555),
+            None,
+            "0555, as a file in a read-only store has it"
+        );
         assert_eq!(
             shim_fault(FileType::Symlink, 0, 0o120_755),
             Some(GateFault::ShimNotAFile),
@@ -420,7 +430,9 @@ mod tests {
             Some(GateFault::ShimNotRoot),
             "not root"
         );
-        for mode in [0o100_775, 0o100_757, 0o100_700, 0o104_755] {
+        for mode in [
+            0o100_775, 0o100_757, 0o100_700, 0o104_755, 0o102_755, 0o101_755,
+        ] {
             assert_eq!(
                 shim_fault(FileType::RegularFile, 0, mode),
                 Some(GateFault::ShimMode),

@@ -510,6 +510,7 @@ fn g129_a_gated_job_that_reports_and_exits_at_once_succeeds_on_its_first_attempt
     assert_eq!(stack.audited("lease.started", &job_id), 1, "started once");
     assert_eq!(stack.audited("lease.expired", &job_id), 0, "never expired");
     assert_eq!(stack.audited("job.succeeded", &job_id), 1, "once");
+    assert_gated(&stack);
 }
 
 /// Issue 129: with the start gate on and limits the engine does not apply,
@@ -553,6 +554,35 @@ fn g129_a_gated_job_whose_limits_do_not_apply_never_runs_its_payload() {
     );
     assert_eq!(stack.audited("lease.started", &job_id), 0, "never started");
     assert_eq!(stack.audited("job.succeeded", &job_id), 0, "no success");
+    assert_gated(&stack);
+    // The held container ran no payload: it wrote nothing to its standard
+    // output or error.
+    let output: String = stack
+        .fake
+        .job_output()
+        .lines()
+        .filter(|line| !line.starts_with("--- "))
+        .collect();
+    assert!(output.trim().is_empty(), "output of a held job: {output}");
+}
+
+/// Every create the runner sent made the container held: the start gate as
+/// its entrypoint and the image's own command after it. Without this the
+/// two gated tests would pass with the gate silently off.
+fn assert_gated(stack: &WorkStack) {
+    let creates = stack.fake.creates();
+    assert!(!creates.is_empty(), "the runner created a container");
+    for create in creates {
+        assert_eq!(
+            create["Entrypoint"],
+            serde_json::json!(["/.stratum/gate"]),
+            "{create}"
+        );
+        assert!(
+            create["Cmd"].as_array().is_some_and(|cmd| !cmd.is_empty()),
+            "the image's own command follows the gate: {create}"
+        );
+    }
 }
 
 /// E3b.8b: the member narrows the grant after consent (the application's
