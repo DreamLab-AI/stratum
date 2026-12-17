@@ -286,11 +286,12 @@ and per-tenant MCP bridges:
     (e.g. via `deploy/compose.memory.yml`) or as thin host-side systemd
     bridges when sharing an existing host Postgres/Xinference stack.
 - **Socket parent-directory bind mounts:** `stratum-runner` bind-mounts the
-  **parent directories** (`/var/lib/stratum-egress` → `/run/egress` and
+  **parent directories** read-only (`/var/lib/stratum-egress` → `/run/egress` and
   `/var/lib/stratum-memory/<owner>` → `/run/memory`) rather than individual
   socket files, so restarting `stratum-egress-proxy` or `stratum-memory` on the
   host (which unlinks and re-binds the socket inode) remains transparent to
-  long-lived workspace containers.
+  long-lived workspace containers. Shared relay and hub sockets at
+  `/run/sidecars` also use a read-only directory. See the [upgrade check](../deploy/README.md#before-switching-to-the-source-built-runner) for existing workers.
 - **Host convenience launcher:** Operators can install a one-line wrapper at
   `/usr/local/bin/stratum-shell` (`stratum-shell [session]`) that invokes
   `stratum --key-file <member.nsec> attach "${1:-main}" --origin <origin> --connect 127.0.0.1:7461`

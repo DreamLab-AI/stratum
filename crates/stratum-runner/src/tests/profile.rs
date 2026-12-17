@@ -566,7 +566,7 @@ fn a_workspace_with_no_extras_is_unchanged() {
     );
 }
 
-/// With every extra: the store read-only, sidecars and cache read-write,
+/// With every extra: the store and service sockets read-only, cache read-write,
 /// `/etc/hosts` entries and the open-file limit set, and sizes raised but
 /// still clamped by the runner's ceilings.
 #[test]
@@ -574,6 +574,11 @@ fn a_workspace_with_every_extra_mounts_them_and_stays_within_the_ceilings() {
     use crate::profile::{workspace_spec, WorkspaceSizing, WorkspaceSockets};
     use crate::validate::Ceilings;
     let sockets = WorkspaceSockets {
+        egress_socket: Some("/srv/proxy/egress.sock".into()),
+        memory_socket: Some("/srv/memory/owner/memory.sock".into()),
+        gateway_socket: Some("/srv/gateway/owner/gateway.sock".into()),
+        telemetry_dir: Some("/srv/telemetry".into()),
+        member_apps_dir: Some("/srv/apps/owner".into()),
         sidecar_dir: Some("/var/lib/stratum-sidecars".into()),
         skills_dir: Some("/var/lib/stratum/skills".into()),
         cache_source: Some("/var/lib/stratum-cache/slot0".into()),
@@ -608,7 +613,29 @@ fn a_workspace_with_every_extra_mounts_them_and_stays_within_the_ceilings() {
     );
     let find = |t: &str| spec.mounts.iter().find(|m| m.target == t).expect(t);
     assert!(find("/run/skills").read_only);
-    assert!(!find("/run/sidecars").read_only);
+    for (target, source) in [
+        ("/run/egress", "/srv/proxy"),
+        ("/run/memory", "/srv/memory/owner"),
+        ("/run/gateway", "/srv/gateway/owner"),
+        ("/run/telemetry", "/srv/telemetry"),
+        ("/run/member-apps", "/srv/apps/owner"),
+        ("/run/sidecars", "/var/lib/stratum-sidecars"),
+    ] {
+        assert_eq!(find(target).source, source);
+        assert!(find(target).read_only, "{target}");
+    }
+    let mut legacy = crate::profile::expected(&spec);
+    let writable = ["/run/egress", "/run/memory", "/run/sidecars"];
+    for mount in &mut legacy.mounts {
+        if writable.contains(&mount.target.as_str()) {
+            mount.read_only = false;
+        }
+    }
+    assert_eq!(
+        crate::profile::bind_mount_differences(&legacy, &spec),
+        writable
+    );
+    assert!(!find("/workspace").read_only);
     assert_eq!(find("/cache").source, "/var/lib/stratum-cache/slot0");
     assert!(!find("/cache").read_only);
     let auth = find("/workspace/.stratum-auth");

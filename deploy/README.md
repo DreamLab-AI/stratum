@@ -268,6 +268,19 @@ Use the same `-f` and `--env-file` arguments as you start the project with. A `d
 
 **Remedy.** Add the job's entry to the bridge root's default ACL with the command in [the egress bridge step](#approved-egress-for-jobs-step-4f-slice-3). No restart and no volume change: a default ACL is inherited only by directories made after it is set, and lease directories are made per lease, so the next job's directory and socket have the entry. A lease directory made before the change keeps its old ACL; its job fails, and the next lease is fine.
 
+## Before switching to the source-built runner
+
+The runner in this checkout mounts `/run/egress`, `/run/memory` and `/run/sidecars` read-only. **Save work before upgrading.** The next workspace ensure, normally during attach, replaces a worker with an older writable mount. This ends its tmux sessions. Restarting the runner alone leaves those workers in place. The slot and persistent cache stay intact.
+
+Check existing workers on the tenant daemon. Set `WORKER` to one workspace container ID and run
+
+```sh
+docker inspect --format '{{json .Mounts}}' "$WORKER" |
+  jq -r '.[] | select(.Destination == "/run/egress" or .Destination == "/run/memory" or .Destination == "/run/sidecars") | [.Destination, .RW] | @tsv'
+```
+
+Any `true` here means that mount will change. After replacement, expect `false` for each configured directory. A missing directory means the worker has no such mount. Mount protection still permits connections, so remove obsolete routes separately. To test the Linux behaviour without touching workers, run `bash deploy/host/tests/workspace-socket-mounts.sh` on a Linux host with Python 3, util-linux and permission to create a private mount namespace. It uses disposable listeners and checks reconnection after each socket is replaced.
+
 ## Upgrading from `0.1.0-alpha.27`
 
 `0.1.0-alpha.28` follows the alpha.27 host run ([record](../docs/evidence/step-5/alpha27-host-run.md)). **It moves the store from schema 10 to schema 11, one way**, so take a backup before you upgrade. Four parts of the node change in source: the controller (`stratumd`), the runner, the egress crate (the egress-jobs daemon and the egress proxy) and the model gateway; the federation library the node and relay use also changes. The relay has to be rebuilt from the tag for its version check, as at every release. The client gains `stratum connect`, `stratum audit tail` and `stratum tui`, and `stratum-deploy` gains `check-node`. The gate, signer, pod proxy and memory crates have no source change since alpha.27, and neither has `stratum-node-core`. See the [two-node upgrade and SSH run](../docs/evidence/step-5/alpha28-host-run.md) and the [remaining checks](#what-has-not-been-run-on-a-host-alpha28).

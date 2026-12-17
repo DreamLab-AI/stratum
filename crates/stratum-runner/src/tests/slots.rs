@@ -5760,12 +5760,53 @@ async fn bound_applications_follow_the_owner_and_stay_out_of_jobs() {
             assert!(spec
                 .mounts
                 .iter()
-                .any(|m| m.target == "/run/sidecars" && m.source == "/srv/shared"));
+                .any(|m| m.target == "/run/sidecars" && m.source == "/srv/shared" && m.read_only));
         } else {
             jobs += 1;
+            assert!(!spec.mounts.iter().any(|m| m.target == "/run/sidecars"));
             assert_eq!(private.len(), 0);
         }
     }
     assert_eq!(count, 2);
     assert_eq!(jobs, 1);
+}
+
+#[tokio::test]
+async fn writable_service_mount_is_replaced_once_before_attach() {
+    use crate::backend::{ContainerId, RuntimeBackend};
+    let site = Site::new();
+    let owner = did(2);
+    site.plant_marker(&marker_for("slot0", owner, 1));
+    let config = WorkspaceExtras {
+        sidecar_dir: Some("/srv/shared".into()),
+        ..WorkspaceExtras::default()
+    };
+    let runner = site.workspace_runner(config.clone()).await;
+    let request = ensure_for(owner, "slot0");
+    let fresh = runner.ensure_workspace(&request).await.unwrap();
+    let mut spec = workspace_specs_of(&site, owner)[0].clone();
+    site.backend
+        .force_remove(&ContainerId::parse(&fresh.container_id).unwrap())
+        .await
+        .unwrap();
+    spec.mounts
+        .iter_mut()
+        .find(|m| m.target == "/run/sidecars")
+        .unwrap()
+        .read_only = false;
+    let old = site.backend.adopt(spec, ContainerState::Running);
+    let upgraded = site.workspace_runner(config).await;
+    assert!(!force_removed(&site, old.as_str()));
+    assert!(upgraded
+        .open_workspace_pty(&attach_args(owner, "slot0"))
+        .await
+        .is_err());
+    assert_eq!(exec_calls(&site), 0);
+    let replacement = upgraded.ensure_workspace(&request).await.unwrap();
+    assert!(!replacement.reused);
+    assert!(force_removed(&site, old.as_str()));
+    let next = upgraded.ensure_workspace(&request).await.unwrap();
+    assert!(next.reused);
+    assert_eq!(next.container_id, replacement.container_id);
+    assert_eq!(site.backend.container_count(), 1);
 }

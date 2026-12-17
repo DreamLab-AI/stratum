@@ -385,7 +385,7 @@ impl Default for WorkspaceSizing {
     }
 }
 
-/// Optional host-prepared Unix sockets bind-mounted into a `workspace/1`
+/// Optional host-prepared Unix sockets bind-mounted read-only into a `workspace/1`
 /// container while keeping `network_mode: none`.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSockets {
@@ -548,52 +548,47 @@ fn workspace_mounts(slot_source: &str, sockets: &WorkspaceSockets) -> Vec<BindMo
         read_only: false,
         options: BindOptions::Default,
     }];
-    if let Some(ref egress) = sockets.egress_socket {
-        // Bind-mount the parent directory rather than the individual socket
-        // file so host-side proxy restarts (which unlink and re-bind the
-        // socket inode) remain visible to long-lived workspace containers.
-        let (source, target) = socket_dir_mount(egress, "/run/egress", "/run/egress/egress.sock");
-        mounts.push(BindMount {
-            source,
-            target,
-            read_only: false,
-            options: BindOptions::Default,
-        });
+    // A read-only directory bind permits Unix socket connections and lets
+    // workers see a fresh listener after a host restart. The workspace must
+    // never replace or chmod the host's endpoints, even when it owns them.
+    for (socket, dir, file) in [
+        (
+            &sockets.egress_socket,
+            "/run/egress",
+            "/run/egress/egress.sock",
+        ),
+        (
+            &sockets.memory_socket,
+            "/run/memory",
+            "/run/memory/memory.sock",
+        ),
+        (
+            &sockets.gateway_socket,
+            WORKSPACE_GATEWAY_TARGET,
+            "/run/gateway/gateway.sock",
+        ),
+    ] {
+        if let Some(path) = socket {
+            let (source, target) = socket_dir_mount(path, dir, file);
+            mounts.push(BindMount {
+                source,
+                target,
+                read_only: true,
+                options: BindOptions::Default,
+            });
+        }
     }
-    if let Some(ref memory) = sockets.memory_socket {
-        let (source, target) = socket_dir_mount(memory, "/run/memory", "/run/memory/memory.sock");
-        mounts.push(BindMount {
-            source,
-            target,
-            read_only: false,
-            options: BindOptions::Default,
-        });
-    }
-    if let Some(ref gateway) = sockets.gateway_socket {
-        let file = format!("{WORKSPACE_GATEWAY_TARGET}/gateway.sock");
-        let (source, target) = socket_dir_mount(gateway, WORKSPACE_GATEWAY_TARGET, &file);
-        // Read-only: a workspace connects to the socket and has no business
-        // replacing it. Linux allows `connect(2)` to a socket on a read-only
-        // mount (the write check on a read-only filesystem exempts sockets),
-        // so the mount takes nothing a workspace needs.
-        mounts.push(BindMount {
-            source,
-            target,
-            read_only: true,
-            options: BindOptions::Default,
-        });
-    }
-    for (dir, target, read_only) in [
-        (&sockets.telemetry_dir, "/run/telemetry", true),
-        (&sockets.sidecar_dir, WORKSPACE_SIDECARS_TARGET, false),
-        (&sockets.member_apps_dir, "/run/member-apps", true),
-        (&sockets.skills_dir, WORKSPACE_SKILLS_TARGET, true),
+    for (dir, target) in [
+        (&sockets.telemetry_dir, "/run/telemetry"),
+        (&sockets.sidecar_dir, WORKSPACE_SIDECARS_TARGET),
+        (&sockets.member_apps_dir, "/run/member-apps"),
+        (&sockets.skills_dir, WORKSPACE_SKILLS_TARGET),
     ] {
         if let Some(source) = dir {
             mounts.push(BindMount {
                 source: source.clone(),
                 target: target.to_owned(),
-                read_only,
+                read_only: true,
                 options: BindOptions::Default,
             });
         }
