@@ -1038,53 +1038,21 @@ notes = "Render local canvas films with a disposable browser profile and verify 
 
 [[skill]]
 name = "ontology-augment"
-action = "adapt"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = ["ontomark"]
-python = []
-node = []
-sidecars = ["loom"]
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Grounds in a private corpus on disk via ontomark and vault binaries plus a pinned LAN Loom address; the corpus is not in the target. Revisit only if the corpus is mounted."
-override = "ontomark is bundled in the workhorse image from the build host's Nix store; needs the Loom sidecar and reports unavailable while it is down"
+action = "overlay"
+class = "toolchain"
+notes = "Project workflow for explicit member vaults. Remote graph access is separately installed."
 
 [[skill]]
 name = "ontology-core"
-action = "adapt"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = ["ontomark", "vault"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Tied to the dreamlab corpus: the ontomark and vault CLIs, agentbox.toml [vault] and the corpus mutation guard are all Agentbox-internal."
-override = "ontomark and vault are bundled in the workhorse image from the build host's Nix store; works on a vault under /workspace"
+action = "overlay"
+class = "toolchain"
+notes = "Project workflow for explicit member vaults. Remote graph access is separately installed."
 
 [[skill]]
 name = "ontology-enrich"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["ontomark"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Drives the `ontomark` CLI against an Obsidian vault; useless unless ontomark is installed in the image."
+notes = "Project workflow for explicit member vaults. Remote graph access is separately installed."
 
 [[skill]]
 name = "open-design"
