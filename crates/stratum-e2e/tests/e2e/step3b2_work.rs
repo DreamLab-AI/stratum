@@ -824,6 +824,7 @@ fn sidecar_mcp_round_trip_through_the_gate_and_lease_proxy() {
     .expect("manifest");
     let probe = Probe {
         steps: vec![],
+        peer_steps: vec![],
         tool: "echo".into(),
         arguments: serde_json::json!({"message":"private-echo-test"}),
         expected: serde_json::json!({"message":"private-echo-test"}),
@@ -836,6 +837,8 @@ fn sidecar_mcp_round_trip_through_the_gate_and_lease_proxy() {
 struct Probe {
     #[serde(default)]
     steps: Vec<ProbeStep>,
+    #[serde(default)]
+    peer_steps: Vec<ProbeStep>,
     tool: String,
     arguments: Value,
     expected: Value,
@@ -911,17 +914,18 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
         |args: &[&str], input: &[u8]| member_request(&owner.key, stack.node.gate(), args, input);
     let hub = private_hub::PrivateHub::start(&owner.key, stack.node.gate(), id, worker);
     hub.assert_available(private_hub::State::Ready);
-    // The provider fixture accepts precisely the signed CLI, MCP and follow-up calls.
-    // Assert the controller supplied the real identity and original request.
+    let listener = shared.then(|| {
+        let socket = std::os::unix::net::UnixListener::bind(path).expect("provider");
+        socket.set_nonblocking(true).expect("nonblocking");
+        socket
+    });
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
-        if shared {
-            let listener = std::os::unix::net::UnixListener::bind(path).expect("provider");
-            listener.set_nonblocking(true).expect("nonblocking");
+        if let Some(socket) = &listener {
             let pk = &owner.pk;
             let application = &application;
             scope.spawn(move || {
-                check_provider(&listener, pk, application, id, probe, &send);
+                check_provider(socket, pk, application, id, ProbeCalls::Owner(probe), &send);
             });
         }
         exercise_calls(probe, id, member_input, &hub, shared.then_some(&receive));
@@ -951,7 +955,70 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
         .ok();
     check(6, false);
     assert_bridge_denied(probe, &hub);
+    if !probe.peer_steps.is_empty() {
+        let socket = listener
+            .as_ref()
+            .expect("peer steps require a shared provider");
+        exercise_peer(&stack, &other, &application, id, folder, socket, probe);
+    }
     assert_sidecar_audit(&stack, probe);
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "release verifier requires positive peer evidence"
+)]
+fn exercise_peer(
+    stack: &WorkStack,
+    other: &Tenant,
+    application: &str,
+    id: &str,
+    folder: &str,
+    socket: &std::os::unix::net::UnixListener,
+    probe: &Probe,
+) {
+    stack
+        .node
+        .put(other, &format!("{folder}test.txt"), b"peer")
+        .ok();
+    let second = stack.install(other, application, &[]);
+    let peer_id = second["installation"]
+        .as_str()
+        .expect("second installation");
+    assert_ne!(peer_id, id, "separate member installations");
+    eventually("second member ready", JOB, || {
+        let reply = stack
+            .as_member(other, &["--json", "app", "capabilities"])
+            .ok()
+            .json();
+        std::thread::sleep(Duration::from_millis(250));
+        (reply["services"][0]["state"] == "ready").then_some(())
+    });
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let pk = &other.pk;
+
+        scope.spawn(move || {
+            check_provider(
+                socket,
+                pk,
+                application,
+                peer_id,
+                ProbeCalls::Peer(probe),
+                &send,
+            );
+        });
+        exercise_steps(
+            &probe.peer_steps,
+            peer_id,
+            |args, input| member_request(&other.key, stack.node.gate(), args, input),
+            Some(&receive),
+        );
+    });
+    stack
+        .as_member(other, &["app", "withdraw", peer_id, "--yes"])
+        .ok();
+    println!("verified {} signed peer steps", probe.peer_steps.len());
 }
 
 fn member_request(
@@ -1051,7 +1118,7 @@ fn assert_sidecar_audit(stack: &WorkStack, probe: &Probe) {
             .iter()
             .filter(|(action, _)| action == "sidecar.called")
             .count(),
-        2 + probe.steps.len(),
+        2 + probe.steps.len() + probe.peer_steps.len(),
         "each invocation must be audited exactly once"
     );
     assert!(
@@ -1060,19 +1127,27 @@ fn assert_sidecar_audit(stack: &WorkStack, probe: &Probe) {
     );
 }
 
+#[derive(Clone, Copy)]
+enum ProbeCalls<'a> {
+    Owner(&'a Probe),
+    Peer(&'a Probe),
+}
+
 fn check_provider(
     listener: &std::os::unix::net::UnixListener,
     pk: &str,
     application: &str,
     id: &str,
-    probe: &Probe,
+    calls: ProbeCalls<'_>,
     send: &std::sync::mpsc::Sender<Value>,
 ) {
     let mut seen = std::collections::BTreeSet::new();
-    let initial = (probe.tool.as_str(), &probe.arguments);
-    let requests = [initial, initial].into_iter().chain(
-        probe
-            .steps
+    let (probe, repeat, steps) = match calls {
+        ProbeCalls::Owner(p) => (p, 2, &p.steps),
+        ProbeCalls::Peer(p) => (p, 0, &p.peer_steps),
+    };
+    let requests = std::iter::repeat_n((probe.tool.as_str(), &probe.arguments), repeat).chain(
+        steps
             .iter()
             .map(|step| (step.tool.as_str(), &step.arguments)),
     );
@@ -1095,7 +1170,7 @@ fn check_provider(
         assert!(seen.insert(dispatch.to_owned()), "fresh dispatch");
         assert_eq!(call["lease"].as_str().map(str::len), Some(32), "lease id");
         assert!(call["generation"].is_u64(), "member generation");
-        if index >= 2 {
+        if index >= repeat {
             assert!(
                 std::env::var_os("STRATUM_TEST_PROVIDER_FIXTURE").is_some(),
                 "shared steps require a provider fixture"
@@ -1143,7 +1218,16 @@ fn exercise_calls(
         "CLI reply: {value}"
     );
     exercise_bridge(probe, id, |frames| hub.invoke(frames));
-    for step in &probe.steps {
+    exercise_steps(&probe.steps, id, member_input, dispatches);
+}
+
+fn exercise_steps(
+    steps: &[ProbeStep],
+    id: &str,
+    member_input: impl Fn(&[&str], &[u8]) -> std::process::Output,
+    dispatches: Option<&std::sync::mpsc::Receiver<Value>>,
+) {
+    for step in steps {
         let mut args = vec!["--json", "app", "invoke", id, &step.tool, "--yes"];
         if let Some(op) = step.operation_id.as_deref() {
             args.extend(["--operation-id", op]);
