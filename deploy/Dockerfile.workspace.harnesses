@@ -2,8 +2,8 @@
 # The BuildKit frontend, pinned by digest like the base images below (the digest of tag 1, which is 1.29.0 on 2026-12-13; Docker Hub registry API). Refresh it with the base images.
 #
 # Full default Stratum interactive workspace image with pinned coding harnesses
-# (claude, codex, agy, opencode), monitoring TUIs (systemscape,
-# agentbox-sessions), the in-container Unix-socket bridge
+# (claude, codex, agy, opencode), the systemscape monitor,
+# the in-container Unix-socket bridge
 # (stratum-ws-bridge) and `stratum-sessions` with the declared tabs it applies
 # (/etc/stratum/sessions.toml).
 #

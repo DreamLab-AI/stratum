@@ -13,8 +13,8 @@
 # argument) to build one, or a path to override the build. The attach script
 # opens the declared tabs (etc/sessions.toml) with stratum-sessions.
 #
-# Harness binaries (claude, codex, agy, opencode, systemscape,
-# agentbox-sessions) are taken from PATH. When `nix-store` is there, each
+# Harness binaries (claude, codex, agy, opencode, systemscape)
+# are taken from PATH. When `nix-store` is there, each
 # one's full runtime closure is copied, minus the harness packages
 # themselves. Without it, the Nix libraries a binary's interpreter and RUNPATH
 # name are copied, and so is libgcc_s, which glibc loads at run time for
@@ -72,7 +72,7 @@ copy_nix_dir() {
   local base
   base="$(basename "$dir")"
   case "$base" in
-    *claude-code*|*codex*|*antigravity*|*opencode*|*systemscape*|*agentbox-sessions*)
+    *claude-code*|*codex*|*antigravity*|*opencode*|*systemscape*)
       return 0
       ;;
   esac
@@ -90,7 +90,7 @@ store_root_of() {
 }
 
 BUNDLED=()
-for tool in claude codex agy opencode systemscape agentbox-sessions; do
+for tool in claude codex agy opencode systemscape; do
   if [ "$tool" = "systemscape" ] && [ -n "${SYSTEMSCAPE_BIN:-}" ] && [ -x "${SYSTEMSCAPE_BIN}" ]; then
     bin_path="${SYSTEMSCAPE_BIN}"
   else
@@ -160,7 +160,7 @@ fi
 
 # Avoid copying the huge top-level harness /nix/store dirs (we already placed
 # their standalone binaries in bin/); keep only shared runtime lib dirs (glibc, gcc-lib)
-for tool in claude-code codex antigravity opencode systemscape agentbox-sessions; do
+for tool in claude-code codex antigravity opencode systemscape; do
   rm -rf "$OUT_DIR/nix-store"/*"${tool}"*
 done
 

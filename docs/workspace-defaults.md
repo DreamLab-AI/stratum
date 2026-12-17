@@ -45,7 +45,7 @@ harnesses plus core CLI tooling:
 | `agy` | Antigravity CLI | Interactive Google Antigravity coding agent |
 | `opencode` | OpenCode v2 (`--standalone --auto`) | Multi-LLM coding agent (per-tab `OPENCODE_CONFIG_CONTENT` prevents daemon collisions) |
 | `systemscape` | Systemscape TUI | Tenant-scoped live system & activity monitor (`systemscape` and `systemscape --activity`) |
-| `agentbox-sessions` | Session picker TUI | Fast switching across workspace tabs and worktrees |
+| [`stratum-sessions`](crates/stratum-sessions.md) | Workspace tabs | Use `list` to inspect windows and `pick` to select one for the session |
 | `fish`, `bash`, `tmux`, `git`, `rg`, `jq`, `curl`, `less` | Core shell & dev utilities | Interactive shell environment |
 
 All binaries live on the immutable read-only root filesystem (`/usr/local/bin`

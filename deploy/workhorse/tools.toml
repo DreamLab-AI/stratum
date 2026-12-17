@@ -52,7 +52,7 @@ tools = ["slop-scan", "sanitise", "slop-detect", "inspect-text", "clean-text", "
 
 [[layer]]
 name = "harnesses"
-tools = ["claude", "codex", "agy", "opencode", "systemscape", "agentbox-sessions"]
+tools = ["claude", "codex", "agy", "opencode", "systemscape"]
 
 # Files outside the store that a bundled wrapper reads, copied to the same
 # path in the image.
