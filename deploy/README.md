@@ -1206,6 +1206,8 @@ For routine workspace builds set `TOOLCHAIN_IMAGE` to a trusted, architecture-ma
 
 The generated Dockerfile imports only `/nix/store`, `/opt/stratum/bin` and `/etc/stratum/toolchain.env`. The worker supplies its own runtime user, attach script, permissions, profile and registry. Additional workspace binaries supplied with `--binary` must be self-contained or have their dependencies in the selected image. The bundler records the reference in `bundle-report.txt`. It makes no registry requests. The Docker build resolves the digest and checks the worker commands as UID 65532.
 
+The workhorse image installs the PostgreSQL client (`psql`) and ShellCheck from Debian alongside Git and tmux. Both must start as the runtime user for the build to pass. They need no Nix inputs on the build host. Installing the client does not configure a database connection or give the workspace network access.
+
 #### Producing a toolchain
 
 On a trusted Linux build host, provision the tools listed in [tools.toml](workhorse/tools.toml) on PATH from the Nix store. The manifest names required commands. Missing optional commands appear in the report. Review the ffmpeg sibling settings for the builder's packaging. For unwrapped builds use plain `ffmpeg` and `ffprobe`. Each exported variable in `env.pass` must point into the store or be unset. Its store entry joins the closure. Use a fresh `TOOLS_CTX` directory.
