@@ -78,19 +78,9 @@ notes = "Build local technical illustrations with Node. Optional figure-preview 
 
 [[skill]]
 name = "architecture-studio"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["curl", "jq", "python3"]
-python = ["pillow", "pymupdf", "rembg", "requests"]
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["data.cityofnewyork.us", "a841-dotweb01.nyc.gov", "zola.planning.nyc.gov", "codelibrary.amlegal.com", "up.codes", "cdn.jsdelivr.net"]
-rewrites = ["/opt/agentbox/skills/architecture-studio -> $SKILL_DIR", "~/.claude/skills/<nested> and ~/.claude/plugins/skills-for-architects/hooks paths -> $SKILL_DIR/plugins/... and $SKILL_DIR/hooks", "drop mcp__google__sheets_* steps (no Google MCP in target); export CSV to /workspace instead", "hooks/ are Claude Code settings.json hooks: wire only for Claude or drop", "NYC_SOCRATA_TOKEN is optional (raises rate limit); leave as optional env"]
-notes = "Large AEC suite (36 nested skills, 7 agents); NYC open-data and code-library lookups need egress. rembg pulls onnxruntime and a model download (heavy, optional); hooks are Claude-only."
+notes = "Use project-local AEC guides, schedule checks and workplace estimates. Live lookups require separate grants."
 
 [[skill]]
 name = "art"
