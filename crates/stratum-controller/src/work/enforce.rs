@@ -162,6 +162,15 @@ fn enqueue(queue: &mut Vec<Work>, work: Work) {
     }
 }
 
+/// What a full scan of the store found.
+struct FullPass {
+    /// The work it implies.
+    work: Vec<Work>,
+    /// Whether every member row was read. When `false` the scan is still
+    /// owed.
+    complete: bool,
+}
+
 /// How a piece of work ended this round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -210,10 +219,13 @@ pub(crate) async fn run(app: App) {
         scan_owed |= taken.overflowed;
         if scan_owed {
             if let Some(found) = worker.full_pass().await {
-                for work in found {
+                for work in found.work {
                     enqueue(&mut queue, work);
                 }
-                scan_owed = false;
+                // A member row that did not decode leaves the scan owed
+                // (issue #99): its member may be suspended, and only a scan
+                // that reads the row can say so.
+                scan_owed = !found.complete;
             }
         }
         for cause in &taken.causes {
@@ -328,7 +340,14 @@ impl Worker {
 
     /// Every piece of work a start or an overflow implies, or `None` when the
     /// store could not be read: the caller keeps the scan owed and retries.
-    async fn full_pass(&self) -> Option<Vec<Work>> {
+    ///
+    /// A member row that does not decode no longer fails the pass (issue
+    /// #99): the work of every other member is returned, so their
+    /// suspensions are enforced, and [`FullPass::complete`] is `false`, so
+    /// the scan is retried until the row is repaired. Nothing is stopped for
+    /// the member of that row, whose state cannot be read; the gate refuses
+    /// it, since it is in no directory.
+    async fn full_pass(&self) -> Option<FullPass> {
         if self.state.take_scan_failure() {
             tracing::warn!("enforcement full pass failed by injection; retrying");
             return None;
@@ -336,7 +355,12 @@ impl Worker {
         let read = self
             .read(|store, now| {
                 let mut work = Vec::new();
-                for member in store.members()? {
+                let rows = store.members_lenient()?;
+                for err in rows.undecodable() {
+                    tracing::error!(error = %err, "enforcement cannot read a member row; the other members are enforced and the scan stays owed until the row is repaired");
+                }
+                let complete = rows.is_complete();
+                for member in rows.into_members() {
                     // A removed member's worker may still run after a restart
                     // lost the in-memory proof: stopping again is idempotent.
                     if matches!(
@@ -369,11 +393,11 @@ impl Worker {
                         });
                     }
                 }
-                Ok(work)
+                Ok(FullPass { work, complete })
             })
             .await;
         match read {
-            Ok(work) => Some(work),
+            Ok(pass) => Some(pass),
             Err(err) => {
                 tracing::warn!(error = %err, "enforcement full pass could not read the store; retrying");
                 None

@@ -643,3 +643,61 @@ fn ft75_the_directory_lists_the_stewards_in_force() {
         "the removal is published at once"
     );
 }
+
+/// Issue #99: one member row that does not decode no longer stops the
+/// directory or the member list for the others. The member of that row is in
+/// neither (so the gate refuses it), and the member list names the row.
+#[test]
+fn issue_99_one_undecodable_member_row_leaves_the_others_served() {
+    let volume = Volume::new();
+    let pod = PodStandIn::start(volume.pods.clone());
+    let node = Start::new(&volume, &pod).run();
+    bind(&node, &volume, &[]);
+    active(&node, &tenant_a());
+    active(&node, &tenant_b());
+    let damaged = tenant_a().public();
+
+    // The state column has a CHECK constraint: the row is damaged with the
+    // checks off, as on the host run that found this.
+    let conn = rusqlite::Connection::open(node.state.join("stratum.db")).expect("raw connection");
+    conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .expect("pragma");
+    let changed = conn
+        .execute(
+            "UPDATE member SET state = 'bogus' WHERE did = ?1",
+            [damaged.to_string()],
+        )
+        .expect("damage the row");
+    assert_eq!(changed, 1, "one row damaged");
+    drop(conn);
+
+    let directory = first(&node.gate);
+    assert_eq!(
+        directory["members"],
+        json!([{"pk": tenant_b().public().to_hex(), "state": "active", "over_quota": false}]),
+        "the directory lists the sound member only"
+    );
+
+    let listed = node.admin_get(&admin(), "/api/v1/members");
+    assert_eq!(listed.status, 200, "member list: {}", listed.text());
+    let listed = listed.json();
+    let dids: Vec<&str> = listed["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .filter_map(|m| m["did"].as_str())
+        .collect();
+    assert_eq!(dids, [tenant_b().public().to_string()], "{listed}");
+    let rows = listed["undecodable"].as_array().expect("undecodable");
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert!(
+        rows[0]
+            .as_str()
+            .is_some_and(|row| row.contains(&damaged.to_string())),
+        "the row is named: {listed}"
+    );
+    // `used` is a count by state in SQL, so a row whose state is the damaged
+    // column is not in it: this kind of damage frees the slot in the count.
+    // Pinned here as observed, not as wanted.
+    assert_eq!(listed["used"], 1, "{listed}");
+}

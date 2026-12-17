@@ -127,12 +127,18 @@ pub(crate) async fn run(app: App) {
 /// Every member whose pod the gate serves.
 async fn listed_members(app: &App) -> Vec<DidNostr> {
     let reader = app.clone();
-    match tokio::task::spawn_blocking(move || reader.core().store.members()).await {
-        Ok(Ok(members)) => members
-            .into_iter()
-            .filter(|m| m.state().is_listed())
-            .map(|m| m.did())
-            .collect(),
+    match tokio::task::spawn_blocking(move || reader.core().store.members_lenient()).await {
+        Ok(Ok(rows)) => {
+            // Issue #99: the others are still measured.
+            for err in rows.undecodable() {
+                tracing::error!(error = %err, "measurer cannot read a member row; that member is not measured");
+            }
+            rows.into_members()
+                .into_iter()
+                .filter(|m| m.state().is_listed())
+                .map(|m| m.did())
+                .collect()
+        }
         Ok(Err(err)) => {
             tracing::error!(error = %err, "measurer could not read members");
             Vec::new()

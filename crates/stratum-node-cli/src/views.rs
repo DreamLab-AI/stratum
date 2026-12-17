@@ -237,6 +237,12 @@ pub(crate) fn member_list_lines(list: &MemberList) -> Vec<String> {
             lines.push(format!("    last error: {}", sanitize(err)));
         }
     }
+    for row in &list.undecodable {
+        lines.push(format!(
+            "UNREADABLE MEMBER ROW: {} (not listed above; the gate refuses this member until the row is repaired)",
+            sanitize(row)
+        ));
+    }
     lines
 }
 
