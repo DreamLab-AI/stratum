@@ -614,19 +614,9 @@ notes = "Build reviewed articles and presentations with local report tools."
 
 [[skill]]
 name = "lazy-fetch"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Claude Code hook and slash-command layer with its own Node MCP server bridged to claude-flow memory; duplicates harness plan/memory features and stratum-memory."
+action = "overlay"
+class = "toolchain"
+notes = "Use the project session client for single-agent plans, interrupted task recovery and validation."
 
 [[skill]]
 name = "leptos"

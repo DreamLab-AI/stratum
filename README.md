@@ -160,7 +160,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Test a skill change.** A project can package a local evaluator with a [workspace skill](docs/crates/stratum-skills.md). Try a patch and a rewrite on the same tasks, pick one on validation results and check it against the original on unseen tasks. The optional [Dream review](docs/pod-applications.md) application can record a plan and paired outcomes while the member keeps private examples and traces locally.
 
-**Resume a workflow.** A project can bundle a checkpoint tool with a skill. For example, one coding session maps a component, a second reviews the map for defects and a third ranks the fixes. Each receives the complete previous result. After a disconnect, the member can check which step was interrupted before retrying it.
+**Resume a workflow.** A project can bundle a checkpoint tool with a skill. For example, one coding session maps a component, a second reviews the map for defects and a third ranks the fixes. Each receives the complete previous result. After a disconnect, the member can check which step was interrupted before retrying it. A single assistant can also resume a numbered task plan with a project-supplied client. The client can check whether the same code passed both tests and security review before advancing a sprint.
 
 **Ask for a second opinion.** A project can offer a Codex review command alongside interactive tabs. A member selects the lines to share, checks the prepared question and approves one consultation. The member can cancel the request or inspect the answer before changing any code. This uses the member’s own [Codex login](docs/crates/stratum-gateway.md#wiring-into-a-workspace), outside the model gateway.
 
