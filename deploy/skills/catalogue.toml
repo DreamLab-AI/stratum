@@ -437,19 +437,9 @@ notes = "Tree-sitter code graph MCP started on demand from a prebuilt binary; wo
 
 [[skill]]
 name = "codebase-video"
-action = "adapt"
-merge_into = ""
-class = "sidecar"
-tier0 = false
-commands = ["ffmpeg", "ffprobe", "explainer-narrate", "explainer-compose", "explainer-captions", "journey-record", "programme-mix", "render-gate"]
-python = []
-node = []
-sidecars = ["browsercontainer", "pocket-tts", "comfyui"]
-mcp = ["browser-gpu"]
-credentials = []
-egress_hosts = []
-rewrites = ["../video-production/runtime (cargo build --release) -> prebuilt binaries on PATH", "ComfyUI hero clips are optional; say so when comfyui is down (no GPU in-container)", "project folder under /workspace, caches under /cache"]
-notes = "Pipeline of Rust binaries from the video-production runtime (explainer-*, journey-record, programme-mix, render-gate) plus ComfyUI hero clips, pocket-tts narration and the browser sidecar. Needs video-production installed alongside; I did not read that skill."
+action = "overlay"
+class = "toolchain"
+notes = "Compose an evidence-backed walkthrough from local recordings and reviewed narration."
 
 [[skill]]
 name = "codex-companion"
@@ -1768,19 +1758,9 @@ notes = "Centres on `ruflo verify` against the signed witness manifest of an Age
 
 [[skill]]
 name = "video-production"
-action = "adapt"
-merge_into = ""
-class = "sidecar"
-tier0 = false
-commands = ["ffmpeg", "ffprobe", "magick", "tesseract", "cargo", "curl", "git"]
-python = []
-node = []
-sidecars = ["comfyui", "gui-tools-service", "pocket-tts", "nemotron-asr"]
-mcp = []
-credentials = []
-egress_hosts = ["api.elevenlabs.io", "fal.run", "fal.media", "huggingface.co"]
-rewrites = ["replace the visionclaw_network service table with the sidecar names and ports", "drop Isaac Sim and ming-tts rows and `docker ps` probing", "build runtime/ with cargo into /cache (CARGO_TARGET_DIR)"]
-notes = "Orchestrates ComfyUI, Blender, speech and ffmpeg jobs with a bundled Rust runtime crate built with cargo; Isaac Sim, docker ps and the visionclaw network discovery do not apply. ElevenLabs and fal keys are optional."
+action = "overlay"
+class = "toolchain"
+notes = "Review local footage, verify frame clocks and check seams and retakes."
 
 [[skill]]
 name = "visioncraft"
