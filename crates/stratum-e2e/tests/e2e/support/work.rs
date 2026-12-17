@@ -682,10 +682,49 @@ pub(crate) struct WorkDirs {
     pub(crate) docker: PathBuf,
     /// The proxy's and runner's logs.
     pub(crate) logs: PathBuf,
+    /// The start gate (issue 129) the runner is given: the shim file and
+    /// the directory of the per-lease release directories. `None`, the
+    /// default, starts the runner without the two flags.
+    pub(crate) start_gate: Option<(PathBuf, PathBuf)>,
     root: TempDir,
 }
 
 impl WorkDirs {
+    /// Turns the start gate on: the runner is started with `--start-gate`
+    /// naming a file the runner's check accepts (a regular file owned by
+    /// root with mode 0755; the fake engine never executes it, its gate is
+    /// the engine's own hold mode) and `--start-gate-dir` naming a fresh
+    /// directory.
+    ///
+    /// # Panics
+    ///
+    /// When the host has no such file among the usual places.
+    pub(crate) fn enable_start_gate(&mut self) {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let shim = [
+            "/usr/bin/env",
+            "/bin/env",
+            "/usr/bin/true",
+            "/bin/true",
+            "/usr/bin/sh",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.file_type().is_file()
+                    && meta.uid() == 0
+                    && meta.permissions().mode() & 0o7777 == 0o755
+            })
+        })
+        .expect("a root-owned regular file of mode 0755 for the start gate shim");
+        let dir = self.root.path().join("gate");
+        std::fs::create_dir(&dir).expect("create the start gate directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod the start gate directory");
+        self.start_gate = Some((shim, dir));
+    }
+
     /// The temporary root holding every directory of the work stack.
     pub(crate) fn root(&self) -> &Path {
         self.root.path()
@@ -711,6 +750,7 @@ impl WorkDirs {
             cgroup: at("cgroup"),
             docker: at("docker"),
             logs: at("logs"),
+            start_gate: None,
             root,
         };
         let lease_socket = dirs.leases.join("0".repeat(32)).join("pod.sock");
@@ -1278,8 +1318,22 @@ impl WorkStack {
         Self::with_provider(images, None)
     }
 
+    /// As [`WorkStack::fresh_with`], with the runner started behind the
+    /// start gate (issue 129): a job is held until the controller releases
+    /// it, after its limits are read and its signing window is open.
+    pub(crate) fn fresh_gated(images: Vec<JobImage>) -> Self {
+        let mut dirs = WorkDirs::new();
+        dirs.enable_start_gate();
+        let mut stack = Self::with_dirs(images, dirs, None);
+        stack.node.claim_fresh(&[]);
+        stack
+    }
+
     pub(crate) fn with_provider(images: Vec<JobImage>, socket: Option<&std::path::Path>) -> Self {
-        let dirs = WorkDirs::new();
+        Self::with_dirs(images, WorkDirs::new(), socket)
+    }
+
+    fn with_dirs(images: Vec<JobImage>, dirs: WorkDirs, socket: Option<&std::path::Path>) -> Self {
         let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, images);
         let mut flags = dirs.controller_args();
         if let Some(path) = socket {
@@ -2272,6 +2326,13 @@ fn serve_command(binary: &Path, dirs: &WorkDirs, docker_socket: &Path, node: &st
         .arg(&dirs.egress_bridge)
         .arg("--cgroup-root")
         .arg(&dirs.cgroup);
+    if let Some((shim, gate_dir)) = &dirs.start_gate {
+        command
+            .arg("--start-gate")
+            .arg(shim)
+            .arg("--start-gate-dir")
+            .arg(gate_dir);
+    }
     command
 }
 
