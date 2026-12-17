@@ -33,7 +33,7 @@ prune_env = ["torch", "torchvision", "torchgen", "functorch", "triton", "nvidia"
 
 [[layer]]
 name = "documents"
-tools = ["latexmk", "pdflatex", "xelatex", "lualatex", "biber", "bibtex", "makeglossaries", "makeindex", "kpsewhich", "pandoc", "pdftotext", "pdftoppm", "pdfinfo", "pdfsig", "mutool"]
+tools = ["latexmk", "pdflatex", "xelatex", "xdvipdfmx", "lualatex", "biber", "bibtex", "makeglossaries", "makeindex", "kpsewhich", "pandoc", "pdftotext", "pdftoppm", "pdfinfo", "pdffonts", "pdfsig", "mutool"]
 
 [[layer]]
 name = "media"

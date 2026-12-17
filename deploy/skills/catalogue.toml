@@ -84,19 +84,9 @@ notes = "Use project-local AEC guides, schedule checks and workplace estimates. 
 
 [[skill]]
 name = "art"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node", "bun", "magick", "mmdc", "mutool", "pdflatex", "pngquant"]
-python = []
-node = ["@google/genai"]
-sidecars = []
-mcp = []
-credentials = ["GOOGLE_API_KEY"]
-egress_hosts = ["generativelanguage.googleapis.com", "openrouter.ai", "api.remove.bg"]
-rewrites = ["/opt/agentbox/skills/art and ~/.claude/skills/art -> $SKILL_DIR", "drop the ~/.claude/.env loader in tools/generate-image.ts; read keys from the environment", "remove <an Agentbox workspace path> path to nb-generate.cjs", "drop references to comfyui/video-production siblings if not carried"]
-notes = "Image generation needs a Gemini or OpenRouter key; without one only the Mermaid/diagram workflows work. bun is optional, node runs nb-generate.cjs."
+notes = "Use the member media and publishing workflow."
 
 [[skill]]
 name = "autoresearch"
@@ -152,19 +142,9 @@ notes = "Supply a reviewed member workflow for a dedicated Blender session. Gran
 
 [[skill]]
 name = "book-publishing"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["latexmk", "xelatex", "biber", "magick", "mmdc"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = ["GOOGLE_API_KEY"]
-egress_hosts = []
-rewrites = ["replace the mcp__claude-flow__swarm_init/agent_spawn Swarm Topology section with native subagent fan-out (or sequential steps)", "point image-upcycling at the art skill's tools/nb-generate.cjs under $SKILL_DIR"]
-notes = "Needs a TeX Live with memoir, biblatex and fontspec in the image. GOOGLE_API_KEY is only for the optional image-upcycling stage."
+notes = "Use the member media and publishing workflow."
 
 [[skill]]
 name = "browser"
@@ -501,19 +481,9 @@ notes = "Project workflow for local documentation, citation checks and optional 
 
 [[skill]]
 name = "ffmpeg-processing"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["ffmpeg", "ffprobe"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Pure ffmpeg recipes, no network. CUDA/NVENC/QSV recipe (gpu-encoding.md) does not apply without a GPU; the CPU recipes are fine. Needs an ffmpeg build with libass and drawtext (fonts) for the subtitle recipes."
+notes = "Use the member media and publishing workflow."
 
 [[skill]]
 name = "fossflow"
@@ -773,19 +743,9 @@ notes = "Needs uvx, a Patchright Chromium install and a persistent logged-in Lin
 
 [[skill]]
 name = "manim"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["manim", "ffmpeg", "ffprobe"]
-python = ["manim"]
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["check references/rendering.md for agentbox-specific paths and point caches at /cache", "LaTeX is optional: use Text, not MathTex, when texlive is absent"]
-notes = "Manim Community clips rendered with Cairo; heavy (cairo, pango, ffmpeg, optional LaTeX for formulas). Refers to sibling skills diagram-design, explainer, codebase-video."
+notes = "Use the member media and publishing workflow."
 
 [[skill]]
 name = "mermaid-diagrams"
