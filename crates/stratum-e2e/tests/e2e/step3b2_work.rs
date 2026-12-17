@@ -1138,6 +1138,7 @@ struct CalendarProbe {
     hour: u64,
     minute: u64,
     input: Value,
+    next_input: Option<Value>,
     first: std::collections::BTreeMap<String, Value>,
     next: std::collections::BTreeMap<String, Value>,
 }
@@ -1193,6 +1194,22 @@ fn probe_schedule(kind: &Cadence, probe: &CalendarProbe, now: u64) -> (String, u
     (calendar, first, next)
 }
 
+fn send_calendar_input(stack: &WorkStack, member: &Tenant, path: &str, input: &Value) {
+    let bytes = serde_json::to_vec(input).expect("input");
+    stack.node.put(member, path, &bytes).ok();
+}
+
+fn bind_previous_result(value: &mut Value, hash: &str) {
+    match value {
+        Value::String(s) if s == "$result_sha256" => hash.clone_into(s),
+        Value::Array(items) => items.iter_mut().for_each(|v| bind_previous_result(v, hash)),
+        Value::Object(items) => items
+            .values_mut()
+            .for_each(|v| bind_previous_result(v, hash)),
+        _ => {}
+    }
+}
+
 fn check_external_calendar(kind: &Cadence) {
     let (image, mut manifest, mut probe) = calendar_fixture();
     let mut stack =
@@ -1225,11 +1242,8 @@ fn check_external_calendar(kind: &Cadence) {
         ],
     ));
     expand_calendar_values(&mut probe.input, first, next, &id);
-    let bytes = serde_json::to_vec(&probe.input).expect("input");
-    stack
-        .node
-        .put(&member, &format!("{input}{id}.json"), &bytes)
-        .ok();
+    let target = format!("{input}{id}.json");
+    send_calendar_input(&stack, &member, &target, &probe.input);
     assert_eq!(
         stack.jobs(&member, &id),
         Vec::<Value>::new(),
@@ -1281,6 +1295,13 @@ fn check_external_calendar(kind: &Cadence) {
             );
         }
         check_calendar_replay(&stack, &member, &id, period, &job);
+        if count == 2 && period == first {
+            if let Some(mut renewal) = probe.next_input.take() {
+                expand_calendar_values(&mut renewal, first, next, &id);
+                bind_previous_result(&mut renewal, &hex::encode(Sha256::digest(&data)));
+                send_calendar_input(&stack, &member, &target, &renewal);
+            }
+        }
     }
     let store = stratum_store::Store::open_read_only(stack.node.dirs.state.join("stratum.db"))
         .expect("read store");

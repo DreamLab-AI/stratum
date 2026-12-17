@@ -99,6 +99,8 @@ Run an approved image on demand or [schedule it](docs/scheduled-jobs.md) with a 
 
 The source build also supports [one-off jobs](docs/scheduled-jobs.md#run-once-at-a-future-utc-minute). For example, `--calendar "once 2030-01-01T02:00Z" --missed skip` schedules one report and skips it if the node is more than five minutes late.
 
+A project can tie the next run to the previous result. For example, a nightly review job can require the SHA-256 of the last saved rotation before changing the queue. The [calendar extension test](docs/scheduled-jobs.md#test-a-local-calendar-extension) checks this handoff with a member upload between scheduled runs.
+
 #### One report, two folders
 
 Suppose you want a daily inventory of files. The bundled [report application](crates/stratum-report/manifests/report.json) lists one folder and writes a JSON digest into another. It needs no access to your private notes.
