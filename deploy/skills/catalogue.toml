@@ -1142,19 +1142,9 @@ notes = "Hub keeps the key, so the raw API client cannot run; domain/date filter
 
 [[skill]]
 name = "podcast-bulk-ingest"
-action = "merge"
-merge_into = "youtube-transcript-archiver"
+action = "drop"
 class = "toolchain"
-tier0 = false
-commands = ["yt-dlp"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Same job as youtube-transcript-archiver (yt-dlp backfill to markdown); the survivor should absorb the date-range backfill and .ingest-state.json resume idea. The podcast-bulk-ingest Rust binary, OntoCast bootstrap and ontomark/Loom steps are Agentbox-internal."
+notes = "The project transcript archiver includes date windows, per-ID resume and source review."
 
 [[skill]]
 name = "podcast-knowledge-ingest"
@@ -1758,19 +1748,9 @@ notes = "Supply reviewed workspace instructions for the optional stratum-web-sum
 
 [[skill]]
 name = "youtube-transcript-archiver"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["yt-dlp", "jq"]
-python = ["yt-dlp"]
-node = []
-sidecars = ["stratum-hub"]
-mcp = ["perplexity"]
-credentials = []
-egress_hosts = ["www.youtube.com", "youtu.be", "i.ytimg.com", "*.googlevideo.com"]
-rewrites = ["Replace the `yt-transcript-archive` / `youtube-archive` Rust binary with an explicit yt-dlp recipe (--dump-json for metadata, --write-auto-subs --convert-subs srt for transcripts) and a small python3 or jq assembly step", "Remove the ~/.local/lib/python3.12 yt-dlp path", "Remove 'Haiku' and the Claude-only/Codex notes; enrichment cross-check is just a sub-agent or model call", "Absorb podcast-bulk-ingest's date-range backfill and resume-state notes"]
-notes = "Survivor of the merge with podcast-bulk-ingest. yt-dlp against YouTube from a proxied container may be blocked or rate-limited; googlevideo.com host is a guess for subtitle/media fetches."
+notes = "The project supplies a standalone archive command with local imports and optional workspace egress."
 
 # New and consolidated sources in the December Agentbox snapshot.
 [[skill]]
