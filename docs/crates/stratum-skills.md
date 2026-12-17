@@ -286,7 +286,7 @@ Readers decide `origin` from **which store an entry was read from**, never from 
 - A member index entry that names a requirement which is not a plain name (letters, digits, `.`, `_`, `+`, `-`, at most 64 bytes: what `add` itself writes) is left out and reported, by `serve`, `check` and `project` alike. Those strings go on to probes and into reports, and the index is a file a member can write.
 - A member index that is missing means no member skills. One that cannot be read or parsed is logged and ignored, and the reviewed skills are served.
 
-A running `serve` re-reads the member index, when its text has changed, in the same recompute that refreshes availability, at most every 30 seconds. An added or removed skill therefore appears or goes without a restart, up to 30 seconds later.
+A running `serve` re-reads the member index, when its text has changed, in the same recompute that refreshes availability, at most every 30 seconds. An added or removed skill therefore appears or goes without a restart, up to 30 seconds later. For a skill that requires a pod application, `skills_load` rechecks the installation and required tools on every request, including requests for individual files. The result updates that skill’s availability without extending the cache lifetime for other skills.
 
 ### Threat model
 

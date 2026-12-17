@@ -78,7 +78,7 @@ args = ["stdio", "--socket", "/run/member-apps/pod-0123456789abcdef0123456789abc
 
 Use `stratum-skills project --profile /etc/stratum/profile.toml --member-apps /run/member-apps` with the workspace's usual store, registry and home. Pass the same `--member-apps` option to `check` and `serve`. Leave shared relays in `/run/sidecars`. A reviewed skill declares `mcp = ["pod-0123456789abcdef0123456789abcdef"]`. The reserved server name implies `requires = ["capability:0123456789abcdef0123456789abcdef"]`. Other features can use that requirement explicitly.
 
-Projection asks the bridge for its installation ID and live tool list without executing profile commands. Run projection again after availability changes to add or remove managed server entries and Tier 0 links. Skill search caches availability for 30 seconds. A client can retain stale tool names, but the controller checks each invocation again.
+Projection asks the bridge for its installation ID and live tool list without executing profile commands. Run projection again after availability changes to add or remove managed server entries and Tier 0 links. Skill search and listing cache availability for up to 30 seconds. Each `skills_load` for a pod-backed skill checks the installation’s live tools again. This affects discovery through the skill server. Files already mounted in the workspace remain readable. The controller checks each invocation even on an existing connection.
 
 ### Per-member workhorse stores
 
@@ -145,7 +145,7 @@ STRATUM_TEST_SIDECAR_DIR=/absolute/path/to/package \
   cargo test --locked -p stratum-e2e --test e2e external_sidecar_contract -- --ignored
 ```
 
-The test installs the application for a temporary member and starts a private hub. It checks the reviewed skill store and all four harness configurations, then compares the signed CLI response with the response through the workspace stdio bridge. It checks that a second member who knows the installation ID can neither list nor invoke the tools. It repeats those checks as the owner after stopping the application, verifies the audit count and checks that reprojection removes the server and skill links. Test the pinned image on the tenant daemon separately before deployment.
+The test installs the application for a temporary member and starts a private hub. It checks the reviewed skill store and all four harness configurations, then compares the signed CLI response with the response through the workspace stdio bridge. It checks that a second member who knows the installation ID can neither list nor invoke the tools. One owner connection stays open through stop, restart and withdrawal. It must lose access after stop, see the tools again after restart and lose access again on withdrawal. The test also checks fresh connections, verifies the audit count and checks that reprojection removes the server and skill links. Test the pinned image on the tenant daemon separately before deployment.
 
 To test the publisher’s actual skill, set `STRATUM_TEST_SIDECAR_BINDER` to a trusted executable that supports `bind NEW_DIRECTORY PACKAGE_DIRECTORY BUILD_SHA256 INSTALLATION_ID`. The test computes the digest of the package’s build.json and supplies the temporary installation ID. The binder must produce the [private binding inputs](#per-member-workhorse-stores). Without this option the test uses a minimal skill. A digest computed inside the test cannot replace independent release approval.
 

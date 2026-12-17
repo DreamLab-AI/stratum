@@ -320,6 +320,18 @@ args=['stdio','--socket','/run/member-apps/{server}.sock']
         }
     }
 
+    pub(super) fn session(&self) -> std::io::BufReader<std::os::unix::net::UnixStream> {
+        let peer = std::os::unix::net::UnixStream::connect(
+            self.dir.path().join(format!("apps/{}.sock", self.server)),
+        )
+        .expect("connect to private hub");
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("read deadline");
+        peer.set_write_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("write deadline");
+        std::io::BufReader::new(peer)
+    }
+
     pub(super) fn invoke(&self, frames: &[u8]) -> Output {
         let mut bridge = Command::new(&self.bridge)
             .env_clear()

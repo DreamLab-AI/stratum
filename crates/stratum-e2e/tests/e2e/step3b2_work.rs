@@ -870,9 +870,6 @@ fn external_sidecar_contract() {
 }
 
 fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe) {
-    use crate::support::{binaries::binaries, ORIGIN};
-    use std::io::Write;
-    use std::process::{Command, Stdio};
     assert_eq!(
         manifest["profile"], "sidecar",
         "requires a supervised application"
@@ -909,32 +906,8 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
         std::thread::sleep(Duration::from_millis(250));
         (service["state"] == "ready").then_some(())
     });
-    let member_input = |args: &[&str], input: &[u8]| {
-        let mut client = Command::new(&binaries().stratum)
-            .arg("--key-file")
-            .arg(&owner.key)
-            .args(args)
-            .args([
-                "--origin",
-                ORIGIN,
-                "--connect",
-                &stack.node.gate().to_string(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("client");
-        client
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(input)
-            .expect("requests");
-        let out = client.wait_with_output().expect("client output");
-        assert!(out.status.success(), "{out:?}");
-        out
-    };
+    let member_input =
+        |args: &[&str], input: &[u8]| member_request(&owner.key, stack.node.gate(), args, input);
     let hub = private_hub::PrivateHub::start(&owner.key, stack.node.gate(), id, worker);
     hub.assert_available(private_hub::State::Ready);
     // The provider fixture accepts precisely the signed CLI and MCP calls.
@@ -955,14 +928,118 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
     let other = stack.member("other-extension-user", b"separate");
     let foreign = private_hub::PrivateHub::start(&other.key, stack.node.gate(), id, worker);
     assert_bridge_denied(probe, &foreign);
+    let mut check = open_session_check(&hub, id, probe);
+    check(2, true);
     stack.as_member(&owner, &["app", "stop", id, "--yes"]).ok();
     assert_eq!(
         discover()["state"],
         "stopped",
         "paused service still available"
     );
+    check(3, false);
+    assert_bridge_denied(probe, &hub);
+    stack.as_member(&owner, &["app", "start", id, "--yes"]).ok();
+    eventually("restarted sidecar", Duration::from_secs(55), || {
+        std::thread::sleep(Duration::from_millis(250));
+        (discover()["state"] == "ready").then_some(())
+    });
+    check(5, true);
+    stack
+        .as_member(&owner, &["app", "withdraw", id, "--yes"])
+        .ok();
+    check(6, false);
     assert_bridge_denied(probe, &hub);
     assert_sidecar_audit(&stack, probe);
+}
+
+fn member_request(
+    key: &std::path::Path,
+    gate: std::net::SocketAddr,
+    args: &[&str],
+    input: &[u8],
+) -> std::process::Output {
+    use crate::support::{binaries::binaries, ORIGIN};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut client = Command::new(&binaries().stratum)
+        .arg("--key-file")
+        .arg(key)
+        .args(args)
+        .args(["--origin", ORIGIN, "--connect", &gate.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("client");
+    client
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("requests");
+    let out = client.wait_with_output().expect("client output");
+    assert!(out.status.success(), "{out:?}");
+    out
+}
+
+// Keep one client connected across every change of installation state.
+fn open_session_check<'a>(
+    hub: &private_hub::PrivateHub,
+    id: &'a str,
+    probe: &'a Probe,
+) -> impl FnMut(u64, bool) + 'a {
+    let mut peer = hub.session();
+    let mut request = move |frame: Value| {
+        use std::io::{BufRead, Write};
+        writeln!(peer.get_mut(), "{frame}").expect("session request");
+        if frame.get("id").is_none() {
+            return Value::Null;
+        }
+        let mut line = String::new();
+        peer.read_line(&mut line).expect("session response");
+        let answer: Value = serde_json::from_str(&line).expect("session JSON");
+        assert_eq!(answer["id"], frame["id"], "response ID mismatch");
+        answer
+    };
+    let init = request(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+    );
+    assert_eq!(
+        init["result"]["serverInfo"]["name"], "stratum-app",
+        "unexpected MCP server"
+    );
+    request(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    move |seq: u64, ready: bool| {
+        let list = request(serde_json::json!({"jsonrpc":"2.0","id":seq,"method":"tools/list"}));
+        if ready {
+            assert_eq!(
+                list["result"]["_meta"]["installation"], id,
+                "unexpected installation"
+            );
+            assert!(
+                list["result"]["tools"]
+                    .as_array()
+                    .expect("live tools")
+                    .iter()
+                    .any(|tool| tool["name"] == probe.tool),
+                "live tool missing"
+            );
+        } else {
+            assert_eq!(list["error"]["code"], -32002, "list should be denied");
+            assert!(
+                list.get("result").is_none(),
+                "denied list returned a result"
+            );
+            let denied = request(
+                serde_json::json!({"jsonrpc":"2.0","id":seq+1,"method":"tools/call","params":{"name":probe.tool,"arguments":probe.arguments}}),
+            );
+            assert_eq!(denied["error"]["code"], -32003, "call should be denied");
+            assert!(
+                denied.get("result").is_none(),
+                "denied call returned a result"
+            );
+        }
+    }
 }
 
 fn assert_sidecar_audit(stack: &WorkStack, probe: &Probe) {

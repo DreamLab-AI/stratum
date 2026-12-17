@@ -20,11 +20,11 @@
 //! and listed under `clashes`.
 //!
 //! Availability is the cheap part of `check` (commands, sidecar sockets and
-//! bridge, local hub health, pod discovery and credentials), recomputed at most every 30 seconds, so a sidecar
-//! that goes away takes its skills out of discovery on the next call without
-//! restarting anything. The same recompute re-reads the member store's index
-//! when it has changed, so a skill added or removed there appears or goes
-//! within 30 seconds. Nothing here leaves the workspace: no prompt or query
+//! bridge, local hub health, pod discovery and credentials). Search and list
+//! cache it for 30 seconds. Loading a pod-backed skill rechecks that skill
+//! immediately, including after an installation stops or resumes. A full
+//! refresh reads any changes to the member index, so additions and removals
+//! appear within 30 seconds. Nothing here leaves the workspace: no prompt or query
 //! is sent anywhere.
 
 use std::collections::{BTreeMap, HashMap};
@@ -203,19 +203,37 @@ impl Server {
     }
 
     /// Skill name to its missing requirements (empty: available).
-    fn availability(&mut self) -> &BTreeMap<String, Vec<String>> {
+    fn availability(&mut self, loading: Option<&str>) -> &BTreeMap<String, Vec<String>> {
         let stale = self
             .cache
             .as_ref()
             .is_none_or(|(at, _)| at.elapsed() > AVAILABILITY_TTL);
         if stale {
             self.refresh();
+        }
+        // A warm search result is not a live capability. Refresh only the
+        // requested entry without extending the TTL of the other skills.
+        let selected = loading.and_then(|name| {
+            self.corpus.docs.iter().find(|d| {
+                d.entry.name == name
+                    && d.entry
+                        .mcp
+                        .iter()
+                        .any(|n| crate::profile::pod_server(n).is_some())
+            })
+        });
+        if stale || selected.is_some() {
             let mut commands = HashMap::new();
             let mut sidecars = HashMap::new();
             let hub = crate::hub::Snapshot::default();
             let mut applications = HashMap::new();
             let mut map = BTreeMap::new();
-            for d in &self.corpus.docs {
+            let docs = if stale {
+                self.corpus.docs.as_slice()
+            } else {
+                std::slice::from_ref(selected.expect("selected above"))
+            };
+            for d in docs {
                 let mut missing = Vec::new();
                 for c in &d.entry.commands {
                     let p = commands
@@ -260,14 +278,18 @@ impl Server {
                 }
                 map.insert(d.entry.name.clone(), missing);
             }
-            self.cache = Some((Instant::now(), map));
+            if stale {
+                self.cache = Some((Instant::now(), map));
+            } else {
+                self.cache.as_mut().expect("warm cache").1.extend(map);
+            }
         }
         &self.cache.as_ref().expect("filled above").1
     }
 
     fn search(&mut self, query: &str, limit: usize, listing: Listing) -> Value {
         // First, because it may re-read the stores.
-        let avail = self.availability().clone();
+        let avail = self.availability(None).clone();
         let q: Vec<String> = tokens(query).collect();
         let (k1, b) = (1.2, 0.75);
         let mut scored: Vec<(f64, usize)> = self
@@ -316,7 +338,11 @@ impl Server {
 
     fn load(&mut self, name: &str, file: Option<&str>) -> Result<String, String> {
         // First, because it may re-read the stores.
-        let missing = self.availability().get(name).cloned().unwrap_or_default();
+        let missing = self
+            .availability(Some(name))
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
         let (entry, store) = self
             .corpus
             .docs
@@ -368,7 +394,7 @@ impl Server {
     }
 
     fn list(&mut self, listing: Listing) -> Value {
-        let avail = self.availability().clone();
+        let avail = self.availability(None).clone();
         let skills: Vec<Value> = self.corpus.docs
             .iter()
             .filter_map(|d| {
