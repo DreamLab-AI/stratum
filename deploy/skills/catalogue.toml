@@ -864,19 +864,9 @@ notes = "Plan from a PRD within the member workspace."
 
 [[skill]]
 name = "prose-sanitiser"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = true
-commands = ["slop-scan", "sanitise", "inspect-text", "clean-text", "inspect-file", "clean-file", "inspect-image", "clean-image", "rewrite-text", "audit-dir"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop the optional torch harnesses (ctrlregen, markdiffusion, synthid scripts, clean-image --remove-pixel) and their provenance.md section", "drop audit-website, which needs the public web, or list it as egress-only"]
-notes = "Every command is a baked Rust binary from skill-tools that must be built into the image; the editorial prose references work without them. Python harnesses are heavy (torch, diffusers, transformers) and not worth carrying."
+notes = "Use the project workflow and member-provisioned commands."
 
 [[skill]]
 name = "provenance-tracking"
@@ -986,19 +976,9 @@ notes = "Check source fidelity locally. Only signed member calls to an approved 
 
 [[skill]]
 name = "security-testing"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["semgrep", "gitleaks", "trivy"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["semgrep.dev", "ghcr.io"]
-rewrites = []
-notes = "gitleaks works offline. semgrep registry rulesets (p/...) and the trivy vulnerability DB need egress, otherwise use local rules and a pre-seeded cache under /cache."
+notes = "Use the project workflow and member-provisioned commands."
 
 [[skill]]
 name = "skill-builder"
@@ -1122,19 +1102,9 @@ notes = "The project binds decision-tools per member. Local inference and extern
 
 [[skill]]
 name = "terracraft"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["arnis", "gdalwarp", "node", "zip"]
-python = []
-node = ["archiver"]
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["overpass-api.de", "nominatim.openstreetmap.org"]
-rewrites = ["/home/devuser/.claude/skills/terracraft/pipeline -> $SKILL_DIR/pipeline", "tools/terracraft.sh: output worlds to /workspace, caches to /cache", "drop the localhost:9600 and LLM-enrichment key text unless an LLM endpoint is configured", "npm install archiver at image build (no vendored node_modules)"]
-notes = "Headless OSM-to-Minecraft pipeline: Overpass and Nominatim fetch, Terrarium elevation, arnis Rust binary, optional GDAL GeoTIFF DEM. arnis must be built and baked; LLM building enrichment is optional."
+notes = "Use the project workflow and member-provisioned commands."
 
 [[skill]]
 name = "token-audit"
