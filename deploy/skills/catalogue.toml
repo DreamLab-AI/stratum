@@ -178,19 +178,9 @@ notes = "One person's personal stack preferences (Next.js, Tailwind v3, Mac M2),
 
 [[skill]]
 name = "bencium-controlled-ux-designer"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Pure design-guidance prompts and reference docs; doc URLs are only cited, never fetched."
+notes = "Use the project brand workflow and authorised preview checks."
 
 [[skill]]
 name = "bencium-creative"
@@ -722,19 +712,9 @@ notes = "Pure ffmpeg recipes, no network. CUDA/NVENC/QSV recipe (gpu-encoding.md
 
 [[skill]]
 name = "fossflow"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node", "npm"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop scripts/screenshot-verify.sh capture and compare steps (scrot/X display); keep the JSON validation, or screenshot through browsercontainer"]
-notes = "FossFLOW JSON generation with node scripts; screenshot-verify.sh grabs an X display with scrot, which does not exist there."
+notes = "Generate and validate diagrams locally and check imports with a private preview."
 
 [[skill]]
 name = "game-dev"
@@ -1148,19 +1128,9 @@ notes = "Drives the `ontomark` CLI against an Obsidian vault; useless unless ont
 
 [[skill]]
 name = "open-design"
-action = "adapt"
-merge_into = ""
-class = "toolchain"
-tier0 = false
-commands = ["slop-detect"]
-python = []
-node = []
-sidecars = []
-mcp = ["stratum-memory"]
-credentials = []
-egress_hosts = []
-rewrites = ["mcp__claude-flow__memory_store/search -> mcp__stratum-memory__memory_store/memory_search", "drop the setup-wizard (PRD-012 / ADR-024) paragraph", "modern-web-guidance sibling link: keep only if that skill is carried"]
-notes = "Large design-system library (150 files) and layout references with a deterministic slop-detect CLI (baked Rust binary, must be shipped). Memory calls go to stratum-memory."
+action = "overlay"
+class = "prompt"
+notes = "Use the project design library and optional local scanner and private measurements."
 
 [[skill]]
 name = "paper-orchestra"
@@ -1593,19 +1563,9 @@ notes = "Chains steps through claude-flow workflow_create/task_orchestrate MCP t
 
 [[skill]]
 name = "supersplat"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["splat-transform", "node"]
-python = []
-node = ["@playcanvas/splat-transform"]
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop the SuperSplat editor server (agentbox:8795, supervisorctl, docker exec socat) and the browser-driven editing section", "keep splat-transform conversion, filtering and merge recipes; pin 3.10.3"]
-notes = "Editor is a static site served by Agentbox's supervisor, which does not exist; the CLI alone remains. Low value, merge candidate for spark-scene if it is carried."
+notes = "Transform files locally and use an approved private editor for visual inspection."
 
 [[skill]]
 name = "swarm-advanced"
