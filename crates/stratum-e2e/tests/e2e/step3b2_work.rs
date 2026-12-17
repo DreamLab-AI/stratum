@@ -844,6 +844,7 @@ struct Probe {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProbeStep {
+    operation_id: Option<String>,
     tool: String,
     arguments: Value,
     pointer: String,
@@ -910,19 +911,20 @@ fn exercise_sidecar(worker: &std::path::Path, mut manifest: Value, probe: &Probe
         |args: &[&str], input: &[u8]| member_request(&owner.key, stack.node.gate(), args, input);
     let hub = private_hub::PrivateHub::start(&owner.key, stack.node.gate(), id, worker);
     hub.assert_available(private_hub::State::Ready);
-    // The provider fixture accepts precisely the signed CLI and MCP calls.
+    // The provider fixture accepts precisely the signed CLI, MCP and follow-up calls.
     // Assert the controller supplied the real identity and original request.
     std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
         if shared {
             let listener = std::os::unix::net::UnixListener::bind(path).expect("provider");
             listener.set_nonblocking(true).expect("nonblocking");
             let pk = &owner.pk;
             let application = &application;
             scope.spawn(move || {
-                check_provider(&listener, pk, application, id, probe);
+                check_provider(&listener, pk, application, id, probe, &send);
             });
         }
-        exercise_calls(probe, id, member_input, &hub);
+        exercise_calls(probe, id, member_input, &hub, shared.then_some(&receive));
     });
     // Even a hub pointed at a known installation cannot sign for another owner.
     let other = stack.member("other-extension-user", b"separate");
@@ -1064,9 +1066,17 @@ fn check_provider(
     application: &str,
     id: &str,
     probe: &Probe,
+    send: &std::sync::mpsc::Sender<Value>,
 ) {
-    let mut previous = Value::Null;
-    for _ in 0..2 {
+    let mut seen = std::collections::BTreeSet::new();
+    let initial = (probe.tool.as_str(), &probe.arguments);
+    let requests = [initial, initial].into_iter().chain(
+        probe
+            .steps
+            .iter()
+            .map(|step| (step.tool.as_str(), &step.arguments)),
+    );
+    for (index, (tool, arguments)) in requests.enumerate() {
         let mut peer = eventually(
             "broker dispatch",
             std::time::Duration::from_secs(20),
@@ -1078,15 +1088,20 @@ fn check_provider(
         assert_eq!(call["owner"], pk, "authenticated owner");
         assert_eq!(call["application"], application, "approved release");
         assert_eq!(call["installation"], id, "installation binding");
-        assert_eq!(call["tool"], probe.tool, "signed tool");
-        assert_eq!(
-            call["request"], probe.arguments,
-            "unaltered signed arguments"
-        );
-        assert_ne!(call["dispatch"], previous, "fresh dispatch");
+        assert_eq!(call["tool"], tool, "signed tool");
+        assert_eq!(&call["request"], arguments, "unaltered signed arguments");
+        let dispatch = call["dispatch"].as_str().expect("dispatch id");
+        assert_eq!(dispatch.len(), 32, "dispatch id length");
+        assert!(seen.insert(dispatch.to_owned()), "fresh dispatch");
         assert_eq!(call["lease"].as_str().map(str::len), Some(32), "lease id");
         assert!(call["generation"].is_u64(), "member generation");
-        previous = call["dispatch"].clone();
+        if index >= 2 {
+            assert!(
+                std::env::var_os("STRATUM_TEST_PROVIDER_FIXTURE").is_some(),
+                "shared steps require a provider fixture"
+            );
+            send.send(call["dispatch"].clone()).expect("step dispatch");
+        }
         serde_json::to_writer(&mut peer, &provider_answer(&call, probe)).expect("broker response");
     }
 }
@@ -1115,6 +1130,7 @@ fn exercise_calls(
     id: &str,
     member_input: impl Fn(&[&str], &[u8]) -> std::process::Output,
     hub: &private_hub::PrivateHub,
+    dispatches: Option<&std::sync::mpsc::Receiver<Value>>,
 ) {
     let direct = member_input(
         &["--json", "app", "invoke", id, &probe.tool, "--yes"],
@@ -1128,14 +1144,26 @@ fn exercise_calls(
     );
     exercise_bridge(probe, id, |frames| hub.invoke(frames));
     for step in &probe.steps {
+        let mut args = vec!["--json", "app", "invoke", id, &step.tool, "--yes"];
+        if let Some(op) = step.operation_id.as_deref() {
+            args.extend(["--operation-id", op]);
+        }
         let call = member_input(
-            &["--json", "app", "invoke", id, &step.tool, "--yes"],
+            &args,
             &serde_json::to_vec(&step.arguments).expect("arguments"),
         );
         let reply: Value = serde_json::from_slice(&call.stdout).expect("step reply");
+        let dispatch = dispatches.map(|rx| {
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("signed step never reached provider")
+        });
+        let expected = match dispatch.as_ref() {
+            Some(id) if step.expected == serde_json::json!({"$dispatch":true}) => id,
+            _ => &step.expected,
+        };
         assert_eq!(
             reply["output"].pointer(&step.pointer),
-            Some(&step.expected),
+            Some(expected),
             "unexpected reply for {}: {reply}",
             step.tool
         );
