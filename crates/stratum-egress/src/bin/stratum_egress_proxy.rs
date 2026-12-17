@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
-use stratum_egress::{default_allowlist, serve_unix, Allowlist};
+use stratum_egress::{default_allowlist, serve_unix, Allowlist, MAX_CONNECTIONS};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -54,6 +54,22 @@ async fn main() -> anyhow::Result<()> {
     if let Some(path) = args.allowlist_file {
         let text = std::fs::read_to_string(&path)?;
         patterns.extend(text.lines().map(str::to_owned));
+    }
+
+    // A unit made by hand with the default soft limit of 1024 runs out of
+    // descriptors before the connection cap and answers nothing (issue #76).
+    // Said at start, where the operator reads it, and not enforced: the proxy
+    // still serves what the limit allows.
+    let open_files = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    if let Some(needed) =
+        open_files.and_then(|limit| stratum_egress::descriptor_shortfall(limit, MAX_CONNECTIONS))
+    {
+        tracing::warn!(
+            open_files = open_files.unwrap_or_default(),
+            needed,
+            cap = MAX_CONNECTIONS,
+            "the open-file limit is below what the connection cap needs (two descriptors a tunnel); a burst will fail to accept before it is answered 503: set LimitNOFILE=4096 in the unit"
+        );
     }
 
     let allowlist = Arc::new(Allowlist::new(patterns, args.allow_ports));
