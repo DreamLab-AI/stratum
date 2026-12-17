@@ -153,29 +153,55 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Bring your own workflows.** Projects can [build a standalone catalogue](docs/crates/stratum-skills.md#named-applications) or [replace a skill](docs/crates/stratum-skills.md#reviewed-project-replacements) in the [Agentbox migration catalogue](deploy/skills/catalogue.toml). A workflow names an application once. The builder selects the installation bound to each member. For example, a project can render a handbook and check source citations locally, then request drafting help through an approved model service. The local steps still work offline.
 
-- Reviewers can check contract quotations offline. A member can separately authorise public authority lookups or provide a private identity to sign an approved PDF revision.
-- Model operators can check checkpoint identity, replay routing decisions offline and estimate compute costs from a member’s rate card.
+A project can also split work between a member and an operator. For example, a member prepares a PyTorch training run in a coding workspace. The operator reviews the inputs and runs the job on one device. The member checks the returned weights against the receipt without needing a GPU or Docker socket.
+
+<details>
+<summary>Coding, architecture and testing</summary>
+
+- Coding assistants can load a project’s engineering guidance at startup. Planning and design review work even when a workspace lacks the compiler needed for implementation.
 - Architects can check which Rust and npm packages a member has locally before planning a migration. The catalogue reads manifests without importing packages.
 - Developers can scan a local source snapshot for secrets and configuration errors. A project can report locations and rule IDs while keeping matched text private.
-- Map makers can turn a local map extract into a world archive. A member can approve online map retrieval and elevation separately.
-- Authors can review draft prose and metadata, render explanatory animations and typeset books with a member-provided toolchain. These tasks can run offline.
-- Designers can search local palettes and type pairings, save page overrides and audit layouts in a private browser.
-- Frontend teams can scan for native browser alternatives and check FAQ markup against page text offline. Members supply the optional commands through their project catalogue.
-- Teams can render Mermaid diagrams offline and check each code citation against the Git revision a diagram describes. Before requesting an independent model review, members can inspect the exact diagrams and call count.
-- Publishing teams can review local search reports and page metadata. An optional read-only client can collect Search Console data through the workspace proxy.
-- Members with an approved Reddit application can read public threads through an optional workspace tool. The glossary works offline.
-- Researchers can keep variables across Python experiments in a private kernel, verify results in a fresh notebook, cross-check statistics, typeset the results and detect changes to the data behind a published claim. Authors can also check citations and the contents of a submission package.
-- Building designers can estimate floor area from a seat count and check furniture schedules locally without connecting a shared spreadsheet.
-- Coding assistants can load a project’s engineering guidance at startup. Planning and design review work even when a workspace lacks the compiler needed for implementation.
 - Engineers can check that each task links to a specification, then benchmark a change in their own workspace. The experiment journal keeps measurements separate from the source code.
-- Mechanical designers can work offline with a project-supplied CAD toolchain. One model can produce a STEP file, a dimensioned PDF, load plots and a CPU render. A separate slicer can prepare local print files for the operator to review.
+- Teams can render Mermaid diagrams offline and check each code citation against the Git revision a diagram describes. Before requesting an independent model review, members can inspect the exact diagrams and call count.
 - Game developers can review a project without an editor and run headless Godot checks where the engine is installed.
+
+</details>
+
+<details>
+<summary>Machine learning and research</summary>
+
+- With the optional `stratum-lab` command, members can prepare PyTorch runs and CUDA kernel tests. The member edition checks the job digest and each returned file against the operator’s receipt.
+- Model operators can check checkpoint identity, replay routing decisions offline and estimate compute costs from a member’s rate card.
+- Developers can ask a local model to select a category or score evidence. Sending public inputs to an external model needs a separate grant.
+- Researchers can keep variables across Python experiments in a private kernel, verify results in a fresh notebook, cross-check statistics, typeset the results and detect changes to the data behind a published claim. Authors can also check citations and the contents of a submission package.
+- Researchers can index a collection of local captions offline and request public source searches separately.
+
+</details>
+
+<details>
+<summary>Maps, CAD and simulation</summary>
+
+- Map makers can turn a local map extract into a world archive. A member can approve online map retrieval and elevation separately.
 - Map reviewers can inspect layers and render a map in a private QGIS session while the operator keeps editing and Python execution disabled.
+- Building designers can estimate floor area from a seat count and check furniture schedules locally without connecting a shared spreadsheet.
+- Mechanical designers can work offline with a project-supplied CAD toolchain. One model can produce a STEP file, a dimensioned PDF, load plots and a CPU render. A separate slicer can prepare local print files for the operator to review.
 - Animators can compare two physics exports and check each pose at its original sample time in Blender. A separate operator job can supply the trajectory without giving workspace members access to the GPU host.
 - Solar planners can size an array offline, then use a private Blender scene to check winter shadows.
+
+</details>
+
+<details>
+<summary>Design, publishing and review</summary>
+
+- Designers can search local palettes and type pairings, save page overrides and audit layouts in a private browser.
+- Frontend teams can scan for native browser alternatives and check FAQ markup against page text offline. Members supply the optional commands through their project catalogue.
+- Authors can review draft prose and metadata, render explanatory animations and typeset books with a member-provided toolchain. These tasks can run offline.
 - Editors can cut footage and time captions from local recordings. They can request synthetic narration separately through an approved speech application.
-- Researchers can index a collection of local captions offline and request public source searches separately.
-- Developers can ask a local model to select a category or score evidence. Sending public inputs to an external model needs a separate grant.
+- Publishing teams can review local search reports and page metadata. An optional read-only client can collect Search Console data through the workspace proxy.
+- Members with an approved Reddit application can read public threads through an optional workspace tool. The glossary works offline.
+- Reviewers can check contract quotations offline. A member can separately authorise public authority lookups or provide a private identity to sign an approved PDF revision.
+
+</details>
 
 **Grant only the actions a task needs.** A project can give a reviewer browser snapshots, Blender viewport captures and ComfyUI queue status. Form input, Python execution and render submission each require separate grants. Service credentials for search and private mail can stay on the host.
 

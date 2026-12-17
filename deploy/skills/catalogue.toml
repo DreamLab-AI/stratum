@@ -312,19 +312,9 @@ notes = "Use the project workflow and member-provisioned offline tools."
 
 [[skill]]
 name = "cuda"
-action = "drop"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Needs nvcc and a GPU (sm_86/sm_89); the target has neither."
+notes = "Use a project job plan and independently verified results. Hardware access stays with the operator."
 
 [[skill]]
 name = "daisyui"
@@ -856,19 +846,9 @@ notes = "Bind project artefacts to their local claim ledgers and evidence snapsh
 
 [[skill]]
 name = "pytorch-ml"
-action = "drop"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "CUDA training skill; the target has no GPU, and torch/torchvision are huge for a CPU-only image."
+notes = "Use a project job plan and independently verified results. Hardware access stays with the operator."
 
 [[skill]]
 name = "qe-browser"
