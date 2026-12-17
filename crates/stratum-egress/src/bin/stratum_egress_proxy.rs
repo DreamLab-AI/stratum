@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
+use stratum_egress::proxy::BLOCKING_THREADS;
 use stratum_egress::{default_allowlist, serve_unix, Allowlist, MAX_CONNECTIONS};
 
 #[derive(Debug, Parser)]
@@ -36,8 +37,17 @@ struct Args {
     allow_ports: Vec<u16>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Builds the runtime `#[tokio::main]` would, with the blocking pool pinned
+/// to [`BLOCKING_THREADS`] so the unit's `TasksMax` can be checked against it.
+fn main() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(BLOCKING_THREADS)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_target(false)
         .with_writer(std::io::stderr)
