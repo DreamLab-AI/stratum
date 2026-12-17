@@ -66,19 +66,9 @@ notes = "Standalone AgentDB via npx with an OpenAI embeddings key; memory here i
 
 [[skill]]
 name = "agentic-jujutsu"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["jj", "git"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["Drop 'baked into the image (present after the next image build)'; state that jj must be on PATH", "Replace ~/workspace/wt/<repo>-<task> worktree convention with a worktree under /workspace (or /cache)", "Drop the 'estate Git rules' and operator-primary-checkout wording", "Point PR/CI hand-off at gh or github-release-management instead of github-workflow-automation"]
-notes = "Pure jj CLI recipes; jj binary must be added to the image. jj git push/fetch need the GitHub allowlist."
+notes = "Manage local changes in an isolated checkout."
 
 [[skill]]
 name = "anatomy"
@@ -1144,19 +1134,9 @@ notes = "Weekly cron pipeline over YouTube, the Loom, a private vault and Agentb
 
 [[skill]]
 name = "prd2build"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop the --build option and the 6-agent mesh swarm paragraph", "say the 8-agent batch needs the harness subagent tool (Claude Code Task; others run sequentially)", "docs land in /workspace/docs"]
-notes = "Prompt-only: spawns 8 documentation subagents in one batch to produce specs, DDD model, ADRs and plan. The --build mesh swarm path needs Agentbox swarm tools."
+notes = "Plan from a PRD within the member workspace."
 
 [[skill]]
 name = "prose-sanitiser"
@@ -1258,19 +1238,9 @@ notes = "Compile a clean project report and verify the bibliography, assets and 
 
 [[skill]]
 name = "rust-development"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["cargo", "rustc", "rustfmt", "clippy-driver", "rust-analyzer", "wasm-bindgen", "wasm-pack"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Needs the stable toolchain with the wasm32-unknown-unknown target and CARGO_HOME under /cache; crates.io is a registry. Links to visioncraft references should be dropped if that skill is not carried."
+notes = "Native Rust work has no browser toolchain dependency."
 
 [[skill]]
 name = "ruvector-catalog"
@@ -1641,19 +1611,9 @@ notes = "Review local footage, verify frame clocks and check seams and retakes."
 
 [[skill]]
 name = "visioncraft"
-action = "adapt"
-merge_into = ""
-class = "toolchain"
-tier0 = true
-commands = ["cargo", "rustc", "rustfmt", "wasm-pack", "git"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop references/ecosystem-agentbox.md and the Agentbox use-case pointer", "sealmap review commands: optional, only if a sealmap binary is shipped", "memory retrieval -> mcp__stratum-memory__* wherever the references say mcp__claude-flow__memory_*", "paid review calls (agentic-qe.md) are optional: mark as unavailable"]
-notes = "Engineering method (EDD, debugging, quality gates, Rust and Rune/WASM guidance) that is mostly prompt, with optional Rust toolchain checks. A strong daily-driver."
+action = "overlay"
+class = "prompt"
+notes = "Engineering evidence, ADRs and review gates with optional member tools."
 
 [[skill]]
 name = "voyager-skill-library"
@@ -1679,19 +1639,9 @@ notes = "Render the strategy graph locally with the project map command."
 
 [[skill]]
 name = "wasm-js"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["cargo", "wasm-pack", "node", "npm"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Rust to WASM with wasm-pack and JS interop; needs the wasm32-unknown-unknown target and crates via the registry proxy."
+notes = "Build and exercise the project graphics module offline."
 
 [[skill]]
 name = "web-researcher"
