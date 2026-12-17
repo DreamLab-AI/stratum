@@ -1,0 +1,32 @@
+# Optional team memory
+
+Use this mode for a small, shared project notebook behind a trusted application broker. Keep existing personal memory and [federated read grants](memory-grants.md) on their original services. Team mode creates no links to them. Each team needs its own empty PostgreSQL database, database principal, private directory and service. Give this principal access only to its own database. Use a local Unix socket for PostgreSQL.
+
+Run the broker and store under the same dedicated service account. Keep user shells and member workloads out of this account. Never mount either socket into a workspace. A process with access to the private store socket can assert any role. The broker must authenticate requests through the controller and enforce operator grants before forwarding anything.
+
+```sh
+install -d -m 700 /run/stratum-team/alpha
+stratum-memory --team-space team-alpha --mode 600 \
+  --socket /run/stratum-team/alpha/store.sock \
+  --pg-host /run/postgresql --pg-user team_alpha --pg-db team_alpha \
+  --pg-password-file "$TEAM_PASSWORD_FILE" \
+  --embed-url "$LOCAL_EMBED_URL" --embed-model "$MODEL" --embed-fingerprint "$PIN"
+```
+
+Use an approved local embedding endpoint. The service sends note text and queries to it over HTTP. Set the effective fingerprint independently before first use. The first successful start binds the database to the space and model fingerprint. A different pin or space, an existing personal table or a grant socket prevents startup. A model change during use stops search and writes. Retrieval and deletion by ID remain available.
+
+## Broker contract
+
+The only MCP tool is `team_memory`. Send one JSON-RPC tools/call line. Supply the controller's lowercase hex actor (64 characters), generation (non-negative signed 64-bit integer) and unique dispatch (32 hex characters) alongside the granted space, role and expires_at (Unix seconds). Set op and input from the signed request. Reject unauthorised calls and repeated dispatches before connecting. Only release successful structuredContent after rechecking policy.
+
+| Operation | Input | Minimum role |
+| --- | --- | --- |
+| access | Empty object | reader |
+| search | query and optional limit from 1 to 5 | reader |
+| get | id | reader |
+| put | value, optional ttl, both id and version when replacing | contributor, own generation only |
+| delete | id and version | contributor for own generation, curator for others |
+
+A write returns an id and version. Both are opaque. Changing a note requires its current version. Queries and values allow 1,800 UTF-8 bytes each. Values also have a 2,400-byte limit after JSON escaping. Results include author and generation. TTL is 1 to 31,536,000 seconds from the last write. Omitting it makes that version persistent. Expiry hides rows and does not erase backups or reclaim storage. Budget database space separately. Revoking a grant prevents future requests, leaves authored notes available to the team and cannot undo an already dispatched mutation.
+
+Search ranks all visible notes by exact cosine similarity over pinned 384-dimensional vectors. Measure latency at the intended corpus size before rollout. There is no index, replication, automatic import, dual write or fallback to another corpus.

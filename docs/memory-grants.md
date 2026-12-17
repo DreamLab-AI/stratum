@@ -1,5 +1,7 @@
 # Memory grants: reading a member's memory from a federated node
 
+For a separate, jointly editable notebook, see [team memory](team-memory.md).
+
 A member can let one principal on a trusted peer node read chosen namespaces of their memory. The principal asks from their own node; the request and its answer travel as federation messages; the granting node checks every request against the grant before it reads anything, and reads only through a read-only socket. What it promises, and how each promise is checked: [the contract](expectations/step-4e.md). Built and run on two hosts ([record](evidence/step-4/step-4e-two-host-run.md)); the limits of that run are in the roadmap.
 
 **Pre-release.** The two federation message kinds, **24510** (request) and **24511** (answer), are provisional (the step was ticked with them so) and may change in a later release. Nodes on different numbers cannot talk.

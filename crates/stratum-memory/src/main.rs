@@ -53,6 +53,7 @@
 
 mod guard;
 mod identity;
+mod team;
 
 /// The longest request line a client may send, in bytes. A longer one closes
 /// the connection.
@@ -100,6 +101,9 @@ enum SchemaArg {
     about = "Per-tenant external memory MCP sidecar backed by RuVector Postgres"
 )]
 struct Args {
+    /// Private broker-only team store. Requires an empty dedicated database and mode 600.
+    #[arg(long,requires="embed_fingerprint",conflicts_with_all=["grant_socket","own_database","unsafe_shared_writes"])]
+    team_space: Option<String>,
     /// Unix socket path to bind (e.g. `/var/lib/stratum-memory/<owner>/memory.sock`).
     #[arg(long)]
     socket: PathBuf,
@@ -196,6 +200,7 @@ enum Surface {
 }
 
 struct MemoryState {
+    team_space: Option<String>,
     db: Client,
     pg_db: String,
     ruvector_available: bool,
@@ -249,6 +254,9 @@ async fn main() -> anyhow::Result<()> {
     // no lock file behind, and a grant path that is the member path (one
     // inode, one lock) is told so rather than reported as a served socket.
     check_grant_path(&args)?;
+    if let Some(space) = &args.team_space {
+        team::validate(&args, space)?;
+    }
     // Before the database is opened and before any socket path is
     // touched: a second instance must not unlink the sockets a running one
     // serves. Held to the end of `main`, past the removal of the sockets.
@@ -266,15 +274,31 @@ async fn main() -> anyhow::Result<()> {
         .user(&args.pg_user)
         .password(&password);
 
-    let (client, connection) = cfg.connect(NoTls).await?;
+    let (mut client, connection) = cfg.connect(NoTls).await?;
     tokio::spawn(async move {
         if let Err(err) = connection.await {
             tracing::error!(error = %err, "postgres connection ended");
         }
     });
 
-    let (ruvector_available, schema_mode) = init_schema(&client, args.schema).await?;
+    // Serialise competing first starts on an empty database, even on different sockets.
+    let tx = client.transaction().await?;
+    tx.batch_execute("SELECT pg_advisory_xact_lock(1937011309, 1)")
+        .await?;
+    let (ruvector_available, schema_mode) = if let Some(space) = &args.team_space {
+        team::init(
+            &tx,
+            space,
+            args.embed_fingerprint.as_deref().unwrap_or_default(),
+        )
+        .await?;
+        (false, SchemaMode::Stratum)
+    } else {
+        init_schema(&tx, args.schema).await?
+    };
+    tx.commit().await?;
     let state = Arc::new(MemoryState {
+        team_space: args.team_space,
         db: client,
         pg_db: args.pg_db,
         ruvector_available,
@@ -326,7 +350,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         socket = %args.socket.display(),
         db = %state.pg_db,
-        schema = state.schema_mode.as_str(),
+        schema = if state.team_space.is_some() { "team" } else {state.schema_mode.as_str()},
         ruvector = state.ruvector_available,
         writes_enabled = writes_enabled(state.schema_mode, state.shared_writes),
         embed_url = state.embed_url.as_deref().unwrap_or("none"),
@@ -539,7 +563,19 @@ async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(LineRead::Line)
 }
 
-async fn init_schema(db: &Client, requested: SchemaArg) -> anyhow::Result<(bool, SchemaMode)> {
+async fn init_schema(
+    db: &tokio_postgres::Transaction<'_>,
+    requested: SchemaArg,
+) -> anyhow::Result<(bool, SchemaMode)> {
+    let team: bool = db
+        .query_one(
+            "SELECT to_regclass('public.team_identity') IS NOT NULL
+             OR to_regclass('public.team_entries') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .get(0);
+    anyhow::ensure!(!team, "dedicated team database");
     let ruvector_available: bool = db
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'ruvector')",
@@ -695,6 +731,7 @@ async fn handle_rpc(
             "jsonrpc": "2.0",
             "id": id,
             "result": { "tools": match surface {
+                Surface::Member if state.team_space.is_some() => team::tools(),
                 Surface::Member => tool_definitions(state.schema_mode),
                 Surface::Grant => grant_tool_definitions(),
             } }
@@ -709,6 +746,9 @@ async fn handle_rpc(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let outcome = match surface {
+                Surface::Member if state.team_space.is_some() => {
+                    team::call(state, name, args).await
+                }
                 Surface::Member => call_tool(state, name, &args).await,
                 Surface::Grant => call_grant_tool(state, name, &args).await,
             };
@@ -1542,6 +1582,26 @@ mod tests {
         "--pg-password-file",
         "p",
     ];
+
+    #[test]
+    fn team_requires_pin_and_excludes_other_surfaces() {
+        let args = BASE.into_iter().chain([
+            "--team-space",
+            "team-alpha",
+            "--embed-url",
+            "http://localhost",
+        ]);
+        assert!(Args::try_parse_from(args.clone()).is_err());
+        let pinned = args.chain(["--embed-fingerprint", "emb1-384-cfcd5063880d0b44"]);
+        assert!(Args::try_parse_from(pinned.clone()).is_ok());
+        for extra in [
+            vec!["--grant-socket", "other"],
+            vec!["--own-database"],
+            vec!["--unsafe-shared-writes"],
+        ] {
+            assert!(Args::try_parse_from(pinned.clone().chain(extra)).is_err());
+        }
+    }
 
     #[test]
     fn unsafe_flag_defaults_off_and_parses_on() {
