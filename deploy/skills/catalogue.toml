@@ -968,19 +968,9 @@ notes = "Use the project build with stored-value precision checks."
 
 [[skill]]
 name = "stream-chain"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Chains steps through claude-flow workflow_create/task_orchestrate MCP tools; the harness can already do sequential steps."
+action = "overlay"
+class = "toolchain"
+notes = "Project supplies private sequential handoffs with explicit recovery."
 
 [[skill]]
 name = "supersplat"

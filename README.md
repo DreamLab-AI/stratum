@@ -155,6 +155,8 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Test a skill change.** A project can package a local evaluator with a [workspace skill](docs/crates/stratum-skills.md). Try a patch and a rewrite on the same tasks, pick one on validation results and check it against the original on unseen tasks. The optional [Dream review](docs/pod-applications.md) application can record a plan and paired outcomes while the member keeps private examples and traces locally.
 
+**Resume a workflow.** A project can bundle a checkpoint tool with a skill. For example, one coding session maps a component, a second reviews the map for defects and a third ranks the fixes. Each receives the complete previous result. After a disconnect, the member can check which step was interrupted before retrying it.
+
 A project can also split work between a member and an operator. For example, a member prepares a PyTorch training run in a coding workspace. The operator reviews the inputs and runs the job on one device. The member checks the returned weights against the receipt without needing a GPU or Docker socket.
 
 <details>
