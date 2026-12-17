@@ -1151,19 +1151,9 @@ notes = "Source-grounded RuvNet answers via the hub's ruvnet-brain MCP; the Agen
 
 [[skill]]
 name = "sealmap-review"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node", "git"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = ["GEMINI_API_KEY"]
-egress_hosts = []
-rewrites = ["delete run-cron.sh, crontab, review-cadence.cjs and glm/zai/codex sections plus agentbox-manifest and flock references", "skills/sealmap-review/scripts/... -> $SKILL_DIR/scripts/...", "/opt/agentbox/mcp/consultants/shared/zai-env.js dependency: remove from external-review.cjs paths", "findings hand off to visioncraft"]
-notes = "External mode is a zero-dependency Node script that sends only diagrams to Gemini; inline mode uses a Sonnet subagent. The cron cadence, GLM triage and codex audit parts are Agentbox ops."
+notes = "Check source fidelity locally. Only signed member calls to an approved model installation can send reviewed diagrams."
 
 [[skill]]
 name = "security-testing"
