@@ -280,19 +280,9 @@ notes = "Supply a reviewed workflow bound to the member’s private render appli
 
 [[skill]]
 name = "context7"
-action = "drop"
-merge_into = ""
-class = "toolchain"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Runs the Context7 MCP via npx or the hosted endpoint; both need a service outside the node, which the shipped registry does not name."
+action = "overlay"
+class = "sidecar"
+notes = "Use a reviewed project binding for public library discovery and documentation. The optional host adapter holds the credential."
 
 [[skill]]
 name = "cost-estimation"
