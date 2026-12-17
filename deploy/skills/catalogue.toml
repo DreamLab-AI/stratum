@@ -254,19 +254,9 @@ notes = "Requires the project offline CAD installation in an isolated workspace.
 
 [[skill]]
 name = "cad-print"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["orca-slicer", "python3"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop the agentbox.toml cad_print gate and 'image rebuild' wording", "PROFILES path: locate share/OrcaSlicer/profiles from the installed orca-slicer, or set ORCA_PROFILES under /cache", "remove the gate: frontmatter key"]
-notes = "Headless OrcaSlicer slicing; scripts/orca_presets.py is stdlib-only. Needs orca-slicer on PATH (large, likely extracted AppImage); never contacts a printer."
+notes = "Offline OrcaSlicer job preparation uses the project slicer and release profiles."
 
 [[skill]]
 name = "cad-render"

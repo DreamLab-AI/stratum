@@ -144,7 +144,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 - Designers can check HTML and diagrams locally, then measure responsive layouts in a private browser.
 - Coding assistants can load a project’s engineering guidance at startup. Planning and design review work even when a workspace lacks the compiler needed for implementation.
-- Mechanical designers can work offline with a project-supplied CAD toolchain. One model can produce a STEP file, a dimensioned PDF, load plots and a CPU render.
+- Mechanical designers can work offline with a project-supplied CAD toolchain. One model can produce a STEP file, a dimensioned PDF, load plots and a CPU render. A separate slicer can prepare local print files for the operator to review.
 - Game developers can review a project without an editor and run headless Godot checks where the engine is installed.
 - Map reviewers can inspect layers and render a map in a private QGIS session while the operator keeps editing and Python execution disabled.
 - Solar planners can size an array offline, then use a private Blender scene to check winter shadows.
