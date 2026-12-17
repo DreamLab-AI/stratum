@@ -142,7 +142,8 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Bring your own workflows.** Projects can [build a standalone catalogue](docs/crates/stratum-skills.md#named-applications) or [replace a skill](docs/crates/stratum-skills.md#reviewed-project-replacements) in the [Agentbox migration catalogue](deploy/skills/catalogue.toml). A workflow names an application once. The builder selects the installation bound to each member. For example, a project can render a handbook and check source citations locally, then request drafting help through an approved model service. The local steps still work offline.
 
-- Designers can check HTML and diagrams locally, then measure responsive layouts in a private browser.
+- Designers can search local palettes and type pairings, save page overrides and audit layouts in a private browser.
+- Frontend teams can scan for native browser alternatives and check FAQ markup against page text offline. Members supply the optional commands through their project catalogue.
 - Teams can render Mermaid diagrams offline and check each code citation against the Git revision a diagram describes. Before requesting an independent model review, members can inspect the exact diagrams and call count.
 - Researchers can run a notebook in a fresh kernel, cross-check statistics, typeset the results and detect changes to the data behind a published claim. Authors can also check citations and the contents of a submission package.
 - Building designers can estimate floor area from a seat count and check furniture schedules locally without connecting a shared spreadsheet.

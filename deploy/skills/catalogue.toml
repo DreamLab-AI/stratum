@@ -106,19 +106,9 @@ notes = "Measure scoped changes with the project experiment command."
 
 [[skill]]
 name = "bencium-aeo"
-action = "keep"
-merge_into = ""
-class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Pure content and schema.org guidance; the hosts are reference links only."
+action = "overlay"
+class = "toolchain"
+notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "bencium-code-conventions"
@@ -144,19 +134,9 @@ notes = "Use the project brand workflow and authorised preview checks."
 
 [[skill]]
 name = "bencium-creative"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Design-direction prose and references; cross-links to open-design/anti-slop-rules.md, so carry it only alongside open-design (or inline that checklist)."
+notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "bhil-methodology"
@@ -389,19 +369,9 @@ notes = "Needs nvcc and a GPU (sm_86/sm_89); the target has neither."
 
 [[skill]]
 name = "daisyui"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = ["npm"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["gitmcp.io"]
-rewrites = ["Replace `claude mcp add ...` registration lines with harness-neutral MCP registration (or drop the three MCP options and keep only the pattern reference)", "Remove the daisyUI Blueprint option (needs a paid LICENSE/EMAIL/FIGMA key)", "Remove the Codex ~/.codex/config.toml note"]
-notes = "Reference prose plus optional doc MCPs (context7, gitmcp); the useful part works with no MCP. daisyui is installed per project with npm, not globally."
+notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "deep-research"
@@ -437,19 +407,9 @@ notes = "Thin wrapper over the consultant-deepseek hub tool (consult, health, co
 
 [[skill]]
 name = "design-audit"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Prompt-only audit rubric, lenses and templates."
+notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "diagram-design"
@@ -841,19 +801,9 @@ notes = "Use a project workflow bound to a dedicated member browser. Require exp
 
 [[skill]]
 name = "modern-web-guidance"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node", "npm"]
-python = []
-node = ["modern-web-guidance"]
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["`/opt/agentbox/skills/modern-web-guidance/scripts/guidance.sh` -> `$SKILL_DIR/scripts/guidance.sh`"]
-notes = "guidance.sh runs the modern-web-guidance npm package through `npm exec`; only the install-path prefix needs changing."
+notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "motion-designer"
@@ -1051,19 +1001,9 @@ notes = "Read-only; works anonymously, with app credentials only raising rate li
 
 [[skill]]
 name = "relationship-design"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Pure UX design guidance with reference files."
+notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "report-builder"
@@ -1317,35 +1257,15 @@ notes = "Requires the code-interpreter kernel MCP, a spend cap mechanism (tree-s
 
 [[skill]]
 name = "typography"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Pure instructions on curly quotes, dashes, spacing and hierarchy for UI code; no tools. Links to sibling UI skills only in prose."
+notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "ui-ux-pro-max-skill"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["python3"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["uiux-search (Rust binary) -> python3 $SKILL_DIR/cli/assets/scripts/search.py with the same arguments", "do not copy the vendored .cursor, .windsurf, .kiro, .roo, .agent, .github, .claude-plugin and cli/ scaffolding except cli/assets (data and scripts)", "drop the standalone uipro installer and brew/apt/bun mentions"]
-notes = "The Python scripts are stdlib BM25 over CSV data in cli/assets/data, so no pip install. The skill is 600 KB mostly from vendored multi-IDE scaffolding."
+notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "uk-legal"
