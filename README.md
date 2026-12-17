@@ -159,6 +159,8 @@ A project can also split work between a member and an operator. For example, a m
 <summary>Coding, architecture and testing</summary>
 
 - Members can compare Claude Code and Codex usage by day, model and session. The optional `stratum-usage` command reads selected local logs and leaves prompts and tool arguments out of the report.
+- A project can use SPARC to carry a feature through specification, pseudocode, architecture, refinement and completion. Each phase records the evidence needed for the next handoff.
+- Developers can test several Python solutions against the same local cases. A member can separately approve a capped set of model requests and review the returned code before execution.
 - Coding assistants can load a project’s engineering guidance at startup. Planning and design review work even when a workspace lacks the compiler needed for implementation.
 - Architects can check which Rust and npm packages a member has locally before planning a migration. The catalogue reads manifests without importing packages.
 - Developers can scan a local source snapshot for secrets and configuration errors. A project can report locations and rule IDs while keeping matched text private.

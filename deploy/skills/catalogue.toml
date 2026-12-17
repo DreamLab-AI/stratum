@@ -970,19 +970,9 @@ notes = "Needs the skillopt-lab harness in a private workspace path (not shipped
 
 [[skill]]
 name = "sparc-methodology"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Built on claude-flow agents, swarms and sparc modes; the method is just a plan-test-review cycle that harnesses already do."
+action = "overlay"
+class = "prompt"
+notes = "Use the project five-phase development procedure with explicit session handoffs and independent review when required."
 
 [[skill]]
 name = "spark-scene"
@@ -1060,19 +1050,9 @@ notes = "Use project SEO guides, local reports and optional member Search Consol
 
 [[skill]]
 name = "tree-search-coder"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Requires the code-interpreter kernel MCP, a spend cap mechanism (tree-search-cap) and sparc coder agents; none present, and the harnesses cover multi-candidate checks natively."
+action = "overlay"
+class = "toolchain"
+notes = "Compare reviewed Python solutions in fresh processes. Optional signed model generation requires a separate member grant and budget."
 
 [[skill]]
 name = "typography"
