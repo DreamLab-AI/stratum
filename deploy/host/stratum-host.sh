@@ -1145,7 +1145,7 @@ do_member_dirs() {
     done
     if [[ $DRY_RUN == 1 ]]; then out "member-dirs (dry run): the directories marked 'would' would be created."
     else
-        out "member-dirs: done. Start each member's stratum-memory next (docs/memory-grants.md); until then their workspace attaches with memory unavailable."
+        out "member-dirs: done. Start each member's stratum-memory next (docs/guides/memory-grants.md); until then their workspace attaches with memory unavailable."
         out "These directories are not recorded for undo: remove one with that member's purge."
     fi
 }

@@ -2,7 +2,7 @@
 
 Five small containers on one machine (`node`, `signer`, `gate`, `pod` and `proxy`), and a sixth (`runner`) on a second, rootless Docker daemon that exists only to run members' jobs. Everything is driven from a terminal, so it works over SSH on a headless host. You need Linux with cgroup v2 and systemd, Docker with Compose (rootless, under a dedicated user), `git`, `jq`, [`age`](https://age-encryption.org) 1.3 or later, and root once, to prepare the host. The steps below were run from a fresh clone on a real host, start to finish; the captures are from that run, with identifiers shortened. Nothing here opens a port to the network: `node` and `gate` answer on the host's loopback address only, `pod` and `proxy` sit on internal networks only, and `signer` and `runner` have no network at all.
 
-**1. Prepare the host.** Root creates the tenant daemon user, its rootless daemon and two socket directories (the bridges) that join the two daemons. The script checks before it changes anything, shows a dry run, and can undo what it created. It reads its settings from the environment: copy [deploy/examples/host.env.example](../deploy/examples/host.env.example) and fill it in. It always needs Docker's rootless extras archive and a static `slirp4netns`, each with its published SHA-256, even where the tenant daemon is already installed, because it verifies the installed files against them ([deploy/host/README.md](../deploy/host/README.md)).
+**1. Prepare the host.** Root creates the tenant daemon user, its rootless daemon and two socket directories (the bridges) that join the two daemons. The script checks before it changes anything, shows a dry run, and can undo what it created. It reads its settings from the environment: copy [deploy/examples/host.env.example](../../deploy/examples/host.env.example) and fill it in. It always needs Docker's rootless extras archive and a static `slirp4netns`, each with its published SHA-256, even where the tenant daemon is already installed, because it verifies the installed files against them ([deploy/host/README.md](../../deploy/host/README.md)).
 
 ```sh
 git clone https://github.com/DreamLab-AI/stratum && cd stratum
@@ -14,9 +14,9 @@ sudo -E deploy/host/stratum-host.sh prepare
 sudo -E deploy/host/stratum-host.sh check                   # every item passes
 ```
 
-<p align="center"><img src="../assets/setup/01-host.svg" alt="Terminal: the host check after preparation. Items 0 to 6 pass: users, cgroup v2, subordinate ranges, lingering, the rootless tenant daemon and the bridge directories." width="820"></p>
+<p align="center"><img src="../../assets/setup/01-host.svg" alt="Terminal: the host check after preparation. Items 0 to 6 pass: users, cgroup v2, subordinate ranges, lingering, the rootless tenant daemon and the bridge directories." width="820"></p>
 
-**2. Start the node.** The Compose file needs the two bridge paths, which are `<bridge-parent>/<project>/runner` and `<bridge-parent>/<project>/lease`. Keep them in an env file outside the repository, starting from [deploy/examples/node.env.example](../deploy/examples/node.env.example); every `docker compose -f deploy/compose.yml` command below needs `--env-file` with it, so set an alias. The first build takes a few minutes.
+**2. Start the node.** The Compose file needs the two bridge paths, which are `<bridge-parent>/<project>/runner` and `<bridge-parent>/<project>/lease`. Keep them in an env file outside the repository, starting from [deploy/examples/node.env.example](../../deploy/examples/node.env.example); every `docker compose -f deploy/compose.yml` command below needs `--env-file` with it, so set an alias. The first build takes a few minutes.
 
 ```sh
 cp deploy/examples/node.env.example ~/stratum-node.env      # then edit it
@@ -58,7 +58,7 @@ stratum setup --token-file ~/.config/stratum/bootstrap-token --expect-node "$NOD
 ```
 
 
-<p align="center"><img src="../assets/setup/02-claim.svg" alt="Terminal: the five services up, the node reporting unconfigured, then stratum setup showing the configuration change and the claim body, asking for confirmation and binding the administrator." width="820"></p>
+<p align="center"><img src="../../assets/setup/02-claim.svg" alt="Terminal: the five services up, the node reporting unconfigured, then stratum setup showing the configuration change and the claim body, asking for confirmation and binding the administrator." width="820"></p>
 
 `setup` shows the configuration change and the claim it is about to sign, and asks you to confirm before sending. (In a script, where there is no terminal to ask on, add `--yes`.) The token is now spent, so remove your copy: `rm ~/.config/stratum/bootstrap-token`.
 
@@ -71,7 +71,7 @@ dc restart node
 
 `config apply` shows the change and asks before applying.
 
-Until the name is served publicly, members reach the node on its host with `--connect 127.0.0.1:7461`. To serve it, run a tunnel connector on the host that points the public name at the gate's loopback listener (`http://127.0.0.1:7461`) and leaves the `Host` header as the public name; the node opens no inbound port. Members then need only `--origin https://stratum.example`, and the client opens TLS 1.3 to that name. The details and the checks to run afterwards are in [the client reference](crates/stratum-node-cli.md#public-origin) and [its contract](expectations/public-origin.md). A tunnel connector has been run on a host ([public-origin record](evidence/public-origin/host-run.md)).
+Until the name is served publicly, members reach the node on its host with `--connect 127.0.0.1:7461`. To serve it, run a tunnel connector on the host that points the public name at the gate's loopback listener (`http://127.0.0.1:7461`) and leaves the `Host` header as the public name; the node opens no inbound port. Members then need only `--origin https://stratum.example`, and the client opens TLS 1.3 to that name. The details and the checks to run afterwards are in [the client reference](../crates/stratum-node-cli.md#public-origin) and [its contract](../expectations/public-origin.md). A tunnel connector has been run on a host ([public-origin record](../evidence/public-origin/host-run.md)).
 
 **7. Start the runner.** It runs on the tenant daemon, as the tenant daemon user, and needs the node's identity. Build its image and the report application's, and save both where the tenant daemon user can read them:
 
@@ -97,7 +97,7 @@ Until the runner answers, the node reports `degraded`: that is expected. Now, ba
 stratum status
 ```
 
-<p align="center"><img src="../assets/setup/03-ready.svg" alt="Terminal: stratum status reporting ready, and the readiness document showing the pod server, proxy, runner and signer each reachable." width="820"></p>
+<p align="center"><img src="../../assets/setup/03-ready.svg" alt="Terminal: stratum status reporting ready, and the readiness document showing the pod server, proxy, runner and signer each reachable." width="820"></p>
 
 **8. Set up backups.** A backup encrypts pod archives to the node's `backup.age_recipients` and the v2 keystore inside `stratum-signer` to the signer's own post-quantum [`age`](https://age-encryption.org) recipients (`age` 1.3 or later); a backup is refused until both are configured.
 
@@ -132,7 +132,7 @@ stratum --key-file ~/.config/stratum/tenant.nsec export -o my-pod.tar
 ```
 
 
-<p align="center"><img src="../assets/setup/04-tenant.svg" alt="Terminal: the administrator invites a key; the tenant reads the admission notice, joins, writes a file to their pod, lists it and exports the pod." width="820"></p>
+<p align="center"><img src="../../assets/setup/04-tenant.svg" alt="Terminal: the administrator invites a key; the tenant reads the admission notice, joins, writes a file to their pod, lists it and exports the pod." width="820"></p>
 
 `stratum member list` shows who is admitted. From now on `stratum backup` also archives every pod.
 
@@ -154,16 +154,16 @@ me app jobs <installation>
 me pod get reports/<installation>-1.json
 ```
 
-<p align="center"><img src="../assets/setup/05-app.svg" alt="Terminal: the administrator approves stratum-report by image ID; the tenant installs it, consents to two access-control documents, runs it, and reads the result the job wrote to their pod." width="820"></p>
+<p align="center"><img src="../../assets/setup/05-app.svg" alt="Terminal: the administrator approves stratum-report by image ID; the tenant installs it, consents to two access-control documents, runs it, and reads the result the job wrote to their pod." width="820"></p>
 
 `me app withdraw <installation>` stops any running job, destroys the application's key and removes its access.
 
-**From here.** `stratum config show`, `stratum config preview --set path=value` and `stratum config apply --set path=value` change the configuration; `stratum audit checkpoint` shows the head of the audit log. [deploy/README.md](../deploy/README.md) covers restore, upgrades and the start order, and the client's [README](../crates/stratum-node-cli/README.md) lists every command.
+**From here.** `stratum config show`, `stratum config preview --set path=value` and `stratum config apply --set path=value` change the configuration; `stratum audit checkpoint` shows the head of the audit log. [deploy/README.md](../../deploy/README.md) covers restore, upgrades and the start order, and the client's [README](../../crates/stratum-node-cli/README.md) lists every command.
 
 <details>
 <summary>The setup page, from a headless host</summary>
 
-<img src="../assets/screenshots/setup-page-fresh-node.png" alt="Setup page showing the node identity and configuration fields before claim" width="720">
+<img src="../../assets/screenshots/setup-page-fresh-node.png" alt="Setup page showing the node identity and configuration fields before claim" width="720">
 
 The node also serves a read-only setup page that describes every field and prints the commands to run. It is on loopback, so from another machine forward the port over SSH and open <code>http://127.0.0.1:7460/setup</code> locally:
 

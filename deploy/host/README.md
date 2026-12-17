@@ -220,7 +220,7 @@ script reports whether `<gateway dir>/<member hex>` exists, and makes nothing
 there: `stratum-gateway` makes its own. Nothing is recorded for `undo`.
 
 With the directory in place, the member attaches with memory shown as
-unavailable until their `stratum-memory` runs (`docs/memory-grants.md`, step 4),
+unavailable until their `stratum-memory` runs (`docs/guides/memory-grants.md`, step 4),
 and connected afterwards. `check --memory-dir <dir> --member <hex>` prints a
 `PASS` or `FAIL` line per member.
 

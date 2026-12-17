@@ -26,7 +26,7 @@ Left out, with the reason:
 | Hiding timing | A read happens only for a granted namespace, so an asker could time the difference between granted and not. The bytes are identical (MG16); the time is not. |
 | Detecting a peer that changes an answer on its own side | The asking member trusts their own node (D12). Not detected. |
 | An administrator's approval of each grant | The administrator's part is the peer and its allowed kinds. |
-| Starting the memory server per member | The operator runs `stratum-memory` with `--grant-socket` per member; nothing in `deploy/` starts it or mounts the sockets into the controller (see [memory grants](../memory-grants.md)). |
+| Starting the memory server per member | The operator runs `stratum-memory` with `--grant-socket` per member; nothing in `deploy/` starts it or mounts the sockets into the controller (see [memory grants](../guides/memory-grants.md)). |
 
 ## Terms
 
@@ -101,7 +101,7 @@ These rows are not in the design's draft; they describe `stratum memory` and are
 
 ## Two real nodes
 
-Run on two nodes at `0.1.0-alpha.12`, all but MG35 ([two-host run](../evidence/step-4/step-4e-two-host-run.md)); MG35 was run later at `0.1.0-alpha.19` ([record](../evidence/step-4/step-4e-two-host-run.md#mg35-at-alpha19)). The steps are in [memory grants](../memory-grants.md#a-run-on-two-nodes).
+Run on two nodes at `0.1.0-alpha.12`, all but MG35 ([two-host run](../evidence/step-4/step-4e-two-host-run.md)); MG35 was run later at `0.1.0-alpha.19` ([record](../evidence/step-4/step-4e-two-host-run.md#mg35-at-alpha19)). The steps are in [memory grants](../guides/memory-grants.md#a-run-on-two-nodes).
 
 | # | Expectation | Checked by |
 |---|---|---|

@@ -2,7 +2,7 @@
 
 Stratum is a general node for member-owned pods and independently installed applications. The operator sets product direction. Each decision records the intended behaviour. Host evidence determines which parts have been accepted.
 
-[Requirements](PRD.md) · [Domain model](DDD.md) · [Roadmap](roadmap.md) · [Try a pod application](../pod-applications.md)
+[Requirements](PRD.md) · [Domain model](DDD.md) · [Roadmap](roadmap.md) · [Try a pod application](../guides/pod-applications.md)
 
 ## Decision guide
 
@@ -150,7 +150,7 @@ A collaboration may partition public proof obligations, receive an independently
 
 **Cost and test.** Private observations remain owner-reported. Compare one node against two using identical approved fixtures, including relay loss, duplicate delivery, replay under a new wrap, mixed revisions, revoked grants and disagreement. Measure unique locally accepted results per hour including final replay, bytes per result and missed deadlines. Require exact parity with serial verification and inspect outbound bytes for private canaries. Disable new kinds and cancel pending work on failure. Leave existing federation and memory exchange unchanged.
 
-**D24 · Work claims and evidence-gated notes in team memory.** Proposed 17 December 2026. Parked on 17 December 2026 behind the Agentbox retirement ([D22 and D23](agentbox-retirement.md)): it reopens when two members' agents on one node are first asked to share a task, and the design below is kept unchanged for that moment. Unimplemented and inactive. Review before any change to the `team_memory` contract or its schema. Extends D16 for the optional [team memory](../team-memory.md) mode only.
+**D24 · Work claims and evidence-gated notes in team memory.** Proposed 17 December 2026. Parked on 17 December 2026 behind the Agentbox retirement ([D22 and D23](agentbox-retirement.md)): it reopens when two members' agents on one node are first asked to share a task, and the design below is kept unchanged for that moment. Unimplemented and inactive. Review before any change to the `team_memory` contract or its schema. Extends D16 for the optional [team memory](../guides/team-memory.md) mode only.
 
 Two agents working for different members have no cheap way to say "I am doing this" or "this is established, and here is how I know". The cutover applies a one-writer rule by hand. Microsoft's Agensh harness (MIT, read from its documentation on 17 December 2026, not its code) reports that peer coordination without an orchestrator appears once workers share a small board of short claims and evidence-backed findings. Take those two ideas and nothing else from it. Its board accepts the caller's word for an author. Stratum keeps the broker's signed actor, generation and grant as the only identity. Keep one writer implementation (D16): add to [the team store](../../crates/stratum-memory/src/team.rs), build no second board, and leave personal memory, federated read grants and any governed corpus untouched.
 

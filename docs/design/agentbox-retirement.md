@@ -1,6 +1,6 @@
 # Retiring the Agentbox fleet
 
-[Decision register](ADR.md) · [General plugin contract](extensions.md) · [Original inventory](inventory.md) · [Cutover checks](../expectations/agentbox-retirement.md)
+[Decision register](ADR.md) · [General plugin contract](extensions.md) · [Original inventory](archive/inventory.md) · [Cutover checks](../expectations/agentbox-retirement.md)
 
 **Deployment plan, 16 December 2026.** The operator has chosen native Stratum extensions and full retirement of the running fleet. The proposed sequence and directory names below await host trials. R20 applies only to this migration. A Stratum installation elsewhere can skip this document.
 
@@ -26,7 +26,7 @@ In the consuming project, use `stratum/` beside `agentbox/` during the transitio
 
 ### What moves where
 
-The operator records each actual consumer, owner, host, criticality, dependencies, state, replacement and acceptance result privately. Compare the [December inventory](inventory.md) with live services, dormant startup rules and scheduled tasks on **each** host. Choose **replace**, **retain independently** or **retire** for every entry. Retain independently only where a service can operate and recover without Agentbox.
+The operator records each actual consumer, owner, host, criticality, dependencies, state, replacement and acceptance result privately. Compare the [December inventory](archive/inventory.md) with live services, dormant startup rules and scheduled tasks on **each** host. Choose **replace**, **retain independently** or **retire** for every entry. Retain independently only where a service can operate and recover without Agentbox.
 
 | Capability | Target in this deployment | Evidence before transfer |
 |---|---|---|
@@ -63,6 +63,6 @@ These are inspected source snapshots. They establish the starting layout and pro
 
 | Repository and revision | Observation |
 |---|---|
-| Stratum `00bb824e954b62a37b78df18b7fb3dd62b3b7fc1` | [Local sidecar contract](../pod-applications.md) and [example worker](../../crates/stratum-node-sdk/examples/echo_sidecar.rs) |
+| Stratum `00bb824e954b62a37b78df18b7fb3dd62b3b7fc1` | [Local sidecar contract](../guides/pod-applications.md) and [example worker](../../crates/stratum-node-sdk/examples/echo_sidecar.rs) |
 | Agentbox `62a4d46f2e730985c4a424dfcf4494c30621a3c6` | `agentbox.sh` resolves service overlays from its directory. `docker-compose.browsercontainer.yml` and `docker-compose.speech.yml` select package build contexts. `flake.nix` includes provider choices. |
 | Consuming project `a485b43023f8060a40fc6fe3730733cda34ff86f` | `.gitmodules` declares `agentbox`. `scripts/launch.sh` invokes its launcher and selects a speech overlay directly. Both paths need removal. |

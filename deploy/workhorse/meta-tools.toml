@@ -18,7 +18,7 @@
 # A group says what a tool is for. It is not a sandbox: `meta` runs the
 # plugins of the workspace it is started in, so in a workspace somebody else
 # wrote, even a tool of `read` can start a program that workspace carries
-# (docs/multi-repo-workspaces.md, "A cloned workspace is code").
+# (docs/guides/multi-repo-workspaces.md, "A cloned workspace is code").
 schema = "stratum-tool-groups/1"
 
 # Looks, and changes nothing in a repository or on a remote. The one group

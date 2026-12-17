@@ -133,7 +133,7 @@ value = "stratum-gateway/default"
 # deploy/Dockerfile.workspace.workhorse) and is otherwise left out whole,
 # with the reason in the projection report. Contract cases MR1 to MR19 in
 # docs/expectations/multi-repo-workspaces.md; what it does and does not
-# protect against is in docs/multi-repo-workspaces.md.
+# protect against is in docs/guides/multi-repo-workspaces.md.
 #
 # The harness starts `stratum-skills tool-filter`, not the server. The filter
 # passes the tools of the groups granted here and answers a call to any other

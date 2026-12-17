@@ -1,6 +1,6 @@
 # Catalogue entries for meta's own six skills (https://github.com/gitkb/meta,
 # MIT), for a node that turns on multi-repo workspaces
-# (docs/multi-repo-workspaces.md). They are kept apart from catalogue.toml
+# (docs/guides/multi-repo-workspaces.md). They are kept apart from catalogue.toml
 # because their text is not in the Agentbox skill source that catalogue is
 # built from: `stratum-skills build` takes one catalogue and one source
 # directory, and an entry whose directory is missing is reported as broken

@@ -1,6 +1,6 @@
 # Guided setup expectations: a model proposes, the operator applies a plan
 
-Roadmap: [Guided setup (optional)](../design/roadmap.md). Direction: [scope, "Scheduled jobs and guided setup"](../design/scope.md). How an operator uses it: [guided setup](../guided-setup.md).
+Roadmap: [Guided setup (optional)](../design/roadmap.md). Direction: [scope, "Scheduled jobs and guided setup"](../design/scope.md). How an operator uses it: [guided setup](../guides/guided-setup.md).
 
 ## Status of this contract
 
