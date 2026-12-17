@@ -188,7 +188,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 | `stratum-gemini-url-context` | Send approved public URLs to Google for analysis | Egress socket and member account |
 | `stratum-reddit` | Read public discussions | Egress socket and approved OAuth app |
 
-**Keep interactive work private.** Projects can run Blender and QGIS independently, with a separate process and Unix socket for each installation. The broker checks grants on each call. A reviewer can capture a viewport or inspect a map without access to a shared desktop.
+**Keep interactive work private.** Projects can run Blender, QGIS and ComfyUI independently, with a separate process and Unix socket for each installation. The broker checks grants on each call. A reviewer can check a render queue, capture a viewport or inspect a map without access to a shared desktop.
 
 A project can also [bundle its own command](deploy/README.md#workhorse-toolchain-images) and declare it in a skill. For example, a strategy map can render locally with a single executable. A report that embeds the map can require the TeX toolchain separately.
 
