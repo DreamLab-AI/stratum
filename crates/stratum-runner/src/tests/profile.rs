@@ -902,7 +902,7 @@ fn the_shipped_skills_server_entry_names_the_member_store_where_the_runner_mount
 /// The hosts the shipped files may name besides loopback: the relay and
 /// sidecar names the node's own network resolves. Nothing is allowed because
 /// it merely has no dot.
-const NODE_HOSTS: [&str; 2] = ["stratum-hub", "browsercontainer"];
+const NODE_HOSTS: [&str; 1] = ["stratum-hub"];
 
 /// Why `url` points outside the node, or `None` if it does not. Parsed as a
 /// browser would (WHATWG, via the `url` crate), so a scheme in capitals, an
@@ -1031,6 +1031,7 @@ fn h8_the_host_check_catches_what_it_is_for() {
         "http://[2001:db8::1]/",
         "http://stratum-hub.example/",
         "http://relay/",
+        "http://browsercontainer:8931/sse",
         "ftp://example.org/",
     ] {
         assert!(
@@ -1044,7 +1045,6 @@ fn h8_the_host_check_catches_what_it_is_for() {
         "http://[::1]:9/x",
         "http://LOCALHOST/",
         "http://stratum-hub:9720/perplexity/mcp",
-        "http://browsercontainer:8931/sse",
         "unix:///run/memory/memory.sock",
     ] {
         assert_eq!(outside_the_node(inside), None, "{inside} wrongly refused");

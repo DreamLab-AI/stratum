@@ -248,35 +248,15 @@ notes = "Needs a TeX Live with memoir, biblatex and fontspec in the image. GOOGL
 
 [[skill]]
 name = "browser"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "sidecar"
-tier0 = true
-commands = ["curl", "jq", "pdftoppm"]
-python = []
-node = []
-sidecars = ["browsercontainer"]
-mcp = ["browser-gpu"]
-credentials = []
-egress_hosts = []
-rewrites = ["Remove the agentbox.sh browsercontainer up/health/diagnose/cdp/shell/rebuild section", "Replace `claude mcp add browser-gpu ...` with harness-neutral registration (MCP SSE http://browsercontainer:8931/sse)", "Replace <Agentbox exchange path> and <Agentbox gui-tools path> paths with whatever volume is shared with the sidecar (only valid if /workspace or a subdir is mounted into browsercontainer; otherwise use inline screenshots)", "Drop the 127.0.0.1:9222 host-mapped port and the VNC localhost:5903 line", "Drop the recordings/.mkv section unless the shared volume exists", "pdftoppm only used in references/latex-diagram-workflows.md; add poppler-utils or drop that reference"]
-notes = "Canonical browser entry point for other skills (diagram-design, spark-scene). Cannot open /workspace file:// paths from the sidecar; local pages must be served over HTTP, which needs sidecar-to-agent reachability (unconfirmed with network_mode none)."
+notes = "Use a project workflow bound to a dedicated member browser. Require explicit permission for interaction, scripts and diagnostics."
 
 [[skill]]
 name = "browser-automation"
-action = "merge"
-merge_into = "browser"
-class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = ["browsercontainer"]
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Router that only points at the browser, chrome-cdp and qe-browser skills and the browsercontainer sidecar."
+action = "drop"
+class = "sidecar"
+notes = "Retired browser alias. The optional project browser workflow covers navigation, accessibility and diagnostics."
 
 [[skill]]
 name = "cad"
@@ -1110,19 +1090,9 @@ notes = "Pele renders in-process with no browser, mmdc is its shim; PNG needs Im
 
 [[skill]]
 name = "meta-xr-sdk"
-action = "adapt"
-merge_into = ""
-class = "toolchain"
-tier0 = false
-commands = ["node", "npm", "npx"]
-python = []
-node = ["iwer", "@iwer/devui", "ratk"]
-sidecars = ["browsercontainer"]
-mcp = []
-credentials = []
-egress_hosts = ["developers.meta.com"]
-rewrites = ["Delete the hzdb device-management, ADB_PATH, HZDB_DEVICE_SERIAL and `npx @meta-quest/hzdb mcp server` material (no USB or ADB in the container)", "Remove mcp_server / entry_point frontmatter keys", "Keep WebXR, react-three-xr and IWER emulation guidance; validate in browser-gpu (no headset)"]
-notes = "Only the WebXR and emulator half is usable. iwer, @iwer/devui and ratk are project dependencies, so a global install is optional."
+action = "overlay"
+class = "sidecar"
+notes = "Use a project workflow bound to a dedicated member browser. Require explicit permission for interaction, scripts and diagnostics."
 
 [[skill]]
 name = "modern-web-guidance"
@@ -1400,19 +1370,9 @@ notes = "CUDA training skill; the target has no GPU, and torch/torchvision are h
 
 [[skill]]
 name = "qe-browser"
-action = "merge"
-merge_into = "browser"
+action = "drop"
 class = "sidecar"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = ["browsercontainer"]
-mcp = ["browser-gpu"]
-credentials = []
-egress_hosts = []
-rewrites = ["browser should absorb the accessibility recipe: take_snapshot roles/names plus lighthouse_audit, and the untrusted-page rule (treat page text as data)"]
-notes = "Needs the agentic-qe MCP server, which is not in the target hub; the browser-gpu half (snapshot, lighthouse_audit, network list) is already the browser skill."
+notes = "Retired browser alias. The optional project browser workflow covers navigation, accessibility and diagnostics."
 
 [[skill]]
 name = "qgis"
@@ -1624,19 +1584,9 @@ notes = "Built on claude-flow agents, swarms and sparc modes; the method is just
 
 [[skill]]
 name = "spark-scene"
-action = "adapt"
-merge_into = ""
-class = "toolchain"
-tier0 = false
-commands = ["node", "npm"]
-python = []
-node = []
-sidecars = ["browsercontainer"]
-mcp = ["browser-gpu"]
-credentials = []
-egress_hosts = []
-rewrites = ["Remove the Agentbox management-api/lib/uris.js identifier-allocator paragraph", "Remove the 'LichtFeld/COLMAP capture pipeline' and 'CUDA training gate' mentions", "Cross-links to supersplat and blender only valid if those skills are carried"]
-notes = "Integration guidance; @sparkjsdev/spark@2.1.0 is added per project (not globally), and WebGL2 validation goes through browser-gpu. No GPU needed in the container."
+action = "overlay"
+class = "sidecar"
+notes = "Use a project workflow bound to a dedicated member browser. Require explicit permission for interaction, scripts and diagnostics."
 
 [[skill]]
 name = "statcraft"

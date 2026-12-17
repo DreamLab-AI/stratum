@@ -1,5 +1,5 @@
 {
-  "_comment": "The workhorse workspace's MCP registry (/etc/stratum/mcp.json): the servers that need nothing outside the workspace or its relayed sidecars. `stratum-skills project` writes every server into each harness on attach; `stratum-skills check` probes each one. Servers the node's hub runs, and the shared memory, are features in profile.toml. Sidecars are reached by name through the in-container bridge; ${VAR} comes from the per-tenant secrets file.",
+  "_comment": "The default workhorse registry contains local tools and workspace bridges. Optional services come from the profile and private member application bindings.",
   "mcpServers": {
     "stratum-memory": {
       "command": "/usr/local/bin/stratum-ws-bridge",
@@ -16,10 +16,6 @@
         "--member-store",
         "/var/lib/stratum-skills-member"
       ]
-    },
-    "browser-gpu": {
-      "type": "sse",
-      "url": "http://browsercontainer:8931/sse"
     },
     "codebase-memory": {
       "command": "codebase-memory-mcp",

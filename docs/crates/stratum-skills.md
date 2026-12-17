@@ -109,7 +109,7 @@ command = "stratum-imagemagick"
 
 For local stdio features gated by their own bare command and only command or socket requirements, with no required environment variables, `check` and `serve` verify those prerequisites without launching the command. Use the same profile for projection and discovery. Regenerate older bound profiles when changing features. The executable runs with the member’s authority.
 
-The web-summary feature also requires both the egress and gateway sockets. Gemini URL context requires the egress socket. A successful prerequisite check says nothing about remote model grants, account configuration or charges. The base catalogue reserves these workflows, Blender, private rendering and mail for reviewed project overlays. The default registry supplies no shared credentials for them.
+The web-summary feature also requires both the egress and gateway sockets. Gemini URL context requires the egress socket. A successful prerequisite check says nothing about remote model grants, account configuration or charges. The base catalogue reserves these workflows, browser automation, Spark, WebXR, Blender, private rendering and mail for reviewed project overlays. The default registry supplies no shared credentials for them.
 
 ### Individual hub services
 
@@ -407,3 +407,9 @@ stratum-skills build --strict --source "$PROJECT_SKILLS" \
 Build with the [member’s bindings and base profile](../pod-applications.md#per-member-workhorse-stores). The builder looks up the exact application skill name in the validated bindings and records its private pod server in the workflow. Several workflows can use the same installation. The binding grants no additional tools or pod access.
 
 Without a matching binding, the requirement stays visible in the index. The dependency report explains what is missing, the skill server marks the workflow unavailable and projection skips its link. A shared MCP entry of the same name cannot satisfy it. Rebuild after installing or replacing the application. Keep each resulting store private to its member and use the current source build of stratum-skills for both building and serving.
+
+### Private browser workflows
+
+The default workhorse registry omits the shared browser endpoint. A project can declare `mcp = ["app:browser-tools"]` on each workflow that requires the member’s browser. Bind it to the installation before projecting the store. Without the binding, discovery reports a missing application. A legacy raw CDP script still needs a separate port to the private tool contract.
+
+Before retiring a shared browser, close its sessions and remove its relay and any manually added harness entries. Project the new store, inspect the ownership report and test two members with different tabs and cookies. Revoke the old route at the node. Removing a registry entry alone cannot revoke an existing relay.
