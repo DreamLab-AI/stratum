@@ -40,6 +40,19 @@ stratum-hub --config /etc/stratum/hub.toml
 
 A systemd unit is in the repository at `deploy/host/stratum-hub.service`.
 
+## Review the server set
+
+Several resident services can share the same socket. Use `--list-servers` to see the configured names and connection kinds without launching any children. It prints a sorted comma-separated list, or `none` for an empty configuration. Treat the inventory as private.
+
+```sh
+stratum-hub --config /etc/stratum/hub.toml --list-servers
+stratum-hub --config /etc/stratum/hub.toml --check --expect-servers resident:web-researcher
+```
+
+The second example assumes the operator approved exactly one resident. Replace the example with the independently reviewed set. Use the same `--expect-servers` argument on the daemon command to reject drift before binding any sockets. Added, missing, repeated or changed entries fail the comparison. Order is immaterial. Without the flag the daemon accepts any valid configuration.
+
+Also verify the actual executable, arguments, account, environment file and permitted clients. The list checks names and kinds only. A command can change behind the same name. Anyone with access to the resident listener can address its other routes even if their assistant profile omits them.
+
 ## Configuration
 
 ```toml

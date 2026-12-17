@@ -14,7 +14,7 @@ A Stratum workspace is a hardened container a member attaches to. `stratum-skill
 | `closure [--names-only] <paths>` | Lists the Nix runtime closure an image must carry, one entry per line with its size and then the total; `--names-only` prints the names alone, for copying. |
 | `build --source --catalogue --out [--overlay DIR] [--strict]` | Makes the content-addressed skill store from the reviewed catalogue. A skill that cannot be carried is left out and reported; `--strict` fails at the first one. |
 | `check [--profile <file>] [--store <dir>] [--sidecars <dir>] [--mcp <file>] [--json <file>] [--markdown <file>] [--member-store <dir>]` | Decides, inside a workspace, which skills can work there (commands on `PATH`, sidecar sockets, MCP servers that answer, credential variables set). Where there is a member store its skills are checked too, and every skill says its origin. |
-| `serve [--profile <file>] [--member-store <dir>]` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio, over the reviewed store and, when one is named, the member store. |
+| `serve [--profile <file>] [--mcp <file>] [--member-store <dir>]` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio, over the reviewed store and, when one is named, the member store. |
 | `add <dir> [--name] [--store] [--member-store] [--member-max-bytes] [--member-max-skills]` | Adds one skill directory to the member store on a running node, unreviewed. Exits 3, adding nothing, when the store would grow past a limit. Described under [Skills added at run time](#skills-added-at-run-time). |
 | `remove <name> [--member-store]` | Removes a skill from the member store. It cannot touch the reviewed store. |
 | `project` | On every attach: writes the registry, the profile's features and the pinned skills into every harness. Described below. |
@@ -125,6 +125,8 @@ url = "http://stratum-hub:9720/search/mcp"
 ```
 
 Use the same resident name in the requirement, MCP key and URL. Each hub feature has one requirement and one server. Keep per-connection and private installation sockets separate.
+
+At attach, a skill needs every MCP name in the effective server set before it can be linked. Removing a profile fragment also removes managed links to skills that depended on it. The discovery server reads the registry at startup with `--mcp`, defaulting to `/etc/stratum/mcp.json` when present. An explicitly named missing registry fails startup. Restart discovery after profile or registry changes. An ordinary MCP name missing from both sources or declared more than once makes the skill unavailable. Discovery does not start arbitrary servers to prove that registered commands work. Use `check` for that probe.
 
 For each projection, dependency check or discovery refresh, the first hub requirement reads `/healthz` through `stratum-hub-9720.sock` in the sidecar directory. All routes share that result, including failures. The workspace uses curl with a one-second timeout and a 64 KiB response limit. Only running resident entries qualify. No provider query is sent. This check cannot establish provider credentials, quota or the availability of individual tools.
 

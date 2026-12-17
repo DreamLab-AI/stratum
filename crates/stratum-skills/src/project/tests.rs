@@ -2430,8 +2430,16 @@ fn a_stopped_hub_route_removes_only_its_own_servers_and_links() {
         }
     }
     fs::write(path, index.to_string()).expect("update");
-    let profile = include_str!("../../../../deploy/workhorse/profile.toml");
-    for live in [true, false, true] {
+    let base = include_str!("../../../../deploy/workhorse/profile.toml");
+    let optional = include_str!("../../../../deploy/examples/perplexity.profile.inc.toml");
+    let profile = format!("{base}\n{optional}");
+    for (profile, live, expected) in [
+        (base, true, false),
+        (profile.as_str(), true, true),
+        (profile.as_str(), false, false),
+        (profile.as_str(), true, true),
+        (base, true, false),
+    ] {
         let out = fx
             .run_with(Some(profile), &|req| match req {
                 Requirement::Hub(name)
@@ -2454,13 +2462,13 @@ fn a_stopped_hub_route_removes_only_its_own_servers_and_links() {
                 config.contains("/web-researcher/mcp"),
                 "healthy route lost in {file}"
             );
-            assert_eq!(config.contains("/perplexity/mcp"), live, "{file}");
+            assert_eq!(config.contains("/perplexity/mcp"), expected, "{file}");
             assert!(
                 !config.contains("/consultant-codex/mcp"),
                 "absent route in {file}"
             );
         }
-        assert_eq!(out.linked.iter().any(|s| s == "pinned"), live);
+        assert_eq!(out.linked.iter().any(|s| s == "pinned"), expected);
     }
 }
 
@@ -2500,6 +2508,55 @@ fn removing_the_owner_profile_with_a_live_socket_preserves_private_memory() {
         }
         for file in [".claude/CLAUDE.md", ".codex/AGENTS.md"] {
             assert_eq!(fx.read(file).contains("shared-memory"), shared, "{file}");
+        }
+    }
+}
+
+#[test]
+fn paid_hub_compatibility_routes_are_independent_and_removed_on_reattach() {
+    let fx = Fx::seeded();
+    let base = include_str!("../../../../deploy/workhorse/profile.toml");
+    let addons = [
+        (
+            "perplexity",
+            include_str!("../../../../deploy/examples/perplexity.profile.inc.toml"),
+        ),
+        (
+            "consultant-perplexity",
+            include_str!("../../../../deploy/examples/consultant-perplexity.profile.inc.toml"),
+        ),
+        (
+            "consultant-deepseek",
+            include_str!("../../../../deploy/examples/consultant-deepseek.profile.inc.toml"),
+        ),
+    ];
+    for selected in [None, Some(0), Some(1), Some(2), None] {
+        let mut profile = base.to_owned();
+        if let Some(i) = selected {
+            profile.push('\n');
+            profile.push_str(addons[i].1);
+        }
+        fx.run_with(Some(&profile), &|req| match req {
+            Requirement::Hub(_) => Ok(()),
+            _ => Err("absent".into()),
+        })
+        .unwrap();
+        for file in [
+            ".claude.json",
+            ".mcp.json",
+            ".codex/config.toml",
+            ".gemini/config/mcp_config.json",
+            ".config/opencode/opencode.json",
+        ] {
+            let config = fx.read(file);
+            assert!(config.contains("/web-researcher/mcp"), "{file}");
+            for (i, (name, _)) in addons.iter().enumerate() {
+                assert_eq!(
+                    config.contains(&format!("/{name}/mcp")),
+                    Some(i) == selected,
+                    "{name} in {file}"
+                );
+            }
         }
     }
 }

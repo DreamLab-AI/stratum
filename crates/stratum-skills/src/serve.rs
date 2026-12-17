@@ -169,11 +169,17 @@ impl Server {
         sidecars: &Path,
         apps: &Path,
         profile: Option<&Path>,
+        registry: Option<&Path>,
     ) -> Result<Self> {
         let layered = layer::read(reviewed, member)?;
         log_member_store(&layered);
+        let mut discovery = crate::profile::Discovery::load(reviewed, profile)?;
+        let path = registry.unwrap_or_else(|| Path::new("/etc/stratum/mcp.json"));
+        if registry.is_some() || path.try_exists()? {
+            discovery.declare(crate::check::read_registry(path)?.keys());
+        }
         Ok(Self {
-            discovery: crate::profile::Discovery::load(reviewed, profile)?,
+            discovery,
             reviewed: reviewed.to_path_buf(),
             member: member.map(Path::to_path_buf),
             sidecars: sidecars.to_path_buf(),
@@ -256,6 +262,8 @@ impl Server {
                 for name in &d.entry.mcp {
                     if let Some(app) = name.strip_prefix("app:") {
                         missing.push(format!("application {app} is not bound for this member"));
+                    } else if self.discovery.duplicates.contains(name) {
+                        missing.push(format!("MCP server {name} has conflicting definitions"));
                     } else if self.discovery.residents.contains(name) {
                         if let Err(reason) = hub.require(&self.sidecars, name) {
                             missing.push(reason);
@@ -271,6 +279,10 @@ impl Server {
                         if let Err(reason) = check {
                             missing.push(reason.clone());
                         }
+                    } else if !self.discovery.declared.contains(name) {
+                        missing.push(format!(
+                            "MCP server {name} is absent from the profile and registry"
+                        ));
                     }
                 }
                 for v in &d.entry.credentials {
@@ -484,8 +496,9 @@ pub(crate) fn serve(
     sidecars: &Path,
     apps: &Path,
     profile: Option<&Path>,
+    registry: Option<&Path>,
 ) -> Result<()> {
-    let mut server = Server::open(store, member, sidecars, apps, profile)?;
+    let mut server = Server::open(store, member, sidecars, apps, profile, registry)?;
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
     for line in stdin.lock().lines() {

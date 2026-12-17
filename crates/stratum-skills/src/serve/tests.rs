@@ -38,7 +38,15 @@ impl Node {
     }
 
     fn server(&self, member: Option<&Path>) -> Server {
-        Server::open(&self.reviewed, member, &self.sidecars, &self.sidecars, None).expect("open")
+        Server::open(
+            &self.reviewed,
+            member,
+            &self.sidecars,
+            &self.sidecars,
+            None,
+            None,
+        )
+        .expect("open")
     }
 }
 
@@ -282,7 +290,11 @@ fn discovery_and_check_honour_a_bound_profiles_resident_requirements() {
     fs::write(index, data.to_string()).expect("skill needs resident");
     fs::write(
         n.reviewed.join("profile.toml"),
-        include_str!("../../../../deploy/workhorse/profile.toml"),
+        concat!(
+            include_str!("../../../../deploy/workhorse/profile.toml"),
+            "\n",
+            include_str!("../../../../deploy/examples/perplexity.profile.inc.toml")
+        ),
     )
     .expect("profile");
     let registry = n.reviewed.join("mcp.json");
@@ -437,4 +449,54 @@ fn purpose_outranks_incidental_mentions_in_a_short_guide() {
     assert_eq!(hits["results"][1]["name"], "minutes");
     let body = s.search("handoff", 8, Listing::AvailableOnly);
     assert_eq!(body["results"][0]["name"], "notes");
+}
+
+#[test]
+fn missing_mcp_route_is_not_assumed_live_and_registry_needs_no_probe() {
+    let n = node();
+    let registry = n.reviewed.join("test-mcp.json");
+    let profile = n.reviewed.join("profile.toml");
+    let index = n.reviewed.join("index.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    data["skills"][0]["mcp"] = json!(["consultant-deepseek"]);
+    fs::write(index, data.to_string()).unwrap();
+    let base = include_str!("../../../../deploy/workhorse/profile.toml");
+    fs::write(&profile, base).unwrap();
+    let open = || {
+        Server::open(
+            &n.reviewed,
+            None,
+            &n.sidecars,
+            &n.sidecars,
+            None,
+            Some(&registry),
+        )
+    };
+    assert!(open().is_err());
+    fs::write(&registry, r#"{"mcpServers":{}}"#).unwrap();
+    assert!(open().unwrap().load("alpha", None).is_err());
+    fs::write(
+        &registry,
+        r#"{"mcpServers":{"consultant-deepseek":{"command":"unused-test-command"}}}"#,
+    )
+    .unwrap();
+    assert!(open().unwrap().load("alpha", None).is_ok());
+    let fragment = include_str!("../../../../deploy/examples/consultant-deepseek.profile.inc.toml");
+    fs::write(profile, format!("{base}\n{fragment}")).unwrap();
+    assert!(open().unwrap().load("alpha", None).is_err());
+    let report = crate::check::check(
+        &crate::check::Stores {
+            reviewed: &n.reviewed,
+            member: None,
+        },
+        &n.sidecars,
+        &n.sidecars,
+        &registry,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        report.mcp["consultant-deepseek"].detail,
+        "conflicting MCP server definitions"
+    );
 }

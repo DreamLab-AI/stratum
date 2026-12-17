@@ -1,0 +1,8 @@
+# Optional compatibility route. Append to a private profile only after
+# reviewing access for every workspace sharing the resident hub socket.
+[[feature]]
+name = "hub-perplexity"
+requires = ["hub:perplexity"]
+[feature.mcp.perplexity]
+type = "http"
+url = "http://stratum-hub:9720/perplexity/mcp"

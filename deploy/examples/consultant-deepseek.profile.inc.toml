@@ -1,0 +1,8 @@
+# Optional compatibility route. Append to a private profile only after
+# reviewing access for every workspace sharing the resident hub socket.
+[[feature]]
+name = "hub-consultant-deepseek"
+requires = ["hub:consultant-deepseek"]
+[feature.mcp.consultant-deepseek]
+type = "http"
+url = "http://stratum-hub:9720/consultant-deepseek/mcp"

@@ -108,25 +108,6 @@ fn readiness(status: Result<(), String>, success: &str) -> Probe {
     }
 }
 
-fn hub_probe(
-    hub: &crate::hub::Snapshot,
-    sidecar_dir: &Path,
-    m: &str,
-    registry: &BTreeMap<String, Server>,
-) -> Probe {
-    match hub.require(sidecar_dir, m) {
-        Ok(()) if registry.contains_key(m) => Probe {
-            ok: false,
-            detail: "hub route clashes with registry".into(),
-        },
-        Ok(()) => Probe {
-            ok: true,
-            detail: "hub resident running".into(),
-        },
-        Err(detail) => Probe { ok: false, detail },
-    }
-}
-
 /// Runs every probe the skills of both stores need, and judges each skill.
 ///
 /// # Errors
@@ -140,11 +121,12 @@ pub(crate) fn check(
     mcp_registry: &Path,
     profile: Option<&Path>,
 ) -> Result<Report> {
-    let discovery = crate::profile::Discovery::load(stores.reviewed, profile)?;
+    let mut discovery = crate::profile::Discovery::load(stores.reviewed, profile)?;
     let hub = crate::hub::Snapshot::default();
     let member = stores.member;
     let layered = layer::read(stores.reviewed, member)?;
     let registry = read_registry(mcp_registry)?;
+    discovery.declare(registry.keys());
     let mut report = Report {
         commands: BTreeMap::new(),
         sidecars: BTreeMap::new(),
@@ -179,8 +161,13 @@ pub(crate) fn check(
                         ok: false,
                         detail: format!("application {app} is not bound for this member"),
                     }
+                } else if discovery.duplicates.contains(m) {
+                    Probe {
+                        ok: false,
+                        detail: "conflicting MCP server definitions".into(),
+                    }
                 } else if discovery.residents.contains(m) {
-                    hub_probe(&hub, sidecar_dir, m, &registry)
+                    readiness(hub.require(sidecar_dir, m), "hub resident running")
                 } else if let Some(status) = discovery.workspace(m, sidecar_dir) {
                     readiness(status, "workspace prerequisites present")
                 } else if let Some(id) = crate::profile::pod_server(m) {

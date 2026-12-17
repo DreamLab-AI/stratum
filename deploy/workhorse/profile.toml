@@ -10,14 +10,9 @@ schema = "stratum-profile/1"
 
 # MCP servers the node's own hub runs (stratum-hub, /etc/stratum/hub.toml,
 # kind = "resident"). The hub's socket is stratum-hub-9720.sock in the sidecar
-# directory; the workspace's extra hosts must name `stratum-hub`.
-
-[[feature]]
-name = "hub-perplexity"
-requires = ["hub:perplexity"]
-[feature.mcp.perplexity]
-type = "http"
-url = "http://stratum-hub:9720/perplexity/mcp"
+# directory. The workspace needs a host entry for `stratum-hub`.
+# Legacy DeepSeek and Perplexity routes require an explicit profile fragment
+# from deploy/examples. Review the actual shared hub separately.
 
 [[feature]]
 name = "hub-web-researcher"
@@ -53,20 +48,6 @@ requires = ["hub:consultant-antigravity"]
 [feature.mcp.consultant-antigravity]
 type = "http"
 url = "http://stratum-hub:9720/consultant-antigravity/mcp"
-
-[[feature]]
-name = "hub-consultant-deepseek"
-requires = ["hub:consultant-deepseek"]
-[feature.mcp.consultant-deepseek]
-type = "http"
-url = "http://stratum-hub:9720/consultant-deepseek/mcp"
-
-[[feature]]
-name = "hub-consultant-perplexity"
-requires = ["hub:consultant-perplexity"]
-[feature.mcp.consultant-perplexity]
-type = "http"
-url = "http://stratum-hub:9720/consultant-perplexity/mcp"
 
 # Private memory uses the registry bridge to /run/memory/memory.sock.
 # The governed corpus requires a separate, single-owner deployment.

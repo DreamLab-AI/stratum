@@ -222,6 +222,9 @@ enum Cmd {
     },
     /// Serve `skills_search` / `skills_load` / `skills_list` over stdio MCP.
     Serve {
+        /// Registry of configured MCP servers. Defaults to /etc/stratum/mcp.json when present.
+        #[arg(long)]
+        mcp: Option<PathBuf>,
         /// Profile with resident routes and workspace command requirements. Defaults to the bound store or /etc/stratum/profile.toml.
         #[arg(long)]
         profile: Option<PathBuf>,
@@ -404,6 +407,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             markdown,
         ),
         Cmd::Serve {
+            mcp,
             profile,
             store,
             sockets,
@@ -414,6 +418,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             &sockets.sidecars,
             sockets.apps(&store),
             profile.as_deref(),
+            mcp.as_deref(),
         ),
         Cmd::Add(args) => run_add(args),
         Cmd::Remove {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use stratum_hub::{Config, Hub};
+use stratum_hub::{Config, Hub, ServerKind};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -20,6 +20,12 @@ struct Args {
     /// Validate the configuration, print the sockets it would create, and exit.
     #[arg(long)]
     check: bool,
+    /// Print the configured route kinds and names and exit without starting services.
+    #[arg(long, conflicts_with = "check")]
+    list_servers: bool,
+    /// Require exactly this comma-separated set of kind:name entries, or "none".
+    #[arg(long, value_name = "SET")]
+    expect_servers: Option<String>,
 }
 
 #[tokio::main]
@@ -29,6 +35,39 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     let config = Config::load(&args.config).context("configuration")?;
+    if args.list_servers || args.expect_servers.is_some() {
+        let mut routes = Vec::new();
+        for server in config.servers() {
+            let kind = match server.kind() {
+                ServerKind::Resident => "resident",
+                ServerKind::PerConnection { .. } => "per_connection",
+                _ => anyhow::bail!("unsupported route kind"),
+            };
+            routes.push(format!("{kind}:{}", server.name()));
+        }
+        routes.sort_unstable();
+        if let Some(expected) = args.expect_servers.as_deref() {
+            let mut approved: Vec<_> = if expected == "none" {
+                Vec::new()
+            } else {
+                expected.split(',').collect()
+            };
+            approved.sort_unstable();
+            anyhow::ensure!(
+                routes == approved,
+                "configured hub routes differ from the approved set. Review with --list-servers"
+            );
+        }
+        if args.list_servers {
+            let inventory = if routes.is_empty() {
+                "none".to_owned()
+            } else {
+                routes.join(",")
+            };
+            writeln!(std::io::stdout().lock(), "{inventory}")?;
+            return Ok(());
+        }
+    }
     if args.check {
         let mut out = std::io::stdout().lock();
         for path in config.socket_paths() {

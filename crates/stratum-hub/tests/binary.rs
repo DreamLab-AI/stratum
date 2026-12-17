@@ -37,6 +37,7 @@ async fn launch(extra: &str, state_directory: Option<&Path>) -> Daemon {
         .stderr(Stdio::piped())
         .stdout(Stdio::null());
     if let Some(state) = state_directory {
+        command.args(["--expect-servers", "resident:fake"]);
         command.env("STATE_DIRECTORY", state);
     }
     let child = command.spawn().expect("the binary starts");
@@ -124,4 +125,76 @@ async fn home_is_the_root_without_a_state_directory_or_working_dir() {
     let answer = rpc(&daemon.socket(), "fake", &call(1, "home")).await;
     assert_eq!(text(&answer), "/");
     drop(daemon.stop());
+}
+
+#[test]
+fn reviewed_routes_are_checked_before_binding_in_both_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sockets = dir.path().join("sockets");
+    let file = dir.path().join("hub.toml");
+    let mut settings = config(&sockets, "");
+    settings.push_str("\n[[server]]\nname='second'\nkind='per_connection'\ncommand='/bin/true'\nargs=['PRIVATE-ARG']\n");
+    std::fs::write(&file, settings).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_stratum-hub"))
+            .arg("--config")
+            .arg(&file)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let list = invoke(&["--list-servers"]);
+    assert!(list.status.success(), "{:?}", list.stderr);
+    assert_eq!(list.stdout, b"per_connection:second,resident:fake\n");
+    assert_eq!(list.stderr, b"");
+    let check = invoke(&[
+        "--check",
+        "--expect-servers",
+        "resident:fake,per_connection:second",
+    ]);
+    assert!(check.status.success());
+    let paths = String::from_utf8(check.stdout).unwrap();
+    assert!(paths.contains("stratum-hub-9720.sock") && paths.contains("second.sock"));
+    for bad in [
+        "none",
+        "resident:fake",
+        "resident:fake,resident:second",
+        "resident:fake,per_connection:second,resident:fake",
+        "per_connection:second,resident:fake,resident:extra",
+    ] {
+        let result = invoke(&["--check", "--expect-servers", bad]);
+        assert!(!result.status.success() && result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains("approved set") && !error.contains("PRIVATE-ARG"));
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stratum-hub"))
+        .arg("--config")
+        .arg(&file)
+        .args(["--expect-servers", "resident:fake"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("hub unexpectedly started");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let failed = child.wait_with_output().unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8(failed.stderr)
+        .unwrap()
+        .contains("approved set"));
+    assert!(!sockets.exists());
+    std::fs::write(
+        &file,
+        format!("socket_dir = {:?}\n", sockets.display().to_string()),
+    )
+    .unwrap();
+    let empty = invoke(&["--list-servers", "--expect-servers", "none"]);
+    assert!(empty.status.success(), "{:?}", empty.stderr);
+    assert_eq!(empty.stdout, b"none\n");
 }

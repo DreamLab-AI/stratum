@@ -238,9 +238,7 @@ impl Outcome {
 /// What the plan wants everywhere, before any file is touched.
 struct Plan {
     report: Report,
-    servers: usize,
-    live_pods: BTreeSet<String>,
-    missing_hub: BTreeSet<String>,
+    servers: BTreeSet<String>,
     desired: BTreeMap<Target, Desired>,
 }
 
@@ -438,14 +436,13 @@ fn plan(
             }
         }
     }
-    finish_plan(report, &servers, desired, profile)
+    finish_plan(report, &servers, desired)
 }
 
 fn finish_plan(
     report: Report,
     servers: &BTreeMap<String, (String, Server)>,
     mut desired: BTreeMap<Target, Desired>,
-    profile: Option<&Profile>,
 ) -> Plan {
     for (target, d) in &mut desired {
         if target.has_servers() {
@@ -454,18 +451,7 @@ fn finish_plan(
     }
     Plan {
         report,
-        missing_hub: profile
-            .map(crate::hub::routes)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|name| !servers.contains_key(name))
-            .collect(),
-        live_pods: servers
-            .keys()
-            .filter(|name| crate::profile::pod_server(name).is_some())
-            .cloned()
-            .collect(),
-        servers: servers.len(),
+        servers: servers.keys().cloned().collect(),
         desired,
     }
 }
@@ -521,7 +507,7 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         last: on_disk,
     };
     let mut out = Outcome {
-        servers: plan.servers,
+        servers: plan.servers.len(),
         linked: Vec::new(),
         retired: Vec::new(),
         unavailable_tier0: Vec::new(),
@@ -769,11 +755,10 @@ fn link_skills(
     };
     let usable = |skill: &IndexEntry| {
         (inputs.usable)(skill)
-            && skill.mcp.iter().all(|m| {
-                !m.starts_with("app:")
-                    && !plan.missing_hub.contains(m)
-                    && (crate::profile::pod_server(m).is_none() || plan.live_pods.contains(m))
-            })
+            && skill
+                .mcp
+                .iter()
+                .all(|m| !m.starts_with("app:") && plan.servers.contains(m))
     };
     let catalogued: Vec<&str> = of(Origin::Reviewed).map(|s| s.name.as_str()).collect();
     for s in of(Origin::Reviewed).filter(|s| s.tier0) {

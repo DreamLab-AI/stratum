@@ -17,7 +17,9 @@ A hub is a port of the loopback MCP hub in the owner's agentbox: the same child 
 
 | Command | Flags | What it does |
 |---|---|---|
-| `stratum-hub` | `--config <path>` (default `/etc/stratum/hub.toml`); `--check` | Loads and validates the config. With `--check` it prints the sockets it would create and exits. Otherwise it binds them and serves until SIGTERM or SIGINT, then stops every child and removes the sockets. |
+| `stratum-hub` | `--config <path>` (default `/etc/stratum/hub.toml`), `--check`, `--list-servers`, `--expect-servers SET` | Loads and validates the config. With `--check` it prints the sockets it would create and exits. With `--list-servers` it prints the configured server set and exits. Otherwise it binds the sockets and serves until SIGTERM or SIGINT, then stops every child and removes the sockets. |
+
+The optional `--expect-servers` check runs before either inspection mode or normal startup. Use a comma-separated list such as `resident:search,per_connection:editor` or `none`. See [reviewing the server set](../../crates/stratum-hub/README.md#review-the-server-set) for its scope and limits.
 
 The library exposes `Config` (`load`, `parse`, `socket_dir`, `servers`, `socket_paths`, `resident_socket`), `ConfigError`, `Limits`, `Server`, `ServerKind`, `Hub::start`, `HubHandle` (`socket_paths`, `resident_socket`, `shutdown`) and `StartError`.
 
