@@ -221,7 +221,7 @@ A project can also split work between a member and an operator. For example, a m
 - Frontend teams can scan for native browser alternatives and check FAQ markup against page text offline. Members supply the optional commands through their project catalogue.
 - Authors can review draft prose and metadata, render explanatory animations and typeset books with a member-provided toolchain. These tasks can run offline.
 - Editors can cut footage and time captions from local recordings. They can request synthetic narration separately through an approved speech application.
-- Publishing teams can review local search reports and page metadata. An optional read-only client can collect Search Console data through the workspace proxy.
+- Publishing teams can review local search reports and page metadata. An optional credential broker collects read-only Search Console snapshots on the operator host. The workspace needs no Google key or Google egress for this workflow.
 - Members with an approved Reddit application can read public threads through an optional workspace tool. The glossary works offline.
 - Reviewers can check contract quotations offline. A member can separately authorise public authority lookups or provide a private identity to sign an approved PDF revision.
 

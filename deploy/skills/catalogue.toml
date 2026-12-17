@@ -916,7 +916,7 @@ notes = "Audit selected Claude and Codex logs with the project command. Process 
 name = "toprank"
 action = "overlay"
 class = "toolchain"
-notes = "Use project SEO guides, local reports and optional member Search Console access."
+notes = "Use project SEO guides, local reports and optional broker-collected Search Console snapshots."
 
 [[skill]]
 name = "tree-search-coder"
