@@ -55,7 +55,7 @@ The pod screen lists the current folder, folders first. The trail at the top lea
 - **Preview** shows a file in the page only if it is plain text, JSON, or a PNG, JPEG, GIF or WebP image. Anything else, including web pages and SVG, is never shown: download it.
 - **Download** saves the file through the browser. The page never opens it.
 - **Delete** asks first, and cannot be undone. Folders and access-rules files (`.acl`) cannot be deleted from the page.
-- **Upload** takes one file of up to 50 MiB. The page reads the file on your device to compute its checksum, which your signature covers, then sends it. Names may use letters, digits, hyphen, full stop, underscore and tilde; the page proposes a name that fits and lets you change it. If a file of that name exists, nothing is written until you choose **Replace it**.
+- **Upload** takes one file of up to 50 MiB, or less where the node's `limits.max_pod_body_bytes` is lower (16 MiB by default); the node then refuses it as too large. The page reads the file on your device to compute its checksum, which your signature covers, then sends it. Names may use letters, digits, hyphen, full stop, underscore and tilde; the page proposes a name that fits and lets you change it. If a file of that name exists, nothing is written until you choose **Replace it**.
 - **New folder** opens a folder that does not exist yet. It comes into being when you upload the first file into it; an empty folder cannot be made.
 
 The list shows names only. The pod server's listing carries no sizes or dates.
