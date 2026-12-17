@@ -90,6 +90,8 @@ COPY --from=bridge /out/bin/ /usr/local/bin/
 COPY bin/ /usr/local/bin/
 COPY etc/tmux.conf /etc/stratum/tmux.conf
 COPY etc/sessions.toml /etc/stratum/sessions.toml
+# Provenance: source path, version and sha256 of every bundled binary.
+COPY etc/harness-manifest.tsv /etc/stratum/harness-manifest.tsv
 COPY etc/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach
 RUN chmod 0644 /etc/stratum/tmux.conf /etc/stratum/sessions.toml \
  && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge \

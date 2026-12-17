@@ -107,7 +107,7 @@ A work command on a pods-only node gets the node's existing refusal; the client 
 
 ### The slim harness image (`Dockerfile.workspace.harnesses`)
 
-This image carries the four coding harnesses, the two monitoring TUIs, `stratum-ws-bridge` and `stratum-sessions`. (The workhorse image, below, is built differently.) It is built from a staged context, not from the repository root. The harness binaries come from the build host's `PATH`: they are not fetched by version and checksum (that is planned for a later release), so the build host is part of what you trust.
+This image carries the four coding harnesses, the two monitoring TUIs, `stratum-ws-bridge` and `stratum-sessions`. (The workhorse image, below, is built differently.) It is built from a staged context, not from the repository root. The harness binaries come from the build host (an explicit path per tool, else its `PATH`): they are not fetched by version and checksum, so the build host is part of what you trust. The bundle records what it took (below), and you can pin each binary's sha256.
 
 1. On a host that has the harnesses (a Nix host such as an Agentbox host), stage the context:
 
@@ -123,6 +123,17 @@ This image carries the four coding harnesses, the two monitoring TUIs, `stratum-
    ```
 
    The first stage needs the network (crates.io); the final stage and its check do not.
+
+Pinning and provenance. For each of `claude`, `codex`, `agy`, `opencode` and `systemscape`, `<TOOL>_BIN` (for example `CODEX_BIN=/opt/codex/codex`) names the file to bundle instead of the `PATH` lookup, and `<TOOL>_SHA256` is the sha256 the bundled file must have (after a Nix `.<tool>-wrapped` is unwrapped). A path that is not executable, a hash that does not match, or a pin on a tool that cannot be found stops the bundle. Every bundled binary, including a prebuilt `stratum-ws-bridge` or `stratum-sessions`, gets a line in `etc/harness-manifest.tsv` (name, source path, the first line of `--version`, sha256), which the image carries at `/etc/stratum/harness-manifest.tsv`. Read it in a running workspace to see which build is in the image. The bundle also stops, naming the binary, if a Nix store path in its ELF headers does not exist on the build host, or if a staged Nix glibc names no directory with `libgcc_s.so.1`. Without Nix on the build host, use harness builds that need no Nix store (static or system-glibc builds), so that nothing has to be resolved:
+
+```sh
+CODEX_BIN=/opt/codex/codex CODEX_SHA256=<sha256 you verified> \
+OPENCODE_BIN=/opt/opencode/opencode \
+  deploy/workspace-bundle.sh /tmp/ws-ctx -
+cat /tmp/ws-ctx/etc/harness-manifest.tsv
+```
+
+Not fetched by version and checksum, on purpose. `openai/codex` and `anomalyco/opencode` publish GitHub releases with a per-asset sha256, but those digests come from the same place as the files, and the Linux assets were not built into this image or loaded in it; `claude` and `agy` were not checked for a public checksummed release. Until that is done on a host, pin with `<TOOL>_SHA256` against a checksum you verified yourself. `agentbox-sessions` is no longer bundled: the image's tabs are applied by `stratum-sessions`.
 
 What the staging copies. With `nix-store` on the build host, the full runtime closure of each harness's package, less the harness packages themselves (they are already in `bin/`). Without it, the Nix libraries each binary's interpreter and `RUNPATH` name, and every store path the staged glibc's `libc.so.6` and loader name. glibc loads `libgcc_s` at run time for unwinding and thread cancellation, looks only in the "system search path" stored in its loader, and no `RUNPATH` names it; at alpha.20 a binary without it failed only when it first needed it.
 
@@ -324,6 +335,8 @@ After the identity and any requested host checks pass, a short splash shows STRA
 `stratum tui` is new: a read-only terminal screen with eight views (status, members, invitations, backups, federation, workspace, audit, upgrade). It signs reads only, writes no file by default, and refuses `--json`, `TERM=dumb` and a terminal that is not a TTY, naming the plain commands instead. With `--ssh` and **`--exchange <DIR>`** it makes the same host-side check as `stratum connect` (`stratum-deploy check-node`) before the screen opens and on each reconnect, and a refusal shows `REFUSED` and sends nothing signed. With `--ssh` and **without `--exchange`** (a node not deployed by the host flow) no host check is made: the node's DID is pinned and re-read before every signed request, the screen says `host check: not made (no --exchange)`, and a check that was asked for and failed is never turned into this mode. `--exchange` without `--ssh` is refused. The [host trial](../docs/evidence/step-5/alpha28-host-run.md) used SSH without `--exchange` in a pseudo-terminal. The extra host check still awaits a live trial. A client built with `--no-default-features` has no `tui` command.
 
 ### Other changes
+
+- **Harness bundle provenance (issue #47).** `deploy/workspace-bundle.sh` takes `<TOOL>_BIN` and `<TOOL>_SHA256` for each of `claude`, `codex`, `agy`, `opencode` and `systemscape`, writes `etc/harness-manifest.tsv` (source, version, sha256 of every bundled binary; in the image at `/etc/stratum/harness-manifest.tsv`), and stops when a Nix store path a binary names is missing on the build host or a staged Nix glibc has no `libgcc_s.so.1`. It used to warn on the second. Behaviour change: a build host that relied on the warning now has to fix the bundle. Only a rebuilt harness image carries the manifest; see [the slim harness image](#the-slim-harness-image-dockerfileworkspaceharnesses). Not built on a host yet.
 
 - **`stratum audit tail` (PR #146).** A new administrator-signed, read-only route, `GET /api/v1/audit/records?after=<seq>&limit=<n>`, and the client command. The signature now covers the query string. Nothing to do.
 - **Egress, gateway and attach (PR #147).** A job refused for a host or LAN address is told a generic `address_class`; the specific reason stays in the operator's usage and audit record (issue #58). The gateway tightens an existing state directory to mode 0700 and warns once if it cannot (#72). `stratum attach` against a session ceiling far ahead of the clock shows the server's message at once instead of retrying for 180 seconds (#105). If a job's code matched on the old refusal reason, it now sees `address_class`.
