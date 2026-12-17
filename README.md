@@ -120,7 +120,18 @@ The [quick start](docs/quick-start.md) walks through this example. Other apps ca
 
 ### AI coding workspaces
 
-Run `stratum attach` to open your own tmux session. A single [TOML profile](docs/workspace-defaults.md) supplies tools and instructions to Claude Code, Codex, agy and OpenCode. The operator can [mount named projects](docs/project-mounts.md) into the workspace.
+**From a laptop**, use the HTTPS gate and your registered member key (mode `0600`). Replace the example origin with the one your operator gave you. The client signs requests locally.
+
+```sh
+export STRATUM_ORIGIN=https://stratum.example
+export STRATUM_KEY_FILE="$HOME/.config/stratum/member.nsec"
+stratum app capabilities
+stratum attach project
+```
+
+`app capabilities` lists your installed services. `attach project` opens or resumes a private tmux session called `project`. Omit the name for `main`. Press `Ctrl-b d` to detach, then repeat the attach command to return. The session name does not select a repository or grant access to another node.
+
+A single [TOML profile](docs/workspace-defaults.md) supplies tools and instructions to Claude Code, Codex, agy and OpenCode. The operator can [mount named projects](docs/project-mounts.md) into the workspace.
 
 <p align="center"><img src="assets/tour/workspace.svg" width="800" alt="Four coding tools share one profile. Unix sockets connect the workspace to the egress proxy, sidecars, MCP hub, personal memory and model gateway."></p>
 
