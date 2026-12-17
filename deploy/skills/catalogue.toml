@@ -1235,6 +1235,6 @@ notes = "Use the project workflow and member-provisioned offline tools."
 
 [[skill]]
 name = "unsloth"
-action = "drop"
-class = "sidecar"
-notes = "The source client assumes a shared runner token and a host file exchange. A member-scoped job interface and private model storage are still required."
+action = "overlay"
+class = "toolchain"
+notes = "Use the project adapter image through reviewed private jobs. The member verifies returned weights without a shared token or host exchange directory."

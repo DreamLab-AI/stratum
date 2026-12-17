@@ -171,6 +171,7 @@ A project can also split work between a member and an operator. For example, a m
 <summary>Machine learning and research</summary>
 
 - With the optional `stratum-lab` command, members can prepare PyTorch runs and CUDA kernel tests. The member edition checks the job digest and each returned file against the operator’s receipt.
+- A project can add an Unsloth image for private LoRA and QLoRA training. Members can check a returned GGUF file against its receipt and record the model with Selvedge.
 - Model operators can check checkpoint identity, replay routing decisions offline and estimate compute costs from a member’s rate card.
 - Developers can ask a local model to select a category or score evidence. Sending public inputs to an external model needs a separate grant.
 - Researchers can keep variables across Python experiments in a private kernel, verify results in a fresh notebook, cross-check statistics, typeset the results and detect changes to the data behind a published claim. Authors can also check citations and the contents of a submission package.
