@@ -825,6 +825,7 @@ fn sidecar_mcp_round_trip_through_the_gate_and_lease_proxy() {
     let probe = Probe {
         steps: vec![],
         peer_steps: vec![],
+        pair: None,
         tool: "echo".into(),
         arguments: serde_json::json!({"message":"private-echo-test"}),
         expected: serde_json::json!({"message":"private-echo-test"}),
@@ -839,6 +840,8 @@ struct Probe {
     steps: Vec<ProbeStep>,
     #[serde(default)]
     peer_steps: Vec<ProbeStep>,
+    #[serde(skip)]
+    pair: Option<[ProbeStep; 3]>,
     tool: String,
     arguments: Value,
     expected: Value,
@@ -866,10 +869,16 @@ fn external_sidecar_contract() {
     .expect("sidecar directory");
     let manifest = std::fs::read(directory.join("manifest.json")).expect("manifest.json");
     let probe = std::fs::read(directory.join("probe.json")).expect("probe.json");
+    let mut probe: Probe = serde_json::from_slice(&probe).expect("probe JSON");
+    if let Ok(pair) = std::env::var("STRATUM_TEST_PEER_PAIR") {
+        assert!(!probe.peer_steps.is_empty());
+        assert!(std::env::var_os("STRATUM_TEST_PROVIDER_FIXTURE").is_some());
+        probe.pair = Some(serde_json::from_str(&pair).expect("setup and two trusted peer steps"));
+    }
     exercise_sidecar(
         &directory.join("worker"),
         serde_json::from_slice(&manifest).expect("manifest JSON"),
-        &serde_json::from_slice(&probe).expect("probe JSON"),
+        &probe,
     );
 }
 
@@ -977,23 +986,9 @@ fn exercise_peer(
     socket: &std::os::unix::net::UnixListener,
     probe: &Probe,
 ) {
-    stack
-        .node
-        .put(other, &format!("{folder}test.txt"), b"peer")
-        .ok();
-    let second = stack.install(other, application, &[]);
-    let peer_id = second["installation"]
-        .as_str()
-        .expect("second installation");
+    let installation = install_peer(stack, other, application, folder);
+    let peer_id = installation.as_str();
     assert_ne!(peer_id, id, "separate member installations");
-    eventually("second member ready", JOB, || {
-        let reply = stack
-            .as_member(other, &["--json", "app", "capabilities"])
-            .ok()
-            .json();
-        std::thread::sleep(Duration::from_millis(250));
-        (reply["services"][0]["state"] == "ready").then_some(())
-    });
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
         let pk = &other.pk;
@@ -1015,10 +1010,41 @@ fn exercise_peer(
             Some(&receive),
         );
     });
+    if let Some(pair) = &probe.pair {
+        let third = stack.member("extension-reader", b"reader");
+        let third_id = install_peer(stack, &third, application, folder);
+        assert_ne!(third_id, peer_id, "independent reader installations");
+        assert_ne!(third_id, id, "withdrawn installation reused");
+        assert_ne!(third.pk, other.pk, "distinct reader keys");
+        let readers = [(other, peer_id), (&third, third_id.as_str())];
+        exercise_pair(socket, application, stack.node.gate(), probe, pair, readers);
+        stack
+            .as_member(&third, &["app", "withdraw", &third_id, "--yes"])
+            .ok();
+    }
     stack
         .as_member(other, &["app", "withdraw", peer_id, "--yes"])
         .ok();
     println!("verified {} signed peer steps", probe.peer_steps.len());
+}
+
+fn install_peer(stack: &WorkStack, other: &Tenant, application: &str, folder: &str) -> String {
+    stack
+        .node
+        .put(other, &format!("{folder}test.txt"), b"peer")
+        .ok();
+    let second = stack.install(other, application, &[]);
+    let peer_id = second["installation"].as_str().expect("peer installation");
+
+    eventually("peer ready", JOB, || {
+        let reply = stack
+            .as_member(other, &["--json", "app", "capabilities"])
+            .ok()
+            .json();
+        std::thread::sleep(Duration::from_millis(250));
+        (reply["services"][0]["state"] == "ready").then_some(())
+    });
+    peer_id.to_owned()
 }
 
 fn member_request(
@@ -1118,7 +1144,7 @@ fn assert_sidecar_audit(stack: &WorkStack, probe: &Probe) {
             .iter()
             .filter(|(action, _)| action == "sidecar.called")
             .count(),
-        2 + probe.steps.len() + probe.peer_steps.len(),
+        2 + probe.steps.len() + probe.peer_steps.len() + usize::from(probe.pair.is_some()) * 3,
         "each invocation must be audited exactly once"
     );
     assert!(
@@ -1131,6 +1157,84 @@ fn assert_sidecar_audit(stack: &WorkStack, probe: &Probe) {
 enum ProbeCalls<'a> {
     Owner(&'a Probe),
     Peer(&'a Probe),
+}
+
+fn receive_dispatch(
+    listener: &std::os::unix::net::UnixListener,
+    application: &str,
+    seen: &mut std::collections::BTreeSet<String>,
+) -> (std::os::unix::net::UnixStream, Value) {
+    let peer = eventually(
+        "broker dispatch",
+        std::time::Duration::from_secs(20),
+        || listener.accept().ok().map(|(socket, _)| socket),
+    );
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("timeout");
+    let call: Value = serde_json::from_reader(&peer).expect("broker frame");
+    assert_eq!(call["application"], application, "approved release");
+    let dispatch = call["dispatch"].as_str().expect("dispatch id");
+    assert_eq!(dispatch.len(), 32, "dispatch id length");
+    assert!(seen.insert(dispatch.to_owned()), "fresh dispatch");
+    assert_eq!(call["lease"].as_str().map(str::len), Some(32), "lease id");
+    assert!(call["generation"].is_u64(), "member generation");
+
+    (peer, call)
+}
+
+fn exercise_pair(
+    listener: &std::os::unix::net::UnixListener,
+    application: &str,
+    gate: std::net::SocketAddr,
+    probe: &Probe,
+    steps: &[ProbeStep; 3],
+    readers: [(&Tenant, &str); 2],
+) {
+    let mut seen = std::collections::BTreeSet::new();
+    let invoke = |member: &Tenant, id: &str, step: &ProbeStep| {
+        exercise_steps(
+            std::slice::from_ref(step),
+            id,
+            |args, input| member_request(&member.key, gate, args, input),
+            None,
+        );
+    };
+    // Bind the third member before both clients use the same policy revision.
+    let (third, third_id) = readers[1];
+    std::thread::scope(|scope| {
+        scope.spawn(|| invoke(third, third_id, &steps[0]));
+        let (mut peer, call) = receive_dispatch(listener, application, &mut seen);
+        assert_eq!(call["owner"], third.pk, "setup identity");
+        assert_eq!(call["installation"], third_id, "setup installation");
+        assert_eq!(call["tool"], steps[0].tool, "setup tool");
+        assert_eq!(call["request"], steps[0].arguments, "setup arguments");
+        serde_json::to_writer(&mut peer, &provider_answer(&call, probe)).expect("setup response");
+    });
+    std::thread::scope(|scope| {
+        let mut pending: Vec<_> = readers.into_iter().zip(&steps[1..]).collect();
+        for &((member, id), step) in &pending {
+            scope.spawn(move || invoke(member, id, step));
+        }
+        // Hold both dispatches before replying to prove overlap even on a fast provider.
+        let requests = [0, 1].map(|_| {
+            let (peer, call) = receive_dispatch(listener, application, &mut seen);
+            let index = pending
+                .iter()
+                .position(|((member, _), _)| call["owner"] == member.pk)
+                .expect("unexpected or duplicate owner");
+            let ((_, id), step) = pending.remove(index);
+            assert_eq!(call["installation"], id, "reader installation");
+            assert_eq!(call["tool"], step.tool, "reader tool");
+            assert_eq!(call["request"], step.arguments, "reader arguments");
+            (peer, call)
+        });
+        for (mut peer, call) in requests {
+            scope.spawn(move || {
+                serde_json::to_writer(&mut peer, &provider_answer(&call, probe))
+                    .expect("pair response");
+            });
+        }
+    });
 }
 
 fn check_provider(
@@ -1152,24 +1256,11 @@ fn check_provider(
             .map(|step| (step.tool.as_str(), &step.arguments)),
     );
     for (index, (tool, arguments)) in requests.enumerate() {
-        let mut peer = eventually(
-            "broker dispatch",
-            std::time::Duration::from_secs(20),
-            || listener.accept().ok().map(|(socket, _)| socket),
-        );
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
-            .expect("timeout");
-        let call: Value = serde_json::from_reader(&peer).expect("broker frame");
+        let (mut peer, call) = receive_dispatch(listener, application, &mut seen);
         assert_eq!(call["owner"], pk, "authenticated owner");
-        assert_eq!(call["application"], application, "approved release");
         assert_eq!(call["installation"], id, "installation binding");
         assert_eq!(call["tool"], tool, "signed tool");
         assert_eq!(&call["request"], arguments, "unaltered signed arguments");
-        let dispatch = call["dispatch"].as_str().expect("dispatch id");
-        assert_eq!(dispatch.len(), 32, "dispatch id length");
-        assert!(seen.insert(dispatch.to_owned()), "fresh dispatch");
-        assert_eq!(call["lease"].as_str().map(str::len), Some(32), "lease id");
-        assert!(call["generation"].is_u64(), "member generation");
         if index >= repeat {
             assert!(
                 std::env::var_os("STRATUM_TEST_PROVIDER_FIXTURE").is_some(),
