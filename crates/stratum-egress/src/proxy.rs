@@ -27,6 +27,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// and the unit's `LimitNOFILE` is 4096, so this leaves room for the
 /// listener, the resolver and the log.
 pub const MAX_CONNECTIONS: usize = 1024;
+/// Most threads the runtime's blocking pool may start, which is where name
+/// lookups run. It is tokio's default, set explicitly so that the unit's
+/// `TasksMax` can be checked against a number this crate owns.
+pub const BLOCKING_THREADS: usize = 512;
 /// How long a tunnel may carry no byte in either direction before it is
 /// closed.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
