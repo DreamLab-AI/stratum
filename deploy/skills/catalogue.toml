@@ -443,19 +443,9 @@ notes = "The original skill relies on a workspace bearer token. Supply a reviewe
 
 [[skill]]
 name = "eu-ai-act"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["publications.europa.eu", "eur-lex.europa.eu"]
-rewrites = []
-notes = "Node script fetches EU legislation text from EUR-Lex through the Publications Office; otherwise prompt guidance."
+notes = "Use the project document review and signing workflow."
 
 [[skill]]
 name = "expel-lesson-extractor"
@@ -819,19 +809,9 @@ notes = "HTTP 402 payment loop whose only native rail is the Agentbox ledger (PR
 
 [[skill]]
 name = "pdf-signing"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["python3", "pdfsig"]
-python = ["pyhanko", "cryptography"]
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["timestamp.digicert.com", "timestamp.sectigo.com"]
-rewrites = ["setup.sh: use the shared virtualenv python instead of provisioning a venv", "drop the 'bake into the image via flake.nix' section", "keys and certs live under /workspace or /cache, never the skill dir", "default TSA hostname in the docs: remove the private-site reference"]
-notes = "pyHanko PAdES signing with shell wrappers; setup.sh builds its own venv, which should use the shared one. RFC-3161 TSAs are optional public hosts."
+notes = "Use the project document review and signing workflow."
 
 [[skill]]
 name = "performance-analysis"
@@ -1229,19 +1209,9 @@ notes = "Use the project web and design workflow."
 
 [[skill]]
 name = "uk-legal"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node", "pandoc", "pdftotext"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["www.legislation.gov.uk", "caselaw.nationalarchives.gov.uk", "www.sra.org.uk", "www.lawsociety.org.uk", "ico.org.uk", "www.judiciary.uk", "www.justice.gov.uk", "www.barstandardsboard.org.uk", "publications.europa.eu"]
-rewrites = ["Replace `UK=\"node skills/uk-legal/scripts/uk-sources.mjs\"  # /opt/agentbox/skills/...` and the other /opt/agentbox/skills/ paths with $SKILL_DIR", "related_skills citation-audit, eu-ai-act, ontology-augment: drop ontology-augment, keep the others only if carried", "Remove 'baked' wording for pandoc and pdftotext (poppler-utils)"]
-notes = "Node scripts (no npm deps seen) fetch statute and case law live, so the egress allowlist is essential: authorities are looked up, never recalled. Client documents must stay local per its own rules."
+notes = "Use the project document review and signing workflow."
 
 [[skill]]
 name = "uk-solar-planner"
