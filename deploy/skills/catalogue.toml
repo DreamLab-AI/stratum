@@ -656,19 +656,9 @@ notes = "Supply reviewed workspace instructions for the optional stratum-imagema
 
 [[skill]]
 name = "isaac-sim"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Needs the GPU isaac-sim sidecar, ISAAC_RUNNER_TOKEN, Agentbox's isaac-job.js/blender-job.js tooling and the exchange volume; none exist in the target (no GPU, not in the sidecar table)."
+action = "overlay"
+class = "toolchain"
+notes = "Use the project motion validator, repeatability checks and optional offline Blender import."
 
 [[skill]]
 name = "jupyter-notebooks"
