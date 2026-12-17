@@ -32,12 +32,14 @@ Record paths below are relative to the repository root; links in this file are r
 | 2026-12-07 | D15 | A workspace's agent environment is one profile document applied in three tiers; Agentbox's boot script is not ported. | Extends D05, D09 and D13 and replaces none (`docs/design/ADR.md:71`). Profile data separated from packages by D20. | `docs/design/ADR.md:71` | WS-01, WS-02, WS-04, WS-05 |
 | 2026-12-07 | D16 | Shared memory has one writer implementation; where a governed server already writes a corpus, Stratum reaches it as a tier 3 service and does not write to it. | None recorded. | `docs/design/ADR.md:95` | FD-03, WS-06 |
 | 2026-12-09 | D17 | Host project directories may be bound into one member's workspace from a root-written file the runner reads once at start. | None recorded. Amended the same day after the first independent review (`docs/design/ADR.md:117`). | `docs/design/ADR.md:115` | None: no corpus topic lists D17 in `adrs:` |
+| 15 December 2026 (committed 2026-12-17, `2d0d3220`) | D18 | Proposed and parked the same day: a member may ask whether a proof checks through a fresh, isolated job per attempt, with an optional stateless workspace sidecar to stage requests. It reopens when a check in an active fixture costs enough that isolation or scheduling matters. | Replaces none. Extends D05 and D09. | `docs/design/ADR.md:131` | None: unimplemented and inactive. |
+| 15 December 2026 (committed 2026-12-17, `2d0d3220`) | D19 | Proposed and parked the same day: nodes may exchange bounded requests and independently checked contributions under both peers' policies, a member's release decision and a recipient opt-in. It reopens when D18 passes its local controls and a single-node comparison shows a saving worth distributing. | Replaces none. Depends on D07 and D18. | `docs/design/ADR.md:142` | None: unimplemented and inactive. |
 | 2026-12-16 | D20 | A plugin is an independently installable capability: the publisher, the administrator and the member decide separately. | Extends D05, D09 and D15. Applies to every node. | `docs/design/extensions.md:5` | ES-01, WK-01, WS-04 |
 | 2026-12-16 | D21 | Extensions are built independently of the node's source tree and consumed by digest. | Extends D01 and D05. Layout proposed, not agreed. | `docs/design/extensions.md:42` | ES-01, OP-05 |
 | 2026-12-16 | D22 | Each Agentbox capability is transferred to one owner. Applies only to the Agentbox deployment. | Applies D13. | `docs/design/agentbox-retirement.md:7` | ES-06 |
 | 2026-12-16 | D23 | Each Agentbox host is retired as soon as its essential work is safe. | Supersedes Step 4a-live (`docs/design/agentbox-retirement.md:51`, `docs/design/roadmap.md:10`). Extends D07, D08 and D22. | `docs/design/agentbox-retirement.md:49` | ES-06 |
 
-D18 and D19 are not in `docs/design/ADR.md`, `docs/design/extensions.md` or `docs/design/agentbox-retirement.md`; where or whether they were recorded is not recorded.
+D18 and D19 are proposals, parked on the day they were proposed. Their text gives 15 December 2026; the record was committed on 17 December 2026. Nothing in the code implements either, so no corpus topic lists them.
 
 ## Changes to a decision after it was first written
 
@@ -61,6 +63,7 @@ The record says when a decision was built and where it was run, which is separat
 |---|---|---|---|
 | Release `0.1.0-alpha.9`, date not recorded in these files | D15, D16 | Built; accepted only on the host run in the Step 4b contract. | `docs/design/ADR.md:71`, `docs/design/ADR.md:95`, `docs/expectations/step-4b-profile.md` |
 | Release `0.1.0-alpha.14`, date not recorded in these files | D17 | Built and released; accepted only on the host run in the project-mounts contract (PM22 to PM24 and PM31). | `docs/design/ADR.md:115`, `docs/design/ADR.md:117`, `docs/expectations/project-mounts.md` |
+| Not built | D18, D19 | "Unimplemented and inactive" in the record's own words. | `docs/design/ADR.md:131`, `docs/design/ADR.md:142` |
 | 14 December 2026 | | Four nodes upgraded in place from `0.1.0-alpha.25` to `0.1.0-alpha.26`, none rolled back. | `docs/status.md:33` |
 | 15 December 2026 | | Four nodes upgraded from `0.1.0-alpha.26` to `0.1.0-alpha.27`, none rolled back. | `docs/status.md:23` |
 | 15 and 16 December 2026 | D06 | `0.1.0-alpha.28`: three live nodes each recorded one schema 10 to 11 migration. Marked "Partly". | `docs/status.md:19` |
