@@ -1,0 +1,106 @@
+# Stratum diagrams
+
+A set of Mermaid diagrams for the Stratum repository, grouped into topic files. Each topic explains one subsystem twice, once for people who work on the code and once for people who run or own the node. Every diagram cites the code it describes as `path:line`, and every topic is stamped with the commit it was read at. `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams --check --cite-check` checks the structure and the citations.
+
+The corpus describes what the repository does at the stamped commit. It does not propose changes. Where the code and the design records disagree, the topic says so in a marked line, and those lines are collected in [REGISTER.md](REGISTER.md).
+
+## Start here
+
+### If you will change the code
+
+1. [estate/](estate/) first: how the workspace is composed, how one request travels from a member's key to a pod, and where each trust boundary sits.
+2. The area that owns the crate you will touch. The area list below says which crates each one covers, and [COVERAGE.md](COVERAGE.md) maps every source file to its topics.
+3. The test and gate topic in `estate/` before you open a pull request: it lists what CI runs and what a host run adds.
+
+### If you run or own a node
+
+1. The deployment topologies and trust-boundary topics in [estate/](estate/): what runs where, and what the operator can and cannot see.
+2. [operations/](operations/): installing, claiming, backing up, restoring and upgrading a node.
+3. The `For the business` section of any topic: the same material in the product's own words, without code names.
+
+### If you want the open problems
+
+1. [REGISTER.md](REGISTER.md) lists every tension, debt, drift, open question and invariant, each linked to its topic.
+2. [COVERAGE.md](COVERAGE.md) shows which decisions (D01 onwards), governing documents and source files each topic evidences.
+3. [DECISIONS-TIMELINE.md](DECISIONS-TIMELINE.md) puts the decisions and their reversals in date order.
+
+## Areas, in reading order
+
+| Area | Prefix | What it covers |
+|---|---|---|
+| [estate/](estate/) | ES | Cross-cutting: repository composition, one request end to end, trust boundaries, deployment topologies, the test and gate system, the design records |
+| [node/](node/) | ND | The controller, its store, identity and configuration: how a node decides and remembers |
+| [gate/](gate/) | GT | The only remote listener, the pod server behind it and the browser front page |
+| [work/](work/) | WK | Applications as sealed jobs: installation, scheduling, leases, the runner, the pod proxy, egress and secrets |
+| [workspace/](workspace/) | WS | Member coding workspaces: profile projection, sessions, skills, the MCP hub, memory, the model gateway and the decline floor |
+| [federation/](federation/) | FD | Node-to-node messaging, shared memory answers and federated telemetry |
+| [operations/](operations/) | OP | The `stratum` client and operator interface, the guided deployment, images, Compose projects, host scripts and the RVF sidecar |
+
+## Diagram index
+
+<!-- BEGIN GENERATED DIAGRAM INDEX -->
+_33 topic files, 185 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
+
+### estate
+
+| ID | Topic | Diagrams | Kinds | Governing | ADRs |
+|----|-------|----------|-------|-----------|------|
+| ES-01 | [Repository composition](estate/01-repository-composition.md) | 6 | flowchart | [README.md](../../README.md), [ADR.md](../../docs/design/ADR.md), [extensions.md](../../docs/design/extensions.md) | D01, D20, D21 |
+| ES-02 | [One request end to end](estate/02-one-request-end-to-end.md) | 6 | sequenceDiagram, flowchart | [ADR.md](../../docs/design/ADR.md), [DDD.md](../../docs/design/DDD.md) | D03, D04, D10 |
+| ES-03 | [Trust boundaries](estate/03-trust-boundaries.md) | 6 | flowchart | [ADR.md](../../docs/design/ADR.md), [SECURITY.md](../../SECURITY.md) | D04, D12, D14 |
+| ES-04 | [Deployment topologies](estate/04-deployment-topologies.md) | 6 | flowchart | [scope.md](../../docs/design/scope.md), [PRD.md](../../docs/design/PRD.md), [README.md](../../deploy/README.md), [ADR.md](../../docs/design/ADR.md) | D01, D05, D07, D08 |
+| ES-05 | [Test and gate system](estate/05-test-and-gate-system.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [step-3b.md](../../docs/expectations/step-3b.md), [PRD.md](../../docs/design/PRD.md), [ADR.md](../../docs/design/ADR.md) | D06, D08 |
+| ES-06 | [The design-record system](estate/06-the-design-record-system.md) | 6 | flowchart, stateDiagram-v2 | [PRD.md](../../docs/design/PRD.md), [ADR.md](../../docs/design/ADR.md), [DDD.md](../../docs/design/DDD.md), [roadmap.md](../../docs/design/roadmap.md), [agentbox-retirement.md](../../docs/design/agentbox-retirement.md), [diagram-review.md](../../docs/design/diagram-review.md) | D13, D22, D23 |
+| ES-07 | [Keys and cryptography inventory](estate/07-keys-and-cryptography-inventory.md) | 6 | flowchart, stateDiagram-v2, sequenceDiagram | [ADR.md](../../docs/design/ADR.md) | D10, D14 |
+
+### node
+
+| ID | Topic | Diagrams | Kinds | Governing | ADRs |
+|----|-------|----------|-------|-----------|------|
+| ND-01 | [The controller, composition and boot](node/01-controller-composition-and-boot.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [stratum-controller.md](../../docs/crates/stratum-controller.md), [DDD.md](../../docs/design/DDD.md), [ADR.md](../../docs/design/ADR.md) | D01, D06 |
+| ND-02 | [Identity and signed requests](node/02-identity-and-signed-requests.md) | 6 | classDiagram, sequenceDiagram, flowchart | [stratum-node-core.md](../../docs/crates/stratum-node-core.md), [ADR.md](../../docs/design/ADR.md) | D10, D14 |
+| ND-03 | [Node configuration](node/03-node-configuration.md) | 6 | classDiagram, flowchart, sequenceDiagram | [stratum-node-config.md](../../docs/crates/stratum-node-config.md), [ADR.md](../../docs/design/ADR.md) | D02 |
+| ND-06 | [Key custody, the signer](node/06-key-custody-the-signer.md) | 6 | flowchart, stateDiagram-v2, sequenceDiagram | [stratum-signer.md](../../docs/crates/stratum-signer.md), [ADR.md](../../docs/design/ADR.md) | D04, D12, D14 |
+| ND-07 | [Backup, restore, purge and archive](node/07-backup-restore-purge-and-archive.md) | 6 | sequenceDiagram, flowchart, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [PRD.md](../../docs/design/PRD.md) | D08, D14 |
+| ND-08 | [The controller's HTTP surface](node/08-controller-http-surface.md) | 5 | flowchart, sequenceDiagram | [DDD.md](../../docs/design/DDD.md), [stratum-controller.md](../../docs/crates/stratum-controller.md), [ADR.md](../../docs/design/ADR.md) | D03, D06, D08 |
+
+### gate
+
+| ID | Topic | Diagrams | Kinds | Governing | ADRs |
+|----|-------|----------|-------|-----------|------|
+| GT-01 | [The gate's request pipeline](gate/01-request-pipeline.md) | 6 | flowchart, sequenceDiagram | [stratum-gate.md](../../docs/crates/stratum-gate.md), [ADR.md](../../docs/design/ADR.md) | D03, D04 |
+| GT-02 | [Replay, rate limits, budgets and streaming](gate/02-replay-rate-budgets-streaming.md) | 5 | stateDiagram-v2, flowchart, sequenceDiagram | [ADR.md](../../docs/design/ADR.md), [stratum-gate.md](../../docs/crates/stratum-gate.md) | D13 |
+| GT-03 | [The pod server and its launcher](gate/03-pod-server-launcher.md) | 5 | sequenceDiagram, flowchart | [ADR.md](../../docs/design/ADR.md), [pod-applications.md](../../docs/pod-applications.md) | D04 |
+| GT-04 | [The web page logic](gate/04-web-page-logic.md) | 7 | flowchart, sequenceDiagram, stateDiagram-v2 | [web-surface.md](../../docs/web-surface.md), [web-surface.md](../../docs/expectations/web-surface.md) | D03, D10 |
+| GT-05 | [The browser view and its build](gate/05-browser-view-and-build.md) | 5 | flowchart, sequenceDiagram | [web-surface.md](../../docs/web-surface.md) | D03 |
+
+### workspace
+
+| ID | Topic | Diagrams | Kinds | Governing | ADRs |
+|----|-------|----------|-------|-----------|------|
+| WS-01 | [Workspace anatomy and the profile](workspace/01-workspace-anatomy-and-profile.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [workspace-defaults.md](../../docs/workspace-defaults.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D09, D15 |
+| WS-02 | [The projector](workspace/02-the-projector.md) | 5 | sequenceDiagram, flowchart | [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D15 |
+| WS-03 | [The session plane](workspace/03-the-session-plane.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [step-4b-sessions.md](../../docs/expectations/step-4b-sessions.md), [agent-runtime.md](../../docs/design/agent-runtime.md), [ADR.md](../../docs/design/ADR.md) | D09 |
+| WS-04 | [The skill store](workspace/04-the-skill-store.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [extensions.md](../../docs/design/extensions.md), [extension-examples.md](../../docs/extension-examples.md), [capabilities.md](../../docs/capabilities.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md) | D15, D20 |
+| WS-05 | [The MCP hub](workspace/05-the-mcp-hub.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md) | D15 |
+| WS-06 | [Memory](workspace/06-memory.md) | 6 | flowchart, sequenceDiagram | [agent-runtime.md](../../docs/design/agent-runtime.md), [memory-grants.md](../../docs/memory-grants.md), [team-memory.md](../../docs/team-memory.md), [ADR.md](../../docs/design/ADR.md) | D16 |
+| WS-07 | [The model gateway](workspace/07-the-model-gateway.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [ADR.md](../../docs/design/ADR.md) | D13 |
+| WS-08 | [The floor and the decline recorder](workspace/08-the-floor-and-the-decline-recorder.md) | 5 | sequenceDiagram, flowchart, stateDiagram-v2 | [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D13 |
+
+### federation
+
+| ID | Topic | Diagrams | Kinds | Governing | ADRs |
+|----|-------|----------|-------|-----------|------|
+| FD-01 | [Relay transport and TLS](federation/01-relay-transport-and-tls.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4e.md](../../docs/expectations/step-4e.md) | D07, D14 |
+| FD-03 | [Shared memory across nodes](federation/03-shared-memory-across-nodes.md) | 5 | sequenceDiagram, classDiagram, flowchart | [team-memory.md](../../docs/team-memory.md), [memory-grants.md](../../docs/memory-grants.md), [agent-runtime.md](../../docs/design/agent-runtime.md) | D07, D16 |
+| FD-04 | [Federated telemetry](federation/04-federated-telemetry.md) | 5 | stateDiagram-v2, sequenceDiagram, flowchart | [agent-runtime.md](../../docs/design/agent-runtime.md) | D07 |
+
+### operations
+
+| ID | Topic | Diagrams | Kinds | Governing | ADRs |
+|----|-------|----------|-------|-----------|------|
+| OP-04 | [Guided deployment](operations/04-guided-deployment.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [guided-deployment.md](../../docs/expectations/guided-deployment.md), [guided-setup.md](../../docs/guided-setup.md), [stratum-deploy.md](../../docs/crates/stratum-deploy.md), [ADR.md](../../docs/design/ADR.md) | D08 |
+| OP-05 | [Images and the node project](operations/05-images-and-the-node-project.md) | 6 | flowchart, sequenceDiagram | [README.md](../../deploy/README.md), [ADR.md](../../docs/design/ADR.md), [extensions.md](../../docs/design/extensions.md) | D01, D08, D21 |
+| OP-06 | [Host scripts, instances and the GPU host](operations/06-host-scripts-instances-and-the-gpu-host.md) | 6 | flowchart, stateDiagram-v2, sequenceDiagram | [README.md](../../deploy/host/README.md), [README.md](../../deploy/gcpu/README.md), [ADR.md](../../docs/design/ADR.md) | D01, D08 |
+| OP-07 | [The RVF sidecar](operations/07-the-rvf-sidecar.md) | 5 | flowchart, sequenceDiagram | [rvf-exports.md](../../docs/rvf-exports.md), [README.md](../../sidecars/stratum-rvf/README.md), [ADR.md](../../docs/design/ADR.md) | D05 |
+<!-- END GENERATED DIAGRAM INDEX -->

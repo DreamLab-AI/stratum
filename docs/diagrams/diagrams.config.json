@@ -1,0 +1,15 @@
+{
+  "repoRoot": "../..",
+  "defaultRepoKey": "stratum",
+  "areas": {
+    "estate": "ES",
+    "node": "ND",
+    "gate": "GT",
+    "work": "WK",
+    "workspace": "WS",
+    "federation": "FD",
+    "operations": "OP"
+  },
+  "coverageRoots": ["crates", "deploy", "sidecars/stratum-rvf/src"],
+  "genCommand": "node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams"
+}
