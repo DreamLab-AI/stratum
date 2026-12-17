@@ -259,16 +259,17 @@ and per-tenant MCP bridges:
   `embeddings: degraded`. With one configured, `memory_health` asks the
   endpoint (3 seconds at most) and reports `active` only if it answered, or
   `unreachable` with the reason. In `agentbox` mode a store whose embedding
-  fails is refused, with nothing written, rather than committing a row the
-  vector index cannot see; the `stratum` schema has no vector column and never
-  embeds.
+  fails is refused. Tenant databases use full text by default. With
+  [optional tenant vectors](crates/stratum-memory.md#optional-tenant-semantic-search)
+  enabled, a failed embedding also refuses the tenant write or search.
 - **Shared existing RuVector Postgres & local embeddings:** For single-user
   hosts already running an `AgentBox` `ruvector-postgres` sidecar (with
   `public.memory_entries` using `jsonb` values and `ruvector(384)` HNSW
   embeddings), `stratum-memory` auto-detects the schema (`--schema auto|agentbox`)
   and accepts `--embed-url <http://.../v1/embeddings>` + `--embed-model <name>`
   (e.g. local Xinference `bge-small-en-v1.5`) to enable live HNSW cosine search
-  and embedded writes while keeping the workspace container `network_mode: none`.
+  while keeping the workspace container `network_mode: none`. The governed
+  memory service retains responsibility for shared writes.
 
 ---
 

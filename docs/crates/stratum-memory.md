@@ -10,8 +10,25 @@ An agent in a pod reads and writes durable notes through six tools: `memory_stor
 
 `--schema` (`STRATUM_MEMORY_SCHEMA`) is `auto` (default), `stratum` or `agentbox`. `auto` picks `agentbox` when `public.memory_entries` already has an `embedding` column, otherwise `stratum`.
 
-- **`stratum`**: this server's own table `memory_entries(namespace, key, value text, tags text[], created_at, updated_at, tsv, expires_at)`, created at start if absent. Search is full text plus `ILIKE`. The table has **no vector column**, so this mode never embeds; reads and writes are allowed.
+- **`stratum`**: this server's own table `memory_entries(namespace, key, value text, tags text[], created_at, updated_at, tsv, expires_at)`, created at start if absent. Search is full text plus `ILIKE`. Reads and writes are allowed. Semantic recall is optional.
 - **`agentbox`**: a table **shared** with an older, governed memory server (`id`, `value jsonb`, `metadata jsonb`, `embedding ruvector(384)`). The governed server enforces many rules this one does not, so under decision D16 this mode is **read-only** here until a conformance suite passes.
+
+The [team memory service](../team-memory.md) uses a separate database and broker-only socket. It cannot be combined with either tenant vectors or a grant socket.
+
+## Optional tenant semantic search
+
+Leave `--tenant-vectors` unset for ordinary full-text search. An active endpoint in `memory_health` only confirms connectivity and any configured identity check. To add semantic search, set the following options on the service for one tenant with that member's approval. Select a trusted local endpoint because the embedding protocol uses HTTP.
+
+```sh
+--tenant-vectors new --embed-url "$LOCAL_EMBED_URL" --embed-model "$MODEL" --embed-fingerprint "$PIN"
+```
+
+- **new** embeds future writes and search queries, including searches on the grant socket. Earlier notes remain available by text. Each embedding uses the first 2,500 characters of the value or query and the fixed identity probe. A failed probe or embedding refuses the operation. The server commits the new value, vector, digest, model fingerprint and expiry together.
+- **backfill** additionally sends existing visible values to the endpoint before opening either socket. Schedule downtime, retain a backup and stop competing writers. Completed rows survive interruption. Restart with the same options to resume. The service skips expired rows, leaves timestamps and deadlines intact and checks the value again after embedding. Return to `new` for ordinary starts.
+
+Compare `tenant_indexed` with `entries` in `memory_health` to check coverage. The search response reports `hybrid`. Within the permitted namespace, text matches come first, followed by other notes with cosine similarity of at least 0.55. An older writer changing a value or a change in the configured model invalidates that vector for search until reindexed. The server checks a SHA-256 digest of the entire value. Ranking scans visible notes, so measure latency before using this on a large database.
+
+Remove the option to return to text search. The extra columns remain on disk. This operation does not transfer any notes to or from a team space or the governed Agentbox corpus.
 
 ## Tenant entry expiry
 
@@ -85,7 +102,7 @@ A request line over 8 MiB closes the connection after a JSON-RPC error, and each
 
 ## Fail closed on embedding
 
-In `agentbox` mode with the unsafe flag, a store embeds `namespace key value` first. If an embedding endpoint is configured (`--embed-url`) and the call fails, the store is refused with `success: false` and nothing is written. With no endpoint configured the behaviour is unchanged. `stratum` mode does not embed, so the rule does not apply to it.
+In `agentbox` mode with the unsafe flag, a store embeds `namespace key value` first. If an embedding endpoint is configured (`--embed-url`) and the call fails, the store is refused with `success: false` and nothing is written. With no endpoint configured the behaviour is unchanged. Opted-in tenant vectors also require a successful embedding before any write.
 
 ## Verify embedding identity
 
@@ -147,6 +164,8 @@ Every connection setting has a flag and a variable; a flag given on the command 
 | `--pg-user` | `STRATUM_MEMORY_PG_USER` | required | Database user. |
 | `--pg-password-file` | `STRATUM_MEMORY_PG_PASSWORD_FILE` | required | A `0600` file holding the password. |
 | `--schema` | `STRATUM_MEMORY_SCHEMA` | `auto` | `auto`, `stratum` or `agentbox` (above). |
+| `--tenant-vectors` | — | off | `new` or `backfill` for one standalone tenant. Requires a pinned embedding endpoint. |
+| `--team-space` | — | off | [Dedicated team service](../team-memory.md) for the operator broker. |
 | `--embed-url` | `STRATUM_MEMORY_EMBED_URL` | none | An OpenAI-compatible embeddings endpoint. With none, the server stores text only and `memory_health` says `degraded`. |
 | `--embed-fingerprint` | `STRATUM_MEMORY_EMBED_FINGERPRINT` | none | [Effective model fingerprint](#verify-embedding-identity) to verify at startup and during use. |
 | `--embed-model` | `STRATUM_MEMORY_EMBED_MODEL` | `bge-small-en-v1.5` | The model name sent to `--embed-url`. |

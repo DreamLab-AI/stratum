@@ -54,6 +54,7 @@
 mod guard;
 mod identity;
 mod team;
+mod tenant_vectors;
 
 /// The longest request line a client may send, in bytes. A longer one closes
 /// the connection.
@@ -94,6 +95,14 @@ enum SchemaArg {
     Agentbox,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum TenantVectors {
+    /// Embed new writes and queries. Leave historical text alone.
+    New,
+    /// Also index existing visible tenant values before listening. Resumes after interruption.
+    Backfill,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     version,
@@ -101,6 +110,9 @@ enum SchemaArg {
     about = "Per-tenant external memory MCP sidecar backed by RuVector Postgres"
 )]
 struct Args {
+    /// Add pinned semantic recall to a standalone tenant. Sends values and queries to the embedder.
+    #[arg(long, requires="embed_fingerprint",conflicts_with_all=["team_space","own_database","unsafe_shared_writes"])]
+    tenant_vectors: Option<TenantVectors>,
     /// Private broker-only team store. Requires an empty dedicated database and mode 600.
     #[arg(long,requires="embed_fingerprint",conflicts_with_all=["grant_socket","own_database","unsafe_shared_writes"])]
     team_space: Option<String>,
@@ -200,6 +212,7 @@ enum Surface {
 }
 
 struct MemoryState {
+    tenant_vectors: bool,
     team_space: Option<String>,
     db: Client,
     pg_db: String,
@@ -296,8 +309,16 @@ async fn main() -> anyhow::Result<()> {
     } else {
         init_schema(&tx, args.schema).await?
     };
+    if args.tenant_vectors.is_some() {
+        anyhow::ensure!(
+            schema_mode == SchemaMode::Stratum,
+            "tenant vectors require the standalone schema"
+        );
+        tenant_vectors::init(&tx).await?;
+    }
     tx.commit().await?;
     let state = Arc::new(MemoryState {
+        tenant_vectors: args.tenant_vectors.is_some(),
         team_space: args.team_space,
         db: client,
         pg_db: args.pg_db,
@@ -316,6 +337,9 @@ async fn main() -> anyhow::Result<()> {
         },
         protected_namespaces: effective_protected(args.protected_namespaces),
     });
+    if args.tenant_vectors == Some(TenantVectors::Backfill) {
+        tenant_vectors::backfill(&state).await?;
+    }
     if state.schema_mode == SchemaMode::AgentBox && state.shared_writes == SharedWrites::Unsafe {
         tracing::warn!(
             "--unsafe-shared-writes: writes to the shared table are enabled; unsupported"
@@ -947,7 +971,10 @@ async fn tool_store(state: &MemoryState, args: &Value) -> anyhow::Result<Value> 
 
     match state.schema_mode {
         SchemaMode::Stratum => {
-            state
+            if state.tenant_vectors {
+                tenant_vectors::store(state, ns, key, value, &tags, ttl).await?;
+            } else {
+                state
                 .db
                 .execute(
                     "INSERT INTO memory_entries (namespace, key, value, tags, expires_at) \
@@ -957,6 +984,7 @@ async fn tool_store(state: &MemoryState, args: &Value) -> anyhow::Result<Value> 
                     &[&ns, &key, &value, &tags, &ttl],
                 )
                 .await?;
+            }
             Ok(json!({ "stored": true, "namespace": ns, "key": key }))
         }
         SchemaMode::AgentBox => {
@@ -1091,7 +1119,9 @@ async fn tool_search_stratum(
     limit: i64,
 ) -> anyhow::Result<Value> {
     let like = format!("%{query}%");
-    let rows = if let Some(ns) = ns {
+    let rows = if state.tenant_vectors {
+        tenant_vectors::search(state, query, ns, limit).await?
+    } else if let Some(ns) = ns {
         state
             .db
             .query(
@@ -1129,7 +1159,12 @@ async fn tool_search_stratum(
             })
         })
         .collect();
-    Ok(json!({ "count": results.len(), "mode": "fulltext", "results": results }))
+    let mode = if state.tenant_vectors {
+        "hybrid"
+    } else {
+        "fulltext"
+    };
+    Ok(json!({ "count": results.len(), "mode": mode, "results": results }))
 }
 
 async fn tool_search_agentbox(
@@ -1310,6 +1345,8 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         "entries": count,
         "ruvector_extension": state.ruvector_available,
         "embeddings": embeddings,
+        "tenant_vectors": state.tenant_vectors,
+        "tenant_indexed": if state.tenant_vectors { Some(tenant_vectors::indexed(state).await?) } else { None },
         "expected_embedding_fingerprint": state.embed_fingerprint,
         "writes_enabled": writes_enabled(state.schema_mode, state.shared_writes),
         "read_only": !writes_enabled(state.schema_mode, state.shared_writes),
