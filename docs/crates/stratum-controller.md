@@ -78,7 +78,7 @@ All under the loopback policy below. Request and response shapes are in the cont
 | `POST /api/v1/bootstrap/claim` | a request signed by the claimant, with the bootstrap token in `Stratum-Bootstrap-Token` |
 | `GET /api/v1/config`, `POST /api/v1/config/apply` | the administrator |
 | `GET /api/v1/audit/checkpoint`, `POST /api/v1/backup` | the administrator |
-| `GET /api/v1/audit/records` | the administrator | A page of the audit chain: `after` (a sequence number) and `limit` (1 to 200, default 50) are the only query parameters, any other is 400. The answer carries `node_did`, `latest_sequence`, `has_more` and `records`. |
+| `GET /api/v1/audit/records` | the administrator; a page of the audit chain: `after` (a sequence number) and `limit` (1 to 200, default 50) are the only query parameters, any other is 400; the answer carries `node_did`, `latest_sequence`, `has_more` and `records`. |
 | `POST /api/v1/invitations`, `GET /api/v1/invitations`, `POST /api/v1/invitations/{invitation}/revoke` | the administrator |
 | `GET /api/v1/members`, `POST /api/v1/members/{pk}/repair`, `POST /api/v1/members/{pk}/cancel` | the administrator; repair and cancel wait for the writer lock; repair refuses a `suspended` or `removed` member |
 | `GET /api/v1/members/{pk}` | the administrator; one member as it is now, with current enforcement, never stored |
