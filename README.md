@@ -167,7 +167,16 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Grant only the actions a task needs.** A project can give a reviewer browser snapshots, Blender viewport captures and ComfyUI queue status. Form input, Python execution and render submission each require separate grants. Service credentials for search and private mail can stay on the host.
 
-**Choose tools independently.** The [workhorse profile](deploy/workhorse/profile.toml) supports three optional workspace MCP commands. ImageMagick processes local files. Web summaries use the member’s model gateway. Gemini URL analysis sends approved public material to Google using the member’s own account. Each needs a separately installed binary and a reviewed project skill for the workflow. The profile checks commands and sockets at attach. Provider access and billing still depend on the account and node policy.
+**Choose tools independently.** The [workhorse profile](deploy/workhorse/profile.toml) checks each optional MCP command when a workspace attaches. A missing dependency disables only the affected tool. Projects supply the binaries and reviewed skills. Members still need permission to use external services.
+
+| Workspace command | What it does | Also needs |
+|---|---|---|
+| `stratum-imagemagick` | Process local images | `magick` |
+| `stratum-web-summary` | Summarise a public page with the member’s model | Egress and model gateway sockets |
+| `stratum-gemini-url-context` | Send approved public URLs to Google for analysis | Egress socket and member account |
+| `stratum-reddit` | Read public discussions | Egress socket and approved OAuth app |
+
+**Keep interactive work private.** Projects can run Blender and QGIS independently, with a separate process and Unix socket for each installation. The broker checks grants on each call. A reviewer can capture a viewport or inspect a map without access to a shared desktop.
 
 A project can also [bundle its own command](deploy/README.md#workhorse-toolchain-images) and declare it in a skill. For example, a strategy map can render locally with a single executable. A report that embeds the map can require the TeX toolchain separately.
 
