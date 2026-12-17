@@ -902,12 +902,7 @@ fn the_shipped_skills_server_entry_names_the_member_store_where_the_runner_mount
 /// The hosts the shipped files may name besides loopback: the relay and
 /// sidecar names the node's own network resolves. Nothing is allowed because
 /// it merely has no dot.
-const NODE_HOSTS: [&str; 4] = [
-    "stratum-hub",
-    "browsercontainer",
-    "email-mcp-gateway",
-    "comfyui",
-];
+const NODE_HOSTS: [&str; 3] = ["stratum-hub", "browsercontainer", "comfyui"];
 
 /// Why `url` points outside the node, or `None` if it does not. Parsed as a
 /// browser would (WHATWG, via the `url` crate), so a scheme in capitals, an

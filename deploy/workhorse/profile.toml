@@ -1,9 +1,9 @@
 # The workhorse workspace's profile (/etc/stratum/profile.toml), applied on
 # every attach by `stratum-skills project --profile`. The registry
 # (/etc/stratum/mcp.json) carries the servers that need nothing outside the
-# workspace; the features here each depend on a service on the node and are
-# left out whole, with the reason in the projection report, while that
-# service does not answer.
+# workspace; the features here depend on optional tools or node services and are
+# left out whole, with the reason in the projection report, while a required
+# command or socket is unavailable.
 #
 # Check it:  stratum-skills profile check --profile deploy/workhorse/profile.toml --mcp deploy/workhorse/mcp.json
 schema = "stratum-profile/1"
@@ -200,3 +200,21 @@ env = { META_DATA_DIR = "${META_DATA_DIR}", META_WORKTREES = "${META_WORKTREES}"
 
 [[feature.instruction]]
 text = "In a directory with a `.meta.yaml` at or above it, the `meta` tools answer for every repository it lists at once. Through them you can only look: staging, committing, pulling, pushing, building and running commands are not granted here, and a refused call names the group its tool is in. Worktree sets made by `meta git worktree create` go under `/workspace/meta-sets`. A `.meta.yaml` somebody else wrote can run programs: before you run `meta` in a workspace you cloned, read its `worktree.hooks` and look for a `.meta/plugins` directory, in the workspace and in each repository it lists."
+
+[[feature]]
+name = "workspace-imagemagick"
+requires = ["command:stratum-imagemagick", "command:magick"]
+[feature.mcp.imagemagick]
+command = "stratum-imagemagick"
+
+[[feature]]
+name = "workspace-web-summary"
+requires = ["command:stratum-web-summary", "socket:/run/egress/egress.sock", "socket:/run/gateway/gateway.sock"]
+[feature.mcp.web-summary]
+command = "stratum-web-summary"
+
+[[feature]]
+name = "workspace-gemini-url-context"
+requires = ["command:stratum-gemini-url-context", "socket:/run/egress/egress.sock"]
+[feature.mcp.gemini-url-context]
+command = "stratum-gemini-url-context"

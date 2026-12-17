@@ -3,11 +3,10 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 
 use crate::profile::{Profile, Requirement};
@@ -23,23 +22,6 @@ pub(crate) fn routes(profile: &Profile) -> BTreeSet<String> {
             _ => None,
         })
         .collect()
-}
-
-/// Prefer the same combined member profile used at attach.
-pub(crate) fn load(store: &Path, explicit: Option<&Path>) -> Result<BTreeSet<String>> {
-    let bound = store.join("profile.toml");
-    let path = explicit.unwrap_or_else(|| {
-        if bound.is_file() {
-            &bound
-        } else {
-            Path::new("/etc/stratum/profile.toml")
-        }
-    });
-    if explicit.is_none() && !path.try_exists()? {
-        return Ok(BTreeSet::new());
-    }
-    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    Ok(routes(&Profile::parse(&text)?))
 }
 
 #[derive(Deserialize)]

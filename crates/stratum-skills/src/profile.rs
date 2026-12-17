@@ -221,6 +221,64 @@ impl fmt::Display for Requirement {
     }
 }
 
+/// Profile prerequisites shared by the diagnostic report and skill discovery.
+#[derive(Default)]
+pub(crate) struct Discovery {
+    pub(crate) residents: BTreeSet<String>,
+    local: BTreeMap<String, Vec<Requirement>>,
+}
+
+impl Discovery {
+    /// Prefer the same combined member profile used at attach.
+    pub(crate) fn load(store: &Path, explicit: Option<&Path>) -> Result<Self> {
+        let bound = store.join("profile.toml");
+        let path = explicit.unwrap_or_else(|| {
+            if bound.is_file() {
+                &bound
+            } else {
+                Path::new("/etc/stratum/profile.toml")
+            }
+        });
+        if explicit.is_none() && !path.try_exists()? {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let profile = Profile::parse(&text)?;
+        let mut result = Self {
+            residents: crate::hub::routes(&profile),
+            ..Self::default()
+        };
+        for feature in profile.features {
+            // Only infer readiness for stdio tools explicitly gated by their own
+            // command. Never execute a profile command or probe arbitrary HTTP URLs.
+            if !feature.env.is_empty()
+                || !feature
+                    .requires
+                    .iter()
+                    .all(|r| matches!(r, Requirement::Command(_) | Requirement::Socket(_)))
+            {
+                continue;
+            }
+            for (name, server) in feature.mcp {
+                if let Some(command) = server.command {
+                    if feature.requires.contains(&Requirement::Command(command)) {
+                        result.local.insert(name, feature.requires.clone());
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn workspace(&self, name: &str, sidecars: &Path) -> Option<Result<(), String>> {
+        Some(
+            self.local.get(name)?.iter().try_for_each(|r| {
+                crate::reach::probe(sidecars, r).map_err(|why| format!("{r} {why}"))
+            }),
+        )
+    }
+}
+
 /// One MCP server as a feature declares it: the shapes the registry accepts.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

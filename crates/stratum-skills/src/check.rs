@@ -98,6 +98,16 @@ pub(crate) struct Stores<'a> {
     pub(crate) member: Option<&'a Path>,
 }
 
+fn readiness(status: Result<(), String>, success: &str) -> Probe {
+    match status {
+        Ok(()) => Probe {
+            ok: true,
+            detail: success.into(),
+        },
+        Err(detail) => Probe { ok: false, detail },
+    }
+}
+
 fn hub_probe(
     hub: &crate::hub::Snapshot,
     sidecar_dir: &Path,
@@ -130,7 +140,7 @@ pub(crate) fn check(
     mcp_registry: &Path,
     profile: Option<&Path>,
 ) -> Result<Report> {
-    let hub_routes = crate::hub::load(stores.reviewed, profile)?;
+    let discovery = crate::profile::Discovery::load(stores.reviewed, profile)?;
     let hub = crate::hub::Snapshot::default();
     let member = stores.member;
     let layered = layer::read(stores.reviewed, member)?;
@@ -169,16 +179,12 @@ pub(crate) fn check(
                         ok: false,
                         detail: format!("application {app} is not bound for this member"),
                     }
-                } else if hub_routes.contains(m) {
+                } else if discovery.residents.contains(m) {
                     hub_probe(&hub, sidecar_dir, m, &registry)
+                } else if let Some(status) = discovery.workspace(m, sidecar_dir) {
+                    readiness(status, "workspace prerequisites present")
                 } else if let Some(id) = crate::profile::pod_server(m) {
-                    match crate::reach::capability(apps, id) {
-                        Ok(()) => Probe {
-                            ok: true,
-                            detail: "pod application ready".into(),
-                        },
-                        Err(detail) => Probe { ok: false, detail },
-                    }
+                    readiness(crate::reach::capability(apps, id), "pod application ready")
                 } else {
                     match registry.get(m) {
                         Some(server) => probe_mcp(server),

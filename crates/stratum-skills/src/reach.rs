@@ -135,7 +135,6 @@ fn connect(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn probe(sidecars: &Path, requirement: &Requirement) -> Result<(), String> {
     probe_with_hub(&crate::hub::Snapshot::default(), sidecars, requirement)
 }

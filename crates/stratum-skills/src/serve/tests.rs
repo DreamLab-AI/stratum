@@ -323,3 +323,46 @@ fn discovery_and_check_honour_a_bound_profiles_resident_requirements() {
     );
     assert_eq!(s.list(Listing::AvailableOnly)["skills"], json!([]));
 }
+
+#[test]
+fn workspace_tools_need_their_command_and_all_profile_sockets() {
+    let n = node();
+    let index = n.reviewed.join("index.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&index).expect("read")).expect("index");
+    data["skills"][0]["mcp"] = json!(["local-tool"]);
+    fs::write(index, data.to_string()).expect("index");
+    let registry = n.reviewed.join("mcp.json");
+    fs::write(&registry, r#"{"mcpServers":{}}"#).expect("registry");
+    for (cmd, extra, available) in [
+        ("sh", "", true),
+        ("absent-test-tool-091", "", false),
+        ("sh", r#", "socket:/run/stratum-missing-test.sock""#, false),
+    ] {
+        fs::write(
+            n.reviewed.join("profile.toml"),
+            format!(
+                r#"schema="stratum-profile/1"
+[[feature]]
+name="sample"
+requires=["command:{cmd}"{extra}]
+[feature.mcp.local-tool]
+command="{cmd}"
+"#
+            ),
+        )
+        .expect("profile");
+        let report = crate::check::check(
+            &crate::check::Stores {
+                reviewed: &n.reviewed,
+                member: None,
+            },
+            &n.sidecars,
+            &n.sidecars,
+            &registry,
+            None,
+        )
+        .expect("report");
+        assert_eq!(report.skills[0].available, available);
+        assert_eq!(n.server(None).load("alpha", None).is_ok(), available);
+    }
+}

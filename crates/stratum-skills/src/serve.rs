@@ -75,7 +75,7 @@ struct Server {
     member: Option<PathBuf>,
     sidecars: PathBuf,
     apps: PathBuf,
-    hub_routes: std::collections::BTreeSet<String>,
+    discovery: crate::profile::Discovery,
     corpus: Corpus,
     /// The member index as last read, to tell when it changes.
     member_seen: Option<String>,
@@ -171,7 +171,7 @@ impl Server {
         let layered = layer::read(reviewed, member)?;
         log_member_store(&layered);
         Ok(Self {
-            hub_routes: crate::hub::load(reviewed, profile)?,
+            discovery: crate::profile::Discovery::load(reviewed, profile)?,
             reviewed: reviewed.to_path_buf(),
             member: member.map(Path::to_path_buf),
             sidecars: sidecars.to_path_buf(),
@@ -236,8 +236,12 @@ impl Server {
                 for name in &d.entry.mcp {
                     if let Some(app) = name.strip_prefix("app:") {
                         missing.push(format!("application {app} is not bound for this member"));
-                    } else if self.hub_routes.contains(name) {
+                    } else if self.discovery.residents.contains(name) {
                         if let Err(reason) = hub.require(&self.sidecars, name) {
+                            missing.push(reason);
+                        }
+                    } else if let Some(status) = self.discovery.workspace(name, &self.sidecars) {
+                        if let Err(reason) = status {
                             missing.push(reason);
                         }
                     } else if let Some(id) = crate::profile::pod_server(name) {

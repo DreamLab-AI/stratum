@@ -128,7 +128,7 @@ enum Cmd {
     Build(BuildArgs),
     /// Check every skill in the store against this environment.
     Check {
-        /// Profile with resident routes. Defaults to the bound store or /etc/stratum/profile.toml.
+        /// Profile with resident routes and workspace command requirements. Defaults to the bound store or /etc/stratum/profile.toml.
         #[arg(long)]
         profile: Option<PathBuf>,
         /// The skill store.
@@ -216,7 +216,7 @@ enum Cmd {
     },
     /// Serve `skills_search` / `skills_load` / `skills_list` over stdio MCP.
     Serve {
-        /// Profile with resident routes. Defaults to the bound store or /etc/stratum/profile.toml.
+        /// Profile with resident routes and workspace command requirements. Defaults to the bound store or /etc/stratum/profile.toml.
         #[arg(long)]
         profile: Option<PathBuf>,
         /// The skill store.

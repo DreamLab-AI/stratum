@@ -830,20 +830,9 @@ notes = "Needs gcloud, interactive operator auth and *.googleapis.com egress; ne
 
 [[skill]]
 name = "gemini-url-context"
-action = "adapt"
-merge_into = ""
-class = "sidecar"
-tier0 = false
-commands = ["agentbox-mcp"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = ["GOOGLE_API_KEY"]
-egress_hosts = ["generativelanguage.googleapis.com"]
-rewrites = []
-notes = "Entry point is the Agentbox-built agentbox-mcp Rust binary (subcommand gemini-url-context), not present in the target, and the hub does not expose it. WebFetch, perplexity and web-researcher cover URL reading."
-override = "agentbox-mcp is bundled in the workhorse image from the build host's Nix store"
+action = "overlay"
+class = "toolchain"
+notes = "Supply reviewed workspace instructions for the optional stratum-gemini-url-context executable."
 
 [[skill]]
 name = "github-code-review"
@@ -1007,19 +996,9 @@ notes = "Bridges a host dev server over a self-signed HTTPS proxy via the Docker
 
 [[skill]]
 name = "imagemagick"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["magick"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["replace agentbox-mcp imagemagick tool table (create_image, resize_image, ...) with direct magick CLI recipes", "drop IMAGEMAGICK_TIMEOUT and the host-discovery port 9500 section", "paths -> /workspace"]
-notes = "The MCP server (agentbox-mcp) is not shipped; the CLI recipes are all that is needed. Needs ImageMagick 7 with webp, jpeg, png and ghostscript for PDF."
+notes = "Supply reviewed workspace instructions for the optional stratum-imagemagick executable."
 
 [[skill]]
 name = "isaac-sim"
@@ -2035,20 +2014,9 @@ notes = "Hub-hosted web-researcher MCP: search, scrape, patent, legal, citation 
 
 [[skill]]
 name = "web-summary"
-action = "adapt"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = ["agentbox-mcp"]
-python = []
-node = []
-sidecars = ["loom"]
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Tools are served by agentbox-mcp (Rust rmcp binary) summarising via the Loom; the target has no network for the page fetch except through the proxy and no such binary."
-override = "agentbox-mcp is bundled in the workhorse image from the build host's Nix store; summarises through the Loom"
+action = "overlay"
+class = "toolchain"
+notes = "Supply reviewed workspace instructions for the optional stratum-web-summary executable."
 
 [[skill]]
 name = "youtube-transcript-archiver"

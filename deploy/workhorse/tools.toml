@@ -48,7 +48,7 @@ tools = ["gh", "jj", "selvedge", "rust-analyzer", "gitleaks", "trivy", "semgrep"
 
 [[layer]]
 name = "agentbox-tools"
-tools = ["slop-scan", "sanitise", "slop-detect", "inspect-text", "clean-text", "inspect-file", "clean-file", "inspect-image", "clean-image", "rewrite-text", "audit-dir", "paper-orchestra", "pele-render", "statcraft-run", "motion-render", "explainer-loom-draft", "drawio-extract", "mermaid-extract", "ontomark", "vault", "codebase-memory-mcp", "agentbox-mcp", "cad"]
+tools = ["slop-scan", "sanitise", "slop-detect", "inspect-text", "clean-text", "inspect-file", "clean-file", "inspect-image", "clean-image", "rewrite-text", "audit-dir", "paper-orchestra", "pele-render", "statcraft-run", "motion-render", "explainer-loom-draft", "drawio-extract", "mermaid-extract", "ontomark", "vault", "codebase-memory-mcp", "cad"]
 
 [[layer]]
 name = "harnesses"

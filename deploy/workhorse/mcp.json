@@ -47,24 +47,6 @@
       "env": {
         "COMFYUI_URL": "http://comfyui:8188"
       }
-    },
-    "imagemagick": {
-      "command": "agentbox-mcp",
-      "args": [
-        "imagemagick"
-      ]
-    },
-    "web-summary": {
-      "command": "agentbox-mcp",
-      "args": [
-        "web-summary"
-      ]
-    },
-    "gemini-url-context": {
-      "command": "agentbox-mcp",
-      "args": [
-        "gemini-url-context"
-      ]
     }
   }
 }

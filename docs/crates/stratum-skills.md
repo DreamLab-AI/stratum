@@ -95,6 +95,22 @@ Hook events are a closed list (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, 
 - **Single slots.** If several features set the same key in one harness, the profile must name one `owner`, or an ordered `chain` for a key whose values are all arrays (they are concatenated in order). An unresolved clash is an error naming every claimant: nothing is written for that slot (and what was written before is removed), everything else is projected, the report lists the clash, and `project` exits non-zero. A key lying inside another feature's key (`a` and `a.b`) is a clash no `[[resolve]]` can settle. If the owner (or every member of a chain) is omitted because a service does not answer, the slot is left empty and the report says so; no other claimant takes it over.
 - **The owner wins.** A server name the owner already defines, a settings key the owner already sets, and a key whose value the owner changed after it was written are left alone and reported (`left alone … in <file>`). The previous value is not saved and restored, because it is never overwritten. This is a change from the first version, which overwrote an owner's server of the same name as a registry server.
 
+### Optional workspace commands
+
+A project can deliver a local MCP server as a separate executable in a workhorse image. Add `--binary /path/to/stratum-imagemagick` to the normal `stratum-skills bundle` command for that image. Pair the executable with a reviewed skill that lists `mcp = ["imagemagick"]`. The shipped profile includes this feature.
+
+```toml
+[[feature]]
+name = "workspace-imagemagick"
+requires = ["command:stratum-imagemagick", "command:magick"]
+[feature.mcp.imagemagick]
+command = "stratum-imagemagick"
+```
+
+For local stdio features gated by their own bare command and only command or socket requirements, with no required environment variables, `check` and `serve` verify those prerequisites without launching the command. Use the same profile for projection and discovery. Regenerate older bound profiles when changing features. The executable runs with the member’s authority.
+
+The web-summary feature also requires both the egress and gateway sockets. Gemini URL context requires the egress socket. A successful prerequisite check says nothing about remote model grants, account configuration or charges. The base catalogue reserves these workflows and private mail for reviewed project overlays. The default registry supplies no shared credentials for them.
+
 ### Individual hub services
 
 The workhorse profile gives each resident MCP server one feature. A skill that calls this example lists `mcp = ["search"]` and `sidecars = ["stratum-hub"]` in its catalogue entry.
