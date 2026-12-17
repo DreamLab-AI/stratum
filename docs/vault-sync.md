@@ -15,7 +15,7 @@
 - **Content names are visible to anyone you let list the container.** A blob's name is the SHA-256 of the file, so someone who can list `vault/<name>/blobs/` can confirm that a file they already have is in your vault. Your pod's access control keeps that list to you unless you change it.
 - **Sharing one note is not designed.** There is no way to give another person read access to a single note: the notes are not separate resources you can name.
 - **Not a backup of your history.** The pod holds the current revision and, briefly, bytes that a later push deletes. A deleted note leaves the pod at the next push.
-- **Not the node's own backup.** The node's backups hold your pod as it is; see the operator's [Backup](../deploy/README.md#backup).
+- **Not the node's own backup.** The node's backups hold your pod as it is; see the operator's [Backup](../deploy/README.md#list-and-delete-backups).
 
 ## Set up
 
