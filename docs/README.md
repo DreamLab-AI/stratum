@@ -4,7 +4,6 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 
 ## A member using a node
 
-- [Quick start](guides/quick-start.md): set up a node, run the report app, claim it and invite a first member.
 - [The web front page](guides/web-surface.md): upload, download and manage applications from a browser.
 - [Vault sync](guides/vault-sync.md): mirror an Obsidian folder into your own pod.
 - [Pod applications](guides/pod-applications.md): install a supervised tool once and call it from the CLI or an MCP client.
@@ -17,6 +16,7 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 
 ## An operator running a node
 
+- [Quick start](guides/quick-start.md): set up a node, run the report app, claim it and invite a first member.
 - [Guided setup](guides/guided-setup.md): let a model propose configuration changes for you to check.
 - [Workspace defaults](guides/workspace-defaults.md): the tools and instructions every interactive workspace ships with.
 - [Project mounts](guides/project-mounts.md): bind host project directories into a workspace.
