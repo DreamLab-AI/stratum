@@ -28,7 +28,7 @@ pub(super) fn tools() -> Value {
                 Some("memory_search" | "memory_retrieve" | "memory_list" | "memory_health")
             )
         });
-        for tool in list {
+        for tool in list.iter_mut() {
             if tool["name"] == "memory_list" {
                 let p = &mut tool["inputSchema"]["properties"];
                 p["namespace"]["default"] = json!("default");
@@ -45,8 +45,67 @@ pub(super) fn tools() -> Value {
                 tool["description"]=json!("Search one namespace or * for unprotected namespaces. Retrieve the whole entry by namespace and key before relying on a snippet.");
             }
         }
+        list.push(json!({
+            "name":"memory_usage",
+            "description":"Read-only action alias. Search uses value or key as the query. List returns up to 100 entries.",
+            "inputSchema":{"type":"object","required":["action"],"properties":{
+                "action":{"type":"string","enum":["retrieve","list","search"]},
+                "namespace":{"type":"string","default":"default"},
+                "key":{"type":"string"},"value":{"type":"string"},
+                "limit":{"type":"integer","minimum":1,"maximum":200},
+                "min_score":{"type":"number"},"snippet_chars":{"type":"integer","minimum":1},
+                "full":{"type":"boolean"},"source_type":{"type":"string"}
+            }}
+        }));
     }
     tools
+}
+
+// Keep the alias closed over read operations. Never dispatch an arbitrary
+// client-supplied action as a tool name, even on a private operator socket.
+#[derive(Debug, PartialEq)]
+pub(super) enum Usage {
+    Retrieve(Value),
+    List(Value),
+    Search(Value),
+}
+
+impl Usage {
+    pub(super) fn read(args: &Value) -> Result<Self> {
+        let namespace = match args.get("namespace") {
+            None => "default",
+            Some(Value::String(ns)) if ns.is_empty() => "default",
+            Some(Value::String(ns)) => ns,
+            _ => anyhow::bail!("invalid namespace"),
+        };
+        let mut input = json!({"namespace":namespace});
+        match super::req_str(args, "action")? {
+            "retrieve" => {
+                input["key"] = json!(super::req_str(args, "key")?);
+                Ok(Self::Retrieve(input))
+            }
+            "list" => {
+                input["limit"] = json!(100);
+                Ok(Self::List(input))
+            }
+            "search" => {
+                let query = match args.get("value") {
+                    None => super::req_str(args, "key")?,
+                    Some(Value::String(v)) if v.is_empty() => super::req_str(args, "key")?,
+                    Some(Value::String(v)) => v,
+                    _ => anyhow::bail!("invalid search value"),
+                };
+                input["query"] = json!(query);
+                for field in ["limit", "min_score", "snippet_chars", "full", "source_type"] {
+                    if let Some(v) = args.get(field) {
+                        input[field] = v.clone();
+                    }
+                }
+                Ok(Self::Search(input))
+            }
+            _ => anyhow::bail!("memory_usage only supports retrieve, list and search"),
+        }
+    }
 }
 
 pub(super) fn value(state: &MemoryState, raw: &str) -> Value {
@@ -252,7 +311,12 @@ mod tests {
             );
         }
         let list = tools();
-        assert_eq!(list.as_array().expect("tools").len(), 4);
+        assert_eq!(list.as_array().expect("tools").len(), 5);
+        assert_eq!(list[4]["name"], "memory_usage");
+        assert_eq!(
+            list[4]["inputSchema"]["properties"]["action"]["enum"],
+            json!(["retrieve", "list", "search"])
+        );
         assert_eq!(list[0]["name"], "memory_search");
         assert_eq!(list[0]["inputSchema"]["properties"]["limit"]["default"], 5);
         let defaults = Options::read(&json!({})).expect("defaults");
@@ -267,6 +331,46 @@ mod tests {
             Options::read(&json!({"source_type":{}})).is_err(),
             "never silently widen filter"
         );
+    }
+
+    #[test]
+    fn action_alias_only_builds_read_requests() {
+        for bad in [
+            json!({}),
+            json!({"action":"store","key":"k","value":"x"}),
+            json!({"action":"delete","key":"k"}),
+            json!({"action":"memory_store"}),
+            json!({"action":"search","query":"wrong field"}),
+            json!({"action":"search","value":false,"key":"k"}),
+            json!({"action":"retrieve","key":""}),
+            json!({"action":"list","namespace":[]}),
+        ] {
+            assert!(Usage::read(&bad).is_err());
+        }
+        assert_eq!(
+            Usage::read(&json!({"action":"list","namespace":"*","limit":2})).unwrap(),
+            Usage::List(json!({"namespace":"*","limit":100}))
+        );
+        assert_eq!(
+            Usage::read(&json!({"action":"retrieve","namespace":"","key":"k","value":"ignored"}))
+                .unwrap(),
+            Usage::Retrieve(json!({"namespace":"default","key":"k"}))
+        );
+        for (value, expected) in [("query", "query"), ("", "fallback")] {
+            let Usage::Search(input) = Usage::read(
+                &json!({"action":"search","namespace":"*","value":value,"key":"fallback",
+                "source_type":"agent","full":true,"limit":3,"snippet_chars":14,"min_score":0.2}),
+            )
+            .unwrap() else {
+                panic!("expected search")
+            };
+            assert_eq!(input["query"], expected);
+            let opts = Options::read(&input).unwrap();
+            assert_eq!(opts.namespace, "*");
+            assert_eq!(opts.source_type.as_deref(), Some("agent"));
+            assert!(opts.full);
+            assert_eq!((opts.limit, opts.chars, opts.floor), (3, 14, 0.2));
+        }
     }
 
     fn rows() -> Value {

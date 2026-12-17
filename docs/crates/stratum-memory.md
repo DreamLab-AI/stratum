@@ -130,11 +130,13 @@ The shared reader applies these rules by default.
 
 For isolated comparison on an authorised single-user host, add `--compact-search` to a private shared-schema reader. Use a separate database role with SELECT privileges on a restored fixture, a separate socket with mode 600 and a reviewed embedding fingerprint. Leave the Agentbox MCP registration and writer in place. Never expose a shared reader to a multi-member profile.
 
-The service makes the PostgreSQL session read-only, checks the shared layout before binding and advertises only search, retrieve, list and health. It refuses team mode, tenant vectors, grant sockets and both write overrides. An empty or personal database fails startup. The option is off by default.
+The service makes the PostgreSQL session read-only, checks the shared layout before binding and advertises search, retrieve, list, health and the read-only `memory_usage` alias. It refuses team mode, tenant vectors, grant sockets and both write overrides. An empty or personal database fails startup. The option is off by default.
 
 - Search defaults to namespace `default`, five results, a 0.55 score floor and 300 UTF-16 code units per snippet. Set `limit` up to 200, `min_score`, `snippet_chars` or `full` per call. Long values carry `truncated` and the original length in `chars`. Retrieve the full entry before relying on it.
 - Search with namespace `*` excludes the protected list. An exact `source_type` filters candidates before ranking. Omit it or use `*` for all sources. The embedder receives at most 2,000 UTF-16 code units of the query. Keyword fallback reports `degraded` and skips the cosine threshold. A configured pin still fails closed on embedding errors.
 - Retrieve and list use an exact namespace, defaulting to `default`. A literal `*` on those tools cannot expand the search. Retrieve returns evidence fields when present. List defaults to 100 entries ordered by creation time.
+
+- Older clients can call `memory_usage` with `{"action":"search","value":"release checklist","namespace":"project-state"}`. Search falls back to `key` when `value` is absent or empty. The other actions are `retrieve` with a key and `list` with a fixed limit of 100. The alias applies the same namespace rules as the direct tools. Store, delete and unknown actions fail before any query. For cross-version comparisons use direct search for source filters. The compact alias honours `source_type`, while the Agentbox alias ignores it.
 
 The comparison below runs the original pure response formatter on synthetic data. Set `STRATUM_TEST_MEMORY_TOOLS` to the absolute path of a trusted checkout’s `mcp/servers/lib/memory-tools.js`. Node runs only for this optional test.
 

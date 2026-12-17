@@ -952,6 +952,11 @@ async fn call_tool(state: &MemoryState, name: &str, args: &Value) -> anyhow::Res
     // Policy first: a refused call never reaches argument parsing or a query.
     admit(state.schema_mode, state.shared_writes, name)?;
     match name {
+        "memory_usage" if state.compact_search => match compact::Usage::read(args)? {
+            compact::Usage::Retrieve(input) => tool_retrieve(state, &input).await,
+            compact::Usage::List(input) => tool_list(state, &input).await,
+            compact::Usage::Search(input) => tool_search(state, &input).await,
+        },
         "memory_store" => tool_store(state, args).await,
         "memory_retrieve" => tool_retrieve(state, args).await,
         "memory_search" => tool_search(state, args).await,
