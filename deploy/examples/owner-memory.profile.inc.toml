@@ -1,0 +1,17 @@
+# Single-owner installations only. Append to a private copy of the base
+# profile before building the workspace and any combined member profiles.
+# The matching hub configuration belongs on the same dedicated host.
+# The operator's existing governed memory, written only by its own server
+# (decision D16). The hub starts one server process per connection
+# (kind = "per_connection", name "shared-memory"); the workspace holds no
+# database password and has no route to the database.
+[[feature]]
+name = "shared-memory"
+requires = ["socket:/run/sidecars/shared-memory.sock"]
+
+[feature.mcp.shared-memory]
+command = "/usr/local/bin/stratum-ws-bridge"
+args = ["stdio", "--socket", "/run/sidecars/shared-memory.sock"]
+
+[[feature.instruction]]
+text = "Durable project and personal facts go through the `shared-memory` tools (`memory_store`, `memory_search`, `memory_retrieve`), not into files in the workspace. A search hit is a snippet: retrieve the key before relying on it."

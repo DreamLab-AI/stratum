@@ -148,7 +148,13 @@ fn the_shipped_example_parses() {
     );
     let config = Config::parse(&without_env_file).unwrap_or_else(|e| panic!("{e}"));
     let names: Vec<&str> = config.servers().iter().map(Server::name).collect();
-    assert_eq!(names, ["web-researcher", "estate-memory"]);
+    assert_eq!(names, ["web-researcher"]);
+    assert_eq!(config.socket_paths().len(), 1);
+    let owner = include_str!("../../../deploy/examples/owner-memory.hub.inc.toml");
+    let config = Config::parse(&format!("{without_env_file}\n{owner}")).expect("owner hub");
+    assert!(config
+        .socket_paths()
+        .contains(&config.socket_dir().join("shared-memory.sock")));
     assert_eq!(config.socket_paths().len(), 2);
 }
 

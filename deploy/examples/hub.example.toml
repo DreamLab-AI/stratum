@@ -70,20 +70,6 @@ user = "stratum-mcp"
 # hub's log must not. "journal" copies each line into the log.
 stderr = "count"
 
-# A per-connection server: its own socket, <socket_dir>/estate-memory.sock,
-# and ONE child per connection, stopped when the connection closes. For
-# stateful servers. The name must not end in -<digits>, or the workspace
-# bridge would mistake the socket for a TCP service.
-[[server]]
-name = "estate-memory"
-kind = "per_connection"
-command = "/usr/bin/docker"
-args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
-max_connections = 16             # a connection over this is closed at once
-idle_timeout_secs = 3600         # optional: a session with no traffic for this long is closed
-# `docker exec` needs the Docker socket's group. Membership of that group is
-# host root: whoever controls this server's process controls the host. Run it
-# as its own user, and prefer a Docker socket proxy that allows `exec` into
-# this one container only.
-user = "stratum-docker"
-group = "docker"
+# A per-connection process isolates a session, but every workspace mounting
+# this directory can open its socket. Keep private services out of this hub.
+# See owner-memory.hub.inc.toml only for a dedicated single-owner host.

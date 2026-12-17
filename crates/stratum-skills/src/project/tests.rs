@@ -2463,3 +2463,43 @@ fn a_stopped_hub_route_removes_only_its_own_servers_and_links() {
         assert_eq!(out.linked.iter().any(|s| s == "pinned"), live);
     }
 }
+
+#[test]
+fn removing_the_owner_profile_with_a_live_socket_preserves_private_memory() {
+    let fx = Fx::seeded();
+    let base = include_str!("../../../../deploy/workhorse/profile.toml");
+    let addon = include_str!("../../../../deploy/examples/owner-memory.profile.inc.toml");
+    let owner = format!("{base}\n{addon}");
+    let registry = include_str!("../../../../deploy/workhorse/mcp.json");
+    fs::write(fx.dir.path().join("registry.json"), registry).unwrap();
+    let up = ["socket:/run/sidecars/shared-memory.sock"];
+    for (profile, sockets, shared) in [
+        (base, up.as_slice(), false),
+        (owner.as_str(), &[][..], false),
+        (owner.as_str(), up.as_slice(), true),
+        (base, up.as_slice(), false),
+    ] {
+        fx.run(Some(profile), sockets);
+        for file in [
+            ".claude.json",
+            ".mcp.json",
+            ".codex/config.toml",
+            ".gemini/config/mcp_config.json",
+            ".config/opencode/opencode.json",
+        ] {
+            let config = fx.read(file);
+            assert!(
+                config.contains("/run/memory/memory.sock"),
+                "private memory missing from {file}"
+            );
+            assert_eq!(
+                config.contains("/run/sidecars/shared-memory.sock"),
+                shared,
+                "{file}"
+            );
+        }
+        for file in [".claude/CLAUDE.md", ".codex/AGENTS.md"] {
+            assert_eq!(fx.read(file).contains("shared-memory"), shared, "{file}");
+        }
+    }
+}

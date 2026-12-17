@@ -1,0 +1,12 @@
+# Single-owner installations only. Append to the dedicated hub configuration.
+# Supply the absolute command of the existing governed stdio server, running
+# under a dedicated account. Keep its credentials outside the workspace.
+# One child per connection. All children must use the same governed service.
+[[server]]
+name = "shared-memory"
+kind = "per_connection"
+command = "/usr/local/bin/governed-memory-mcp"
+user = "stratum-memory-mcp"
+max_connections = 16
+idle_timeout_secs = 3600
+stderr = "count"

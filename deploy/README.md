@@ -1167,7 +1167,7 @@ A node whose one operator works in their workspace all day (the machine an Agent
 | Member applications | The member’s approved installations use private sockets under `/run/member-apps`. A grant selects the tools available to that member. | [Per-member workhorse stores](../docs/pod-applications.md#per-member-workhorse-stores) |
 | Optional shared services | Every workspace with the shared socket directory can use the configured relay routes. The example enables none. | `stratum-sidecar-relay`, `deploy/host/stratum-sidecar-relay.service`, `deploy/examples/sidecars.example.toml` |
 | MCP registry | The servers every harness gets on attach, merged into each harness's own config without touching servers the owner added | `deploy/workhorse/mcp.json` |
-| Profile | Features that depend on a service on the node (the hub's servers, a shared memory), and the floor's decline recorder, each with the servers, hooks, settings and instruction text it adds. Applied on attach under an ownership ledger; a feature whose service does not answer is left out whole and reported | `deploy/workhorse/profile.toml`, `stratum-skills project --profile`, [`stratum-skills`](../docs/crates/stratum-skills.md) |
+| Profile | Features that depend on a service on the node (the hub's servers, optional single-owner memory), and the floor's decline recorder, each with the servers, hooks, settings and instruction text it adds. Applied on attach under an ownership ledger; a feature whose service does not answer is left out whole and reported | `deploy/workhorse/profile.toml`, `stratum-skills project --profile`, [`stratum-skills`](../docs/crates/stratum-skills.md) |
 | Hub | A host daemon that runs stdio MCP servers and serves them over Unix sockets in the sidecar directory, so the credentials stay on the host. Shared servers answer at `http://stratum-hub:9720/<name>/mcp`; a stateful server gets its own socket and one process per connection | `stratum-hub`, `deploy/host/stratum-hub.service`, `deploy/examples/hub.example.toml`, [`stratum-hub`](../docs/crates/stratum-hub.md) |
 | Model gateway | A host daemon that holds the API keys of the node's model routes and gives each member a socket with the routes granted to them and their budgets. The member's own socket directory is mounted at `/run/gateway` in that member's workspace only; the attach script bridges it to `127.0.0.1:8119`. Run on a host against a stand-in model ([alpha.17](../docs/evidence/step-4c/alpha17-host-run.md), [alpha.18](../docs/evidence/step-4f/alpha18-host-run.md)) and, at alpha.20, a self-hosted model on a private network the node was allowed to reach, with one harness, `opencode` ([alpha.20](../docs/evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)) | `stratum-gateway`, `deploy/host/stratum-gateway.service`, `deploy/examples/gateway.example.toml`, `STRATUM_WORKSPACE_GATEWAY_DIR`, [`stratum-gateway`](../docs/crates/stratum-gateway.md) |
 | Cache | A per-slot directory at `/cache` for cargo, npm, uv and pip caches and temporary build files, outside the fixed-size slot | `STRATUM_WORKSPACE_CACHE_ROOT` |
@@ -1179,6 +1179,23 @@ A node whose one operator works in their workspace all day (the machine an Agent
 Use a private application binding for browser automation, model access and other tools with member-specific permissions. The raw TCP relay cannot check application grants or account for usage. Remove any equivalent shared route when migrating a private tool. Check the existing host configuration separately. Updating the example leaves installed files unchanged.
 
 For a service intentionally shared with every workspace, configure one fixed destination in `/etc/stratum/sidecars.toml`. Choose `connect = "host:port"` for a TCP service or set both `container` and `container_port` for a listener on a container’s loopback. The latter requires root. The relay checks the container identity through Docker on every connection. Reserve `stratum-hub` for the hub daemon. Add one loopback entry per selected name in `STRATUM_WORKSPACE_EXTRA_HOSTS`, avoiding Docker DNS at 127.0.0.11.
+
+### Governed memory on a single-owner host
+
+The standard workhorse uses the member’s private `stratum-memory` bridge at `/run/memory/memory.sock`. Neither the base profile nor the example hub connects to the governed corpus. Keep that corpus offline on multi-member nodes. A private profile cannot restrict direct access to a socket in `/run/sidecars`.
+
+**Existing installations** should inspect `stratum-hub --check --config /etc/stratum/hub.toml`, the raw relay configuration, the mounted directory and any routes to the corpus under other names. Look for `estate-memory.sock` and `shared-memory.sock`. Before admitting another member, withdraw the governed service from the shared hub and stop its sessions. Verify that other members cannot reach it. Rebuild the image and any combined profiles without the feature, then reattach. Check the projection report and review personal harness settings separately. Projection removes its own managed entries. It cannot revoke a socket or remove a member’s own settings.
+
+**Single-owner opt-in** requires an existing authorised governed stdio service. Keep the current writer in charge until the [D16 transfer checks](../docs/design/agentbox-retirement.md) pass. Verify the host is dedicated to this owner and that no other workspace or account can reach the socket directory. Use a private build directory outside the checkout.
+
+```sh
+umask 077
+owner=$(mktemp -d)
+cat deploy/workhorse/profile.toml deploy/examples/owner-memory.profile.inc.toml > "$owner/profile.toml"
+stratum-skills profile check --profile "$owner/profile.toml" --mcp deploy/workhorse/mcp.json
+```
+
+Use that profile in place of `deploy/workhorse/profile.toml` for the dedicated image and as the base for any combined store. Append `deploy/examples/owner-memory.hub.inc.toml` to a private copy of the dedicated hub configuration. Supply the actual absolute command and unprivileged account. Keep credentials in a protected host environment file. Check the resulting file with `stratum-hub --check --config PATH` and verify the planned `shared-memory.sock`. After authorised activation, confirm the owner’s projection and test isolation before relying on it.
 
 ### Building it
 

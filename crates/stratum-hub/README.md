@@ -58,13 +58,11 @@ user = "stratum-mcp"          # an unprivileged user; a server left as root can 
 working_dir = "/var/lib/stratum-hub/web-researcher"
 
 [[server]]
-name = "estate-memory"
+name = "catalogue-session"
 kind = "per_connection"
-command = "/usr/bin/docker"
-args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
+command = "/usr/local/bin/catalogue-mcp"
 max_connections = 16
-user = "stratum-docker"       # `docker exec` is as powerful as the Docker socket:
-group = "docker"               # its group, and host root; use a dedicated user
+user = "stratum-mcp"
 ```
 
 Every table refuses unknown keys. Names match `[a-z0-9][a-z0-9-]{0,62}`;

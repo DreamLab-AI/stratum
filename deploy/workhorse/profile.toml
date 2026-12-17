@@ -68,20 +68,9 @@ requires = ["hub:consultant-perplexity"]
 type = "http"
 url = "http://stratum-hub:9720/consultant-perplexity/mcp"
 
-# The operator's existing governed memory, written only by its own server
-# (decision D16). The hub starts one server process per connection
-# (kind = "per_connection", name "shared-memory"); the workspace holds no
-# database password and has no route to the database.
-[[feature]]
-name = "shared-memory"
-requires = ["socket:/run/sidecars/shared-memory.sock"]
-
-[feature.mcp.shared-memory]
-command = "/usr/local/bin/stratum-ws-bridge"
-args = ["stdio", "--socket", "/run/sidecars/shared-memory.sock"]
-
-[[feature.instruction]]
-text = "Durable project and personal facts go through the `shared-memory` tools (`memory_store`, `memory_search`, `memory_retrieve`), not into files in the workspace. A search hit is a snippet: retrieve the key before relying on it."
+# Private memory uses the registry bridge to /run/memory/memory.sock.
+# The governed corpus requires a separate, single-owner deployment.
+# See deploy/examples/owner-memory.profile.inc.toml.
 
 # The floor's decline recorder (decision D13; contract cases D1 to D17 in
 # docs/expectations/step-4b-profile.md). The floor file tells every agent

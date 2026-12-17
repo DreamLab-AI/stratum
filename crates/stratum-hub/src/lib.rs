@@ -63,13 +63,11 @@
 //! user = "stratum-mcp"          # an unprivileged user; a server left as root can read the host
 //!
 //! [[server]]
-//! name = "estate-memory"
+//! name = "catalogue-session"
 //! kind = "per_connection"
-//! command = "/usr/bin/docker"
-//! args = ["exec", "-i", "example-container", "node", "/opt/example/memory-server.cjs"]
+//! command = "/usr/local/bin/catalogue-mcp"
 //! max_connections = 16
-//! user = "stratum-docker"       # `docker exec` is as powerful as the Docker socket:
-//! group = "docker"               # its group, and host root; use a dedicated user
+//! user = "stratum-mcp"
 //! ```
 //!
 //! # Examples
@@ -83,13 +81,13 @@
 //!     socket_dir = "/var/lib/stratum-sidecars"
 //!
 //!     [[server]]
-//!     name = "estate-memory"
+//!     name = "catalogue-session"
 //!     kind = "per_connection"
-//!     command = "/usr/bin/memory-server"
+//!     command = "/usr/local/bin/catalogue-mcp"
 //!     max_connections = 4
 //!     "#,
 //! )?;
-//! assert_eq!(config.servers()[0].name(), "estate-memory");
+//! assert_eq!(config.servers()[0].name(), "catalogue-session");
 //! assert_eq!(
 //!     config.servers()[0].kind(),
 //!     ServerKind::PerConnection { max_connections: 4 }
@@ -101,7 +99,7 @@
 //!     [[server]]
 //!     name = "memory-8080"
 //!     kind = "per_connection"
-//!     command = "/usr/bin/memory-server"
+//!     command = "/usr/local/bin/catalogue-mcp"
 //!     "#,
 //! )
 //! .is_err());

@@ -23,7 +23,7 @@ The library exposes `Config` (`load`, `parse`, `socket_dir`, `servers`, `socket_
 
 ## Configuration
 
-One TOML file, host-only. Every table refuses unknown keys. The example is `deploy/examples/hub.example.toml`.
+One TOML file, host-only. Every table refuses unknown keys. The example is `deploy/examples/hub.example.toml`. Each workspace mounting this directory can reach all its sockets. A separate process per connection isolates sessions but grants the same service access to each caller. Keep the [single-owner memory configuration](../../deploy/README.md#governed-memory-on-a-single-owner-host) out of multi-member installations.
 
 | Key | Meaning |
 |---|---|
@@ -99,7 +99,7 @@ With `user` set, the hub applies the uid and gid with the standard library's `Co
 
 Left as they are, on purpose:
 
-- **The sidecar relay has no lock.** `crates/stratum-egress/src/bin/stratum_sidecar_relay.rs:197-198` unlinks whatever is at each sidecar socket path in the hub's directory before binding. The hub's lock (`<socket_dir>/.hub.lock`) does not bind the relay, so a second relay, or a sidecar whose socket name equals a hub socket's, can unlink a live socket. Give the relay its own lock and refuse colliding names when it is next changed.
+- **Socket ownership depends on separate namespaces.** The [sidecar relay](stratum-egress.md) takes its own directory lock and reserves `stratum-hub`. The hub rejects per-connection names ending in a hyphen and digits. Keep unrelated listeners out of this directory.
 - **The hub's lock is `flock`,** local to a host; on a network filesystem it may be lost or per-client. The shipped layout does not use one.
 
 - **The socket is owned by the workspace user** (`socket_owner`). The owner of a socket file can `chmod` it, so that user can widen its mode to let others on the host connect. The hub does not check the peer's credentials at accept time. Keep the socket directory out of reach of other accounts.
