@@ -26,6 +26,7 @@ pub(super) struct PrivateHub {
     bridge: PathBuf,
     skills: PathBuf,
     server: String,
+    control: Option<String>,
 }
 
 impl PrivateHub {
@@ -89,6 +90,7 @@ max_connections = 4
             bridge: tool("stratum-ws-bridge"),
             skills: tool("stratum-skills"),
             server,
+            control: std::env::var("STRATUM_TEST_WORKSPACE_CONTROL").ok(),
         };
         this.build_store(id, worker);
         this
@@ -125,11 +127,28 @@ max_connections = 4
         } else {
             self.example_binding();
         }
+        let source = if self.control.is_some() {
+            let source = PathBuf::from(
+                std::env::var_os("STRATUM_TEST_WORKSPACE_SKILLS")
+                    .expect("project skills directory"),
+            );
+            let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/workhorse");
+            for (from, to) in [
+                (source.join("catalogue.toml"), "base.toml"),
+                (deploy.join("profile.toml"), "profile.toml"),
+                (deploy.join("mcp.json"), "mcp.json"),
+            ] {
+                fs::copy(from, root.join(to)).expect("workspace input");
+            }
+            source
+        } else {
+            PathBuf::from(".")
+        };
         self.skills(&[
             "build",
             "--strict",
             "--source",
-            ".",
+            source.to_str().expect("source"),
             "--catalogue",
             "base.toml",
             "--bindings",
@@ -139,6 +158,56 @@ max_connections = 4
             "--out",
             "store",
         ]);
+    }
+
+    // The binding adds one Tier 0 skill. Existing workflows may also use
+    // that installation and have other, independent prerequisites.
+    fn check_binding(&self, report: &serde_json::Value, state: State) -> String {
+        let ready = matches!(state, State::Ready);
+        let index: serde_json::Value = serde_json::from_slice(
+            &fs::read(self.dir.path().join("store/index.json")).expect("store index"),
+        )
+        .expect("decode index");
+        let entries = report["skills"].as_array().expect("skill statuses");
+        let prefix = format!("mcp {}:", self.server);
+        let mut bound = None;
+        for entry in index["skills"].as_array().expect("skills") {
+            if !entry["mcp"]
+                .as_array()
+                .is_some_and(|mcp| mcp.iter().any(|m| m == &self.server))
+            {
+                continue;
+            }
+            let name = entry["name"].as_str().expect("skill name");
+            let status = entries
+                .iter()
+                .find(|item| item["name"] == name)
+                .expect("skill status");
+            let missing = status["missing"]
+                .as_array()
+                .expect("requirements")
+                .iter()
+                .any(|m| m.as_str().is_some_and(|text| text.starts_with(&prefix)));
+            assert_eq!(
+                missing, !ready,
+                "incorrect installation status for {name}: {status}"
+            );
+            if self
+                .dir
+                .path()
+                .join("bound/skills")
+                .join(name)
+                .join("SKILL.md")
+                .is_file()
+            {
+                assert_eq!(status["available"], ready, "{status}");
+                assert!(
+                    bound.replace(name.to_owned()).is_none(),
+                    "multiple package skills"
+                );
+            }
+        }
+        bound.expect("missing package skill for this installation")
     }
 
     fn example_binding(&self) {
@@ -182,6 +251,10 @@ args=['stdio','--socket','/run/member-apps/{server}.sock']
         assert!(output.status.success(), "{output:?}");
     }
 
+    #[expect(
+        clippy::print_stdout,
+        reason = "workspace verification checks all four projections"
+    )]
     pub(super) fn assert_available(&self, state: State) {
         let ready = matches!(state, State::Ready);
         let root = self.dir.path();
@@ -199,7 +272,7 @@ args=['stdio','--socket','/run/member-apps/{server}.sock']
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("check.json")).expect("read check"))
                 .expect("decode check");
-        assert_eq!(report["skills"][0]["available"], ready, "{report}");
+        let name = self.check_binding(&report, state);
         let home = root.join("home");
         fs::create_dir_all(&home).expect("create home");
         self.skills(&[
@@ -217,14 +290,21 @@ args=['stdio','--socket','/run/member-apps/{server}.sock']
             "--state",
             "ledger.json",
         ]);
-        let name = report["skills"][0]["name"].as_str().expect("bound skill");
+
         for (path, skills) in [
             (".claude.json", ".claude/skills"),
             (".codex/config.toml", ".codex/skills"),
             (".gemini/config/mcp_config.json", ".gemini/skills"),
             (".config/opencode/opencode.json", ".config/opencode/skill"),
         ] {
-            let link = home.join(skills).join(name);
+            if let Some(control) = &self.control {
+                assert_ne!(control, &name, "control must be a separate shared skill");
+                assert!(
+                    home.join(skills).join(control).join("SKILL.md").is_file(),
+                    "missing shared skill {skills}/{control}"
+                );
+            }
+            let link = home.join(skills).join(&name);
             assert_eq!(link.is_symlink(), ready, "{skills}/{name}");
             assert_eq!(
                 link.join("SKILL.md").is_file(),
@@ -234,6 +314,9 @@ args=['stdio','--socket','/run/member-apps/{server}.sock']
             let config = fs::read_to_string(home.join(path)).unwrap_or_default();
             assert_eq!(config.contains(&self.server), ready, "{path}: {config}");
             assert!(!config.contains("--key-file"), "signing key path in {path}");
+        }
+        if let Some(control) = &self.control {
+            println!("workspace control {control} with {name} ready={ready}");
         }
     }
 
