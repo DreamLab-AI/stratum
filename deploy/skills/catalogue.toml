@@ -688,19 +688,9 @@ notes = "Generate and validate diagrams locally and check imports with a private
 
 [[skill]]
 name = "game-dev"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = ["gui-tools-service"]
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop claude-flow mention in references/engines-and-testing.md", "drop the blender-job.js path (/opt/agentbox/skills/blender/tools/...) or point at $SKILL_DIR sibling", "state engines are absent: godot-headless.sh/engine-check.sh only run if a godot binary is added", "absorb godot-development's patterns.md as references/godot-patterns.md"]
-notes = "48 agent templates, 38 workflow commands and engine references; mostly prompt material. Godot/Unity/Unreal are not installed (file-only work); Blender goes via the sidecar."
+notes = "The project supplies studio roles and engine references with optional local Godot checks and private Blender sessions."
 
 [[skill]]
 name = "gcloud"
@@ -806,19 +796,9 @@ notes = "Workflow YAML authoring with gh; the ruv-swarm actions commands and cla
 
 [[skill]]
 name = "godot-development"
-action = "merge"
-merge_into = "game-dev"
+action = "drop"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["fold references/patterns.md into game-dev; drop the xr-client/rust path and the visionclaw crate name"]
-notes = "Small single-agent Godot note; engine is not installed and its gdext source path points at Agentbox's host project."
+notes = "The project game-dev workflow includes focused Godot patterns and headless checks."
 
 [[skill]]
 name = "hermes-scheduler"
