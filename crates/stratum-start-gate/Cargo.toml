@@ -1,0 +1,18 @@
+[package]
+name = "stratum-start-gate"
+description = "Internal: the launcher that holds a job's original command until the runner releases the container (issue 129); standard library only, so it builds static for scratch and distroless images"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "stratum-start-gate"
+path = "src/main.rs"
+
+[lints]
+workspace = true

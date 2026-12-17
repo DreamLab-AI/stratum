@@ -3584,6 +3584,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-start-gate"
+version = "0.1.0-alpha.28"
+
+[[package]]
 name = "stratum-store"
 version = "0.1.0-alpha.28"
 dependencies = [

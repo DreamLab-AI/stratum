@@ -33,8 +33,9 @@ use crate::proxy::{
 use crate::runner::{
     call, codes, pty_frame, BlockedEntry, ClientError, ContainerEntry, ContainerList,
     ContainerState, CreateRequest, Created, DaemonInfo, EgressPrepared, ImageFacts, Info,
-    OwnerStopped, RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits, RunnerClient,
-    SlotInfo, SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceEntry, WorkspaceMount,
+    OwnerStopped, Released, RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits,
+    RunnerClient, SlotInfo, SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceEntry,
+    WorkspaceMount,
 };
 
 /// How a [`ScriptedRunner`] answers `POST /v1/slots/{slot}/reserve`.
@@ -104,6 +105,10 @@ pub enum CreateBehaviour {
         /// The `error.code`.
         code: String,
     },
+    /// The start gate holds the job: the container is `running`, the limits
+    /// are verified and the answer has `held: true`. The runner waits for
+    /// `POST /v1/containers/{lease}/release`.
+    Held,
     /// Create the container, then hold the answer for this long, so the
     /// caller's timeout makes the outcome unknown.
     Hang(Duration),
@@ -123,6 +128,8 @@ pub enum RunnerCall {
     BadCreate,
     /// `POST /v1/containers/{lease}/stop`.
     Stop(LeaseId),
+    /// `POST /v1/containers/{lease}/release`.
+    Release(LeaseId),
     /// `POST /v1/owners/{pk}/stop`.
     StopOwner(DidNostr),
     /// `GET /v1/containers`, with the owner if one was asked.
@@ -218,6 +225,7 @@ struct RunnerState {
     delay: Duration,
     unreachable: bool,
     stops_fail: bool,
+    releases_fail: bool,
     owner_stops_fail: bool,
     owner_stops_keeping_workspaces: u32,
     workspaces: Vec<WorkspaceEntry>,
@@ -308,6 +316,7 @@ impl ScriptedRunner {
             delay: Duration::ZERO,
             unreachable: false,
             stops_fail: false,
+            releases_fail: false,
             owner_stops_fail: false,
             owner_stops_keeping_workspaces: 0,
             workspaces: Vec::new(),
@@ -354,6 +363,8 @@ impl ScriptedRunner {
             ImageFacts {
                 image_id: image,
                 volumes,
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
         );
     }
@@ -535,6 +546,12 @@ impl ScriptedRunner {
     /// The call is still recorded.
     pub fn fail_stops(&self) {
         lock(&self.state).stops_fail = true;
+    }
+
+    /// Makes every release fail with 503 `daemon_unavailable`, leaving the
+    /// container held. The call is still recorded.
+    pub fn fail_releases(&self) {
+        lock(&self.state).releases_fail = true;
     }
 
     /// Makes stops work again after [`ScriptedRunner::fail_stops`].
@@ -843,6 +860,7 @@ fn route(request: &Request, state: &Mutex<RunnerState>) -> Option<(u16, Vec<u8>,
         }
         ("POST", ["v1", "containers"]) => create(&request.body, state),
         ("POST", ["v1", "containers", lease, "stop"]) => plain(stop(lease, state)),
+        ("POST", ["v1", "containers", lease, "release"]) => plain(release(lease, state)),
         ("POST", ["v1", "owners", pk, "stop"]) => plain(stop_owner(pk, state)),
         ("POST", ["v1", "workspaces", "ensure"]) => plain(ensure_workspace(request, state)),
         ("GET", ["v1", "containers"]) => plain(list(query, state)),
@@ -1136,10 +1154,11 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
             id: existing.id.clone(),
             state: existing.entry.state,
             limits_verified: true,
+            held: false,
         }));
     }
     let (verified, hang) = match s.create.clone() {
-        CreateBehaviour::Run => (true, Duration::ZERO),
+        CreateBehaviour::Run | CreateBehaviour::Held => (true, Duration::ZERO),
         CreateBehaviour::LimitsNotVerified => (false, Duration::ZERO),
         CreateBehaviour::Hang(hang) => (true, hang),
         CreateBehaviour::Refuse { status, code } => {
@@ -1167,6 +1186,7 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         id: id.clone(),
         state: entry.state,
         limits_verified: verified,
+        held: s.create == CreateBehaviour::Held,
     };
     s.containers.insert(
         request.lease,
@@ -1234,6 +1254,28 @@ fn stop(lease: &str, state: &Mutex<RunnerState>) -> Answer {
                 exit_code: model.entry.exit_code,
             })
         }
+        None => refuse(404, codes::NOT_FOUND, "no container for that lease", None),
+    }
+}
+
+fn release(lease: &str, state: &Mutex<RunnerState>) -> Answer {
+    let Ok(lease) = lease.parse::<LeaseId>() else {
+        return refuse(400, codes::BAD_REQUEST, "malformed lease", Some("lease"));
+    };
+    record(state, RunnerCall::Release(lease));
+    let s = lock(state);
+    if s.releases_fail {
+        return refuse(
+            503,
+            codes::DAEMON_UNAVAILABLE,
+            "scripted: the release did not take effect",
+            None,
+        );
+    }
+    match s.containers.get(&lease) {
+        Some(model) => ok(&Released {
+            state: model.entry.state,
+        }),
         None => refuse(404, codes::NOT_FOUND, "no container for that lease", None),
     }
 }
