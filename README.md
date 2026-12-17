@@ -97,6 +97,8 @@ Shortened output from the host run, with names changed and comments added.
 
 Run an approved image on demand or [schedule it](docs/scheduled-jobs.md) with a cron expression such as `30 6 * * *` and `--tz Europe/London`. After downtime, Stratum makes up at most the latest missed run, or skips it with `--missed skip`. Each installation runs one job at a time.
 
+The source build also supports [one-off jobs](docs/scheduled-jobs.md#run-once-at-a-future-utc-minute). For example, `--calendar "once 2030-01-01T02:00Z" --missed skip` schedules one report and skips it if the node is more than five minutes late.
+
 #### One report, two folders
 
 Suppose you want a daily inventory of files. The bundled [report application](crates/stratum-report/manifests/report.json) lists one folder and writes a JSON digest into another. It needs no access to your private notes.

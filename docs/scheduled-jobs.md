@@ -16,6 +16,21 @@ A member can install an application to run at stated times: every day at 06:30, 
 
 ## For a member
 
+### Run once at a future UTC minute
+
+Use a client and controller built from source with one-off support. The published alpha.28 binaries predate this syntax. Older builds cannot parse a stored one-off calendar. Keep a compatible restore build and a backup from before the first such installation.
+
+```sh
+stratum app install 0123456789abcdef0123456789abcdef --calendar "once 2030-01-01T02:00Z" \
+    --tz UTC --missed skip --origin https://stratum.example --connect 127.0.0.1:7461
+```
+
+Choose a future minute and finish consent before it arrives. The node refuses elapsed times on install or schedule change. A pending grant that activates after the minute has passed gets no backfill. The only accepted one-off form is `once YYYY-MM-DDTHH:MMZ` with the UTC zone. On a change from a local calendar, explicitly set `--tz UTC`.
+
+The one-off uses the ordinary calendar cursor and missed-run policy. With `skip` an occurrence more than 300 seconds late is recorded as missed. Choose `run-latest` only when a late job is still appropriate. After the occurrence there is no further scheduled time. The worker receives the minute ending at the scheduled instant as its period bounds.
+
+A one-off controls automatic dispatch. The installation and its grants remain active, and manual runs in other periods are possible. Inspect the result and withdraw the installation when finished. An external action still needs its own duplicate protection and reconciliation if interrupted.
+
 ### Installing on a calendar
 
 ```sh
@@ -23,7 +38,7 @@ stratum app install 0123456789abcdef0123456789abcdef --calendar "30 6 * * 1-5" \
     --origin https://stratum.example --connect 127.0.0.1:7461
 ```
 
-Before it asks, the client prints the schedule, its next three runs in UTC, the missed-run rule, and the three things a crontab line does not say by itself: times are UTC, at most the latest missed run is made up, and there are never two runs at once. Then it shows the ACL changes as every install does.
+Before it asks, the client prints the schedule, up to three upcoming runs in UTC, the missed-run rule, and the three things a crontab line does not say by itself: times are UTC, at most the latest missed run is made up, and there are never two runs at once. Then it shows the ACL changes as every install does.
 
 `--missed run-latest` (the default) makes up the latest missed run after downtime however late; resuming an installation with `app resume` (after a pause or after a restore) starts afresh from the next scheduled occurrence and does not backfill occurrences missed while disabled; after a restore the times passed are recorded in one `schedule.missed` record with the reason `key_disabled`. This is not the case for a member who was suspended and is resumed, whose schedule does get one run for the latest time that passed under `run-latest` (see "Suspended, then resumed" below). `--missed skip` makes no run more than 300 seconds late: use it for anything that must not act on stale time, such as a job that switches something. An application's author can require `skip`; installing it without `--missed` then takes `skip`, and `--missed run-latest` is refused.
 
@@ -47,7 +62,7 @@ stratum app schedule <installation> pause
 stratum app schedule <installation> resume
 ```
 
-`show` prints the schedule, the missed-run rule, whether it is paused, its revision and its next three runs in UTC. `stratum app show` and `stratum app list` show the schedule too, and `stratum app jobs` shows the time each job was scheduled for.
+`show` prints the schedule, the missed-run rule, whether it is paused, its revision and up to three upcoming runs in UTC. `stratum app show` and `stratum app list` show the schedule too, and `stratum app jobs` shows the time each job was scheduled for.
 
 Every change starts the schedule again from the node's time: nothing that fell earlier runs, and nothing is run to make up for a pause. A job already made is left alone. Each change is recorded in the node's audit log with the old and the new text.
 

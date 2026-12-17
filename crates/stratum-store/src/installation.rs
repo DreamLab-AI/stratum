@@ -29,7 +29,7 @@ use std::fmt;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{
-    CalendarSchedule, DidNostr, MemberState, MinGap, MissedPolicy, UnixTime, CALENDAR_TZ_UTC,
+    CalendarSchedule, DidNostr, MemberState, MissedPolicy, UnixTime, CALENDAR_TZ_UTC,
     MIN_CALENDAR_GAP_SECS,
 };
 
@@ -263,15 +263,17 @@ impl ScheduleBounds {
 
     /// Checks a calendar schedule and its policy.
     ///
-    /// `gap` is the schedule's [`MinGap`] from the time of the request,
-    /// worked out by the caller before the write transaction begins: the
-    /// search is cheap (a millisecond at most) but needs no database.
+    /// Reject elapsed one-off times and apply the gap floor at the request time.
     pub(crate) fn check_calendar(
         &self,
         schedule: &CalendarSchedule,
-        gap: MinGap,
+        now: UnixTime,
         missed: MissedPolicy,
     ) -> Result<(), InstallationError> {
+        if schedule.single_occurrence().is_some_and(|at| at <= now) {
+            return Err(InstallationError::InvalidSchedule);
+        }
+        let gap = schedule.min_gap_from(now);
         if self.skip_only && missed != MissedPolicy::Skip {
             return Err(InstallationError::ScheduleFixed);
         }
@@ -1070,10 +1072,11 @@ impl Store {
                 // The search is the dearest check (milliseconds for a sparse
                 // schedule), so it runs last, after every refusal that
                 // costs a lookup; it needs nothing from the database.
-                let gap = calendar.schedule.min_gap_from(mutation.now());
-                bounds
-                    .schedule
-                    .check_calendar(&calendar.schedule, gap, calendar.missed)?;
+                bounds.schedule.check_calendar(
+                    &calendar.schedule,
+                    mutation.now(),
+                    calendar.missed,
+                )?;
             }
             None if new.schedule_secs != 0 => {
                 bounds.schedule.check_interval(new.schedule_secs)?;
@@ -1879,8 +1882,7 @@ impl Store {
                 // Last, after the replay, existence, owner, state and
                 // `schedule_fixed` refusals: a request that is refused
                 // cheaply never pays for the search.
-                let gap = schedule.min_gap_from(mutation.now());
-                bounds.check_calendar(schedule, gap, missed)?;
+                bounds.check_calendar(schedule, mutation.now(), missed)?;
                 (schedule.as_str(), schedule.tz(), missed, found.paused)
             }
             ScheduleChange::Pause => (old_text, found.tz.as_str(), found.missed, true),

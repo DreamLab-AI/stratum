@@ -254,11 +254,11 @@ impl Session {
     /// "<cron>"] [--missed run-latest|skip] [--workspace none|read|write]
     /// [--yes]`: installs an application in the caller's pod. Signed.
     ///
-    /// **Calendar schedules.** `calendar` is the five cron fields, read in
+    /// **Calendar schedules.** `calendar` is one UTC minute or five cron fields, read in
     /// UTC, already parsed by the node's own parser
     /// ([`CalendarSchedule`]), so a schedule the node would refuse for its
-    /// form never leaves the client. The preview shows the schedule, its
-    /// next three runs in UTC, the missed-run rule in force and
+    /// form never leaves the client. The preview shows the schedule,
+    /// up to three upcoming runs in UTC, the missed-run rule in force and
     /// [`SCHEDULE_STATEMENT`]. A schedule that runs more often than the
     /// node or the application allows, or a policy the application
     /// forbids, is refused by the node (`schedule_too_frequent`,
@@ -518,9 +518,9 @@ impl Session {
     }
 
     /// `stratum app schedule <installation> show`: prints the
-    /// installation's schedule. For a calendar schedule: the five fields
+    /// installation's schedule. For a calendar schedule: the date or fields
     /// and their zone, the missed-run rule, whether it is paused, its
-    /// revision and, unless it is paused, its next three runs in UTC.
+    /// revision and, unless it is paused, up to three upcoming runs in UTC.
     /// Signed.
     ///
     /// # Errors
@@ -600,7 +600,7 @@ impl Session {
     /// [--missed run-latest|skip]`, `… pause` and `… resume`: changes the
     /// installation's calendar schedule. Asks first. Signed.
     ///
-    /// `set` shows the new schedule, its next three runs in UTC and
+    /// `set` shows the new schedule, up to three upcoming runs in UTC and
     /// [`SCHEDULE_STATEMENT`] before it asks. Every change starts the
     /// schedule again from the node's time: nothing that fell earlier
     /// runs, and nothing is run to make up for a pause. A paused schedule
@@ -2199,7 +2199,7 @@ fn check_schedule_answer(command: &ScheduleCommand, now_is: &ScheduleView) -> Re
     )))
 }
 
-/// The next three runs of `calendar` after `now`.
+/// Up to three upcoming runs of `calendar` after `now`.
 fn next_runs(calendar: &CalendarSchedule, now: UnixTime) -> Vec<UnixTime> {
     let mut runs = Vec::with_capacity(3);
     let mut after = now;

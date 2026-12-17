@@ -546,19 +546,9 @@ notes = "The project game-dev workflow includes focused Godot patterns and headl
 
 [[skill]]
 name = "hermes-scheduler"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Daemon (agentbox-ops binary) writing ~/.claude/scheduler; no persistent daemon or cron in a read-only network-less container."
+action = "overlay"
+class = "toolchain"
+notes = "Project reviews timing and cursors locally and schedules approved applications through the member client."
 
 [[skill]]
 name = "hive-mind-advanced"

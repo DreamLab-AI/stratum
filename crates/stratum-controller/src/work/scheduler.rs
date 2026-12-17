@@ -480,6 +480,8 @@ fn candidate(
 /// calendar installation (Step 4f): the period is a minute since the
 /// epoch, its end is that minute (the occurrence, for a scheduled job) and
 /// its start is the occurrence before it under the schedule now in force.
+/// A single scheduled minute has no predecessor. Its window is the
+/// minute ending at the requested instant.
 /// `None` for a manual installation, or when the arithmetic does not fit.
 fn period_bounds(
     installation: &stratum_store::Installation,
@@ -487,6 +489,9 @@ fn period_bounds(
 ) -> Result<Option<(UnixTime, UnixTime)>, stratum_store::DatabaseError> {
     if let Some(calendar) = installation.calendar_schedule()? {
         let bounds = CalendarSchedule::period_time(period).and_then(|end| {
+            if calendar.single_occurrence() == Some(end) {
+                return Some((UnixTime::from_secs(end.as_secs().checked_sub(60)?), end));
+            }
             let before = UnixTime::from_secs(end.as_secs().checked_sub(1)?);
             Some((calendar.latest_at_or_before(before)?, end))
         });

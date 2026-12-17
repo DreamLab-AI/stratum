@@ -672,7 +672,8 @@ enum AppCommand {
     Run(RunArgs),
     /// Show, set, pause or resume an installation's calendar schedule.
     ///
-    /// A calendar schedule is five cron fields, read in UTC or in the zone --tz names (set keeps the zone it has): minute, hour,
+    /// A one-off schedule uses "once YYYY-MM-DDTHH:MMZ" with UTC.
+    /// A recurring schedule uses five cron fields, read in UTC or in the zone --tz names (set keeps the zone it has): minute, hour,
     /// day of month, month, day of week (0 to 6, Sunday 0). After downtime
     /// or a suspension at most the latest missed run is made up, once, and
     /// there are never two runs at once.
@@ -731,7 +732,7 @@ struct InstallArgs {
     )]
     schedule_secs: u64,
 
-    /// Run on a calendar: five cron fields, read in UTC (or --tz), "minute hour
+    /// Run once with "once YYYY-MM-DDTHH:MMZ" in UTC, or use five cron fields, read in UTC (or --tz), "minute hour
     /// day-of-month month day-of-week" (weekday 0 to 6, Sunday 0), each *,
     /// a number, a list a,b, a range a-b, or a step */n or a-b/n. Names,
     /// @ macros, L, W, # and ? are refused, and so is a schedule that
@@ -828,7 +829,7 @@ enum ScheduleAction {
 
 #[derive(Debug, Args)]
 struct ScheduleSetArgs {
-    /// The new schedule: five cron fields, "minute hour day-of-month month
+    /// The new schedule accepts "once YYYY-MM-DDTHH:MMZ" with --tz UTC or five cron fields, "minute hour day-of-month month
     /// day-of-week" (weekday 0 to 6, Sunday 0). Times are read in the zone
     /// the installation has now unless --tz names one.
     #[arg(long, value_name = "CRON")]

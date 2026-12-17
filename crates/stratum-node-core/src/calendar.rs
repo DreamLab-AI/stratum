@@ -1,7 +1,8 @@
-//! Calendar schedules: a restricted five-field cron, evaluated in UTC or in
-//! an IANA time zone.
+//! Calendar schedules support one UTC minute or recurring five-field cron
+//! in UTC or an IANA time zone. A single occurrence uses
+//! `once YYYY-MM-DDTHH:MMZ` and has no following occurrence.
 //!
-//! A [`CalendarSchedule`] is the text `minute hour day-of-month month
+//! A recurring [`CalendarSchedule`] is the text `minute hour day-of-month month
 //! day-of-week`. Each field is `*`, a number, a list `a,b`, a range `a-b`,
 //! or a step `*/n` or `a-b/n`. Day of week is 0 to 6 with Sunday 0. An
 //! **occurrence** is a whole minute of the schedule's zone that every field
@@ -135,6 +136,8 @@ pub enum CalendarRule {
     TooLong,
     /// An `@` macro such as `@daily`.
     Macro,
+    /// A single occurrence needs a valid date and a whole UTC minute.
+    Once,
     /// Not exactly five fields.
     FieldCount,
     /// A month or weekday name such as `JAN` or `mon`.
@@ -172,6 +175,7 @@ impl CalendarRule {
         match self {
             Self::TooLong => "too_long",
             Self::Macro => "macro",
+            Self::Once => "once",
             Self::FieldCount => "field_count",
             Self::Name => "name",
             Self::LastDay => "last_day",
@@ -194,6 +198,7 @@ impl CalendarRule {
         match self {
             Self::TooLong => "the schedule is longer than 256 bytes",
             Self::Macro => "@ macros are not accepted; write the five fields",
+            Self::Once => "use once YYYY-MM-DDTHH:MMZ with a valid date and UTC zone",
             Self::FieldCount => {
                 "a schedule has exactly five fields: minute hour day-of-month month day-of-week"
             }
@@ -367,7 +372,7 @@ pub struct Occurrences {
     pub more: bool,
 }
 
-/// A calendar schedule: five cron fields and the zone they are read in.
+/// A single UTC minute or a recurring calendar with five cron fields and a zone.
 ///
 /// On the wire it is `{"cron":"30 6 * * 1-5","tz":"UTC"}`; `tz` absent
 /// reads as `UTC`, and deserialising validates as [`parse`](Self::parse)
@@ -406,6 +411,7 @@ pub struct CalendarSchedule {
     text: String,
     /// One bit per matching value, bit `v` for value `v`, in field order.
     masks: [u64; 5],
+    once: Option<UnixTime>,
     zone: Zone,
 }
 
@@ -469,14 +475,40 @@ impl fmt::Display for CalendarSchedule {
 impl FromStr for CalendarSchedule {
     type Err = CalendarError;
 
-    /// Parses the five fields, read in UTC.
+    /// Parses a one-off minute or five recurring fields in UTC.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::parse(text, CALENDAR_TZ_UTC)
     }
 }
 
+// Search the same Gregorian conversion used by the display code. Matching
+// the complete fixed-width text rejects impossible dates and noncanonical times.
+fn single_minute(value: &str) -> Option<UnixTime> {
+    if value.len() != 17 || !value.is_ascii() || &value[10..11] != "T" || !value.ends_with('Z') {
+        return None;
+    }
+    let target = format!("{} {} UTC", &value[..10], &value[11..16]);
+    let mut low = 0;
+    let mut high = MAX_CALENDAR_TIME.as_secs() / 60 + 1;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let instant = UnixTime::from_secs(mid * 60);
+        match calendar_time_text(instant).cmp(&target) {
+            std::cmp::Ordering::Equal => return Some(instant),
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+        }
+    }
+    None
+}
+
 impl CalendarSchedule {
-    /// Parses a schedule's five fields and its time zone.
+    /// The sole UTC occurrence, or `None` for a recurring schedule.
+    pub fn single_occurrence(&self) -> Option<UnixTime> {
+        self.once
+    }
+
+    /// Parses a single UTC minute or a recurring schedule with its time zone.
     ///
     /// # Errors
     ///
@@ -492,6 +524,20 @@ impl CalendarSchedule {
             return Err(CalendarError::of(CalendarRule::TooLong));
         }
         let fields: Vec<&str> = cron.split_ascii_whitespace().collect();
+        if fields.first() == Some(&"once") {
+            let ["once", date] = fields.as_slice() else {
+                return Err(CalendarError::of(CalendarRule::Once));
+            };
+            let instant = single_minute(date)
+                .filter(|_| tz == CALENDAR_TZ_UTC)
+                .ok_or_else(|| CalendarError::of(CalendarRule::Once))?;
+            return Ok(Self {
+                text: fields.join(" "),
+                once: Some(instant),
+                masks: [0; 5],
+                zone,
+            });
+        }
         if fields.first().is_some_and(|first| first.starts_with('@')) {
             return Err(CalendarError::of(CalendarRule::Macro));
         }
@@ -516,11 +562,12 @@ impl CalendarSchedule {
         Ok(Self {
             text: fields.join(" "),
             masks,
+            once: None,
             zone,
         })
     }
 
-    /// Returns the five fields, separated by single spaces.
+    /// Returns the schedule text with single spaces between fields.
     pub fn as_str(&self) -> &str {
         &self.text
     }
@@ -552,6 +599,9 @@ impl CalendarSchedule {
     pub fn latest_at_or_before(&self, time: UnixTime) -> Option<UnixTime> {
         if time > MAX_CALENDAR_TIME {
             return None;
+        }
+        if let Some(once) = self.once {
+            return (once <= time).then_some(once);
         }
         if self.zone.is_utc() {
             return self.local_latest(time);
@@ -598,6 +648,9 @@ impl CalendarSchedule {
     pub fn next_after(&self, time: UnixTime) -> Option<UnixTime> {
         if time >= MAX_CALENDAR_TIME {
             return None;
+        }
+        if let Some(once) = self.once {
+            return (once > time).then_some(once);
         }
         if self.zone.is_utc() {
             return self.local_next(time);
@@ -677,7 +730,8 @@ impl CalendarSchedule {
         })
     }
 
-    /// Returns the smallest distance between two occurrences on the fields
+    /// Returns `u64::MAX` for a single occurrence. Otherwise returns
+    /// the smallest distance between two occurrences on the fields
     /// alone, in seconds, midnight and month ends included: what a node
     /// compares with its floor on a clock that never changes.
     /// `*/5 * * * *` gives 300 and `59,0 * * * *` gives 60.
@@ -769,6 +823,9 @@ impl CalendarSchedule {
 
     /// The smallest gap the five fields give on a clock without changes.
     fn local_min_gap_secs(&self) -> u64 {
+        if self.once.is_some() {
+            return u64::MAX;
+        }
         let slots: Vec<u64> = (0..MINUTES_PER_DAY)
             .filter(|slot| self.slot_matches(*slot))
             .collect();

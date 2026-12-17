@@ -680,3 +680,58 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn once_utc_minute_is_exhausted_and_round_trips() {
+    let due = utc(2028, 2, 29, 13, 7);
+    let schedule = parse("once  2028-02-29T13:07Z");
+    assert_eq!(schedule.as_str(), "once 2028-02-29T13:07Z");
+    assert_eq!(schedule.single_occurrence(), Some(at(due)));
+    assert_eq!(schedule.latest_at_or_before(at(due - 1)), None);
+    assert_eq!(schedule.latest_at_or_before(at(due)), Some(at(due)));
+    assert_eq!(schedule.next_after(at(due - 1)), Some(at(due)));
+    assert_eq!(schedule.next_after(at(due)), None);
+    assert_eq!(schedule.min_gap_secs_from(at(0)), u64::MAX);
+    let span = schedule
+        .occurrences_between(at(0), MAX_CALENDAR_TIME, 100)
+        .expect("once");
+    assert_eq!(
+        (span.first, span.last, span.count, span.more),
+        (at(due), at(due), 1, false)
+    );
+    assert_eq!(
+        schedule.occurrences_between(at(due), MAX_CALENDAR_TIME, 100),
+        None
+    );
+    let json = serde_json::to_string(&schedule).expect("wire");
+    assert_eq!(
+        serde_json::from_str::<CalendarSchedule>(&json).expect("parse"),
+        schedule
+    );
+    assert_eq!(
+        parse("once 1970-01-01T00:00Z").single_occurrence(),
+        Some(at(0))
+    );
+    assert_eq!(
+        parse("once 9999-12-31T23:59Z").single_occurrence(),
+        Some(at(MAX_CALENDAR_TIME.as_secs() - 59))
+    );
+}
+#[test]
+fn once_refuses_inexact_or_ambiguous_dates() {
+    for text in [
+        "once",
+        "once 2026-02-29T11:00Z",
+        "once 2100-02-29T00:00Z",
+        "once 2027-01-01T24:00Z",
+        "once 2027-01-01T00:60Z",
+        "once 2027-01-01T00:00:30Z",
+        "once 2027-01-01T00:00+00:00",
+        "once 2027-01-01T00:00Z extra",
+        "once 1969-12-31T23:59Z",
+        "once 2027-01-λT00:00Z",
+    ] {
+        assert_eq!(rule(text), CalendarRule::Once, "{text}");
+    }
+    assert!(CalendarSchedule::parse("once 2027-01-01T00:00Z", "Europe/London").is_err());
+}

@@ -224,7 +224,7 @@ fn installation_error(err: InstallationError) -> Refusal {
         }
         InstallationError::InvalidSchedule => ApiError::bad_request(
             "schedule_secs must be 0 or between 300 and 604800 seconds, and 0 beside a calendar \
-             schedule",
+             schedule. A one-off UTC minute must still be in the future",
         ),
         InstallationError::MemberLimit { limit, .. } => ApiError::coded(
             ErrorCode::MEMBER_LIMIT,

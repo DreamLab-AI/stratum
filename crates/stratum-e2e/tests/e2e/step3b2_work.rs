@@ -1162,6 +1162,38 @@ fn expand_calendar_values(value: &mut Value, first: u64, next: u64, id: &str) {
 #[test]
 #[ignore = "explicit local calendar worker and fixture required"]
 fn external_calendar_contract() {
+    check_external_calendar(&Cadence::Daily);
+}
+
+/// The same approved worker must receive a bounded period and a stable job
+/// identity even though there is no preceding scheduled occurrence.
+#[test]
+#[ignore = "explicit local calendar worker and fixture required"]
+fn external_calendar_contract_once() {
+    check_external_calendar(&Cadence::Once);
+}
+
+enum Cadence {
+    Once,
+    Daily,
+}
+
+fn probe_schedule(kind: &Cadence, probe: &CalendarProbe, now: u64) -> (String, u64, u64) {
+    let today = now / 1440 * 1440 + 60 * probe.hour + probe.minute;
+    let first = if today > now { today } else { today + 1440 };
+    let next = first + 3 * 1440;
+    let calendar = if matches!(kind, Cadence::Once) {
+        let text = stratum_node_core::calendar_time_text(stratum_node_core::UnixTime::from_secs(
+            first * 60,
+        ));
+        format!("once {}Z", text.trim_end_matches(" UTC").replace(' ', "T"))
+    } else {
+        format!("{} {} * * *", probe.minute, probe.hour)
+    };
+    (calendar, first, next)
+}
+
+fn check_external_calendar(kind: &Cadence) {
     let (image, mut manifest, mut probe) = calendar_fixture();
     let mut stack =
         WorkStack::fresh_with_clock(vec![image], &[], &crate::support::now_secs().to_string());
@@ -1179,7 +1211,7 @@ fn external_calendar_contract() {
         .node
         .put(&member, &format!("{input}seed.txt"), b"seed")
         .ok();
-    let calendar = format!("{} {} * * *", probe.minute, probe.hour);
+    let (calendar, first, next) = probe_schedule(kind, &probe, stack.pinned_clock() / 60);
     let id = installation_of(&stack.install(
         &member,
         &app,
@@ -1192,10 +1224,6 @@ fn external_calendar_contract() {
             "run-latest",
         ],
     ));
-    let now = stack.pinned_clock() / 60;
-    let today = now / 1440 * 1440 + 60 * probe.hour + probe.minute;
-    let first = if today > now { today } else { today + 1440 };
-    let next = first + 3 * 1440;
     expand_calendar_values(&mut probe.input, first, next, &id);
     let bytes = serde_json::to_vec(&probe.input).expect("input");
     stack
@@ -1207,7 +1235,14 @@ fn external_calendar_contract() {
         Vec::<Value>::new(),
         "no jobs at installation"
     );
-    for (period, checks) in [(first, probe.first), (next, probe.next)] {
+    let count = match kind {
+        Cadence::Once => 1,
+        Cadence::Daily => 2,
+    };
+    for (period, checks) in [(first, probe.first), (next, probe.next)]
+        .into_iter()
+        .take(count)
+    {
         let job = run_calendar_occurrence(&mut stack, &id, period);
         let resource = member.pod(&format!("{output}{id}.json"));
         let data = stack.node.get(&member, &resource).expect("read job result");
@@ -1223,7 +1258,7 @@ fn external_calendar_contract() {
         );
         assert_eq!(
             job.result_length(),
-            Some(u64::try_from(data.len()).unwrap()),
+            Some(u64::try_from(data.len()).expect("result length")),
             "reported length"
         );
         assert_eq!(
@@ -1251,8 +1286,8 @@ fn external_calendar_contract() {
         .expect("read store");
     assert_eq!(
         store.jobs_of(&id).expect("jobs").len(),
-        2,
-        "only two occurrences should have run"
+        count,
+        "only the expected occurrences should have run"
     );
 }
 

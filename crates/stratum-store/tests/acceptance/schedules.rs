@@ -3774,3 +3774,67 @@ fn a_pending_job_does_not_merge_two_separate_clock_holds() {
     assert_eq!(jobs(&world, INST).len(), 1);
     world.store.verify_audit().expect("valid audit");
 }
+
+#[test]
+fn single_calendar_occurrence_survives_downtime_without_repeating() {
+    const ONCE: &str = "once 2023-11-14T22:20Z";
+    let mut world = world_on(ONCE, MissedPolicy::RunLatest);
+    assert_eq!(consider(&mut world, INST, 10, at(399)), CalendarPass::Idle);
+    let job = made(consider(&mut world, INST, 11, at(900)));
+    assert_eq!(job.scheduled_for(), Some(mark(1)));
+    assert_eq!(job.period(), period(mark(1)));
+    assert_eq!(consider(&mut world, INST, 12, at(900)), CalendarPass::Idle);
+    assert_eq!(
+        consider(&mut world, INST, 13, at(366 * 86400)),
+        CalendarPass::Idle
+    );
+    assert_eq!(jobs(&world, INST).len(), 1);
+
+    let mut stale = world_on(ONCE, MissedPolicy::Skip);
+    let CalendarPass::Moved {
+        job: None,
+        missed: Some(record),
+    } = consider(&mut stale, INST, 10, at(701))
+    else {
+        panic!("expected one skipped occurrence")
+    };
+    assert_eq!(record.count, 1);
+    assert_eq!(
+        consider(&mut stale, INST, 11, at(86400)),
+        CalendarPass::Idle
+    );
+    assert_eq!(jobs(&stale, INST), Vec::<Job>::new());
+    assert_eq!(missed_records(&stale).len(), 1);
+}
+
+#[test]
+fn past_once_is_refused_on_install_and_set_without_mutation() {
+    let mut world = world_with(MissedPolicy::RunLatest);
+    let owner = did(OWNER);
+    let past = "once 2023-11-14T22:15Z";
+    let before = snapshot(world.store.path());
+    let create = world.mutation(owner, "past-install", "install", at(130));
+    let new = new_installation(88, 0, Some(calendar(past, MissedPolicy::Skip)));
+    assert_eq!(
+        world
+            .store
+            .create_installation(&create, &new, &InstallBounds::UNBOUNDED, ok),
+        Err(InstallationError::InvalidSchedule)
+    );
+    let change = world.mutation(owner, "past-set", "change", at(130));
+    let set = ScheduleChange::Set {
+        schedule: past.parse().expect("valid minute"),
+        missed: None,
+    };
+    assert_eq!(
+        world.store.change_installation_schedule(
+            &change,
+            &hex_id(INST),
+            &set,
+            &InstallBounds::UNBOUNDED.schedule,
+            ok
+        ),
+        Err(InstallationError::InvalidSchedule)
+    );
+    assert_unchanged(&world, &before, "past one-off");
+}

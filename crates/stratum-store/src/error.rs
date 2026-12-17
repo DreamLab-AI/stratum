@@ -656,8 +656,8 @@ pub enum InstallationError {
     #[error("signer is not the installation's owner")]
     NotOwner,
     /// `schedule_secs` is neither 0 nor between 300 and 604800, or it is
-    /// above 0 beside a calendar schedule.
-    #[error("schedule is neither 0 nor between 300 and 604800 seconds, or names an interval beside a calendar")]
+    /// above 0 beside a calendar schedule, or a one-off time has passed.
+    #[error("schedule is neither 0 nor between 300 and 604800 seconds, names an interval beside a calendar, or specifies a one-off time that has passed")]
     InvalidSchedule,
     /// The member already holds `limits.installations_per_tenant`
     /// installations that are `pending_consent` or `active`
