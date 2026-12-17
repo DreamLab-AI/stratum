@@ -260,7 +260,7 @@ The environment variables `STRATUM_START_GATE` and `STRATUM_START_GATE_DIR` do t
 
 **The deployment order.** The controller must have the release call before the runner's flags are turned on. A controller without it never sends a release, so every gated job would sit held until its lease deadline. Upgrade the controller first, check it, then restart the runner with the flags.
 
-**Not run on a host:** the rootless daemon binding the shim file and the release directory; the shim under a read-only root, all capabilities dropped and no-new-privileges, in scratch, distroless and musl images; the scope staying in place with the final limits while the job is held, and the 2 s poll being enough; a fast successful exit, failed verification with no payload side effect, and an interrupted start (the runner killed between start and release, and again after the marker was written), each on a real rootless daemon.
+**Not run on a host:** the shim as PID 1 of a container, where it has no SIGTERM handler, so that a stop of a held container waits the full 10 s grace before SIGKILL (the fake engine does not show this); the rootless daemon binding the shim file and the release directory; the shim under a read-only root, all capabilities dropped and no-new-privileges, in scratch, distroless and musl images; the scope staying in place with the final limits while the job is held, and the 2 s poll being enough; a fast successful exit, failed verification with no payload side effect, and an interrupted start (the runner killed between start and release, and again after the marker was written), each on a real rootless daemon.
 
 ## Known issues in `0.1.0-alpha.18`: the egress overlay
 

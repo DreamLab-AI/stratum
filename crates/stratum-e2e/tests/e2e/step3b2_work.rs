@@ -555,8 +555,11 @@ fn g129_a_gated_job_whose_limits_do_not_apply_never_runs_its_payload() {
     assert_eq!(stack.audited("lease.started", &job_id), 0, "never started");
     assert_eq!(stack.audited("job.succeeded", &job_id), 0, "no success");
     assert_gated(&stack);
-    // The held container ran no payload: it wrote nothing to its standard
-    // output or error.
+    // A weak corroboration only: the report job writes to its standard
+    // output or error when it fails, so a payload that ran with no lease
+    // would normally leave something here. The proof that the gate was on is
+    // `assert_gated`, and that a kill while held runs nothing is the fake
+    // engine's `g129_a_kill_while_held_ends_in_137_and_nothing_is_spawned`.
     let output: String = stack
         .fake
         .job_output()

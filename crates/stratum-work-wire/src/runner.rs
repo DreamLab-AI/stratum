@@ -581,14 +581,15 @@ pub struct ImageFacts {
     pub image_id: ImageId,
     /// The image configuration's `Volumes` entries; approval refuses any.
     pub volumes: Vec<String>,
-    /// The image configuration's `Entrypoint`, empty when it has none.
-    /// The runner reads it to build a held job's command; it is left out of
-    /// the answer when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The image configuration's `Entrypoint`, empty when it has none. The
+    /// runner reads it from the daemon to build a held job's command. It is
+    /// runner-internal and never serialised, so `GET /v1/images/{image_id}`
+    /// answers exactly what it always has.
+    #[serde(skip)]
     pub entrypoint: Vec<String>,
-    /// The image configuration's `Cmd`, empty when it has none; left out of
-    /// the answer when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The image configuration's `Cmd`, empty when it has none; runner-internal
+    /// and never serialised, like `entrypoint`.
+    #[serde(skip)]
     pub cmd: Vec<String>,
 }
 
