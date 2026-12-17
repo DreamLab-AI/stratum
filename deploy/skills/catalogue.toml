@@ -944,19 +944,9 @@ notes = "Dispatcher over Agentbox's skills estate, claude-flow routing and an ag
 
 [[skill]]
 name = "skill-tuning"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Needs the skillopt-lab harness in a private workspace path (not shipped) and subscription CLIs for the optimiser loop; no rollout infrastructure in the target."
+action = "overlay"
+class = "toolchain"
+notes = "Project supplies a replicated local evaluator and Dream review exports."
 
 [[skill]]
 name = "sparc-methodology"

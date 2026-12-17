@@ -153,6 +153,8 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Bring your own workflows.** Projects can [build a standalone catalogue](docs/crates/stratum-skills.md#named-applications) or [replace a skill](docs/crates/stratum-skills.md#reviewed-project-replacements) in the [Agentbox migration catalogue](deploy/skills/catalogue.toml). A workflow names an application once. The builder selects the installation bound to each member. For example, a project can render a handbook and check source citations locally, then request drafting help through an approved model service. The local steps still work offline.
 
+**Test a skill change.** A project can package a local evaluator with a [workspace skill](docs/crates/stratum-skills.md). Try a patch and a rewrite on the same tasks, pick one on validation results and check it against the original on unseen tasks. The optional [Dream review](docs/pod-applications.md) application can record a plan and paired outcomes while the member keeps private examples and traces locally.
+
 A project can also split work between a member and an operator. For example, a member prepares a PyTorch training run in a coding workspace. The operator reviews the inputs and runs the job on one device. The member checks the returned weights against the receipt without needing a GPU or Docker socket.
 
 <details>
