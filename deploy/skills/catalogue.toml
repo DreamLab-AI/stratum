@@ -393,19 +393,9 @@ notes = "curl against the Ceramic search API with a bearer key; useless without 
 
 [[skill]]
 name = "chrome-cdp"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "sidecar"
-tier0 = false
-commands = ["node", "curl"]
-python = []
-node = []
-sidecars = ["browsercontainer"]
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop agentbox.sh browsercontainer up/health and the docker/VNC sections", "default target browsercontainer:9223 (CDP) and :8931 (MCP); drop localhost:5903 VNC", "drop the docker-compose TREAT_AS_SECURE note or say to ask the operator"]
-notes = "Raw CDP over WebSocket to the shared Chrome; cdp.mjs is plain Node. Overlaps the browser skill but gives raw domain calls and WebGPU diagnostics."
+notes = "Collect traces and graphics diagnostics through a member browser installation."
 
 [[skill]]
 name = "citation-audit"
@@ -608,19 +598,9 @@ notes = "Prompt-only audit rubric, lenses and templates."
 
 [[skill]]
 name = "diagram-design"
-action = "adapt"
-merge_into = ""
-class = "toolchain"
-tier0 = false
-commands = ["python3", "magick", "drawio-extract", "mermaid-extract"]
-python = []
-node = []
-sidecars = ["browsercontainer"]
-mcp = ["browser-gpu"]
-credentials = []
-egress_hosts = []
-rewrites = ["drawio-extract and mermaid-extract are Agentbox-baked binaries: add them to the image or drop the import-drawio / import-mermaid routes", "PNG export route 1 refers to pele-render / mmdc: keep only if mmdc is installed, else use the browser-sidecar route", "Remove 'ImageMagick is in the image' / 'baked' phrasing", "The generated HTML and SVG link Google Fonts at view time (fonts.googleapis.com); not a build-time need"]
-notes = "Large (152 files, 2 MB of templates and examples) but self-contained HTML/SVG; the only live need is a browser or magick for PNG export. Other hosts in the audit (w3.org, purl.org, simpleicons) are XML namespaces or icon references."
+action = "overlay"
+class = "prompt"
+notes = "Use project-local design profiles and optional private preview capture."
 
 [[skill]]
 name = "diagrams-as-code"
@@ -1026,19 +1006,9 @@ notes = "Claude Code hook and slash-command layer with its own Node MCP server b
 
 [[skill]]
 name = "leptos"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["cargo", "wasm-pack", "cargo-leptos", "node"]
-python = []
-node = ["@playwright/test"]
-sidecars = ["browsercontainer"]
-mcp = ["stratum-memory"]
-credentials = []
-egress_hosts = ["docs.rs", "book.leptos.dev"]
-rewrites = ["mcp__claude-flow__memory_search / memory_store (lines ~154-156) -> mcp__stratum-memory__memory_search / memory_store, namespace project-state", "Cross-links to modern-web-guidance, open-design and design-audit must point at carried skills or be removed", "Playwright tests: use the browser-gpu sidecar rather than a local Playwright install, or keep @playwright/test as optional project dev dependency only", "Add the wasm32-unknown-unknown target to the rust toolchain notes"]
-notes = "Rust-first playbook, large reference set. Needs a Rust toolchain with the wasm32 target and cargo-leptos/trunk installed to /cache (crates.io via the proxy); the build output goes to /cache. No rustup: the image's Nix Rust already carries the wasm32-unknown-unknown standard library. Several of the audit's public hosts are just blog links."
+notes = "Use project Rust tools with optional private browser hydration checks."
 
 [[skill]]
 name = "linkedin"
