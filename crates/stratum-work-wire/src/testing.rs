@@ -212,6 +212,16 @@ enum PtyInput {
     Stalled,
 }
 
+/// A hook a test sets to look at the world when a release arrives.
+#[derive(Clone)]
+struct ReleaseHook(Arc<dyn Fn(LeaseId) + Send + Sync>);
+
+impl std::fmt::Debug for ReleaseHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReleaseHook")
+    }
+}
+
 #[derive(Debug)]
 struct RunnerState {
     info: Info,
@@ -226,6 +236,8 @@ struct RunnerState {
     unreachable: bool,
     stops_fail: bool,
     releases_fail: bool,
+    /// Called with the lease when a release arrives, before it is answered.
+    on_release: Option<ReleaseHook>,
     owner_stops_fail: bool,
     owner_stops_keeping_workspaces: u32,
     workspaces: Vec<WorkspaceEntry>,
@@ -317,6 +329,7 @@ impl ScriptedRunner {
             unreachable: false,
             stops_fail: false,
             releases_fail: false,
+            on_release: None,
             owner_stops_fail: false,
             owner_stops_keeping_workspaces: 0,
             workspaces: Vec::new(),
@@ -552,6 +565,14 @@ impl ScriptedRunner {
     /// container held. The call is still recorded.
     pub fn fail_releases(&self) {
         lock(&self.state).releases_fail = true;
+    }
+
+    /// Calls `hook` with the lease whenever a release arrives, before the
+    /// release is answered, on the double's own thread. A test uses it to
+    /// read what else had happened by then, such as whether a signing
+    /// window was open.
+    pub fn on_release(&self, hook: impl Fn(LeaseId) + Send + Sync + 'static) {
+        lock(&self.state).on_release = Some(ReleaseHook(Arc::new(hook)));
     }
 
     /// Makes stops work again after [`ScriptedRunner::fail_stops`].
@@ -1263,6 +1284,10 @@ fn release(lease: &str, state: &Mutex<RunnerState>) -> Answer {
         return refuse(400, codes::BAD_REQUEST, "malformed lease", Some("lease"));
     };
     record(state, RunnerCall::Release(lease));
+    let hook = lock(state).on_release.clone();
+    if let Some(ReleaseHook(hook)) = hook {
+        hook(lease);
+    }
     let s = lock(state);
     if s.releases_fail {
         return refuse(

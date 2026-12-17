@@ -228,6 +228,30 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         app.work().wake(&WakeCause::Lease { lease, owner });
         return Ended::Stale;
     }
+    if created.held {
+        // The window is open and the limits are verified: now the payload
+        // may run. A release that fails leaves it held, so the attempt is
+        // counted and the retry is safe: nothing has executed.
+        if let Err(err) = runner.release(lease).await {
+            tracing::warn!(lease = %lease, error = %err, "releasing the held container failed; the attempt fails");
+            let _ = super::runner::close_window(app, app_pk, lease).await;
+            if let Err(err) = runner.stop(lease).await {
+                tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
+            }
+            expire(
+                app,
+                lease,
+                owner,
+                ExpiryCause::ClaimLost {
+                    container_started: true,
+                },
+            )
+            .await;
+            drop(guard);
+            app.work().wake(&WakeCause::Lease { lease, owner });
+            return Ended::Refused;
+        }
+    }
     let lease_hex = lease.to_hex();
     let name = created.name;
     let started = with_store(app, move |store, now| {

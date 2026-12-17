@@ -877,6 +877,96 @@ fn e3b_15_limits_not_applied_fail_the_attempt() {
     assert_eq!(jobs["jobs"][0]["attempts"], 1);
 }
 
+/// Issue 129: a held create is released once, and only after the signing
+/// window is open; the lease then starts as it does without the gate.
+#[test]
+fn g129_a_held_create_is_released_only_after_the_window_opens() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xaa, 0xba, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    let at_release = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let seen = std::sync::Arc::clone(&at_release);
+        let admin_socket = signer_admin.clone();
+        let pk = seeded.pk;
+        work.runner.on_release(move |_lease| {
+            seen.lock().expect("lock").push(windows(&admin_socket, pk));
+        });
+    }
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
+    });
+    assert_eq!(
+        *at_release.lock().expect("lock"),
+        vec![1],
+        "one release, with the window already open"
+    );
+    let calls = work.runner.calls();
+    let create = calls
+        .iter()
+        .position(|call| matches!(call, RunnerCall::Create(_)))
+        .expect("a create");
+    let release = calls
+        .iter()
+        .position(|call| matches!(call, RunnerCall::Release(_)))
+        .expect("a release");
+    assert!(create < release, "created, then released: {calls:?}");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, RunnerCall::Release(_)))
+            .count(),
+        1,
+        "released once"
+    );
+    assert_eq!(
+        windows(&signer_admin, seeded.pk),
+        1,
+        "the window stays open"
+    );
+}
+
+/// Issue 129: a release that fails closes the window, stops the container
+/// and counts the attempt; the lease never starts.
+#[test]
+fn g129_a_failed_release_closes_the_window_and_counts_the_attempt() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xab, 0xbb, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    work.runner.fail_releases();
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the attempt failed", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Expired)
+    });
+    assert_eq!(job_state(&work.node, &job).attempts(), 1, "counted");
+    assert_eq!(
+        audit_count(&work.node, action::LEASE_STARTED),
+        0,
+        "never started"
+    );
+    assert_eq!(windows(&signer_admin, seeded.pk), 0, "the window is closed");
+    let calls = work.runner.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, RunnerCall::Release(_))),
+        "a release was tried: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| matches!(call, RunnerCall::Stop(_))),
+        "the container was stopped: {calls:?}"
+    );
+    let causes = audit_details(&work.node, action::LEASE_EXPIRED, "cause");
+    assert_eq!(causes, vec!["claim_lost".to_owned()]);
+}
+
 /// The values of `key` in every audit record named `name`, oldest first.
 fn audit_details(node: &Node, name: &str, key: &str) -> Vec<String> {
     node.store()
