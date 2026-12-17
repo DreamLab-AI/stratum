@@ -82,19 +82,9 @@ notes = "Pure jj CLI recipes; jj binary must be added to the image. jj git push/
 
 [[skill]]
 name = "anatomy"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node"]
-python = []
-node = []
-sidecars = ["browsercontainer"]
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Standalone node builders for isometric SVG figures; capture.mjs wants a Chrome, which the browsercontainer sidecar can supply. FOAM_PASS is an incidental hit, not a requirement."
+notes = "Build local technical illustrations with Node. Optional figure-preview checks run in disposable Chromium profiles."
 
 [[skill]]
 name = "architecture-studio"
