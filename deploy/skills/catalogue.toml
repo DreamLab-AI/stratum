@@ -469,19 +469,9 @@ notes = "Use project-local design profiles and optional private preview capture.
 
 [[skill]]
 name = "diagrams-as-code"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node", "git"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Zero-dependency node generator with a vendored in-process renderer; only needs node >= 18 and git. The *_KEY credential hits are code identifiers."
+notes = "Use stratum-diagram-index with the project’s offline renderer."
 
 [[skill]]
 name = "docs-alignment"
@@ -869,19 +859,9 @@ notes = "Manim Community clips rendered with Cairo; heavy (cairo, pango, ffmpeg,
 
 [[skill]]
 name = "mermaid-diagrams"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = true
-commands = ["mmdc", "pele-render", "magick"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Pele renders in-process with no browser, mmdc is its shim; PNG needs ImageMagick. The puppeteer.json template is then unused. Light, frequent use."
+notes = "Use stratum-mermaid with the project’s offline renderer."
 
 [[skill]]
 name = "meta-xr-sdk"
