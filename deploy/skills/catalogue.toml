@@ -1052,19 +1052,9 @@ notes = "guidance.sh runs the modern-web-guidance npm package through `npm exec`
 
 [[skill]]
 name = "motion-designer"
-action = "adapt"
-merge_into = ""
-class = "sidecar"
-tier0 = false
-commands = ["ffmpeg", "ffprobe", "node", "motion-render", "jq", "yt-dlp"]
-python = ["numpy", "yt-dlp"]
-node = []
-sidecars = ["browsercontainer"]
-mcp = []
-credentials = []
-egress_hosts = ["www.youtube.com", "*.googlevideo.com", "fonts.googleapis.com", "fonts.gstatic.com"]
-rewrites = ["drop ./agentbox.sh browsercontainer up wording: ask the operator if CDP does not answer", "yt-dlp is optional: without it say a holding track was not available", "outputs under /workspace and /cache"]
-notes = "Draws frames in the shared Chrome over CDP (motion-render binary, or node scripts/render.mjs fallback), then ffmpeg-masters to -14 LUFS. Sidecar Chrome loads Google Fonts, so it needs its own outbound access; yt-dlp holding-track step is optional."
+action = "overlay"
+class = "toolchain"
+notes = "Render local canvas films with a disposable browser profile and verify motion and audio in the worker."
 
 [[skill]]
 name = "ontology-augment"
