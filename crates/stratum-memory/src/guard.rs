@@ -436,7 +436,7 @@ ELSE (metadata->>'expires_at')::timestamptz > now() END)";
 
 /// The semantic search query for the shared schema. Parameters: `$1` the
 /// query vector as text, `$2` an exact namespace or NULL, `$3` namespaces to
-/// exclude, `$4` the limit.
+/// exclude, `$4` the limit and `$5` the optional source type.
 ///
 /// The vector index returns a fixed candidate set and a `WHERE` clause only
 /// thins it, so a filter that removes most of the corpus returns almost
@@ -453,7 +453,7 @@ pub(crate) fn vector_search_sql(bind: &NamespaceBind) -> String {
                SELECT namespace, key, value, source_type, embedding FROM memory_entries \
                WHERE embedding IS NOT NULL AND {NOT_EXPIRED_SQL} \
                  AND ($2::text IS NULL OR namespace = $2) \
-                 AND NOT (namespace = ANY($3::text[]))) \
+                 AND NOT (namespace = ANY($3::text[])) AND ($5::text IS NULL OR source_type = $5)) \
              SELECT {COLUMNS} FROM ns \
              ORDER BY embedding <=> $1::text::ruvector(384) LIMIT $4"
         )
@@ -463,7 +463,7 @@ pub(crate) fn vector_search_sql(bind: &NamespaceBind) -> String {
         format!(
             "SELECT {COLUMNS} FROM memory_entries \
              WHERE embedding IS NOT NULL AND {NOT_EXPIRED_SQL} \
-               AND $2::text IS NULL AND cardinality($3::text[]) = 0 \
+               AND $5::text IS NULL AND $2::text IS NULL AND cardinality($3::text[]) = 0 \
              ORDER BY embedding <=> $1::text::ruvector(384) LIMIT $4"
         )
     }
@@ -821,6 +821,10 @@ mod tests {
             let sql = vector_search_sql(&bind);
             assert!(sql.contains("AS MATERIALIZED"), "{ns:?}: subset first");
             let subset_end = sql.find("FROM ns").expect("ranks the subset");
+            assert!(
+                sql.find("source_type = $5").expect("source predicate") < subset_end,
+                "{ns:?}: source selection precedes nearest neighbours"
+            );
             assert!(
                 sql.find("ANY($3").expect("exclusion") < subset_end,
                 "{ns:?}: the filter is inside the subset"

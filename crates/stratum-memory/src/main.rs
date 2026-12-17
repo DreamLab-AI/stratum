@@ -51,6 +51,7 @@
 //! protected namespaces; none of the
 //! governed server's other rules (access control, retention, audit) exist here.
 
+mod compact;
 mod guard;
 mod identity;
 mod team;
@@ -110,6 +111,9 @@ enum TenantVectors {
     about = "Per-tenant external memory MCP sidecar backed by RuVector Postgres"
 )]
 struct Args {
+    /// Use compact Agentbox reads in a read-only shared-schema session.
+    #[arg(long, conflicts_with_all=["own_database","unsafe_shared_writes","grant_socket","team_space","tenant_vectors"])]
+    compact_search: bool,
     /// Add pinned semantic recall to a standalone tenant. Sends values and queries to the embedder.
     #[arg(long, requires="embed_fingerprint",conflicts_with_all=["team_space","own_database","unsafe_shared_writes"])]
     tenant_vectors: Option<TenantVectors>,
@@ -212,6 +216,7 @@ enum Surface {
 }
 
 struct MemoryState {
+    compact_search: bool,
     tenant_vectors: bool,
     team_space: Option<String>,
     db: Client,
@@ -294,6 +299,17 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    if args.compact_search {
+        anyhow::ensure!(
+            args.schema != SchemaArg::Stratum,
+            "compact search requires an existing shared schema"
+        );
+        client
+            .batch_execute(
+                "SET default_transaction_read_only = on; SET search_path = pg_catalog, public",
+            )
+            .await?;
+    }
     // Serialise competing first starts on an empty database, even on different sockets.
     let tx = client.transaction().await?;
     tx.batch_execute("SELECT pg_advisory_xact_lock(1937011309, 1)")
@@ -307,8 +323,18 @@ async fn main() -> anyhow::Result<()> {
         .await?;
         (false, SchemaMode::Stratum)
     } else {
-        init_schema(&tx, args.schema).await?
+        // The compact reader must never attempt standalone schema creation,
+        // even when detection sees an empty database.
+        let schema = if args.compact_search {
+            SchemaArg::Agentbox
+        } else {
+            args.schema
+        };
+        init_schema(&tx, schema).await?
     };
+    if args.compact_search {
+        compact::validate(&tx).await?;
+    }
     if args.tenant_vectors.is_some() {
         anyhow::ensure!(
             schema_mode == SchemaMode::Stratum,
@@ -318,6 +344,7 @@ async fn main() -> anyhow::Result<()> {
     }
     tx.commit().await?;
     let state = Arc::new(MemoryState {
+        compact_search: args.compact_search,
         tenant_vectors: args.tenant_vectors.is_some(),
         team_space: args.team_space,
         db: client,
@@ -756,6 +783,7 @@ async fn handle_rpc(
             "id": id,
             "result": { "tools": match surface {
                 Surface::Member if state.team_space.is_some() => team::tools(),
+                Surface::Member if state.compact_search => compact::tools(),
                 Surface::Member => tool_definitions(state.schema_mode),
                 Surface::Grant => grant_tool_definitions(),
             } }
@@ -1067,7 +1095,7 @@ async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Valu
             })
         }
         SchemaMode::AgentBox => {
-            let bind = namespace_bind(Some(ns), &state.protected_namespaces);
+            let bind = compact::lookup(state, Some(ns));
             let sql = format!(
                 "SELECT namespace, key, value::text, COALESCE(metadata::text, '{{}}'), COALESCE(source_type, '') \
                  FROM memory_entries \
@@ -1082,6 +1110,9 @@ async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Valu
             Ok(match row {
                 Some(r) => {
                     let meta = parse_json_or_null(&r.get::<_, String>(3));
+                    if state.compact_search {
+                        return Ok(compact::retrieved(state, &r, &meta));
+                    }
                     json!({
                         "found": true,
                         "namespace": r.get::<_, String>(0),
@@ -1091,6 +1122,9 @@ async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Valu
                         "metadata": meta,
                     })
                 }
+                None if state.compact_search => {
+                    json!({"action":"retrieve","found":false,"value":null,"namespace":ns,"key":key})
+                }
                 None => json!({ "found": false, "namespace": ns, "key": key }),
             })
         }
@@ -1099,6 +1133,22 @@ async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Valu
 
 async fn tool_search(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
     let query = req_str(args, "query")?;
+    if state.compact_search {
+        let opts = compact::Options::read(args)?;
+        let raw = tool_search_agentbox(
+            state,
+            query,
+            Some(&opts.namespace),
+            opts.limit,
+            opts.source_type.as_deref(),
+        )
+        .await?;
+        let mut result = opts.shape(raw, query)?;
+        if opts.namespace == "*" {
+            result["excluded_namespaces"] = json!(state.protected_namespaces);
+        }
+        return Ok(result);
+    }
     let ns = args.get("namespace").and_then(Value::as_str);
     let limit = args
         .get("limit")
@@ -1108,7 +1158,7 @@ async fn tool_search(state: &MemoryState, args: &Value) -> anyhow::Result<Value>
 
     match state.schema_mode {
         SchemaMode::Stratum => tool_search_stratum(state, query, ns, limit).await,
-        SchemaMode::AgentBox => tool_search_agentbox(state, query, ns, limit).await,
+        SchemaMode::AgentBox => tool_search_agentbox(state, query, ns, limit, None).await,
     }
 }
 
@@ -1172,16 +1222,21 @@ async fn tool_search_agentbox(
     query: &str,
     ns: Option<&str>,
     limit: i64,
+    source: Option<&str>,
 ) -> anyhow::Result<Value> {
     let bind = namespace_bind(ns, &state.protected_namespaces);
     let scope = format!(
-        "($2::text IS NULL OR namespace = $2) AND NOT (namespace = ANY($3::text[])) AND {NOT_EXPIRED_SQL}"
+        "($2::text IS NULL OR namespace = $2) AND NOT (namespace = ANY($3::text[])) AND ($5::text IS NULL OR source_type=$5) AND {NOT_EXPIRED_SQL}"
     );
-    if let Some(vec_str) = maybe_embed(state, query).await? {
+    let prefix = state.compact_search.then(|| compact::prefix(query, 2000));
+    if let Some(vec_str) = maybe_embed(state, prefix.as_deref().unwrap_or(query)).await? {
         let sql = vector_search_sql(&bind);
         let rows = state
             .db
-            .query(&sql, &[&vec_str, &bind.exact, &bind.exclude, &limit])
+            .query(
+                &sql,
+                &[&vec_str, &bind.exact, &bind.exclude, &limit, &source],
+            )
             .await?;
         let results: Vec<Value> = rows
             .into_iter()
@@ -1189,7 +1244,7 @@ async fn tool_search_agentbox(
                 json!({
                     "namespace": r.get::<_, String>(0),
                     "key": r.get::<_, String>(1),
-                    "value": decode_jsonb_text(&r.get::<_, Option<String>>(2).unwrap_or_default()),
+                    "value": compact::value(state, &r.get::<_, Option<String>>(2).unwrap_or_default()),
                     "source_type": r.get::<_, String>(3),
                     "score": r.get::<_, f64>(4),
                 })
@@ -1199,16 +1254,21 @@ async fn tool_search_agentbox(
     }
 
     let like = format!("%{query}%");
+    let order = if state.compact_search {
+        "created_at"
+    } else {
+        "updated_at"
+    };
     let sql = format!(
         "SELECT namespace, key, value::text, COALESCE(source_type, '') \
          FROM memory_entries \
          WHERE (key ILIKE $1 OR value::text ILIKE $1) AND {scope} \
-         ORDER BY updated_at DESC LIMIT $4"
+         ORDER BY {order} DESC LIMIT $4"
     );
     // `$1` is the pattern here; `$2`/`$3` stay the namespace binds shared with the vector query.
     let rows = state
         .db
-        .query(&sql, &[&like, &bind.exact, &bind.exclude, &limit])
+        .query(&sql, &[&like, &bind.exact, &bind.exclude, &limit, &source])
         .await?;
     let results: Vec<Value> = rows
         .into_iter()
@@ -1216,7 +1276,7 @@ async fn tool_search_agentbox(
             json!({
                 "namespace": r.get::<_, String>(0),
                 "key": r.get::<_, String>(1),
-                "value": decode_jsonb_text(&r.get::<_, Option<String>>(2).unwrap_or_default()),
+                "value": compact::value(state, &r.get::<_, Option<String>>(2).unwrap_or_default()),
                 "source_type": r.get::<_, String>(3),
             })
         })
@@ -1229,7 +1289,7 @@ async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
     let limit = args
         .get("limit")
         .and_then(Value::as_i64)
-        .unwrap_or(20)
+        .unwrap_or(if state.compact_search { 100 } else { 20 })
         .clamp(1, 100);
 
     match state.schema_mode {
@@ -1267,13 +1327,18 @@ async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
             Ok(json!({ "count": entries.len(), "entries": entries }))
         }
         SchemaMode::AgentBox => {
-            let bind = namespace_bind(ns, &state.protected_namespaces);
+            let bind = compact::lookup(state, ns);
+            let order = if state.compact_search {
+                "created_at"
+            } else {
+                "updated_at"
+            };
             let sql = format!(
                 "SELECT namespace, key, value::text, COALESCE(source_type, '') \
                  FROM memory_entries \
                  WHERE ($1::text IS NULL OR namespace = $1) \
                    AND NOT (namespace = ANY($2::text[])) AND {NOT_EXPIRED_SQL} \
-                 ORDER BY updated_at DESC LIMIT $3"
+                 ORDER BY {order} DESC LIMIT $3"
             );
             let rows = state
                 .db
@@ -1285,11 +1350,16 @@ async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
                     json!({
                         "namespace": r.get::<_, String>(0),
                         "key": r.get::<_, String>(1),
-                        "value": decode_jsonb_text(&r.get::<_, Option<String>>(2).unwrap_or_default()),
+                        "value": compact::value(state,&r.get::<_, Option<String>>(2).unwrap_or_default()),
                         "source_type": r.get::<_, String>(3),
                     })
                 })
                 .collect();
+            if state.compact_search {
+                return Ok(
+                    json!({"action":"list","namespace":bind.exact,"count":entries.len(),"entries":entries,"storage":"ruvector-postgres"}),
+                );
+            }
             Ok(json!({ "count": entries.len(), "entries": entries }))
         }
     }
@@ -1345,6 +1415,7 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         "entries": count,
         "ruvector_extension": state.ruvector_available,
         "embeddings": embeddings,
+        "compact_search": state.compact_search,
         "tenant_vectors": state.tenant_vectors,
         "tenant_indexed": if state.tenant_vectors { Some(tenant_vectors::indexed(state).await?) } else { None },
         "expected_embedding_fingerprint": state.embed_fingerprint,

@@ -120,11 +120,29 @@ cargo test --locked -p stratum-memory compare_reference_module -- --ignored
 
 ## Shared-table read rules (`agentbox` mode)
 
-Two of the governed server's read rules are followed in search, retrieve and list:
+The shared reader applies these rules by default.
 
 - **Expiry.** The governed server's own rule: a row is hidden when `metadata.expires_at` starts `YYYY-MM-DDT`, Postgres accepts it as a `timestamptz` (`pg_input_is_valid`, so PostgreSQL 16 or later) and that moment is not after `now()`. Absent, non-text, date-only and space-separated values, and values the cast would reject, are shown. The guards sit in a `CASE` before the cast, so a malformed value can never fail a read.
 - **Semantic search.** The vector index returns a fixed candidate set and a filter only thins it, so a search narrowed to a namespace, or `"*"` with its exclusions, selects its rows first and ranks them exactly. Only a search with no namespace uses the index order.
 - **`"*"`.** The namespace `"*"` means every namespace except the protected list, `ruvnet-kb` and `governance-precedents`. Override with `--protected-namespaces` (`STRATUM_MEMORY_PROTECTED_NAMESPACES`, comma-separated; an empty value means the default, never "nothing protected"). A protected namespace is still readable when asked for by name.
+
+## Optional compact shared reads
+
+For isolated comparison on an authorised single-user host, add `--compact-search` to a private shared-schema reader. Use a separate database role with SELECT privileges on a restored fixture, a separate socket with mode 600 and a reviewed embedding fingerprint. Leave the Agentbox MCP registration and writer in place. Never expose a shared reader to a multi-member profile.
+
+The service makes the PostgreSQL session read-only, checks the shared layout before binding and advertises only search, retrieve, list and health. It refuses team mode, tenant vectors, grant sockets and both write overrides. An empty or personal database fails startup. The option is off by default.
+
+- Search defaults to namespace `default`, five results, a 0.55 score floor and 300 UTF-16 code units per snippet. Set `limit` up to 200, `min_score`, `snippet_chars` or `full` per call. Long values carry `truncated` and the original length in `chars`. Retrieve the full entry before relying on it.
+- Search with namespace `*` excludes the protected list. An exact `source_type` filters candidates before ranking. Omit it or use `*` for all sources. The embedder receives at most 2,000 UTF-16 code units of the query. Keyword fallback reports `degraded` and skips the cosine threshold. A configured pin still fails closed on embedding errors.
+- Retrieve and list use an exact namespace, defaulting to `default`. A literal `*` on those tools cannot expand the search. Retrieve returns evidence fields when present. List defaults to 100 entries ordered by creation time.
+
+The comparison below runs the original pure response formatter on synthetic data. Set `STRATUM_TEST_MEMORY_TOOLS` to the absolute path of a trusted checkout’s `mcp/servers/lib/memory-tools.js`. Node runs only for this optional test.
+
+```sh
+cargo test --locked -p stratum-memory compare_agentbox_shaping -- --ignored
+```
+
+The 96 combinations cover limits, snippet lengths, score thresholds and full values. They compare rows, ordering, counts and truncation fields. They cannot establish retrieval quality, optional reranking, read accounting or writer qualification. Follow the [retirement checks](../expectations/agentbox-retirement.md) before considering any change of writer.
 
 ## Known gaps against the governed server
 
@@ -133,7 +151,7 @@ Deliberately not closed (writes are refused by default, so most only matter with
 - A store with no embedder configured writes a row with no embedding; on a conflict without an embedder the old vector stays against the new value.
 - An upsert replaces `metadata` wholesale.
 - A delete removes every row for (namespace, key) whatever wrote it, protected namespaces included.
-- An **omitted** namespace still reads protected namespaces.
+- Without compact search, omitting the namespace on search or list still includes protected namespaces.
 - Access control, retention, audit and the governed server's other rules do not exist here.
 
 ## Verification status
@@ -164,6 +182,7 @@ Every connection setting has a flag and a variable; a flag given on the command 
 | `--pg-user` | `STRATUM_MEMORY_PG_USER` | required | Database user. |
 | `--pg-password-file` | `STRATUM_MEMORY_PG_PASSWORD_FILE` | required | A `0600` file holding the password. |
 | `--schema` | `STRATUM_MEMORY_SCHEMA` | `auto` | `auto`, `stratum` or `agentbox` (above). |
+| `--compact-search` | — | off | Read-only shared-schema comparison with compact search responses. |
 | `--tenant-vectors` | — | off | `new` or `backfill` for one standalone tenant. Requires a pinned embedding endpoint. |
 | `--team-space` | — | off | [Dedicated team service](../team-memory.md) for the operator broker. |
 | `--embed-url` | `STRATUM_MEMORY_EMBED_URL` | none | An OpenAI-compatible embeddings endpoint. With none, the server stores text only and `memory_health` says `degraded`. |

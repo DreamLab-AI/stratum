@@ -457,3 +457,57 @@ fn backfill_pages_skip_completed_and_expired_values() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires initdb and pg_ctl on PATH, run as a non-root user"]
+fn compact_search_refuses_empty_and_tenant_layouts() {
+    let tmp = tempfile::tempdir_in("/tmp").expect("private root");
+    let root = tmp.path();
+    let _db = database(root);
+    let bin = Path::new(env!("CARGO_BIN_EXE_stratum-memory"));
+    let refuse = || {
+        let out = Command::new(bin)
+            .env_clear()
+            .current_dir(root)
+            .arg("--pg-host")
+            .arg(root)
+            .args([
+                "--pg-db",
+                "postgres",
+                "--pg-user",
+                "synthetic",
+                "--pg-password-file",
+                "pass",
+                "--socket",
+                "member/compact",
+                "--mode",
+                "600",
+                "--compact-search",
+            ])
+            .output()
+            .expect("server");
+        assert!(!out.status.success(), "unexpected compact reader");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("requires the existing shared memory layout"),
+            "wrong failure: {out:?}"
+        );
+        assert!(
+            !root.join("member/compact").exists(),
+            "socket must never be bound"
+        );
+    };
+    refuse();
+    let _tenant = server(root, bin);
+    let member = root.join("member/mcp");
+    call(
+        &member,
+        "memory_store",
+        &json!({"key":"k","value":"personal"}),
+    );
+    refuse();
+    assert_eq!(
+        call(&member, "memory_retrieve", &json!({"key":"k"}))["value"],
+        "personal"
+    );
+}
