@@ -887,19 +887,9 @@ notes = "Use the project design library and optional local scanner and private m
 
 [[skill]]
 name = "paper-orchestra"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["paper-orchestra", "latexmk", "pdfinfo", "pdftotext", "sha256sum", "tar"]
-python = ["matplotlib"]
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["export.arxiv.org", "api.semanticscholar.org", "api.crossref.org", "api.openalex.org"]
-rewrites = ["drop related_skills not carried (latex-documents, diagram-design, report-builder)", "note that subagent steps run sequentially on harnesses without parallel subagents"]
-notes = "Depends on the paper-orchestra Rust binary from skill-tools, which has to be built into the image. Literature hosts are only for the write-from-idea mode; refine mode is offline."
+notes = "Validate manuscript evidence and submission packages locally. Use separately approved research tools for public source discovery."
 
 [[skill]]
 name = "payment-router"

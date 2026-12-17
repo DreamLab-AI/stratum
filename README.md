@@ -144,7 +144,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 - Designers can check HTML and diagrams locally, then measure responsive layouts in a private browser.
 - Teams can render Mermaid diagrams offline and check each code citation against the Git revision a diagram describes. Before requesting an independent model review, members can inspect the exact diagrams and call count.
-- Researchers can run a notebook in a fresh kernel, cross-check statistics, typeset the results and detect changes to the data behind a published claim.
+- Researchers can run a notebook in a fresh kernel, cross-check statistics, typeset the results and detect changes to the data behind a published claim. Authors can also check citations and the contents of a submission package.
 - Building designers can estimate floor area from a seat count and check furniture schedules locally without connecting a shared spreadsheet.
 - Coding assistants can load a project’s engineering guidance at startup. Planning and design review work even when a workspace lacks the compiler needed for implementation.
 - Engineers can check that each task links to a specification, then benchmark a change in their own workspace. The experiment journal keeps measurements separate from the source code.
