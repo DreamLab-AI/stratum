@@ -1135,6 +1135,7 @@ fn exercise_bridge(probe: &Probe, id: &str, invoke: impl FnOnce(&[u8]) -> std::p
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CalendarProbe {
+    weekday: Option<u64>,
     hour: u64,
     minute: u64,
     input: Value,
@@ -1163,7 +1164,7 @@ fn expand_calendar_values(value: &mut Value, first: u64, next: u64, id: &str) {
 #[test]
 #[ignore = "explicit local calendar worker and fixture required"]
 fn external_calendar_contract() {
-    check_external_calendar(&Cadence::Daily);
+    check_external_calendar(&Cadence::Recurring);
 }
 
 /// The same approved worker must receive a bounded period and a stable job
@@ -1176,12 +1177,25 @@ fn external_calendar_contract_once() {
 
 enum Cadence {
     Once,
-    Daily,
+    Recurring,
 }
 
 fn probe_schedule(kind: &Cadence, probe: &CalendarProbe, now: u64) -> (String, u64, u64) {
     let today = now / 1440 * 1440 + 60 * probe.hour + probe.minute;
-    let first = if today > now { today } else { today + 1440 };
+    let mut first = if today > now { today } else { today + 1440 };
+    // Unix day zero was Thursday. A weekly probe must use a real matching
+    // occurrence and miss exactly two intervening weeks.
+    if let Some(day) = probe.weekday {
+        assert!(day <= 6, "invalid UTC weekday");
+        first += ((day + 7 - (first / 1440 + 4) % 7) % 7) * 1440;
+        if matches!(kind, Cadence::Recurring) {
+            return (
+                format!("{} {} * * {day}", probe.minute, probe.hour),
+                first,
+                first + 21 * 1440,
+            );
+        }
+    }
     let next = first + 3 * 1440;
     let calendar = if matches!(kind, Cadence::Once) {
         let text = stratum_node_core::calendar_time_text(stratum_node_core::UnixTime::from_secs(
@@ -1251,7 +1265,7 @@ fn check_external_calendar(kind: &Cadence) {
     );
     let count = match kind {
         Cadence::Once => 1,
-        Cadence::Daily => 2,
+        Cadence::Recurring => 2,
     };
     for (period, checks) in [(first, probe.first), (next, probe.next)]
         .into_iter()
@@ -1372,7 +1386,7 @@ fn calendar_fixture() -> (JobImage, Value, CalendarProbe) {
             .expect("fixture"),
     )
     .expect("calendar probe JSON");
-    assert!(probe.hour < 24 && probe.minute < 60, "invalid daily time");
+    assert!(probe.hour < 24 && probe.minute < 60, "invalid UTC time");
     assert_eq!(manifest["profile"], "job", "finite job required");
     assert_eq!(
         manifest["workspace"], "none",

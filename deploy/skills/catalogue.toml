@@ -772,19 +772,9 @@ notes = "The project transcript archiver includes date windows, per-ID resume an
 
 [[skill]]
 name = "podcast-knowledge-ingest"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Weekly cron pipeline over YouTube, the Loom, a private vault and Agentbox lock/flock plumbing; none of it exists there."
+action = "overlay"
+class = "toolchain"
+notes = "Use the project transcript client and private weekly pod review for evidence-backed proposals."
 
 [[skill]]
 name = "prd2build"
