@@ -227,3 +227,99 @@ fn a_relay_restarts_over_a_stale_lock_file_and_a_dead_socket() {
         & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[test]
+fn shipped_relay_config_exposes_no_shared_services() {
+    let output = Command::new(RELAY)
+        .args(["--check", "--config"])
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/examples/sidecars.example.toml"),
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn check_refuses_hub_collision_and_unrecognised_access_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = relay_config(dir.path(), 9720);
+    let valid = std::fs::read_to_string(&cfg).unwrap();
+    for invalid in [
+        valid.replace("one", "stratum-hub"),
+        valid.replace("600", "800"),
+        format!("{valid}member = \"private\"\n"),
+        format!("{valid}[[sidecar]]\nname=\"ONE\"\nport=9720\nconnect=\"localhost:80\"\n"),
+    ] {
+        std::fs::write(&cfg, invalid).unwrap();
+        assert!(!relay(&cfg)
+            .arg("--check")
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    assert!(!dir.path().join("sockets").exists());
+}
+
+#[test]
+fn startup_preserves_unrelated_files_and_symlinked_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = relay_config(dir.path(), 8123);
+    let sockets = dir.path().join("sockets");
+    std::fs::create_dir(&sockets).unwrap();
+    let path = sockets.join("one-8123.sock");
+    std::fs::write(&path, b"keep").unwrap();
+    assert!(!relay(&cfg).output().unwrap().status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    let target = dir.path().join("other");
+    std::fs::rename(&sockets, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &sockets).unwrap();
+    let output = relay(&cfg).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("real socket directory"));
+}
+
+#[test]
+fn stop_leaves_a_replacement_listener_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = relay_config(dir.path(), 8123);
+    let path = dir.path().join("sockets/one-8123.sock");
+    let mut child = Reaped(relay(&cfg).spawn().unwrap());
+    wait_for_file(&path);
+    std::fs::remove_file(&path).unwrap();
+    let _replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let pid = Pid::from_raw(i32::try_from(child.0.id()).unwrap()).unwrap();
+    kill_process(pid, Signal::TERM).unwrap();
+    assert!(child.0.wait().unwrap().success());
+    UnixStream::connect(&path).unwrap();
+}
+
+#[test]
+fn partial_startup_removes_already_bound_sockets() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = relay_config(dir.path(), 8123);
+    // The second path fits a filesystem component but exceeds sockaddr_un.
+    let sockets = dir.path().join("sockets");
+    let nested = sockets.join("x".repeat(60));
+    let config = std::fs::read_to_string(&cfg).unwrap();
+    // Use a short working-directory relative path even on a host with a long TMPDIR.
+    let config = config.replace(
+        sockets.to_str().unwrap(),
+        &format!("sockets/{}", "x".repeat(60)),
+    );
+    std::fs::write(
+        &cfg,
+        format!(
+            "{config}[[sidecar]]\nname=\"{}\"\nport=8090\nconnect=\"localhost:8090\"\n",
+            "y".repeat(60)
+        ),
+    )
+    .unwrap();
+    let out = relay(&cfg).current_dir(dir.path()).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("bind sockets/"));
+    assert!(!nested.join("one-8123.sock").exists());
+}

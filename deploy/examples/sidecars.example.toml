@@ -25,28 +25,19 @@ socket_mode = "600"
 # network-namespace connects at once; those are not configurable.
 idle_timeout_secs = 3600
 
-[[sidecar]]
-name = "systemone"
-port = 8097
-connect = "127.0.0.1:8097"
-
-[[sidecar]]
-name = "xinference"
-port = 9997
-connect = "127.0.0.1:9997"
-
-[[sidecar]]
-name = "comfyui"
-port = 8188
-connect = "127.0.0.1:8188"
-
-[[sidecar]]
-name = "browsercontainer"
-port = 8931
-connect = "192.0.2.10:8931"
-
-[[sidecar]]
-name = "agentbox-hub"
-port = 9720
-container = "agentbox"
-container_port = 9720
+# No shared routes are enabled. A raw relay is reachable by every worker
+# with this directory. Use private pod applications for member-specific
+# tools, quotas and credentials. The hub owns the stratum-hub name.
+# Uncomment only a service intended for all those workers and set a matching
+# loopback name in STRATUM_WORKSPACE_EXTRA_HOSTS.
+#
+# [[sidecar]]
+# name = "shared-docs"
+# port = 8080
+# connect = "127.0.0.1:8080"
+#
+# [[sidecar]]
+# name = "shared-catalogue"
+# port = 8081
+# container = "catalogue"
+# container_port = 8081

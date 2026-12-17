@@ -25,14 +25,14 @@
 //! idle_timeout_secs = 3600                 # a relayed stream quiet this long is closed
 //!
 //! [[sidecar]]
-//! name = "systemone"
+//! name = "shared-docs"
 //! port = 8097
 //! connect = "127.0.0.1:8097"
 //!
 //! [[sidecar]]
-//! name = "agentbox-hub"
+//! name = "shared-catalogue"
 //! port = 9720
-//! container = "agentbox"
+//! container = "catalogue"
 //! container_port = 9720
 //! ```
 
@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -89,6 +89,7 @@ struct Args {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     socket_dir: PathBuf,
     #[serde(default = "default_docker")]
@@ -122,6 +123,7 @@ fn default_docker() -> PathBuf {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Sidecar {
     name: String,
     port: u16,
@@ -153,12 +155,42 @@ impl Sidecar {
                 self.name
             );
         }
+        // The resident hub has a separate instance lock in the same directory.
+        // Its sockets must never be treated as stale relay listeners.
+        if self.name.eq_ignore_ascii_case("stratum-hub") {
+            bail!("stratum-hub is reserved for the resident hub");
+        }
+        if self.port == 0 || self.container_port == Some(0) {
+            bail!("sidecar ports must be non-zero");
+        }
         match (&self.connect, &self.container, self.container_port) {
-            (Some(addr), None, None) => Ok(Target::Tcp(addr.clone())),
-            (None, Some(c), Some(p)) => Ok(Target::Netns {
-                container: c.clone(),
-                port: p,
-            }),
+            (Some(addr), None, None) => {
+                let valid = addr.parse::<SocketAddr>().is_ok_and(|a| a.port() != 0)
+                    || addr.rsplit_once(':').is_some_and(|(host, port)| {
+                        !host.is_empty()
+                            && host
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                            && port.parse::<u16>().is_ok_and(|p| p != 0)
+                    });
+                if !valid {
+                    bail!("expected a TCP host and non-zero port");
+                }
+                Ok(Target::Tcp(addr.clone()))
+            }
+            (None, Some(c), Some(p)) => {
+                if !c.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                    || !c
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    bail!("expected a container name or ID");
+                }
+                Ok(Target::Netns {
+                    container: c.clone(),
+                    port: p,
+                })
+            }
             _ => bail!(
                 "sidecar {}-{}: give either `connect` or `container` with `container_port`",
                 self.name,
@@ -221,11 +253,16 @@ async fn main() -> Result<()> {
     if config.idle_timeout_secs == 0 {
         bail!("idle_timeout_secs must be at least 1");
     }
+    let mode = u32::from_str_radix(config.socket_mode.trim_start_matches("0o"), 8)
+        .with_context(|| format!("socket_mode {:?} is not octal", config.socket_mode))?;
+    if mode > 0o777 {
+        bail!("socket_mode exceeds 0777");
+    }
     let mut seen = BTreeSet::new();
     let mut plan = Vec::new();
     for sc in &config.sidecar {
         let target = sc.target()?;
-        if !seen.insert((sc.name.clone(), sc.port)) {
+        if !seen.insert((sc.name.to_ascii_lowercase(), sc.port)) {
             bail!("sidecar {}-{} is listed twice", sc.name, sc.port);
         }
         plan.push((sc.clone(), target));
@@ -243,17 +280,35 @@ async fn main() -> Result<()> {
     // Before the first socket is bound: a stop at any later time is held until
     // the wait below, so it never leaves the socket files behind.
     let mut stop = stratum_egress::StopSignals::install()?;
-    fs::create_dir_all(&config.socket_dir)
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(&config.socket_dir)
         .with_context(|| format!("create {}", config.socket_dir.display()))?;
+    let meta = config.socket_dir.symlink_metadata()?;
+    if !meta.is_dir()
+        || (meta.uid() != 0 && meta.uid() != rustix::process::geteuid().as_raw())
+        || meta.mode() & 0o022 != 0
+    {
+        bail!("expected a real socket directory owned by root or the relay user without group or other write access");
+    }
     // Before any socket path is touched, one lock for the whole directory:
     // a second relay must not unlink the sockets a running one serves. Held
     // past the removal of the sockets at the end of `main`.
     let _lock = stratum_instance_lock::InstanceLock::acquire_or_exit(
         &config.socket_dir.join(INSTANCE_LOCK),
     )?;
-    fs::set_permissions(&config.socket_dir, fs::Permissions::from_mode(0o755))?;
-    let mode = u32::from_str_radix(config.socket_mode.trim_start_matches("0o"), 8)
-        .with_context(|| format!("socket_mode {:?} is not octal", config.socket_mode))?;
+    // Preflight all paths before replacing any previous listener.
+    for (sc, _) in &plan {
+        let path = sc.socket(&config.socket_dir);
+        match path.symlink_metadata() {
+            Ok(m) if !m.file_type().is_socket() => {
+                bail!("refusing to replace non-socket {}", path.display())
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+    }
     if config.socket_owner.is_none() && mode & 0o077 != 0 {
         tracing::warn!("no socket_owner: every host account can connect to the sidecar sockets");
     }
@@ -264,6 +319,7 @@ async fn main() -> Result<()> {
         netns: Semaphore::new(MAX_NETNS_CONNECTS),
         idle: Duration::from_secs(config.idle_timeout_secs),
     });
+    let mut bound = BoundSockets::default();
     let mut tasks = Vec::new();
     for (sc, target) in plan {
         let path = sc.socket(&config.socket_dir);
@@ -272,6 +328,7 @@ async fn main() -> Result<()> {
         }
         let listener =
             UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
+        bound.track(&path)?;
         // Mode first, while this process still owns the socket: after the
         // chown it would need CAP_FOWNER to change it.
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
@@ -286,10 +343,31 @@ async fn main() -> Result<()> {
         tasks.push(tokio::spawn(accept_loop(listener, target, label, shared)));
     }
     stop.wait().await;
-    for sc in &config.sidecar {
-        let _ = fs::remove_file(sc.socket(&config.socket_dir));
-    }
     Ok(())
+}
+
+// Drop before releasing the directory lock, including on partial startup.
+// A replacement at the same path belongs to somebody else.
+#[derive(Default)]
+struct BoundSockets(Vec<(PathBuf, u64, u64)>);
+impl BoundSockets {
+    fn track(&mut self, path: &Path) -> Result<()> {
+        let meta = path.symlink_metadata()?;
+        self.0.push((path.to_owned(), meta.dev(), meta.ino()));
+        Ok(())
+    }
+}
+impl Drop for BoundSockets {
+    fn drop(&mut self) {
+        for (path, dev, ino) in &self.0 {
+            if path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == (*dev, *ino))
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 /// Accepts on one sidecar socket for ever. An `accept` error is transient
@@ -543,6 +621,19 @@ mod tests {
         let mut s = sc(Some("a:1"), None, None);
         s.name = "../x".into();
         assert!(s.target().is_err());
+    }
+
+    #[test]
+    fn reject_invalid_targets_and_the_resident_hub_namespace() {
+        for endpoint in ["127.0.0.1:0", "host:65536", "host", "http://host:80"] {
+            assert!(sc(Some(endpoint), None, None).target().is_err());
+        }
+        let mut s = sc(Some("[::1]:8080"), None, None);
+        assert!(s.target().is_ok());
+        s.name = "STRATUM-HUB".into();
+        assert!(s.target().is_err());
+        assert!(sc(None, Some("service"), Some(0)).target().is_err());
+        assert!(sc(None, Some("bad/name"), Some(80)).target().is_err());
     }
 
     fn shared(cap: usize, docker: PathBuf) -> Arc<Shared> {
