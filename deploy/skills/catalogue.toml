@@ -930,19 +930,9 @@ notes = "Transform files locally and use an approved private editor for visual i
 
 [[skill]]
 name = "swarm-advanced"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = ["claude-flow"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Entirely claude-flow swarm tooling (mcp__claude-flow__* swarm tools and the claude-flow CLI), which does not exist in the target."
+action = "overlay"
+class = "sidecar"
+notes = "Project-provided parallel task coordination requires the member’s installed board."
 
 [[skill]]
 name = "system-one"

@@ -150,6 +150,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 | Teach several coding assistants the same procedure | [Workspace skill](docs/crates/stratum-skills.md) | Review a pull request against its exact commit |
 | Run a tool beside the member’s files | [Optional workspace command](docs/crates/stratum-skills.md#optional-workspace-commands) | Resize a set of project images with ImageMagick |
 | Keep a tool ready for interactive use | [Supervised sidecar](docs/pod-applications.md) | Check a Markdown snapshot or compare paired test results |
+| Coordinate parallel work | [Member application](docs/pod-applications.md#per-member-workhorse-stores) | Reserve independent tasks and review results in a private pod before combining them |
 | Run a bounded task at a set time | [Calendar job](docs/scheduled-jobs.md) | Rotate a nightly review queue or check a weekly batch of podcast evidence in the member’s pod |
 | Share an expensive local service | [Operator broker](docs/design/extensions.md) | Meter model or speech calls per installation |
 | Look up library documentation | [Member application binding](docs/crates/stratum-skills.md#named-applications) | Resolve a public library and check which version the documentation covers |
