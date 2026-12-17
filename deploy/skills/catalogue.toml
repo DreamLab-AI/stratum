@@ -682,19 +682,9 @@ notes = "Validate manuscript evidence and submission packages locally. Use separ
 
 [[skill]]
 name = "payment-router"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "HTTP 402 payment loop whose only native rail is the Agentbox ledger (PRD-015, ADR-032); x402 and l402 are detect-only. Gated off by default and meaningless without that ledger."
+action = "overlay"
+class = "toolchain"
+notes = "Use the project payment workflow. Keep spending disabled without a private provider, member budget and durable receipt journal."
 
 [[skill]]
 name = "pdf-signing"
