@@ -418,19 +418,9 @@ notes = "Use the project document review and signing workflow."
 
 [[skill]]
 name = "expel-lesson-extractor"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Post-task hook that calls the expel-distil binary and claude-flow hooks, writing to an Agentbox code-harness-lessons namespace behind a privacy-filter port; none of that exists in the target."
+action = "overlay"
+class = "toolchain"
+notes = "Extract scoped lessons from completed runs. Publication and contradictions require explicit review and the private member memory service."
 
 [[skill]]
 name = "explainer"
