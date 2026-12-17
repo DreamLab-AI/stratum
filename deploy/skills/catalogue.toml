@@ -1104,19 +1104,9 @@ notes = "Audits Claude Code transcripts under ~/.claude/projects and Agentbox ru
 
 [[skill]]
 name = "toprank"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["python3", "git", "curl"]
-python = ["google-auth", "google-auth-httplib2", "requests"]
-node = []
-sidecars = []
-mcp = []
-credentials = ["GOOGLE_APPLICATION_CREDENTIALS"]
-egress_hosts = ["searchconsole.googleapis.com", "www.googleapis.com", "oauth2.googleapis.com", "search.google.com", "validator.schema.org"]
-rewrites = ["seo-analysis preflight: remove gcloud install/init/ADC login flow (no browser sign-in, no apt/brew); use a service-account JSON via GOOGLE_APPLICATION_CREDENTIALS", "Remove toprank-update-check, bin/ and the toprank-upgrade and setup skills, plus the $HOME/.claude/skills/stockholm and toprank paths", "Treat Search Console as optional: content-writer, keyword-research, meta-tags and schema-markup skills need no credentials", "geo-content-optimizer points at bencium-aeo; carry or drop together"]
-notes = "Six sub-skills in one; only the Search Console half is credentialed and needs outbound Google APIs. Bundles its own installer and updater machinery, which should be stripped."
+notes = "Use project SEO guides, local reports and optional member Search Console access."
 
 [[skill]]
 name = "tree-search-coder"
