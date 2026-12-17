@@ -973,6 +973,7 @@ fn h8_nothing_shipped_for_a_workspace_names_a_host_outside_the_node() {
         "workhorse/mcp.json",
         "workhorse/profile.toml",
         "workhorse/tools.toml",
+        "workhorse/tools-compat.toml",
         "workhorse/meta-tools.toml",
         "examples/profile.example.toml",
         "examples/profile.gateway.example.toml",

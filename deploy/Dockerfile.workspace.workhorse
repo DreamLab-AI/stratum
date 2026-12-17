@@ -3,12 +3,12 @@
 #
 # Stratum workhorse workspace image: the interactive workspace worker of a
 # single-operator workstation node, with the compilers, language runtimes,
-# document and media tools, Agentbox's skill tools and the four coding
+# document and media tools, workspace tools and the four coding
 # harnesses. A multi-tenant node keeps the slimmer
 # `deploy/Dockerfile.workspace.harnesses`.
 #
 # This is a template: `stratum-skills bundle` stages the build context from
-# the Nix store of an Agentbox host and replaces the `@LAYERS@` line with one
+# a Nix store or pinned toolchain image and replaces the `@LAYERS@` line with one
 # COPY per layer of `deploy/workhorse/tools.toml` (toolchains first,
 # harnesses last):
 #
@@ -144,7 +144,6 @@ ENV PATH=/opt/stratum/bin:/usr/local/bin:/usr/bin:/bin \
     XDG_CACHE_HOME=/cache/xdg \
     CBM_CACHE_DIR=/cache/codebase-memory \
     CBM_RUNTIME_DIR=/home/stratum/.cbm-run \
-    AGENTBOX_CAD_HOME=/cache/cad \
     STRATUM_WORKSPACE_PROFILE=workhorse
 
 # Multi-repo workspaces (meta), read by the `meta` a member runs and, through
@@ -161,3 +160,14 @@ ENV META_DATA_DIR=/workspace/.stratum-auth/meta \
 
 USER 65532:65532
 WORKDIR /workspace
+
+# Check under the runtime UID, including when importing a toolchain by digest.
+RUN set -eu; \
+    for tool in stratum-ws-bridge stratum-floor stratum-sessions stratum-skills; do \
+        "$tool" --help >/dev/null; \
+    done; \
+    for tool in codebase-memory-mcp claude codex agy opencode systemscape cargo rustc node python3; do \
+        test -x "/opt/stratum/bin/$tool"; \
+    done; \
+    . /etc/stratum/toolchain.env; \
+    cargo --version && rustc --version && node --version && python3 --version

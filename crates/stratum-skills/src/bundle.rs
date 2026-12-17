@@ -1,5 +1,5 @@
 //! `stratum-skills bundle`: stage the build context of the workhorse
-//! workspace image from the tools on this host's PATH (Nix store paths).
+//! workspace image from a pinned toolchain image or local Nix tools.
 //!
 //! For each layer of `tools.toml`, bottom to top, every tool is resolved to
 //! its store path and the runtime closure is computed; a store path is copied
@@ -34,6 +34,10 @@ use crate::closure::{closure_with, references_in, STORE};
 
 #[derive(Debug, Deserialize)]
 struct Tools {
+    #[serde(default)]
+    required: Vec<String>,
+    #[serde(default)]
+    portable: bool,
     layer: Vec<Layer>,
     #[serde(default)]
     extra: Extra,
@@ -64,7 +68,8 @@ struct EnvPass {
 /// Inputs to one bundle run.
 #[derive(Debug)]
 pub(crate) struct Inputs<'a> {
-    pub(crate) tools: &'a Path,
+    pub(crate) tools: Option<&'a Path>,
+    pub(crate) toolchain_image: Option<&'a str>,
     pub(crate) out: &'a Path,
     pub(crate) binaries: &'a [PathBuf],
     pub(crate) etc: &'a [PathBuf],
@@ -85,10 +90,26 @@ type Placement = (String, String);
 /// When the tools file cannot be read, a tool resolves outside the store, or
 /// the context cannot be written.
 pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
-    let text =
-        fs::read_to_string(inp.tools).with_context(|| format!("read {}", inp.tools.display()))?;
-    let tools: Tools =
-        toml::from_str(&text).with_context(|| format!("parse {}", inp.tools.display()))?;
+    let tools = match (inp.tools, inp.toolchain_image) {
+        (Some(path), None) => {
+            let text =
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            let tools: Tools =
+                toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+            if tools.portable && !tools.extra.files.is_empty() {
+                bail!("portable toolchains cannot depend on host files outside the store");
+            }
+            Some(tools)
+        }
+        (None, Some(image)) => {
+            check_image(image)?;
+            if inp.etc.iter().any(|p| p.ends_with("toolchain.env")) {
+                bail!("toolchain.env belongs to the pinned toolchain");
+            }
+            None
+        }
+        _ => bail!("choose either --tools or --toolchain-image"),
+    };
     if inp.out.exists() {
         make_writable(inp.out)?;
         fs::remove_dir_all(inp.out).with_context(|| format!("clear {}", inp.out.display()))?;
@@ -110,27 +131,45 @@ pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
         let name = bin.file_name().context("binary name")?;
         fs::copy(bin, inp.out.join("usr/local/bin").join(name))
             .with_context(|| format!("copy {}", bin.display()))?;
-        first_seeds.extend(references_in(bin));
+        if tools.is_some() {
+            first_seeds.extend(references_in(bin));
+        }
     }
-    for (i, layer) in tools.layer.iter().enumerate() {
-        let seeds = if i == 0 {
-            first_seeds.clone()
-        } else {
-            BTreeSet::new()
-        };
-        let dir = format!("layers/{:02}-{}", i + 1, layer.name);
-        total_bytes += stage_layer(
-            inp.out,
-            &dir,
-            layer,
-            seeds,
-            &mut assigned,
-            &mut placements,
-            &mut report,
-        )?;
-        layer_dirs.push(dir);
+    if let Some(tools) = &tools {
+        let env = toolchain_env(tools, &mut first_seeds)?;
+        fs::write(inp.out.join("etc/stratum/toolchain.env"), env)?;
+        for (i, layer) in tools.layer.iter().enumerate() {
+            let seeds = if i == 0 {
+                first_seeds.clone()
+            } else {
+                BTreeSet::new()
+            };
+            let dir = format!("layers/{:02}-{}", i + 1, layer.name);
+            total_bytes += stage_layer(
+                inp.out,
+                &dir,
+                layer,
+                seeds,
+                &mut assigned,
+                &mut placements,
+                &mut report,
+            )?;
+            layer_dirs.push(dir);
+        }
+        for name in &tools.required {
+            if !inp.out.join("opt/stratum/bin").join(name).is_file() {
+                bail!("missing required tool {name} from the Nix store");
+            }
+        }
+        stage_extras(inp, tools, &placements, &mut report)?;
+    } else if let Some(image) = inp.toolchain_image {
+        let _ = writeln!(report, "toolchain image: {image}");
     }
-    stage_extras(inp, &tools, &placements, &mut report)?;
+    for f in inp.etc {
+        let name = f.file_name().context("etc file name")?;
+        fs::copy(f, inp.out.join("etc/stratum").join(name))
+            .with_context(|| format!("copy {}", f.display()))?;
+    }
     write_dockerfile(inp, &layer_dirs)?;
     let _ = writeln!(
         report,
@@ -328,6 +367,12 @@ fn stage_extras(
         .filter(|p| !tools.extra.files.iter().any(|f| f.to_string_lossy() == **p))
         .map(String::as_str)
         .collect();
+    if tools.portable && !unhandled.is_empty() {
+        bail!(
+            "portable toolchain references legacy paths: {}",
+            unhandled.join(", ")
+        );
+    }
     if !unhandled.is_empty() {
         let _ = writeln!(
             report,
@@ -335,18 +380,53 @@ fn stage_extras(
             unhandled.join(", ")
         );
     }
-    let mut env_text =
-        String::from("# The bundling host's toolchain environment (stratum-skills bundle).\n");
+    Ok(())
+}
+
+/// The attach script sources these assignments. In portable builds every
+/// value must be a real store path, including development headers that no
+/// executable necessarily references.
+fn toolchain_env(tools: &Tools, seeds: &mut BTreeSet<String>) -> Result<String> {
+    let mut text = String::from("# Toolchain environment (stratum-skills bundle).\n");
     for var in &tools.env.pass {
+        if !valid_name(var) {
+            bail!("invalid toolchain variable {var:?}");
+        }
         if let Ok(v) = std::env::var(var) {
-            let _ = writeln!(env_text, "{var}={v}");
+            if tools.portable {
+                let path = Path::new(&v);
+                let entry = store_entry_name(path)
+                    .with_context(|| format!("{var} must name a Nix store path"))?;
+                if !path.exists()
+                    || path
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    bail!("invalid store path for {var}");
+                }
+                let (hash, _) = entry.split_once('-').context("invalid store entry")?;
+                seeds.insert(hash.to_owned());
+            }
+            let _ = writeln!(text, "{var}='{}'", v.replace('\'', "'\\''"));
         }
     }
-    fs::write(inp.out.join("etc/stratum/toolchain.env"), env_text)?;
-    for f in inp.etc {
-        let name = f.file_name().context("etc file name")?;
-        fs::copy(f, inp.out.join("etc/stratum").join(name))
-            .with_context(|| format!("copy {}", f.display()))?;
+    Ok(text)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Permit a qualified repository and digest only. The reference is inserted
+/// directly into Dockerfile COPY instructions, never expanded as an ARG.
+fn check_image(image: &str) -> Result<()> {
+    let pattern = regex::Regex::new(
+        r"\A[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[0-9a-f]{64}\z",
+    )?;
+    if !pattern.is_match(image) {
+        bail!("expected registry/repository@sha256:<64 lowercase hex digits>");
     }
     Ok(())
 }
@@ -355,10 +435,25 @@ fn stage_extras(
 fn write_dockerfile(inp: &Inputs<'_>, layer_dirs: &[String]) -> Result<()> {
     let template = fs::read_to_string(inp.template)
         .with_context(|| format!("read {}", inp.template.display()))?;
-    if !template.contains("# @LAYERS@") {
+    if template
+        .lines()
+        .filter(|line| *line == "# @LAYERS@")
+        .count()
+        != 1
+        || !template.contains("# @LAYERS@\n")
+    {
         bail!("{} has no `# @LAYERS@` marker", inp.template.display());
     }
     let mut copies = String::new();
+    if let Some(image) = inp.toolchain_image {
+        for path in [
+            "/nix/store/",
+            "/opt/stratum/bin/",
+            "/etc/stratum/toolchain.env",
+        ] {
+            let _ = writeln!(copies, "COPY --from={image} {path} {path}");
+        }
+    }
     for d in layer_dirs {
         let _ = writeln!(copies, "COPY {d}/ /");
     }
@@ -440,21 +535,51 @@ fn outside_references(dirs: &[PathBuf]) -> Result<BTreeSet<String>> {
         regex::bytes::Regex::new(r"/opt/agentbox/[A-Za-z0-9._/-]+").expect("regex")
     });
     let mut out = BTreeSet::new();
+    let mut buffer = vec![0; 32768];
     for item in dirs
         .iter()
         .flat_map(|d| WalkDir::new(d).follow_links(false))
     {
         let item = item?;
-        if !item.file_type().is_file() || item.metadata().map_or(0, |m| m.len()) > 4 << 20 {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(item.path()) {
-            for m in RE.find_iter(&bytes) {
+        if item.file_type().is_symlink() {
+            let target = fs::read_link(item.path())?;
+            for m in RE.find_iter(target.as_os_str().as_encoded_bytes()) {
                 out.insert(String::from_utf8_lossy(m.as_bytes()).into_owned());
             }
+        } else if item.file_type().is_file() {
+            let mut file = fs::File::open(item.path())
+                .with_context(|| format!("scan {}", item.path().display()))?;
+            scan_legacy(&mut file, &RE, &mut out, &mut buffer)?;
         }
     }
     Ok(out)
+}
+
+/// Keep one maximum Linux path across reads, including when a reference
+/// straddles a boundary in a large executable.
+fn scan_legacy(
+    reader: &mut impl std::io::Read,
+    re: &regex::bytes::Regex,
+    paths: &mut BTreeSet<String>,
+    buf: &mut [u8],
+) -> Result<()> {
+    const OVERLAP: usize = 4096;
+    let mut carry = 0;
+    loop {
+        let count = reader.read(&mut buf[carry..])?;
+        let end = carry + count;
+        let keep = if count == 0 { 0 } else { end.min(OVERLAP) };
+        for m in re.find_iter(&buf[..end]) {
+            if m.start() < end - keep {
+                paths.insert(String::from_utf8_lossy(m.as_bytes()).into_owned());
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        buf.copy_within(end - keep..end, 0);
+        carry = keep;
+    }
 }
 
 fn make_writable(dir: &Path) -> Result<()> {
@@ -466,4 +591,28 @@ fn make_writable(dir: &Path) -> Result<()> {
         bail!("chmod -R u+w {} failed", dir.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_scan_covers_symlinks_large_files_and_read_boundaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bytes = vec![0u8; 32768 - 4];
+        bytes.extend(b"/opt/agentbox/nested/file\0");
+        bytes.resize(5 << 20, 0);
+        bytes.extend(b"/opt/agentbox/at-end");
+        fs::write(dir.path().join("large"), bytes).expect("fixture");
+        symlink("/opt/agentbox/bin/tool", dir.path().join("link")).expect("link");
+        assert_eq!(
+            outside_references(&[dir.path().to_owned()]).expect("scan"),
+            BTreeSet::from([
+                "/opt/agentbox/at-end".to_owned(),
+                "/opt/agentbox/bin/tool".to_owned(),
+                "/opt/agentbox/nested/file".to_owned(),
+            ])
+        );
+    }
 }

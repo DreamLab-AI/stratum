@@ -186,12 +186,18 @@ enum Cmd {
         #[arg(long)]
         member_store: Option<PathBuf>,
     },
-    /// Stage the workhorse workspace image's build context from the tools
-    /// on this host's PATH.
+    /// Stage the workhorse context from local Nix tools or a pinned toolchain image.
     Bundle {
         /// The image's tool list (`deploy/workhorse/tools.toml`).
+        #[arg(
+            long,
+            required_unless_present = "toolchain_image",
+            conflicts_with = "toolchain_image"
+        )]
+        tools: Option<PathBuf>,
+        /// Registry/repository@sha256:digest of a trusted workhorse toolchain.
         #[arg(long)]
-        tools: PathBuf,
+        toolchain_image: Option<String>,
         /// The Dockerfile template, with a `# @LAYERS@` line.
         #[arg(long)]
         template: PathBuf,
@@ -441,13 +447,15 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         ),
         Cmd::Bundle {
             tools,
+            toolchain_image,
             template,
             out,
             binaries,
             etc,
             tar,
         } => run_bundle(&bundle::Inputs {
-            tools: &tools,
+            tools: tools.as_deref(),
+            toolchain_image: toolchain_image.as_deref(),
             out: &out,
             binaries: &binaries,
             etc: &etc,

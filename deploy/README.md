@@ -1161,8 +1161,8 @@ A node whose one operator works in their workspace all day (the machine an Agent
 
 | Part | What it is | Where |
 |---|---|---|
-| Workhorse image | Compilers (gcc, clang, Rust with the musl and wasm targets), Node and Bun, Python with its scientific and document packages (no torch or CUDA: GPU work goes to sidecars), TeX Live, pandoc, ffmpeg, ImageMagick, tesseract, GDAL, Agentbox's skill tools and the four harnesses. Built from the Nix store of an Agentbox host, so the versions are the ones the skills were written against | `deploy/Dockerfile.workspace.workhorse`, `deploy/workhorse/tools.toml` |
-| Skill store | Each approved skill, content-addressed and read-only at `/run/skills`, with its requirements in the front matter | `stratum-skills build`, `deploy/skills/catalogue.toml` |
+| Workhorse image | A trusted toolchain image or a local Nix bundle supplies the coding harnesses, compilers, language runtimes, document and media tools. Check the bundle report for optional commands. | `deploy/Dockerfile.workspace.workhorse`, `deploy/workhorse/tools.toml` |
+| Skill store | Project workflows, content-addressed and read-only at `/run/skills`, with their requirements in the index | `stratum-skills build`, project catalogue |
 | Discovery | Six pinned skills in every harness's own skill directory; the rest through the `stratum-skills` MCP server (`skills_search`, `skills_load`, `skills_list`), which leaves out a skill that cannot work here and says why | `stratum-skills project`, `stratum-skills serve` |
 | Sidecars | A host relay binds one socket per sidecar port; inside the worker, `stratum-ws-bridge sidecars` listens on each sidecar's own loopback address, so `http://comfyui:8188` works while the worker stays on `network_mode: none` | `stratum-sidecar-relay`, `deploy/host/stratum-sidecar-relay.service`, `deploy/examples/sidecars.example.toml` |
 | MCP registry | The servers every harness gets on attach, merged into each harness's own config without touching servers the owner added | `deploy/workhorse/mcp.json` |
@@ -1180,25 +1180,49 @@ A sidecar's target is fixed in `/etc/stratum/sidecars.toml` (`deploy/examples/si
 
 ### Building it
 
-On an Agentbox host (the bundler reads its `/nix/store`), with this repository checked out:
+Build the static workspace binaries for the worker architecture from a clean Stratum checkout. Set `SKILLS` to the project's reviewed directory containing its own `catalogue.toml`. Use fresh destinations for `STORE` and `CTX`. The bundler replaces an existing context directory.
 
 ```sh
-T=x86_64-unknown-linux-musl   # on an arm64 host: aarch64-unknown-linux-musl
-cargo build --release --target $T -p stratum-skills -p stratum-egress -p stratum-floor -p stratum-sessions
+T=x86_64-unknown-linux-musl   # use aarch64-unknown-linux-musl on arm64
+cargo build --locked --release --target "$T" -p stratum-skills -p stratum-egress -p stratum-floor -p stratum-sessions
 B=target/$T/release
-$B/stratum-skills build --source /opt/agentbox/skills --catalogue deploy/skills/catalogue.toml --out <store>
-$B/stratum-skills bundle --tools deploy/workhorse/tools.toml --template deploy/Dockerfile.workspace.workhorse \
-  --out <ctx> --binary $B/stratum-ws-bridge --binary $B/stratum-skills --binary $B/stratum-floor --binary $B/stratum-sessions \
+"$B/stratum-skills" build --strict --source "$SKILLS" --catalogue "$SKILLS/catalogue.toml" --out "$STORE"
+```
+
+See [member stores](../docs/pod-applications.md#per-member-workhorse-stores) for application bindings. Build these per member. Keep the shared image free of bindings and credentials.
+
+#### Workhorse toolchain images
+
+For routine workspace builds set `TOOLCHAIN_IMAGE` to a trusted, architecture-matched registry reference ending in `@sha256:` and the 64 lowercase hex digits of its manifest digest. The staging machine needs only the binaries and deployment files. It can run without a Nix store or Agentbox checkout. The Docker builder needs access to the registry. Pinning fixes the content. Obtain the reference from a trusted release because the workspace executes these tools and sources their environment.
+
+```sh
+"$B/stratum-skills" bundle --toolchain-image "$TOOLCHAIN_IMAGE" \
+  --template deploy/Dockerfile.workspace.workhorse --out "$CTX" \
+  --binary "$B/stratum-ws-bridge" --binary "$B/stratum-skills" --binary "$B/stratum-floor" --binary "$B/stratum-sessions" \
   --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml --etc deploy/workhorse/meta-tools.toml \
   --etc deploy/workspace/tmux.conf --etc deploy/workspace/sessions.toml \
   --etc deploy/workspace/stratum-workspace-attach.sh
 ```
 
-`stratum-skills build` leaves out a catalogued skill it cannot carry (no `SKILL.md`, an unreadable file), prints `skipped <name>: <why>` on standard error and still exits 0; add `--strict` to make the first such skill fail the build.
+The generated Dockerfile imports only `/nix/store`, `/opt/stratum/bin` and `/etc/stratum/toolchain.env`. The worker supplies its own runtime user, attach script, permissions, profile and registry. Additional workspace binaries supplied with `--binary` must be self-contained or have their dependencies in the selected image. The bundler records the reference in `bundle-report.txt`. It makes no registry requests. The Docker build resolves the digest and checks the worker commands as UID 65532.
+
+#### Producing a toolchain
+
+On a trusted Linux build host, provision the tools listed in [tools.toml](workhorse/tools.toml) on PATH from the Nix store. The manifest names required commands. Missing optional commands appear in the report. Review the ffmpeg sibling settings for the builder's packaging. For unwrapped builds use plain `ffmpeg` and `ffprobe`. Each exported variable in `env.pass` must point into the store or be unset. Its store entry joins the closure. Use a fresh `TOOLS_CTX` directory.
+
+```sh
+"$B/stratum-skills" bundle --tools deploy/workhorse/tools.toml \
+  --template deploy/Dockerfile.workhorse.toolchain --out "$TOOLS_CTX"
+cat "$TOOLS_CTX/bundle-report.txt"
+```
+
+Review the report, licence terms, tool versions and generated environment before building and releasing this scratch image in your registry. Record its immutable manifest digest for the worker builds above. This image contains executable dependencies. Keep it separate from member data. To build a single workspace directly on the Nix host, replace `--toolchain-image "$TOOLCHAIN_IMAGE"` with `--tools deploy/workhorse/tools.toml` in the worker command.
+
+[The compatibility manifest](workhorse/tools-compat.toml) preserves the previous host-specific tool list for direct comparison only. Its Mermaid wrappers require the legacy checkout. The portable list omits those wrappers and the old prose, paper, statistics, video, drafting, vault and CAD tools. Keep workflows that rely on them on the compatibility build until their replacements pass their own checks.
 
 For multi-repo workspaces, build the image with `docker build --build-arg WITH_META=1`: a builder stage then fetches meta at the commit pinned in the image definition (`META_COMMIT`, with `META_VERSION`), checks that what it checked out is that commit and that version, and builds it with the lock file the commit carries. That stage needs the network at build time, for the repository and for its crates. Without the argument the stage is not built and the image carries no meta. The stage was built on one host, with `--locked`, in the pinned Rust image and laid over an existing workspace image ([record](../docs/evidence/multi-repo-workspaces/alpha19-host-run.md)); the workhorse image itself has not been built with it. To move the pin, change both arguments together, rebuild, and confirm the tool names with `stratum-skills tool-filter --tools /etc/stratum/meta-tools.toml --audit -- meta-mcp` inside a workspace. See [multi-repo workspaces](../docs/multi-repo-workspaces.md).
 
-`<ctx>/bundle-report.txt` lists each layer's size and any tool that was not found. Build the image in the tenant daemon from a copy of `<ctx>` it can read, and set `STRATUM_WORKSPACE_IMAGE` to its ID.
+Build the workspace image in the tenant daemon from a copy of `$CTX` it can read, and set `STRATUM_WORKSPACE_IMAGE` to its ID.
 
 ### Host side
 

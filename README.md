@@ -146,6 +146,8 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Choose tools independently.** The [workhorse profile](deploy/workhorse/profile.toml) supports three optional workspace commands. ImageMagick processes local files. Web summaries use the member’s model gateway. Gemini URL analysis sends approved public material to Google using the member’s own account. Each needs a separately installed binary and a reviewed project skill for the workflow. The profile checks commands and sockets at attach. Provider access and billing still depend on the account and node policy.
 
+**Reuse a workhorse toolchain.** [Stage the workspace](deploy/README.md#workhorse-toolchain-images) from a trusted image digest and the project's own skills. You can update the workspace binaries, profiles and applications without installing the original build host's tools.
+
 ### Nodes that talk to each other
 
 Each administrator signs an introduction naming the peer, direction and message kinds. Nodes accept messages only from introduced peers. Each message is wrapped for its recipient and travels over TLS 1.3 with hybrid post-quantum key exchange.
