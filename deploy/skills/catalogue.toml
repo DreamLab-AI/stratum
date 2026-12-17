@@ -574,19 +574,9 @@ notes = "Entirely about claude-flow/ruflo hooks and Claude Code hook wiring; Age
 
 [[skill]]
 name = "host-webserver-debug"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Bridges a host dev server over a self-signed HTTPS proxy via the Docker gateway and supervisorctl; the target has network none and no host to reach."
+action = "overlay"
+class = "sidecar"
+notes = "Use the member browser and an operator-approved private HTTPS preview for one development server."
 
 [[skill]]
 name = "imagemagick"

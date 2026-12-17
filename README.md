@@ -211,6 +211,7 @@ A project can also split work between a member and an operator. For example, a m
 <details>
 <summary>Design, publishing and review</summary>
 
+- Developers can inspect an approved HTTPS preview in a private browser and diagnose CORS without exposing a host gateway.
 - Designers can search local palettes and type pairings, save page overrides and audit layouts in a private browser.
 - Frontend teams can scan for native browser alternatives and check FAQ markup against page text offline. Members supply the optional commands through their project catalogue.
 - Authors can review draft prose and metadata, render explanatory animations and typeset books with a member-provided toolchain. These tasks can run offline.
