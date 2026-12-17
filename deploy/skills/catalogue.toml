@@ -763,35 +763,15 @@ notes = "Needs the GPU isaac-sim sidecar, ISAAC_RUNNER_TOKEN, Agentbox's isaac-j
 
 [[skill]]
 name = "jupyter-notebooks"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["python3"]
-python = ["nbformat", "nbclient", "ipykernel", "jupyter-client", "nbconvert"]
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["replace code-interpreter kernel_exec/kernel_inspect steps with nbclient execution of the notebook", "remove the 'nbformat is not baked' warning and install note"]
-notes = "Depends on the code-interpreter kernel MCP, which is not in the target; nbformat-based authoring and nbclient execution can replace it."
+notes = "Use the isolated member notebook environment with a fresh Python kernel."
 
 [[skill]]
 name = "latex-documents"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["pdflatex", "xelatex", "lualatex", "latexmk", "biber", "bibtex"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Plain TeX Live and latexmk workflow with Beamer templates; works offline once TeX packages are in the image (tlmgr install is unavailable, so bake what it needs)."
+notes = "Build reviewed articles and presentations with local report tools."
 
 [[skill]]
 name = "lazy-fetch"
@@ -1031,19 +1011,9 @@ notes = "Every command is a baked Rust binary from skill-tools that must be buil
 
 [[skill]]
 name = "provenance-tracking"
-action = "adapt"
-merge_into = ""
-class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = ["stratum-memory"]
-credentials = []
-egress_hosts = []
-rewrites = ["mcp__claude-flow__memory_store (lines ~81-84) -> mcp__stratum-memory__memory_store"]
-notes = "Markdown sidecar workflow using Read/Write/Grep/WebFetch; memory store is an optional extra."
+action = "overlay"
+class = "toolchain"
+notes = "Bind project artefacts to their local claim ledgers and evidence snapshots."
 
 [[skill]]
 name = "pytorch-ml"
@@ -1243,20 +1213,9 @@ notes = "Use a project workflow bound to a dedicated member browser. Require exp
 
 [[skill]]
 name = "statcraft"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["statcraft-run"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["drop the agentbox `[skills.data_science].statcraft` gate wording", "reference the patched build location instead of lib/statcraft/patches"]
-notes = "Pure-Rust statcraft-run binary does the work; it must be built from the upstream repo with the CSV precision patch, which only exists in Agentbox's build."
-override = "statcraft-run (with the precision patch) is bundled in the workhorse image from the build host's Nix store"
+notes = "Use the project build with stored-value precision checks."
 
 [[skill]]
 name = "stream-chain"
