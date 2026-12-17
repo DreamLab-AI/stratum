@@ -268,19 +268,9 @@ notes = "Compose an evidence-backed walkthrough from local recordings and review
 
 [[skill]]
 name = "codex-companion"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Wraps the Agentbox-baked Codex plugin under /opt/agentbox/plugins and Claude Code slash commands; Codex is a target harness, and hub consultant-codex covers second opinions."
+action = "overlay"
+class = "toolchain"
+notes = "The project supplies a member-side Codex client with reviewed excerpts and a single-use plan."
 
 [[skill]]
 name = "comfyui"
