@@ -47,7 +47,7 @@ On each member's socket, HTTP/1.1, one request per connection.
 | `GET /healthz` | `{"ok": true}` while the process serves. |
 | `GET /readyz` | `{"ready", "ledger", "consent"}`: 200 while the usage database is writable and the consent file readable, otherwise 503. |
 
-Anything else is 404; a known path with the wrong method is 405. There are no embeddings, responses, batches or files endpoints.
+Anything else is 404; a known path with the wrong method is 405 `method_not_allowed`, with an `Allow` header. There are no embeddings, responses, batches or files endpoints.
 
 A refusal has one shape, which clients of both API styles read: `{"type": "error", "error": {"type": <code>, "code": <code>, "message": …}, "stratum": {…}}`.
 
@@ -61,6 +61,7 @@ A refusal has one shape, which clients of both API styles read: `{"type": "error
 | `server_tools_not_allowed` | 403 | The request defines a tool or connector the upstream would run itself, and the route does not set `server_tools = true`. Nothing is sent. |
 | `ledger_unavailable` | 503 | Usage cannot be written, so nothing is sent. |
 | `request_too_large` | 413 | The body is over `max_request_bytes`. |
+| `request_timeout` | 408 | The request body did not arrive within `body_timeout_secs`. |
 | `invalid_request` | 400 | The body is not a JSON object naming a model, has more than 128 top-level fields, asks for `n` above 128, or its output limit is above the route's. |
 | `upstream_unreachable` | 502 | The upstream did not resolve, resolved to no address of the route's kind, refused the connection or failed TLS. Nothing was sent. |
 | `upstream_auth_failed` | 502 | The upstream answered 401 or 403. Its body is not passed on. |
