@@ -39,7 +39,7 @@ The corpus describes what the repository does at the stamped commit. It does not
 ## Diagram index
 
 <!-- BEGIN GENERATED DIAGRAM INDEX -->
-_33 topic files, 185 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
+_43 topic files, 244 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
 
 ### estate
 
@@ -60,6 +60,8 @@ _33 topic files, 185 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | ND-01 | [The controller, composition and boot](node/01-controller-composition-and-boot.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [stratum-controller.md](../../docs/crates/stratum-controller.md), [DDD.md](../../docs/design/DDD.md), [ADR.md](../../docs/design/ADR.md) | D01, D06 |
 | ND-02 | [Identity and signed requests](node/02-identity-and-signed-requests.md) | 6 | classDiagram, sequenceDiagram, flowchart | [stratum-node-core.md](../../docs/crates/stratum-node-core.md), [ADR.md](../../docs/design/ADR.md) | D10, D14 |
 | ND-03 | [Node configuration](node/03-node-configuration.md) | 6 | classDiagram, flowchart, sequenceDiagram | [stratum-node-config.md](../../docs/crates/stratum-node-config.md), [ADR.md](../../docs/design/ADR.md) | D02 |
+| ND-04 | [Durable state](node/04-durable-state.md) | 7 | erDiagram, sequenceDiagram, flowchart, stateDiagram-v2 | [stratum-store.md](../../docs/crates/stratum-store.md), [DDD.md](../../docs/design/DDD.md), [ADR.md](../../docs/design/ADR.md) | D06 |
+| ND-05 | [Membership, admission and pod provisioning](node/05-membership-admission-and-pod-provisioning.md) | 7 | stateDiagram-v2, sequenceDiagram, flowchart | [ADR.md](../../docs/design/ADR.md), [PRD.md](../../docs/design/PRD.md) | D03, D04, D06, D12 |
 | ND-06 | [Key custody, the signer](node/06-key-custody-the-signer.md) | 6 | flowchart, stateDiagram-v2, sequenceDiagram | [stratum-signer.md](../../docs/crates/stratum-signer.md), [ADR.md](../../docs/design/ADR.md) | D04, D12, D14 |
 | ND-07 | [Backup, restore, purge and archive](node/07-backup-restore-purge-and-archive.md) | 6 | sequenceDiagram, flowchart, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [PRD.md](../../docs/design/PRD.md) | D08, D14 |
 | ND-08 | [The controller's HTTP surface](node/08-controller-http-surface.md) | 5 | flowchart, sequenceDiagram | [DDD.md](../../docs/design/DDD.md), [stratum-controller.md](../../docs/crates/stratum-controller.md), [ADR.md](../../docs/design/ADR.md) | D03, D06, D08 |
@@ -73,6 +75,15 @@ _33 topic files, 185 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | GT-03 | [The pod server and its launcher](gate/03-pod-server-launcher.md) | 5 | sequenceDiagram, flowchart | [ADR.md](../../docs/design/ADR.md), [pod-applications.md](../../docs/pod-applications.md) | D04 |
 | GT-04 | [The web page logic](gate/04-web-page-logic.md) | 7 | flowchart, sequenceDiagram, stateDiagram-v2 | [web-surface.md](../../docs/web-surface.md), [web-surface.md](../../docs/expectations/web-surface.md) | D03, D10 |
 | GT-05 | [The browser view and its build](gate/05-browser-view-and-build.md) | 5 | flowchart, sequenceDiagram | [web-surface.md](../../docs/web-surface.md) | D03 |
+
+### work
+
+| ID | Topic | Diagrams | Kinds | Governing | ADRs |
+|----|-------|----------|-------|-----------|------|
+| WK-01 | [Applications, installations and grants](work/01-applications-installations-grants.md) | 6 | classDiagram, sequenceDiagram, stateDiagram-v2, flowchart | [pod-applications.md](../../docs/pod-applications.md), [extensions.md](../../docs/design/extensions.md), [ADR.md](../../docs/design/ADR.md) | D05, D20 |
+| WK-06 | [The pod proxy and the job SDK](work/06-pod-proxy-and-job-sdk.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [stratum-pod-proxy.md](../../docs/crates/stratum-pod-proxy.md), [stratum-node-sdk.md](../../docs/crates/stratum-node-sdk.md) | D04, D05 |
+| WK-07 | [Egress and secrets for applications](work/07-egress-and-secrets.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4f.md](../../docs/expectations/step-4f.md) | D05, D12 |
+| WK-08 | [The report application and probe](work/08-report-application-and-probe.md) | 5 | sequenceDiagram, stateDiagram-v2, classDiagram, flowchart | [pod-applications.md](../../docs/pod-applications.md), [scheduled-jobs.md](../../docs/scheduled-jobs.md) | D05 |
 
 ### workspace
 
@@ -92,6 +103,7 @@ _33 topic files, 185 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | ID | Topic | Diagrams | Kinds | Governing | ADRs |
 |----|-------|----------|-------|-----------|------|
 | FD-01 | [Relay transport and TLS](federation/01-relay-transport-and-tls.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4e.md](../../docs/expectations/step-4e.md) | D07, D14 |
+| FD-02 | [Federation in the node](federation/02-federation-in-the-node.md) | 6 | stateDiagram-v2, sequenceDiagram, flowchart | [ADR.md](../../docs/design/ADR.md), [PRD.md](../../docs/design/PRD.md), [step-4e.md](../../docs/expectations/step-4e.md) | D07 |
 | FD-03 | [Shared memory across nodes](federation/03-shared-memory-across-nodes.md) | 5 | sequenceDiagram, classDiagram, flowchart | [team-memory.md](../../docs/team-memory.md), [memory-grants.md](../../docs/memory-grants.md), [agent-runtime.md](../../docs/design/agent-runtime.md) | D07, D16 |
 | FD-04 | [Federated telemetry](federation/04-federated-telemetry.md) | 5 | stateDiagram-v2, sequenceDiagram, flowchart | [agent-runtime.md](../../docs/design/agent-runtime.md) | D07 |
 
@@ -99,6 +111,9 @@ _33 topic files, 185 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 
 | ID | Topic | Diagrams | Kinds | Governing | ADRs |
 |----|-------|----------|-------|-----------|------|
+| OP-01 | [The stratum client](operations/01-the-stratum-client.md) | 6 | flowchart, sequenceDiagram | [stratum-node-cli.md](../../docs/crates/stratum-node-cli.md), [quick-start.md](../../docs/quick-start.md), [PRD.md](../../docs/design/PRD.md) | D02, D03, D08 |
+| OP-02 | [The operator TUI](operations/02-the-operator-tui.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [README.md](../../README.md), [guided-setup.md](../../docs/guided-setup.md) | D08 |
+| OP-03 | [Vault sync](operations/03-vault-sync.md) | 5 | sequenceDiagram, flowchart, classDiagram, stateDiagram-v2 | [vault-sync.md](../../docs/vault-sync.md) | D11 |
 | OP-04 | [Guided deployment](operations/04-guided-deployment.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [guided-deployment.md](../../docs/expectations/guided-deployment.md), [guided-setup.md](../../docs/guided-setup.md), [stratum-deploy.md](../../docs/crates/stratum-deploy.md), [ADR.md](../../docs/design/ADR.md) | D08 |
 | OP-05 | [Images and the node project](operations/05-images-and-the-node-project.md) | 6 | flowchart, sequenceDiagram | [README.md](../../deploy/README.md), [ADR.md](../../docs/design/ADR.md), [extensions.md](../../docs/design/extensions.md) | D01, D08, D21 |
 | OP-06 | [Host scripts, instances and the GPU host](operations/06-host-scripts-instances-and-the-gpu-host.md) | 6 | flowchart, stateDiagram-v2, sequenceDiagram | [README.md](../../deploy/host/README.md), [README.md](../../deploy/gcpu/README.md), [ADR.md](../../docs/design/ADR.md) | D01, D08 |

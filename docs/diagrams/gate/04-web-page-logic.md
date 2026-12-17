@@ -14,6 +14,7 @@ sources:
   - crates/stratum-web-core/src/join.rs
   - crates/stratum-web-core/src/profile.rs
   - crates/stratum-web-core/src/tenant.rs
+  - crates/stratum-node-core/src/profile.rs
   - crates/stratum-web-core/src/files.rs
   - crates/stratum-web-core/src/failure.rs
   - crates/stratum-web-core/src/format.rs
@@ -193,7 +194,7 @@ flowchart TB
 
 **Why it is this way.** The page must never overwrite a card it did not write without asking, so the states separate "standard" from "names owner" and from "conflict" (`crates/stratum-web-core/src/profile.rs:98`).
 
-**Drift:** the gate's record says the unsigned profile read is answered only for "a small Turtle document" (`docs/crates/stratum-gate.md:40`), while the gate serves and accepts `application/ld+json` and the page requires that exact type (`crates/stratum-gate/src/handler.rs:2161`, `crates/stratum-gate/src/handler.rs:2241`, `crates/stratum-web-core/src/profile.rs:92`).
+**Drift:** the gate's record says the unsigned profile read is answered only for "a small Turtle document" (`docs/crates/stratum-gate.md:40`), while the gate serves and accepts `application/ld+json` and the page requires that exact type (defined as `application/ld+json` at `crates/stratum-node-core/src/profile.rs:43`; used at `crates/stratum-gate/src/handler.rs:2161`, `crates/stratum-gate/src/handler.rs:2241`, `crates/stratum-web-core/src/profile.rs:92`).
 
 ## GT-04.7 Refusal meanings
 

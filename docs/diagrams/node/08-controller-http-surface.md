@@ -16,6 +16,8 @@ sources:
   - crates/stratum-controller/src/api/context.rs
   - crates/stratum-controller/src/api/wire.rs
   - crates/stratum-controller/src/api/error.rs
+  - crates/stratum-controller/src/api/policy.rs
+  - crates/stratum-controller/src/api/bootstrap.rs
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 
@@ -23,7 +25,7 @@ verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 
 The controller serves four different routers, one per caller class. The loopback router (`router` in `crates/stratum-controller/src/api/mod.rs:175`) serves the setup page, the open health and schema routes, the administrator's routes and the catalogue, workspace, federation and backup routers it merges. The tenant router serves the four admission routes and the member routes on `tenant.sock`. The gate router serves one route, the directory long poll, on `gate.sock`. The proxy router serves the lease view and result routes on `proxy.sock`. A route that belongs to one router is 404 on the others.
 
-Handlers are synchronous functions run on a blocking thread: `blocking` takes the clock reading once, runs the handler, and turns an `ApiError` into a response (`crates/stratum-controller/src/api/mod.rs:54`). Authentication lives in `RequestCtx`, which holds the validated `Host`, the method, path, query and buffered body, and the two credential headers. The request policy that fills it (Host and Origin checks, body limits, the security headers) is `policy.rs`, outside this topic's sources; the crate documentation lists the order (`crates/stratum-controller/src/lib.rs`).
+Handlers are synchronous functions run on a blocking thread: `blocking` takes the clock reading once, runs the handler, and turns an `ApiError` into a response (`crates/stratum-controller/src/api/mod.rs:54`). Authentication lives in `RequestCtx`, which holds the validated `Host`, the method, path, query and buffered body, and the two credential headers. The request policy that fills it is `admit`: it refuses a Host that is not a loopback address and an Origin that differs from the Host (`crates/stratum-controller/src/api/policy.rs:76`), requires JSON on any method that carries a body, rejects a declared length over the limit, and reads the body under a timeout before authentication (`crates/stratum-controller/src/api/policy.rs:122`). Every response, refused or not, then gets the security headers (`crates/stratum-controller/src/api/policy.rs:151`, `crates/stratum-controller/src/api/policy.rs:173`).
 
 The routes' domain behaviour is covered elsewhere: admission and members in ND-05 (held), backups in ND-07, work in WK-02, federation in FD-02. D03 sets admission, D06 the transactional store behind every mutation, and D08 the operations surface (health, readiness, audit).
 
@@ -156,7 +158,7 @@ sequenceDiagram
 
 **What it shows.** The three steps of first-time setup from the browser's side. The page lists the settings and previews edits against the head revision, and the claim itself is made by the command line on a machine that holds the administrator key.
 
-**Why it is this way.** The page runs inside a node that is not yet trusted to hold a key, so it only prepares the claim. Preview adds one check the pure validator cannot make: it knows the host's own addresses and refuses a LAN range that holds one (`crates/stratum-controller/src/api/public.rs:171`, `crates/stratum-controller/src/api/public.rs:176`). The claim and challenge handlers are in `bootstrap.rs`, which belongs to ND-05, held.
+**Why it is this way.** The page runs inside a node that is not yet trusted to hold a key, so it only prepares the claim. Preview adds one check the pure validator cannot make: it knows the host's own addresses and refuses a LAN range that holds one (`crates/stratum-controller/src/api/public.rs:171`, `crates/stratum-controller/src/api/public.rs:176`). The challenge handler refuses once an administrator is bound and refuses a base revision that is not the head (`crates/stratum-controller/src/api/bootstrap.rs:53`). The claim handler authenticates the signed request, checks the challenge nonce and the bootstrap token through the store, and applies the same LAN-range rule to the first configuration (`crates/stratum-controller/src/api/bootstrap.rs:126`, `crates/stratum-controller/src/api/bootstrap.rs:147`, `crates/stratum-controller/src/api/bootstrap.rs:162`).
 
 **Tension (D03 closed start vs open preview):** D03 begins admission closed, yet preview is open to anyone who can reach the loopback address until an administrator is bound (`crates/stratum-controller/src/api/public.rs:161`); the surface that opens is read-only and returns no stored value.
 

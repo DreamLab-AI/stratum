@@ -23,6 +23,7 @@ sources:
   - deploy/examples/node.env.example
   - deploy/examples/tenant.env.example
   - crates/stratum-instance-lock/src/lib.rs
+  - deploy/host/README.md
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 
@@ -66,7 +67,7 @@ flowchart TB
 
 **Why it is this way.** The hub runs as root on purpose, to give each socket to the workspace user, read root-owned environment files, and start each child as the user its entry names; the comment says a child left as root is root, and every server entry should name an unprivileged user (`deploy/host/stratum-hub.service:15`). A unit that runs a daemon can fail the start on its own check: the gateway's `ExecStartPre` runs `check` against its configuration (`deploy/host/stratum-gateway.service:31`).
 
-**Drift:** the instance-lock crate says a unit can tell a duplicate from a fault with `RestartPreventExitStatus=75` (`crates/stratum-instance-lock/src/lib.rs:56`), and none of the five shipped units sets it (`deploy/host/stratum-gateway.service:33`, `deploy/host/stratum-egress-proxy@.service:36`); each restarts on failure, so a duplicate refused with status 75 is restarted like a fault.
+**Debt:** the instance-lock crate offers `RestartPreventExitStatus=75` as a way for a unit to tell a duplicate from a fault (`crates/stratum-instance-lock/src/lib.rs:56`), and the host README tells the operator to add it to a unit that should not retry (`deploy/host/README.md:687`). None of the shipped units sets it (`deploy/host/stratum-gateway.service:33`, `deploy/host/stratum-egress-proxy@.service:36`), so they leave the choice to the operator and a duplicate refused with status 75 restarts like any failure until it is added.
 
 ## OP-06.2 Instance lifecycle
 
