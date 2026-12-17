@@ -218,3 +218,9 @@ name = "workspace-gemini-url-context"
 requires = ["command:stratum-gemini-url-context", "socket:/run/egress/egress.sock"]
 [feature.mcp.gemini-url-context]
 command = "stratum-gemini-url-context"
+
+[[feature]]
+name = "workspace-reddit"
+requires = ["command:stratum-reddit", "socket:/run/egress/egress.sock"]
+[feature.mcp.reddit]
+command = "stratum-reddit"

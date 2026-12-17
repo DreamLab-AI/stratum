@@ -904,19 +904,9 @@ notes = "The project supplies the QGIS workflow and binds a private session thro
 
 [[skill]]
 name = "reddit"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["npx", "curl"]
-python = []
-node = ["reddit-mcp-buddy"]
-sidecars = []
-mcp = ["reddit"]
-credentials = []
-egress_hosts = ["www.reddit.com", "oauth.reddit.com"]
-rewrites = ["Remove $HOME/.claude/skills/.env instructions; credentials come from the environment", "Make REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET optional (anonymous mode works at a lower rate limit); drop the password-grant tier", "Register the stdio MCP `npx reddit-mcp-buddy` in each harness's MCP config instead of via claude mcp add"]
-notes = "Read-only; works anonymously, with app credentials only raising rate limits. Reddit may rate-limit or block shared egress IPs."
+notes = "Select the project read-only MCP client. Online access requires an approved member app."
 
 [[skill]]
 name = "relationship-design"

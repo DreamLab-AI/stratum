@@ -151,6 +151,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 - Designers can search local palettes and type pairings, save page overrides and audit layouts in a private browser.
 - Frontend teams can scan for native browser alternatives and check FAQ markup against page text offline. Members supply the optional commands through their project catalogue.
 - Teams can render Mermaid diagrams offline and check each code citation against the Git revision a diagram describes. Before requesting an independent model review, members can inspect the exact diagrams and call count.
+- Members with an approved Reddit application can read public threads through an optional workspace tool. The glossary works offline.
 - Researchers can run a notebook in a fresh kernel, cross-check statistics, typeset the results and detect changes to the data behind a published claim. Authors can also check citations and the contents of a submission package.
 - Building designers can estimate floor area from a seat count and check furniture schedules locally without connecting a shared spreadsheet.
 - Coding assistants can load a project’s engineering guidance at startup. Planning and design review work even when a workspace lacks the compiler needed for implementation.
