@@ -205,6 +205,7 @@ A project can also split work between a member and an operator. For example, a m
 - Mechanical designers can work offline with a project-supplied CAD toolchain. One model can produce a STEP file, a dimensioned PDF, load plots and a CPU render. A separate slicer can prepare local print files for the operator to review.
 - Animators can compare two physics exports and check each pose at its original sample time in Blender. A separate operator job can supply the trajectory without giving workspace members access to the GPU host.
 - Solar planners can size an array offline, then use a private Blender scene to check winter shadows.
+- Unreal teams can prepare a single editor action for operator review and check the result against a project checkpoint.
 
 </details>
 

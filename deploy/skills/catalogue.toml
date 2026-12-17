@@ -980,19 +980,9 @@ notes = "Project sizing tools run offline. Mapping, scene review, forecasting an
 
 [[skill]]
 name = "unreal-engine"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Controls a UE5 editor via soft-ue-cli, which is not baked and needs a host-side editor with a bridge plugin; unreachable from the target."
+action = "overlay"
+class = "toolchain"
+notes = "Use a project workflow with operator-reviewed Unreal editor actions and private per-member receipts."
 
 [[skill]]
 name = "vanity-engineering-review"
