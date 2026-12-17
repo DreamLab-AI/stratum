@@ -392,6 +392,33 @@ pub(crate) struct Engine {
 }
 
 /// 32 random bytes in hex: a container or daemon ID.
+/// The process a start runs: the image's binary with `args`, or, for a held
+/// job (issue 129), this binary in its hold mode, which is the start gate
+/// with the release directory the create bound. The scope is written after
+/// the spawn as for any start, so the runner reads it while the payload has
+/// not run.
+fn process_command(
+    container: &Container,
+    image: &ImageSpec,
+    args: &[String],
+) -> Result<tokio::process::Command, StartError> {
+    let held = gate_command(&container.config).zip(container.sources.release_dir.as_ref());
+    if let Some((payload, release)) = held {
+        let exe = std::env::current_exe()
+            .map_err(|err| StartError::Refused(format!("the engine's own path: {err}")))?;
+        let mut command = tokio::process::Command::new(exe);
+        command
+            .arg(HOLD_FLAG)
+            .arg(release)
+            .args(payload)
+            .args(container.sources.args());
+        return Ok(command);
+    }
+    let mut command = tokio::process::Command::new(&image.binary);
+    command.args(args);
+    Ok(command)
+}
+
 /// The command a held job runs after release: the create's `Cmd`, when its
 /// `Entrypoint` is the start gate. `None` for any other container.
 fn gate_command(config: &Map<String, Value>) -> Option<Vec<String>> {
@@ -826,35 +853,7 @@ impl Engine {
                 return Err(StartError::Refused(format!("output files: {err}")));
             }
         };
-        // A held job (issue 129): the process is the start gate, run by
-        // this binary in its hold mode with the release directory the
-        // create bound. The scope is written below as for any start, so the
-        // runner reads it while the payload has not run.
-        let held = match (
-            gate_command(&container.config),
-            &container.sources.release_dir,
-        ) {
-            (Some(command), Some(release)) => Some((command, release.clone())),
-            _ => None,
-        };
-        let mut command = match &held {
-            Some((payload, release)) => {
-                let exe = std::env::current_exe()
-                    .map_err(|err| StartError::Refused(format!("the engine's own path: {err}")))?;
-                let mut command = tokio::process::Command::new(exe);
-                command
-                    .arg(HOLD_FLAG)
-                    .arg(release)
-                    .args(payload)
-                    .args(container.sources.args());
-                command
-            }
-            None => {
-                let mut command = tokio::process::Command::new(&image.binary);
-                command.args(&args);
-                command
-            }
-        };
+        let mut command = process_command(container, image, &args)?;
         command
             .env_clear()
             .envs(env_pairs(&container.config, &container.injected_env))

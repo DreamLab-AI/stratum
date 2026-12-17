@@ -228,29 +228,8 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         app.work().wake(&WakeCause::Lease { lease, owner });
         return Ended::Stale;
     }
-    if created.held {
-        // The window is open and the limits are verified: now the payload
-        // may run. A release that fails leaves it held, so the attempt is
-        // counted and the retry is safe: nothing has executed.
-        if let Err(err) = runner.release(lease).await {
-            tracing::warn!(lease = %lease, error = %err, "releasing the held container failed; the attempt fails");
-            let _ = super::runner::close_window(app, app_pk, lease).await;
-            if let Err(err) = runner.stop(lease).await {
-                tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
-            }
-            expire(
-                app,
-                lease,
-                owner,
-                ExpiryCause::ClaimLost {
-                    container_started: true,
-                },
-            )
-            .await;
-            drop(guard);
-            app.work().wake(&WakeCause::Lease { lease, owner });
-            return Ended::Refused;
-        }
+    if created.held && !release_held(app, runner, owner, app_pk, lease).await {
+        return Ended::Refused;
     }
     let lease_hex = lease.to_hex();
     let name = created.name;
@@ -272,6 +251,41 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         }
         None => Ended::GaveUp,
     }
+}
+
+/// Releases a held container once the signing window is open and the limits
+/// are verified (issue 129). `true` when the runner released it.
+///
+/// A release that fails leaves the payload held and unexecuted, so the
+/// attempt is counted and the retry is safe: the window is closed, the
+/// container is stopped and the lease expires as `claim_lost` with the
+/// container started.
+async fn release_held(
+    app: &App,
+    runner: &RunnerHandle,
+    owner: DidNostr,
+    app_pk: DidNostr,
+    lease: LeaseId,
+) -> bool {
+    let Err(err) = runner.release(lease).await else {
+        return true;
+    };
+    tracing::warn!(lease = %lease, error = %err, "releasing the held container failed; the attempt fails");
+    let _ = super::runner::close_window(app, app_pk, lease).await;
+    if let Err(err) = runner.stop(lease).await {
+        tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
+    }
+    expire(
+        app,
+        lease,
+        owner,
+        ExpiryCause::ClaimLost {
+            container_started: true,
+        },
+    )
+    .await;
+    app.work().wake(&WakeCause::Lease { lease, owner });
+    false
 }
 
 /// The exit code the runner reads for `lease`'s container, from the

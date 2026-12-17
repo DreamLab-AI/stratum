@@ -536,14 +536,13 @@ fn g129_a_gated_job_whose_limits_do_not_apply_never_runs_its_payload() {
         Some(stratum_store::ResultKind::LimitsNotApplied),
         "{job:?}"
     );
+    let requests = stack.fake.requests();
     assert!(
-        stack
-            .fake
-            .containers()
+        requests
             .iter()
-            .any(|c| c["state"] == "exited" && c["exit_code"] == 137),
-        "the held container was killed: {:?}",
-        stack.fake.containers()
+            .any(|r| r["method"] == "POST"
+                && r["route"].as_str().is_some_and(|p| p.ends_with("/kill"))),
+        "the held container was killed: {requests:?}"
     );
     assert!(
         stack

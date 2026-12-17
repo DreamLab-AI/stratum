@@ -212,6 +212,15 @@ enum PtyInput {
     Stalled,
 }
 
+/// Whether a release takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseBehaviour {
+    /// It answers the container's state.
+    Allow,
+    /// It fails with 503.
+    Fail,
+}
+
 /// A hook a test sets to look at the world when a release arrives.
 #[derive(Clone)]
 struct ReleaseHook(Arc<dyn Fn(LeaseId) + Send + Sync>);
@@ -235,7 +244,7 @@ struct RunnerState {
     delay: Duration,
     unreachable: bool,
     stops_fail: bool,
-    releases_fail: bool,
+    release: ReleaseBehaviour,
     /// Called with the lease when a release arrives, before it is answered.
     on_release: Option<ReleaseHook>,
     owner_stops_fail: bool,
@@ -328,7 +337,7 @@ impl ScriptedRunner {
             delay: Duration::ZERO,
             unreachable: false,
             stops_fail: false,
-            releases_fail: false,
+            release: ReleaseBehaviour::Allow,
             on_release: None,
             owner_stops_fail: false,
             owner_stops_keeping_workspaces: 0,
@@ -564,7 +573,7 @@ impl ScriptedRunner {
     /// Makes every release fail with 503 `daemon_unavailable`, leaving the
     /// container held. The call is still recorded.
     pub fn fail_releases(&self) {
-        lock(&self.state).releases_fail = true;
+        lock(&self.state).release = ReleaseBehaviour::Fail;
     }
 
     /// Calls `hook` with the lease whenever a release arrives, before the
@@ -1289,7 +1298,7 @@ fn release(lease: &str, state: &Mutex<RunnerState>) -> Answer {
         hook(lease);
     }
     let s = lock(state);
-    if s.releases_fail {
+    if s.release == ReleaseBehaviour::Fail {
         return refuse(
             503,
             codes::DAEMON_UNAVAILABLE,

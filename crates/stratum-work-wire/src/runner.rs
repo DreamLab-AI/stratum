@@ -839,7 +839,7 @@ pub struct Created {
     /// The controller releases it ([`RunnerClient::release`]) once the
     /// signing window is open. `false`, and absent from the answer, for a
     /// runner without the gate and for a container already released.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
 }
 
@@ -848,10 +848,6 @@ pub struct Created {
 pub struct Released {
     /// The container's state after the release.
     pub state: ContainerState,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 /// The answer to `POST /v1/containers/{lease}/stop`.
