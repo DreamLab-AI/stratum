@@ -316,20 +316,9 @@ notes = "Runs the Context7 MCP via npx or the hosted endpoint; both need a servi
 
 [[skill]]
 name = "cost-estimation"
-action = "keep"
-merge_into = ""
-class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Dreamlab pod-worker pricing (DREAM tokens, sats, /pay/.estimate on a private pod host); estate-specific and not useful in Stratum."
-override = "instructions only; the estate pricing is the owner's own"
+action = "overlay"
+class = "toolchain"
+notes = "Use the project workflow and member-provisioned offline tools."
 
 [[skill]]
 name = "cuda"
@@ -1334,17 +1323,15 @@ notes = "Consolidates the three retired AgentDB entries. The workspace uses memb
 
 [[skill]]
 name = "selvedge"
-action = "adapt"
+action = "overlay"
 class = "toolchain"
-commands = ["selvedge"]
-rewrites = ["Use only model files granted to this workspace. Keep manifests and receipts private. Ask the operator to provision a missing executable in the workspace image."]
+notes = "Use the project workflow and member-provisioned offline tools."
 
 [[skill]]
 name = "weight-space-programming"
-action = "adapt"
+action = "overlay"
 class = "toolchain"
-commands = ["wsp-cli", "wsp-route"]
-rewrites = ["Use the operator-provisioned commands on PATH. Store the registry and evidence under a member-owned directory in /workspace. Never infer approval from a proposal."]
+notes = "Use the project workflow and member-provisioned offline tools."
 
 [[skill]]
 name = "unsloth"
