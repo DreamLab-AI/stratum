@@ -38,15 +38,6 @@
         "BLENDER_HOST": "gui-tools-service",
         "BLENDER_PORT": "9876"
       }
-    },
-    "comfyui": {
-      "command": "node",
-      "args": [
-        "/run/skills/comfyui/mcp-server/server.js"
-      ],
-      "env": {
-        "COMFYUI_URL": "http://comfyui:8188"
-      }
     }
   }
 }

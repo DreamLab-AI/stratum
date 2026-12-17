@@ -519,19 +519,9 @@ notes = "Wraps the Agentbox-baked Codex plugin under /opt/agentbox/plugins and C
 
 [[skill]]
 name = "comfyui"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "sidecar"
-tier0 = false
-commands = ["curl", "jq", "ffprobe", "python3"]
-python = ["requests"]
-node = []
-sidecars = ["comfyui"]
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["Remove the docker ps / docker logs diagnostics and the no-sudo Docker note", "Remove the container-IP and host-machine endpoint rows; use http://comfyui:8188 only", "Remove the ping check (no capabilities); use curl /system_stats", "Delete the x-agentbox-gate / agentbox.toml comfyui_builtin paragraph", "Make the Salad Cloud section optional (needs SALAD_API_KEY, portal.salad.com) or delete it", "Drop download_video_models.py and HF model-download steps (models live on the sidecar)", "Output paths: write fetched files under /workspace, not <Agentbox exchange path>"]
-notes = "Talks to ComfyUI over HTTP via scripts/comfy_client.py (requests). The bundled mcp-server/ (node, @modelcontextprotocol/sdk, ws) is optional and nothing in SKILL.md calls mcp__comfyui__ tools; leave it out unless the MCP is wired."
+notes = "Supply a reviewed workflow bound to the member’s private render application. Direct queue, graph and GPU controls require an isolated backend."
 
 [[skill]]
 name = "context7"

@@ -24,8 +24,8 @@ name = "node"
 tools = ["node", "npm", "npx", "bun"]
 
 # Agentbox's Python environment without torch, triton and the CUDA libraries:
-# the workspace has no GPU (GPU work goes to the comfyui and xinference
-# sidecars), and those packages are about 6 GB of its 10.
+# the workspace has no GPU (GPU work goes to separately authorised
+# providers), and those packages are about 6 GB of its 10.
 [[layer]]
 name = "python"
 tools = ["python3", "python", "pip", "pip3", "uv", "uvx", "yt-dlp"]
