@@ -110,19 +110,9 @@ notes = "Image generation needs a Gemini or OpenRouter key; without one only the
 
 [[skill]]
 name = "autoresearch"
-action = "adapt"
-merge_into = ""
-class = "prompt"
-tier0 = false
-commands = ["git"]
-python = []
-node = []
-sidecars = []
-mcp = ["stratum-memory"]
-credentials = []
-egress_hosts = []
-rewrites = ["mcp__claude-flow__memory_search -> mcp__stratum-memory__memory_search", "mcp__claude-flow__memory_store -> mcp__stratum-memory__memory_store", "Remove the 'Codex / GPT-6 Astra' and Claude-only fork notes", "Remove the 'Docker' environment option (no Docker socket); keep local dir or git worktree under /workspace", "Journal path outputs/autoresearch.jsonl -> /workspace/outputs/ (or /cache)"]
-notes = "Bash/git loop plus memory calls only; benchmark tooling is whatever the project brings. 'baseline' and 'initial' in the audit are prose."
+action = "overlay"
+class = "toolchain"
+notes = "Measure scoped changes with the project experiment command."
 
 [[skill]]
 name = "bencium-aeo"
@@ -180,19 +170,9 @@ notes = "Design-direction prose and references; cross-links to open-design/anti-
 
 [[skill]]
 name = "bhil-methodology"
-action = "adapt"
-merge_into = ""
-class = "prompt"
-tier0 = false
-commands = ["git"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["/opt/agentbox/skills/bhil-methodology/tools/ -> $SKILL_DIR/tools/", "drop the ruflo / ruvector setup references (07-ruflo-ruvector-setup.md) and any npx ruflo calls", "memory references -> stratum-memory"]
-notes = "Document templates plus three shell scripts (init, new-adr, new-sprint) that need only bash and git. Ruflo/ruvector setup docs and optional promptfoo evals are Agentbox-flavoured."
+action = "overlay"
+class = "toolchain"
+notes = "Check the project planning graph with stratum-plan."
 
 [[skill]]
 name = "blender"
@@ -1498,19 +1478,9 @@ notes = "Controls a UE5 editor via soft-ue-cli, which is not baked and needs a h
 
 [[skill]]
 name = "vanity-engineering-review"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "prompt"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Prompt-only review checklist and detection patterns."
+notes = "Assess maintenance cost against project guarantees and observed usage."
 
 [[skill]]
 name = "verification-quality"
