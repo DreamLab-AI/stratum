@@ -428,19 +428,9 @@ notes = "The project supplies studio roles and engine references with optional l
 
 [[skill]]
 name = "gcloud"
-action = "drop"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Needs gcloud, interactive operator auth and *.googleapis.com egress; network-isolated target has no sensible use and holds no GCP credentials."
+notes = "Use a project workflow with operator-bound Google Cloud checks and keep credentials off the workspace."
 
 [[skill]]
 name = "gemini-url-context"
