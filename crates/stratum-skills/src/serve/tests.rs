@@ -422,3 +422,19 @@ fn loading_a_pod_skill_rechecks_live_tools_without_waiting_for_the_listing_cache
     assert_eq!(available(&mut server), false);
     assert_eq!(server.cache.as_ref().unwrap().0, cached);
 }
+
+#[test]
+fn purpose_outranks_incidental_mentions_in_a_short_guide() {
+    let n = node();
+    n.add(
+        "notes",
+        &format!("{NOTES}Explain handoff. {}", "example ".repeat(200)),
+    );
+    n.add("minutes", "---\nname: minutes\ndescription: record decisions\nrequires_tools: []\nrequires_credentials: []\n---\nFor notes see meeting notes. Take meeting notes elsewhere.\n");
+    let mut s = n.server(Some(&n.member));
+    let hits = s.search("meeting notes", 8, Listing::AvailableOnly);
+    assert_eq!(hits["results"][0]["name"], "notes");
+    assert_eq!(hits["results"][1]["name"], "minutes");
+    let body = s.search("handoff", 8, Listing::AvailableOnly);
+    assert_eq!(body["results"][0]["name"], "notes");
+}

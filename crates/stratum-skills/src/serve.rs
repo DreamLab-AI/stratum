@@ -6,7 +6,7 @@
 //! configured, the member store layered over it ([`crate::layer`]):
 //!
 //! - `skills_search(query, limit?, include_unavailable?)`: ranked matches by
-//!   TF-IDF over each skill's name, description and `SKILL.md` text. Skills
+//!   BM25 over each skill's name, description and `SKILL.md` text. Skills
 //!   that cannot work here are left out unless asked for, and then say why.
 //! - `skills_load(name, file?)`: the skill's `SKILL.md` (or one file inside
 //!   the skill), stamped with its digest and provenance. Refused for a skill
@@ -109,10 +109,12 @@ impl Corpus {
             let body =
                 fs::read_to_string(store.join(&entry.name).join("SKILL.md")).unwrap_or_default();
             let mut tf: HashMap<String, f64> = HashMap::new();
+            // A long guide can mention many neighbouring workflows. Keep those
+            // mentions searchable without drowning out a stated purpose.
             for (text, weight) in [
                 (entry.name.replace('-', " "), 4.0),
                 (entry.description.clone(), 2.0),
-                (body, 1.0),
+                (body, 0.1),
             ] {
                 for t in tokens(&text) {
                     *tf.entry(t).or_default() += weight;
