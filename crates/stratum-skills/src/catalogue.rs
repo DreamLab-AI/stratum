@@ -39,6 +39,8 @@ pub(crate) enum Action {
     Keep,
     /// Carried with a note on what differs in Stratum.
     Adapt,
+    /// Only a reviewed project overlay may supply the skill and its requirements.
+    Overlay,
     /// Not carried; another skill covers it.
     Merge,
     /// Not carried.

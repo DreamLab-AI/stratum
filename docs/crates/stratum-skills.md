@@ -358,12 +358,14 @@ Because the filter is the process a harness starts, the grant holds in Claude Co
 
 ## Reviewed project replacements
 
-Use `--overlay` to ship project-owned versions of selected skills. Give it a directory containing a reviewed catalogue.toml and one complete directory per replacement. Each entry must use `action = "keep"` and match a carried name in the base catalogue. The replacement supplies the whole directory and the full requirements, including any tier0, commands, credentials, mcp, sidecars and egress_hosts. Review permission changes before distributing a store.
+Use `--overlay` to ship project-owned versions of selected skills. Give it a directory containing a reviewed catalogue.toml and one complete directory per replacement. Each entry must use `action = "keep"` and match a carried name or an explicit overlay slot in the base catalogue. The replacement supplies the whole directory and the full requirements, including any tier0, commands, credentials, mcp, sidecars and egress_hosts. Review permission changes before distributing a store.
 
 ```sh
 stratum-skills build --strict --source "$SOURCE" --catalogue deploy/skills/catalogue.toml \
   --overlay "$PROJECT/stratum/skills" --out "$NEW_STORE"
 ```
+
+Set `action = "overlay"` in the base catalogue when a workflow may ship only as a reviewed replacement. Without the matching project entry, the builder omits the workflow even when a reference directory exists. A broken replacement fails the build. For example, email-search uses this rule to keep legacy gateway credentials and instructions out of the default workspace. A project can supply an email-search replacement that requires a [named member application](#named-applications).
 
 Use trusted committed sources and a new output directory. The loader skips hidden paths, `__pycache__`, `node_modules` and `target` directories. A broken replacement fails the build even without `--strict`. Base files never fill holes in a replacement. The base catalogue still controls which names can ship. An ordinary `adapt` entry rewrites known memory and skill references and appends migration instructions. Review the actual commands before relying on them.
 

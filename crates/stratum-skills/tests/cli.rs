@@ -972,3 +972,77 @@ fn check_named_requirements(
         "standalone binding missing"
     );
 }
+
+#[test]
+fn overlay_slots_never_ship_legacy_content_even_with_a_matching_source() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path();
+    for (dir, action) in [("old", "overlay"), ("new", "keep")] {
+        let path = root.join(dir);
+        fs::create_dir_all(path.join("mail")).expect("directory");
+        fs::write(path.join("mail/SKILL.md"), format!("{dir} procedure")).expect("procedure");
+        fs::write(
+            path.join("catalogue.toml"),
+            format!("[[skill]]\nname='mail'\naction='{action}'\nclass='sidecar'\n"),
+        )
+        .expect("catalogue");
+    }
+    let build = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_stratum-skills"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--source",
+                "old",
+                "--catalogue",
+                "old/catalogue.toml",
+                "--strict",
+                "--out",
+            ])
+            .args(args)
+            .output()
+            .expect("build")
+    };
+    let plain = build(&["plain"]);
+    assert!(plain.status.success(), "{plain:?}");
+    assert!(!root.join("plain/mail").exists(), "legacy source leaked");
+    let index: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("plain/index.json")).expect("index"))
+            .expect("json");
+    assert_eq!(index["skills"], serde_json::json!([]));
+    let replaced = build(&["combined", "--overlay", "new"]);
+    assert!(replaced.status.success(), "{replaced:?}");
+    let skill = fs::read_to_string(root.join("combined/mail/SKILL.md")).expect("skill");
+    assert!(
+        skill.contains("new procedure") && !skill.contains("old procedure"),
+        "{skill}"
+    );
+    fs::remove_file(root.join("new/mail/SKILL.md")).expect("remove replacement");
+    assert!(
+        !build(&["broken", "--overlay", "new"]).status.success(),
+        "fell back after missing replacement"
+    );
+}
+
+#[test]
+fn shipped_workhorse_does_not_project_a_mail_gateway_or_its_token() {
+    let registry = include_str!("../../../deploy/workhorse/mcp.json");
+    let catalogue = include_str!("../../../deploy/skills/catalogue.toml");
+    let entries: toml::Value = toml::from_str(catalogue).expect("catalogue");
+    let mail = entries["skill"]
+        .as_array()
+        .expect("skills")
+        .iter()
+        .find(|e| e["name"].as_str() == Some("email-search"))
+        .expect("mail overlay slot");
+    assert_eq!(mail["action"].as_str(), Some("overlay"));
+    for input in [registry, catalogue] {
+        for old in [
+            "AGENTBOX_EMAIL_GATEWAY_TOKEN",
+            "email-mcp-gateway",
+            "email-gateway",
+        ] {
+            assert!(!input.contains(old), "base mail route still mentions {old}");
+        }
+    }
+}

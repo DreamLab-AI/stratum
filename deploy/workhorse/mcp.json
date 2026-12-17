@@ -21,13 +21,6 @@
       "type": "sse",
       "url": "http://browsercontainer:8931/sse"
     },
-    "email-gateway": {
-      "type": "http",
-      "url": "http://email-mcp-gateway:8765/mcp",
-      "headers": {
-        "Authorization": "Bearer ${AGENTBOX_EMAIL_GATEWAY_TOKEN}"
-      }
-    },
     "codebase-memory": {
       "command": "codebase-memory-mcp",
       "args": [],

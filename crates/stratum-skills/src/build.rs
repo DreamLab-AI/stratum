@@ -124,12 +124,12 @@ pub(crate) fn build(
     if let Some(dir) = overlay {
         for e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
             if e.action != Action::Keep
-                || !entries
-                    .iter()
-                    .any(|base| base.name == e.name && base.action.carried())
+                || !entries.iter().any(|base| {
+                    base.name == e.name && (base.action.carried() || base.action == Action::Overlay)
+                })
             {
                 bail!(
-                    "{}: replacements must keep an existing carried skill",
+                    "{}: replacements must keep an existing carried skill or declared overlay slot",
                     e.name
                 );
             }
@@ -148,19 +148,19 @@ pub(crate) fn build(
     fs::create_dir_all(out.join("sha256")).with_context(|| format!("create {}", out.display()))?;
     let carried_names: Vec<&str> = all
         .clone()
-        .filter(|e| e.action.carried())
+        .filter(|e| e.action.carried() || replacements.contains_key(&e.name))
         .map(|e| e.name.as_str())
         .collect();
     let mut report = Report::default();
     let mut index = Vec::new();
     for entry in all {
-        if !entry.action.carried() {
+        if !entry.action.carried() && !replacements.contains_key(&entry.name) {
             report.skipped.push((
                 entry.name.clone(),
-                if entry.action == Action::Merge {
-                    "merged"
-                } else {
-                    "dropped"
+                match entry.action {
+                    Action::Overlay => "no project replacement",
+                    Action::Merge => "merged",
+                    _ => "dropped",
                 },
             ));
             continue;

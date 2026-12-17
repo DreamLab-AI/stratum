@@ -7,6 +7,7 @@
 # read the same requirements.
 #
 # action      keep | adapt (carried, with a "Running in Stratum" note) |
+#             overlay (only a project replacement may supply this name) |
 #             merge (dropped; `merge_into` covers it) | drop (not carried)
 # class       prompt | toolchain | sidecar | agentbox
 # commands    executables that must resolve on PATH
@@ -711,19 +712,9 @@ notes = "Controls the Agentbox dream-engine via supervisorctl and its host state
 
 [[skill]]
 name = "email-search"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "sidecar"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = ["email-mcp-gateway"]
-mcp = ["email-gateway"]
-credentials = ["AGENTBOX_EMAIL_GATEWAY_TOKEN"]
-egress_hosts = []
-rewrites = ["Rename AGENTBOX_EMAIL_GATEWAY_TOKEN to the target's gateway token variable (or note the MCP config holds it)", "Delete the Loom / loom-model / visionclaw_network deployment sections (lines ~80-120, ~213) and the model-swap runbook", "Delete the Proton Bridge / IMAP_USER account-slot details if not relevant to the agent", "Keep the ask_email-first, raw-tools-owner-only posture"]
-notes = "Only runtime need is the email-gateway MCP at email-mcp-gateway:8765 with the bearer token and the Nostr pubkey capability argument. The skill body also documents the gateway's own LLM deployment, which is operator material, not agent material."
+notes = "The original skill relies on a workspace bearer token. Supply a reviewed replacement bound to a private member application."
 
 [[skill]]
 name = "eu-ai-act"
