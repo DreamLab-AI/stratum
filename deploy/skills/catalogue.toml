@@ -1244,19 +1244,9 @@ notes = "Retired browser alias. The optional project browser workflow covers nav
 
 [[skill]]
 name = "qgis"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "sidecar"
-tier0 = false
-commands = ["uv"]
-python = ["fastmcp"]
-node = []
-sidecars = ["gui-tools-service"]
-mcp = ["qgis"]
-credentials = []
-egress_hosts = []
-rewrites = ["entry_point /opt/agentbox/skills/qgis/mcp-server/server.py and <an Agentbox workspace path> -> a server.py launched against gui-tools-service:9877", "drop supervisorctl, agentbox.sh and qgis_mcp_standalone.py proxy topology text"]
-notes = "QGIS runs in the gui-tools sidecar; only the thin MCP client is needed here. The shim delegates to an external nkarasiak/qgis-mcp checkout, so vendor it or confirm the sidecar exposes an MCP endpoint directly."
+notes = "The project supplies the QGIS workflow and binds a private session through qgis-tools."
 
 [[skill]]
 name = "reddit"

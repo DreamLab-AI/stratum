@@ -143,6 +143,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 **Bring your own workflows.** Projects can [build a standalone catalogue](docs/crates/stratum-skills.md#named-applications) or [replace a skill](docs/crates/stratum-skills.md#reviewed-project-replacements) in the [Agentbox migration catalogue](deploy/skills/catalogue.toml). A workflow names an application once. The builder selects the installation bound to each member. For example, a project can render a handbook and check source citations locally, then request drafting help through an approved model service. The local steps still work offline.
 
 - Designers can check HTML and diagrams locally, then measure responsive layouts in a private browser.
+- Map reviewers can inspect layers and render a map in a private QGIS session while the operator keeps editing and Python execution disabled.
 - Editors can cut footage and time captions from local recordings. They can request synthetic narration separately through an approved speech application.
 
 **Grant only the actions a task needs.** A project can give a reviewer browser snapshots, Blender viewport captures and ComfyUI queue status. Form input, Python execution and render submission each require separate grants. Service credentials for search and private mail can stay on the host.
