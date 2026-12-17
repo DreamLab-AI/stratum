@@ -52,6 +52,7 @@
 //! governed server's other rules (access control, retention, audit) exist here.
 
 mod guard;
+mod identity;
 
 /// The longest request line a client may send, in bytes. A longer one closes
 /// the connection.
@@ -142,6 +143,9 @@ struct Args {
     /// (e.g. `http://127.0.0.1:9997/v1/embeddings`).
     #[arg(long, env = "STRATUM_MEMORY_EMBED_URL")]
     embed_url: Option<String>,
+    /// Require this effective 384-dimensional model fingerprint on every embedding request.
+    #[arg(long, env = "STRATUM_MEMORY_EMBED_FINGERPRINT", requires="embed_url", value_parser=identity::parse_pin)]
+    embed_fingerprint: Option<String>,
     /// Embedding model name sent to `--embed-url`.
     #[arg(
         long,
@@ -197,6 +201,7 @@ struct MemoryState {
     ruvector_available: bool,
     schema_mode: SchemaMode,
     embed_url: Option<String>,
+    embed_fingerprint: Option<String>,
     embed_model: String,
     source_type: String,
     shared_writes: SharedWrites,
@@ -248,6 +253,9 @@ async fn main() -> anyhow::Result<()> {
     // touched: a second instance must not unlink the sockets a running one
     // serves. Held to the end of `main`, past the removal of the sockets.
     let _locks = lock_sockets(&args)?;
+    if let (Some(url), Some(pin)) = (&args.embed_url, &args.embed_fingerprint) {
+        fetch_embedding_with(url, &args.embed_model, None, Some(pin), EmbedLimits::CALL).await?;
+    }
     let password = std::fs::read_to_string(&args.pg_password_file)?
         .trim()
         .to_owned();
@@ -273,6 +281,7 @@ async fn main() -> anyhow::Result<()> {
         schema_mode,
         embed_url: args.embed_url,
         embed_model: args.embed_model,
+        embed_fingerprint: args.embed_fingerprint,
         source_type: args.source_type,
         shared_writes: if args.unsafe_shared_writes {
             SharedWrites::Unsafe
@@ -1093,7 +1102,7 @@ async fn tool_search_agentbox(
     let scope = format!(
         "($2::text IS NULL OR namespace = $2) AND NOT (namespace = ANY($3::text[])) AND {NOT_EXPIRED_SQL}"
     );
-    if let Some(vec_str) = maybe_embed(state, query).await {
+    if let Some(vec_str) = maybe_embed(state, query).await? {
         let sql = vector_search_sql(&bind);
         let rows = state
             .db
@@ -1239,7 +1248,14 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
     // reported as unreachable, not as active.
     let embeddings = match &state.embed_url {
         Some(url) => {
-            match fetch_embedding_with(url, &state.embed_model, "health", EmbedLimits::PROBE).await
+            match fetch_embedding_with(
+                url,
+                &state.embed_model,
+                None,
+                state.embed_fingerprint.as_deref(),
+                EmbedLimits::PROBE,
+            )
+            .await
             {
                 Ok(_) => format!("active ({} via {url})", state.embed_model),
                 Err(err) => format!("unreachable ({} via {url}: {err})", state.embed_model),
@@ -1254,6 +1270,7 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         "entries": count,
         "ruvector_extension": state.ruvector_available,
         "embeddings": embeddings,
+        "expected_embedding_fingerprint": state.embed_fingerprint,
         "writes_enabled": writes_enabled(state.schema_mode, state.shared_writes),
         "read_only": !writes_enabled(state.schema_mode, state.shared_writes),
         "unsafe_shared_writes": state.shared_writes == SharedWrites::Unsafe,
@@ -1290,35 +1307,42 @@ fn parse_json_or_null(raw: &str) -> Value {
 async fn embed_text(state: &MemoryState, text: &str) -> Option<anyhow::Result<String>> {
     let url = state.embed_url.as_deref()?;
     Some(
-        fetch_embedding_http(url, &state.embed_model, text)
-            .await
-            .map(|vec| {
-                let mut out = String::with_capacity(vec.len() * 12 + 2);
-                out.push('[');
-                for (i, v) in vec.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&v.to_string());
+        fetch_embedding_with(
+            url,
+            &state.embed_model,
+            Some(text),
+            state.embed_fingerprint.as_deref(),
+            EmbedLimits::CALL,
+        )
+        .await
+        .map(|vec| {
+            let mut out = String::with_capacity(vec.len() * 12 + 2);
+            out.push('[');
+            for (i, v) in vec.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
                 }
-                out.push(']');
-                out
-            }),
+                out.push_str(&v.to_string());
+            }
+            out.push(']');
+            out
+        }),
     )
 }
 
-/// Search-side embedding: a failure falls back to keyword mode.
-async fn maybe_embed(state: &MemoryState, text: &str) -> Option<String> {
-    match embed_text(state, text).await? {
-        Ok(vec) => Some(vec),
-        Err(err) => {
+/// A pinned search must not silently change retrieval mode.
+async fn maybe_embed(state: &MemoryState, text: &str) -> anyhow::Result<Option<String>> {
+    match embed_text(state, text).await {
+        None => Ok(None),
+        Some(Ok(vec)) => Ok(Some(vec)),
+        Some(Err(err)) if state.embed_fingerprint.is_some() => Err(err),
+        Some(Err(err)) => {
             tracing::warn!(error = %err, "embedding request failed; falling back to keyword mode");
-            None
+            Ok(None)
         }
     }
 }
 
-/// The bounds on one call to the embedding endpoint.
 #[derive(Debug, Clone, Copy)]
 struct EmbedLimits {
     /// Time to open the connection.
@@ -1347,19 +1371,16 @@ impl EmbedLimits {
 
 /// Minimal HTTP/1.1 POST client for local OpenAI-compatible `/v1/embeddings`
 /// endpoints (such as Xinference on `http://127.0.0.1:9997/v1/embeddings`).
-async fn fetch_embedding_http(url: &str, model: &str, text: &str) -> anyhow::Result<Vec<f64>> {
-    fetch_embedding_with(url, model, text, EmbedLimits::CALL).await
-}
-
 async fn fetch_embedding_with(
     url: &str,
     model: &str,
-    text: &str,
+    text: Option<&str>,
+    pin: Option<&str>,
     limits: EmbedLimits,
 ) -> anyhow::Result<Vec<f64>> {
     tokio::time::timeout(
         limits.total,
-        fetch_embedding_inner(url, model, text, limits),
+        fetch_embedding_inner(url, model, text, pin, limits),
     )
     .await
     .map_err(|_| anyhow::anyhow!("embedding endpoint did not answer in {:?}", limits.total))?
@@ -1368,7 +1389,8 @@ async fn fetch_embedding_with(
 async fn fetch_embedding_inner(
     url: &str,
     model: &str,
-    text: &str,
+    text: Option<&str>,
+    pin: Option<&str>,
     limits: EmbedLimits,
 ) -> anyhow::Result<Vec<f64>> {
     let stripped = url
@@ -1378,7 +1400,12 @@ async fn fetch_embedding_inner(
         Some(idx) => (&stripped[..idx], &stripped[idx..]),
         None => (stripped, "/v1/embeddings"),
     };
-    let body = serde_json::to_string(&json!({ "model": model, "input": text }))?;
+    let (input, expected) = match (pin, text) {
+        (Some(pin), Some(t)) => (json!([identity::PROBE, t]), identity::Expected::Paired(pin)),
+        (Some(pin), None) => (json!(identity::PROBE), identity::Expected::Probe(pin)),
+        (None, t) => (json!(t.unwrap_or("health")), identity::Expected::Single),
+    };
+    let body = serde_json::to_string(&json!({ "model": model, "input": input }))?;
     let req = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host_port}\r\n\
@@ -1426,18 +1453,7 @@ async fn fetch_embedding_inner(
         body_raw
     };
     let parsed: Value = serde_json::from_slice(body_bytes)?;
-    let arr = parsed
-        .pointer("/data/0/embedding")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("missing data[0].embedding in response"))?;
-    let mut vec = Vec::with_capacity(arr.len());
-    for v in arr {
-        let f = v
-            .as_f64()
-            .ok_or_else(|| anyhow::anyhow!("non-numeric embedding value"))?;
-        vec.push(f);
-    }
-    Ok(vec)
+    identity::decode(&parsed, expected)
 }
 
 /// Decodes a chunked body, on bytes: a chunk size counts bytes, and a chunk
@@ -1787,6 +1803,75 @@ mod tests {
         url
     }
 
+    #[tokio::test]
+    async fn pinned_http_checks_the_probe_again_on_every_batch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let endpoint = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (stream, _) = listener.accept().await.expect("connection");
+                let mut reader = BufReader::new(stream);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(
+                        reader.read_line(&mut line).await.expect("header") > 0,
+                        "missing headers"
+                    );
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.strip_prefix("Content-Length: ") {
+                        length = Some(n.trim().parse::<usize>().expect("length"));
+                    }
+                }
+                let mut bytes = vec![0; length.expect("body length")];
+                reader.read_exact(&mut bytes).await.expect("read body");
+                let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+                assert_eq!(body["model"], "renamed");
+                let mut probe = [1., 0.].repeat(192);
+                if attempt == 2 {
+                    probe.swap(0, 1);
+                }
+                let data = if attempt == 0 {
+                    assert_eq!(body["input"], identity::PROBE);
+                    json!([{"index":8,"embedding":probe}])
+                } else {
+                    assert_eq!(body["input"], json!([identity::PROBE, "query"]));
+                    json!([{"index":9,"embedding":vec![0.1;384]},{"index":8,"embedding":probe}])
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                    json!({"data":data})
+                );
+                reader
+                    .get_mut()
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("response");
+            }
+        });
+        let call = |text| {
+            fetch_embedding_with(
+                &url,
+                "renamed",
+                text,
+                Some("emb1-384-cfcd5063880d0b44"),
+                EmbedLimits::PROBE,
+            )
+        };
+        call(None).await.expect("matching startup probe");
+        assert_eq!(
+            call(Some("query")).await.expect("matching batch"),
+            vec![0.1; 384]
+        );
+        let error = call(Some("query")).await.expect_err("swapped model");
+        assert!(error.to_string().contains("identity"), "{error}");
+        endpoint.await.expect("endpoint assertions");
+    }
+
     fn quick() -> EmbedLimits {
         EmbedLimits {
             connect: Duration::from_millis(500),
@@ -1829,7 +1914,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_embedding_answer_with_a_multibyte_name_split_across_chunks_is_read() {
-        let json = "{\"model\":\"é\",\"data\":[{\"embedding\":[0.5,1.0]}]}".as_bytes();
+        let body = json!({"model":"é","data":[{"embedding":vec![0.5;384]}]}).to_string();
+        let json = body.as_bytes();
         let cut = json.iter().position(|b| *b == 0xC3).expect("é") + 1;
         let mut answer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         for part in [&json[..cut], &json[cut..]] {
@@ -1839,10 +1925,10 @@ mod tests {
         }
         answer.extend_from_slice(b"0\r\n\r\n");
         let url = serve_once(answer).await;
-        let vec = fetch_embedding_with(&url, "m", "t", EmbedLimits::CALL)
+        let vec = fetch_embedding_with(&url, "m", Some("t"), None, EmbedLimits::CALL)
             .await
             .expect("embedding");
-        assert_eq!(vec, [0.5, 1.0]);
+        assert_eq!(vec, [0.5; 384]);
     }
 
     /// An endpoint that accepts and never answers is given up on.
@@ -1857,7 +1943,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let started = std::time::Instant::now();
-        let err = fetch_embedding_with(&url, "m", "t", quick())
+        let err = fetch_embedding_with(&url, "m", Some("t"), None, quick())
             .await
             .expect_err("times out");
         assert!(err.to_string().contains("did not answer"), "{err}");
@@ -1871,7 +1957,7 @@ mod tests {
         let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n".to_vec();
         answer.extend(std::iter::repeat_n(b'a', 4096));
         let url = serve_once(answer).await;
-        let err = fetch_embedding_with(&url, "m", "t", quick())
+        let err = fetch_embedding_with(&url, "m", Some("t"), None, quick())
             .await
             .expect_err("too large");
         assert!(err.to_string().contains("over 1024 bytes"), "{err}");
@@ -1885,7 +1971,9 @@ mod tests {
             .expect("bind");
         let url = format!("http://{}/", listener.local_addr().expect("addr"));
         drop(listener);
-        assert!(fetch_embedding_with(&url, "m", "t", quick()).await.is_err());
+        assert!(fetch_embedding_with(&url, "m", Some("t"), None, quick())
+            .await
+            .is_err());
     }
 
     #[tokio::test]

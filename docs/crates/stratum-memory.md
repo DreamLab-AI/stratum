@@ -87,6 +87,20 @@ A request line over 8 MiB closes the connection after a JSON-RPC error, and each
 
 In `agentbox` mode with the unsafe flag, a store embeds `namespace key value` first. If an embedding endpoint is configured (`--embed-url`) and the call fails, the store is refused with `success: false` and nothing is written. With no endpoint configured the behaviour is unchanged. `stratum` mode does not embed, so the rule does not apply to it.
 
+## Verify embedding identity
+
+For vector-backed memory, supply `--embed-fingerprint` with the independently reviewed `fingerprint` from the corpus's version 1 embedding identity record. The value starts with `emb1-384-` followed by 16 lowercase hexadecimal digits. Keep the pin with the corpus backup. Never derive a replacement from an unexplained mismatch. Review re-embedding and recall before changing it.
+
+A configured pin requires an endpoint. Before opening the database or serving either socket, the server embeds the fixed compatibility probe and checks its quantised fingerprint. The health tool repeats this check and reports the expected pin separately from endpoint status. A renamed model with identical probe geometry passes. This detects accidental model changes. It cannot authenticate a server or establish that a provider is trustworthy.
+
+Each pinned vector search or embedding write sends two inputs in one request, the probe and the requested text. Allow for that extra inference cost. The endpoint must return adjacent numeric indices, which may start above zero. A failed check refuses that operation, including a search that would otherwise fall back to keywords. Without a pin, single-input requests retain keyword fallback on search errors. Both modes require exactly one finite nonzero 384-dimensional vector per input. The pin does not enable vector search on native full-text tables or change any write permissions.
+
+To compare the Rust fingerprint with the original implementation on synthetic vectors, point `STRATUM_TEST_EMBED_IDENTITY` at the absolute path of a trusted checkout’s `mcp/servers/lib/embedding-identity.js`. This optional test executes that module using Node. It needs no database, corpus or model.
+
+```sh
+cargo test --locked -p stratum-memory compare_reference_module -- --ignored
+```
+
 ## Shared-table read rules (`agentbox` mode)
 
 Two of the governed server's read rules are followed in search, retrieve and list:
@@ -134,6 +148,7 @@ Every connection setting has a flag and a variable; a flag given on the command 
 | `--pg-password-file` | `STRATUM_MEMORY_PG_PASSWORD_FILE` | required | A `0600` file holding the password. |
 | `--schema` | `STRATUM_MEMORY_SCHEMA` | `auto` | `auto`, `stratum` or `agentbox` (above). |
 | `--embed-url` | `STRATUM_MEMORY_EMBED_URL` | none | An OpenAI-compatible embeddings endpoint. With none, the server stores text only and `memory_health` says `degraded`. |
+| `--embed-fingerprint` | `STRATUM_MEMORY_EMBED_FINGERPRINT` | none | [Effective model fingerprint](#verify-embedding-identity) to verify at startup and during use. |
 | `--embed-model` | `STRATUM_MEMORY_EMBED_MODEL` | `bge-small-en-v1.5` | The model name sent to `--embed-url`. |
 | `--source-type` | `STRATUM_MEMORY_SOURCE_TYPE` | `stratum` | The `source_type` written on inserts in `agentbox` mode. |
 | `--unsafe-shared-writes` | `STRATUM_MEMORY_UNSAFE_SHARED_WRITES` | off | The opt-in described above. Unsupported. |
