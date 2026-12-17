@@ -163,6 +163,8 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Resume a workflow.** A project can bundle a checkpoint tool with a skill. For example, one coding session maps a component, a second reviews the map for defects and a third ranks the fixes. Each receives the complete previous result. After a disconnect, the member can check which step was interrupted before retrying it. A single assistant can also resume a numbered task plan with a project-supplied client. The client can check whether the same code passed both tests and security review before advancing a sprint.
 
+**Review overnight improvements.** A project can rotate repositories through a calendar job, compare two revisions on a separate evaluator and trace each reported gain to its receipts. The latest allocation stays separate until reviewed. Merging needs its own authority.
+
 **Ask for a second opinion.** A project can offer a Codex review command alongside interactive tabs. A member selects the lines to share, checks the prepared question and approves one consultation. The member can cancel the request or inspect the answer before changing any code. This uses the member’s own [Codex login](docs/crates/stratum-gateway.md#wiring-into-a-workspace), outside the model gateway.
 
 A project can also split work between a member and an operator. For example, a member prepares a PyTorch training run in a coding workspace. The operator reviews the inputs and runs the job on one device. The member checks the returned weights against the receipt without needing a GPU or Docker socket.

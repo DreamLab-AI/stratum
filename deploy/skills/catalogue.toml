@@ -370,19 +370,9 @@ notes = "Bash validators (find/jq) for links, front matter, structure, spelling,
 
 [[skill]]
 name = "dream-machine"
-action = "drop"
-merge_into = ""
-class = "agentbox"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Controls the Agentbox dream-engine via supervisorctl and its host state files."
+action = "overlay"
+class = "toolchain"
+notes = "Use the project Dream workflow with calendar allocations, private evaluator receipts, signed inbox review and delegated backlog controls."
 
 [[skill]]
 name = "email-search"
