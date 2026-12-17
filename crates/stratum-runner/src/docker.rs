@@ -307,6 +307,8 @@ pub(crate) fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
         // Sent only for a one-off container: without it the image's own
         // command runs, as a job's must.
         cmd: (!spec.cmd.is_empty()).then(|| spec.cmd.clone()),
+        // Sent only for a held job: the start gate shim.
+        entrypoint: (!spec.entrypoint.is_empty()).then(|| spec.entrypoint.clone()),
         labels: Some(
             spec.labels
                 .iter()
@@ -424,14 +426,17 @@ impl RuntimeBackend for DockerBackend {
                 if image.id.as_deref() != Some(id.as_str()) {
                     return Ok(None);
                 }
-                let mut volumes = image
-                    .config
-                    .and_then(|config| config.volumes)
-                    .unwrap_or_default();
+                let config = image.config.unwrap_or_default();
+                let mut volumes = config.volumes.unwrap_or_default();
                 volumes.sort();
+                // Docker answers `null` for an image with neither.
+                let entrypoint = config.entrypoint.unwrap_or_default();
+                let cmd = config.cmd.unwrap_or_default();
                 Ok(Some(ImageFacts {
                     image_id: id.clone(),
                     volumes,
+                    entrypoint,
+                    cmd,
                 }))
             }
             Err(err) if refused_with(&err, &[404]) => Ok(None),
@@ -727,6 +732,7 @@ mod tests {
             labels: BTreeMap::from([("org.stratum.lease".to_owned(), "1".to_owned())]),
             env: SpecEnv::new(vec![zeroize::Zeroizing::new("STRATUM_PERIOD=1".to_owned())]),
             cmd: Vec::new(),
+            entrypoint: Vec::new(),
             user: "65532:65532".to_owned(),
             readonly_rootfs: true,
             cap_drop: vec!["ALL".to_owned()],
@@ -818,6 +824,10 @@ mod tests {
             job.get("Cmd").is_none(),
             "a job's body has no Cmd, so the image's own command runs: {job}"
         );
+        assert!(
+            job.get("Entrypoint").is_none(),
+            "an ungated job's body has no Entrypoint either: {job}"
+        );
         let mut oneoff = spec();
         oneoff.cmd = vec!["wipe-slot".to_owned()];
         let body = serde_json::to_value(create_body(&oneoff)).expect("serialises");
@@ -829,6 +839,22 @@ mod tests {
         assert!(
             body.get("Entrypoint").is_none(),
             "the image's entry point is never replaced"
+        );
+        // Issue 129, on purpose: a held job's body carries both, the gate as
+        // the entrypoint and the image's own command as its arguments.
+        let mut gated = spec();
+        gated.entrypoint = vec!["/.stratum/gate".to_owned()];
+        gated.cmd = vec!["/app/run".to_owned(), "--serve".to_owned()];
+        let body = serde_json::to_value(create_body(&gated)).expect("serialises");
+        assert_eq!(
+            body["Entrypoint"],
+            serde_json::json!(["/.stratum/gate"]),
+            "the gate is the entrypoint"
+        );
+        assert_eq!(
+            body["Cmd"],
+            serde_json::json!(["/app/run", "--serve"]),
+            "the image's own command follows"
         );
     }
 

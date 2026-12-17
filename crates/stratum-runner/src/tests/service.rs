@@ -764,3 +764,347 @@ fn sj95_the_request_carries_a_boolean_and_no_path() {
     value["egress_source"] = serde_json::json!("/etc");
     assert!(serde_json::from_value::<stratum_work_wire::runner::CreateRequest>(value).is_err());
 }
+
+// ------------------------------------------------ Issue 129: the start gate
+
+mod start_gate {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use stratum_node_core::ErrorCode;
+    use stratum_work_wire::runner::{
+        codes, container_name, ContainerState, GATE_TARGET, LABEL_PROFILE, PROFILE_VERSION,
+        PROFILE_VERSION_EGRESS, PROFILE_VERSION_GATED, RELEASE_DIR_TARGET,
+    };
+
+    use super::{daemon, did, image, kills, lease, node, request, BRIDGE};
+    use crate::fake::{FakeBackend, FakeCall, FakeCgroup, LimitsMode};
+    use crate::profile::build_spec;
+    use crate::service::{Runner, RunnerConfig};
+    use crate::start_gate::StartGate;
+    use crate::validate::Ceilings;
+
+    const SHIM: &str = "/opt/stratum/stratum-start-gate";
+
+    struct Held {
+        backend: FakeBackend,
+        runner: Arc<Runner<FakeBackend, FakeCgroup>>,
+        dir: tempfile::TempDir,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Held {
+        fn marker(&self, byte: u8) -> PathBuf {
+            self.dir.path().join(lease(byte).to_hex()).join("go")
+        }
+
+        fn payload_ran(&self) -> bool {
+            !self.ran.lock().expect("lock").is_empty()
+        }
+    }
+
+    async fn held_with(backend: FakeBackend) -> Held {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
+        backend.set_image_command(&image(1), &["/app/run"], &["--serve"]);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ran);
+        backend.set_program(move |spec| {
+            seen.lock().expect("lock").push(spec.name.clone());
+            Some(0)
+        });
+        super::super::capture_logs();
+        let config = RunnerConfig {
+            node: node(),
+            lease_bridge: BRIDGE.to_owned(),
+            ceilings: Ceilings::DEFAULT,
+        };
+        let gate = StartGate::new(SHIM, dir.path()).with_verify_window(Duration::from_millis(60));
+        let runner = Arc::new(
+            Runner::start(config, backend.clone(), FakeCgroup::new(&backend))
+                .await
+                .expect("the fake daemon passes the start checks")
+                .with_start_gate(Some(gate)),
+        );
+        Held {
+            backend,
+            runner,
+            dir,
+            ran,
+        }
+    }
+
+    async fn held() -> Held {
+        held_with(daemon()).await
+    }
+
+    #[tokio::test]
+    async fn g129_a_gated_create_answers_held_and_writes_no_marker() {
+        let h = held().await;
+        let created = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        assert!(created.held, "{created:?}");
+        assert!(created.limits_verified, "verified");
+        assert_eq!(created.state, ContainerState::Running, "running");
+        assert!(!h.marker(1).exists(), "no marker");
+        assert!(!h.payload_ran(), "the payload has not run");
+        let spec = &h.backend.created_specs()[0];
+        assert_eq!(
+            spec.entrypoint,
+            vec![GATE_TARGET],
+            "the gate is the entrypoint"
+        );
+        assert_eq!(
+            spec.cmd,
+            vec!["/app/run", "--serve"],
+            "the image's own command"
+        );
+        assert_eq!(spec.labels[LABEL_PROFILE], PROFILE_VERSION_GATED, "job/3");
+        let targets: Vec<&str> = spec.mounts.iter().map(|m| m.target.as_str()).collect();
+        assert!(targets.contains(&GATE_TARGET), "{targets:?}");
+        assert!(targets.contains(&RELEASE_DIR_TARGET), "{targets:?}");
+        assert!(
+            spec.mounts.iter().all(|m| m.read_only),
+            "every mount is read-only"
+        );
+    }
+
+    #[tokio::test]
+    async fn g129_a_mismatch_while_held_kills_before_release() {
+        let h = held().await;
+        h.backend.set_limits(LimitsMode::SwapUnlimited);
+        let created = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("answered");
+        assert!(!created.limits_verified, "not verified");
+        assert!(!created.held, "not held");
+        assert_eq!(created.state, ContainerState::Exited, "killed");
+        assert_eq!(kills(&h.backend), 1, "one kill");
+        assert!(!h.marker(1).exists(), "no marker");
+        assert!(!h.payload_ran(), "no payload side effect");
+    }
+
+    #[tokio::test]
+    async fn g129_release_writes_the_marker_once_and_is_idempotent() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        let first = h.runner.release(&lease(1)).await.expect("released");
+        assert_eq!(first.state, ContainerState::Running, "running");
+        assert!(h.marker(1).exists(), "the marker is written");
+        let written = std::fs::metadata(h.marker(1))
+            .and_then(|meta| meta.modified())
+            .expect("mtime");
+        let second = h.runner.release(&lease(1)).await.expect("again");
+        assert_eq!(first, second, "the same answer");
+        let again = std::fs::metadata(h.marker(1))
+            .and_then(|meta| meta.modified())
+            .expect("mtime");
+        assert_eq!(written, again, "the second release wrote nothing");
+        assert_eq!(kills(&h.backend), 0, "nothing killed");
+    }
+
+    #[tokio::test]
+    async fn g129_release_with_mismatched_limits_kills_and_writes_no_marker() {
+        let h = held().await;
+        let created = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        let id = crate::backend::ContainerId::parse(&created.id).expect("an ID");
+        h.backend.set_cgroup_mode(&id, LimitsMode::Withhold);
+        let refused = h
+            .runner
+            .release(&lease(1))
+            .await
+            .expect_err("the limits no longer match");
+        assert_eq!(refused.code, codes::CONFLICT, "{refused:?}");
+        assert_eq!(kills(&h.backend), 1, "killed");
+        assert!(!h.marker(1).exists(), "no marker");
+        assert!(!h.payload_ran(), "no payload side effect");
+    }
+
+    #[tokio::test]
+    async fn g129_resume_of_a_running_unreleased_container_stays_held() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        let again = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("resumed");
+        assert!(again.held, "still held");
+        assert!(again.limits_verified, "verified again");
+        assert_eq!(again.state, ContainerState::Running, "running");
+        assert!(!h.marker(1).exists(), "no marker");
+        assert_eq!(h.backend.created_specs().len(), 1, "no second container");
+    }
+
+    #[tokio::test]
+    async fn g129_resume_of_a_released_container_does_not_release_again() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        h.runner.release(&lease(1)).await.expect("released");
+        let again = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("resumed");
+        assert!(!again.held, "nothing left to release");
+        assert!(again.limits_verified, "verified");
+        assert_eq!(again.state, ContainerState::Running, "running");
+        assert_eq!(h.backend.created_specs().len(), 1, "no second container");
+        let starts = h
+            .backend
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, FakeCall::Start(_)))
+            .count();
+        assert_eq!(starts, 1, "started once");
+    }
+
+    #[tokio::test]
+    async fn g129_resume_of_a_created_container_starts_it_and_holds_it() {
+        let h = held().await;
+        let mut spec = build_spec(&node(), BRIDGE, &request(did(2), lease(1)));
+        crate::profile::mount_gate(&mut spec, &h.runner_gate(), &lease(1));
+        h.backend.adopt(spec, ContainerState::Created);
+        let created = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("resumed");
+        assert!(created.held, "held after the start");
+        assert_eq!(created.state, ContainerState::Running, "running");
+        assert!(!h.marker(1).exists(), "no marker");
+    }
+
+    #[tokio::test]
+    async fn g129_resume_of_an_exited_unreleased_container_reports_no_payload_run() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        assert!(h.backend.exit(&container_name(&node(), &lease(1)), 137));
+        let again = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("answered");
+        assert_eq!(again.state, ContainerState::Exited, "exited");
+        assert!(!again.held, "nothing to release");
+        assert!(!again.limits_verified, "the existing exited answer");
+        assert!(!h.marker(1).exists(), "never released");
+        assert!(!h.payload_ran(), "the payload never ran");
+    }
+
+    #[tokio::test]
+    async fn g129_a_job1_profile_container_is_refused_container_identity_conflict_and_never_started(
+    ) {
+        for egress in [false, true] {
+            let h = held().await;
+            let mut older = build_spec(&node(), BRIDGE, &request(did(2), lease(1)));
+            if egress {
+                crate::profile::mount_egress(&mut older, "/bridge/egress/x");
+            }
+            let version = older.labels[LABEL_PROFILE].clone();
+            assert_eq!(
+                version,
+                if egress {
+                    PROFILE_VERSION_EGRESS
+                } else {
+                    PROFILE_VERSION
+                },
+                "the older profile"
+            );
+            h.backend.adopt(older, ContainerState::Created);
+            let mut asked = request(did(2), lease(1));
+            asked.egress = false;
+            let refused = h.runner.create(asked).await.expect_err("another identity");
+            assert_eq!(
+                refused.code,
+                ErrorCode::CONTAINER_IDENTITY_CONFLICT.as_str(),
+                "egress {egress}"
+            );
+            assert!(
+                !h.backend
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, FakeCall::Start(_))),
+                "egress {egress}: never started"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn g129_an_image_with_no_command_is_refused() {
+        let backend = daemon();
+        let h = held_with(backend).await;
+        // `image(2)` declares no command; its volume would refuse first, so
+        // use a third image.
+        h.backend.add_image(&image(3), &[]);
+        let mut asked = request(did(2), lease(1));
+        asked.image_id = image(3);
+        let refused = h.runner.create(asked).await.expect_err("nothing to run");
+        assert_eq!(refused.code, codes::IMAGE_HAS_NO_COMMAND, "{refused:?}");
+        assert_eq!(refused.status, 409, "a conflict");
+        assert!(h.backend.created_specs().is_empty(), "nothing created");
+    }
+
+    #[tokio::test]
+    async fn g129_release_of_a_runner_without_the_gate_is_refused() {
+        let backend = daemon();
+        let runner = super::runner_on(node(), &backend).await;
+        runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        let refused = runner.release(&lease(1)).await.expect_err("no gate");
+        assert_eq!(refused.code, codes::NOT_GATED, "{refused:?}");
+        let h = held().await;
+        let refused = h.runner.release(&lease(9)).await.expect_err("no container");
+        assert_eq!(refused.code, codes::NOT_FOUND, "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn g129_with_the_gate_off_create_is_unchanged() {
+        let backend = daemon();
+        backend.set_image_command(&image(1), &["/app/run"], &["--serve"]);
+        let runner = super::runner_on(node(), &backend).await;
+        let asked = request(did(2), lease(1));
+        let wanted = build_spec(&node(), BRIDGE, &asked);
+        let created = runner.create(asked).await.expect("created");
+        assert!(!created.held, "not held");
+        assert!(created.limits_verified, "verified");
+        let got = &backend.created_specs()[0];
+        assert!(got.entrypoint.is_empty(), "no entrypoint");
+        assert!(got.cmd.is_empty(), "no command");
+        assert_eq!(got.mounts, wanted.mounts, "the same mounts");
+        assert_eq!(got.labels, wanted.labels, "the same labels");
+        let json = serde_json::to_value(&created).expect("serialises");
+        assert!(json.get("held").is_none(), "the answer is as it always was");
+    }
+
+    impl Held {
+        fn runner_gate(&self) -> StartGate {
+            StartGate::new(SHIM, self.dir.path())
+        }
+    }
+}

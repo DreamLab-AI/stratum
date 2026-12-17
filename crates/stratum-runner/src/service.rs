@@ -44,8 +44,8 @@ use stratum_node_core::{DidNostr, ErrorCode, ImageId, InstallationId};
 use stratum_work_wire::lease::{LeaseId, MonoNanos};
 use stratum_work_wire::runner::{
     container_name, ContainerEntry, ContainerList, ContainerState, CreateRequest, Created,
-    DaemonInfo, EgressPrepared, ImageFacts, Info, OwnerStopped, RemainingContainer, Removed,
-    RunLimits, Stopped, WorkspaceEntry, LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE,
+    DaemonInfo, EgressPrepared, ImageFacts, Info, OwnerStopped, Released, RemainingContainer,
+    Removed, RunLimits, Stopped, WorkspaceEntry, LABEL_GENERATION, LABEL_INSTALLATION, LABEL_LEASE,
     LABEL_NODE, LABEL_OWNER, LABEL_ROLE, LABEL_SLOT,
 };
 use stratum_work_wire::BootId;
@@ -55,10 +55,14 @@ use tokio::task::JoinSet;
 use crate::backend::{ContainerFacts, ContainerId, RuntimeBackend};
 use crate::cgroup::{CgroupLimits, CgroupReader};
 use crate::egress_dir::EgressBridge;
-use crate::profile::{build_spec, expected, mount_egress, mount_workspace, STOP_GRACE};
+use crate::profile::{
+    build_spec, expected, hold_command, is_gated_version, mount_egress, mount_gate,
+    mount_workspace, STOP_GRACE,
+};
 use crate::projects::ProjectMounts;
 use crate::refusal::Refusal;
 use crate::slots::{SlotStore, SlotsConfig, SlotsStartError};
+use crate::start_gate::{limits_of, StartGate, VERIFY_INTERVAL};
 use crate::validate::{validate, Ceilings};
 use crate::wipe::MemberDir;
 
@@ -259,6 +263,9 @@ pub struct Runner<B, C> {
     /// (Step 4f, slice 3): the source of a job's egress mount. `None`
     /// refuses every create that asks for egress.
     egress_bridge: Option<EgressBridge>,
+    /// The start gate (issue 129). `None`, the default, leaves every create
+    /// as it has always been.
+    start_gate: Option<StartGate>,
     /// Optional host directory containing per-tenant memory MCP sockets
     /// (`<dir>/<owner_hex>/memory.sock`).
     pub(crate) workspace_memory_dir: Option<String>,
@@ -406,6 +413,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             workspace_image: None,
             workspace_egress_socket: None,
             egress_bridge: None,
+            start_gate: None,
             workspace_memory_dir: None,
             workspace_gateway_dir: None,
             workspace_telemetry_dir: None,
@@ -462,6 +470,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     #[must_use]
     pub fn with_egress_bridge(mut self, dir: Option<EgressBridge>) -> Self {
         self.egress_bridge = dir;
+        self
+    }
+
+    /// Configures the start gate (issue 129): a job is created behind the
+    /// shim, held until [`Runner::release`], and its limits are read while it
+    /// is held. Without it every create is the profile it always was.
+    #[must_use]
+    pub fn with_start_gate(mut self, gate: Option<StartGate>) -> Self {
+        self.start_gate = gate;
         self
     }
 
@@ -654,6 +671,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             self.confirm_daemon_view(&workspace.slot, &facts).await?;
             mount_workspace(&mut spec, &workspace.slot, &source, workspace.mode);
         }
+        if let Some(gate) = self.start_gate.as_ref() {
+            // Made (or kept) and checked through a descriptor here, by the
+            // runner, as the egress directory is.
+            gate.prepare(&request.lease).map_err(|fault| {
+                tracing::warn!(lease = %request.lease, fault = ?fault, "the release directory is refused");
+                Refusal::from(fault)
+            })?;
+            mount_gate(&mut spec, gate, &request.lease);
+        }
         let profile = expected(&spec);
         if let Some(existing) = self.backend.inspect(&spec.name).await? {
             let labels_match = spec
@@ -673,7 +699,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     "a container with this name exists with other labels or another profile",
                 ));
             }
-            return self.resume_existing(existing, &request.limits).await;
+            return self
+                .resume_existing(existing, &request.limits, &request.lease)
+                .await;
         }
         match self.backend.image(&request.image_id).await? {
             None => {
@@ -688,7 +716,13 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                     "the image's configuration declares a volume",
                 ))
             }
-            Some(_) => {}
+            Some(facts) => {
+                if self.start_gate.is_some()
+                    && !hold_command(&mut spec, &facts.entrypoint, &facts.cmd)
+                {
+                    return Err(no_command());
+                }
+            }
         }
         let handle = match self.backend.create(&spec).await {
             Ok(handle) => handle,
@@ -704,6 +738,11 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             return Err(err.into());
         }
         tracing::info!(lease = %request.lease, id = %handle.id, "container started");
+        if let Some(gate) = self.start_gate.as_ref() {
+            return self
+                .verify_held(&handle.id, &spec.name, &request.limits, gate)
+                .await;
+        }
         self.verify_limits(&handle.id, &spec.name, &request.limits)
             .await
     }
@@ -714,7 +753,11 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         &self,
         existing: ContainerFacts,
         limits: &RunLimits,
+        lease: &LeaseId,
     ) -> Result<Created, Refusal> {
+        if let Some(gate) = self.start_gate.as_ref() {
+            return self.resume_held(existing, limits, lease, gate).await;
+        }
         match existing.state {
             ContainerState::Created => {
                 self.backend.start(&existing.id).await?;
@@ -730,8 +773,155 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 id: existing.id.as_str().to_owned(),
                 state: existing.state,
                 limits_verified: false,
+                held: false,
             }),
         }
+    }
+
+    /// [`Runner::resume_existing`] for a held job. The profile check has
+    /// already matched the gated profile, so the container has the gate.
+    /// The restart policy is `no` and only a container in `Created` is
+    /// ever started here, so the payload cannot run twice.
+    async fn resume_held(
+        &self,
+        existing: ContainerFacts,
+        limits: &RunLimits,
+        lease: &LeaseId,
+        gate: &StartGate,
+    ) -> Result<Created, Refusal> {
+        match existing.state {
+            ContainerState::Created => {
+                self.backend.start(&existing.id).await?;
+                self.verify_held(&existing.id, &existing.name, limits, gate)
+                    .await
+            }
+            ContainerState::Running if gate.is_released(lease) => {
+                // The payload may be running: read once and kill on a
+                // mismatch, as an ungated resume does.
+                self.verify_limits(&existing.id, &existing.name, limits)
+                    .await
+            }
+            ContainerState::Running => {
+                self.verify_held(&existing.id, &existing.name, limits, gate)
+                    .await
+            }
+            // Exited without the marker: the payload never ran. The state
+            // is reported and the controller counts the attempt.
+            _ => Ok(Created {
+                name: existing.name,
+                id: existing.id.as_str().to_owned(),
+                state: existing.state,
+                limits_verified: false,
+                held: false,
+            }),
+        }
+    }
+
+    /// Reads the four limit files of a held job until they match or the
+    /// gate's window ends, then kills the container on a mismatch. The
+    /// payload has not started, so early reads that show unlimited values
+    /// are polled again and kill nothing.
+    async fn verify_held(
+        &self,
+        id: &ContainerId,
+        name: &str,
+        limits: &RunLimits,
+        gate: &StartGate,
+    ) -> Result<Created, Refusal> {
+        let wanted = CgroupLimits::expected(limits);
+        let deadline = tokio::time::Instant::now() + gate.verify_window();
+        let verified = loop {
+            match self.cgroup.read(id) {
+                Ok(read) if read.mismatches(&wanted).is_empty() => break true,
+                Ok(read) => {
+                    tracing::debug!(%id, mismatches = ?read.mismatches(&wanted), "held limits not yet applied");
+                }
+                Err(err) => {
+                    tracing::debug!(%id, error = %err, "held limits not yet readable");
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(%id, "limits not applied to a held job");
+                break false;
+            }
+            tokio::time::sleep(VERIFY_INTERVAL).await;
+        };
+        if !verified {
+            self.backend.kill(id).await?;
+        }
+        let state = match self.backend.inspect(name).await? {
+            Some(facts) => facts.state,
+            None => ContainerState::Absent,
+        };
+        Ok(Created {
+            name: name.to_owned(),
+            id: id.as_str().to_owned(),
+            state,
+            limits_verified: verified,
+            held: verified && state == ContainerState::Running,
+        })
+    }
+
+    /// `POST /v1/containers/{lease}/release`: lets a held job's original
+    /// command run, after the controller has opened the signing window.
+    ///
+    /// The runner reads the limits again from the scope, which exists
+    /// because the job is held. If they do not match it kills the container
+    /// and writes nothing. If the marker is not there it writes it; if it is
+    /// there it writes nothing. Releasing twice answers the same.
+    ///
+    /// # Errors
+    ///
+    /// 404 `not_found`; 409 `not_gated` (no gate, or a container made
+    /// without it) or `conflict` (the container is not started, the limits
+    /// do not match, or the marker could not be written); 503 or 502 for
+    /// the daemon.
+    pub async fn release(&self, lease: &LeaseId) -> Result<Released, Refusal> {
+        let Some(gate) = self.start_gate.as_ref() else {
+            return Err(not_gated());
+        };
+        let Some(owner) = self.owner_of(lease).await? else {
+            return Err(Refusal::not_found("no container for that lease"));
+        };
+        let _turn = self.owner_turn(owner).await;
+        let Some(facts) = self.own_container(lease).await? else {
+            return Err(Refusal::not_found("no container for that lease"));
+        };
+        if !is_gated_version(&facts.profile.version) {
+            return Err(not_gated());
+        }
+        match facts.state {
+            ContainerState::Running => {}
+            ContainerState::Created => {
+                return Err(Refusal::conflict("the container has not been started"));
+            }
+            // Nothing is left to release: the payload never ran.
+            state => return Ok(Released { state }),
+        }
+        if gate.is_released(lease) {
+            return Ok(Released { state: facts.state });
+        }
+        let wanted = limits_of(&facts.profile);
+        let matches = match self.cgroup.read(&facts.id) {
+            Ok(read) => read.mismatches(&wanted).is_empty(),
+            Err(err) => {
+                tracing::warn!(%lease, error = %err, "limits not readable at release");
+                false
+            }
+        };
+        if !matches {
+            tracing::warn!(%lease, "limits no longer match at release");
+            self.backend.kill(&facts.id).await?;
+            return Err(Refusal::conflict(
+                "the limits do not match; the container was killed",
+            ));
+        }
+        let written = gate.release(lease).map_err(|fault| {
+            tracing::warn!(%lease, fault = ?fault, "the release marker was refused");
+            Refusal::from(fault)
+        })?;
+        tracing::info!(%lease, written, "container released");
+        Ok(Released { state: facts.state })
     }
 
     /// Reads the four limit files by full ID and kills the container if any
@@ -770,6 +960,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             id: id.as_str().to_owned(),
             state,
             limits_verified: verified,
+            held: false,
         })
     }
 
@@ -988,6 +1179,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         if let Some(bridge) = &self.egress_bridge {
             bridge.remove(lease);
         }
+        if let Some(gate) = &self.start_gate {
+            gate.remove(lease);
+        }
         tracing::info!(%lease, "container removed");
         Ok(Removed {})
     }
@@ -1009,6 +1203,24 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             Refusal::from(fault)
         })?;
         Ok(EgressPrepared {})
+    }
+}
+
+fn not_gated() -> Refusal {
+    Refusal {
+        status: 409,
+        code: stratum_work_wire::runner::codes::NOT_GATED,
+        message: "the container is not held by the start gate",
+        field: None,
+    }
+}
+
+fn no_command() -> Refusal {
+    Refusal {
+        status: 409,
+        code: stratum_work_wire::runner::codes::IMAGE_HAS_NO_COMMAND,
+        message: "the image names neither an entrypoint nor a command",
+        field: None,
     }
 }
 

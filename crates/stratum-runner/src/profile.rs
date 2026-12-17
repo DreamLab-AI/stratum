@@ -24,15 +24,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stratum_node_core::{DidNostr, ImageId, WorkspaceMode};
 use stratum_work_wire::runner::{
-    container_name, slot_container_name, CreateRequest, SlotRole, LABEL_GENERATION,
+    container_name, slot_container_name, CreateRequest, SlotRole, GATE_TARGET, LABEL_GENERATION,
     LABEL_INSTALLATION, LABEL_LEASE, LABEL_NODE, LABEL_OWNER, LABEL_PROFILE, LABEL_ROLE,
-    LABEL_SLOT, PROFILE_VERSION, PROFILE_VERSION_EGRESS, ROLE_WORKSPACE, WIPE_PROFILE_VERSION,
-    WIPE_REPORT_TARGET, WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
+    LABEL_SLOT, PROFILE_VERSION, PROFILE_VERSION_EGRESS, PROFILE_VERSION_GATED,
+    PROFILE_VERSION_GATED_EGRESS, ROLE_WORKSPACE, WIPE_PROFILE_VERSION, WIPE_REPORT_TARGET,
+    WORKSPACE_PROFILE_VERSION, WORKSPACE_TARGET,
 };
 
 use crate::backend::{BindMount, BindOptions, ContainerSpec, SpecEnv};
+use crate::start_gate::StartGate;
 use crate::validate::Ceilings;
 use crate::wipe::MemberDir;
+use stratum_work_wire::lease::LeaseId;
 use zeroize::Zeroizing;
 
 /// The user every job runs as, overriding the image's own `User`.
@@ -95,6 +98,7 @@ pub fn build_spec(node: &DidNostr, lease_bridge: &str, request: &CreateRequest) 
         labels,
         env: SpecEnv::new(request.env.to_env()),
         cmd: Vec::new(),
+        entrypoint: Vec::new(),
         user: JOB_USER.to_owned(),
         readonly_rootfs: true,
         cap_drop: vec!["ALL".to_owned()],
@@ -138,6 +142,44 @@ pub fn mount_egress(spec: &mut ContainerSpec, source: &str) {
     });
     spec.labels
         .insert(LABEL_PROFILE.to_owned(), PROFILE_VERSION_EGRESS.to_owned());
+}
+
+/// Holds a job behind the start gate (issue 129): the shim becomes the
+/// container's entrypoint, the shim file and the lease's release directory
+/// are mounted read-only, and the profile label moves to `job/3` (`job/4`
+/// when the spec already carries the egress mount), so a container an older
+/// runner left in `Created` fails the identity check and is never started
+/// without the gate.
+///
+/// Call it last, after [`mount_egress`] and [`mount_workspace`]. The image's
+/// own command is added by [`hold_command`] once the image has been read.
+pub fn mount_gate(spec: &mut ContainerSpec, gate: &StartGate, lease: &LeaseId) {
+    spec.mounts.extend(gate.mounts(lease));
+    spec.entrypoint = vec![GATE_TARGET.to_owned()];
+    let version =
+        if spec.labels.get(LABEL_PROFILE).map(String::as_str) == Some(PROFILE_VERSION_EGRESS) {
+            PROFILE_VERSION_GATED_EGRESS
+        } else {
+            PROFILE_VERSION_GATED
+        };
+    spec.labels
+        .insert(LABEL_PROFILE.to_owned(), version.to_owned());
+}
+
+/// Gives a held job's spec the command the gate runs after release: the
+/// image's own entrypoint followed by its command. Returns `false`, and
+/// changes nothing, when the image names neither.
+pub fn hold_command(spec: &mut ContainerSpec, entrypoint: &[String], cmd: &[String]) -> bool {
+    if entrypoint.is_empty() && cmd.is_empty() {
+        return false;
+    }
+    spec.cmd = entrypoint.iter().chain(cmd).cloned().collect();
+    true
+}
+
+/// Whether a profile version is a held job's.
+pub fn is_gated_version(version: &str) -> bool {
+    version == PROFILE_VERSION_GATED || version == PROFILE_VERSION_GATED_EGRESS
 }
 
 /// Adds a workspace slot to a job's spec: one more bind mount,
@@ -258,6 +300,7 @@ pub fn oneoff_spec(
         }));
     }
     ContainerSpec {
+        entrypoint: Vec::new(),
         name: slot_container_name(node, role, slot),
         image: image.clone(),
         labels,
@@ -497,6 +540,7 @@ pub fn workspace_spec(
     ]);
     let mounts = workspace_mounts(slot_source, sockets);
     ContainerSpec {
+        entrypoint: Vec::new(),
         name: workspace_container_name(node, owner, generation),
         image: image.clone(),
         labels,
