@@ -317,6 +317,10 @@ pub(crate) struct MemberList {
     pub(crate) capacity: u64,
     pub(crate) used: u64,
     pub(crate) members: Vec<MemberEntry>,
+    /// One line for each stored member row the node could not decode. A node
+    /// from before this field sends none.
+    #[serde(default)]
+    pub(crate) undecodable: Vec<String>,
 }
 
 /// One member in [`MemberList`].

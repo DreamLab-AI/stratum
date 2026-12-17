@@ -1097,6 +1097,21 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
     let max_body =
         usize::try_from(booted.runtime.running.config().max_body_bytes()).unwrap_or(usize::MAX);
     let node_did = booted.signer.node_did();
+    // Issue #57: `apply`, `claim` and `preview` refuse a LAN range that holds
+    // one of the host's addresses, but a configuration stored before that
+    // check existed (or before the host gained the address) still loads. It
+    // is not refused here, since that would stop a node that ran before the
+    // upgrade; the egress service refuses those tunnels itself. The operator
+    // is told at every start until the range is changed.
+    if let Some(index) = stratum_node_core::first_overlap(
+        booted.runtime.running.config().egress_lan_cidrs(),
+        &options.host_addresses,
+    ) {
+        tracing::warn!(
+            entry = index + 1,
+            "the stored egress.lan_cidrs holds an address of the node's host; the egress service refuses those tunnels, and a new configuration with this range would be refused: change the range"
+        );
+    }
     let listener = tokio::net::TcpListener::bind(booted.listen)
         .await
         .map_err(BootError::Bind)?;

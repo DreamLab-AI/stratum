@@ -103,6 +103,12 @@ struct MemberList<'a> {
     capacity: u32,
     used: u64,
     members: Vec<MemberEntry<'a>>,
+    /// One line for each member row that does not decode (issue #99); such a
+    /// row is not in `members`. Absent when every row decodes. `used` is
+    /// counted by state in SQL and may or may not include the row, depending
+    /// on which column is damaged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    undecodable: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -399,7 +405,14 @@ pub(super) fn list_members(
 ) -> Result<Response, ApiError> {
     let core = app.core();
     ctx.authenticate_admin(&core.store, now)?;
-    let members = core.store.members().map_err(|e| ApiError::internal(&e))?;
+    // Issue #99: a row that does not decode is reported beside the members
+    // that do, where it used to fail the whole list with 500.
+    let rows = core
+        .store
+        .members_lenient()
+        .map_err(|e| ApiError::internal(&e))?;
+    let undecodable = rows.undecodable().iter().map(ToString::to_string).collect();
+    let members = rows.into_members();
     let used = core
         .store
         .slots_used()
@@ -411,6 +424,7 @@ pub(super) fn list_members(
             capacity: core.runtime.max_tenants(),
             used,
             members: entries,
+            undecodable,
         },
     ))
 }

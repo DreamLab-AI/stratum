@@ -354,8 +354,8 @@ pub use lifecycle::{
     MIN_PURGE_GRACE,
 };
 pub use membership::{
-    Admission, Confirmation, Intake, Invitation, InvitationState, Member, NewInvitation,
-    Provisioning, Redemption, MAX_LAST_ERROR_LEN,
+    Admission, Confirmation, Intake, Invitation, InvitationState, Member, MemberRows,
+    NewInvitation, Provisioning, Redemption, MAX_LAST_ERROR_LEN,
 };
 pub use memory::{
     MemoryAnswerCommit, MemoryGrant, MemoryRead, MemoryRefusal, MemoryRefusalTally,

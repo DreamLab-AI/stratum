@@ -34,6 +34,34 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// rather than spun on.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
+/// Descriptors kept for everything that is not a tunnel: the listener, the
+/// lock file, the standard streams, the runtime's own and name lookups.
+const DESCRIPTOR_HEADROOM: u64 = 64;
+
+/// Returns the open-file limit a proxy with `max_connections` needs when
+/// `open_files` (the soft `RLIMIT_NOFILE`) is below it, and `None` when the
+/// limit is enough.
+///
+/// A tunnel holds two descriptors, one for each side. Below the returned
+/// number a burst runs out of descriptors before the connection cap is
+/// reached, so `accept` fails and the excess gets no answer where it should
+/// get `503` (seen with a limit of 1024 against the cap of 1024, issue #76).
+///
+/// ```
+/// use stratum_egress::{descriptor_shortfall, MAX_CONNECTIONS};
+///
+/// assert_eq!(descriptor_shortfall(1024, MAX_CONNECTIONS), Some(2112));
+/// assert_eq!(descriptor_shortfall(4096, MAX_CONNECTIONS), None);
+/// ```
+#[must_use]
+pub fn descriptor_shortfall(open_files: u64, max_connections: usize) -> Option<u64> {
+    let needed = u64::try_from(max_connections)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2)
+        .saturating_add(DESCRIPTOR_HEADROOM);
+    (open_files < needed).then_some(needed)
+}
+
 /// The limits one proxy applies.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -376,6 +404,21 @@ mod tests {
     use tokio::io::duplex;
     use tokio::net::UnixStream;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn a_limit_below_two_descriptors_a_tunnel_plus_headroom_is_a_shortfall() {
+        // The hand-made unit of issue #76: the default soft limit.
+        assert_eq!(descriptor_shortfall(1024, MAX_CONNECTIONS), Some(2112));
+        assert_eq!(descriptor_shortfall(2111, MAX_CONNECTIONS), Some(2112));
+        // The boundary, then the shipped unit's `LimitNOFILE=4096`.
+        assert_eq!(descriptor_shortfall(2112, MAX_CONNECTIONS), None);
+        assert_eq!(descriptor_shortfall(4096, MAX_CONNECTIONS), None);
+        // A cap that cannot be doubled is a shortfall, not an overflow.
+        assert_eq!(
+            descriptor_shortfall(u64::MAX - 1, usize::MAX),
+            Some(u64::MAX)
+        );
+    }
 
     fn serve(
         dir: &tempfile::TempDir,
