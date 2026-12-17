@@ -3221,6 +3221,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "stratum-start-gate",
  "tempfile",
  "time",
  "tokio",

@@ -123,7 +123,27 @@ use axum::Router;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
 
+pub use engine::HOLD_FLAG;
 pub use options::{Args, ImageSpec, ImageSpecError};
+
+/// Runs this process as the start gate of one held container when it was
+/// started with [`HOLD_FLAG`], the release directory and the command, as
+/// the engine starts a gated job. Returns the exit code if it did (the
+/// gate returns only when it could not run the command) and `None` for any
+/// other command line.
+#[must_use]
+pub fn hold_entry(args: &[std::ffi::OsString]) -> Option<u8> {
+    let [_, flag, release, command @ ..] = args else {
+        return None;
+    };
+    if flag.to_str() != Some(HOLD_FLAG) {
+        return None;
+    }
+    Some(stratum_start_gate::run(
+        std::path::Path::new(release),
+        command,
+    ))
+}
 
 /// Runs the fake engine until SIGTERM or SIGINT, then kills every
 /// container's process group and removes its socket.

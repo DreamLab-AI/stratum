@@ -10,6 +10,10 @@ use stratum_fake_docker::Args;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let own: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(code) = stratum_fake_docker::hold_entry(&own) {
+        return ExitCode::from(code);
+    }
     let args = Args::parse();
     match stratum_fake_docker::run(args).await {
         Ok(()) => ExitCode::SUCCESS,
