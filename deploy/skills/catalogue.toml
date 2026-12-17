@@ -230,71 +230,27 @@ notes = "Retired browser alias. The optional project browser workflow covers nav
 
 [[skill]]
 name = "cad"
-action = "keep"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["cad"]
-python = ["build123d", "ezdxf"]
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["replace the 'In agentbox' section and references/agentbox.md: no supervisord cad-engine, state under /cache/cad instead of $WORKSPACE/.agentbox/cad", "drop the agentbox.toml gate text ([skills.spatial_and_3d]) and the ADR-2195 pointers", "state that the viewer is unreachable and snapshots/exports go to /workspace", "document that script dependencies outside the image wheelhouse cannot be fetched (network none)"]
-notes = "text-to-cad launcher (build123d) running a warm local server; Agentbox bakes a ~2.4 GB offline wheelhouse and supervises cad-engine. Heavy (build123d/OCP, bpy, netgen, mujoco, kicad) and needs the pinned `cad` command installed in the image."
-override = "the cad engine and its offline wheelhouse are bundled in the workhorse image from the build host's Nix store"
+notes = "Requires the project offline CAD installation in an isolated workspace."
 
 [[skill]]
 name = "cad-drawing"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["cad"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Needs the agentbox cad binary (build123d/OCP engine) and its pinned launcher; not installable in the target."
-override = "the cad engine is bundled in the workhorse image from the build host's Nix store"
+notes = "Requires the project offline CAD installation in an isolated workspace."
 
 [[skill]]
 name = "cad-fea"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["cad"]
-python = ["meshio", "numpy"]
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["Delete the 'In agentbox' section and the agentbox.toml [skills.spatial_and_3d] cad = true gate", "Replace the 'Never install it another way' wheelhouse rule with how the target installs the cad CLI", "Remove references to ../cad/references/agentbox.md and the cad-engine supervised service", "Remove CAD Viewer / snapshot-picture caveats if the engine has no display"]
-notes = "Needs the text-to-cad `cad` CLI plus netgen and CalculiX; in Agentbox these come from a baked offline wheelhouse and a supervised cad-engine, neither of which exists in the target. Heavy (about 2.4 GB of integrations); carry only if the cad skill family is carried."
-override = "carried with cad; netgen/CalculiX come with the cad closure or report unavailable"
+notes = "Requires the project offline CAD installation in an isolated workspace."
 
 [[skill]]
 name = "cad-pcb"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["cad"]
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = ["files.pythonhosted.org"]
-rewrites = []
-notes = "Depends on the feature-gated `cad` CLI and a ~440 MB KiCad wheel fetched at first use, which a read-only root with no pip install cannot do."
-override = "the cad engine is bundled in the workhorse image from the build host's Nix store; KiCad is fetched into /cache on first use through the proxy"
+notes = "Requires the project offline CAD installation in an isolated workspace."
 
 [[skill]]
 name = "cad-print"
@@ -314,36 +270,15 @@ notes = "Headless OrcaSlicer slicing; scripts/orca_presets.py is stdlib-only. Ne
 
 [[skill]]
 name = "cad-render"
-action = "drop"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = []
-python = []
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = []
-notes = "Needs the cad engine plus bpy with Cycles on the GPU; no GPU in the target. The blender sidecar skill covers modelling."
+notes = "Requires the project offline CAD installation in an isolated workspace."
 
 [[skill]]
 name = "cad-robot"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["cad"]
-python = ["mujoco", "trimesh", "numpy", "build123d"]
-node = []
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["Delete the 'In agentbox' section and the cad = true agentbox.toml gate", "Remove references to ../cad/references/agentbox.md and to isaac-sim (drop the 'hand it the URDF' sentence)", "Drop the MuJoCo Studio / CAD Viewer URL caveats or keep only 'no interactive viewer'", "Replace wheelhouse install rules with the target's way of installing the cad CLI"]
-notes = "Heavy: build123d/OCP and mujoco. Same `cad` CLI dependency as cad-fea; the hand-authored URDF/SRDF/MJCF half (21 files, mostly references) works with only the validators. Link to text-to-cad.dev in the audit is an XML namespace, not a fetch."
-override = "carried with cad"
+notes = "Requires the project offline CAD installation in an isolated workspace."
 
 [[skill]]
 name = "ceramic-search"
