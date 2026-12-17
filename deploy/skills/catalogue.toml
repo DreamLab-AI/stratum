@@ -1622,19 +1622,9 @@ notes = "Node scripts (no npm deps seen) fetch statute and case law live, so the
 
 [[skill]]
 name = "uk-solar-planner"
-action = "adapt"
-merge_into = ""
-class = "sidecar"
-tier0 = false
-commands = ["curl"]
-python = []
-node = []
-sidecars = ["gui-tools-service"]
-mcp = []
-credentials = []
-egress_hosts = ["environment.data.gov.uk", "magic.defra.gov.uk", "naturalengland-defra.opendata.arcgis.com", "data.ssen.co.uk", "connecteddata.nationalgrid.co.uk", "northernpowergrid.opendatasoft.com", "osdatahub.os.uk", "re.jrc.ec.europa.eu"]
-rewrites = ["delete tools/sidecar_run.sh and the forecast/grid-python stages, or mark them unavailable", "blender-job.js path /opt/agentbox/skills/blender/tools/ -> $SKILL_DIR of the blender skill", "remove `./agentbox.sh gui-tools rebuild/up` instructions"]
-notes = "Stages 1-3 work through the qgis and blender skills via gui-tools-service; stages 4-5 (quartz forecast, OpenDSS grid) need a rebuilt Agentbox sidecar and docker, which do not exist there."
+action = "overlay"
+class = "toolchain"
+notes = "Project sizing tools run offline. Mapping, scene review, forecasting and grid studies are independent options."
 
 [[skill]]
 name = "unreal-engine"
