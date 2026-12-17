@@ -144,6 +144,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 - Reviewers can check contract quotations offline. A member can separately authorise public authority lookups or provide a private identity to sign an approved PDF revision.
 - Model operators can check checkpoint identity, replay routing decisions offline and estimate compute costs from a member’s rate card.
+- Architects can check which Rust and npm packages a member has locally before planning a migration. The catalogue reads manifests without importing packages.
 - Developers can scan a local source snapshot for secrets and configuration errors. A project can report locations and rule IDs while keeping matched text private.
 - Map makers can turn a local map extract into a world archive. A member can approve online map retrieval and elevation separately.
 - Authors can review draft prose and metadata, render explanatory animations and typeset books with a member-provided toolchain. These tasks can run offline.

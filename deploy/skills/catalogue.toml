@@ -938,19 +938,9 @@ notes = "Native Rust work has no browser toolchain dependency."
 
 [[skill]]
 name = "ruvector-catalog"
-action = "adapt"
-merge_into = ""
+action = "overlay"
 class = "toolchain"
-tier0 = false
-commands = ["node", "wasm-pack", "git", "bun"]
-python = []
-node = ["ruvector", "@ruvector/rvf"]
-sidecars = []
-mcp = []
-credentials = []
-egress_hosts = []
-rewrites = ["Remove 'both baked into the image' phrasing; wasm-pack and rustc must be installed to /cache", "Remove docs/ddd and docs/adr swarm-orchestration files and any claude-flow references", "Path 2 (build from the ruvector submodule) needs a checkout of the RuVector repo under /workspace; say so", "OPENAI_API_KEY (embedding option in src/) is optional: drop it or use xinference"]
-notes = "Reference catalogue (465 KB) of RuVector crates and npm packages; useful if Stratum projects use RuVector, otherwise dead weight. bun is only for the skill's own src/ CLI and is optional. Unsure whether to carry it at all."
+notes = "Use project reference material and local manifest inspection."
 
 [[skill]]
 name = "ruvnet-brain"
