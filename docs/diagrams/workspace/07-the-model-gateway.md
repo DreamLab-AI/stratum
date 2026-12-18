@@ -87,11 +87,11 @@ flowchart TB
 
 **What it shows.** The harness talks to a loopback address inside its container. A bridge carries that to the member's socket, and the host daemon does everything else. Chat and tool requests share the bridge, the socket and the ledger, and differ in the upstream they reach.
 
-**Why it is this way.** The runner mounts a member's socket directory into that member's workspace alone (`crates/stratum-gateway/src/lib.rs:7`), and the key never enters the workspace. The profile sets a placeholder key because the gateway ignores whatever a harness sends as one (`deploy/workhorse/profile.toml:99`). The tool profile feature writes no header at all for the same reason (`deploy/gcpu/loom-tools.profile.inc.toml:16`). D27 chose the gateway over the MCP hub because the hub has no per-member grant, budget or ledger (`docs/design/gateway-tools.md:13`).
+**Why it is this way.** The runner mounts a member's socket directory into that member's workspace alone (`crates/stratum-gateway/src/lib.rs:7`), and the key never enters the workspace. The profile sets a placeholder key because the gateway ignores whatever a harness sends as one (`deploy/workhorse/profile.toml:99`). The tool profile feature writes no header at all for the same reason (`deploy/gcpu/loom-tools.profile.inc.toml:16`). D27 chose the gateway over the MCP hub because the hub has no per-member grant, budget or ledger (`docs/design/gateway-tools.md:11`).
 
 **Invariant:** a key appears in no log, error or answer: an upstream's 401 or 403 is replaced, and an answer that contains the route's key is withheld (`crates/stratum-gateway/src/lib.rs:43`, `crates/stratum-gateway/src/server.rs:1477`).
 
-**Invariant:** nothing the member sends selects the destination or the credential: the request target is the route's own path prefix plus a fixed suffix, a tool route forwards no header of the member's, and the key is the route's own (`crates/stratum-gateway/src/server.rs:1191`, `crates/stratum-gateway/src/server.rs:1222`, `crates/stratum-gateway/src/server.rs:1245`).
+**Invariant:** nothing the member sends selects the destination or the credential: the request target is the route's own path prefix plus a fixed suffix, the connection goes to the route's host, a tool route forwards no header of the member's, and the key is the one read from the route's `key_file` (`crates/stratum-gateway/src/server.rs:1191`, `crates/stratum-gateway/src/server.rs:1328`, `crates/stratum-gateway/src/server.rs:1222`, `crates/stratum-gateway/src/config.rs:929`).
 
 **Debt:** the model name `default` is a convention, not configuration. The operator's gateway must offer a model of that name on an OpenAI-style route, and a member not granted it gets a 404 from OpenCode until they set their own model (`deploy/workhorse/profile.toml:104`).
 
@@ -177,13 +177,11 @@ flowchart TB
 
 **What it shows.** Every chat request reserves its worst case up front and is settled exactly once. What the upstream reports replaces the reservation, and a cut or silent answer is charged conservatively. A tool call reserves one request and no tokens, and is charged that one request if it was sent, however it ended.
 
-**Why it is this way.** What an upstream reports is not trusted without bound, so a count is capped at a multiple of what the request reserved and the database is repaired at start if a counter is not a whole number (`crates/stratum-gateway/src/ledger.rs:13`). Usage is counted per member, UTC day, route and model, and for a tool route the model column holds the tool's name (`crates/stratum-gateway/src/server.rs:773`, `docs/design/gateway-tools.md:23`). A `requests` limit counts calls in flight and also chat requests on the routes the budget covers (`crates/stratum-gateway/src/ledger.rs:282`, `crates/stratum-gateway/src/config.rs:433`).
+**Why it is this way.** What an upstream reports is not trusted without bound, so a count is capped at a multiple of what the request reserved and the database is repaired at start if a counter is not a whole number (`crates/stratum-gateway/src/ledger.rs:13`). Usage is counted per member, UTC day, route and model, and for a tool route the model column holds the tool's name (`crates/stratum-gateway/src/server.rs:773`, `docs/design/gateway-tools.md:23`). A tool call is checked against a `requests` limit only, so a spent token or cost budget does not refuse it, and a member with no budget that covers a tool route has no cap on tool calls (`crates/stratum-gateway/src/ledger.rs:511`, `docs/design/gateway-tools.md:42`). A `requests` limit counts calls in flight and also chat requests on the routes the budget covers (`crates/stratum-gateway/src/ledger.rs:282`, `crates/stratum-gateway/src/config.rs:433`).
 
 **Debt:** a request in flight when the process is killed is never settled and so is not counted, at most `max_in_flight_per_member` requests per member (`crates/stratum-gateway/src/ledger.rs:9`).
 
 **Open:** a budget with no `routes` list covers every route, including one since removed from the configuration, so a budget's reach can outlive the route it was written for (`crates/stratum-gateway/src/config.rs:434`).
-
-**Debt:** a member with no budget that covers a tool route has unlimited tool calls, and a spent token or cost budget does not stop a tool call (`docs/design/gateway-tools.md:42`, `crates/stratum-gateway/src/ledger.rs:511`).
 
 ## WS-07.5 Configuration
 
@@ -239,26 +237,26 @@ sequenceDiagram
     MC-->>SV: the body rebuilt from the fields that were read (crates/stratum-gateway/src/server/mcp.rs:144)
     SV->>LG: reserve one request under the tool's name (crates/stratum-gateway/src/server.rs:781)
     LG-->>SV: Hold, or 429 budget_exhausted naming the requests limit (crates/stratum-gateway/src/ledger.rs:511)
-    SV->>SV: key from key_file as the bearer, no header of the member's (crates/stratum-gateway/src/server.rs:1245)
+    SV->>SV: key from key_file as the bearer by default, no header of the member's (crates/stratum-gateway/src/server.rs:1245)
     SV->>UP: POST to the route's base_url, answer waited for (crates/stratum-gateway/src/server.rs:1345)
     UP-->>SV: one JSON answer
-    SV->>SV: answer check, the key scan then JSON-RPC 2.0 with the same id (crates/stratum-gateway/src/server.rs:1477)
+    SV->>SV: answer check, the key scan then JSON-RPC 2.0 with the same id (crates/stratum-gateway/src/server.rs:1477 and crates/stratum-gateway/src/server/mcp.rs:182)
     SV->>SV: tools/list answer cut to the route's tools (crates/stratum-gateway/src/server/mcp.rs:219)
     SV->>LG: Hold dropped, one request charged (crates/stratum-gateway/src/ledger.rs:994)
     SV-->>HR: answer forwarded, logged with method, tool and error code (crates/stratum-gateway/src/server.rs:1504)
 ```
 
-**What it shows.** The gateway decides in a fixed order: which route, which method, where from, which JSON-RPC method, which tool, how many requests are left, and only then does the route's key go upstream. The answer is checked on the way back as a response to the request that was sent. The handshake and the listing are authorised and logged but cost nothing, and only a `tools/call` takes a hold (`crates/stratum-gateway/src/server.rs:720`).
+**What it shows.** The gateway decides in a fixed order: which route, which method, where from, which JSON-RPC method, which tool, how many requests are left, and only then does the route's key go upstream. The key is sent as a bearer unless the route sets another `auth` style (`crates/stratum-gateway/src/config.rs:933`). The answer is checked on the way back as a response to the request that was sent. The handshake and the listing are authorised and logged but cost nothing, and only a `tools/call` takes a hold (`crates/stratum-gateway/src/server.rs:720`).
 
-**Why it is this way.** Unknown, not granted and not an mcp route are one answer, given before the method gate and before any slot is taken, so probing for names costs nothing and teaches nothing (`crates/stratum-gateway/src/server.rs:653`). A method or tool the route does not carry gets HTTP 200 with a JSON-RPC error, which a stock client shows its model, where an HTTP error reads as a broken server (`crates/stratum-gateway/src/server/mcp.rs:72`). An upstream answer that is a 202 or not JSON is refused and still charged, because the request ran (`crates/stratum-gateway/src/server.rs:1409`). Decision D27, 18 December 2026.
+**Why it is this way.** Unknown, not granted and not an mcp route are one answer, given before the method gate and before any slot is taken, so probing for names costs nothing and teaches nothing (`crates/stratum-gateway/src/server.rs:653`). A method or tool the route does not carry gets HTTP 200 with a JSON-RPC error, which a stock client shows its model, where an HTTP error reads as a broken server (`crates/stratum-gateway/src/server/mcp.rs:72`). An upstream answer that is a 202 or not JSON is refused and still charged, because the request ran (`crates/stratum-gateway/src/server.rs:1409`). The HP allowlist leaves `loom.sparql` out on purpose: the Loom runs a SPARQL query with no deadline, and the gateway's timeout frees the member's slot without stopping the work (`docs/design/gateway-tools.md:41`, `deploy/gcpu/loom-routes.toml:37`). Decision D27, 18 December 2026.
 
 **Invariant:** a tool outside the route's list is refused before anything is reserved or sent: `read_message` runs before `reserve_call` and before the upstream request is built (`crates/stratum-gateway/src/server/mcp.rs:136`, `crates/stratum-gateway/src/server.rs:701`, `crates/stratum-gateway/src/server.rs:723`).
 
 **Debt:** the scan for a leaked key reads raw bytes, so a JSON-escaped copy of the key in an answer is not caught (`docs/design/gateway-tools.md:39`, `crates/stratum-gateway/src/server.rs:1316`).
 
-**Debt:** the chat endpoints do not check `Origin` and content type, which only a tool route does (`docs/design/gateway-tools.md:43`, `crates/stratum-gateway/src/server.rs:687`).
+**Debt:** the chat endpoints do not check `Origin`, which only a tool route does: `forward` never calls the refusal that `tools` does (`docs/design/gateway-tools.md:43`, `crates/stratum-gateway/src/server.rs:867`, `crates/stratum-gateway/src/server.rs:687`).
 
-**Debt (documented limit):** `loom.sparql` is withheld from the HP allowlist because the Loom runs a SPARQL query with no deadline and the gateway's timeout frees the member's slot without stopping the work (`docs/design/gateway-tools.md:41`, `deploy/gcpu/loom-routes.toml:37`).
+**Open:** nothing records when the Loom will bound a SPARQL query with a deadline, which is the stated condition for adding `loom.sparql` to the HP allowlist (`docs/design/gateway-tools.md:41`, `deploy/gcpu/loom-routes.toml:37`).
 
 ## WS-07.7 What a tool route refuses, and what it charges
 
@@ -268,6 +266,7 @@ flowchart TB
     B["method other than POST: 405<br/>crates/stratum-gateway/src/server.rs:685"]
     C["Origin header: 403, content type not JSON: 415<br/>crates/stratum-gateway/src/server.rs:1641"]
     D["no in-flight slot: 429 too_many_requests<br/>crates/stratum-gateway/src/server.rs:691"]
+    D2["remote route without a usable consent: 403 or 503<br/>crates/stratum-gateway/src/server.rs:698"]
     E["batch, wrong jsonrpc version or bad id: 400 invalid_request<br/>crates/stratum-gateway/src/server/mcp.rs:89"]
     F["notification: 202 from the gateway, other notifications 400<br/>crates/stratum-gateway/src/server/mcp.rs:104"]
     G["method or tool not carried: 200 with error -32601<br/>crates/stratum-gateway/src/server/mcp.rs:72"]
@@ -278,7 +277,8 @@ flowchart TB
     A --> B
     B --> C
     C --> D
-    D --> E
+    D --> D2
+    D2 --> E
     E --> F
     F --> G
     G --> H
@@ -287,6 +287,6 @@ flowchart TB
     J --> K
 ```
 
-**What it shows.** Refusals in the order a tool request meets them. Everything above the budget costs nothing, and from the moment a `tools/call` is sent it costs one request, except an upstream's own refusal and a connection that closed without an answer (`crates/stratum-gateway/src/server.rs:1351`, `crates/stratum-gateway/src/server.rs:1375`).
+**What it shows.** Refusals in the order a tool request meets them. Everything above the budget costs nothing, and from the moment a `tools/call` is sent it costs one request, except a failure to connect, an upstream's 401 or 403, its own non-2xx answer and a connection that closed without an answer (`crates/stratum-gateway/src/server.rs:1328`, `crates/stratum-gateway/src/server.rs:1351`, `crates/stratum-gateway/src/server.rs:1375`, `crates/stratum-gateway/src/server.rs:1439`).
 
 **Why it is this way.** The order puts the cheapest checks first and the ledger last, so an agent that is wrong about a name or a tool is told so without using an allowance. The log line, not the ledger, keeps the JSON-RPC error code, so the schema stays at version 1 (`crates/stratum-gateway/src/server.rs:1281`, `docs/design/gateway-tools.md:23`).
