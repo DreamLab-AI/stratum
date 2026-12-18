@@ -24,7 +24,7 @@ sources:
   - deploy/examples/tenant.env.example
   - crates/stratum-instance-lock/src/lib.rs
   - deploy/host/README.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
 ---
 
 ## For developers
