@@ -144,8 +144,8 @@ flowchart TB
     end
     ID["identity is the socket the request came in on<br/>crates/stratum-gateway/src/lib.rs:13"]
     ROUTE["model must be on a granted route, else 404<br/>crates/stratum-gateway/src/lib.rs:15"]
-    CONS["remote route needs a consent record<br/>crates/stratum-gateway/src/lib.rs:19"]
-    BUD["budget reserved before the upstream call<br/>crates/stratum-gateway/src/lib.rs:21"]
+    CONS["remote route needs a consent record<br/>crates/stratum-gateway/src/lib.rs:20"]
+    BUD["budget reserved before the upstream call<br/>crates/stratum-gateway/src/lib.rs:22"]
     ALLOW["hub forwards an allowlist of request methods only<br/>crates/stratum-hub/src/lib.rs:18"]
     WS --> HUB
     WS --> GWY
