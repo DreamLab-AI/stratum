@@ -39,7 +39,7 @@ The corpus describes what the repository does at the stamped commit. It does not
 ## Diagram index
 
 <!-- BEGIN GENERATED DIAGRAM INDEX -->
-_43 topic files, 244 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
+_48 topic files, 277 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
 
 ### estate
 
@@ -81,6 +81,10 @@ _43 topic files, 244 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | ID | Topic | Diagrams | Kinds | Governing | ADRs |
 |----|-------|----------|-------|-----------|------|
 | WK-01 | [Applications, installations and grants](work/01-applications-installations-grants.md) | 6 | classDiagram, sequenceDiagram, stateDiagram-v2, flowchart | [pod-applications.md](../../docs/guides/pod-applications.md), [extensions.md](../../docs/design/extensions.md), [ADR.md](../../docs/design/ADR.md) | D05, D20 |
+| WK-02 | [Schedules, jobs and leases](work/02-schedules-jobs-and-leases.md) | 7 | flowchart, stateDiagram-v2, sequenceDiagram | [scheduled-jobs.md](../../docs/guides/scheduled-jobs.md), [step-4f.md](../../docs/expectations/step-4f.md), [step-3b.md](../../docs/expectations/step-3b.md), [ADR.md](../../docs/design/ADR.md) | D05, D06 |
+| WK-03 | [The runner](work/03-the-runner.md) | 7 | flowchart, sequenceDiagram, stateDiagram-v2 | [stratum-runner.md](../../docs/crates/stratum-runner.md), [step-3b.md](../../docs/expectations/step-3b.md), [README.md](../../deploy/README.md), [ADR.md](../../docs/design/ADR.md) | D05, D06 |
+| WK-04 | [Slots, wipe and workspace containers](work/04-slots-wipe-and-workspace-containers.md) | 7 | stateDiagram-v2, flowchart, sequenceDiagram | [step-3b.md](../../docs/expectations/step-3b.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D06, D09 |
+| WK-05 | [Internal wire contracts](work/05-internal-wire-contracts.md) | 6 | flowchart, classDiagram, sequenceDiagram | [stratum-work-wire.md](../../docs/crates/stratum-work-wire.md) | D05 |
 | WK-06 | [The pod proxy and the job SDK](work/06-pod-proxy-and-job-sdk.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [stratum-pod-proxy.md](../../docs/crates/stratum-pod-proxy.md), [stratum-node-sdk.md](../../docs/crates/stratum-node-sdk.md) | D04, D05 |
 | WK-07 | [Egress and secrets for applications](work/07-egress-and-secrets.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4f.md](../../docs/expectations/step-4f.md) | D05, D12 |
 | WK-08 | [The report application and probe](work/08-report-application-and-probe.md) | 5 | sequenceDiagram, stateDiagram-v2, classDiagram, flowchart | [pod-applications.md](../../docs/guides/pod-applications.md), [scheduled-jobs.md](../../docs/guides/scheduled-jobs.md) | D05 |
@@ -97,6 +101,7 @@ _43 topic files, 244 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | WS-06 | [Memory](workspace/06-memory.md) | 6 | flowchart, sequenceDiagram | [agent-runtime.md](../../docs/design/agent-runtime.md), [memory-grants.md](../../docs/guides/memory-grants.md), [team-memory.md](../../docs/guides/team-memory.md), [ADR.md](../../docs/design/ADR.md) | D16 |
 | WS-07 | [The model gateway](workspace/07-the-model-gateway.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [ADR.md](../../docs/design/ADR.md) | D13 |
 | WS-08 | [The floor and the decline recorder](workspace/08-the-floor-and-the-decline-recorder.md) | 5 | sequenceDiagram, flowchart, stateDiagram-v2 | [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D13 |
+| WS-09 | [Host project directories](workspace/09-host-project-directories.md) | 6 | flowchart, sequenceDiagram | [project-mounts.md](../../docs/guides/project-mounts.md), [multi-repo-workspaces.md](../../docs/guides/multi-repo-workspaces.md), [project-mounts.md](../../docs/expectations/project-mounts.md), [ADR.md](../../docs/design/ADR.md) | D17 |
 
 ### federation
 
