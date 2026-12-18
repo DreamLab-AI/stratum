@@ -25,7 +25,7 @@ sources:
   - docs/expectations/step-4b-profile.md
   - crates/stratum-controller/src/work/slots.rs
   - crates/stratum-store/src/slot.rs
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
 ---
 ## For developers
 
@@ -36,8 +36,6 @@ A member's workspace is one container per member, one fixed-size disk slot mount
 D15 declares the environment in three tiers (`docs/design/ADR.md:76`, `docs/design/ADR.md:77`, `docs/design/ADR.md:81`): policy applied by the runner at container creation, projection applied by one projector on every attach, and services outside the workspace reached over sockets. A feature is data and runs no code (`docs/design/ADR.md:75`).
 
 The attach path is the one place the controller touches the workspace on a member's behalf: it ensures a slot and a worker, then mints a single-use ticket that the stream call consumes (`crates/stratum-controller/src/api/sessions.rs:571`, `crates/stratum-controller/src/api/sessions.rs:723`).
-
-**Tension (D15 vs D09):** D09 says the declared tab plane "is built as `stratum-sessions` and not yet run on a host" (`docs/design/ADR.md:32`), while the D15 consequences say `stratum-sessions` "is still unbuilt" (`docs/design/ADR.md:89`). One of the two sentences is stale.
 
 **Tension (D15 tier names vs D09 skill tiers):** D15 numbers its layers tier 1 policy, tier 2 projection, tier 3 services (`docs/design/ADR.md:76`), while the runtime design numbers skill layers tier 0, 1 and 2 (`docs/design/agent-runtime.md:75`, `docs/design/agent-runtime.md:79`). The same word means two different ladders in two records.
 
