@@ -15,7 +15,8 @@
 //! 2. **Which route.** The request's `model` must be offered by a route of
 //!    the endpoint's API that the operator granted this member. Anything
 //!    else is `404 model_not_found`; no request is ever passed through to a
-//!    destination the configuration does not name.
+//!    destination the configuration does not name. A tool request names its
+//!    route in the path instead, and a miss is `404 route_not_found`.
 //! 3. **Consent.** A `remote` route needs a record in the consent file that
 //!    names this member, the route, its data class and its upstream host.
 //! 4. **Budget.** Every budget of the member that covers the route is
@@ -30,7 +31,11 @@
 //!
 //! `POST /v1/chat/completions` (`OpenAI` style), `POST /v1/messages` and
 //! `POST /v1/messages/count_tokens` (Anthropic style), `GET /v1/models`,
-//! `GET /stratum/usage`, `GET /healthz`, `GET /readyz`.
+//! `GET /stratum/usage`, `GET /healthz`, `GET /readyz`, and
+//! `POST /mcp/<route>`, which carries one JSON-RPC message of the Model
+//! Context Protocol to a route of the `mcp` API (a tool server). A tool call
+//! is counted as one request in the ledger; see the crate's page in the
+//! repository documentation.
 //!
 //! # Trust
 //!

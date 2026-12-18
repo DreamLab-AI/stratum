@@ -20,7 +20,7 @@ A route may instead carry the tools of an MCP server, such as the Ontology Loom'
 ## What a request goes through
 
 1. **Who.** The member is the socket the request arrived on: `<socket_dir>/<member>/gateway.sock`, one per configured member. Nothing in the request is read for identity.
-2. **Which route.** The request's `model` must be offered by a route of the endpoint's API style that the operator granted this member. An unknown model, a model on a route not granted, and a model of the other API style get the same `404 model_not_found`.
+2. **Which route.** The request's `model` must be offered by a route of the endpoint's API style that the operator granted this member. An unknown model, a model on a route not granted, and a model of the other API style get the same `404 model_not_found`. A tool request (`POST /mcp/<route>`) names its route in the path instead, and a miss there is `404 route_not_found`.
 3. **Consent.** A `remote` route needs a record in the consent file naming this member, the route, the route's data class and the upstream's host.
 4. **Budget.** Every budget of the member that covers the route is checked and the request's worst case reserved, in one step.
 5. **Upstream.** The gateway connects to the route's one host and port, sends the body with the route's key, and forwards the answer, whole or streamed.

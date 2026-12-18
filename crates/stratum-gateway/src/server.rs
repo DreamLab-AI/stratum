@@ -1,12 +1,13 @@
 //! One member's listener: authorising, budgeting, forwarding and metering.
 //!
 //! Everything from the socket is hostile. The member is the socket the
-//! request arrived on; the request's model selects a configured route and
-//! nothing else, and no header or field of the request is read for who is
-//! asking. Bodies are held in memory for the life of the request and are
-//! never logged or stored.
+//! request arrived on; the request's model (or, for a tool route, the name in
+//! the path `/mcp/<route>`) selects a configured route and nothing else, and
+//! no header or field of the request is read for who is asking. Bodies are
+//! held in memory for the life of the request and are never logged or stored.
 //!
-//! A request body is split into its top-level fields and no further, so the
+//! A request body is split into its top-level fields and no further (a tool
+//! call's `params` is split once more, to check the tool's name), so the
 //! memory it takes is about its own size whatever is nested inside it; the
 //! bytes a member, and the node, may have in hand at once are bounded.
 
@@ -701,6 +702,9 @@ impl Call {
                 return reply;
             }
         };
+        // The request body is not kept while the upstream is waited on: what
+        // is sent is the checked copy in `rpc`.
+        drop(body);
         // Only a call is counted, under the tool's name; the handshake and
         // the listing are authorised and logged and cost nothing.
         let hold = match &rpc.call.tool {

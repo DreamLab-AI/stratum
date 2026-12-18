@@ -17,6 +17,11 @@ data_class = "internal"
 models = [{ name = "loom", upstream = "qwen4-35b-a3b-uncensored-q8e6" }]
 max_output_tokens = 32768
 
+# NEEDS A GATEWAY BUILT AFTER 0.1.0-alpha.29 (unreleased when this was written):
+# an alpha.29 or older gateway refuses the whole file for `api = "mcp"` and
+# `tools`. Leave this route out until the gateway is upgraded, and remove it
+# before any downgrade.
+#
 # The Loom's corpus tools (POST /mcp on the same façade), for members' agents.
 # `base_url` is the MCP endpoint itself. A member reaches it at
 # POST /mcp/loom-tools on their gateway socket. Grant it separately from

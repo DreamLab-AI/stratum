@@ -24,7 +24,9 @@ Members' agents on a full node need the Ontology Loom's corpus tools for the kno
 - **Budget.** `[[member.budget]]` takes `requests = <n>`, the most settled requests, calls in flight included, on the routes the budget covers in its period. It counts chat requests as well when the budget covers a chat route. A token or cost limit does not refuse a tool call.
 - **Workspace.** An opt-in profile feature points each harness's MCP client at `http://127.0.0.1:8119/mcp/<route>` through the bridge that already carries the model gateway. It is not in the default workhorse profile.
 
-### Settled with the operator on 18 December 2026
+### Settled for this build on 18 December 2026
+
+The operator agreed the decision above and asked for it to be built. These points, left open in the design, were settled by the lead of the build for it.
 
 - `tools/list` is filtered to the route's tools. The Loom's `initialize` instructions name every tool, so a model may still call one the route omits and get `-32601`.
 - Error codes are in the log line only. A per-code count would need ledger schema version 2.
