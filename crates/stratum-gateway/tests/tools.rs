@@ -1,0 +1,725 @@
+//! Cases G44 to G55 of `docs/expectations/step-4c-gateway.md`: the routes of
+//! the mcp API, which carry one JSON-RPC message of the Model Context
+//! Protocol to a configured tool server and back.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{
+    call, chat, eventually, get, key_file, logs, member, openai_answer, post, raw, route, scratch,
+    socket, start, usage_today, write_consent, Canned, Fake, Now, Seen, ALICE, BOB, BODY_MARK,
+    KEY_MARK,
+};
+use serde_json::{json, Value};
+
+/// The six tools the stand-in lists, as the Loom names them.
+const LISTED: [&str; 6] = [
+    "loom.manifest",
+    "loom.browse",
+    "loom.resolve",
+    "loom.sparql",
+    "loom.neighbours",
+    "loom.paths",
+];
+/// What the routes below allow: all but `loom.sparql`.
+const ALLOWED: &str = "tools = [\"loom.manifest\", \"loom.browse\", \"loom.resolve\", \
+                       \"loom.neighbours\", \"loom.paths\"]";
+const PATH: &str = "/mcp/loom-tools";
+
+/// A JSON-RPC request.
+fn rpc(id: &Value, method: &str, params: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+/// A `tools/call` of `tool` with a `case` the stand-in acts on.
+fn tool_call(id: u64, tool: &str, case: &str) -> Value {
+    rpc(
+        &json!(id),
+        "tools/call",
+        &json!({"name": tool, "arguments": {"case": case, "query": BODY_MARK}}),
+    )
+}
+
+/// A JSON-RPC answer with a result.
+fn result_of(id: &Value, result: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+/// A stand-in tool server that behaves as the request's `case` says.
+fn mcp_answer(seen: &Seen) -> Canned {
+    let id = seen.body["id"].clone();
+    let method = seen.body["method"].as_str().unwrap_or_default();
+    let case = seen.body["params"]["arguments"]["case"]
+        .as_str()
+        .unwrap_or_default();
+    let key = seen
+        .headers
+        .get("authorization")
+        .cloned()
+        .unwrap_or_default();
+    match case {
+        "401" => return Canned::json(401, &json!({"error": format!("bad {key}")})),
+        "403" => return Canned::json(403, &json!({"error": "forbidden"})),
+        "500" => return Canned::json(500, &json!({"error": "broke"})),
+        "408" => return Canned::json(408, &json!({"error": "too slow"})),
+        "hang" => return Canned::Hang,
+        "sse" => {
+            return Canned::Stream {
+                pieces: vec![b"event: message\ndata: {}\n\n".to_vec()],
+                gap: Duration::from_millis(5),
+                then_hang: true,
+            }
+        }
+        "not-rpc" => return Canned::json(200, &json!({"hello": "world"})),
+        "wrong-id" => return Canned::json(200, &result_of(&json!(999), &json!({}))),
+        "both" => {
+            return Canned::json(
+                200,
+                &json!({"jsonrpc": "2.0", "id": id, "result": {}, "error": {"code": 1, "message": "x"}}),
+            )
+        }
+        "rpc-error" => {
+            return Canned::json(
+                200,
+                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "bad arguments"}}),
+            )
+        }
+        "leak" => {
+            let text = format!("the key was {key}");
+            return Canned::json(
+                200,
+                &result_of(&id, &json!({"content": [{"type": "text", "text": text}]})),
+            );
+        }
+        _ => {}
+    }
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "stand-in", "version": "0"},
+            "instructions": "use loom.sparql freely",
+        }),
+        "tools/list" => json!({
+            "tools": LISTED.iter().map(|name| json!({"name": name, "description": "d"})).collect::<Vec<_>>(),
+            "nextCursor": "more",
+        }),
+        "tools/call" => json!({"content": [{"type": "text", "text": BODY_MARK}], "isError": false}),
+        _ => json!({}),
+    };
+    Canned::json(200, &result_of(&id, &result))
+}
+
+async fn tool_server() -> Fake {
+    Fake::start(mcp_answer).await
+}
+
+/// A local route of the mcp API named `name`.
+fn tools_route(name: &str, fake: &Fake, extra: &str) -> String {
+    route(
+        name,
+        "mcp",
+        "local",
+        &format!("{}/mcp", fake.url()),
+        &format!("{ALLOWED}\n{extra}"),
+    )
+}
+
+/// A POST with a body written as text, so a repeated key or an escape in it
+/// reaches the gateway as written. Returns the whole answer.
+async fn raw_post(socket: &std::path::Path, path: &str, body: &str) -> String {
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nhost: gateway\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    raw(socket, request.as_bytes()).await
+}
+
+fn initialize() -> Value {
+    rpc(
+        &json!(1),
+        "initialize",
+        &json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    )
+}
+
+#[tokio::test]
+async fn g46_tools_reach_only_the_routes_endpoint_with_only_the_routes_key() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let key = key_file(dir.path(), "tools", &format!("sk-{KEY_MARK}-tools"));
+    let body = format!(
+        "{}{}{}",
+        tools_route("loom-tools", &fake, &format!("key_file = \"{key}\"")),
+        // A base_url with no path: the request line still has one.
+        route("bare-tools", "mcp", "local", &fake.url(), ALLOWED),
+        member(ALICE, &["loom-tools", "bare-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    let got = call(
+        &alice,
+        "POST",
+        "/mcp/loom-tools?x=1",
+        &[
+            ("authorization", "Bearer the-members"),
+            ("cookie", "c=1"),
+            ("mcp-session-id", "s1"),
+            ("mcp-protocol-version", "2025-06-18"),
+            ("x-api-key", "the-members"),
+            ("accept", "text/plain"),
+        ],
+        Some(&initialize()),
+    )
+    .await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(got.json()["id"], 1);
+    assert_eq!(got.json()["result"]["serverInfo"]["name"], "stand-in");
+    assert!(
+        !got.headers.contains_key("mcp-session-id"),
+        "{:?}",
+        got.headers
+    );
+
+    let seen = fake.seen();
+    assert_eq!(seen[0].path, "/mcp", "the route's path, and no query");
+    let headers = &seen[0].headers;
+    assert_eq!(
+        headers["authorization"],
+        format!("Bearer sk-{KEY_MARK}-tools")
+    );
+    for name in [
+        "cookie",
+        "mcp-session-id",
+        "mcp-protocol-version",
+        "x-api-key",
+    ] {
+        assert!(!headers.contains_key(name), "{name} reached the upstream");
+    }
+    assert_eq!(headers["accept"], "application/json, text/event-stream");
+    assert_eq!(headers["accept-encoding"], "identity");
+    assert_eq!(headers["content-type"], "application/json");
+
+    let got = post(&alice, "/mcp/bare-tools", &initialize()).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(fake.seen()[1].path, "/");
+    assert!(
+        !fake.seen()[1].headers.contains_key("authorization"),
+        "a route with no key sends none, and never the member's"
+    );
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g47_an_unknown_ungranted_or_chat_route_is_one_404() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}{}{}{}",
+        tools_route("loom-tools", &fake, ""),
+        tools_route("bob-tools", &fake, ""),
+        route(
+            "house",
+            "openai",
+            "local",
+            &format!("{}/v1", fake.url()),
+            "models = [\"house-model\"]"
+        ),
+        member(ALICE, &["loom-tools", "house"], ""),
+        member(BOB, &["bob-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    let mut answers = Vec::new();
+    for path in [
+        "/mcp/nope",
+        "/mcp/bob-tools",
+        "/mcp/house",
+        "/mcp/loom-tools/x",
+        "/mcp/Bad",
+        "/mcp/",
+        "/mcp/loom-tools%2Fx",
+    ] {
+        let got = post(&alice, path, &initialize()).await;
+        assert_eq!(got.status, 404, "{path}: {}", got.text());
+        assert_eq!(got.code(), "route_not_found", "{path}");
+        answers.push(got.json());
+    }
+    assert!(
+        answers.windows(2).all(|pair| pair[0] == pair[1]),
+        "{answers:?}"
+    );
+    assert_eq!(fake.count(), 0, "nothing went upstream");
+
+    // The route is looked up before the method is: a probe learns nothing.
+    for method in ["GET", "DELETE"] {
+        let got = call(&alice, method, PATH, &[], None).await;
+        assert_eq!(got.status, 405, "{method}");
+        assert_eq!(got.headers["allow"], "POST");
+        let got = call(&alice, method, "/mcp/nope", &[], None).await;
+        assert_eq!(got.status, 404, "{method}");
+        assert_eq!(got.code(), "route_not_found");
+    }
+    assert_eq!(get(&alice, "/mcp").await.code(), "not_found");
+    assert_eq!(fake.count(), 0);
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g48_only_four_methods_and_two_notifications_are_carried() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}",
+        tools_route("loom-tools", &fake, ""),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    for (n, request) in [
+        initialize(),
+        rpc(&json!(2), "ping", &json!({})),
+        rpc(&json!(3), "tools/list", &json!({})),
+        tool_call(4, "loom.browse", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let got = post(&alice, PATH, &request).await;
+        assert_eq!(got.status, 200, "{request}: {}", got.text());
+        assert_eq!(got.json()["id"], request["id"], "{request}");
+        assert_eq!(fake.count(), n + 1);
+    }
+
+    let got = post(
+        &alice,
+        PATH,
+        &rpc(&json!("abc"), "resources/list", &json!({})),
+    )
+    .await;
+    assert_eq!(got.status, 200, "a JSON-RPC error, not an HTTP one");
+    assert_eq!(got.json()["id"], "abc");
+    assert_eq!(got.json()["error"]["code"], -32601);
+    assert_eq!(got.json()["error"]["data"]["stratum"], "method_not_allowed");
+    assert_eq!(fake.count(), 4, "not forwarded");
+
+    // An id is echoed as it was written.
+    let text = raw_post(
+        &alice,
+        PATH,
+        r#"{"jsonrpc":"2.0","id":"A","method":"resources/list"}"#,
+    )
+    .await;
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains(r#""id":"A""#), "{text}");
+
+    for method in ["notifications/initialized", "notifications/cancelled"] {
+        let got = post(&alice, PATH, &json!({"jsonrpc": "2.0", "method": method})).await;
+        assert_eq!(got.status, 202, "{method}");
+        assert!(got.body.is_empty(), "{method}");
+    }
+    assert_eq!(fake.count(), 4, "notifications are answered here");
+
+    for (what, request) in [
+        (
+            "another notification",
+            json!({"jsonrpc": "2.0", "method": "notifications/progress"}),
+        ),
+        (
+            "a response object",
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ),
+        (
+            "version 1",
+            json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}),
+        ),
+        (
+            "a null id",
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+        ),
+        (
+            "a fractional id",
+            json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
+        ),
+        (
+            "an array id",
+            json!({"jsonrpc": "2.0", "id": [1], "method": "ping"}),
+        ),
+        (
+            "a method that is not a string",
+            json!({"jsonrpc": "2.0", "id": 1, "method": 7}),
+        ),
+        ("a number", json!(7)),
+    ] {
+        let got = post(&alice, PATH, &request).await;
+        assert_eq!(got.status, 400, "{what}: {}", got.text());
+        assert_eq!(got.code(), "invalid_request", "{what}");
+    }
+    assert_eq!(fake.count(), 4, "none of them was forwarded");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g48_a_batch_is_refused_and_nothing_is_sent() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}",
+        tools_route("loom-tools", &fake, ""),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+    let batch = json!([initialize(), rpc(&json!(2), "ping", &json!({}))]);
+    let got = post(&alice, PATH, &batch).await;
+    assert_eq!(got.status, 400, "{}", got.text());
+    assert_eq!(got.code(), "invalid_request");
+    assert!(
+        got.text().contains("does not carry batches"),
+        "{}",
+        got.text()
+    );
+    assert_eq!(fake.count(), 0);
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g49_a_tool_not_listed_is_refused_and_tools_list_is_filtered() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}",
+        tools_route("loom-tools", &fake, ""),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    let got = post(&alice, PATH, &tool_call(7, "loom.sparql", "")).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(got.json()["id"], 7);
+    assert_eq!(got.json()["error"]["code"], -32601);
+    assert_eq!(got.json()["error"]["data"]["stratum"], "tool_not_allowed");
+    assert_eq!(fake.count(), 0, "not forwarded");
+
+    for (what, request) in [
+        (
+            "no params",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call"}),
+        ),
+        (
+            "params not an object",
+            rpc(&json!(1), "tools/call", &json!([1])),
+        ),
+        (
+            "no name",
+            rpc(&json!(1), "tools/call", &json!({"arguments": {}})),
+        ),
+        (
+            "a name that is not a string",
+            rpc(&json!(1), "tools/call", &json!({"name": 3})),
+        ),
+    ] {
+        let got = post(&alice, PATH, &request).await;
+        assert_eq!(got.status, 400, "{what}: {}", got.text());
+    }
+    assert_eq!(fake.count(), 0);
+
+    let got = post(&alice, PATH, &rpc(&json!(2), "tools/list", &json!({}))).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    let answer = got.json();
+    let names: Vec<&str> = answer["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "loom.manifest",
+            "loom.browse",
+            "loom.resolve",
+            "loom.neighbours",
+            "loom.paths"
+        ]
+    );
+    assert_eq!(
+        answer["result"]["nextCursor"], "more",
+        "the rest of the result stays"
+    );
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g49_the_body_sent_is_the_body_checked() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}",
+        tools_route("loom-tools", &fake, ""),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    // The last value of a repeated key is the one that counts, for the
+    // check and for what is sent.
+    let refused = raw_post(
+        &alice,
+        PATH,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"loom.browse","name":"loom.sparql"}}"#,
+    )
+    .await;
+    assert!(refused.contains("tool_not_allowed"), "{refused}");
+    assert_eq!(fake.count(), 0);
+
+    let sent = raw_post(
+        &alice,
+        PATH,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","id":2,"params":{"name":"loom.sparql","arguments":{"a":1},"name":"loom.browse"}}"#,
+    )
+    .await;
+    assert!(sent.starts_with("HTTP/1.1 200"), "{sent}");
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].text.matches("\"name\"").count(),
+        1,
+        "{}",
+        seen[0].text
+    );
+    assert_eq!(seen[0].body["params"]["name"], "loom.browse");
+    assert_eq!(seen[0].body["id"], 2);
+    assert_eq!(seen[0].body["params"]["arguments"], json!({"a": 1}));
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g51_upstream_failures_are_mapped_as_the_contract_says() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let dropper = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        address
+    };
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("address");
+    let key = format!("sk-{KEY_MARK}-tools");
+    let body = format!(
+        "[limits]\nresponse_timeout_secs = 1\nstream_idle_secs = 1\n{}{}{}{}",
+        tools_route(
+            "loom-tools",
+            &fake,
+            &format!("key_file = \"{}\"", key_file(dir.path(), "tools", &key))
+        ),
+        route(
+            "gone-tools",
+            "mcp",
+            "local",
+            &format!("http://{closed}/mcp"),
+            ALLOWED
+        ),
+        route(
+            "rude-tools",
+            "mcp",
+            "local",
+            &format!("http://{dropper}/mcp"),
+            ALLOWED
+        ),
+        member(ALICE, &["loom-tools", "gone-tools", "rude-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+    let tool = |case: &str| tool_call(5, "loom.browse", case);
+
+    for (case, status, code) in [
+        ("401", 502, "upstream_auth_failed"),
+        ("403", 502, "upstream_auth_failed"),
+        ("sse", 502, "upstream_error"),
+        ("not-rpc", 502, "upstream_error"),
+        ("wrong-id", 502, "upstream_error"),
+        ("both", 502, "upstream_error"),
+        ("leak", 502, "upstream_error"),
+        ("hang", 504, "upstream_timeout"),
+    ] {
+        let got = post(&alice, PATH, &tool(case)).await;
+        assert_eq!(got.status, status, "{case}: {}", got.text());
+        assert_eq!(got.code(), code, "{case}");
+        assert!(!got.text().contains(KEY_MARK), "{case}: {}", got.text());
+    }
+    for (case, status) in [("500", 500), ("408", 408)] {
+        let got = post(&alice, PATH, &tool(case)).await;
+        assert_eq!(got.status, status, "{case}: the upstream's own status");
+        assert!(got.json().get("error").is_some(), "{case}: and its body");
+    }
+    let got = post(&alice, "/mcp/gone-tools", &tool("")).await;
+    assert_eq!(
+        (got.status, got.code().as_str()),
+        (502, "upstream_unreachable")
+    );
+    let got = post(&alice, "/mcp/rude-tools", &tool("")).await;
+    assert_eq!((got.status, got.code().as_str()), (502, "upstream_error"));
+    assert!(got.text().contains("without an answer"), "{}", got.text());
+
+    // A JSON-RPC error is an answer: passed on byte for byte.
+    let got = post(&alice, PATH, &tool("rpc-error")).await;
+    assert_eq!(got.status, 200);
+    let sent =
+        json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32602, "message": "bad arguments"}});
+    assert_eq!(got.body, serde_json::to_vec(&sent).expect("serialises"));
+    gateway.shutdown().await;
+    assert!(
+        logs().contains("rpc_error=\"-32602\""),
+        "the code is in the journal"
+    );
+}
+
+#[tokio::test]
+async fn g52_a_remote_mcp_route_needs_consent() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    write_consent(
+        dir.path(),
+        &[(BOB, "remote-tools", "internal", "127.0.0.1")],
+    );
+    let body = format!(
+        "{}{}{}",
+        route(
+            "remote-tools",
+            "mcp",
+            "remote",
+            &format!("{}/mcp", fake.url()),
+            ALLOWED
+        ),
+        member(ALICE, &["remote-tools"], ""),
+        member(BOB, &["remote-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let got = post(
+        &socket(dir.path(), ALICE),
+        "/mcp/remote-tools",
+        &initialize(),
+    )
+    .await;
+    assert_eq!(got.status, 403, "{}", got.text());
+    assert_eq!(got.code(), "consent_required");
+    assert_eq!(
+        got.json()["stratum"],
+        json!({"route": "remote-tools", "data_class": "internal"})
+    );
+    assert_eq!(fake.count(), 0);
+    let got = post(&socket(dir.path(), BOB), "/mcp/remote-tools", &initialize()).await;
+    assert_eq!(got.status, 200, "Bob's consent is Bob's: {}", got.text());
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g53_tool_calls_share_the_members_slots() {
+    let dir = scratch();
+    let tools = tool_server().await;
+    let slow = Fake::start(|_| Canned::Hang).await;
+    let body = format!(
+        "[limits]\nmax_in_flight_per_member = 2\n{}{}{}",
+        tools_route("loom-tools", &tools, ""),
+        route(
+            "house",
+            "openai",
+            "local",
+            &format!("{}/v1", slow.url()),
+            "models = [\"house-model\"]"
+        ),
+        member(ALICE, &["loom-tools", "house"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    let hanging_chat = {
+        let alice = alice.clone();
+        tokio::spawn(
+            async move { post(&alice, "/v1/chat/completions", &chat("house-model")).await },
+        )
+    };
+    let hanging_tool = {
+        let alice = alice.clone();
+        tokio::spawn(async move { post(&alice, PATH, &tool_call(1, "loom.browse", "hang")).await })
+    };
+    eventually("both reach their upstreams", || async {
+        slow.count() == 1 && tools.count() == 1
+    })
+    .await;
+    let got = post(&alice, PATH, &tool_call(2, "loom.browse", "")).await;
+    assert_eq!(got.status, 429, "{}", got.text());
+    assert_eq!(got.code(), "too_many_requests");
+    assert_eq!(tools.count(), 1, "the third was not sent");
+    hanging_chat.abort();
+    hanging_tool.abort();
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g54_a_key_and_arguments_appear_nowhere() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let key = format!("sk-{KEY_MARK}-tools");
+    let body = format!(
+        "{}{}",
+        tools_route(
+            "loom-tools",
+            &fake,
+            &format!("key_file = \"{}\"", key_file(dir.path(), "tools", &key))
+        ),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    let fine = post(&alice, PATH, &tool_call(1, "loom.browse", "")).await;
+    assert_eq!(fine.status, 200);
+    assert!(
+        fine.text().contains(BODY_MARK),
+        "a clean answer is passed on"
+    );
+    let leaked = post(&alice, PATH, &tool_call(2, "loom.browse", "leak")).await;
+    assert_eq!(leaked.status, 502, "an answer holding the key is withheld");
+    assert!(!leaked.text().contains(KEY_MARK), "{}", leaked.text());
+    let mut everything = leaked.text();
+    for path in ["/stratum/usage", "/v1/models", "/readyz"] {
+        everything.push_str(&get(&alice, path).await.text());
+    }
+    assert!(!everything.contains(KEY_MARK));
+    gateway.shutdown().await;
+
+    let logged = logs();
+    assert!(
+        logged.contains("tool=\"loom.browse\""),
+        "the tool is logged: {logged}"
+    );
+    assert!(!logged.contains(KEY_MARK), "a key was logged");
+    assert!(
+        !logged.contains(BODY_MARK),
+        "an argument or result was logged"
+    );
+    let mut stored = Vec::new();
+    for entry in std::fs::read_dir(dir.path().join("state")).expect("the state directory") {
+        stored.extend(std::fs::read(entry.expect("an entry").path()).expect("readable"));
+    }
+    let stored = String::from_utf8_lossy(&stored);
+    assert!(!stored.contains(KEY_MARK) && !stored.contains(BODY_MARK));
+    let _ = (openai_answer, usage_today);
+}

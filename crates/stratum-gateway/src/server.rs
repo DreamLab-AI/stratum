@@ -39,6 +39,8 @@ use crate::ledger::{Ask, Charge, Hold, Ledger, Prices, Refusal};
 use crate::meter::{self, Lines};
 use crate::upstream::Dialer;
 
+mod mcp;
+
 /// Largest request head hyper will buffer, in bytes.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// Time added to the sum of the request limits for the whole connection, to
@@ -313,6 +315,8 @@ enum Endpoint {
     ChatCompletions,
     Messages,
     CountTokens,
+    /// One JSON-RPC message to a route of the mcp API.
+    Mcp,
 }
 
 impl Endpoint {
@@ -320,6 +324,7 @@ impl Endpoint {
         match self {
             Self::ChatCompletions => Api::Openai,
             Self::Messages | Self::CountTokens => Api::Anthropic,
+            Self::Mcp => Api::Mcp,
         }
     }
 
@@ -329,12 +334,14 @@ impl Endpoint {
             Self::ChatCompletions => "/chat/completions",
             Self::Messages => "/v1/messages",
             Self::CountTokens => "/v1/messages/count_tokens",
+            // The route's `base_url` is the endpoint itself.
+            Self::Mcp => "",
         }
     }
 
     /// Whether the call generates tokens, and so is budgeted and metered.
     fn metered(self) -> bool {
-        !matches!(self, Self::CountTokens)
+        !matches!(self, Self::CountTokens | Self::Mcp)
     }
 
     fn name(self) -> &'static str {
@@ -342,6 +349,7 @@ impl Endpoint {
             Self::ChatCompletions => "chat_completions",
             Self::Messages => "messages",
             Self::CountTokens => "count_tokens",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -534,6 +542,9 @@ impl Call {
 
     async fn handle(self, request: Request<Incoming>) -> Reply {
         let path = request.uri().path().to_owned();
+        if let Some(name) = path.strip_prefix("/mcp/") {
+            return self.tools(name, request).await;
+        }
         let endpoint = match path.as_str() {
             "/v1/chat/completions" => Some(Endpoint::ChatCompletions),
             "/v1/messages" => Some(Endpoint::Messages),
@@ -632,6 +643,161 @@ impl Call {
         Some((route, &route.models[model_index]))
     }
 
+    /// `POST /mcp/<route>`: one JSON-RPC message to a route of the mcp API.
+    ///
+    /// The route comes from the path and nothing else. Unknown, not granted
+    /// and not an mcp route are one answer, and it comes before the method
+    /// gate and before any slot is taken, so probing for names costs nothing
+    /// and teaches nothing.
+    async fn tools(self, name: &str, request: Request<Incoming>) -> Reply {
+        let shared = Arc::clone(&self.shared);
+        let limits = &shared.config.limits;
+        let member = self.member().id.clone();
+        let short = &member[..8];
+        let refused = |code: &'static str| {
+            tracing::info!(
+                member = short,
+                endpoint = Endpoint::Mcp.name(),
+                decision = code,
+                "refused"
+            );
+        };
+        let route = crate::config::is_valid_name(name)
+            .then(|| {
+                shared
+                    .config
+                    .granted(self.member())
+                    .find(|route| route.api == Api::Mcp && route.name == name)
+            })
+            .flatten();
+        let Some(route) = route else {
+            refused("route_not_found");
+            return refuse(
+                StatusCode::NOT_FOUND,
+                "route_not_found",
+                "no route granted to this member serves tools at that name",
+                None,
+            );
+        };
+        if request.method() != Method::POST {
+            refused("method_not_allowed");
+            return method_not_allowed("POST");
+        }
+        let Ok(slot) = Arc::clone(&shared.in_flight[self.member]).try_acquire_owned() else {
+            refused("too_many_requests");
+            return busy("too many requests in flight for this member");
+        };
+        let (parts, body, room) = match self.take_body(request, slot, &refused).await {
+            Ok(taken) => taken,
+            Err(refusal) => return refusal,
+        };
+        if let Some(refusal) = self.consent_gate(route, &refused) {
+            return refusal;
+        }
+        let rpc = match mcp::read_message(&body, route) {
+            Ok(rpc) => rpc,
+            Err(mcp::Local { decision, reply }) => {
+                refused(decision);
+                return reply;
+            }
+        };
+        let exchange = Exchange {
+            shared: Arc::clone(&shared),
+            route,
+            endpoint: Endpoint::Mcp,
+            member: short,
+            hold: None,
+            rpc: Some(rpc.call),
+            deadline: Instant::now() + limits.request_timeout(),
+        };
+        let upstream = build_request(route, Endpoint::Mcp, &parts, rpc.body);
+        exchange
+            .run(
+                upstream,
+                Delivery::Whole,
+                room,
+                self.stop.clone(),
+                self.alive.clone(),
+            )
+            .await
+    }
+
+    /// Takes the request's body within the member's byte permits, and
+    /// returns it with its head and the room it holds. The refusal is the
+    /// answer to send.
+    async fn take_body(
+        &self,
+        request: Request<Incoming>,
+        slot: OwnedSemaphorePermit,
+        refused: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<(hyper::http::request::Parts, Bytes, Room), Reply> {
+        let limits = &self.shared.config.limits;
+        let (parts, body) = request.into_parts();
+        let declared = parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let most = u64::try_from(limits.max_request_bytes).unwrap_or(u64::MAX);
+        if declared.is_some_and(|length| length > most) {
+            refused("request_too_large");
+            return Err(too_large());
+        }
+        // Room for the body is taken before any of it is read: its declared
+        // length, or the largest it may be.
+        let need = u32::try_from(declared.unwrap_or(most).max(1)).unwrap_or(u32::MAX);
+        let own = Arc::clone(&self.shared.bytes[self.member]).try_acquire_many_owned(need);
+        let all = Arc::clone(&self.shared.all_bytes).try_acquire_many_owned(need);
+        let (Ok(own), Ok(all)) = (own, all) else {
+            refused("too_many_requests");
+            return Err(busy(
+                "too many request bytes in hand; send fewer or smaller requests at once",
+            ));
+        };
+        let room = Room {
+            slot,
+            bytes: Some([own, all]),
+        };
+        match read_request(body, limits.max_request_bytes, limits.body_timeout()).await {
+            Ok(body) => Ok((parts, body, room)),
+            Err(refusal) => {
+                refused("unreadable_request");
+                Err(refusal)
+            }
+        }
+    }
+
+    /// The refusal for a remote route the member has no consent for, if
+    /// that is the case.
+    fn consent_gate(&self, route: &Route, refused: &dyn Fn(&'static str)) -> Option<Reply> {
+        match self.usable(route) {
+            Verdict::Recorded => None,
+            Verdict::Missing => {
+                refused("consent_required");
+                let message = format!(
+                    "route {} is remote and carries data of class {}; no consent is recorded \
+                     for this member",
+                    route.name, route.data_class
+                );
+                Some(refuse(
+                    StatusCode::FORBIDDEN,
+                    "consent_required",
+                    &message,
+                    Some(json!({"route": route.name, "data_class": route.data_class})),
+                ))
+            }
+            Verdict::Unavailable => {
+                refused("consent_unavailable");
+                Some(refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "consent_unavailable",
+                    "consent records cannot be read, so no remote route is used",
+                    None,
+                ))
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one request's checks, in the order the contract lists them"
@@ -664,36 +830,9 @@ impl Call {
             );
         }
 
-        let (parts, body) = request.into_parts();
-        let declared = parts
-            .headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        let most = u64::try_from(limits.max_request_bytes).unwrap_or(u64::MAX);
-        if declared.is_some_and(|length| length > most) {
-            refused("request_too_large");
-            return too_large();
-        }
-        // Room for the body is taken before any of it is read: its declared
-        // length, or the largest it may be.
-        let need = u32::try_from(declared.unwrap_or(most).max(1)).unwrap_or(u32::MAX);
-        let own = Arc::clone(&shared.bytes[self.member]).try_acquire_many_owned(need);
-        let all = Arc::clone(&shared.all_bytes).try_acquire_many_owned(need);
-        let (Ok(own), Ok(all)) = (own, all) else {
-            refused("too_many_requests");
-            return busy("too many request bytes in hand; send fewer or smaller requests at once");
-        };
-        let room = Room {
-            slot,
-            bytes: Some([own, all]),
-        };
-        let body = match read_request(body, limits.max_request_bytes, limits.body_timeout()).await {
-            Ok(body) => body,
-            Err(refusal) => {
-                refused("unreadable_request");
-                return refusal;
-            }
+        let (parts, body, room) = match self.take_body(request, slot, &refused).await {
+            Ok(taken) => taken,
+            Err(refusal) => return refusal,
         };
         let Ok(mut fields) = serde_json::from_slice::<Fields>(&body) else {
             refused("invalid_request");
@@ -718,31 +857,8 @@ impl Call {
                 None,
             );
         };
-        match self.usable(route) {
-            Verdict::Recorded => {}
-            Verdict::Missing => {
-                refused("consent_required");
-                let message = format!(
-                    "route {} is remote and carries data of class {}; no consent is recorded \
-                     for this member",
-                    route.name, route.data_class
-                );
-                return refuse(
-                    StatusCode::FORBIDDEN,
-                    "consent_required",
-                    &message,
-                    Some(json!({"route": route.name, "data_class": route.data_class})),
-                );
-            }
-            Verdict::Unavailable => {
-                refused("consent_unavailable");
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "consent_unavailable",
-                    "consent records cannot be read, so no remote route is used",
-                    None,
-                );
-            }
+        if let Some(refusal) = self.consent_gate(route, &refused) {
+            return refusal;
         }
 
         if endpoint.metered() && route.server_tools == crate::config::ServerTools::Refused {
@@ -809,6 +925,7 @@ impl Call {
             endpoint,
             member: short,
             hold,
+            rpc: None,
             deadline: Instant::now() + limits.request_timeout(),
         };
         let delivery = outgoing.delivery;
@@ -928,7 +1045,7 @@ fn shape(
     fields.set(configured, &limit);
     let choices = match endpoint {
         Endpoint::ChatCompletions => fields.whole("n")?.unwrap_or(1),
-        Endpoint::Messages | Endpoint::CountTokens => 1,
+        Endpoint::Messages | Endpoint::CountTokens | Endpoint::Mcp => 1,
     };
     if choices == 0 || choices > MAX_CHOICES {
         return Err(format!("n must be between 1 and {MAX_CHOICES}"));
@@ -1010,6 +1127,10 @@ fn build_request(
     body: Vec<u8>,
 ) -> Request<Full<Bytes>> {
     let mut target = format!("{}{}", route.path_prefix, endpoint.suffix());
+    if target.is_empty() {
+        // A `base_url` with no path: the request line still needs one.
+        target.push('/');
+    }
     if let Some(query) = allowed_query(route, parts.uri.query()) {
         target.push('?');
         target.push_str(query);
@@ -1036,9 +1157,18 @@ fn build_request(
         header::USER_AGENT,
         HeaderValue::from_static(concat!("stratum-gateway/", env!("CARGO_PKG_VERSION"))),
     );
-    for name in FORWARDED_REQUEST_HEADERS {
-        if let Some(value) = parts.headers.get(name) {
-            headers.insert(HeaderName::from_static(name), value.clone());
+    if endpoint == Endpoint::Mcp {
+        // Nothing of the member's but the body: the gateway says what it
+        // accepts, as a streamable-HTTP client must.
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+    } else {
+        for name in FORWARDED_REQUEST_HEADERS {
+            if let Some(value) = parts.headers.get(name) {
+                headers.insert(HeaderName::from_static(name), value.clone());
+            }
         }
     }
     if let Some(beta) = allowed_beta(route, &parts.headers) {
@@ -1074,11 +1204,33 @@ struct Exchange<'a> {
     endpoint: Endpoint,
     member: &'a str,
     hold: Option<Hold>,
+    /// What a tool route's request was, so its answer can be checked.
+    rpc: Option<mcp::Rpc>,
     deadline: Instant,
 }
 
 impl Exchange<'_> {
     fn log(&self, status: StatusCode, decision: &'static str) {
+        self.log_with(status, decision, None);
+    }
+
+    /// The `request` line. A tool route's carries the method, the tool and
+    /// the JSON-RPC error code of the answer, which the ledger does not keep.
+    fn log_with(&self, status: StatusCode, decision: &'static str, rpc_error: Option<i64>) {
+        if let Some(rpc) = &self.rpc {
+            tracing::info!(
+                member = self.member,
+                endpoint = self.endpoint.name(),
+                route = %self.route.name,
+                status = status.as_u16(),
+                decision,
+                method = %rpc.method,
+                tool = rpc.tool.as_deref().unwrap_or("-"),
+                rpc_error = rpc_error.map_or_else(|| "none".to_owned(), |code| code.to_string()),
+                "request"
+            );
+            return;
+        }
         tracing::info!(
             member = self.member,
             endpoint = self.endpoint.name(),
@@ -1190,6 +1342,20 @@ impl Exchange<'_> {
                 "the upstream's answer was compressed, which the gateway cannot meter",
             );
         }
+        if self.rpc.is_some()
+            && status.is_success()
+            && status != StatusCode::ACCEPTED
+            && !is_json(&head.headers)
+        {
+            // Not read: a stream would hold the member's slot until it
+            // went idle. The request ran, so it stays charged.
+            return self.fail(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "the upstream answered tools with something other than JSON, such as a \
+                 stream, which the gateway does not carry",
+            );
+        }
         if status.is_success() && delivery == Delivery::Stream && event_stream {
             self.log(status, "streaming");
             return self.pump(&head, body, room.slot, stop, alive);
@@ -1254,7 +1420,29 @@ impl Exchange<'_> {
                 "the upstream's answer was withheld",
             );
         }
-        self.log(status, "forwarded");
+        let mut bytes = bytes;
+        let mut rpc_error = None;
+        if let (Some(rpc), true) = (&self.rpc, status.is_success()) {
+            // A 202 with nothing in it is a notification's answer.
+            if status != StatusCode::ACCEPTED || !bytes.is_empty() {
+                match mcp::check_answer(rpc, self.route, &bytes) {
+                    Ok(checked) => {
+                        rpc_error = checked.rpc_error;
+                        if let Some(cut) = checked.body {
+                            bytes = Bytes::from(cut);
+                        }
+                    }
+                    Err(()) => {
+                        return self.fail(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream_error",
+                            "the upstream's answer was not a JSON-RPC response to this request",
+                        );
+                    }
+                }
+            }
+        }
+        self.log_with(status, "forwarded", rpc_error);
         let mut response = Response::new(Answer::Whole(Full::new(bytes)));
         *response.status_mut() = status;
         copy_answer_headers(&head.headers, response.headers_mut());
@@ -1383,6 +1571,15 @@ impl Exchange<'_> {
         });
         response
     }
+}
+
+/// Whether an answer's `content-type` is JSON, whatever its parameters.
+fn is_json(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
 /// Passes what a stream has reported so far to the reservation. The counts

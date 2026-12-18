@@ -643,33 +643,32 @@ fn g44_existing_files_parse_unchanged() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/gcpu/loom-routes.toml"),
     )
     .expect("the HP fragment");
+    // The fragment's routes join a base of the same two names' own: the base's
+    // routes are renamed, since the fragment is meant to be appended to a
+    // file that has none of these.
     let text = format!(
-        "{}\n{fragment}",
-        base(d).replace(
-            "[[route]]\nname = \"house\"",
-            "[[route]]\nname = \"base-house\""
-        )
+        "{}\n{fragment}\n[[member]]\nid = \"{BOB}\"\nroutes = [\"house\", \"loom\"]\n",
+        base(d)
+            .replacen("name = \"house\"", "name = \"base-house\"", 1)
+            .replacen("\"house\", \"provider\"", "\"base-house\", \"provider\"", 1)
+            .replacen(
+                "socket_mode",
+                &format!("ca_file = \"{FIXTURE_CA}\"\nsocket_mode"),
+                1
+            )
     );
-    // The fragment's `house` route sits beside the base's two routes.
-    let config = Config::parse(&text).expect("the HP routes parse");
-    for route in config.routes() {
-        assert!(
-            route.name() != "loom-tools" || route.locality() == stratum_gateway::Locality::Local,
-            "{}",
-            route.name()
-        );
+    let config = Config::parse(&text).expect("the HP routes parse beside others");
+    let described = stratum_gateway::describe(&config)
+        .expect("describe")
+        .join("\n");
+    for line in [
+        "route house (openai local, http at 127.0.0.1, class internal, no key): usable; models default",
+        "route loom (openai local, http at 127.0.0.1, class internal, no key): usable; models loom",
+    ] {
+        assert!(described.contains(line), "{line}\nin\n{described}");
     }
-}
-
-#[test]
-fn g45_a_requests_budget_is_valid_alone_and_zero_is_refused() {
-    let dir = scratch();
-    let d = dir.path();
-    let text = base(d).replacen("tokens = 10", "requests = 3", 1);
-    let config = Config::parse(&text).expect("a requests limit alone is a budget");
-    assert_eq!(config.members().len(), 1);
-    let message = refusal(d, "tokens = 10", "requests = 0");
-    assert!(message.contains("has a limit of zero"), "{message}");
-    let message = refusal(d, "tokens = 10", "tokens = 10\nrequests = 0");
-    assert!(message.contains("has a limit of zero"), "{message}");
+    assert!(
+        !described.contains("(mcp"),
+        "no tool route in it: {described}"
+    );
 }

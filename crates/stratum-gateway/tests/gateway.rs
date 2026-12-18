@@ -870,18 +870,23 @@ async fn g18_g22_what_is_charged_when_the_upstream_fails() {
 }
 
 #[tokio::test]
-async fn g19_the_surface_is_seven_endpoints() {
+async fn g55_the_surface_is_eight_endpoints() {
     let dir = scratch();
     let fake = Fake::start(|seen| {
         if seen.path.contains("count_tokens") {
             Canned::json(200, &json!({"input_tokens": 42}))
+        } else if seen.path == "/mcp" {
+            Canned::json(
+                200,
+                &json!({"jsonrpc": "2.0", "id": seen.body["id"], "result": {}}),
+            )
         } else {
             Canned::json(200, &openai_answer(1, 1))
         }
     })
     .await;
     let body = format!(
-        "{}{}",
+        "{}{}{}",
         route(
             "claude",
             "anthropic",
@@ -889,9 +894,16 @@ async fn g19_the_surface_is_seven_endpoints() {
             &fake.url(),
             "models = [\"big\"]"
         ),
+        route(
+            "tools",
+            "mcp",
+            "local",
+            &format!("{}/mcp", fake.url()),
+            "tools = [\"loom.browse\"]"
+        ),
         member(
             ALICE,
-            &["claude"],
+            &["claude", "tools"],
             "[[member.budget]]\nname = \"tiny\"\nperiod = \"day\"\ntokens = 1\n"
         )
     );
@@ -909,6 +921,7 @@ async fn g19_the_surface_is_seven_endpoints() {
         "/stratum",
         "/stratum/usage/other",
         "/metrics",
+        "/mcp",
     ] {
         let got = post(&alice, path, &chat("big")).await;
         assert_eq!(got.status, 404, "{path}");
@@ -919,7 +932,12 @@ async fn g19_the_surface_is_seven_endpoints() {
         assert_eq!(got.status, 405, "{path}");
         assert_eq!(got.headers["allow"], "GET", "{path}");
     }
-    for path in [CHAT, "/v1/messages", "/v1/messages/count_tokens"] {
+    for path in [
+        CHAT,
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/mcp/tools",
+    ] {
         let got = get(&alice, path).await;
         assert_eq!(got.status, 405, "{path}");
         assert_eq!(got.headers["allow"], "POST", "{path}");
@@ -952,6 +970,11 @@ async fn g19_the_surface_is_seven_endpoints() {
         "budget_exhausted"
     );
     assert_eq!(usage_today(&alice).await, json!([]), "a count is not usage");
+    // The eighth endpoint: a tool route, named in the path.
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let got = post(&alice, "/mcp/tools", &ping).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(fake.seen().last().expect("seen").path, "/mcp");
     gateway.shutdown().await;
 }
 

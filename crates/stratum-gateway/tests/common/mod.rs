@@ -50,6 +50,9 @@ pub struct Seen {
     pub path: String,
     pub headers: BTreeMap<String, String>,
     pub body: Value,
+    /// The body as the bytes that arrived, for what a parsed value hides
+    /// (a repeated key).
+    pub text: String,
 }
 
 /// What the stand-in answers.
@@ -207,6 +210,7 @@ where
                     .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
                     .collect(),
                 body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
             };
             record.lock().expect("seen lock").push(seen.clone());
             let (pieces, body) = mpsc::channel(64);
