@@ -151,7 +151,7 @@ fi
 # 2. In-container loopback egress bridge (network_mode: none -> allowlist proxy)
 PROXY_ENV_ARGS=()
 if [ -S "$EGRESS_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
-  if ! pgrep -f "stratum-ws-bridge egress" >/dev/null 2>&1; then
+  if ! pgrep -f "^$BRIDGE_BIN egress --listen 127[.]0[.]0[.]1:8118 " >/dev/null 2>&1; then
     nohup "$BRIDGE_BIN" egress --listen 127.0.0.1:8118 --socket "$EGRESS_SOCK" \
       >/tmp/stratum-egress-bridge.log 2>&1 </dev/null &
   fi
