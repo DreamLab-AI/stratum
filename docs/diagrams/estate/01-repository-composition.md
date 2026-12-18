@@ -38,12 +38,14 @@ sources:
   - crates/stratum-e2e/Cargo.toml
   - deploy/host/stratum-host.sh
   - deploy/host/tests/stratum-host-test.sh
+  - crates/stratum-start-gate/Cargo.toml
+  - crates/stratum-fake-docker/Cargo.toml
   - .github/workflows/ci.yml
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
 ---
 ## For developers
 
-The repository is one Cargo workspace of 28 member crates under `crates/*` (`Cargo.toml:3`), plus one sidecar that is deliberately outside it (`Cargo.toml:6`). Every member inherits one version, edition, licence and lint table from the root, and every sibling dependency is declared once in `[workspace.dependencies]` with an exact `=` pin (`Cargo.toml:21`). This topic maps the layering of the crates, which binary each crate yields and which image carries it, what is published to crates.io, why the RVF sidecar has its own workspace, the lint and supply-chain policy, and how one release number reaches the manifests, the images and the host scripts.
+The repository is one Cargo workspace of 29 member crates under `crates/*` (`Cargo.toml:3`), plus one sidecar that is deliberately outside it (`Cargo.toml:6`). Every member inherits one version, edition, licence and lint table from the root, and every sibling dependency is declared once in `[workspace.dependencies]` with an exact `=` pin (`Cargo.toml:21`). This topic maps the layering of the crates, which binary each crate yields and which image carries it, what is published to crates.io, why the RVF sidecar has its own workspace, the lint and supply-chain policy, and how one release number reaches the manifests, the images and the host scripts.
 
 It does not map what each crate does inside; the area topics own that. The ADR that owns the shape is D01 (modular Rust workspace, which crates publish, pinned supply chain), with D20 and D21 extending it for extension boundaries and builds (`docs/design/ADR.md:21`).
 
@@ -58,7 +60,8 @@ flowchart TB
     subgraph L0["Layer 0: no internal dependency"]
         CORE["stratum-node-core<br/>crates/stratum-node-core/Cargo.toml:2"]
         LOCK["stratum-instance-lock<br/>Cargo.toml:26"]
-        IND["stratum-pod-launch, stratum-floor,<br/>stratum-hub, stratum-skills,<br/>stratum-sessions, stratum-fake-docker"]
+        IND["stratum-pod-launch, stratum-floor,<br/>stratum-hub, stratum-skills,<br/>stratum-sessions"]
+        SGT["stratum-start-gate<br/>crates/stratum-start-gate/Cargo.toml:2"]
     end
     subgraph L1["Layer 1: on node-core"]
         CFG["stratum-node-config<br/>crates/stratum-node-config/Cargo.toml:35"]
@@ -67,6 +70,7 @@ flowchart TB
         FED["stratum-federation<br/>crates/stratum-federation/Cargo.toml:25"]
         WC["stratum-web-core<br/>Cargo.toml:31"]
         TEL["stratum-telemetry"]
+        FDK["stratum-fake-docker<br/>crates/stratum-fake-docker/Cargo.toml:25"]
     end
     subgraph L2["Layer 2: on layer 1"]
         STORE["stratum-store, workspace pin<br/>Cargo.toml:23"]
@@ -92,6 +96,7 @@ flowchart TB
     CORE --> FED
     CORE --> WC
     CORE --> TEL
+    SGT --> FDK
     WW --> SDK
     WW --> EGR
     LOCK --> EGR
@@ -124,9 +129,10 @@ flowchart TB
     STORE --> DEP
     CLI --> DEP
     GATE -.-> E2E
+    RUN -.->|dev only| E2E
 ```
 
-**What it shows.** Dependencies run strictly downwards from `stratum-node-core`, which declares no sibling; the dotted edges are dev-dependencies (`crates/stratum-store/Cargo.toml:29`, `crates/stratum-controller/Cargo.toml:52`, `crates/stratum-e2e/Cargo.toml:28`). `stratum-controller` composes six siblings (`crates/stratum-controller/Cargo.toml:31-36`), and the pod proxy takes the gate, signer and wire crates (`crates/stratum-pod-proxy/Cargo.toml:19-22`). The gate itself depends only on node-core (`crates/stratum-gate/Cargo.toml:28`), and the controller takes it for tests alone (`crates/stratum-controller/Cargo.toml:52`). Eight crates have no sibling dependency at all: node-core, instance-lock, pod-launch, floor, hub, skills, sessions and fake-docker.
+**What it shows.** Dependencies run strictly downwards from `stratum-node-core`, which declares no sibling; the dotted edges are dev-dependencies (`crates/stratum-store/Cargo.toml:29`, `crates/stratum-controller/Cargo.toml:52`, `crates/stratum-e2e/Cargo.toml:28`, `crates/stratum-e2e/Cargo.toml:32`). `stratum-controller` composes six siblings (`crates/stratum-controller/Cargo.toml:31-36`), and the pod proxy takes the gate, signer and wire crates (`crates/stratum-pod-proxy/Cargo.toml:19-22`). The gate itself depends only on node-core (`crates/stratum-gate/Cargo.toml:28`), and the controller takes it for tests alone (`crates/stratum-controller/Cargo.toml:52`). Eight crates have no sibling dependency at all: node-core, instance-lock, pod-launch, floor, hub, skills, sessions and start-gate. The fake Docker engine is no longer one of them: it takes `stratum-start-gate` by path so that a held container runs the real gate logic (`crates/stratum-fake-docker/Cargo.toml:25`).
 
 **Why it is this way.** D01 says to split a module when custody, scaling or release ownership warrants it (`docs/design/ADR.md:21`). The gate, signer and store are separate crates because they run as separate processes with separate keys and volumes.
 
@@ -173,7 +179,7 @@ flowchart TB
 
 **Why it is this way.** D01 requires multi-stage builds, digest-pinned bases and no floating package installs (`docs/design/ADR.md:21`). The `node` target is last so a build with no `--target` yields the node image (`deploy/Dockerfile:373`).
 
-**Debt:** `stratum-hub`, `stratum-floor`, `stratum-skills`, `stratum-telemetry` and `stratum-web` build no image target in this Dockerfile and are absent from the list of crates the image workspace copies (`deploy/registry-workspace.sh:25`); they ship by other routes, covered in the topics for those crates.
+**Debt:** `stratum-hub`, `stratum-floor`, `stratum-skills`, `stratum-telemetry`, `stratum-web` and `stratum-start-gate` build no image target in this Dockerfile and are absent from the list of crates the image workspace copies (`deploy/registry-workspace.sh:25`; the start gate is a static launcher that `crates/stratum-start-gate/Cargo.toml:3` says is built for scratch and distroless images); they ship by other routes, covered in the topics for those crates.
 
 ## ES-01.3 Published and unpublished crates
 
@@ -229,7 +235,7 @@ flowchart TB
 
 **Why it is this way.** The sidecar's manifest says the RVF crates bring a licence and an advisory the root policy does not accept, so the code, lock file and policy live apart (`sidecars/stratum-rvf/Cargo.toml:14-17`). The root exclusion carries the same reason (`Cargo.toml:4-6`).
 
-The sidecar's advisory exception carries a review date, 2027-03-10, in a comment (`sidecars/stratum-rvf/deny.toml:26`); CI fails once that date passes (`.github/workflows/ci.yml:164-181`).
+The sidecar's advisory exception carries a review date, 2027-03-10, in a comment (`sidecars/stratum-rvf/deny.toml:26`); CI fails once that date passes (`.github/workflows/ci.yml:165-181`).
 
 ## ES-01.5 Workspace lint and supply-chain policy
 
@@ -254,7 +260,7 @@ flowchart TB
         IGN["ignore: one entry, review by 2027-03-12<br/>deny.toml:9"]
     end
     MEM["each crate opts in with a lints table<br/>crates/stratum-node-core/Cargo.toml:42"]
-    CI["CI job supply-chain<br/>.github/workflows/ci.yml:154"]
+    CI["CI job supply-chain<br/>.github/workflows/ci.yml:155"]
     MEM --> LINT
     LINT --> CI
     DENY --> CI
@@ -266,7 +272,7 @@ flowchart TB
 
 `expect_used` is allowed workspace-wide (`Cargo.toml:132`) while `unwrap_used` is a warning (`Cargo.toml:131`), so a panic by `expect` passes where one by `unwrap` is flagged.
 
-**Debt:** `multiple-versions` is only a warning (`deny.toml:41`), so duplicate dependency versions do not fail the supply-chain job. The one advisory ignore, basic-toml through the `age` crate, carries a review date (`deny.toml:14`) that CI enforces (`.github/workflows/ci.yml:164-181`).
+**Debt:** `multiple-versions` is only a warning (`deny.toml:41`), so duplicate dependency versions do not fail the supply-chain job. The one advisory ignore, basic-toml through the `age` crate, carries a review date (`deny.toml:14`) that CI enforces (`.github/workflows/ci.yml:165-181`).
 
 ## ES-01.6 Release version flow
 
