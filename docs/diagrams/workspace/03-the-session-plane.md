@@ -8,6 +8,7 @@ governing:
   - docs/design/ADR.md
 adrs: [D09]
 sources:
+  - deploy/workspace/stratum-animate
   - crates/stratum-sessions/src/main.rs
   - crates/stratum-sessions/src/declare.rs
   - crates/stratum-sessions/src/plan.rs
@@ -23,7 +24,7 @@ sources:
   - docs/design/agent-runtime.md
   - docs/design/ADR.md
   - docs/expectations/step-4b-sessions.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 824f6011d187cff99b78a2a066db4f7e9701128a
 ---
 ## For developers
 
@@ -39,7 +40,7 @@ This topic does not cover the host-side fleet picker beyond naming it, or what e
 
 ## For the business
 
-Each member has their own set of terminal tabs, the same eight every time they connect: four for watching the system and four for work. Reconnecting does not disturb what is running. A tab that is already busy is never restarted just because the settings changed.
+Each member has their own set of terminal tabs, eight by default: four for watching the system and four for work. Reconnecting does not disturb what is running. A tab that is already busy is never restarted just because the settings changed.
 
 Members may reorder, hide or add tabs through a small file of their own. They cannot change what one of the standard tabs runs, which keeps the standard set predictable. If a member's file is faulty, they still get the standard tabs and are told what was wrong.
 
@@ -171,3 +172,27 @@ flowchart TB
 **What it shows.** The picker is a numbered prompt over the same driver. Every call, picker included, names the private server's socket and strips the variables that could resolve against another tmux.
 
 **Why it is this way.** D09 puts one private tmux server in each member's workspace so scrollback, paste buffers and tab lists stay inside that boundary (`docs/design/agent-runtime.md:30`). The host-side `stratum-fleet` is a separate chooser for people with workspaces on several nodes, run only on a trusted login machine and never inside a workspace (`deploy/workspace/stratum-fleet:1`).
+
+## WS-03.6 Optional animation tab
+
+```mermaid
+flowchart TB
+    A["Member adds a tab with its own command<br/>crates/stratum-sessions/src/declare.rs:279"]
+    B{"Visible in tmux?<br/>deploy/workspace/stratum-animate:241"}
+    C["Wait for a viewer or key press<br/>deploy/workspace/stratum-animate:253"]
+    D["Read local telemetry snapshots<br/>deploy/workspace/stratum-animate:273"]
+    E["Generate a character or terrain locally<br/>deploy/workspace/stratum-animate:139"]
+    F["Write changed terminal rows<br/>deploy/workspace/stratum-animate:230"]
+    G["Optional recording from a single snapshot<br/>deploy/workspace/stratum-animate:310"]
+    A --> B
+    B -->|Hidden after first frame| C
+    B -->|Federation| D
+    B -->|Other scenes| E
+    D --> F
+    E --> F
+    A -->|cast option| G
+```
+
+**What it shows.** A member can run a visual tool in a normal tab. The federation view reads the same frame files as other telemetry viewers. It marks a missing expected peer as awaiting a frame. The positions are illustrative. CPU, memory and sample age come from the files (`deploy/workspace/stratum-animate:180`).
+
+**Why it is this way.** Reading a frame signals demand for remote samples. After the initial draw, the idle loop checks visibility before polling again (`deploy/workspace/stratum-animate:253`). The character simulates voice states locally. A federation recording includes the displayed aliases and readings, so use synthetic fixtures for a public demonstration.

@@ -409,3 +409,55 @@ The output is asciicast v2 at 100 columns by 32 rows. Choose a new file
 each time. Federation recordings include host aliases and a snapshot of
 utilisation. Review them before sharing. Use `--seconds 8 --fps 15` to
 change duration and frame rate.
+
+### Working on Stratum from Stratum
+
+Use one checkout for the mounted project and a separate worktree for each
+concurrent change. A shell on the host and an assistant in the workspace can
+otherwise stage each other's edits through the same Git index.
+
+| Where a change belongs | Examples |
+|---|---|
+| Stratum repository | A command, an optional setting, its tests, a portable example and documentation |
+| Operator deployment outside the checkout | Trusted peers, host paths, ports, socket ownership, credentials and image pins |
+| Member storage | Tab order, launcher arguments, personal history and authentication |
+| Separate integration repository | Application-specific clients, build wrappers and workload configuration |
+
+From inside the mounted repository, choose an unused branch and create a
+private worktree for a change. Run these commands from the workspace where
+the worktree will be used.
+
+```sh
+git fetch origin
+mkdir -p /workspace/changes
+git worktree add -b feature/terminal /workspace/changes/terminal origin/main
+cd /workspace/changes/terminal
+python3 deploy/workspace/check-animation.py
+git status --short
+```
+
+Keep the worktree on that member's persistent storage. Git stores administrative
+paths, so a worktree created under a workspace-only path may appear unavailable
+from the host. Never prune it from the host on that basis. For access from
+both environments use a dedicated clone or mount the worktree and its Git
+administration directory at compatible paths. Remove a finished worktree with
+`git worktree remove` from the environment that created it.
+
+Review and merge each feature separately. Bring the primary checkout forward
+with `git pull --ff-only` when it is clean. A mounted script can be tried
+immediately by running its path. Image changes require a rebuild, and a runner
+setting takes effect on runner startup. Keep the previous image and matching
+configuration together for rollback.
+
+### Checking a service connection
+
+Check the application protocol from the target workspace. A name resolving to
+loopback, a listening port or a registered MCP entry only verifies one step.
+For a read-only HTTP service, request its documented health endpoint. For MCP,
+initialize the session, list tools, then run a harmless read. Check a second
+member independently whenever a service should be private.
+
+A relay exposes every configured socket to every worker with access to its
+directory. Several rootless workers can share a mapped UID. Keep private
+endpoints out of shared directories and use member grants for private services.
+Never put a host Docker socket, SSH key or provider token in a shared bundle.
