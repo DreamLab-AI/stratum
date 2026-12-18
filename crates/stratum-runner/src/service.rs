@@ -724,6 +724,17 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 }
             }
         }
+        if let Some(gate) = self.start_gate.as_ref() {
+            // A fresh container behind a marker that is already there would
+            // run its payload at once, with no limits verified. Lease IDs
+            // are not reused, so this is a leftover: refuse it.
+            if gate.is_released(&request.lease) {
+                tracing::warn!(lease = %request.lease, "create refused: a release marker exists with no container");
+                return Err(Refusal::conflict(
+                    "a release marker exists for this lease and there is no container",
+                ));
+            }
+        }
         let handle = match self.backend.create(&spec).await {
             Ok(handle) => handle,
             Err(err) => {
@@ -774,6 +785,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 state: existing.state,
                 limits_verified: false,
                 held: false,
+                released: false,
             }),
         }
     }
@@ -805,6 +817,19 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 self.verify_held(&existing.id, &existing.name, limits, gate)
                     .await
             }
+            // Exited after the marker was written: the limits were read
+            // and matched before release, which writes the marker only
+            // after a verified read. The payload was released, so say so:
+            // the controller records the lease as started and does not
+            // count a limits failure.
+            _ if gate.is_released(lease) => Ok(Created {
+                name: existing.name,
+                id: existing.id.as_str().to_owned(),
+                state: existing.state,
+                limits_verified: true,
+                held: false,
+                released: true,
+            }),
             // Exited without the marker: the payload never ran. The state
             // is reported and the controller counts the attempt.
             _ => Ok(Created {
@@ -813,6 +838,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 state: existing.state,
                 limits_verified: false,
                 held: false,
+                released: false,
             }),
         }
     }
@@ -859,6 +885,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             state,
             limits_verified: verified,
             held: verified && state == ContainerState::Running,
+            released: false,
         })
     }
 
@@ -961,6 +988,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             state,
             limits_verified: verified,
             held: false,
+            released: false,
         })
     }
 
@@ -1001,13 +1029,36 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// Ends one container: a running one is stopped (SIGTERM, 10 s,
     /// SIGKILL); one created and never started is removed, since it never
     /// ran.
+    ///
+    /// A held container (a gated job whose marker is not written) has run
+    /// nothing, and its shim has no SIGTERM handler as PID 1, so a stop
+    /// would wait the whole grace period for nothing: it is killed. The
+    /// marker is only ever written under the owner's turn, which the caller
+    /// holds, so the check cannot race with a release.
     async fn end(&self, facts: &ContainerFacts) -> Result<(), Refusal> {
         match facts.state {
+            ContainerState::Running if self.is_held(facts) => self.backend.kill(&facts.id).await?,
             ContainerState::Running => self.backend.stop(&facts.id, STOP_GRACE).await?,
             ContainerState::Created => self.backend.remove(&facts.id).await?,
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whether `facts` is a gated container whose release marker is not
+    /// there. A container whose lease cannot be read is not held.
+    fn is_held(&self, facts: &ContainerFacts) -> bool {
+        let Some(gate) = self.start_gate.as_ref() else {
+            return false;
+        };
+        if !is_gated_version(&facts.profile.version) {
+            return false;
+        }
+        facts
+            .labels
+            .get(LABEL_LEASE)
+            .and_then(|hex| hex.parse::<LeaseId>().ok())
+            .is_some_and(|lease| !gate.is_released(&lease))
     }
 
     /// `POST /v1/containers/{lease}/stop`.
@@ -1170,6 +1221,11 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         };
         let _turn = self.owner_turn(owner).await;
         let Some(facts) = self.own_container(lease).await? else {
+            // The container is gone: its release directory, which holds the
+            // marker, must not outlive it.
+            if let Some(gate) = &self.start_gate {
+                gate.remove(lease);
+            }
             return Ok(Removed {});
         };
         if facts.state == ContainerState::Running {

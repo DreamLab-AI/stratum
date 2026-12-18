@@ -1185,6 +1185,7 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
             state: existing.entry.state,
             limits_verified: true,
             held: false,
+            released: false,
         }));
     }
     let (verified, hang) = match s.create.clone() {
@@ -1217,6 +1218,7 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         state: entry.state,
         limits_verified: verified,
         held: s.create == CreateBehaviour::Held,
+        released: false,
     };
     s.containers.insert(
         request.lease,

@@ -27,6 +27,14 @@ fn kills(backend: &FakeBackend) -> usize {
         .count()
 }
 
+fn stops(backend: &FakeBackend) -> usize {
+    backend
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, FakeCall::Stop(_)))
+        .count()
+}
+
 fn acts_on_containers(backend: &FakeBackend) -> bool {
     backend.calls().iter().any(|call| {
         matches!(
@@ -778,7 +786,7 @@ mod start_gate {
         PROFILE_VERSION_EGRESS, PROFILE_VERSION_GATED, RELEASE_DIR_TARGET,
     };
 
-    use super::{daemon, did, image, kills, lease, node, request, BRIDGE};
+    use super::{daemon, did, image, kills, lease, node, stops, request, BRIDGE};
     use crate::fake::{FakeBackend, FakeCall, FakeCgroup, LimitsMode};
     use crate::profile::build_spec;
     use crate::service::{Runner, RunnerConfig};
@@ -914,6 +922,40 @@ mod start_gate {
     }
 
     #[tokio::test]
+    async fn g129_stopping_a_held_container_kills_it_and_a_released_one_is_stopped() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        h.runner.stop(&lease(1)).await.expect("stopped");
+        assert_eq!(kills(&h.backend), 1, "a held container is killed at once");
+        assert_eq!(stops(&h.backend), 0, "no grace period for a payload that never ran");
+        assert!(!h.payload_ran(), "no payload");
+
+        h.runner
+            .create(request(did(2), lease(2)))
+            .await
+            .expect("created");
+        h.runner.release(&lease(2)).await.expect("released");
+        h.runner.stop(&lease(2)).await.expect("stopped");
+        assert_eq!(kills(&h.backend), 1, "a released one is not killed");
+        assert_eq!(stops(&h.backend), 1, "it is stopped with the grace period");
+    }
+
+    #[tokio::test]
+    async fn g129_stopping_an_owner_kills_its_held_containers() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        h.runner.stop_owner(&did(2)).await.expect("owner stopped");
+        assert_eq!(kills(&h.backend), 1, "killed");
+        assert_eq!(stops(&h.backend), 0, "not stopped with the grace period");
+    }
+
+    #[tokio::test]
     async fn g129_release_with_mismatched_limits_kills_and_writes_no_marker() {
         let h = held().await;
         let created = h
@@ -1013,6 +1055,42 @@ mod start_gate {
         assert!(!again.limits_verified, "the existing exited answer");
         assert!(!h.marker(1).exists(), "never released");
         assert!(!h.payload_ran(), "the payload never ran");
+    }
+
+    #[tokio::test]
+    async fn g129_resume_of_an_exited_released_container_is_not_limits_not_applied() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        h.runner.release(&lease(1)).await.expect("released");
+        assert!(h.backend.exit(&container_name(&node(), &lease(1)), 0));
+        let again = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("answered");
+        assert_eq!(again.state, ContainerState::Exited, "exited");
+        assert!(again.released, "the payload was released: {again:?}");
+        assert!(again.limits_verified, "the limits were read before release");
+        assert!(!again.held, "nothing to release");
+        assert_eq!(h.backend.created_specs().len(), 1, "no second container");
+    }
+
+    #[tokio::test]
+    async fn g129_a_fresh_create_refuses_a_lease_directory_that_already_holds_go() {
+        let h = held().await;
+        let gate = h.runner_gate();
+        gate.prepare(&lease(1)).expect("directory");
+        assert!(gate.release(&lease(1)).expect("marker"), "written");
+        let refused = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect_err("a stale marker would start the payload unverified");
+        assert_eq!(refused.status, 409, "{refused:?}");
+        assert!(h.backend.created_specs().is_empty(), "nothing created");
     }
 
     #[tokio::test]

@@ -842,6 +842,12 @@ pub struct Created {
     /// runner without the gate and for a container already released.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// `true` when the start gate had already released the container: its
+    /// payload may have run, and may have exited. The controller records the
+    /// lease as started instead of counting a limits failure. Absent when
+    /// false, and from a runner without the gate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released: bool,
 }
 
 /// The answer to `POST /v1/containers/{lease}/release`.
