@@ -999,15 +999,14 @@ fn g129_a_release_that_stays_unknown_keeps_the_lease_started_and_the_window_open
         let _ = proxy.poll(0);
         the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
     });
-    wait_for(
-        "the release was tried the bounded number of times",
-        ACT,
-        || {
-            let _ = proxy.poll(0);
-            releases(&work) >= 3
-        },
+    wait_for("the release was sent more than once", ACT, || {
+        let _ = proxy.poll(0);
+        releases(&work) >= 3
+    });
+    assert!(
+        releases(&work) >= 3,
+        "the launch sends one release and the reconcile sends it again on each pass while the outcome stays unknown, so the count only grows"
     );
-    assert_eq!(releases(&work), 3, "bounded");
     assert_eq!(windows(&signer_admin, seeded.pk), 1, "the window is open");
     assert!(
         !work
@@ -1101,6 +1100,69 @@ fn g129_a_refused_release_closes_the_window_and_stops_the_held_container() {
         "not expired as a claim lost"
     );
     assert!(the_lease(&work.node, &job).is_some());
+}
+
+/// Scripts a refused release and failing stops, launches a held job and
+/// waits for the first stop attempt. Returns the node, the job and the
+/// signer admin socket.
+fn refused_with_failing_stops() -> (WorkNode, String, PathBuf, DidNostr) {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xb0, 0xc0, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    work.runner.refuse_releases();
+    work.runner.fail_stops();
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the first stop was tried", ACT, || {
+        let _ = proxy.poll(0);
+        work.runner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RunnerCall::Stop(_)))
+    });
+    (work, job, signer_admin, seeded.pk)
+}
+
+/// Waits until no container may run, then checks what a refused release
+/// followed by a failed stop must leave behind.
+fn assert_refusal_settled(work: &WorkNode, job: &str, signer_admin: &PathBuf, pk: DidNostr) {
+    // With no current lease only the full pass sees the container, and it
+    // runs at least every 30 s, so wait longer than that.
+    wait_for(
+        "the held container was stopped",
+        Duration::from_secs(45),
+        || work.runner.containers().iter().all(|c| !c.state.may_run()),
+    );
+    assert_eq!(releases(work), 1, "exactly one release was ever sent");
+    assert_eq!(windows(signer_admin, pk), 0, "the window is closed");
+    assert!(
+        the_lease(&work.node, job).is_some_and(|l| l.state() != LeaseState::Started),
+        "the lease is no longer started"
+    );
+    assert_eq!(job_state(&work.node, job).attempts(), 1, "counted once");
+}
+
+/// Issue 129: a refused release whose stop then fails must not be released
+/// by a later pass once the refusal's cause has cleared. The lease is ended
+/// first, so the reconcile stops the container instead of releasing it.
+#[test]
+fn g129_a_refused_release_is_not_resent_when_the_stop_fails() {
+    let (work, job, signer_admin, pk) = refused_with_failing_stops();
+    work.runner.allow_releases();
+    work.runner.allow_stops();
+    assert_refusal_settled(&work, &job, &signer_admin, pk);
+}
+
+/// Issue 129 (restart): the same, across a controller restart between the
+/// failed stop and the lifting of the refusal.
+#[test]
+fn g129_a_refused_release_is_not_resent_after_a_restart_when_the_stop_failed() {
+    let (work, job, signer_admin, pk) = refused_with_failing_stops();
+    let work = restart(work);
+    work.runner.allow_releases();
+    work.runner.allow_stops();
+    assert_refusal_settled(&work, &job, &signer_admin, pk);
 }
 
 /// Issue 129: a create answered for a container that was released and has

@@ -528,7 +528,12 @@ fn unknown_not_after(guard: &OwnerGuard, lease: &LeaseId) -> Option<MonoNanos> {
 /// result. Returns `true` when the store recorded the exit or the lease was
 /// already non-current, and `false` on a transient store failure (so the
 /// caller leaves the exited container in place until the exit is recorded).
-async fn end_started(app: &App, lease: LeaseId, owner: DidNostr, exit_code: Option<i64>) -> bool {
+pub(super) async fn end_started(
+    app: &App,
+    lease: LeaseId,
+    owner: DidNostr,
+    exit_code: Option<i64>,
+) -> bool {
     let hex = lease.to_hex();
     let ended = with_store(app, move |store, now| {
         store.end_lease_without_result(&hex, exit_code, now)

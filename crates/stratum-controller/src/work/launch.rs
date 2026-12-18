@@ -59,8 +59,10 @@
 //! one whose outcome is unknown leaves the lease started with its window
 //! open and nothing stopped, and the reconcile sends it again while the
 //! runner lists the container as held (the runner answers a repeat without
-//! writing again). Only a definite refusal closes
-//! the window and stops the container, which has run nothing. A container
+//! writing again). Only a definite refusal ends the lease without a result,
+//! closes the window and stops the container, which has run nothing; the
+//! lease is ended first, so a stop that fails is retried by the reconcile
+//! and the container is never released afterwards. A container
 //! that was released and has already exited (`released: true`) is recorded
 //! as started, not as a limits failure.
 
@@ -364,10 +366,13 @@ async fn held_start(
     match release_held(runner, lease).await {
         Release::Done => {}
         Release::Refused(err) => {
-            // A definite refusal: nothing ran. The lease is already
-            // started, so the exit poll ends it without a result once the
-            // container is stopped.
+            // A definite refusal: nothing ran. End the lease first, so a
+            // failed stop cannot leave a started lease whose held container
+            // the reconcile would release once the refusal's cause cleared.
+            // The reconcile then stops the container on later passes and
+            // enforcement retries the window close.
             tracing::warn!(lease = %lease, error = %err, "the held container was not released; it is stopped");
+            let _ = super::reconcile::end_started(app, lease, owner, None).await;
             let _ = super::runner::close_window(app, app_pk, lease).await;
             if let Err(err) = runner.stop(lease).await {
                 tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
