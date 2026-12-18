@@ -624,9 +624,22 @@ mod tests {
         assert!(release.source.ends_with(&lease(4).to_hex()), "{release:?}");
         assert!(shim.read_only && release.read_only, "read-only");
     }
+    /// The class and byte order of a test ELF file.
+    #[derive(Clone, Copy)]
+    struct Layout {
+        wide: bool,
+        big: bool,
+    }
+
+    const LE64: Layout = Layout {
+        wide: true,
+        big: false,
+    };
+
     /// An ELF file of one program header of type `kind`, with the given
     /// class, byte order, `e_type` and `e_machine`.
-    fn elf(wide: bool, big: bool, e_type: u16, machine: u16, kind: u32) -> Vec<u8> {
+    fn elf(layout: Layout, e_type: u16, machine: u16, kind: u32) -> Vec<u8> {
+        let Layout { wide, big } = layout;
         let half = |value: u16| {
             if big {
                 value.to_be_bytes()
@@ -671,7 +684,7 @@ mod tests {
     }
 
     fn elf64(kind: u32) -> Vec<u8> {
-        elf(true, false, 3, native(), kind)
+        elf(LE64, 3, native(), kind)
     }
 
     fn file_of(bytes: &[u8]) -> fs::File {
@@ -698,16 +711,16 @@ mod tests {
         wide[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(!is_static_elf(&file_of(&wide)), "an absurd table");
         assert!(
-            is_static_elf(&file_of(&elf(true, false, 2, native(), 1))),
+            is_static_elf(&file_of(&elf(LE64, 2, native(), 1))),
             "ET_EXEC"
         );
         for (wide, big) in [(false, false), (false, true), (true, true)] {
             assert!(
-                is_static_elf(&file_of(&elf(wide, big, 3, native(), 1))),
+                is_static_elf(&file_of(&elf(Layout { wide, big }, 3, native(), 1))),
                 "wide {wide} big {big}"
             );
             assert!(
-                !is_static_elf(&file_of(&elf(wide, big, 3, native(), 3))),
+                !is_static_elf(&file_of(&elf(Layout { wide, big }, 3, native(), 3))),
                 "PT_INTERP, wide {wide} big {big}"
             );
         }
@@ -716,15 +729,15 @@ mod tests {
     #[test]
     fn g129_a_shim_of_another_type_machine_or_header_size_is_refused() {
         assert!(
-            !is_static_elf(&file_of(&elf(true, false, 1, native(), 1))),
+            !is_static_elf(&file_of(&elf(LE64, 1, native(), 1))),
             "ET_REL"
         );
         assert!(
-            !is_static_elf(&file_of(&elf(true, false, 4, native(), 1))),
+            !is_static_elf(&file_of(&elf(LE64, 4, native(), 1))),
             "ET_CORE"
         );
         assert!(
-            !is_static_elf(&file_of(&elf(true, false, 3, native() ^ 1, 1))),
+            !is_static_elf(&file_of(&elf(LE64, 3, native() ^ 1, 1))),
             "another architecture"
         );
         let mut odd = elf64(1);
