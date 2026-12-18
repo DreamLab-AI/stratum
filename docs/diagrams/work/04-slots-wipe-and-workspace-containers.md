@@ -22,7 +22,7 @@ sources:
   - crates/stratum-controller/src/api/workspace.rs
   - docs/design/ADR.md
   - deploy/README.md
-verified_commit: bed2fc6fbf0775c3afda95a9d4c9a99d17dd7bb0
+verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
 ---
 ## For developers
 
