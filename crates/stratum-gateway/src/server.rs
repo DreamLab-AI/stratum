@@ -684,27 +684,8 @@ impl Call {
             refused("method_not_allowed");
             return method_not_allowed("POST");
         }
-        // A browser page names its origin; no harness does. Refusing it, and
-        // requiring JSON (which a page cannot send without a preflight the
-        // gateway never answers), keeps web pages in a workspace off the
-        // route.
-        if request.headers().contains_key(header::ORIGIN) {
-            refused("origin_not_allowed");
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "origin_not_allowed",
-                "a request that names an origin is not carried on a tool route",
-                None,
-            );
-        }
-        if !is_json_type(request.headers().get(header::CONTENT_TYPE)) {
-            refused("unsupported_media_type");
-            return refuse(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported_media_type",
-                "content-type must be application/json",
-                None,
-            );
+        if let Some(refusal) = browser_refusal(request.headers(), &refused) {
+            return refusal;
         }
         let Ok(slot) = Arc::clone(&shared.in_flight[self.member]).try_acquire_owned() else {
             refused("too_many_requests");
@@ -1649,6 +1630,32 @@ impl Exchange<'_> {
         });
         response
     }
+}
+
+/// The refusal for a tool request a browser page could have sent: one that
+/// names an `Origin`, or whose body is not declared JSON. A browser cannot
+/// send `application/json` across origins without a preflight the gateway
+/// never answers, and no harness sends `Origin`.
+fn browser_refusal(headers: &hyper::HeaderMap, refused: &dyn Fn(&'static str)) -> Option<Reply> {
+    if headers.contains_key(header::ORIGIN) {
+        refused("origin_not_allowed");
+        return Some(refuse(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "a request that names an origin is not carried on a tool route",
+            None,
+        ));
+    }
+    if !is_json_type(headers.get(header::CONTENT_TYPE)) {
+        refused("unsupported_media_type");
+        return Some(refuse(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "content-type must be application/json",
+            None,
+        ));
+    }
+    None
 }
 
 /// Whether an answer's `content-type` is JSON, whatever its parameters.

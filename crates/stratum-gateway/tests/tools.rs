@@ -46,6 +46,17 @@ fn result_of(id: &Value, result: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
+/// A `tools/list` answer whose `tools` is malformed in the way `case` says.
+fn list_answer(id: &Value, case: &str) -> Canned {
+    let tools = match case {
+        "list-null" => Value::Null,
+        "list-string" => json!("x"),
+        "list-noname" => json!([{"description": "d"}, {"name": "loom.browse"}]),
+        _ => json!([{"name": 3}, {"name": "loom.browse"}]),
+    };
+    Canned::json(200, &result_of(id, &json!({"tools": tools})))
+}
+
 /// A stand-in tool server that behaves as the request's `case` says.
 fn mcp_answer(seen: &Seen) -> Canned {
     let id = seen.body["id"].clone();
@@ -90,15 +101,7 @@ fn mcp_answer(seen: &Seen) -> Canned {
                 delay: Duration::ZERO,
             }
         }
-        "list-null" | "list-string" | "list-noname" | "list-badname" => {
-            let tools = match case {
-                "list-null" => Value::Null,
-                "list-string" => json!("x"),
-                "list-noname" => json!([{"description": "d"}, {"name": "loom.browse"}]),
-                _ => json!([{"name": 3}, {"name": "loom.browse"}]),
-            };
-            return Canned::json(200, &result_of(&id, &json!({"tools": tools})));
-        }
+        case if case.starts_with("list-") => return list_answer(&id, case),
         "slow" => {
             return Canned::Whole {
                 status: 200,
