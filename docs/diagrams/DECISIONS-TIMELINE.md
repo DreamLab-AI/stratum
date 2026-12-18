@@ -31,15 +31,20 @@ Record paths below are relative to the repository root; links in this file are r
 | 3 December (year not stated; the file's first commit is 2026-12-03) | D14 | Cryptographic agility: protect confidentiality now against record-now-decrypt-later and make signatures replaceable. | None recorded. | `docs/design/ADR.md:53` | ES-03, ES-07, FD-01, ND-02, ND-06, ND-07 |
 | 2026-12-07 | D15 | A workspace's agent environment is one profile document applied in three tiers; Agentbox's boot script is not ported. | Extends D05, D09 and D13 and replaces none (`docs/design/ADR.md:71`). Profile data separated from packages by D20. | `docs/design/ADR.md:71` | WS-01, WS-02, WS-04, WS-05 |
 | 2026-12-07 | D16 | Shared memory has one writer implementation; where a governed server already writes a corpus, Stratum reaches it as a tier 3 service and does not write to it. | None recorded. | `docs/design/ADR.md:95` | FD-03, WS-06 |
-| 2026-12-09 | D17 | Host project directories may be bound into one member's workspace from a root-written file the runner reads once at start. | None recorded. Amended the same day after the first independent review (`docs/design/ADR.md:117`). | `docs/design/ADR.md:115` | None: no corpus topic lists D17 in `adrs:` |
+| 2026-12-09 | D17 | Host project directories may be bound into one member's workspace from a root-written file the runner reads once at start. | None recorded. Amended the same day after the first independent review (`docs/design/ADR.md:117`). | `docs/design/ADR.md:115` | WS-09 |
 | 15 December 2026 (committed 2026-12-17, `2d0d3220`) | D18 | Proposed and parked the same day: a member may ask whether a proof checks through a fresh, isolated job per attempt, with an optional stateless workspace sidecar to stage requests. It reopens when a check in an active fixture costs enough that isolation or scheduling matters. | Replaces none. Extends D05 and D09. | `docs/design/ADR.md:131` | None: unimplemented and inactive. |
 | 15 December 2026 (committed 2026-12-17, `2d0d3220`) | D19 | Proposed and parked the same day: nodes may exchange bounded requests and independently checked contributions under both peers' policies, a member's release decision and a recipient opt-in. It reopens when D18 passes its local controls and a single-node comparison shows a saving worth distributing. | Replaces none. Depends on D07 and D18. | `docs/design/ADR.md:142` | None: unimplemented and inactive. |
 | 2026-12-16 | D20 | A plugin is an independently installable capability: the publisher, the administrator and the member decide separately. | Extends D05, D09 and D15. Applies to every node. | `docs/design/extensions.md:5` | ES-01, WK-01, WS-04 |
 | 2026-12-16 | D21 | Extensions are built independently of the node's source tree and consumed by digest. | Extends D01 and D05. Layout proposed, not agreed. | `docs/design/extensions.md:42` | ES-01, OP-05 |
 | 2026-12-16 | D22 | Each Agentbox capability is transferred to one owner. Applies only to the Agentbox deployment. | Applies D13. | `docs/design/agentbox-retirement.md:7` | ES-06 |
 | 2026-12-16 | D23 | Each Agentbox host is retired as soon as its essential work is safe. | Supersedes Step 4a-live (`docs/design/agentbox-retirement.md:51`, `docs/design/roadmap.md:10`). Extends D07, D08 and D22. | `docs/design/agentbox-retirement.md:49` | ES-06 |
+| 2026-12-17 (`ef214834`) | D24 | Proposed and parked the same day: work claims and evidence-gated notes in the optional team memory mode. It reopens when two members' agents on one node are first asked to share a task. | Replaces none. Extends D16 for team memory only. | `docs/design/ADR.md:153` | None: unimplemented and inactive. |
+| 2026-12-17 (`bbb768ef`) | D25 | Draft, not agreed and not built: one host command, `member-apply`, brings named members' host services in line with one host file. | Replaces none. Extends D08 and D15; constrained by D12, D16 and D17. | `docs/design/host-reconciler.md:5` | None: a draft with no code. |
+| 2026-12-18 (`75298596`) | D26 | Draft, not agreed and not built: `member-retire` removes a purged member's host services, so a returning key starts empty. | Replaces none. Extends D08 and D25; constrained by D10, D12, D16 and D17. | `docs/design/member-retirement.md:5` | None: a draft with no code. |
 
 D18 and D19 are proposals, parked on the day they were proposed. Their text gives 15 December 2026; the record was committed on 17 December 2026. Nothing in the code implements either, so no corpus topic lists them.
+
+D24 is a parked proposal and D25 and D26 are drafts awaiting the operator's answer. None has code, so no corpus topic lists them.
 
 ## Changes to a decision after it was first written
 
@@ -64,6 +69,8 @@ The record says when a decision was built and where it was run, which is separat
 | Release `0.1.0-alpha.9`, date not recorded in these files | D15, D16 | Built; accepted only on the host run in the Step 4b contract. | `docs/design/ADR.md:71`, `docs/design/ADR.md:95`, `docs/expectations/step-4b-profile.md` |
 | Release `0.1.0-alpha.14`, date not recorded in these files | D17 | Built and released; accepted only on the host run in the project-mounts contract (PM22 to PM24 and PM31). | `docs/design/ADR.md:115`, `docs/design/ADR.md:117`, `docs/expectations/project-mounts.md` |
 | Not built | D18, D19 | "Unimplemented and inactive" in the record's own words. | `docs/design/ADR.md:131`, `docs/design/ADR.md:142` |
+| Not built | D24 | "Unimplemented and inactive" in the record's own words. | `docs/design/ADR.md:153` |
+| Not built | D25, D26 | "Not agreed, not built" in each draft's own words. | `docs/design/host-reconciler.md:7`, `docs/design/member-retirement.md:7` |
 | 14 December 2026 | | Four nodes upgraded in place from `0.1.0-alpha.25` to `0.1.0-alpha.26`, none rolled back. | `docs/status.md:33` |
 | 15 December 2026 | | Four nodes upgraded from `0.1.0-alpha.26` to `0.1.0-alpha.27`, none rolled back. | `docs/status.md:23` |
 | 15 and 16 December 2026 | D06 | `0.1.0-alpha.28`: three live nodes each recorded one schema 10 to 11 migration. Marked "Partly". | `docs/status.md:19` |
