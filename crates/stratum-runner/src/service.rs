@@ -900,9 +900,9 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// # Errors
     ///
     /// 404 `not_found`; 409 `not_gated` (no gate, or a container made
-    /// without it) or `conflict` (the container is not started, the limits
-    /// do not match, or the marker could not be written); 503 or 502 for
-    /// the daemon.
+    /// without it) or `conflict` (the container is not started, it is not
+    /// running and was never released, the limits do not match, or the
+    /// marker could not be written); 503 or 502 for the daemon.
     pub async fn release(&self, lease: &LeaseId) -> Result<Released, Refusal> {
         let Some(gate) = self.start_gate.as_ref() else {
             return Err(not_gated());
