@@ -684,6 +684,28 @@ impl Call {
             refused("method_not_allowed");
             return method_not_allowed("POST");
         }
+        // A browser page names its origin; no harness does. Refusing it, and
+        // requiring JSON (which a page cannot send without a preflight the
+        // gateway never answers), keeps web pages in a workspace off the
+        // route.
+        if request.headers().contains_key(header::ORIGIN) {
+            refused("origin_not_allowed");
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "origin_not_allowed",
+                "a request that names an origin is not carried on a tool route",
+                None,
+            );
+        }
+        if !is_json_type(request.headers().get(header::CONTENT_TYPE)) {
+            refused("unsupported_media_type");
+            return refuse(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "content-type must be application/json",
+                None,
+            );
+        }
         let Ok(slot) = Arc::clone(&shared.in_flight[self.member]).try_acquire_owned() else {
             refused("too_many_requests");
             return busy("too many requests in flight for this member");
@@ -698,7 +720,16 @@ impl Call {
         let rpc = match mcp::read_message(&body, route) {
             Ok(rpc) => rpc,
             Err(mcp::Local { decision, reply }) => {
-                refused(decision);
+                if decision == "notification_answered" {
+                    tracing::info!(
+                        member = short,
+                        endpoint = Endpoint::Mcp.name(),
+                        decision,
+                        "answered"
+                    );
+                } else {
+                    refused(decision);
+                }
                 return reply;
             }
         };
@@ -1394,16 +1425,16 @@ impl Exchange<'_> {
         }
         if self.rpc.is_some()
             && status.is_success()
-            && status != StatusCode::ACCEPTED
-            && !is_json(&head.headers)
+            && (status == StatusCode::ACCEPTED || !is_json(&head.headers))
         {
             // Not read: a stream would hold the member's slot until it
-            // went idle. The request ran, so it stays charged.
+            // went idle, and a 202 answers a notification, which the gateway
+            // never forwards. The request ran, so it stays charged.
             return self.fail(
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
-                "the upstream answered tools with something other than JSON, such as a \
-                 stream, which the gateway does not carry",
+                "the upstream answered tools with something other than a JSON answer, such \
+                 as a stream or a 202, which the gateway does not carry",
             );
         }
         if status.is_success() && delivery == Delivery::Stream && event_stream {
@@ -1473,22 +1504,19 @@ impl Exchange<'_> {
         let mut bytes = bytes;
         let mut rpc_error = None;
         if let (Some(rpc), true) = (&self.rpc, status.is_success()) {
-            // A 202 with nothing in it is a notification's answer.
-            if status != StatusCode::ACCEPTED || !bytes.is_empty() {
-                match mcp::check_answer(rpc, self.route, &bytes) {
-                    Ok(checked) => {
-                        rpc_error = checked.rpc_error;
-                        if let Some(cut) = checked.body {
-                            bytes = Bytes::from(cut);
-                        }
+            match mcp::check_answer(rpc, self.route, &bytes) {
+                Ok(checked) => {
+                    rpc_error = checked.rpc_error;
+                    if let Some(cut) = checked.body {
+                        bytes = Bytes::from(cut);
                     }
-                    Err(()) => {
-                        return self.fail(
-                            StatusCode::BAD_GATEWAY,
-                            "upstream_error",
-                            "the upstream's answer was not a JSON-RPC response to this request",
-                        );
-                    }
+                }
+                Err(()) => {
+                    return self.fail(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_error",
+                        "the upstream's answer was not a JSON-RPC response to this request",
+                    );
                 }
             }
         }
@@ -1625,8 +1653,13 @@ impl Exchange<'_> {
 
 /// Whether an answer's `content-type` is JSON, whatever its parameters.
 fn is_json(headers: &hyper::HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
+    is_json_type(headers.get(header::CONTENT_TYPE))
+}
+
+/// Whether a `content-type` value's media type is `application/json`,
+/// whatever its parameters.
+fn is_json_type(value: Option<&HeaderValue>) -> bool {
+    value
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))

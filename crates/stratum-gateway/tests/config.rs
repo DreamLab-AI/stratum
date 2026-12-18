@@ -636,7 +636,27 @@ fn g44_an_mcp_base_url_follows_the_url_rules() {
 }
 
 #[test]
-fn g44_existing_files_parse_unchanged() {
+fn g44_a_file_with_no_mcp_route_parses_as_it_did() {
+    let dir = scratch();
+    let text = base(dir.path()).replacen(
+        "socket_mode",
+        &format!("ca_file = \"{FIXTURE_CA}\"\nsocket_mode"),
+        1,
+    );
+    let config = Config::parse(&text).expect("an alpha.29 style file");
+    assert!(config
+        .routes()
+        .iter()
+        .all(|route| route.name() != "loom-tools"));
+    let described = stratum_gateway::describe(&config)
+        .expect("describe")
+        .join("\n");
+    assert!(!described.contains("(mcp"), "{described}");
+    assert!(described.contains("models house-model"), "{described}");
+}
+
+#[test]
+fn g44_the_hp_fragment_parses_beside_other_routes_with_its_tool_route() {
     let dir = scratch();
     let d = dir.path();
     let fragment = std::fs::read_to_string(
@@ -670,7 +690,7 @@ fn g44_existing_files_parse_unchanged() {
     assert!(
         described.contains(
             "route loom-tools (mcp local, http at 127.0.0.1, class internal, no key): usable; \
-             tools loom.manifest, loom.browse, loom.resolve, loom.sparql, loom.neighbours, loom.paths"
+             tools loom.manifest, loom.browse, loom.resolve, loom.neighbours, loom.paths"
         ),
         "{described}"
     );

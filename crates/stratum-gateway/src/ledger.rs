@@ -1441,8 +1441,10 @@ mod tests {
         let mut budgets = budget(Some(10), Some(10), Period::Day);
         budgets[0].requests = Some(5);
 
+        // A chat that overran its limit: 15 reported against 10.
         let mut chat = ledger.reserve(&ask(&budgets, 10, 0)).expect("fits");
         chat.sent();
+        chat.report_input(15);
         drop(chat);
         ledger
             .reserve(&ask(&budgets, 1, 0))
@@ -1482,7 +1484,7 @@ mod tests {
             report["budgets"][0]["requests"]["used"], 2,
             "chat and the call both count: {report}"
         );
-        assert_eq!(report["budgets"][0]["tokens"]["used"], 10, "{report}");
+        assert_eq!(report["budgets"][0]["tokens"]["used"], 15, "{report}");
     }
 
     #[test]

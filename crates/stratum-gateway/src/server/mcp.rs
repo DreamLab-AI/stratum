@@ -165,11 +165,6 @@ pub(super) struct Checked {
 }
 
 #[derive(Deserialize)]
-struct ErrorHead {
-    code: Option<i64>,
-}
-
-#[derive(Deserialize)]
 struct ToolHead {
     name: String,
 }
@@ -194,8 +189,10 @@ pub(super) fn check_answer(rpc: &Rpc, route: &Route, bytes: &[u8]) -> Result<Che
     if result == error {
         return Err(());
     }
-    let rpc_error = match fields.read::<ErrorHead>("error") {
-        Some(Ok(head)) => head.code,
+    // An error is an object with an integer code, so that no code in the log
+    // line only ever means a result.
+    let rpc_error = match fields.read::<Value>("error") {
+        Some(Ok(error)) => Some(error.get("code").and_then(Value::as_i64).ok_or(())?),
         Some(Err(())) => return Err(()),
         None => None,
     };

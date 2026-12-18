@@ -50,8 +50,11 @@ fn result_of(id: &Value, result: &Value) -> Value {
 fn mcp_answer(seen: &Seen) -> Canned {
     let id = seen.body["id"].clone();
     let method = seen.body["method"].as_str().unwrap_or_default();
+    // A `tools/call` carries its case in the arguments, any other request
+    // in `params`.
     let case = seen.body["params"]["arguments"]["case"]
         .as_str()
+        .or(seen.body["params"]["case"].as_str())
         .unwrap_or_default();
     let key = seen
         .headers
@@ -64,6 +67,38 @@ fn mcp_answer(seen: &Seen) -> Canned {
         "500" => return Canned::json(500, &json!({"error": "broke"})),
         "408" => return Canned::json(408, &json!({"error": "too slow"})),
         "hang" => return Canned::Hang,
+        "202" => {
+            return Canned::Whole {
+                status: 202,
+                content_type: "application/json",
+                body: Vec::new(),
+                delay: Duration::ZERO,
+            }
+        }
+        "error-empty" => {
+            return Canned::json(200, &json!({"jsonrpc": "2.0", "id": id, "error": {}}))
+        }
+        "error-text" => {
+            return Canned::json(200, &json!({"jsonrpc": "2.0", "id": id, "error": "bad"}))
+        }
+        "neither" => return Canned::json(200, &json!({"jsonrpc": "2.0", "id": id})),
+        "escaped-id" => {
+            return Canned::Whole {
+                status: 200,
+                content_type: "application/json",
+                body: br#"{"jsonrpc":"2.0","id":"\u0041","result":{}}"#.to_vec(),
+                delay: Duration::ZERO,
+            }
+        }
+        "list-null" | "list-string" | "list-noname" | "list-badname" => {
+            let tools = match case {
+                "list-null" => Value::Null,
+                "list-string" => json!("x"),
+                "list-noname" => json!([{"description": "d"}, {"name": "loom.browse"}]),
+                _ => json!([{"name": 3}, {"name": "loom.browse"}]),
+            };
+            return Canned::json(200, &result_of(&id, &json!({"tools": tools})));
+        }
         "slow" => {
             return Canned::Whole {
                 status: 200,
@@ -891,8 +926,9 @@ async fn g50_a_requests_budget_refuses_the_next_call_and_counts_in_flight() {
 async fn g50_a_spent_token_budget_does_not_refuse_tool_calls() {
     let dir = scratch();
     let tools = tool_server().await;
-    // 300 tokens reported against a budget of 300.
-    let chat_upstream = Fake::start(|_| Canned::json(200, &openai_answer(300, 0))).await;
+    // 400 tokens reported against a budget of 300: the limit is overrun, not
+    // just reached, so a check of calls against tokens would refuse.
+    let chat_upstream = Fake::start(|_| Canned::json(200, &openai_answer(400, 0))).await;
     let budgets = "[[member.budget]]\nname = \"words\"\nperiod = \"day\"\ntokens = 300\n";
     let gateway = start(
         dir.path(),
@@ -903,12 +939,151 @@ async fn g50_a_spent_token_budget_does_not_refuse_tool_calls() {
     let spent = post(&alice, "/v1/chat/completions", &chat("house-model")).await;
     assert_eq!(spent.status, 200, "{}", spent.text());
     eventually("the chat settles", || async {
-        get(&alice, "/stratum/usage").await.json()["budgets"][0]["tokens"]["used"] == 300
+        get(&alice, "/stratum/usage").await.json()["budgets"][0]["tokens"]["used"] == 400
     })
     .await;
     let got = post(&alice, "/v1/chat/completions", &chat("house-model")).await;
     assert_eq!(got.code(), "budget_exhausted", "the tokens are spent");
     let got = post(&alice, PATH, &tool_call(1, "loom.browse", "")).await;
     assert_eq!(got.status, 200, "a call costs no tokens: {}", got.text());
+    gateway.shutdown().await;
+}
+
+/// A `tools/call` of `loom.browse` with `case` that gets the answer.
+async fn answer_to(case: &str) -> (common::Got, Vec<Value>) {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}",
+        tools_route("loom-tools", &fake, ""),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+    let request = if case.starts_with("list-") {
+        rpc(&json!(5), "tools/list", &json!({"case": case}))
+    } else {
+        tool_call(5, "loom.browse", case)
+    };
+    let got = post(&alice, PATH, &request).await;
+    let usage = usage_today(&alice)
+        .await
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    gateway.shutdown().await;
+    (got, usage)
+}
+
+#[tokio::test]
+async fn g51_an_accepted_or_malformed_answer_is_a_502_and_charged() {
+    for case in ["202", "error-empty", "error-text", "neither"] {
+        let (got, usage) = answer_to(case).await;
+        assert_eq!(got.status, 502, "{case}: {}", got.text());
+        assert_eq!(got.code(), "upstream_error", "{case}");
+        assert_eq!(
+            usage.len(),
+            1,
+            "{case}: the call ran, so it is charged: {usage:?}"
+        );
+        assert_eq!(usage[0]["requests"], 1, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn g49_a_malformed_tools_list_is_cut_or_refused() {
+    for case in ["list-null", "list-string"] {
+        let (got, _) = answer_to(case).await;
+        assert_eq!(got.status, 502, "{case}: {}", got.text());
+    }
+    for case in ["list-noname", "list-badname"] {
+        let (got, _) = answer_to(case).await;
+        assert_eq!(got.status, 200, "{case}: {}", got.text());
+        assert_eq!(
+            got.json()["result"]["tools"],
+            json!([{"name": "loom.browse"}]),
+            "{case}: entries without a string name are dropped"
+        );
+    }
+}
+
+#[tokio::test]
+async fn g48_an_id_is_echoed_as_written_and_matched_as_a_value() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}",
+        tools_route("loom-tools", &fake, ""),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+    // The id is written with an escape; the refusal repeats it as written.
+    let text = raw_post(
+        &alice,
+        PATH,
+        r#"{"jsonrpc":"2.0","id":"\u0041","method":"resources/list"}"#,
+    )
+    .await;
+    assert!(text.contains(r#""id":"\u0041""#), "{text}");
+    // An upstream that writes the same id plainly, or with the escape, matches.
+    let text = raw_post(
+        &alice,
+        PATH,
+        r#"{"jsonrpc":"2.0","id":"\u0041","method":"tools/call","params":{"name":"loom.browse","arguments":{"case":"escaped-id"}}}"#,
+    )
+    .await;
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    let text = raw_post(
+        &alice,
+        PATH,
+        r#"{"jsonrpc":"2.0","id":"A","method":"ping"}"#,
+    )
+    .await;
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g46_an_origin_or_a_non_json_body_is_refused_before_anything_is_sent() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}",
+        tools_route("loom-tools", &fake, ""),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+    let got = call(
+        &alice,
+        "POST",
+        PATH,
+        &[("origin", "http://evil.example")],
+        Some(&tool_call(1, "loom.browse", "")),
+    )
+    .await;
+    assert_eq!(
+        (got.status, got.code().as_str()),
+        (403, "origin_not_allowed")
+    );
+    let request = format!(
+        "POST {PATH} HTTP/1.1\r\nhost: g\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\
+         connection: close\r\n\r\n{{}}"
+    );
+    let text = raw(&alice, request.as_bytes()).await;
+    assert!(text.starts_with("HTTP/1.1 415"), "{text}");
+    assert!(text.contains("unsupported_media_type"), "{text}");
+    assert_eq!(fake.count(), 0);
+    assert_eq!(usage_today(&alice).await, json!([]), "nothing charged");
+    // Parameters on the media type are allowed.
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let request = format!(
+        "POST {PATH} HTTP/1.1\r\nhost: g\r\ncontent-type: Application/JSON; charset=utf-8\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{ping}",
+        ping.len()
+    );
+    let text = raw(&alice, request.as_bytes()).await;
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     gateway.shutdown().await;
 }
