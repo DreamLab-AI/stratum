@@ -50,6 +50,18 @@
 //! 7. **Record `started`** (`Store::start_lease` re-checks lease and job in
 //!    its own transaction; a stale completion does nothing) and announce it
 //!    to the proxy view. The owner lock is released last.
+//!
+//! With the start gate (issue 129) a held container (`held: true`) is
+//! released only after step 6, and `started` is recorded **before** the
+//! release, so a controller that dies after the release has a started lease
+//! and its window is reopened, not a claimed lease that the reconcile would
+//! expire under a running payload. A release whose outcome is unknown is
+//! sent again, a bounded number of times (the runner answers a repeat
+//! without writing again); if it stays unknown the lease stays started with
+//! its window open and nothing is stopped. Only a definite refusal closes
+//! the window and stops the container, which has run nothing. A container
+//! that was released and has already exited (`released: true`) is recorded
+//! as started, not as a limits failure.
 
 use std::fmt;
 use std::time::Duration;
@@ -130,7 +142,9 @@ pub(crate) enum Ended {
     GaveUp,
     /// The create's outcome is unknown; the reconcile judges the claim.
     Unknown,
-    /// The runner refused or failed the attempt; the lease expired.
+    /// The runner refused or failed the attempt; the lease expired, or, for
+    /// a held container whose release was refused, was left to end without
+    /// a result.
     Refused,
 }
 
@@ -191,6 +205,18 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         expire(app, lease, owner, ExpiryCause::LimitsNotApplied).await;
         return Ended::Refused;
     }
+    if created.released && created.state != stratum_work_wire::runner::ContainerState::Running {
+        // The gate had released it and the payload has already ended: the
+        // attempt ran. Record it as started and let the exit poll and the
+        // result path decide; do not count a limits failure or a lost claim.
+        let started = record_started(app, lease, created.name).await;
+        drop(guard);
+        return match started {
+            Some(true) => Ended::Started,
+            Some(false) => Ended::Stale,
+            None => Ended::GaveUp,
+        };
+    }
     if created.state != stratum_work_wire::runner::ContainerState::Running {
         // A job that finishes within milliseconds is already exited here:
         // its attempt counts, and its exit code is kept with it.
@@ -228,23 +254,17 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         app.work().wake(&WakeCause::Lease { lease, owner });
         return Ended::Stale;
     }
-    if created.held && !release_held(app, runner, owner, app_pk, lease).await {
-        return Ended::Refused;
+    if created.held {
+        return held_start(app, runner, guard, (owner, app_pk), lease, created.name).await;
     }
-    let lease_hex = lease.to_hex();
-    let name = created.name;
-    let started = with_store(app, move |store, now| {
-        store.start_lease(&lease_hex, &name, now)
-    })
-    .await;
+    let started = record_started(app, lease, created.name).await;
     drop(guard);
     match started {
-        Some(Ok(_)) => {
+        Some(true) => {
             app.proxy_view().nudge();
             Ended::Started
         }
-        Some(Err(err)) => {
-            tracing::info!(lease = %lease, error = %err, "a stale start did nothing");
+        Some(false) => {
             let _ = super::runner::close_window(app, app_pk, lease).await;
             app.work().wake(&WakeCause::Lease { lease, owner });
             Ended::Stale
@@ -253,39 +273,110 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
     }
 }
 
-/// Releases a held container once the signing window is open and the limits
-/// are verified (issue 129). `true` when the runner released it.
-///
-/// A release that fails leaves the payload held and unexecuted, so the
-/// attempt is counted and the retry is safe: the window is closed, the
-/// container is stopped and the lease expires as `claim_lost` with the
-/// container started.
-async fn release_held(
+/// Records `started` for `lease`: `Some(true)` when the store did,
+/// `Some(false)` when the lease was stale (it did nothing) and `None` when
+/// the store could not be reached.
+async fn record_started(app: &App, lease: LeaseId, name: String) -> Option<bool> {
+    let lease_hex = lease.to_hex();
+    match with_store(app, move |store, now| {
+        store.start_lease(&lease_hex, &name, now)
+    })
+    .await
+    {
+        Some(Ok(_)) => Some(true),
+        Some(Err(err)) => {
+            tracing::info!(lease = %lease, error = %err, "a stale start did nothing");
+            Some(false)
+        }
+        None => None,
+    }
+}
+
+/// How many times a release is sent while its outcome stays unknown.
+const RELEASE_ATTEMPTS: u32 = 3;
+
+/// The pause between two sends of an unknown release.
+const RELEASE_PAUSE: Duration = Duration::from_millis(200);
+
+/// What became of a release.
+enum Release {
+    /// The runner answered: the payload runs.
+    Done,
+    /// The runner refused it, so nothing ran.
+    Refused(RunnerError),
+    /// No answer, or a 5xx, every time: the payload may have run.
+    Unknown,
+}
+
+/// Sends the release, again after an unknown outcome up to
+/// [`RELEASE_ATTEMPTS`] times in all. Sending it again is safe: the runner
+/// answers a container that is already released without writing.
+async fn release_held(runner: &RunnerHandle, lease: LeaseId) -> Release {
+    for attempt in 1..=RELEASE_ATTEMPTS {
+        match runner.release(lease).await {
+            Ok(_) => return Release::Done,
+            Err(err) if !outcome_unknown(&err) => return Release::Refused(err),
+            Err(err) => {
+                tracing::warn!(lease = %lease, attempt, error = %err, "the outcome of releasing the held container is unknown");
+            }
+        }
+        if attempt < RELEASE_ATTEMPTS {
+            tokio::time::sleep(RELEASE_PAUSE).await;
+        }
+    }
+    Release::Unknown
+}
+
+/// The end of a launch whose container is held (issue 129): record
+/// `started`, then release.
+async fn held_start(
     app: &App,
     runner: &RunnerHandle,
-    owner: DidNostr,
-    app_pk: DidNostr,
+    guard: OwnerGuard,
+    (owner, app_pk): (DidNostr, DidNostr),
     lease: LeaseId,
-) -> bool {
-    let Err(err) = runner.release(lease).await else {
-        return true;
-    };
-    tracing::warn!(lease = %lease, error = %err, "releasing the held container failed; the attempt fails");
-    let _ = super::runner::close_window(app, app_pk, lease).await;
-    if let Err(err) = runner.stop(lease).await {
-        tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
+    name: String,
+) -> Ended {
+    let recorded = record_started(app, lease, name).await;
+    if recorded != Some(true) {
+        // Nothing ran: the container is held. Stop it and close the window.
+        let _ = super::runner::close_window(app, app_pk, lease).await;
+        if let Err(err) = runner.stop(lease).await {
+            tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
+        }
+        drop(guard);
+        app.work().wake(&WakeCause::Lease { lease, owner });
+        return if recorded.is_none() {
+            Ended::GaveUp
+        } else {
+            Ended::Stale
+        };
     }
-    expire(
-        app,
-        lease,
-        owner,
-        ExpiryCause::ClaimLost {
-            container_started: true,
-        },
-    )
-    .await;
-    app.work().wake(&WakeCause::Lease { lease, owner });
-    false
+    match release_held(runner, lease).await {
+        Release::Done => {}
+        Release::Refused(err) => {
+            // A definite refusal: nothing ran. The lease is already
+            // started, so the exit poll ends it without a result once the
+            // container is stopped.
+            tracing::warn!(lease = %lease, error = %err, "the held container was not released; it is stopped");
+            let _ = super::runner::close_window(app, app_pk, lease).await;
+            if let Err(err) = runner.stop(lease).await {
+                tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
+            }
+            drop(guard);
+            app.work().wake(&WakeCause::Lease { lease, owner });
+            return Ended::Refused;
+        }
+        Release::Unknown => {
+            // The payload may be running: leave it, with its window open so
+            // that a result can still be signed. If it was never released
+            // it stays held to the deadline and the lease ends without one.
+            tracing::warn!(lease = %lease, "the release stayed unknown; the lease stays started with its window open");
+        }
+    }
+    drop(guard);
+    app.proxy_view().nudge();
+    Ended::Started
 }
 
 /// The exit code the runner reads for `lease`'s container, from the

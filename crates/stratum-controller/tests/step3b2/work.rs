@@ -930,41 +930,139 @@ fn g129_a_held_create_is_released_only_after_the_window_opens() {
     );
 }
 
-/// Issue 129: a release that fails closes the window, stops the container
-/// and counts the attempt; the lease never starts.
+/// The number of release calls the scripted runner has recorded.
+fn releases(work: &WorkNode) -> usize {
+    work.runner
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, RunnerCall::Release(_)))
+        .count()
+}
+
+/// Issue 129: a release whose outcome is unknown (here a 503) is sent
+/// again, and the second answer starts the lease. The payload is never
+/// stopped on the strength of an answer that did not arrive.
 #[test]
-fn g129_a_failed_release_closes_the_window_and_counts_the_attempt() {
+fn g129_a_release_with_an_unknown_outcome_is_sent_again() {
     let work = work_node();
     let signer_admin = work.volume.signer_admin.clone();
     let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xab, 0xbb, 0);
     work.runner.set_create(CreateBehaviour::Held);
+    work.runner.fail_first_releases(1);
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
+    });
+    wait_for("the release was sent again", ACT, || {
+        let _ = proxy.poll(0);
+        releases(&work) >= 2
+    });
+    assert_eq!(releases(&work), 2, "one failed, one answered");
+    assert!(
+        !work
+            .runner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RunnerCall::Stop(_))),
+        "nothing was stopped"
+    );
+    assert_eq!(windows(&signer_admin, seeded.pk), 1, "the window stays open");
+    assert_eq!(audit_count(&work.node, action::LEASE_EXPIRED), 0);
+}
+
+/// Issue 129: a release that never gets a definite answer leaves the lease
+/// started with its window open, so a result that was released can still be
+/// signed. It is not stopped, not expired as a lost claim and not retried as
+/// a new job.
+#[test]
+fn g129_a_release_that_stays_unknown_keeps_the_lease_started_and_the_window_open() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xac, 0xbc, 0);
+    work.runner.set_create(CreateBehaviour::Held);
     work.runner.fail_releases();
     let mut proxy = work.scripted_proxy(1);
     let job = job(&work.node, &seeded, 1);
-    wait_for("the attempt failed", ACT, || {
+    wait_for("the lease started", ACT, || {
         let _ = proxy.poll(0);
-        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Expired)
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
     });
-    assert_eq!(job_state(&work.node, &job).attempts(), 1, "counted");
+    wait_for("the release was tried the bounded number of times", ACT, || {
+        let _ = proxy.poll(0);
+        releases(&work) >= 3
+    });
+    assert_eq!(releases(&work), 3, "bounded");
+    assert_eq!(windows(&signer_admin, seeded.pk), 1, "the window is open");
+    assert!(
+        !work
+            .runner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RunnerCall::Stop(_))),
+        "the container was not stopped"
+    );
+    assert_eq!(audit_count(&work.node, action::LEASE_EXPIRED), 0);
+    assert_eq!(audit_count(&work.node, action::LEASE_STARTED), 1);
+}
+
+/// Issue 129: a definite refusal of the release (409) means nothing ran.
+/// The lease was recorded as started first, so a controller that dies
+/// between the release and the record cannot lose a running payload; the
+/// window is closed and the held container is stopped.
+#[test]
+fn g129_a_refused_release_closes_the_window_and_stops_the_held_container() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xad, 0xbd, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    work.runner.refuse_releases();
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the container was stopped", ACT, || {
+        let _ = proxy.poll(0);
+        work.runner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RunnerCall::Stop(_)))
+    });
+    assert_eq!(releases(&work), 1, "a definite answer is not retried");
     assert_eq!(
         audit_count(&work.node, action::LEASE_STARTED),
-        0,
-        "never started"
+        1,
+        "started was recorded before the release"
     );
     assert_eq!(windows(&signer_admin, seeded.pk), 0, "the window is closed");
-    let calls = work.runner.calls();
-    assert!(
-        calls
-            .iter()
-            .any(|call| matches!(call, RunnerCall::Release(_))),
-        "a release was tried: {calls:?}"
+    assert_eq!(
+        audit_details(&work.node, action::LEASE_EXPIRED, "cause"),
+        Vec::<String>::new(),
+        "not expired as a claim lost"
     );
+    assert!(the_lease(&work.node, &job).is_some());
+}
+
+/// Issue 129: a create answered for a container that was released and has
+/// already exited is a started lease, not `limits_not_applied`.
+#[test]
+fn g129_an_exited_released_container_is_recorded_as_started() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xae, 0xbe, 0);
+    work.runner.set_create(CreateBehaviour::ReleasedExited);
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        audit_count(&work.node, action::LEASE_STARTED) == 1
+    });
     assert!(
-        calls.iter().any(|call| matches!(call, RunnerCall::Stop(_))),
-        "the container was stopped: {calls:?}"
+        !audit_details(&work.node, action::LEASE_EXPIRED, "cause")
+            .contains(&"limits_not_applied".to_owned()),
+        "no limits failure"
     );
-    let causes = audit_details(&work.node, action::LEASE_EXPIRED, "cause");
-    assert_eq!(causes, vec!["claim_lost".to_owned()]);
+    assert_eq!(releases(&work), 0, "nothing to release");
+    assert!(the_lease(&work.node, &job).is_some());
 }
 
 /// The values of `key` in every audit record named `name`, oldest first.

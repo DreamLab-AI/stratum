@@ -109,6 +109,9 @@ pub enum CreateBehaviour {
     /// are verified and the answer has `held: true`. The runner waits for
     /// `POST /v1/containers/{lease}/release`.
     Held,
+    /// The container was released and has already exited: the answer has
+    /// `released: true`, `limits_verified: true` and state `exited`.
+    ReleasedExited,
     /// Create the container, then hold the answer for this long, so the
     /// caller's timeout makes the outcome unknown.
     Hang(Duration),
@@ -217,8 +220,12 @@ enum PtyInput {
 enum ReleaseBehaviour {
     /// It answers the container's state.
     Allow,
-    /// It fails with 503.
+    /// It fails with 503: the outcome is unknown to the caller.
     Fail,
+    /// It fails with 503 this many times, then answers as `Allow`.
+    FailFirst(u32),
+    /// It is refused with 409 `conflict`: a definite refusal.
+    Refuse,
 }
 
 /// A hook a test sets to look at the world when a release arrives.
@@ -574,6 +581,18 @@ impl ScriptedRunner {
     /// container held. The call is still recorded.
     pub fn fail_releases(&self) {
         lock(&self.state).release = ReleaseBehaviour::Fail;
+    }
+
+    /// Makes every release fail with 503 for the first `count` calls, then
+    /// answer normally. The calls are recorded.
+    pub fn fail_first_releases(&self, count: u32) {
+        lock(&self.state).release = ReleaseBehaviour::FailFirst(count);
+    }
+
+    /// Makes every release answer 409 `conflict`: a definite refusal, after
+    /// which the container is still held. The call is recorded.
+    pub fn refuse_releases(&self) {
+        lock(&self.state).release = ReleaseBehaviour::Refuse;
     }
 
     /// Calls `hook` with the lease whenever a release arrives, before the
@@ -1189,7 +1208,9 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         }));
     }
     let (verified, hang) = match s.create.clone() {
-        CreateBehaviour::Run | CreateBehaviour::Held => (true, Duration::ZERO),
+        CreateBehaviour::Run | CreateBehaviour::Held | CreateBehaviour::ReleasedExited => {
+            (true, Duration::ZERO)
+        }
         CreateBehaviour::LimitsNotVerified => (false, Duration::ZERO),
         CreateBehaviour::Hang(hang) => (true, hang),
         CreateBehaviour::Refuse { status, code } => {
@@ -1203,13 +1224,17 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         owner: request.owner,
         generation: request.generation,
         installation: request.installation,
-        state: if verified {
+        state: if verified && s.create != CreateBehaviour::ReleasedExited {
             ContainerState::Running
         } else {
             ContainerState::Exited
         },
         started_at: Some(now_unix()),
-        exit_code: (!verified).then_some(137),
+        exit_code: if s.create == CreateBehaviour::ReleasedExited {
+            Some(0)
+        } else {
+            (!verified).then_some(137)
+        },
         slot: request.workspace.as_ref().map(|mount| mount.slot.clone()),
     };
     let answer = Created {
@@ -1218,7 +1243,7 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         state: entry.state,
         limits_verified: verified,
         held: s.create == CreateBehaviour::Held,
-        released: false,
+        released: s.create == CreateBehaviour::ReleasedExited,
     };
     s.containers.insert(
         request.lease,
@@ -1299,14 +1324,34 @@ fn release(lease: &str, state: &Mutex<RunnerState>) -> Answer {
     if let Some(ReleaseHook(hook)) = hook {
         hook(lease);
     }
-    let s = lock(state);
-    if s.release == ReleaseBehaviour::Fail {
-        return refuse(
-            503,
-            codes::DAEMON_UNAVAILABLE,
-            "scripted: the release did not take effect",
-            None,
-        );
+    let mut s = lock(state);
+    match s.release {
+        ReleaseBehaviour::Fail => {
+            return refuse(
+                503,
+                codes::DAEMON_UNAVAILABLE,
+                "scripted: the release did not take effect",
+                None,
+            );
+        }
+        ReleaseBehaviour::FailFirst(left) if left > 0 => {
+            s.release = ReleaseBehaviour::FailFirst(left - 1);
+            return refuse(
+                503,
+                codes::DAEMON_UNAVAILABLE,
+                "scripted: the release did not take effect",
+                None,
+            );
+        }
+        ReleaseBehaviour::Refuse => {
+            return refuse(
+                409,
+                codes::CONFLICT,
+                "scripted: the release was refused",
+                None,
+            );
+        }
+        ReleaseBehaviour::Allow | ReleaseBehaviour::FailFirst(_) => {}
     }
     match s.containers.get(&lease) {
         Some(model) => ok(&Released {
