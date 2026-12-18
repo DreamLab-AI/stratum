@@ -545,7 +545,7 @@ fn pm8_every_fixed_mount_target_is_reserved() {
     }
 }
 
-/// PM9: at most 16 entries per member; no duplicate or nested destination
+/// PM9: default 16 entries per member; no duplicate or nested destination
 /// and no repeated source within one member.
 #[test]
 fn pm9_per_member_limits_duplicates_and_nesting() {
@@ -560,7 +560,23 @@ fn pm9_per_member_limits_duplicates_and_nesting() {
     both.extend((0..16).map(|i| entry(&member(3), &format!("/srv/projects/p{i}"), "")));
     parse(&file(&both)).expect("16 each for two members");
     let err = parse(&file(&many(17, 2))).expect_err("17");
-    assert_eq!((err.problem(), err.entry()), (&Problem::TooMany, Some(17)));
+    assert_eq!(
+        (err.problem(), err.entry()),
+        (&Problem::TooMany(16), Some(17))
+    );
+
+    let configured = |limit, n| format!("max_per_member = {limit}\n{}", file(&many(n, 2)));
+    parse(&configured(32, 32)).expect("32 with opt-in");
+    let err = parse(&configured(32, 33)).expect_err("33");
+    assert_eq!(
+        (err.problem(), err.entry()),
+        (&Problem::TooMany(32), Some(33))
+    );
+    for invalid in [0, 33] {
+        let err = parse(&configured(invalid, 0)).expect_err("invalid limit");
+        assert_eq!(err.problem(), &Problem::InvalidLimit);
+    }
+    parse(&configured(1, 2)).expect_err("lower operator limit");
 
     let cases = [
         (

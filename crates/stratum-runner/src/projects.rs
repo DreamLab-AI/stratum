@@ -50,7 +50,10 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// The most entries one member may have. Every entry is a mount in that
 /// member's workspace; the bound keeps a typing slip from adding hundreds.
-pub const MAX_PER_MEMBER: usize = 16;
+pub const MAX_PER_MEMBER: usize = 32;
+
+/// Limit applied to version 1 files without an operator override.
+pub const DEFAULT_PER_MEMBER: usize = 16;
 
 /// The one file version this runner reads.
 pub const FILE_VERSION: u32 = 1;
@@ -367,9 +370,12 @@ pub enum Problem {
     /// `mode` is neither `ro` nor `rw`.
     #[error("mode {0:?} is neither \"ro\" nor \"rw\"")]
     Mode(String),
-    /// The member has more than [`MAX_PER_MEMBER`] entries.
-    #[error("the member has more than 16 entries")]
-    TooMany,
+    /// The configured per-member bound is outside the supported range.
+    #[error("max_per_member must be between 1 and {MAX_PER_MEMBER}")]
+    InvalidLimit,
+    /// A member exceeds the operator's configured limit.
+    #[error("the member has more than {0} entries")]
+    TooMany(usize),
     /// The source is not an absolute, normalised path.
     #[error("source {0}")]
     SourceForm(&'static str),
@@ -508,6 +514,7 @@ impl std::error::Error for ProjectMountsError {}
 #[serde(deny_unknown_fields)]
 struct RawFile {
     version: i64,
+    max_per_member: Option<usize>,
     #[serde(default, rename = "mount")]
     mounts: Vec<RawEntry>,
 }
@@ -602,6 +609,10 @@ impl ProjectMounts {
         if raw.version != i64::from(FILE_VERSION) {
             return Err(whole(Problem::Version(raw.version)));
         }
+        let limit = raw.max_per_member.unwrap_or(DEFAULT_PER_MEMBER);
+        if !(1..=MAX_PER_MEMBER).contains(&limit) {
+            return Err(whole(Problem::InvalidLimit));
+        }
         let mut entries: Vec<ProjectMount> = Vec::with_capacity(raw.mounts.len());
         let mut counts: BTreeMap<DidNostr, usize> = BTreeMap::new();
         for (index, entry) in raw.mounts.iter().enumerate() {
@@ -619,8 +630,8 @@ impl ProjectMounts {
             let checked = check_entry(entry, protected).map_err(at)?;
             let count = counts.entry(checked.member).or_default();
             *count += 1;
-            if *count > MAX_PER_MEMBER {
-                return Err(at(Problem::TooMany));
+            if *count > limit {
+                return Err(at(Problem::TooMany(limit)));
             }
             check_against(&checked, &entries).map_err(at)?;
             entries.push(checked);

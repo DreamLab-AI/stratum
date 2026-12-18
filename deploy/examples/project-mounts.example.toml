@@ -19,7 +19,7 @@
 #   destination  optional; defaults to source (git linked worktrees record
 #                host paths, so keep them equal where git is used)
 #   mode         optional; "ro" (the default) or "rw"
-# At most 16 entries per member. No source may lie inside another's, and
+# Default 16 entries per member. No source may lie inside another's, and
 # two members may share a source only if both entries are "ro".
 #
 # An "rw" entry lets code in the workspace plant git hooks, git config and
@@ -27,6 +27,7 @@
 # read docs/guides/project-mounts.md, "What rw gives the workspace", first.
 
 version = 1
+# max_per_member = 32  # optional integer from 1 to 32
 
 # A repository and one of its linked worktrees. The worktree's .git file
 # points into the repository's .git/worktrees/, so both are mounted, at

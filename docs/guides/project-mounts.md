@@ -17,6 +17,7 @@ Start from [`deploy/examples/project-mounts.example.toml`](../../deploy/examples
 
 ```toml
 version = 1
+# max_per_member = 32  # optional, defaults to 16
 
 [[mount]]
 member = "did:nostr:<64 lower-case hex>"   # the member whose workspace gets it
@@ -24,6 +25,8 @@ source = "/srv/projects/example"            # an existing host directory
 # destination = "/srv/projects/example"     # default: the source
 # mode = "ro"                               # default; or "rw"
 ```
+
+Set `max_per_member` above the first `[[mount]]` to choose a limit from 1 to 32 for this runner. Each member has an independent count. Read-only entries and writable entries both count. The 64 KiB file limit still applies. Older runners reject the new key, so upgrade the runner and host checker together before using it.
 
 The runner reads the file once at start. Any fault stops it, with a message naming the file, the entry number, the member and the source. It never runs with part of the file. These are refused:
 
@@ -43,7 +46,7 @@ The runner reads the file once at start. Any fault stops it, with a message nami
   - a path that is, lies under or contains the tenant daemon's data root, as the daemon reports it. The host check also refuses `/var/lib/docker`, `/var/lib/containerd` and any `data-root` in `/etc/docker/daemon.json`. A source there would expose every container's layers and volumes, other members' among them, and an `rw` one would let a member alter images the runner starts
 - **`destination`:** the same path form, and any path that is, lies under or contains `/workspace`, `/tmp`, `/home/stratum`, `/cache`, `/run`, `/etc`, `/proc`, `/sys`, `/dev`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/var`, `/opt`, `/boot` or `/root`. `/home/alice/proj` is accepted; `/home` is refused because it contains `/home/stratum`.
 - **Across entries:**
-  - more than 16 entries for one member
+  - more entries for one member than the file permits (16 by default)
   - two entries of one member with the same or nested destinations, or with the same source
   - a source that lies inside another entry's source, for any member. Otherwise, through a read-write outer mount, a member could swap a component of the inner path for a link and redirect the inner bind the next time it is made.
   - two members naming the same source when either entry is `rw`. A writable checkout shared by two members lets either plant a git hook or build script that runs in the other's workspace, with the other's slot, credentials and sockets. Two members may share a source read-only.
