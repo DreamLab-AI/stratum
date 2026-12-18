@@ -13,7 +13,7 @@ sources:
   - crates/stratum-work-wire/src/http.rs
   - crates/stratum-work-wire/src/ids.rs
   - docs/crates/stratum-work-wire.md
-verified_commit: 7de5657a961910c728af5b19ac62613d2af7ecc1
+verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
 ---
 ## For developers
 
@@ -38,8 +38,8 @@ flowchart LR
     CT["controller"]
     subgraph RS["runner.sock, controller calls the runner"]
         R1["containers: create, release, stop, list, remove<br/>crates/stratum-work-wire/src/runner.rs:1214"]
-        R2["slots and workspaces: reserve, wipe, ensure<br/>crates/stratum-work-wire/src/runner.rs:1327"]
-        R3["egress prepare, daemon info and image facts<br/>crates/stratum-work-wire/src/runner.rs:1292<br/>crates/stratum-work-wire/src/runner.rs:1184"]
+        R2["slots and workspaces: reserve, wipe, ensure<br/>crates/stratum-work-wire/src/runner.rs:1330"]
+        R3["egress prepare, daemon info and image facts<br/>crates/stratum-work-wire/src/runner.rs:1295<br/>crates/stratum-work-wire/src/runner.rs:1184"]
     end
     subgraph PS["proxy.sock, the pod proxy calls the controller"]
         P1["lease view poll<br/>crates/stratum-work-wire/src/proxy.rs:25"]
@@ -102,24 +102,24 @@ classDiagram
 flowchart TB
     CL["RunnerClient, one call per connection"]
     CL --> C["POST /v1/containers<br/>body CreateRequest<br/>crates/stratum-work-wire/src/runner.rs:1214"]
-    CL --> RL["POST /v1/containers/lease/release<br/>no body, empty<br/>crates/stratum-work-wire/src/runner.rs:1227"]
-    CL --> ST["POST /v1/containers/lease/stop<br/>no body<br/>crates/stratum-work-wire/src/runner.rs:1237"]
-    CL --> OS["POST /v1/owners/pk/stop<br/>no body<br/>crates/stratum-work-wire/src/runner.rs:1247"]
-    CL --> LS["GET /v1/containers, optional owner<br/>crates/stratum-work-wire/src/runner.rs:1258"]
-    CL --> RM["DELETE /v1/containers/lease<br/>crates/stratum-work-wire/src/runner.rs:1271"]
-    CL --> EG["POST /v1/egress/lease<br/>crates/stratum-work-wire/src/runner.rs:1292"]
+    CL --> RL["POST /v1/containers/lease/release<br/>no body, empty<br/>crates/stratum-work-wire/src/runner.rs:1230"]
+    CL --> ST["POST /v1/containers/lease/stop<br/>no body<br/>crates/stratum-work-wire/src/runner.rs:1240"]
+    CL --> OS["POST /v1/owners/pk/stop<br/>no body<br/>crates/stratum-work-wire/src/runner.rs:1250"]
+    CL --> LS["GET /v1/containers, optional owner<br/>crates/stratum-work-wire/src/runner.rs:1261"]
+    CL --> RM["DELETE /v1/containers/lease<br/>crates/stratum-work-wire/src/runner.rs:1274"]
+    CL --> EG["POST /v1/egress/lease<br/>crates/stratum-work-wire/src/runner.rs:1295"]
     C --> CA["Created: name, id, state, limits_verified<br/>held default false, omitted when false<br/>released default false, omitted when false<br/>crates/stratum-work-wire/src/runner.rs:827"]
     RL --> RA["Released: state only<br/>crates/stratum-work-wire/src/runner.rs:855"]
     LS --> LA["ContainerList of ContainerEntry<br/>held default false, omitted when false<br/>crates/stratum-work-wire/src/runner.rs:887"]
 ```
 
-**What it shows.** The lease routes of `runner.sock`. A create carries the lease secret inside `JobEnv`, a `not_after` bound and an `egress` flag that is omitted when false (`crates/stratum-work-wire/src/runner.rs:758`, `crates/stratum-work-wire/src/runner.rs:782`). The answer says `limits_verified`, and two start-gate facts. `held` means the runner has verified the limits and has not released the container, so the controller releases it once the signing window is open. `released` means the gate had already released it, so the payload may have run, and the controller records the lease as started and does not count a limits failure (`crates/stratum-work-wire/src/runner.rs:843`, `crates/stratum-work-wire/src/runner.rs:849`). The release route sends no body: the client calls `post` with `None` and the answer is `Released { state }` (`crates/stratum-work-wire/src/runner.rs:1227`, `crates/stratum-work-wire/src/runner.rs:855`). A `ContainerEntry` in the list carries `held` so the controller's reconcile can send the release again for a started lease whose container is still held (`crates/stratum-work-wire/src/runner.rs:911`).
+**What it shows.** The lease routes of `runner.sock`. A create carries the lease secret inside `JobEnv`, a `not_after` bound and an `egress` flag that is omitted when false (`crates/stratum-work-wire/src/runner.rs:758`, `crates/stratum-work-wire/src/runner.rs:782`). The answer says `limits_verified`, and two start-gate facts. `held` means the runner has verified the limits and has not released the container, so the controller releases it once the signing window is open. `released` means the gate had already released it, so the payload may have run, and the controller records the lease as started and does not count a limits failure (`crates/stratum-work-wire/src/runner.rs:843`, `crates/stratum-work-wire/src/runner.rs:849`). The release route sends no body: the client calls `post` with `None` and the answer is `Released { state }` (`crates/stratum-work-wire/src/runner.rs:1230`, `crates/stratum-work-wire/src/runner.rs:855`). A `ContainerEntry` in the list carries `held` so the controller's reconcile can send the release again for a started lease whose container is still held (`crates/stratum-work-wire/src/runner.rs:911`).
 
-**Why it is this way.** A held container exists with its original command not yet run, under profiles `job/3` and `job/4`; `job/2` was already the egress profile, so the gated numbers start at three (`crates/stratum-work-wire/src/runner.rs:75`, `crates/stratum-work-wire/src/runner.rs:78`). The client's contract says the release is idempotent and that the runner reads the limits again first (`crates/stratum-work-wire/src/runner.rs:1220`); the runner, not this crate, enforces it. `not_gated` is the code for a release asked of a container the gate does not hold (`crates/stratum-work-wire/src/runner.rs:158`). The default-false, skip-if-false form keeps a create or an answer from a runner without the gate identical to the old shape (`crates/stratum-work-wire/src/runner.rs:782`, `crates/stratum-work-wire/src/runner.rs:843`).
+**Why it is this way.** A held container exists with its original command not yet run, under profiles `job/3` and `job/4`; `job/2` was already the egress profile, so the gated numbers start at three (`crates/stratum-work-wire/src/runner.rs:75`, `crates/stratum-work-wire/src/runner.rs:78`). The client's contract says the release is idempotent and that the runner reads the limits again first (`crates/stratum-work-wire/src/runner.rs:1220`); the runner, not this crate, enforces it. The client's rustdoc lists the runner's four causes of a `conflict` on release: the container has not been started, it is not running and was never released, the limits no longer match (the runner has then killed the container), and the release marker could not be written (`crates/stratum-work-wire/src/runner.rs:1224`, `crates/stratum-work-wire/src/runner.rs:1225`). `not_gated` is the code for a release asked of a container the gate does not hold (`crates/stratum-work-wire/src/runner.rs:158`). The default-false, skip-if-false form keeps a create or an answer from a runner without the gate identical to the old shape (`crates/stratum-work-wire/src/runner.rs:782`, `crates/stratum-work-wire/src/runner.rs:843`).
 
 **Invariant:** `held` and `released` default to false when absent and are not written when false, on `Created`, and `held` alone on `ContainerEntry`, so an older peer's body parses and a newer reader treats its silence as "not held" (`crates/stratum-work-wire/src/runner.rs:843`, `crates/stratum-work-wire/src/runner.rs:849`, `crates/stratum-work-wire/src/runner.rs:911`).
 
-**Drift:** the governing document's account of the `runner` module, including its start-gate section, does not list the slot routes (`reserve`, `wipe`) or the workspace ensure route as part of `RunnerClient`, and it mentions the ensure route only as scripted-runner test behaviour; nor does it name the `job/2` egress profile, though it names `job/1`, `job/3` and `job/4` (`docs/crates/stratum-work-wire.md:17`, `docs/crates/stratum-work-wire.md:19`, `docs/crates/stratum-work-wire.md:46`, `crates/stratum-work-wire/src/runner.rs:1327`, `crates/stratum-work-wire/src/runner.rs:1364`, `crates/stratum-work-wire/src/runner.rs:1382`, `crates/stratum-work-wire/src/runner.rs:69`).
+**Drift:** the governing document's account of the `runner` module, including its start-gate section, does not list the slot routes (`reserve`, `wipe`) or the workspace ensure route as part of `RunnerClient`, and it mentions the ensure route only as scripted-runner test behaviour; nor does it name the `job/2` egress profile, though it names `job/1`, `job/3` and `job/4` (`docs/crates/stratum-work-wire.md:17`, `docs/crates/stratum-work-wire.md:19`, `docs/crates/stratum-work-wire.md:46`, `crates/stratum-work-wire/src/runner.rs:1330`, `crates/stratum-work-wire/src/runner.rs:1367`, `crates/stratum-work-wire/src/runner.rs:1385`, `crates/stratum-work-wire/src/runner.rs:69`).
 
 ## WK-05.4 The proxy view
 

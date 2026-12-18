@@ -19,7 +19,7 @@ sources:
   - deploy/host/tests/stratum-host-test.sh
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
 ---
 ## For developers
 
