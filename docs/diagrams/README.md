@@ -39,7 +39,7 @@ The corpus describes what the repository does at the stamped commit. It does not
 ## Diagram index
 
 <!-- BEGIN GENERATED DIAGRAM INDEX -->
-_48 topic files, 277 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
+_48 topic files, 279 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
 
 ### estate
 
@@ -99,7 +99,7 @@ _48 topic files, 277 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | WS-04 | [The skill store](workspace/04-the-skill-store.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [extensions.md](../../docs/design/extensions.md), [extension-examples.md](../../docs/guides/extension-examples.md), [capabilities.md](../../docs/capabilities.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md) | D15, D20 |
 | WS-05 | [The MCP hub](workspace/05-the-mcp-hub.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md) | D15 |
 | WS-06 | [Memory](workspace/06-memory.md) | 6 | flowchart, sequenceDiagram | [agent-runtime.md](../../docs/design/agent-runtime.md), [memory-grants.md](../../docs/guides/memory-grants.md), [team-memory.md](../../docs/guides/team-memory.md), [ADR.md](../../docs/design/ADR.md) | D16 |
-| WS-07 | [The model gateway](workspace/07-the-model-gateway.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [ADR.md](../../docs/design/ADR.md) | D13 |
+| WS-07 | [The model gateway](workspace/07-the-model-gateway.md) | 7 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [ADR.md](../../docs/design/ADR.md), [gateway-tools.md](../../docs/design/gateway-tools.md) | D13, D27 |
 | WS-08 | [The floor and the decline recorder](workspace/08-the-floor-and-the-decline-recorder.md) | 5 | sequenceDiagram, flowchart, stateDiagram-v2 | [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D13 |
 | WS-09 | [Host project directories](workspace/09-host-project-directories.md) | 6 | flowchart, sequenceDiagram | [project-mounts.md](../../docs/guides/project-mounts.md), [multi-repo-workspaces.md](../../docs/guides/multi-repo-workspaces.md), [project-mounts.md](../../docs/expectations/project-mounts.md), [ADR.md](../../docs/design/ADR.md) | D17 |
 

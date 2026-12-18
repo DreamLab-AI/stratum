@@ -41,10 +41,11 @@ Record paths below are relative to the repository root; links in this file are r
 | 2026-12-17 (`ef214834`) | D24 | Proposed and parked the same day: work claims and evidence-gated notes in the optional team memory mode. It reopens when two members' agents on one node are first asked to share a task. | Replaces none. Extends D16 for team memory only. | `docs/design/ADR.md:153` | None: unimplemented and inactive. |
 | 2026-12-17 (`bbb768ef`) | D25 | Draft, not agreed and not built: one host command, `member-apply`, brings named members' host services in line with one host file. | Replaces none. Extends D08 and D15; constrained by D12, D16 and D17. | `docs/design/host-reconciler.md:5` | None: a draft with no code. |
 | 2026-12-18 (`75298596`) | D26 | Draft, not agreed and not built: `member-retire` removes a purged member's host services, so a returning key starts empty. | Replaces none. Extends D08 and D25; constrained by D10, D12, D16 and D17. | `docs/design/member-retirement.md:5` | None: a draft with no code. |
+| 18 December 2026 (committed 2026-12-18, `c7eb65f4`) | D27 | Agreed by the operator and built, not run on a host: the model gateway carries a node's MCP tool routes (`api = "mcp"`), reached at `POST /mcp/<route>`, with an allowlist of tools per route and a `requests` budget. | Replaces none. Extends D09 and D15; constrained by D11 and D12. | `docs/design/gateway-tools.md:5` | WS-07 |
 
 D18 and D19 are proposals, parked on the day they were proposed. Their text gives 15 December 2026; the record was committed on 17 December 2026. Nothing in the code implements either, so no corpus topic lists them.
 
-D24 is a parked proposal and D25 and D26 are drafts awaiting the operator's answer. None has code, so no corpus topic lists them.
+D24 is a parked proposal and D25 and D26 are drafts awaiting the operator's answer. None has code, so no corpus topic lists them. D27 is agreed and built, so WS-07 lists it.
 
 ## Changes to a decision after it was first written
 
@@ -71,6 +72,7 @@ The record says when a decision was built and where it was run, which is separat
 | Not built | D18, D19 | "Unimplemented and inactive" in the record's own words. | `docs/design/ADR.md:131`, `docs/design/ADR.md:142` |
 | Not built | D24 | "Unimplemented and inactive" in the record's own words. | `docs/design/ADR.md:153` |
 | Not built | D25, D26 | "Not agreed, not built" in each draft's own words. | `docs/design/host-reconciler.md:7`, `docs/design/member-retirement.md:7` |
+| After release `0.1.0-alpha.29`, unreleased | D27 | Built and merged; "Not run on a host" in the record's own words, and tested against a stand-in tool server only. | `docs/design/gateway-tools.md:7`, `docs/design/gateway-tools.md:47` |
 | 14 December 2026 | | Four nodes upgraded in place from `0.1.0-alpha.25` to `0.1.0-alpha.26`, none rolled back. | `docs/status.md:33` |
 | 15 December 2026 | | Four nodes upgraded from `0.1.0-alpha.26` to `0.1.0-alpha.27`, none rolled back. | `docs/status.md:23` |
 | 15 and 16 December 2026 | D06 | `0.1.0-alpha.28`: three live nodes each recorded one schema 10 to 11 migration. Marked "Partly". | `docs/status.md:19` |

@@ -19,7 +19,7 @@ sources:
   - crates/stratum-egress/src/lib.rs
   - crates/stratum-hub/src/lib.rs
   - crates/stratum-gateway/src/lib.rs
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+verified_commit: df032979d36d755a12d14405cd11313818159dd5
 ---
 ## For developers
 
@@ -144,8 +144,8 @@ flowchart TB
     end
     ID["identity is the socket the request came in on<br/>crates/stratum-gateway/src/lib.rs:13"]
     ROUTE["model must be on a granted route, else 404<br/>crates/stratum-gateway/src/lib.rs:15"]
-    CONS["remote route needs a consent record<br/>crates/stratum-gateway/src/lib.rs:19"]
-    BUD["budget reserved before the upstream call<br/>crates/stratum-gateway/src/lib.rs:21"]
+    CONS["remote route needs a consent record<br/>crates/stratum-gateway/src/lib.rs:20"]
+    BUD["budget reserved before the upstream call<br/>crates/stratum-gateway/src/lib.rs:22"]
     ALLOW["hub forwards an allowlist of request methods only<br/>crates/stratum-hub/src/lib.rs:18"]
     WS --> HUB
     WS --> GWY
@@ -154,7 +154,7 @@ flowchart TB
     HUB --> ALLOW
 ```
 
-**What it shows.** A workspace has no network. Its three ways out are sockets in a directory mounted into it: MCP servers through the hub, models through the gateway, and an allowlisted proxy through the egress daemon. The gateway reads identity from the socket, never from the request, and checks route, consent and budget in that order before it connects upstream.
+**What it shows.** A workspace has no network. Its three ways out are sockets in a directory mounted into it: MCP servers through the hub, models and, since D27, the tools of a tool server through the gateway (`crates/stratum-gateway/src/lib.rs:35`), and an allowlisted proxy through the egress daemon. The gateway reads identity from the socket, never from the request, and checks route, consent and budget in that order before it connects upstream.
 
 **Why it is this way.** Holding upstream credentials in host files lets the workspace run with none (`crates/stratum-hub/src/lib.rs:1-2`). The hub answers `initialize` itself and forwards no client notifications, because resident servers are shared by every client (`crates/stratum-hub/src/lib.rs:15-18`).
 
