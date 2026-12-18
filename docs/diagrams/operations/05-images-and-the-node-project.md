@@ -161,7 +161,7 @@ flowchart TB
     OVERRIDES --> RUN
 ```
 
-**What it shows.** The tenant project is one service, the runner, plus three optional overrides that add mounts and variables for workspace slots, approved egress and the default workstation additions. Container UID 0 is the tenant daemon's user on the host, the only identity the daemon's socket admits.
+**What it shows.** The tenant project is one service, the runner, plus three of its optional overrides, the ones that add mounts and variables for workspace slots, approved egress and the default workstation additions. Three more overrides exist and are drawn in their own topics: the floor (WS-08), host project directories (WS-09) and the start gate (WK-03). Container UID 0 is the tenant daemon's user on the host, the only identity the daemon's socket admits.
 
 **Why it is this way.** The runner is the only process that talks to the tenant daemon, builds every job container from a fixed profile, and acts only on containers labelled with its node DID (header at `deploy/tenant-compose.yml:7`). It has no network: the controller reaches it over a socket in the runner bridge.
 
