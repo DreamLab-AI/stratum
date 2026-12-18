@@ -129,7 +129,7 @@ fn g29_g30_each_bad_setting_is_refused_by_name() {
         (ALICE, "ABCDEF", "64 lower-case hex"),
         ("routes = [\"house\", \"provider\"]", "routes = [\"house\", \"nowhere\"]", "\"nowhere\", which is not a route"),
         ("routes = [\"house\", \"provider\"]", "routes = [\"house\", \"house\"]", "route house is listed twice"),
-        ("tokens = 10", "", "sets neither tokens nor cost_micros"),
+        ("tokens = 10", "", "sets none of tokens, cost_micros and requests"),
         ("tokens = 10", "tokens = 0", "has a limit of zero"),
         ("tokens = 10", "cost_micros = 0", "has a limit of zero"),
         ("tokens = 10", "tokens = 10\nroutes = []", "covers no route"),
@@ -659,4 +659,17 @@ fn g44_existing_files_parse_unchanged() {
             route.name()
         );
     }
+}
+
+#[test]
+fn g45_a_requests_budget_is_valid_alone_and_zero_is_refused() {
+    let dir = scratch();
+    let d = dir.path();
+    let text = base(d).replacen("tokens = 10", "requests = 3", 1);
+    let config = Config::parse(&text).expect("a requests limit alone is a budget");
+    assert_eq!(config.members().len(), 1);
+    let message = refusal(d, "tokens = 10", "requests = 0");
+    assert!(message.contains("has a limit of zero"), "{message}");
+    let message = refusal(d, "tokens = 10", "tokens = 10\nrequests = 0");
+    assert!(message.contains("has a limit of zero"), "{message}");
 }

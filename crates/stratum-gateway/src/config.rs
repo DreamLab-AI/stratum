@@ -428,6 +428,9 @@ pub(crate) struct Budget {
     pub(crate) period: Period,
     pub(crate) tokens: Option<u64>,
     pub(crate) cost_micros: Option<u64>,
+    /// The most settled requests, chat and tool calls alike, on the routes
+    /// it covers in its period.
+    pub(crate) requests: Option<u64>,
     /// The routes it covers, by name; `None` covers every route, including
     /// one since removed from the configuration.
     pub(crate) routes: Option<BTreeSet<String>>,
@@ -548,6 +551,7 @@ struct RawBudget {
     period: Period,
     tokens: Option<u64>,
     cost_micros: Option<u64>,
+    requests: Option<u64>,
     routes: Option<Vec<String>>,
 }
 
@@ -1255,13 +1259,13 @@ fn validate_member(
                 budget.name
             )));
         }
-        if budget.tokens.is_none() && budget.cost_micros.is_none() {
+        if budget.tokens.is_none() && budget.cost_micros.is_none() && budget.requests.is_none() {
             return Err(invalid(format!(
-                "member {short}…: budget {} sets neither tokens nor cost_micros",
+                "member {short}…: budget {} sets none of tokens, cost_micros and requests",
                 budget.name
             )));
         }
-        if budget.tokens == Some(0) || budget.cost_micros == Some(0) {
+        if [budget.tokens, budget.cost_micros, budget.requests].contains(&Some(0)) {
             return Err(invalid(format!(
                 "member {short}…: budget {} has a limit of zero; remove the grant to stop a \
                  member using a route",
@@ -1295,6 +1299,7 @@ fn validate_member(
             period: budget.period,
             tokens: budget.tokens,
             cost_micros: budget.cost_micros,
+            requests: budget.requests,
             routes: scope,
         });
     }

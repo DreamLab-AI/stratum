@@ -238,6 +238,8 @@ struct Held {
     route: String,
     tokens: u64,
     cost_micros: u64,
+    /// Always 1: a request in flight counts against a `requests` limit.
+    requests: u64,
 }
 
 #[derive(Debug, Default)]
@@ -276,15 +278,16 @@ impl State {
     }
 
     /// The reservations of `member`'s requests in flight on the routes
-    /// `budget` covers: tokens, then cost.
-    fn reserved(&self, member: &str, budget: &Budget) -> (u64, u64) {
+    /// `budget` covers: tokens, then cost, then requests.
+    fn reserved(&self, member: &str, budget: &Budget) -> (u64, u64, u64) {
         self.held
             .values()
             .filter(|held| held.member == member && budget.covers(&held.route))
-            .fold((0_u64, 0_u64), |(tokens, cost), held| {
+            .fold((0_u64, 0_u64, 0_u64), |(tokens, cost, requests), held| {
                 (
                     tokens.saturating_add(held.tokens),
                     cost.saturating_add(held.cost_micros),
+                    requests.saturating_add(held.requests),
                 )
             })
     }
@@ -295,7 +298,7 @@ impl State {
 pub(crate) struct Refusal {
     pub(crate) budget: String,
     pub(crate) period: Period,
-    /// `tokens` or `cost_micros`.
+    /// `tokens`, `cost_micros` or `requests`.
     pub(crate) limit_kind: &'static str,
     pub(crate) limit: u64,
     pub(crate) used: u64,
@@ -307,9 +310,21 @@ pub(crate) struct Refusal {
     pub(crate) retry_after: u64,
 }
 
+/// What a request is counted as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Charge {
+    /// Metered in tokens and cost, and as one request: a chat request.
+    Tokens,
+    /// One request and nothing else: a tool call. It is checked against a
+    /// `requests` limit only, so a spent token or cost budget does not
+    /// refuse it, and it is charged one request whatever was reported.
+    Call,
+}
+
 /// What a request asks to reserve.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ask<'a> {
+    pub(crate) charge: Charge,
     pub(crate) member: &'a str,
     pub(crate) budgets: &'a [Budget],
     pub(crate) route: &'a str,
@@ -468,23 +483,33 @@ impl Ledger {
     pub(crate) fn reserve(self: &Arc<Self>, ask: &Ask<'_>) -> Result<Hold, Refusal> {
         let now = self.clock.unix();
         let today = now.div_euclid(DAY_SECS);
-        let tokens = ask.input_tokens.saturating_add(ask.output_tokens);
-        let cost_micros = ask.prices.cost(ask.input_tokens, ask.output_tokens);
+        let (tokens, cost_micros) = match ask.charge {
+            Charge::Tokens => (
+                ask.input_tokens.saturating_add(ask.output_tokens),
+                ask.prices.cost(ask.input_tokens, ask.output_tokens),
+            ),
+            Charge::Call => (0, 0),
+        };
         let mut state = self.state.lock().expect("ledger lock poisoned");
         for budget in ask.budgets.iter().filter(|b| b.covers(ask.route)) {
             let (from, until) = period_days(budget.period, today);
             let used = state.used(ask.member, budget, from, until);
-            let (held_tokens, held_cost) = state.reserved(ask.member, budget);
-            let checks = [
-                ("tokens", budget.tokens, used.tokens(), held_tokens, tokens),
-                (
-                    "cost_micros",
-                    budget.cost_micros,
-                    used.cost_micros,
-                    held_cost,
-                    cost_micros,
-                ),
-            ];
+            let (held_tokens, held_cost, held_requests) = state.reserved(ask.member, budget);
+            let requests = ("requests", budget.requests, used.requests, held_requests, 1);
+            let checks = match ask.charge {
+                Charge::Tokens => vec![
+                    ("tokens", budget.tokens, used.tokens(), held_tokens, tokens),
+                    (
+                        "cost_micros",
+                        budget.cost_micros,
+                        used.cost_micros,
+                        held_cost,
+                        cost_micros,
+                    ),
+                    requests,
+                ],
+                Charge::Call => vec![requests],
+            };
             for (limit_kind, limit, used, reserved, requested) in checks {
                 let Some(limit) = limit else { continue };
                 if used.saturating_add(reserved).saturating_add(requested) > limit {
@@ -514,11 +539,13 @@ impl Ledger {
                 route: ask.route.to_owned(),
                 tokens,
                 cost_micros,
+                requests: 1,
             },
         );
         Ok(Hold {
             ledger: Arc::clone(self),
             id,
+            charge: ask.charge,
             key: Key {
                 member: ask.member.to_owned(),
                 day: today,
@@ -599,7 +626,7 @@ impl Ledger {
             .map(|budget| {
                 let (from, until) = period_days(budget.period, today);
                 let used = state.used(member, budget, from, until);
-                let (held_tokens, held_cost) = state.reserved(member, budget);
+                let (held_tokens, held_cost, held_requests) = state.reserved(member, budget);
                 let mut entry = json!({
                     "name": budget.name,
                     "period": budget.period.as_str(),
@@ -613,6 +640,10 @@ impl Ledger {
                 if let Some(limit) = budget.cost_micros {
                     entry["cost_micros"] =
                         json!({"limit": limit, "used": used.cost_micros, "reserved": held_cost});
+                }
+                if let Some(limit) = budget.requests {
+                    entry["requests"] =
+                        json!({"limit": limit, "used": used.requests, "reserved": held_requests});
                 }
                 entry
             })
@@ -873,6 +904,7 @@ enum Progress {
 pub(crate) struct Hold {
     ledger: Arc<Ledger>,
     id: u64,
+    charge: Charge,
     key: Key,
     reserved_input: u64,
     reserved_output: u64,
@@ -959,6 +991,12 @@ impl Hold {
         else {
             return None;
         };
+        if self.charge == Charge::Call {
+            return Some(Counters {
+                requests: 1,
+                ..Counters::default()
+            });
+        }
         let by_bytes = received.min(self.reserved_output);
         let (uncapped_output, known) = if self.ended {
             (output.unwrap_or(by_bytes), output.is_some())
@@ -1030,12 +1068,14 @@ mod tests {
             period,
             tokens,
             cost_micros: cost,
+            requests: None,
             routes: None,
         }]
     }
 
     fn ask(budgets: &[Budget], input: u64, output: u64) -> Ask<'_> {
         Ask {
+            charge: Charge::Tokens,
             member: MEMBER,
             budgets,
             route: "r",
@@ -1336,6 +1376,131 @@ mod tests {
             text.contains("column estimated") && text.contains("route r") && text.contains("text"),
             "{text}"
         );
+    }
+
+    /// A budget that sets only a request limit.
+    fn request_budget(limit: u64) -> Vec<Budget> {
+        vec![Budget {
+            requests: Some(limit),
+            ..budget(None, None, Period::Day).remove(0)
+        }]
+    }
+
+    fn call(budgets: &[Budget]) -> Ask<'_> {
+        Ask {
+            charge: Charge::Call,
+            input_tokens: 0,
+            output_tokens: 0,
+            ..ask(budgets, 0, 0)
+        }
+    }
+
+    #[test]
+    fn a_requests_limit_counts_settled_calls_and_calls_in_flight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = open(dir.path(), NOON);
+        let budgets = request_budget(2);
+
+        let mut first = ledger.reserve(&call(&budgets)).expect("1 of 2");
+        let second = ledger
+            .reserve(&call(&budgets))
+            .expect("2 of 2, one in flight");
+        let refusal = ledger
+            .reserve(&call(&budgets))
+            .expect_err("a third beside two in flight");
+        assert_eq!(
+            (
+                refusal.limit_kind,
+                refusal.limit,
+                refusal.used,
+                refusal.reserved,
+                refusal.requested
+            ),
+            ("requests", 2, 0, 2, 1)
+        );
+
+        first.sent();
+        drop(first);
+        second.release();
+        let _third = ledger
+            .reserve(&call(&budgets))
+            .expect("one settled, one released");
+        let report = ledger.report(MEMBER, &budgets);
+        assert_eq!(
+            report["budgets"][0]["requests"],
+            json!({"limit": 2, "used": 1, "reserved": 1}),
+            "{report}"
+        );
+        assert!(report["budgets"][0].get("tokens").is_none(), "{report}");
+    }
+
+    #[test]
+    fn a_call_is_one_request_and_nothing_else_and_ignores_token_limits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = open(dir.path(), NOON);
+        let mut budgets = budget(Some(10), Some(10), Period::Day);
+        budgets[0].requests = Some(5);
+
+        let mut chat = ledger.reserve(&ask(&budgets, 10, 0)).expect("fits");
+        chat.sent();
+        drop(chat);
+        ledger
+            .reserve(&ask(&budgets, 1, 0))
+            .expect_err("the token limit is spent");
+
+        let mut tool = Ask {
+            model: "loom.browse",
+            ..call(&budgets)
+        };
+        tool.route = "tools";
+        let mut hold = ledger
+            .reserve(&tool)
+            .expect("a spent token limit does not refuse a call");
+        hold.sent();
+        hold.received(10_000);
+        hold.report_output(99);
+        hold.ended();
+        drop(hold);
+        let report = ledger.report(MEMBER, &budgets);
+        let rows = report["day"]["usage"].as_array().expect("rows");
+        let row = rows
+            .iter()
+            .find(|row| row["model"] == "loom.browse")
+            .expect("the tool's row");
+        assert_eq!(
+            (
+                row["requests"].as_u64(),
+                row["estimated_requests"].as_u64(),
+                row["input_tokens"].as_u64(),
+                row["output_tokens"].as_u64(),
+                row["cost_micros"].as_u64()
+            ),
+            (Some(1), Some(0), Some(0), Some(0), Some(0)),
+            "{row}"
+        );
+        assert_eq!(
+            report["budgets"][0]["requests"]["used"], 2,
+            "chat and the call both count: {report}"
+        );
+        assert_eq!(report["budgets"][0]["tokens"]["used"], 10, "{report}");
+    }
+
+    #[test]
+    fn a_requests_limit_counts_chat_too_and_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let budgets = request_budget(1);
+        {
+            let ledger = open(dir.path(), NOON);
+            let mut chat = ledger.reserve(&ask(&budgets, 1, 1)).expect("1 of 1");
+            chat.sent();
+            drop(chat);
+            ledger.close();
+        }
+        let ledger = open(dir.path(), NOON);
+        let refusal = ledger
+            .reserve(&call(&budgets))
+            .expect_err("the chat request counted");
+        assert_eq!((refusal.limit_kind, refusal.used), ("requests", 1));
     }
 
     #[test]

@@ -225,11 +225,12 @@ pub fn describe(config: &Config) -> Result<Vec<String>, StartError> {
                 value.map_or_else(String::new, |value| format!(" {name}={value}"))
             };
             lines.push(format!(
-                "  budget {} per {}:{}{}",
+                "  budget {} per {}:{}{}{}",
                 budget.name,
                 budget.period.as_str(),
                 limit("tokens", budget.tokens),
-                limit("cost_micros", budget.cost_micros)
+                limit("cost_micros", budget.cost_micros),
+                limit("requests", budget.requests)
             ));
         }
         if member.budgets.is_empty() {

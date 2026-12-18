@@ -35,7 +35,7 @@ use tokio::time::Instant;
 
 use crate::config::{Api, AuthStyle, Config, Locality, Member, Model, Route};
 use crate::consent::{Consents, Verdict};
-use crate::ledger::{Ask, Hold, Ledger, Prices, Refusal};
+use crate::ledger::{Ask, Charge, Hold, Ledger, Prices, Refusal};
 use crate::meter::{self, Lines};
 use crate::upstream::Dialer;
 
@@ -780,6 +780,7 @@ impl Call {
         };
         let hold = if endpoint.metered() {
             let ask = Ask {
+                charge: Charge::Tokens,
                 member: &member,
                 budgets: &self.member().budgets,
                 route: &route.name,
