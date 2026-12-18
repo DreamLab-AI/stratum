@@ -939,9 +939,10 @@ fn releases(work: &WorkNode) -> usize {
         .count()
 }
 
-/// Issue 129: a release whose outcome is unknown (here a 503) is sent
-/// again, and the second answer starts the lease. The payload is never
-/// stopped on the strength of an answer that did not arrive.
+/// Issue 129: a release whose outcome is unknown (here a 503) is sent once
+/// under the lock; the reconcile sends it again while the runner lists the
+/// container as held. The payload is never stopped on the strength of an
+/// answer that did not arrive.
 #[test]
 fn g129_a_release_with_an_unknown_outcome_is_sent_again() {
     let work = work_node();
@@ -979,7 +980,7 @@ fn g129_a_release_with_an_unknown_outcome_is_sent_again() {
 /// Issue 129: a release that never gets a definite answer leaves the lease
 /// started with its window open, so a result that was released can still be
 /// signed. It is not stopped, not expired as a lost claim and not retried as
-/// a new job.
+/// a new job; the reconcile keeps sending the release.
 #[test]
 fn g129_a_release_that_stays_unknown_keeps_the_lease_started_and_the_window_open() {
     let work = work_node();
@@ -1013,6 +1014,48 @@ fn g129_a_release_that_stays_unknown_keeps_the_lease_started_and_the_window_open
     );
     assert_eq!(audit_count(&work.node, action::LEASE_EXPIRED), 0);
     assert_eq!(audit_count(&work.node, action::LEASE_STARTED), 1);
+}
+
+/// Issue 129 (restart): the controller dies after recording `started` and
+/// before a release that took effect; the new process finds a started lease
+/// and a held running container, sends the release, and the payload is
+/// released once: the lease is neither expired nor retried.
+#[test]
+fn g129_a_restarted_controller_releases_a_started_lease_whose_container_is_held() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xaf, 0xbf, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    work.runner.fail_releases();
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
+    });
+    assert!(
+        work.runner.containers().iter().all(|c| c.held),
+        "the container is still held"
+    );
+    let work = restart(work);
+    work.runner.allow_releases();
+    wait_for("the container was released", ACT, || {
+        work.runner.containers().iter().all(|c| !c.held)
+    });
+    assert!(
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started),
+        "still started"
+    );
+    assert_eq!(audit_count(&work.node, action::LEASE_EXPIRED), 0);
+    assert_eq!(
+        work.runner
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, RunnerCall::Create(_)))
+            .count(),
+        1,
+        "one create: nothing runs twice"
+    );
 }
 
 /// Issue 129: a definite refusal of the release (409) means nothing ran.
@@ -1271,6 +1314,7 @@ fn e3b_18_a_start_the_runner_records_is_counted_once_after_a_restart() {
             started_at: Some(UnixTime::from_secs(real_now())),
             exit_code: None,
             slot: None,
+            held: false,
         },
         image(),
     );

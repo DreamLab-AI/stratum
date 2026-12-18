@@ -152,19 +152,44 @@ const PT_INTERP: u32 = 3;
 /// The most program headers read from a shim: far above any real binary.
 const MAX_PROGRAM_HEADERS: u64 = 1024;
 
-/// Whether `file` is an ELF executable with no program interpreter: no
-/// `PT_INTERP` program header, so the kernel runs it without loading
-/// anything from the file system it is started in. A script, a truncated
-/// file or a malformed header table is not.
-///
-/// This reads the ELF header and the program header table only, for both
-/// classes and both byte orders. It does not prove the file is a good
-/// program; the mode and owner checks and the operator's build do that.
-pub fn is_static_elf(file: &std::fs::File) -> bool {
-    static_elf(file).unwrap_or(false)
+/// `e_type` of an executable file.
+const ET_EXEC: u64 = 2;
+
+/// `e_type` of a position-independent executable (or a shared object).
+const ET_DYN: u64 = 3;
+
+/// The ELF `e_machine` of the architecture this runner is built for, or
+/// `None` for one this check does not know (every shim is then refused).
+const fn native_machine() -> Option<u16> {
+    match std::env::consts::ARCH.as_bytes() {
+        b"x86_64" => Some(62),
+        b"aarch64" => Some(183),
+        b"x86" => Some(3),
+        b"arm" => Some(40),
+        b"riscv64" => Some(243),
+        b"powerpc64" => Some(21),
+        b"s390x" => Some(22),
+        _ => None,
+    }
 }
 
-fn static_elf(file: &std::fs::File) -> Option<bool> {
+/// Whether `file` is an ELF executable for this machine with no program
+/// interpreter: `e_type` is `ET_EXEC` or `ET_DYN`, `e_machine` is the
+/// runner's own, and there is no `PT_INTERP` program header, so the kernel
+/// runs it without loading anything from the file system it is started in
+/// (a static or static-pie build). A script, a truncated file, a foreign
+/// architecture (which a `binfmt_misc` handler could resolve through the
+/// job's root file system) or a malformed header table is not.
+///
+/// This reads the ELF header and the program header table only, for both
+/// classes and both byte orders, and allocates at most 1024 entries of the
+/// exact size the class defines. It does not prove the file is a good
+/// program; the mode and owner checks and the operator's build do that.
+pub fn is_static_elf(file: &std::fs::File) -> bool {
+    static_elf(file, native_machine()).unwrap_or(false)
+}
+
+fn static_elf(file: &std::fs::File, machine: Option<u16>) -> Option<bool> {
     use std::os::unix::fs::FileExt as _;
 
     let mut ident = [0_u8; 64];
@@ -207,13 +232,20 @@ fn static_elf(file: &std::fs::File) -> Option<bool> {
             u64::from_le_bytes(raw)
         }
     };
+    let kind_of_file = half(16);
+    if kind_of_file != ET_EXEC && kind_of_file != ET_DYN {
+        return Some(false);
+    }
+    if Some(u16::try_from(half(18)).ok()?) != machine {
+        return Some(false);
+    }
     let (table, entry_size, count) = if wide {
         (quad(&ident[32..40]), half(54), half(56))
     } else {
         (word(28), half(42), half(44))
     };
-    let minimum = if wide { 56 } else { 32 };
-    if count == 0 || count > MAX_PROGRAM_HEADERS || entry_size < minimum {
+    let defined = if wide { 56 } else { 32 };
+    if count == 0 || count > MAX_PROGRAM_HEADERS || entry_size != defined {
         return Some(false);
     }
     let mut headers = vec![0_u8; usize::try_from(entry_size.checked_mul(count)?).ok()?];
@@ -412,17 +444,20 @@ impl StartGate {
         Self::open_entry(&root, lease, euid).map(|_| ())
     }
 
+    /// Whether `lease`'s directory holds the marker: `None` when the gate
+    /// directory or the lease's entry cannot be opened and checked, so that
+    /// nothing is known.
+    pub fn marker(&self, lease: &LeaseId) -> Option<bool> {
+        let euid = rustix::process::geteuid().as_raw();
+        let root = self.open_root(euid).ok()?;
+        let dir = Self::open_entry(&root, lease, euid).ok()?;
+        Some(rustix::fs::statat(&dir, RELEASE_MARKER, AtFlags::SYMLINK_NOFOLLOW).is_ok())
+    }
+
     /// Whether `lease`'s directory holds the marker. A directory that is
     /// missing or refused holds none.
     pub fn is_released(&self, lease: &LeaseId) -> bool {
-        let euid = rustix::process::geteuid().as_raw();
-        let Ok(root) = self.open_root(euid) else {
-            return false;
-        };
-        let Ok(dir) = Self::open_entry(&root, lease, euid) else {
-            return false;
-        };
-        rustix::fs::statat(&dir, RELEASE_MARKER, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+        self.marker(lease) == Some(true)
     }
 
     /// Writes the marker if it is not there: a temporary file, synced, then
@@ -589,17 +624,54 @@ mod tests {
         assert!(release.source.ends_with(&lease(4).to_hex()), "{release:?}");
         assert!(shim.read_only && release.read_only, "read-only");
     }
-    /// An ELF file of one program header, little-endian 64-bit, of `kind`.
-    fn elf64(kind: u32) -> Vec<u8> {
-        let mut bytes = vec![0_u8; 64 + 56];
+    /// An ELF file of one program header of type `kind`, with the given
+    /// class, byte order, `e_type` and `e_machine`.
+    fn elf(wide: bool, big: bool, e_type: u16, machine: u16, kind: u32) -> Vec<u8> {
+        let half = |value: u16| {
+            if big {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        };
+        let word = |value: u32| {
+            if big {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        };
+        let size: u16 = if wide { 56 } else { 32 };
+        let mut bytes = vec![0_u8; 64 + usize::from(size)];
         bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-        bytes[4] = 2;
-        bytes[5] = 1;
-        bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
-        bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
-        bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
-        bytes[64..68].copy_from_slice(&kind.to_le_bytes());
+        bytes[4] = if wide { 2 } else { 1 };
+        bytes[5] = if big { 2 } else { 1 };
+        bytes[16..18].copy_from_slice(&half(e_type));
+        bytes[18..20].copy_from_slice(&half(machine));
+        if wide {
+            let table = if big {
+                64_u64.to_be_bytes()
+            } else {
+                64_u64.to_le_bytes()
+            };
+            bytes[32..40].copy_from_slice(&table);
+            bytes[54..56].copy_from_slice(&half(size));
+            bytes[56..58].copy_from_slice(&half(1));
+        } else {
+            bytes[28..32].copy_from_slice(&word(64));
+            bytes[42..44].copy_from_slice(&half(size));
+            bytes[44..46].copy_from_slice(&half(1));
+        }
+        bytes[64..68].copy_from_slice(&word(kind));
         bytes
+    }
+
+    fn native() -> u16 {
+        super::native_machine().expect("a known architecture")
+    }
+
+    fn elf64(kind: u32) -> Vec<u8> {
+        elf(true, false, 3, native(), kind)
     }
 
     fn file_of(bytes: &[u8]) -> fs::File {
@@ -625,10 +697,48 @@ mod tests {
         wide[54..56].copy_from_slice(&u16::MAX.to_le_bytes());
         wide[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(!is_static_elf(&file_of(&wide)), "an absurd table");
-        let exe = fs::File::open(std::env::current_exe().expect("exe")).expect("open");
         assert!(
-            !is_static_elf(&exe) || !std::env::consts::OS.eq("linux"),
-            "the glibc test binary names an interpreter"
+            is_static_elf(&file_of(&elf(true, false, 2, native(), 1))),
+            "ET_EXEC"
+        );
+        for (wide, big) in [(false, false), (false, true), (true, true)] {
+            assert!(
+                is_static_elf(&file_of(&elf(wide, big, 3, native(), 1))),
+                "wide {wide} big {big}"
+            );
+            assert!(
+                !is_static_elf(&file_of(&elf(wide, big, 3, native(), 3))),
+                "PT_INTERP, wide {wide} big {big}"
+            );
+        }
+    }
+
+    #[test]
+    fn g129_a_shim_of_another_type_machine_or_header_size_is_refused() {
+        assert!(
+            !is_static_elf(&file_of(&elf(true, false, 1, native(), 1))),
+            "ET_REL"
+        );
+        assert!(
+            !is_static_elf(&file_of(&elf(true, false, 4, native(), 1))),
+            "ET_CORE"
+        );
+        assert!(
+            !is_static_elf(&file_of(&elf(true, false, 3, native() ^ 1, 1))),
+            "another architecture"
+        );
+        let mut odd = elf64(1);
+        odd[54..56].copy_from_slice(&57_u16.to_le_bytes());
+        assert!(
+            !is_static_elf(&file_of(&odd)),
+            "an entry size the class does not define"
+        );
+        let mut huge = elf64(1);
+        huge[54..56].copy_from_slice(&u16::MAX.to_le_bytes());
+        huge[56..58].copy_from_slice(&1024_u16.to_le_bytes());
+        assert!(
+            !is_static_elf(&file_of(&huge)),
+            "no 64 MiB read for a header table"
         );
     }
 

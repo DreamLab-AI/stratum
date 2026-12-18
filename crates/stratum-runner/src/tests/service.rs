@@ -960,6 +960,56 @@ mod start_gate {
     }
 
     #[tokio::test]
+    async fn g129_a_gate_directory_that_cannot_be_read_does_not_make_a_released_job_held() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        h.runner.release(&lease(1)).await.expect("released");
+        let moved = h.dir.path().with_extension("moved");
+        std::fs::rename(h.dir.path(), &moved).expect("moved away");
+        let stopped = h.runner.stop(&lease(1)).await;
+        std::fs::rename(&moved, h.dir.path()).expect("moved back");
+        stopped.expect("stopped");
+        assert_eq!(kills(&h.backend), 0, "not killed");
+        assert_eq!(stops(&h.backend), 1, "stopped with the grace period");
+    }
+
+    #[tokio::test]
+    async fn g129_a_resend_after_a_kill_on_mismatch_is_refused_not_answered_released() {
+        let h = held().await;
+        let created = h
+            .runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        let id = crate::backend::ContainerId::parse(&created.id).expect("an ID");
+        h.backend.set_cgroup_mode(&id, LimitsMode::Withhold);
+        h.runner
+            .release(&lease(1))
+            .await
+            .expect_err("the limits do not match");
+        let again = h.runner.release(&lease(1)).await.expect_err("resend");
+        assert_eq!(again.status, 409, "{again:?}");
+        assert!(!h.marker(1).exists(), "no marker");
+    }
+
+    #[tokio::test]
+    async fn g129_the_list_marks_a_held_container_until_it_is_released() {
+        let h = held().await;
+        h.runner
+            .create(request(did(2), lease(1)))
+            .await
+            .expect("created");
+        let held_now = h.runner.list(Some(&did(2))).await.expect("listed");
+        assert!(held_now.containers[0].held, "held before release");
+        h.runner.release(&lease(1)).await.expect("released");
+        let after = h.runner.list(Some(&did(2))).await.expect("listed");
+        assert!(!after.containers[0].held, "not held after release");
+    }
+
+    #[tokio::test]
     async fn g129_release_with_mismatched_limits_kills_and_writes_no_marker() {
         let h = held().await;
         let created = h

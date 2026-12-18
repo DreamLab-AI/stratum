@@ -55,10 +55,11 @@
 //! released only after step 6, and `started` is recorded **before** the
 //! release, so a controller that dies after the release has a started lease
 //! and its window is reopened, not a claimed lease that the reconcile would
-//! expire under a running payload. A release whose outcome is unknown is
-//! sent again, a bounded number of times (the runner answers a repeat
-//! without writing again); if it stays unknown the lease stays started with
-//! its window open and nothing is stopped. Only a definite refusal closes
+//! expire under a running payload. A release is sent once under the lock;
+//! one whose outcome is unknown leaves the lease started with its window
+//! open and nothing stopped, and the reconcile sends it again while the
+//! runner lists the container as held (the runner answers a repeat without
+//! writing again). Only a definite refusal closes
 //! the window and stops the container, which has run nothing. A container
 //! that was released and has already exited (`released: true`) is recorded
 //! as started, not as a limits failure.
@@ -309,39 +310,30 @@ async fn record_started(app: &App, lease: LeaseId, name: String) -> Option<bool>
     }
 }
 
-/// How many times a release is sent while its outcome stays unknown.
-const RELEASE_ATTEMPTS: u32 = 3;
-
-/// The pause between two sends of an unknown release.
-const RELEASE_PAUSE: Duration = Duration::from_millis(200);
-
 /// What became of a release.
 enum Release {
     /// The runner answered: the payload runs.
     Done,
     /// The runner refused it, so nothing ran.
     Refused(RunnerError),
-    /// No answer, or a 5xx, every time: the payload may have run.
+    /// No answer, or a 5xx: the payload may have run.
     Unknown,
 }
 
-/// Sends the release, again after an unknown outcome up to
-/// [`RELEASE_ATTEMPTS`] times in all. Sending it again is safe: the runner
-/// answers a container that is already released without writing.
+/// Sends the release once, under the owner's lock. An unknown outcome is
+/// not resent here: that would hold the lock for a client timeout per send
+/// while the runner is unhealthy. The reconcile sends it again for a
+/// started lease whose container the runner lists as held, which is safe
+/// because the runner answers a container already released without writing.
 async fn release_held(runner: &RunnerHandle, lease: LeaseId) -> Release {
-    for attempt in 1..=RELEASE_ATTEMPTS {
-        match runner.release(lease).await {
-            Ok(_) => return Release::Done,
-            Err(err) if !outcome_unknown(&err) => return Release::Refused(err),
-            Err(err) => {
-                tracing::warn!(lease = %lease, attempt, error = %err, "the outcome of releasing the held container is unknown");
-            }
-        }
-        if attempt < RELEASE_ATTEMPTS {
-            tokio::time::sleep(RELEASE_PAUSE).await;
+    match runner.release(lease).await {
+        Ok(_) => Release::Done,
+        Err(err) if !outcome_unknown(&err) => Release::Refused(err),
+        Err(err) => {
+            tracing::warn!(lease = %lease, error = %err, "the outcome of releasing the held container is unknown; the reconcile sends it again");
+            Release::Unknown
         }
     }
-    Release::Unknown
 }
 
 /// The end of a launch whose container is held (issue 129): record
@@ -780,6 +772,7 @@ mod tests {
             started_at: Some(stratum_node_core::UnixTime::from_secs(5)),
             exit_code,
             slot: None,
+            held: false,
         }
     }
 

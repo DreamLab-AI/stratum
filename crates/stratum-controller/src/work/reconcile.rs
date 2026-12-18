@@ -447,6 +447,20 @@ async fn act_on_owner(
                             work.mark_settled(entry.lease);
                         }
                     }
+                } else if entry.held && entry.state == ContainerState::Running {
+                    // Started, but the start gate still holds the payload:
+                    // the release's outcome was unknown, or this controller
+                    // died between recording `started` and sending it. Send
+                    // it again; the runner answers a released container
+                    // without writing, so nothing runs twice.
+                    match runner.release(entry.lease).await {
+                        Ok(_) => {
+                            tracing::info!(lease = %entry.lease, "released a held container of a started lease");
+                        }
+                        Err(err) => {
+                            tracing::warn!(lease = %entry.lease, error = %err, "releasing a held container of a started lease failed; the next pass tries again");
+                        }
+                    }
                 }
             }
             Some(LeaseState::Claimed) => {
@@ -579,6 +593,7 @@ mod tests {
             started_at,
             exit_code: None,
             slot: None,
+            held: false,
         }
     }
 

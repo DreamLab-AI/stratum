@@ -583,6 +583,12 @@ impl ScriptedRunner {
         lock(&self.state).release = ReleaseBehaviour::Fail;
     }
 
+    /// Makes releases take effect again after [`Self::fail_releases`] or
+    /// [`Self::refuse_releases`].
+    pub fn allow_releases(&self) {
+        lock(&self.state).release = ReleaseBehaviour::Allow;
+    }
+
     /// Makes every release fail with 503 for the first `count` calls, then
     /// answer normally. The calls are recorded.
     pub fn fail_first_releases(&self, count: u32) {
@@ -1229,6 +1235,7 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         started_at: Some(now_unix()),
         exit_code: scripted_end(&s.create).1,
         slot: request.workspace.as_ref().map(|mount| mount.slot.clone()),
+        held: s.create == CreateBehaviour::Held,
     };
     let answer = Created {
         name,
@@ -1357,10 +1364,13 @@ fn release(lease: &str, state: &Mutex<RunnerState>) -> Answer {
         }
         ReleaseBehaviour::Allow | ReleaseBehaviour::FailFirst(_) => {}
     }
-    match s.containers.get(&lease) {
-        Some(model) => ok(&Released {
-            state: model.entry.state,
-        }),
+    match s.containers.get_mut(&lease) {
+        Some(model) => {
+            model.entry.held = false;
+            ok(&Released {
+                state: model.entry.state,
+            })
+        }
         None => refuse(404, codes::NOT_FOUND, "no container for that lease", None),
     }
 }

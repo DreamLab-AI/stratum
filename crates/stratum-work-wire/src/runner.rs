@@ -904,6 +904,12 @@ pub struct ContainerEntry {
     /// The workspace slot mounted, from the [`LABEL_SLOT`] label; `null`
     /// for a job without a workspace.
     pub slot: Option<String>,
+    /// `true` when the start gate still holds the job: running, gated and
+    /// not released. The controller's reconcile sends the release again for
+    /// a started lease whose container is held. Absent when false and from
+    /// a runner without the gate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// The answer to `GET /v1/containers`.

@@ -922,8 +922,15 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             ContainerState::Created => {
                 return Err(Refusal::conflict("the container has not been started"));
             }
-            // Nothing is left to release: the payload never ran.
-            state => return Ok(Released { state }),
+            // Not running: only a container whose marker was written has
+            // been released. A resend after a kill on a limits mismatch must
+            // not read as success.
+            state if gate.is_released(lease) => return Ok(Released { state }),
+            _ => {
+                return Err(Refusal::conflict(
+                    "the container is not running and was never released",
+                ))
+            }
         }
         if gate.is_released(lease) {
             return Ok(Released { state: facts.state });
@@ -1058,7 +1065,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             .labels
             .get(LABEL_LEASE)
             .and_then(|hex| hex.parse::<LeaseId>().ok())
-            .is_some_and(|lease| !gate.is_released(&lease))
+            // Held only when the marker is known to be absent: a gate
+            // directory that cannot be read says nothing, and a released
+            // payload must not lose its grace period to that.
+            .is_some_and(|lease| gate.marker(&lease) == Some(false))
     }
 
     /// `POST /v1/containers/{lease}/stop`.
@@ -1196,7 +1206,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             // workspace worker is listed apart, in `workspaces`.
             .filter(|facts| !facts.labels.contains_key(LABEL_ROLE))
             .filter_map(|facts| {
-                let entry = entry(facts);
+                let entry = entry(facts).map(|mut listed| {
+                    listed.held = facts.state == ContainerState::Running && self.is_held(facts);
+                    listed
+                });
                 if entry.is_none() {
                     tracing::warn!(name = %facts.name, "a container of this node has malformed labels");
                 }
@@ -1303,5 +1316,6 @@ fn entry(facts: &ContainerFacts) -> Option<ContainerEntry> {
         started_at: facts.started_at,
         exit_code: facts.exit_code,
         slot: label(LABEL_SLOT).map(str::to_owned),
+        held: false,
     })
 }
