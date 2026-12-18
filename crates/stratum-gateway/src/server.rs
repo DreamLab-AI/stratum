@@ -701,12 +701,21 @@ impl Call {
                 return reply;
             }
         };
+        // Only a call is counted, under the tool's name; the handshake and
+        // the listing are authorised and logged and cost nothing.
+        let hold = match &rpc.call.tool {
+            Some(tool) => match self.reserve_call(route, tool, &refused) {
+                Ok(hold) => Some(hold),
+                Err(refusal) => return refusal,
+            },
+            None => None,
+        };
         let exchange = Exchange {
             shared: Arc::clone(&shared),
             route,
             endpoint: Endpoint::Mcp,
             member: short,
-            hold: None,
+            hold,
             rpc: Some(rpc.call),
             deadline: Instant::now() + limits.request_timeout(),
         };
@@ -720,6 +729,43 @@ impl Call {
                 self.alive.clone(),
             )
             .await
+    }
+
+    /// Reserves one request for a call of `tool` on `route`, or says why
+    /// not: the ledger cannot be written, or a budget has no request left.
+    fn reserve_call(
+        &self,
+        route: &Route,
+        tool: &str,
+        refused: &dyn Fn(&'static str),
+    ) -> Result<Hold, Reply> {
+        let shared = &self.shared;
+        if !shared.ledger.writable() {
+            refused("ledger_unavailable");
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ledger_unavailable",
+                "usage cannot be recorded, so no request is sent",
+                None,
+            ));
+        }
+        let ask = Ask {
+            charge: Charge::Call,
+            member: &self.member().id,
+            budgets: &self.member().budgets,
+            route: &route.name,
+            model: tool,
+            input_tokens: 0,
+            output_tokens: 0,
+            prices: Prices {
+                input: 0,
+                output: 0,
+            },
+        };
+        shared.ledger.reserve(&ask).map_err(|refusal| {
+            refused("budget_exhausted");
+            budget_refusal(&refusal)
+        })
     }
 
     /// Takes the request's body within the member's byte permits, and

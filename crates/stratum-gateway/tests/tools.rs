@@ -64,6 +64,14 @@ fn mcp_answer(seen: &Seen) -> Canned {
         "500" => return Canned::json(500, &json!({"error": "broke"})),
         "408" => return Canned::json(408, &json!({"error": "too slow"})),
         "hang" => return Canned::Hang,
+        "slow" => {
+            return Canned::Whole {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&result_of(&id, &json!({"content": []}))).expect("json"),
+                delay: Duration::from_millis(700),
+            }
+        }
         "sse" => {
             return Canned::Stream {
                 pieces: vec![b"event: message\ndata: {}\n\n".to_vec()],
@@ -583,6 +591,24 @@ async fn g51_upstream_failures_are_mapped_as_the_contract_says() {
     let sent =
         json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32602, "message": "bad arguments"}});
     assert_eq!(got.body, serde_json::to_vec(&sent).expect("serialises"));
+    // Charged one request each: the answers that were sent for and were
+    // not an upstream's refusal (stream, not a response, wrong id, both
+    // members, key held, no answer in time, a JSON-RPC error). Not charged:
+    // refused credentials, an upstream's own non-2xx, unreachable, closed.
+    eventually("the calls settle", || async {
+        usage_today(&alice)
+            .await
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["requests"] == 7))
+    })
+    .await;
+    assert_eq!(
+        usage_today(&alice).await,
+        json!([{
+            "route": "loom-tools", "model": "loom.browse", "requests": 7,
+            "estimated_requests": 0, "input_tokens": 0, "output_tokens": 0, "cost_micros": 0,
+        }])
+    );
     gateway.shutdown().await;
     assert!(
         logs().contains("rpc_error=\"-32602\""),
@@ -722,4 +748,167 @@ async fn g54_a_key_and_arguments_appear_nowhere() {
     let stored = String::from_utf8_lossy(&stored);
     assert!(!stored.contains(KEY_MARK) && !stored.contains(BODY_MARK));
     let _ = (openai_answer, usage_today);
+}
+
+/// A gateway with a tool route and a chat route, and what alice's budgets
+/// are, over `tools` and `chat` stand-ins.
+fn with_budget(tools: &Fake, chat_upstream: &Fake, budgets: &str) -> String {
+    format!(
+        "{}{}{}",
+        tools_route("loom-tools", tools, ""),
+        route(
+            "house",
+            "openai",
+            "local",
+            &format!("{}/v1", chat_upstream.url()),
+            "models = [\"house-model\"]"
+        ),
+        member(ALICE, &["loom-tools", "house"], budgets)
+    )
+}
+
+#[tokio::test]
+async fn g50_a_tool_call_is_one_request_under_its_tool_name() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let body = format!(
+        "{}{}",
+        tools_route("loom-tools", &fake, ""),
+        member(ALICE, &["loom-tools"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let alice = socket(dir.path(), ALICE);
+
+    post(&alice, PATH, &initialize()).await;
+    post(&alice, PATH, &rpc(&json!(2), "tools/list", &json!({}))).await;
+    post(&alice, PATH, &rpc(&json!(3), "ping", &json!({}))).await;
+    for n in 0..3 {
+        assert_eq!(
+            post(&alice, PATH, &tool_call(10 + n, "loom.browse", ""))
+                .await
+                .status,
+            200
+        );
+    }
+    assert_eq!(
+        post(&alice, PATH, &tool_call(20, "loom.resolve", ""))
+            .await
+            .status,
+        200
+    );
+    // Refused before they are sent, so not counted.
+    post(&alice, PATH, &tool_call(21, "loom.sparql", "")).await;
+    post(&alice, PATH, &rpc(&json!(22), "resources/list", &json!({}))).await;
+    eventually("the calls settle", || async {
+        usage_today(&alice).await.as_array().is_some_and(|rows| {
+            rows.iter()
+                .map(|row| row["requests"].as_u64().unwrap_or(0))
+                .sum::<u64>()
+                == 4
+        })
+    })
+    .await;
+    let row = |tool: &str, requests: u64| {
+        json!({
+            "route": "loom-tools", "model": tool, "requests": requests,
+            "estimated_requests": 0, "input_tokens": 0, "output_tokens": 0, "cost_micros": 0,
+        })
+    };
+    assert_eq!(
+        usage_today(&alice).await,
+        json!([row("loom.browse", 3), row("loom.resolve", 1)]),
+        "nothing for the handshake, the listing or a refusal"
+    );
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g50_a_requests_budget_refuses_the_next_call_and_counts_in_flight() {
+    let dir = scratch();
+    let tools = tool_server().await;
+    let chat_upstream = Fake::start(|_| Canned::json(200, &openai_answer(1, 1))).await;
+    let budgets = "[[member.budget]]\nname = \"calls\"\nperiod = \"day\"\nrequests = 2\n";
+    let body = with_budget(&tools, &chat_upstream, budgets);
+    let now = Now::noon();
+    let gateway = start(dir.path(), &body, &now);
+    let alice = socket(dir.path(), ALICE);
+
+    let slow: Vec<_> = (0..2)
+        .map(|n| {
+            let alice = alice.clone();
+            tokio::spawn(
+                async move { post(&alice, PATH, &tool_call(n, "loom.browse", "slow")).await },
+            )
+        })
+        .collect();
+    eventually("both calls reach the upstream", || async {
+        tools.count() == 2
+    })
+    .await;
+    let got = post(&alice, PATH, &tool_call(3, "loom.browse", "")).await;
+    assert_eq!(got.status, 429, "{}", got.text());
+    assert_eq!(got.code(), "budget_exhausted");
+    let detail = &got.json()["stratum"];
+    assert_eq!(detail["limit_kind"], "requests");
+    assert_eq!(
+        (detail["limit"].as_u64(), detail["reserved"].as_u64()),
+        (Some(2), Some(2))
+    );
+    assert_eq!(tools.count(), 2, "not sent");
+    for call in slow {
+        assert_eq!(call.await.expect("joined").status, 200);
+    }
+    // The handshake is free, and a chat request counts like a call.
+    assert_eq!(post(&alice, PATH, &initialize()).await.status, 200);
+    eventually("both settle", || async {
+        get(&alice, "/stratum/usage").await.json()["budgets"][0]["requests"]["used"] == 2
+    })
+    .await;
+    assert_eq!(
+        post(&alice, PATH, &tool_call(4, "loom.browse", ""))
+            .await
+            .code(),
+        "budget_exhausted"
+    );
+    let chat_refused = post(&alice, "/v1/chat/completions", &chat("house-model")).await;
+    assert_eq!(
+        chat_refused.code(),
+        "budget_exhausted",
+        "chat is on the budget's routes too"
+    );
+    assert_eq!(chat_refused.json()["stratum"]["limit_kind"], "requests");
+    gateway.shutdown().await;
+
+    // The count survives a restart.
+    let gateway = start(dir.path(), &body, &now);
+    let got = post(&alice, PATH, &tool_call(5, "loom.browse", "")).await;
+    assert_eq!(got.code(), "budget_exhausted", "{}", got.text());
+    assert_eq!(got.json()["stratum"]["used"], 2);
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn g50_a_spent_token_budget_does_not_refuse_tool_calls() {
+    let dir = scratch();
+    let tools = tool_server().await;
+    // 300 tokens reported against a budget of 300.
+    let chat_upstream = Fake::start(|_| Canned::json(200, &openai_answer(300, 0))).await;
+    let budgets = "[[member.budget]]\nname = \"words\"\nperiod = \"day\"\ntokens = 300\n";
+    let gateway = start(
+        dir.path(),
+        &with_budget(&tools, &chat_upstream, budgets),
+        &Now::noon(),
+    );
+    let alice = socket(dir.path(), ALICE);
+    let spent = post(&alice, "/v1/chat/completions", &chat("house-model")).await;
+    assert_eq!(spent.status, 200, "{}", spent.text());
+    eventually("the chat settles", || async {
+        get(&alice, "/stratum/usage").await.json()["budgets"][0]["tokens"]["used"] == 300
+    })
+    .await;
+    let got = post(&alice, "/v1/chat/completions", &chat("house-model")).await;
+    assert_eq!(got.code(), "budget_exhausted", "the tokens are spent");
+    let got = post(&alice, PATH, &tool_call(1, "loom.browse", "")).await;
+    assert_eq!(got.status, 200, "a call costs no tokens: {}", got.text());
+    gateway.shutdown().await;
 }
