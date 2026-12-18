@@ -27,6 +27,7 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 ## A developer changing the code
 
 - [Crate pages](crates/): one page per crate.
+- [Diagrams](diagrams/): 48 topics of Mermaid diagrams, each claim cited to a file and line at a stamped commit.
 - [Decision register](design/ADR.md): the architecture decisions (D-numbers) and their status.
 - [Domain model](design/DDD.md): the architecture entry point.
 - [Product requirements](design/PRD.md), [deployment scope](design/scope.md) and [roadmap](design/roadmap.md).
@@ -44,4 +45,5 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 - [Expectations](expectations/): the acceptance contracts each step was built and checked against, with their design and code reviews beside them.
 - [Reviews](reviews/): external and cross-vendor reviews, triage notes and review run output.
 - [Evidence](evidence/): dated records of host runs and builds, kept as written.
+- [Diagram register](diagrams/REGISTER.md): every place the diagrams found the code and the records disagreeing, with the debts, open questions and invariants beside them.
 - [Security reports](../SECURITY.md): how to report a vulnerability.
