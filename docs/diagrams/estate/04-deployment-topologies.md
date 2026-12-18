@@ -15,10 +15,11 @@ sources:
   - deploy/compose.egress.yml
   - deploy/compose.provider.yml
   - deploy/tenant-compose.yml
+  - deploy/tenant-compose.gate.yml
   - deploy/gcpu/gcpu.toml
   - deploy/README.md
   - docs/design/ADR.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
 ---
 ## For developers
 
@@ -51,6 +52,7 @@ flowchart TB
         MEM["memory<br/>deploy/compose.memory.yml:7"]
         EGR["egress<br/>deploy/compose.egress.yml:53"]
         PRV["provider<br/>deploy/compose.provider.yml:5"]
+        GAT["start gate, tenant project<br/>deploy/tenant-compose.gate.yml:27"]
     end
     NODE --- SIGNER
     NODE --- POD
@@ -62,9 +64,12 @@ flowchart TB
     EGR -. adds service .-> BASE
     PRV -. adds env and bind .-> NODE
     MEM -. adds service only .-> BASE
+    GAT -. adds env and two binds .-> RUNNER
 ```
 
 **What it shows.** The base project has five services that run on `up` and four one-off services behind profiles that `up` never starts. The runner is in its own project because it runs on the tenant daemon as that daemon's user and is never started on the node's daemon (`deploy/tenant-compose.yml:1-3`). The two projects meet at bridge directories named by variables that Compose refuses to start without (`deploy/compose.yml:27-28`).
+
+The tenant project has one overlay of its own, the job start gate (`deploy/tenant-compose.gate.yml:5`). It changes only the `runner` service: two environment variables (`deploy/tenant-compose.gate.yml:29-31`), the shim bound read-only and the release directory bound read-write, each at the same path inside the runner as on the host (`deploy/tenant-compose.gate.yml:32-43`). Both variables are required, so the overlay refuses to resolve without them. The README says nothing in the gate has been run on a host and that it stays off by default (`deploy/README.md:254`).
 
 **Why it is this way.** D01 starts on Docker Compose and keeps the runner behind a trait with one Docker implementation (`docs/design/ADR.md:21`). The compose file leaves out `depends_on` so stopping the node alone leaves the gate and pod server running (`deploy/compose.yml:30-38`).
 
@@ -195,6 +200,7 @@ flowchart TB
         A2["memory: service ruvector-postgres, network memory-net<br/>deploy/compose.memory.yml:7"]
         A3["egress: service egress-jobs, network egress-out, volume egress-run<br/>deploy/compose.egress.yml:53"]
         A4["provider: environment variable and a bind on node<br/>deploy/compose.provider.yml:5"]
+        A5["start gate, tenant project: two variables and two binds on runner<br/>deploy/tenant-compose.gate.yml:27"]
     end
     subgraph REMOVES["Removes"]
         R1["pods-only: two node flags, two node mounts, proxy listener, proxy service<br/>deploy/compose.pods-only.yml:34"]
@@ -209,7 +215,7 @@ flowchart TB
     R1 --> X2
 ```
 
-**What it shows.** Four overlays add and one removes. The rules about combining them live in comments and in the README, not in the compose files: federation drops any node network an earlier overlay added, so it is listed before such an overlay (`deploy/compose.federation.yml:60-61`), and the guided flow refuses pods-only with egress or federation (`deploy/README.md:100`).
+**What it shows.** Four node overlays add and one removes, and a fifth overlay adds to the runner in the tenant project (`deploy/tenant-compose.gate.yml:27-43`). The rules about combining them live in comments and in the README, not in the compose files: federation drops any node network an earlier overlay added, so it is listed before such an overlay (`deploy/compose.federation.yml:60-61`), and the guided flow refuses pods-only with egress or federation (`deploy/README.md:100`).
 
 **Why it is this way.** Compose merges `networks` by key, which would keep the base alias on `node-edge`, and an older plugin would merge the lists and leave the work plane in, so the overlays that must replace use `!override` (`deploy/compose.federation.yml:56-58`).
 
