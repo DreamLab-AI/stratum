@@ -15,7 +15,7 @@ sources:
   - crates/stratum-gate/src/web.rs
   - scripts/build-web.sh
   - .github/workflows/ci.yml
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
 ---
 ## For developers
 
@@ -159,10 +159,10 @@ flowchart TB
     RB --> DF{"git diff --exit-code on crates/stratum-gate/web-dist<br/>.github/workflows/ci.yml:101"}
     DF -->|"any byte differs"| X["job fails"]
     DF -->|identical| OK["committed bundle matches its source"]
-    A["arm64 job skips web-dist<br/>.github/workflows/ci.yml:228"]
+    A["arm64 job skips web-dist<br/>.github/workflows/ci.yml:229"]
 ```
 
-**What it shows.** CI rebuilds the bundle on one machine type and fails if the working tree then differs from the commit. The arm64 job does not repeat it, because the optimiser is pinned only as an x86-64 tarball (`.github/workflows/ci.yml:228`).
+**What it shows.** CI rebuilds the bundle on one machine type and fails if the working tree then differs from the commit. The arm64 job does not repeat it, because the optimiser is pinned only as an x86-64 tarball (`.github/workflows/ci.yml:229`).
 
 **Why it is this way.** The page runs in members' browsers beside their signing extension, so the committed binary is checked against the source instead of trusted (comment above `.github/workflows/ci.yml:75`).
 
