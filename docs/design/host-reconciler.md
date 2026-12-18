@@ -4,7 +4,7 @@
 
 ## D25 · `member-apply` brings named members' host services in line with one host file
 
-**Draft for the operator, 17 December 2026, revised the same day after an advisor's check against the code. Not agreed, not built.** Extends D08 (operations) and D15 (workspace profile); constrained by D12 (operator trust), D16 (one memory writer) and D17 (the host's own root-written lists). Applies to the full profile only. A pods-only node has nothing here to apply.
+**Draft for the operator, 17 December 2026, revised the same day after a review against the code. Not agreed, not built.** Extends D08 (operations) and D15 (workspace profile); constrained by D12 (operator trust), D16 (one memory writer) and D17 (the host's own root-written lists). Applies to the full profile only. A pods-only node has nothing here to apply.
 
 ### The problem
 

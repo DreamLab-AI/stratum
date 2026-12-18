@@ -4,7 +4,7 @@
 
 ## D26 · `member-retire` removes a purged member's host services, so a returning key starts empty
 
-**Draft for the operator, 18 December 2026, revised the same day after an advisor's check against the code. Not agreed, not built.** Extends D08 (operations) and D25 (host services for a member); constrained by D10 (a key is the principal), D12 (operator trust), D16 (one memory writer) and D17 (the host's own root-written lists). Applies to the full profile only.
+**Draft for the operator, 18 December 2026, revised the same day after a review against the code. Not agreed, not built.** Extends D08 (operations) and D25 (host services for a member); constrained by D10 (a key is the principal), D12 (operator trust), D16 (one memory writer) and D17 (the host's own root-written lists). Applies to the full profile only.
 
 ### The problem
 
