@@ -2,7 +2,7 @@
 
 Signed exports in the RuVector Format (RVF), packed and verified offline, with an optional local MCP socket. A sidecar of [Stratum](../../README.md): not published to crates.io, not part of the `stratum` command, and not started by anything in this repository.
 
-The user guide is [`docs/rvf-exports.md`](../../docs/rvf-exports.md). This file is for whoever builds, reviews or changes the sidecar.
+The user guide is [`docs/guides/rvf-exports.md`](../../docs/guides/rvf-exports.md). This file is for whoever builds, reviews or changes the sidecar.
 
 ```console
 $ cargo build --release --manifest-path sidecars/stratum-rvf/Cargo.toml

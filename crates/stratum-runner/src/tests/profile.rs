@@ -1004,6 +1004,12 @@ fn h8_nothing_shipped_for_a_workspace_names_a_host_outside_the_node() {
         "workhorse/meta-tools.toml",
         "examples/profile.example.toml",
         "examples/profile.gateway.example.toml",
+        // The routes an operator opts into by appending a fragment to the
+        // profile: they left the default profile, not the rule.
+        "examples/perplexity.profile.inc.toml",
+        "examples/consultant-perplexity.profile.inc.toml",
+        "examples/consultant-deepseek.profile.inc.toml",
+        "examples/owner-memory.profile.inc.toml",
     ] {
         let text = std::fs::read_to_string(format!("{root}{file}")).expect(file);
         let mut strings = Vec::new();

@@ -2,13 +2,13 @@
 
 A member can install a tool once and call it from the CLI, Codex, Claude Code or another MCP client. Each installation has its own pod grant, key, worker and call queue. The operator approves an immutable image. The member reviews the grant and chooses which assistants can call the tools. This first version serves members of the local node.
 
-For the wider design, see [how to choose a job, sidecar or broker](design/extensions.md) and the [extension checks](expectations/extensions.md). The example below exercises the local sidecar contract.
+For the wider design, see [how to choose a job, sidecar or broker](../design/extensions.md) and the [extension checks](../expectations/extensions.md). The example below exercises the local sidecar contract.
 
 ## Try the echo application
 
-Use a **development node** with a runner. Build the controller and pod proxy from this checkout. The published alpha.28 libraries predate the sidecar profile. For the [image build](../deploy/README.md), pass `--build-arg STRATUM_LIBRARIES=source` for the workspace targets, including the node and proxy. Keep development tags separate from release tags. The CLI bundled inside the node image still comes from the pinned release. Build the operator and member CLI from this checkout with `cargo install --locked --path crates/stratum-node-cli`.
+Use a **development node** with a runner. Build the controller and pod proxy from this checkout. The published alpha.28 libraries predate the sidecar profile. For the [image build](../../deploy/README.md), pass `--build-arg STRATUM_LIBRARIES=source` for the workspace targets, including the node and proxy. Keep development tags separate from release tags. The CLI bundled inside the node image still comes from the pinned release. Build the operator and member CLI from this checkout with `cargo install --locked --path crates/stratum-node-cli`.
 
-In the tenant daemon's host shell, build the [SDK example](../crates/stratum-node-sdk/examples/echo_sidecar.rs). Replace the sample image ID with the one the runner sees.
+In the tenant daemon's host shell, build the [SDK example](../../crates/stratum-node-sdk/examples/echo_sidecar.rs). Replace the sample image ID with the one the runner sees.
 
 ```sh
 docker build -f deploy/Dockerfile --target echo-sidecar \
@@ -49,7 +49,7 @@ In `stratum tui`, press **A** for Applications. Use **j/k** to select an entry, 
 
 For a trusted local MCP client, set its stdio command to `stratum` and arguments to `["app", "mcp", "<installation-id>"]`. Supply the same origin and key file settings as above. This authorises the client to invoke **every tool in that installation**. The bridge has no install, consent, lifecycle or administrative tools. Every call goes through signed member dispatch.
 
-For an isolated workspace, keep the key outside the workspace. Run a **member-private** [Stratum hub](../crates/stratum-hub/README.md) under a dedicated account with a private socket directory. Only that member's workspace may reach the socket. Never put it on a node-wide sidecar volume. Replace the example ID everywhere with the member's installation ID. The hub account must be able to read the member key and execute the source-built CLI.
+For an isolated workspace, keep the key outside the workspace. Run a **member-private** [Stratum hub](../../crates/stratum-hub/README.md) under a dedicated account with a private socket directory. Only that member's workspace may reach the socket. Never put it on a node-wide sidecar volume. Replace the example ID everywhere with the member's installation ID. The hub account must be able to read the member key and execute the source-built CLI.
 
 ```toml
 socket_dir = "/run/member-apps"
@@ -92,7 +92,7 @@ stratum-skills build --strict --source "$SOURCE" --catalogue deploy/skills/catal
 stratum-skills profile check --profile "$NEW_STORE/profile.toml" --mcp deploy/workhorse/mcp.json
 ```
 
-Use a fresh destination. You can also pass [a project overlay](crates/stratum-skills.md#reviewed-project-replacements). Discard unsuccessful builds. The combined store is private and includes the merged profile. Keep a copy of the last working store.
+Use a fresh destination. You can also pass [a project overlay](../crates/stratum-skills.md#reviewed-project-replacements). Discard unsuccessful builds. The combined store is private and includes the merged profile. Keep a copy of the last working store.
 
 1. Prepare a dedicated operator-owned host directory outside all workspace, relay, project and bridge paths. Under it create one directory per member’s full lowercase public key hex. Never give a workspace access to this parent. Check actual mount paths for aliases and symlinks. Runner overlap checks are lexical.
 2. Under each owner place the reviewed store at `skills/` and the private hub’s socket directory at `sockets/`. Give the tenant-mapped workspace UID 65532 read and traverse access to its store and permission to connect to its sockets. Keep keys elsewhere. The hub can bind through a short path in its own mount namespace to stay within the Unix socket path limit. For owners without applications, provide an ordinary reviewed store and an empty sockets directory.

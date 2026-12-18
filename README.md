@@ -6,7 +6,7 @@
 
 Give a teammate a coding workspace, run a report every morning or share a folder with someone on another node. Each member signs requests with their own Nostr key. Files live in a [Solid pod](https://solidproject.org/). The operator approves software and controls the host, so [host trust matters](#who-you-trust).
 
-**Rust** · **AGPL-3.0-only** · [Alpha.28 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.28) · [Set up a node](docs/quick-start.md) · [Open the TUI](#operator-tui) · [Host results](#maturity)
+**Rust** · **AGPL-3.0-only** · [Alpha.28 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.28) · [Set up a node](docs/guides/quick-start.md) · [Open the TUI](#operator-tui) · [Host results](#maturity)
 
 ## At a glance
 
@@ -82,7 +82,7 @@ Use `--no-splash` to go straight to the tabs. For a bounded page of audit events
 
 ### Your pod, under your key
 
-Open the [front page](docs/web-surface.md) to upload a note, fetch a report or manage an application. A NIP-07 browser extension signs each request, just as the CLI signs with your local key file. The gate checks membership and the signature. The pod server enforces the folder permissions.
+Open the [front page](docs/guides/web-surface.md) to upload a note, fetch a report or manage an application. A NIP-07 browser extension signs each request, just as the CLI signs with your local key file. The gate checks membership and the signature. The pod server enforces the folder permissions.
 
 <p align="center"><img src="assets/tour/pod.svg" width="800" alt="Signed requests from your computer or browser pass through the gate. A visitor without a key can only fetch a validated public profile card."></p>
 
@@ -90,7 +90,7 @@ The public exception is `profile/card.jsonld`. The gate serves it unsigned only 
 
 ### Notes that follow you
 
-Edit a folder in Obsidian or another editor. [`stratum vault`](docs/vault-sync.md) mirrors it into your pod. A push writes the manifest last, so an interrupted upload leaves the previous revision readable. The pod stores files by hash, which means you cannot share a single note by name.
+Edit a folder in Obsidian or another editor. [`stratum vault`](docs/guides/vault-sync.md) mirrors it into your pod. A push writes the manifest last, so an interrupted upload leaves the previous revision readable. The pod stores files by hash, which means you cannot share a single note by name.
 
 <p align="center"><img src="assets/tour/vault-sync.svg" width="800" alt="Two copies of a notes folder sync through a pod. When both edit Plan.md, the local edit survives in a separate conflict file."></p>
 
@@ -107,11 +107,11 @@ Shortened output from the host run, with names changed and comments added.
 
 ### Applications as sealed jobs
 
-Run an approved image on demand or [schedule it](docs/scheduled-jobs.md) with a cron expression such as `30 6 * * *` and `--tz Europe/London`. After downtime, Stratum makes up at most the latest missed run, or skips it with `--missed skip`. Each installation runs one job at a time.
+Run an approved image on demand or [schedule it](docs/guides/scheduled-jobs.md) with a cron expression such as `30 6 * * *` and `--tz Europe/London`. After downtime, Stratum makes up at most the latest missed run, or skips it with `--missed skip`. Each installation runs one job at a time.
 
-The source build also supports [one-off jobs](docs/scheduled-jobs.md#run-once-at-a-future-utc-minute). For example, `--calendar "once 2030-01-01T02:00Z" --missed skip` schedules one report and skips it if the node is more than five minutes late.
+The source build also supports [one-off jobs](docs/guides/scheduled-jobs.md#run-once-at-a-future-utc-minute). For example, `--calendar "once 2030-01-01T02:00Z" --missed skip` schedules one report and skips it if the node is more than five minutes late.
 
-A project can tie the next run to the previous result. For example, a nightly review job can require the SHA-256 of the last saved rotation before changing the queue. The [calendar extension test](docs/scheduled-jobs.md#test-a-local-calendar-extension) checks this handoff with a member upload between scheduled runs.
+A project can tie the next run to the previous result. For example, a nightly review job can require the SHA-256 of the last saved rotation before changing the queue. The [calendar extension test](docs/guides/scheduled-jobs.md#test-a-local-calendar-extension) checks this handoff with a member upload between scheduled runs.
 
 #### One report, two folders
 
@@ -123,9 +123,9 @@ Suppose you want a daily inventory of files. The bundled [report application](cr
 2. **The runner starts the job** with a read-only root and no network interface. A socket connects it to a proxy that checks the run's lease. The signer holds a separate key for this installation.
 3. **You fetch the result** from `reports/`. Run `stratum app withdraw <installation>` to stop active work, remove the grant and destroy the installation key.
 
-**Supervised sidecars** in the source build let you keep a tool available between calls. Install it once, see when it is ready with `stratum app capabilities`, then call it from the CLI or an MCP client. You can stop it while keeping the grant. [Try the echo sidecar and connect an assistant](docs/pod-applications.md).
+**Supervised sidecars** in the source build let you keep a tool available between calls. Install it once, see when it is ready with `stratum app capabilities`, then call it from the CLI or an MCP client. You can stop it while keeping the grant. [Try the echo sidecar and connect an assistant](docs/guides/pod-applications.md).
 
-The [quick start](docs/quick-start.md) walks through this example. Other apps can request [secrets](docs/scheduled-jobs.md#secrets) once per run. [Outbound access](docs/scheduled-jobs.md#approved-egress) defaults to off and requires a manifest declaration, operator approval, an enabled node and member consent.
+The [quick start](docs/guides/quick-start.md) walks through this example. Other apps can request [secrets](docs/guides/scheduled-jobs.md#secrets) once per run. [Outbound access](docs/guides/scheduled-jobs.md#approved-egress) defaults to off and requires a manifest declaration, operator approval, an enabled node and member consent.
 
 <details>
 <summary>Follow the lease, secret and egress sockets through a run</summary>
@@ -147,7 +147,7 @@ stratum attach project
 
 `app capabilities` lists your installed services. `attach project` opens or resumes a private tmux session called `project`. Omit the name for `main`. Press `Ctrl-b d` to detach, then repeat the attach command to return. The session name does not select a repository or grant access to another node.
 
-A single [TOML profile](docs/workspace-defaults.md) supplies tools and instructions to Claude Code, Codex, agy and OpenCode. The operator can [mount named projects](docs/project-mounts.md) into the workspace.
+A single [TOML profile](docs/guides/workspace-defaults.md) supplies tools and instructions to Claude Code, Codex, agy and OpenCode. The operator can [mount named projects](docs/guides/project-mounts.md) into the workspace.
 
 <p align="center"><img src="assets/tour/workspace.svg" width="800" alt="Four coding tools share one profile. Unix sockets connect the workspace to the egress proxy, sidecars, MCP hub, personal memory and model gateway."></p>
 
@@ -159,37 +159,37 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 <img src="assets/tour/application.svg" width="100%" alt="Ada and Sam install the same notes tool. Each installation has a private key, queue and grant for its own folder.">
 
-**Try a sidecar.** Follow the [local extension test](docs/pod-applications.md#check-a-local-extension) to make a signed call, check that a second member cannot use the first member’s installation and see what happens when the service stops.
+**Try a sidecar.** Follow the [local extension test](docs/guides/pod-applications.md#check-a-local-extension) to make a signed call, check that a second member cannot use the first member’s installation and see what happens when the service stops.
 
 | When you need to… | Choose | Example |
 |---|---|---|
 | Teach several coding assistants the same procedure | [Workspace skill](docs/crates/stratum-skills.md) | Review a pull request against its exact commit |
 | Run a tool beside the member’s files | [Optional workspace command](docs/crates/stratum-skills.md#optional-workspace-commands) | Resize a set of project images with ImageMagick |
-| Keep a tool ready for interactive use | [Supervised sidecar](docs/pod-applications.md) | Check a Markdown snapshot or compare paired test results |
-| Coordinate parallel work | [Member application](docs/pod-applications.md#per-member-workhorse-stores) | Reserve independent tasks and review results in a private pod before combining them |
-| Run a bounded task at a set time | [Calendar job](docs/scheduled-jobs.md) | Rotate a nightly review queue or check a weekly batch of podcast evidence in the member’s pod |
+| Keep a tool ready for interactive use | [Supervised sidecar](docs/guides/pod-applications.md) | Check a Markdown snapshot or compare paired test results |
+| Coordinate parallel work | [Member application](docs/guides/pod-applications.md#per-member-workhorse-stores) | Reserve independent tasks and review results in a private pod before combining them |
+| Run a bounded task at a set time | [Calendar job](docs/guides/scheduled-jobs.md) | Rotate a nightly review queue or check a weekly batch of podcast evidence in the member’s pod |
 | Share an expensive local service | [Operator broker](docs/design/extensions.md) | Meter model or speech calls per installation |
 | Look up library documentation | [Member application binding](docs/crates/stratum-skills.md#named-applications) | Resolve a public library and check which version the documentation covers |
 
 **Check what is installed.** Run `stratum app capabilities` with your member identity. Inside a coding workspace, run `stratum-skills check` to find missing commands, services and credentials. A skill teaches a procedure. It cannot give itself permission to run a tool.
 
-[Explore project extensions](docs/extension-examples.md) for coding reviews, private browser sessions, model routing, maps, CAD, publishing and scheduled improvement proposals. Projects supply these separately. The [catalogue builder](docs/crates/stratum-skills.md#named-applications) binds each workflow to the member’s installation.
+[Explore project extensions](docs/guides/extension-examples.md) for coding reviews, private browser sessions, model routing, maps, CAD, publishing and scheduled improvement proposals. Projects supply these separately. The [catalogue builder](docs/crates/stratum-skills.md#named-applications) binds each workflow to the member’s installation.
 
 ### Nodes that talk to each other
 
 Each administrator signs an introduction naming the peer, direction and message kinds. Nodes accept messages only from introduced peers. Each message is wrapped for its recipient and travels over TLS 1.3 with hybrid post-quantum key exchange.
 
-**Choose what to share.** Use a [personal grant](docs/memory-grants.md) for scoped reads across nodes. For a shared notebook, [team memory](docs/team-memory.md) supports readers, contributors and curators behind a trusted broker. It runs separately from personal recall.
+**Choose what to share.** Use a [personal grant](docs/guides/memory-grants.md) for scoped reads across nodes. For a shared notebook, [team memory](docs/guides/team-memory.md) supports readers, contributors and curators behind a trusted broker. It runs separately from personal recall.
 
 <p align="center"><img src="assets/tour/nodes.svg" width="800" alt="A named person on node B signs a request. Node A checks the memory grant and sends a wrapped answer through the relay. Node B deletes the answer after it is read."></p>
 
 For temporary notes in native tenant memory, set [a lifetime in seconds](docs/crates/stratum-memory.md#tenant-entry-expiry) with `memory_store`. Expiry hides the entry from future reads, including grant requests. Stored copies can remain in backups.
 
-With a [memory grant](docs/memory-grants.md), you choose one person, the namespaces they may read and an expiry. The asking node holds the answer in plaintext until it is read. Share only material you would entrust to that operator.
+With a [memory grant](docs/guides/memory-grants.md), you choose one person, the namespaces they may read and an expiry. The asking node holds the answer in plaintext until it is read. Share only material you would entrust to that operator.
 
 ### Operations you can account for
 
-Stewards can invite people. Operators can also suspend access and free a departed member’s workspace slot. A hash-chained audit log records administrative changes, secret releases and egress use. Check [signed RVF exports](docs/rvf-exports.md) offline.
+Stewards can invite people. Operators can also suspend access and free a departed member’s workspace slot. A hash-chained audit log records administrative changes, secret releases and egress use. Check [signed RVF exports](docs/guides/rvf-exports.md) offline.
 
 <p align="center"><img src="assets/tour/operations.svg" width="800" alt="The audit chain links each administrative change to the previous one. Encrypted backups include pods but exclude workspaces. An upgrade compares state before and after recreating the runner and node."></p>
 
@@ -197,7 +197,7 @@ Stewards can invite people. Operators can also suspend access and free a departe
 
 ## Maturity
 
-Stratum is **alpha software**. Three nodes [migrated to alpha.28](docs/evidence/step-5/alpha28-host-run.md), including one with two active calendar schedules. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The vault trial covered a handful of notes on one machine. The time-zone trial awaits the 2027 clock changes. See the [external source review](docs/review/2026-12-external-review.md) for findings and their disposition.
+Stratum is **alpha software**. Three nodes [migrated to alpha.28](docs/evidence/step-5/alpha28-host-run.md), including one with two active calendar schedules. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The vault trial covered a handful of notes on one machine. The time-zone trial awaits the 2027 clock changes. See the [external source review](docs/reviews/2026-12-external-review.md) for findings and their disposition.
 
 **Upgrading from alpha.27? Back up first.** Alpha.28 moves the store from schema 10 to 11. The change is one way. Rollback requires restoring the backup. Upgrade `stratum` and `stratum-deploy` together if you use both. Read the [upgrade guide](deploy/README.md) and [outstanding host checks](deploy/README.md#what-has-not-been-run-on-a-host-alpha28).
 
@@ -205,7 +205,7 @@ Stratum is **alpha software**. Three nodes [migrated to alpha.28](docs/evidence/
 
 <a id="setting-up"></a>
 
-Start with a headless Linux host running systemd, cgroup v2 and Docker Compose. [Set up a node and run the report app](docs/quick-start.md) to claim the node, configure backups and invite your first member. For configuration help, [`stratum guide`](docs/guided-setup.md) lets a model propose changes for you to check. The experimental [`stratum-deploy`](docs/crates/stratum-deploy.md) handles host preparation, image builds and the host side of a claim paired with `stratum connect`. It still awaits a real host trial.
+Start with a headless Linux host running systemd, cgroup v2 and Docker Compose. [Set up a node and run the report app](docs/guides/quick-start.md) to claim the node, configure backups and invite your first member. For configuration help, [`stratum guide`](docs/guides/guided-setup.md) lets a model propose changes for you to check. The experimental [`stratum-deploy`](docs/crates/stratum-deploy.md) handles host preparation, image builds and the host side of a claim paired with `stratum connect`. It still awaits a real host trial.
 
 ## Who you trust
 
@@ -217,13 +217,13 @@ These limits apply even when the node is working as intended.
 
 - The MCP hub is shared by the whole node and suits a node with one operator. It authenticates callers by socket owner and file mode.
 - A job granted a member's workspace slot can read harness logins stored in it, unless the operator keeps them outside the slot (`--workspace-auth-root`).
-- Federation payloads are encrypted on a classical curve inside the hybrid TLS link, so federation is designed to carry no secrets. The answers to a memory grant travel this way, and rest in plaintext on the asking node until read, so grant only memory you would share on those terms. [Details](docs/memory-grants.md)
-- The operator can read every application secret, since they hold root. A compromised controller cannot read a stored secret, but it can plant or replace one and can have one released to a job it chooses. An application given a secret can send it anywhere it can reach, so rotate the credential if you doubt the application. [Details](docs/scheduled-jobs.md#secrets)
-- Egress limits destination names and ports. It cannot control what answers there. A job that can reach a destination can send it anything it can read, secrets included. A compromised controller can allow any destination for a run. The operator sees the metadata of the traffic. [Details](docs/scheduled-jobs.md#approved-egress)
+- Federation payloads are encrypted on a classical curve inside the hybrid TLS link, so federation is designed to carry no secrets. The answers to a memory grant travel this way, and rest in plaintext on the asking node until read, so grant only memory you would share on those terms. [Details](docs/guides/memory-grants.md)
+- The operator can read every application secret, since they hold root. A compromised controller cannot read a stored secret, but it can plant or replace one and can have one released to a job it chooses. An application given a secret can send it anywhere it can reach, so rotate the credential if you doubt the application. [Details](docs/guides/scheduled-jobs.md#secrets)
+- Egress limits destination names and ports. It cannot control what answers there. A job that can reach a destination can send it anything it can read, secrets included. A compromised controller can allow any destination for a run. The operator sees the metadata of the traffic. [Details](docs/guides/scheduled-jobs.md#approved-egress)
 
 ## Resources
 
-- [Deployment and recovery guide](deploy/README.md) · [Command-line reference](crates/stratum-node-cli/README.md) · [Crate documentation](docs/crates/)
+- [Documentation index](docs/README.md) · [Deployment and recovery guide](deploy/README.md) · [Command-line reference](crates/stratum-node-cli/README.md) · [Crate documentation](docs/crates/)
 - [Capabilities in full](docs/capabilities.md) · [Host status ledger](docs/status.md)
 - [Design decisions](docs/design/ADR.md) · [Domain model](docs/design/DDD.md) · [Earlier architecture diagrams](https://github.com/DreamLab-AI/VisionFlow/tree/main/docs/diagrams/stratum)
 - [Releases](https://github.com/DreamLab-AI/stratum/releases) · [Security reporting](SECURITY.md) · [Licence](LICENSE)

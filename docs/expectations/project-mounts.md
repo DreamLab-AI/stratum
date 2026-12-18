@@ -1,6 +1,6 @@
 # Project mounts expectations: host project directories in one member's workspace
 
-Source decision: D17 in [ADR](../design/ADR.md), extending D05 and D15. Operator guide: [project mounts](../project-mounts.md). Crate: [`stratum-runner`](../crates/stratum-runner.md).
+Source decision: D17 in [ADR](../design/ADR.md), extending D05 and D15. Operator guide: [project mounts](../guides/project-mounts.md). Crate: [`stratum-runner`](../crates/stratum-runner.md).
 
 ## Status of this contract
 
@@ -14,7 +14,7 @@ A host operator names, in a file only they write, host directories to bind into 
 |---|---|
 | Setting project mounts from node policy, the admin API or a member request | Which host paths a workspace sees is a host decision. No store, controller or wire change. |
 | A status field listing a workspace's project mounts | No existing surface reports a workspace's mounts (`POST /v1/workspaces/ensure` answers the container ID, the slot and `reused`; from alpha.24 the member's `POST /api/v1/sessions/attach` carries `reused` too). The member reads them in the workspace from `/proc/self/mountinfo` (`findmnt`). |
-| `nosuid`, `nodev` on the bind | The Engine API takes neither for a bind. `no-new-privileges` and dropped capabilities cover what `nosuid` would. Nothing covers `nodev`: a device node already in a source can be opened from the workspace if its permissions allow. The operator keeps device nodes out of sources ([guide](../project-mounts.md)). |
+| `nosuid`, `nodev` on the bind | The Engine API takes neither for a bind. `no-new-privileges` and dropped capabilities cover what `nosuid` would. Nothing covers `nodev`: a device node already in a source can be opened from the workspace if its permissions allow. The operator keeps device nodes out of sources ([guide](../guides/project-mounts.md)). |
 | Checking a source's filesystem facts at runner start under Compose | The runner, in its container, cannot see host paths. `stratum-runner check-project-mounts`, run on the host, checks them (PM20). |
 | Mounts in jobs, scheduled jobs or application jobs | Never: a job is not the member at a terminal. |
 

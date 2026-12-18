@@ -1,6 +1,6 @@
 # stratum-web
 
-The view layer of [the web front page](../web-surface.md): Rust compiled to WebAssembly with `wasm-bindgen` and `web-sys`. Unpublished (`publish = false`).
+The view layer of [the web front page](../guides/web-surface.md): Rust compiled to WebAssembly with `wasm-bindgen` and `web-sys`. Unpublished (`publish = false`).
 
 Contract: [web surface expectations](../expectations/web-surface.md).
 

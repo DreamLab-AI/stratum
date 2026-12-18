@@ -13,7 +13,7 @@ An agent in a pod reads and writes durable notes through six tools: `memory_stor
 - **`stratum`**: this server's own table `memory_entries(namespace, key, value text, tags text[], created_at, updated_at, tsv, expires_at)`, created at start if absent. Search is full text plus `ILIKE`. Reads and writes are allowed. Semantic recall is optional.
 - **`agentbox`**: a table **shared** with an older, governed memory server (`id`, `value jsonb`, `metadata jsonb`, `embedding ruvector(384)`). The governed server enforces many rules this one does not, so under decision D16 this mode is **read-only** here until a conformance suite passes.
 
-The [team memory service](../team-memory.md) uses a separate database and broker-only socket. It cannot be combined with either tenant vectors or a grant socket.
+The [team memory service](../guides/team-memory.md) uses a separate database and broker-only socket. It cannot be combined with either tenant vectors or a grant socket.
 
 ## Optional tenant semantic search
 
@@ -186,7 +186,7 @@ Every connection setting has a flag and a variable; a flag given on the command 
 | `--schema` | `STRATUM_MEMORY_SCHEMA` | `auto` | `auto`, `stratum` or `agentbox` (above). |
 | `--compact-search` | — | off | Read-only shared-schema comparison with compact search responses. |
 | `--tenant-vectors` | — | off | `new` or `backfill` for one standalone tenant. Requires a pinned embedding endpoint. |
-| `--team-space` | — | off | [Dedicated team service](../team-memory.md) for the operator broker. |
+| `--team-space` | — | off | [Dedicated team service](../guides/team-memory.md) for the operator broker. |
 | `--embed-url` | `STRATUM_MEMORY_EMBED_URL` | none | An OpenAI-compatible embeddings endpoint. With none, the server stores text only and `memory_health` says `degraded`. |
 | `--embed-fingerprint` | `STRATUM_MEMORY_EMBED_FINGERPRINT` | none | [Effective model fingerprint](#verify-embedding-identity) to verify at startup and during use. |
 | `--embed-model` | `STRATUM_MEMORY_EMBED_MODEL` | `bge-small-en-v1.5` | The model name sent to `--embed-url`. |

@@ -1,6 +1,6 @@
 # Step 4f expectations, slice 1: calendar schedules and fair limits
 
-Roadmap: [Step 4f](../design/roadmap.md) ("Calendar schedules, signer-held secrets released per lease, and network egress to destinations the administrator approves per application (LAN and external separately, both off by default), for every member"). Source decisions: D05, D12 and D15 item 4 ("Scheduled autonomous work is a job under Step 4f, never a workspace daemon") in [ADR](../design/ADR.md); the execution rule and the audit exclusions in [DDD](../design/DDD.md); and the [Step 3b contract](step-3b.md), which this slice changes in the places listed under [Changes to earlier contracts](#changes-to-earlier-contracts). Guide: [scheduled jobs](../scheduled-jobs.md).
+Roadmap: [Step 4f](../design/roadmap.md) ("Calendar schedules, signer-held secrets released per lease, and network egress to destinations the administrator approves per application (LAN and external separately, both off by default), for every member"). Source decisions: D05, D12 and D15 item 4 ("Scheduled autonomous work is a job under Step 4f, never a workspace daemon") in [ADR](../design/ADR.md); the execution rule and the audit exclusions in [DDD](../design/DDD.md); and the [Step 3b contract](step-3b.md), which this slice changes in the places listed under [Changes to earlier contracts](#changes-to-earlier-contracts). Guide: [scheduled jobs](../guides/scheduled-jobs.md).
 
 ## Status of this contract
 
@@ -254,7 +254,7 @@ Left as they were: B4 (guided setup may set the three limits), B6 (the `overlap`
 
 # Step 4f, slice 2: secrets held by the signer, released per lease
 
-Source: section 4 of the Step 4f design, with its decisions taken as recommended: backups carry no secret values (decision 4) and the signer verifies the member's signature on a secret itself (decision 11). This slice adds schema 8 (`installation_secret`), so a node upgraded from schema 7 migrates once more and cannot go back ([upgrade notes](../../deploy/README.md)). Guide: [scheduled jobs](../scheduled-jobs.md#secrets).
+Source: section 4 of the Step 4f design, with its decisions taken as recommended: backups carry no secret values (decision 4) and the signer verifies the member's signature on a secret itself (decision 11). This slice adds schema 8 (`installation_secret`), so a node upgraded from schema 7 migrates once more and cannot go back ([upgrade notes](../../deploy/README.md)). Guide: [scheduled jobs](../guides/scheduled-jobs.md#secrets).
 
 **What a secret is.** One member's credential for a service outside the node, set by that member for one installation, under a name the application's manifest declares. The member's client encrypts the value with `age` to a post-quantum recipient that only the signer holds, and sends the ciphertext in an ordinary signed request. The signer verifies the member's signature itself, keeps the request as received, and releases the value once per lease to the pod proxy, which hands it to the job on the lease socket. No route returns a value to a member, an administrator or the controller.
 

@@ -8,7 +8,7 @@ A tenant is an admitted owner identified by a canonical did:nostr principal. An 
 
 Use [D20](extensions.md) to choose the execution model. A profile projects a skill and the member's selected clients. An installed application supplies its executable tools. A job owns scheduled work. A supervised sidecar serves repeated calls. Check current authority again when a tool is used, even if a client still lists it.
 
-The [local worker contract](../pod-applications.md) describes the implemented lease exchange. The delegated Tier 2 token and brokered services below remain design targets. Existing Agentbox code and measurements are reference material for extension authors. The [migration plan](agentbox-retirement.md) keeps estate configuration and startup scripts outside the workspace.
+The [local worker contract](../guides/pod-applications.md) describes the implemented lease exchange. The delegated Tier 2 token and brokered services below remain design targets. Existing Agentbox code and measurements are reference material for extension authors. The [migration plan](agentbox-retirement.md) keeps estate configuration and startup scripts outside the workspace.
 
 ## Instruction tiers
 

@@ -1,6 +1,6 @@
 # Multi-repo workspaces expectations: meta as an opt-in profile feature
 
-Roadmap: [Multi-repo workspaces](../design/roadmap.md). Needs the workspace profile of [Step 4b slice 2](step-4b-profile.md) (D15). What the feature is and how to turn it on: [multi-repo workspaces](../multi-repo-workspaces.md).
+Roadmap: [Multi-repo workspaces](../design/roadmap.md). Needs the workspace profile of [Step 4b slice 2](step-4b-profile.md) (D15). What the feature is and how to turn it on: [multi-repo workspaces](../guides/multi-repo-workspaces.md).
 
 ## Status of this contract
 

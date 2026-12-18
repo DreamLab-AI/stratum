@@ -2,7 +2,7 @@
 
 A Stratum node serves one page at its own address, such as `https://stratum.example/`. A member opens it in a browser to see their pod, upload and download files, look at their public profile card and see their applications. It does what a subset of the `stratum` command-line client does, for someone who would sooner not use a terminal.
 
-What it promises, and how each promise is checked: [the contract](expectations/web-surface.md). The page has been run once on a host, in Chrome, with a test signing provider built from PodKey's signing code and not the PodKey extension itself; how the page and PodKey behave together (WS92) has not been run ([host run](evidence/web-surface/host-run.md)).
+What it promises, and how each promise is checked: [the contract](../expectations/web-surface.md). The page has been run once on a host, in Chrome, with a test signing provider built from PodKey's signing code and not the PodKey extension itself; how the page and PodKey behave together (WS92) has not been run ([host run](../evidence/web-surface/host-run.md)).
 
 ## What you need
 
@@ -55,7 +55,7 @@ The pod screen lists the current folder, folders first. The trail at the top lea
 - **Preview** shows a file in the page only if it is plain text, JSON, or a PNG, JPEG, GIF or WebP image. Anything else, including web pages and SVG, is never shown: download it.
 - **Download** saves the file through the browser. The page never opens it.
 - **Delete** asks first, and cannot be undone. Folders and access-rules files (`.acl`) cannot be deleted from the page.
-- **Upload** takes one file of up to 50 MiB. The page reads the file on your device to compute its checksum, which your signature covers, then sends it. Names may use letters, digits, hyphen, full stop, underscore and tilde; the page proposes a name that fits and lets you change it. If a file of that name exists, nothing is written until you choose **Replace it**.
+- **Upload** takes one file of up to 50 MiB, or less where the node's `limits.max_pod_body_bytes` is lower (16 MiB by default); the node then refuses it as too large. The page reads the file on your device to compute its checksum, which your signature covers, then sends it. Names may use letters, digits, hyphen, full stop, underscore and tilde; the page proposes a name that fits and lets you change it. If a file of that name exists, nothing is written until you choose **Replace it**.
 - **New folder** opens a folder that does not exist yet. It comes into being when you upload the first file into it; an empty folder cannot be made.
 
 The list shows names only. The pod server's listing carries no sizes or dates.
@@ -91,10 +91,10 @@ stratum app cleanup <installation> --origin https://stratum.example
 
 ## What the page does not do
 
-Administration, exporting a pod, editing access rules, deleting folders, installing applications and the terminal are all in the `stratum` client: see the [command-line reference](../crates/stratum-node-cli/README.md).
+Administration, exporting a pod, editing access rules, deleting folders, installing applications and the terminal are all in the `stratum` client: see the [command-line reference](../../crates/stratum-node-cli/README.md).
 
 ## For operators
 
 There is nothing to switch on. A gate with a member directory serves the page at `/` on its canonical origin, from files compiled into the binary.
 
-**Pages on other sites.** The page is served only to the node's own origin. To let another site's pages, such as a forum at `https://forum.example`, call members' pods and the admission routes from the browser, list that origin in `node.browser_origins` (at most eight, `https://` only, live). Such a page may then also call the steward route, `POST /api/v1/steward/invitations`, signed by a key in `membership.stewards`. The gate then answers those pages' preflight requests and names their origin in its answers; it never allows credentials and never answers with `*`. Each request is still signed with the member's key over the node's own URL, `https://stratum.example/pods/…`, and judged exactly as before. Such a page cannot reach the front page, its assets, the tenant routes or the administrator API. A page on a listed origin that holds a member's key can do in the browser whatever that key can do elsewhere: list an origin only if you trust its pages with your members' keys. The [gate notes](crates/stratum-gate.md#forum-tier-additions-s1-browser-origins-s2-the-steward-route) say exactly what is answered. A server build needs no WebAssembly toolchain. To change the page, edit `crates/stratum-web` or `crates/stratum-web-core`, run `scripts/build-web.sh` and commit `crates/stratum-gate/web-dist/`.
+**Pages on other sites.** The page is served only to the node's own origin. To let another site's pages, such as a forum at `https://forum.example`, call members' pods and the admission routes from the browser, list that origin in `node.browser_origins` (at most eight, `https://` only, live). Such a page may then also call the steward route, `POST /api/v1/steward/invitations`, signed by a key in `membership.stewards`. The gate then answers those pages' preflight requests and names their origin in its answers; it never allows credentials and never answers with `*`. Each request is still signed with the member's key over the node's own URL, `https://stratum.example/pods/…`, and judged exactly as before. Such a page cannot reach the front page, its assets, the tenant routes or the administrator API. A page on a listed origin that holds a member's key can do in the browser whatever that key can do elsewhere: list an origin only if you trust its pages with your members' keys. The [gate notes](../crates/stratum-gate.md#forum-tier-additions-s1-browser-origins-s2-the-steward-route) say exactly what is answered. A server build needs no WebAssembly toolchain. To change the page, edit `crates/stratum-web` or `crates/stratum-web-core`, run `scripts/build-web.sh` and commit `crates/stratum-gate/web-dist/`.
