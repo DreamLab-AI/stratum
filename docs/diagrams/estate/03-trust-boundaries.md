@@ -5,6 +5,8 @@ area: estate
 governing: [docs/design/ADR.md, SECURITY.md]
 adrs: [D04, D12, D14]
 sources:
+  - deploy/README.md
+  - deploy/host/stratum-host.sh
   - deploy/compose.yml
   - deploy/tenant-compose.yml
   - docs/design/ADR.md
@@ -61,9 +63,9 @@ flowchart TB
 
 **Why it is this way.** Each listener is bound to the address it has on one network, through an alias that exists on that network alone, because a listener on every address let the pod server send a loopback `Host` header and be answered (`deploy/compose.yml:424-428`). D04 binds the pod server to the internal network only (`docs/design/ADR.md:24`).
 
-**Invariant:** the gate refuses a non-loopback listen address unless the private-network flag is set (`crates/stratum-gate/src/lib.rs:661-662`), and the compose file sets that flag for both services (`deploy/compose.yml:188`, `deploy/compose.yml:85`), so inside the containers the barrier is the network bind through an alias and not the loopback rule.
+**Invariant:** the gate refuses a non-loopback listen address unless the private-network flag is set (`crates/stratum-gate/src/lib.rs:1004`), and the compose file sets that flag for both services (`deploy/compose.yml:188`, `deploy/compose.yml:85`), so inside the containers the barrier is the network bind through an alias and not the loopback rule.
 
-**Invariant:** the pod server mounts no socket to the node and publishes no port, so the node dials the pod and never the reverse (`deploy/compose.yml:263-267`).
+**Invariant:** the pod server mounts no socket to the node and publishes no port, so the node dials the pod and never the reverse (`deploy/compose.yml:263-267`); what stops the pod reaching the node is that the node's administrator listener binds only the `node-admin-listener` alias on `node-edge` (`deploy/compose.yml:77-85`).
 
 ## ES-03.2 Which process holds which key
 
@@ -123,7 +125,7 @@ flowchart TB
 
 **Invariant:** the signer, controller and proxy run as one user, so the 0600 mode separates nothing between them and the separation is which volume each service mounts, which the compose file sets and the signer does not enforce (`crates/stratum-signer/src/server.rs:38-41`, `deploy/compose.yml:231-232`).
 
-**Open:** the lease and runner sockets are set to 0660 (`deploy/tenant-compose.yml:95`, `crates/stratum-pod-proxy/src/lib.rs:8`), a group-readable mode, and the group that holds access is set by host preparation outside the files cited here.
+The lease and runner sockets are set to 0660 (`deploy/tenant-compose.yml:95`, `crates/stratum-pod-proxy/src/lib.rs:8`); who may connect is decided by named ACL entries that the host script's item 6 sets on each bridge, not by a group (`deploy/host/stratum-host.sh:1655-1660`, `deploy/README.md:231`).
 
 ## ES-03.4 The workspace with no network and its host sockets
 

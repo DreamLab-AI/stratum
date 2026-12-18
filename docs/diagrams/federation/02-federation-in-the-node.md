@@ -138,7 +138,7 @@ sequenceDiagram
 
 **Invariant:** a wrap that reaches a node held after a restore is dropped before the signer is asked to unwrap it, and no inbox, deduplication or audit row is written, so the relay's replay after the release brings it back as new (`crates/stratum-controller/src/federation.rs:765-775`).
 
-**Tension:** the replay window is measured from the wrap's `created_at`, which the sender sets from its own clock (`crates/stratum-signer/src/custody.rs:1076`), so a sender whose clock is more than ten minutes ahead has every message refused, and the only sign on the receiving side is a warning in the log (`crates/stratum-controller/src/federation.rs:815-823`).
+**Debt:** the replay window is measured from the wrap's `created_at`, which the sender sets from its own clock (`crates/stratum-signer/src/custody.rs:1076`), so a sender whose clock is more than ten minutes ahead has every message refused, and the only sign on the receiving side is a warning in the log (`crates/stratum-controller/src/federation.rs:815-823`).
 
 ## FD-02.5 Trust withdrawal
 

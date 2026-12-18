@@ -131,7 +131,7 @@ sequenceDiagram
 
 **Why it is this way.** D14 requires post-quantum hybrid `age` recipients only and says never to fall back to a classical recipient or implement the recipient type in this repository (`docs/design/ADR.md:60`).
 
-**Invariant:** the header of an archive being read may hold at most one stanza per recipient plus age's one grease stanza (`crates/stratum-signer/src/archive.rs:22-23`).
+**Invariant:** the header of an archive being read may hold at most one stanza per recipient plus age's one grease stanza (`crates/stratum-signer/src/archive.rs:24`, `crates/stratum-signer/src/archive.rs:188`).
 
 ## ES-07.4 Federation TLS and payload layers
 
@@ -216,7 +216,7 @@ flowchart TB
 
 **Drift:** D14 says there is no SHA-1 anywhere (`docs/design/ADR.md:64`), while the sessions module computes the RFC 6455 WebSocket accept value with SHA-1 (`crates/stratum-node-core/src/sessions.rs:254`), and the node-core manifest declares the crate (`crates/stratum-node-core/Cargo.toml:33`).
 
-**Drift:** D14 names ChaCha20-Poly1305 for symmetric encryption (`docs/design/ADR.md:64`), while federation payloads use ChaCha20 with a separate HMAC-SHA256 as NIP-44 specifies (`crates/stratum-signer/src/nip44.rs:7-9`).
+**Tension:** D14's symmetric row names ChaCha20-Poly1305 (`docs/design/ADR.md:64`), while its federation row names NIP-44 (`docs/design/ADR.md:61`), whose cipher is ChaCha20 with HMAC-SHA256 (`crates/stratum-signer/src/nip44.rs:1-2`).
 
 **Open:** the table row for capability tokens names an algorithm allowlist and a move to ML-DSA-65 (`docs/design/ADR.md:63`), and a search of the crates at this commit finds no code that issues or checks a JWS, so the row has no implementation to compare.
 

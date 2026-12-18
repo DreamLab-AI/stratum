@@ -52,7 +52,7 @@ flowchart TB
     end
     HARD["every unit: NoNewPrivileges and ProtectSystem strict<br/>stratum-hub.service:48"]
     SHARE["hub and sidecar relay share one state directory<br/>and must run as the same user<br/>stratum-hub.service:71"]
-    SCR["stratum-host.sh writes per-slot units<br/>stratum-host.sh:1735"]
+    SCR["stratum-instance installs and enables stratum-egress-proxy@instance<br/>stratum-instance:120"]
     HARD --> GW
     HARD --> HUB
     HARD --> REL
@@ -103,7 +103,7 @@ stateDiagram-v2
 
 **Why it is this way.** Two nodes on one host must not be started with each other's ports, projects, directories or users, and the wrapper names none of them: everything host-specific is in the instance files (`deploy/host/stratum-instance:17`). It runs every Compose command as the instance's own user with a clean environment, because Compose prefers the caller's environment to the env file (`deploy/host/stratum-instance:587`). A wrong spelling of a key is refused, so a misspelt port cannot silently fall back to a Compose default (`deploy/host/stratum-instance:43`).
 
-**Invariant:** a started node whose resolved administrator listener is not bound through the alias is refused unless the instance file sets `STRATUM_ALLOW_ADMIN_LISTEN` to 1 (`deploy/host/stratum-instance:832`).
+**Invariant:** when the node service is started, a resolved administrator listener that is a definite exposure or a certain start failure is refused unless the instance file sets `STRATUM_ALLOW_ADMIN_LISTEN=1`; other deviations from the alias are warnings, and a release whose `compose.yml` has no alias is not checked (`deploy/host/stratum-instance:825-840`).
 
 ## OP-06.3 Host script stages
 
@@ -187,7 +187,7 @@ sequenceDiagram
 
 **Why it is this way.** PostgreSQL grants connect and temporary rights on a new database to every role, so the `REVOKE` is the isolation and a failure of it must stop the script, which `set -e` does (`deploy/stratum-memory-provision.sh:80`). The extension is created in a separate call because an image without it is tolerated, with a warning, and the database is still isolated (`deploy/stratum-memory-provision.sh:88`). The matching backup script is ND-07.5.
 
-**Invariant:** the script never takes the password from an argument or the environment; it is read from the 0600 file (`deploy/stratum-memory-provision.sh:25`).
+**Invariant:** the script never takes the password from an argument or the environment; it is read from the 0600 file (`deploy/stratum-memory-provision.sh:25-31`, `deploy/stratum-memory-provision.sh:49`).
 
 ## OP-06.6 GPU host layout
 
@@ -214,4 +214,4 @@ flowchart TB
 
 **Why it is this way.** The unit denies every device but three and caps memory and tasks, so a sandbox that goes wrong cannot take the host's GPU or memory (`deploy/gcpu/stratum-gcpu.service:25`). The route fragment grants two loopback model routes to intended members, and it is a fragment, not a whole gateway configuration (`deploy/gcpu/loom-routes.toml:1`).
 
-**Open:** `socket_owner` in the hub configuration is a placeholder comment, "set this to the one trusted operator's uid before installation" (`deploy/gcpu/gcpu.toml:1`); nothing in the cited files checks that it was changed from the shipped value.
+**Debt:** `socket_owner` in the hub configuration is a placeholder comment, "set this to the one trusted operator's uid before installation" (`deploy/gcpu/gcpu.toml:1`); nothing in the cited files checks that it was changed from the shipped value.

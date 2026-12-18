@@ -5,6 +5,9 @@ area: federation
 governing: [docs/design/ADR.md, docs/expectations/step-4e.md]
 adrs: [D07, D14]
 sources:
+  - crates/stratum-controller/src/federation.rs
+  - crates/stratum-node-core/src/event.rs
+  - crates/stratum-node-core/src/sessions.rs
   - crates/stratum-federation/src/lib.rs
   - crates/stratum-federation/src/client.rs
   - crates/stratum-federation/src/relay.rs
@@ -40,14 +43,14 @@ flowchart TB
     subgraph wire["transport"]
         CW["connect_ws: TCP, TLS, WebSocket upgrade<br/>crates/stratum-federation/src/client.rs:153"]
         TL["tls client_config and server_config<br/>crates/stratum-federation/src/tls.rs:85"]
-        WS["WsStream framing<br/>crates/stratum-federation/src/ws_io.rs:35"]
+        WS["WsStream framing<br/>crates/stratum-federation/src/ws_io.rs:25"]
     end
     subgraph relay["a relay"]
         RS["RelayServer.start_with_limits<br/>crates/stratum-federation/src/relay.rs:259"]
         HC["handle_connection per client<br/>crates/stratum-federation/src/relay.rs:361"]
         ST["RelayState: 4096 events, subscriptions<br/>crates/stratum-federation/src/relay.rs:21"]
     end
-    BIN["stratum-relay binary: listen, cert, key<br/>crates/stratum-federation/src/bin/stratum_relay.rs:39"]
+    BIN["stratum-relay binary: listen, cert, key<br/>crates/stratum-federation/src/bin/stratum_relay.rs:28"]
     PE --> CW
     SW --> CW
     CW --> TL
@@ -60,7 +63,7 @@ flowchart TB
 
 **Why it is this way.** D07 fixes the transport as node to node over a relay and says public relays are not used (`docs/design/ADR.md:61`). The crate does not choose which relay URL to dial, because that is node configuration.
 
-**Invariant:** relay URLs must start with `wss://` and contain no control or whitespace characters, so the client never speaks plaintext (`crates/stratum-federation/src/client.rs:50`).
+**Invariant:** relay URLs must start with `wss://` and contain no control or whitespace characters, so the client never speaks plaintext (`crates/stratum-federation/src/client.rs:42-52`).
 
 ## FD-01.2 Connect and TLS handshake
 
@@ -89,9 +92,8 @@ sequenceDiagram
 
 **Why it is this way.** D14 says Stratum's own TLS uses `rustls` with `aws-lc-rs`, preferring `X25519MLKEM768` (`docs/design/ADR.md:58`). A provider's group list is rebuilt with the hybrid group first and every default group after it (`crates/stratum-federation/src/tls.rs:65`).
 
-**Tension (ADR D14 vs code):** D07 and D14 state the relay link "runs over hybrid-key-exchange TLS" (`docs/design/ADR.md:61`), while the provider keeps the classical groups after the hybrid one, so a peer that offers only classical groups still completes a TLS 1.3 handshake (`crates/stratum-federation/src/tls.rs:69`).
+**Tension (ADR D14 vs code):** D14 states the relay link "runs over hybrid-key-exchange TLS" (`docs/design/ADR.md:61`), while the provider keeps the classical groups after the hybrid one, so a peer that offers only classical groups still completes a TLS 1.3 handshake (`crates/stratum-federation/src/tls.rs:69`). Nothing refuses a classical group: the client, the relay and the controller only log the negotiated group (`crates/stratum-federation/src/client.rs:249`, `crates/stratum-federation/src/relay.rs:377`, `crates/stratum-controller/src/federation.rs:568`).
 
-**Open:** the sources do not say whether anything refuses a connection whose recorded key exchange group is not the hybrid one; `HandshakeInfo` is returned for the caller to inspect (`crates/stratum-federation/src/tls.rs:40`).
 
 ## FD-01.3 WebSocket framing
 
@@ -114,7 +116,7 @@ flowchart TB
 
 **Why it is this way.** The framing is hand-written over the TLS stream, using the opcode and frame types of `stratum-node-core`, and not a WebSocket library. The tests pin the two refusals above (`crates/stratum-federation/src/ws_io.rs:228`, `crates/stratum-federation/src/ws_io.rs:241`).
 
-**Invariant:** the server end refuses an unmasked client frame and a declared length above its limit, and neither waits for a body that may never arrive (`crates/stratum-federation/src/ws_io.rs:183`, `crates/stratum-federation/src/ws_io.rs:241`).
+**Invariant:** the server end refuses an unmasked client frame and a declared length above its limit, and neither waits for a body that may never arrive (`crates/stratum-node-core/src/sessions.rs:345-346`, `crates/stratum-node-core/src/sessions.rs:369-370`).
 
 ## FD-01.4 LAN relay
 
@@ -138,9 +140,9 @@ flowchart TB
 
 **Why it is this way.** The relay must not be able to be made to grow. The store holds at most 4096 events and discards the oldest (`crates/stratum-federation/src/relay.rs:21`). A subscriber whose queue fills is closed rather than buffered (`crates/stratum-federation/src/relay.rs:201`). A replay step takes the lock afresh for at most 32 events so a non-reading client pins a bounded amount (`crates/stratum-federation/src/relay.rs:31`).
 
-**Invariant:** an event with a bad signature is answered `OK false` and never stored (`crates/stratum-federation/src/relay.rs:1214`).
+**Invariant:** an event with a bad signature is answered `OK false` and never stored (`crates/stratum-federation/src/relay.rs:497-510`, `crates/stratum-node-core/src/event.rs:286-290`).
 
-**Debt:** the relay has no write authorisation, so any client that can complete TLS may publish any validly signed event, and storage is first in, first out across all senders (`crates/stratum-federation/src/relay.rs:500`, `crates/stratum-federation/src/tls.rs:101`).
+**Debt:** the relay has no write authorisation, so any client that can complete TLS may publish any validly signed event, and storage is first in, first out across all senders (`crates/stratum-federation/src/relay.rs:500`, `crates/stratum-federation/src/relay.rs:188-191`, `crates/stratum-federation/src/tls.rs:128`).
 
 ## FD-01.5 Subscription lifetime and outage
 
@@ -163,7 +165,7 @@ stateDiagram-v2
 
 **Why it is this way.** The client's idle limit is longer than the relay's 300 seconds by design: a relay pings every quarter of its idle limit, so a live relay is heard from well inside 360 seconds (`crates/stratum-federation/src/client.rs:271`).
 
-**Open:** what happens next, whether a retry follows and how long it waits, is not in this crate; the function returns once and the caller owns reconnection (`crates/stratum-federation/src/client.rs:235`).
+The function returns once; the controller's subscription task reconnects after a fixed 2 s, on a clean end or an error, until shutdown (`crates/stratum-controller/src/federation.rs:678-705`, `crates/stratum-controller/src/federation.rs:56`).
 
 ## FD-01.6 The sidecar relay is a different relay
 

@@ -123,7 +123,7 @@ flowchart TB
 
 **Why it is this way.** Writing by rename means a reader never sees half a file and the daemon never opens a target file itself, so any open of a target is a viewer (`crates/stratum-telemetry/src/files.rs:53`). The probe's own recording stays in a private directory because only the directory of frames is mounted into workspaces.
 
-**Drift:** the file header says the daemon never opens a target file itself, while `held_since` and `absorb` read the peer history files in the same directory (`crates/stratum-telemetry/src/bridge.rs:279`, `crates/stratum-telemetry/src/files.rs:58`). They are not frame files, so demand ignores them (`crates/stratum-telemetry/src/demand.rs:64`).
+**Drift:** the file header says the daemon never opens a target file itself, while `held_since` and `absorb` read the peer history files in the same directory (`crates/stratum-telemetry/src/files.rs:9-10`, `crates/stratum-telemetry/src/bridge.rs:279`, `crates/stratum-telemetry/src/files.rs:58`). They are not frame files, so demand ignores them (`crates/stratum-telemetry/src/demand.rs:64`).
 
 ## FD-04.5 No traffic when idle
 
@@ -145,4 +145,4 @@ flowchart TB
 
 **Why it is this way.** Both sides hold the federation message list as a record, so telemetry that nobody reads would add rows to the audit and delivery paths for nothing. The unit restarts the daemon on failure and keeps its state and telemetry directories under the service manager's control (`deploy/host/stratum-telemetry.service:17`, `deploy/host/stratum-telemetry.service:21`).
 
-**Open:** the want's `since` field is the newest slot the asker holds, and nothing in these sources bounds how many history messages one want can produce beyond the two-hour backfill and the one-message size cap (`crates/stratum-telemetry/src/bridge.rs:387`, `crates/stratum-telemetry/src/wire.rs:127`).
+**Open:** nothing bounds how often a peer may send a new want, and each new want is answered with up to two hours of slots (`crates/stratum-telemetry/src/bridge.rs:9-11`, `crates/stratum-telemetry/src/bridge.rs:387`).

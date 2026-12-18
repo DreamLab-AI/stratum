@@ -5,6 +5,8 @@ area: operations
 governing: [deploy/README.md, docs/design/ADR.md, docs/design/extensions.md]
 adrs: [D01, D08, D21]
 sources:
+  - deploy/README.md
+  - deploy/host/stratum-host.sh
   - deploy/Dockerfile
   - deploy/Dockerfile.workspace
   - deploy/Dockerfile.workspace.harnesses
@@ -98,7 +100,7 @@ flowchart TB
 
 **Why it is this way.** There is no `depends_on` on purpose: Compose may stop or restart a dependent together with the service it depends on, and the node must stay up, degraded, while the signer is down (header comment at `deploy/compose.yml:30`). The controller itself waits for the signer and restarts until it answers (`deploy/compose.yml:33`). Ports are published only on `127.0.0.1` and the prefix must not be changed (`deploy/compose.yml:99`, `deploy/compose.yml:194`).
 
-**Invariant:** the signer, `keymove`, `signer-recipients`, `restore` and `purge` have no network at all (`deploy/compose.yml:143`, `deploy/compose.yml:289`, `deploy/compose.yml:381`).
+**Invariant:** the signer, `keymove`, `signer-recipients`, `restore` and `purge` have no network at all (`deploy/compose.yml:143`, `deploy/compose.yml:289`, `deploy/compose.yml:329`, `deploy/compose.yml:352`, `deploy/compose.yml:381`).
 
 **Invariant:** the administrator listener binds only the alias that exists on `node-edge`, not every network the node joins, so the pod server on `node-pod` cannot reach it (`deploy/compose.yml:84`, `deploy/compose.yml:85`).
 
@@ -134,7 +136,7 @@ flowchart TB
 
 **Why it is this way.** The signer is the only service that mounts the `keys` and `secrets` volumes, so the controller never holds key bytes (matching ND-06). The pod data is read-only for the node because it reads it to back it up and to measure free space (`deploy/compose.yml:113`). A backup beside the state it protects is not one, and the comment says to copy backups off the volume (`deploy/compose.yml:104`).
 
-**Open:** the lease bridge is read-write for the proxy and each job container mounts only its own lease directory, which the runner creates; the Compose file names the variable but not who owns the directory's mode on the host (`deploy/compose.yml:236`), which the host script in OP-06 sets.
+The host script's item 6 creates the lease bridge with its owner and ACLs (`deploy/host/stratum-host.sh:1655-1660`); the proxy makes each `<lease>/` 0750 and its socket 0660 (`deploy/compose.yml:233-234`).
 
 ## OP-05.4 Tenant project
 
@@ -163,7 +165,7 @@ flowchart TB
 
 **Why it is this way.** The runner is the only process that talks to the tenant daemon, builds every job container from a fixed profile, and acts only on containers labelled with its node DID (header at `deploy/tenant-compose.yml:7`). It has no network: the controller reaches it over a socket in the runner bridge.
 
-**Tension (Dockerfile user vs Compose user):** the `runner` image stage sets `USER 65532:65532` (`deploy/Dockerfile:288`) and the tenant project overrides it to `0:0` (`deploy/tenant-compose.yml:59`), because the tenant daemon's socket admits only its own user; the node project's rule "every service runs as 65532" does not hold for the runner.
+**Tension (Dockerfile user vs Compose user):** the `runner` image stage sets `USER 65532:65532` (`deploy/Dockerfile:288`) and the tenant project overrides it to `0:0` (`deploy/tenant-compose.yml:57-59`), because the tenant daemon's socket admits only its own user; the 65532 user of the node project's shared hardening block (`deploy/compose.yml:52-53`) does not reach the runner, which is in another project.
 
 **Invariant:** each bind is long-form with `create_host_path: false`, so a missing socket, bridge or slice stops the runner (`deploy/tenant-compose.yml:87`).
 
@@ -216,4 +218,4 @@ flowchart TB
 
 **Why it is this way.** This was found by measurement: without the flag every mount point was 0755 (comment at `deploy/Dockerfile:175`), and `--chmod` on `COPY` needs BuildKit, which the pinned `syntax` line selects. An existing volume keeps its first mode, so correcting the image does not correct a volume made earlier.
 
-**Drift:** the README records that the `0.1.0-alpha.19` images carry the mount points at mode 0755 and later images are built with 0700 (`deploy/README.md`), while the Dockerfile at this commit sets 0700 on every copy (`deploy/Dockerfile:220`, `deploy/Dockerfile:236`, `deploy/Dockerfile:254`); a volume created from an older image keeps the older mode.
+**Debt:** volumes created from the `0.1.0-alpha.19` images keep mode 0755 until the operator changes them; later images set 0700 on every mount point (`deploy/Dockerfile:220`, `deploy/Dockerfile:236`, `deploy/Dockerfile:254`), and the README gives the manual fix (`deploy/README.md:60`, `deploy/README.md:821`).

@@ -5,6 +5,8 @@ area: estate
 governing: [README.md, docs/design/ADR.md, docs/design/extensions.md]
 adrs: [D01, D20, D21]
 sources:
+  - deploy/host/tests/refresh-lock-test.sh
+  - deploy/refresh-lock.sh
   - Cargo.toml
   - deny.toml
   - clippy.toml
@@ -28,6 +30,12 @@ sources:
   - crates/stratum-gateway/Cargo.toml
   - crates/stratum-skills/Cargo.toml
   - crates/stratum-report/Cargo.toml
+  - crates/stratum-store/Cargo.toml
+  - crates/stratum-runner/Cargo.toml
+  - crates/stratum-node-cli/Cargo.toml
+  - crates/stratum-deploy/Cargo.toml
+  - crates/stratum-memory/Cargo.toml
+  - crates/stratum-e2e/Cargo.toml
   - deploy/host/stratum-host.sh
   - deploy/host/tests/stratum-host-test.sh
   - .github/workflows/ci.yml
@@ -62,6 +70,10 @@ flowchart TB
     end
     subgraph L2["Layer 2: on layer 1"]
         STORE["stratum-store, workspace pin<br/>Cargo.toml:23"]
+        GATE["stratum-gate<br/>crates/stratum-gate/Cargo.toml:28"]
+        RUN["stratum-runner<br/>crates/stratum-runner/Cargo.toml:55"]
+        MEM["stratum-memory<br/>crates/stratum-memory/Cargo.toml:20"]
+        CLI["stratum-node-cli<br/>crates/stratum-node-cli/Cargo.toml:39"]
         SDK["stratum-node-sdk<br/>crates/stratum-node-sdk/Cargo.toml:19"]
         EGR["stratum-egress<br/>crates/stratum-egress/Cargo.toml:29"]
         WEB["stratum-web<br/>wasm32 front page"]
@@ -71,6 +83,8 @@ flowchart TB
         PP["stratum-pod-proxy<br/>crates/stratum-pod-proxy/Cargo.toml:19"]
         GW["stratum-gateway<br/>crates/stratum-gateway/Cargo.toml:44"]
         REP["stratum-report<br/>from node-sdk"]
+        DEP["stratum-deploy, also node-cli by path<br/>crates/stratum-deploy/Cargo.toml:35"]
+        E2E["stratum-e2e, tests only<br/>crates/stratum-e2e/Cargo.toml:28"]
     end
     CORE --> CFG
     CORE --> SIG
@@ -90,13 +104,33 @@ flowchart TB
     EGR --> GW
     LOCK --> GW
     SDK --> REP
+    CORE --> STORE
+    CORE --> GATE
+    CORE --> CTRL
+    CORE --> PP
+    CORE --> EGR
+    CFG --> CTRL
+    WW --> CTRL
+    CFG -.->|dev only| STORE
+    GATE --> PP
+    GATE -.->|tests only| CTRL
+    CORE --> RUN
+    WW --> RUN
+    LOCK --> MEM
+    CORE --> CLI
+    CFG --> CLI
+    CORE --> DEP
+    CFG --> DEP
+    STORE --> DEP
+    CLI --> DEP
+    GATE -.-> E2E
 ```
 
-**What it shows.** Dependencies run strictly downwards from `stratum-node-core`, which declares no sibling. `stratum-controller` composes five siblings (`crates/stratum-controller/Cargo.toml:31-36`), and the pod proxy takes the gate, signer and wire crates (`crates/stratum-pod-proxy/Cargo.toml:19-22`). The gate itself depends only on node-core (`crates/stratum-gate/Cargo.toml:28`), and the controller takes it for tests alone (`crates/stratum-controller/Cargo.toml:52`). Six crates have no sibling dependency at all.
+**What it shows.** Dependencies run strictly downwards from `stratum-node-core`, which declares no sibling; the dotted edges are dev-dependencies (`crates/stratum-store/Cargo.toml:29`, `crates/stratum-controller/Cargo.toml:52`, `crates/stratum-e2e/Cargo.toml:28`). `stratum-controller` composes six siblings (`crates/stratum-controller/Cargo.toml:31-36`), and the pod proxy takes the gate, signer and wire crates (`crates/stratum-pod-proxy/Cargo.toml:19-22`). The gate itself depends only on node-core (`crates/stratum-gate/Cargo.toml:28`), and the controller takes it for tests alone (`crates/stratum-controller/Cargo.toml:52`). Eight crates have no sibling dependency at all: node-core, instance-lock, pod-launch, floor, hub, skills, sessions and fake-docker.
 
 **Why it is this way.** D01 says to split a module when custody, scaling or release ownership warrants it (`docs/design/ADR.md:21`). The gate, signer and store are separate crates because they run as separate processes with separate keys and volumes.
 
-**Invariant:** a sibling is only ever reached through the workspace table, which pins it with `=` (`Cargo.toml:21`), so two crates in the workspace cannot resolve to different sibling versions.
+**Invariant:** every sibling in the workspace table is pinned with `=` (`Cargo.toml:21`), so two crates that take a sibling through the table cannot resolve to different versions of it. One crate bypasses the table: `stratum-deploy` takes `stratum-node-cli` by path (`crates/stratum-deploy/Cargo.toml:35`), which `deny.toml:43-44` allows for unpublished crates.
 
 ## ES-01.2 Binary, crate and image
 
@@ -195,7 +229,7 @@ flowchart TB
 
 **Why it is this way.** The sidecar's manifest says the RVF crates bring a licence and an advisory the root policy does not accept, so the code, lock file and policy live apart (`sidecars/stratum-rvf/Cargo.toml:14-17`). The root exclusion carries the same reason (`Cargo.toml:4-6`).
 
-**Debt:** the sidecar's advisory exception expires on a date kept only in a comment, 2027-03-10 (`sidecars/stratum-rvf/deny.toml:26`); no check reads the comment.
+The sidecar's advisory exception carries a review date, 2027-03-10, in a comment (`sidecars/stratum-rvf/deny.toml:26`); CI fails once that date passes (`.github/workflows/ci.yml:164-181`).
 
 ## ES-01.5 Workspace lint and supply-chain policy
 
@@ -232,7 +266,7 @@ flowchart TB
 
 `expect_used` is allowed workspace-wide (`Cargo.toml:132`) while `unwrap_used` is a warning (`Cargo.toml:131`), so a panic by `expect` passes where one by `unwrap` is flagged.
 
-**Debt:** the one advisory ignore, basic-toml through the `age` crate, is reviewed by a date in a comment, 2027-03-12 (`deny.toml:14`), and `multiple-versions` is only a warning (`deny.toml:41`).
+**Debt:** `multiple-versions` is only a warning (`deny.toml:41`), so duplicate dependency versions do not fail the supply-chain job. The one advisory ignore, basic-toml through the `age` crate, carries a review date (`deny.toml:14`) that CI enforces (`.github/workflows/ci.yml:164-181`).
 
 ## ES-01.6 Release version flow
 
@@ -260,6 +294,6 @@ flowchart TB
 
 **Why it is this way.** Pre-release versions are not semver-compatible with one another, so siblings are pinned exactly (`Cargo.toml:18-20`). The release file sits beside the host script so a host with no repository can still check a relay (`deploy/host/stratum-host.sh:65`).
 
-**Debt:** the guard covers the host release file only. Nothing in the cited files ties the sidecar's own version to the root version, so a bump still touches that manifest by hand (`sidecars/stratum-rvf/Cargo.toml:3`, `Cargo.toml:9`).
+**Debt:** the sidecar's version is bumped by hand (`sidecars/stratum-rvf/Cargo.toml:3`). Only the release script catches a missed bump: `deploy/refresh-lock.sh:71-74` refuses to run while the sidecar names another version (tested at `deploy/host/tests/refresh-lock-test.sh:61`).
 
 The guard is a host-test case (`deploy/host/tests/stratum-host-test.sh:941`) that CI runs in its host-script job (`.github/workflows/ci.yml:120`).

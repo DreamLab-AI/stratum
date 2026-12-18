@@ -5,6 +5,8 @@ area: operations
 governing: [docs/guides/vault-sync.md]
 adrs: [D11]
 sources:
+  - docs/design/ADR.md
+  - crates/stratum-node-config/src/schema.rs
   - crates/stratum-node-cli/src/vault/mod.rs
   - crates/stratum-node-cli/src/vault/scan.rs
   - crates/stratum-node-cli/src/vault/merge.rs
@@ -139,7 +141,7 @@ classDiagram
 
 **Invariant:** a pod revision that is older than the one this folder last synced, or the same number with other contents, is refused with nothing changed, and the message says what to do if the pod was restored from an older backup (`crates/stratum-node-cli/src/vault/mod.rs:343`, `crates/stratum-node-cli/src/vault/mod.rs:346`).
 
-**Tension:** a file may be up to 50 MiB, the largest body any node accepts (`crates/stratum-node-cli/src/vault/manifest.rs:21`), while a default node refuses a body over 16 MiB and the engine keeps that figure as its default limit (`crates/stratum-node-cli/src/vault/mod.rs:214`). The scan therefore lists a 20 MiB file as syncable, and the upload then fails and reports the limit (`crates/stratum-node-cli/src/vault/mod.rs:1200`).
+**Debt:** a vault file may be up to 50 MiB, the most any node can be set to accept (`crates/stratum-node-cli/src/vault/manifest.rs:19-21`, `crates/stratum-node-config/src/schema.rs:656`), while a default node refuses a body over 16 MiB (`crates/stratum-node-config/src/schema.rs:658`). The client cannot read the node's setting, so the scan lists a 20 MiB file as syncable and the upload then fails and reports the limit (`crates/stratum-node-cli/src/vault/mod.rs:1200-1204`). The engine's 16 MiB constant only words a reset connection (`crates/stratum-node-cli/src/vault/mod.rs:211-214`).
 
 ## OP-03.4 Conflict states
 
@@ -194,4 +196,4 @@ flowchart TB
 
 **Invariant:** every upload re-reads the file and checks its digest against the one in the plan before it is sent (`crates/stratum-node-cli/src/vault/mod.rs:1193`).
 
-**Open:** the sources show no encryption step between reading a file and writing its bytes to the pod: `upload` reads the file and puts the bytes as they are (`crates/stratum-node-cli/src/vault/mod.rs:1193`, `crates/stratum-node-cli/src/vault/mod.rs:1194`). Who can read a member's pod is a question for the pod's access rules, and this topic's sources do not decide it.
+Files go to the pod as they are (`crates/stratum-node-cli/src/vault/mod.rs:1193-1194`); D12 makes client-side encryption of pod content a review trigger, not a decision (`docs/design/ADR.md:38`; ES-03 Open).

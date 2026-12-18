@@ -75,7 +75,7 @@ flowchart TB
 
 **Invariant:** a catalogue change is sent only when the host check has not refused, the DID is pinned, the link is up, no error is showing and no job is in flight; otherwise the screen says "Busy or disconnected" and the operator must refresh and review again (`crates/stratum-node-cli/src/tui.rs:1713`, `crates/stratum-node-cli/src/tui.rs:1721`).
 
-**Invariant:** the catalogue selection and the confirmation are tied to an application ID, never to a list position, and a refresh that changes the selected row cancels a pending confirmation (`crates/stratum-node-cli/src/tui/catalogue.rs:1`, `crates/stratum-node-cli/src/tui/catalogue.rs:16`).
+**Invariant:** the catalogue selection and the confirmation are tied to an application ID, never to a list position, and a refresh that changes the selected row cancels a pending confirmation (`crates/stratum-node-cli/src/tui/catalogue.rs:1-2`, `crates/stratum-node-cli/src/tui/catalogue.rs:16-23`).
 
 ## OP-02.2 Data refresh
 
@@ -181,4 +181,4 @@ The Coding screen lists four local tools and, if a member origin and key were gi
 
 **Invariant:** the Coding hand-off to a member workspace is the client's own `attach` command run with the member's key, so the member's credentials never pass through the operator's session (`crates/stratum-node-cli/src/tui/coding.rs:114`).
 
-**Open:** `tui_map.rs` is compiled only for tests, and it keeps the TUI and the commands from showing different words by reading the crate's source text, not by running either (`crates/stratum-node-cli/src/lib.rs:180`, `crates/stratum-node-cli/src/tui_map.rs:13`). Its own header says that it proves a command has not gone back to building its own text, and that it does not prove a call is reached.
+**Debt:** `tui_map.rs` is compiled only for tests, and it keeps the TUI and the commands from showing different words by reading the crate's source text, not by running either (`crates/stratum-node-cli/src/lib.rs:180-181`, `crates/stratum-node-cli/src/tui_map.rs:16-18`). Its own header says that it proves a command has not gone back to building its own text, and that it does not prove a call is reached.

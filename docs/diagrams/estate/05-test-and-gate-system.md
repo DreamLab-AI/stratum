@@ -60,7 +60,7 @@ flowchart TB
 
 **Invariant:** the workflow runs with read-only repository permissions (`.github/workflows/ci.yml:8-9`), and a docs warning fails the `check` job because `RUSTDOCFLAGS` is set to deny warnings (`.github/workflows/ci.yml:17`).
 
-**Debt:** the `aarch64` job repeats the `check` job's steps by hand rather than reusing them (`.github/workflows/ci.yml:296-301`, `.github/workflows/ci.yml:41-46`), so a step added to one must be copied to the other.
+**Debt:** the `aarch64` job repeats the `check` job's steps by hand rather than reusing them (`.github/workflows/ci.yml:297-302`, `.github/workflows/ci.yml:41-46`), so a step added to one must be copied to the other.
 
 ## ES-05.2 Test layers by crate
 
@@ -94,7 +94,7 @@ flowchart TB
 
 **Why it is this way.** The bundle is committed so a server build needs no wasm toolchain, and it runs in members' browsers with a signing extension behind it, so CI rebuilds it and fails on any difference (`.github/workflows/ci.yml:69-74`).
 
-**Invariant:** the end-to-end target fails and does not skip when the pod server variable is unset (`crates/stratum-e2e/Cargo.toml:13-14`, `crates/stratum-e2e/tests/e2e/main.rs:13-14`).
+**Invariant:** the end-to-end target fails and does not skip when the pod server variable is unset (`crates/stratum-e2e/tests/e2e/support/binaries.rs:32-45`).
 
 ## ES-05.3 End-to-end harness processes
 
@@ -124,7 +124,7 @@ flowchart TB
 
 **Why it is this way.** Every child is killed when its test ends whatever the outcome, and ports and directories are per test, so tests do not share state (`crates/stratum-e2e/tests/e2e/main.rs:3-7`).
 
-**Drift:** the crate documentation says the suite covers Steps 2 and 3a (`crates/stratum-e2e/src/lib.rs:1`, `crates/stratum-e2e/tests/e2e/main.rs:1`), while the module list holds the Step 3b scenarios, 3b1, 3b2 and 3b3 (`crates/stratum-e2e/tests/e2e/main.rs:36-41`).
+**Drift:** the test target's header says the suite covers Steps 2 and 3a (`crates/stratum-e2e/tests/e2e/main.rs:1`), while its module list holds the Step 3b scenarios (`crates/stratum-e2e/tests/e2e/main.rs:36-41`) and the crate's own header already names 3b-1 to 3b-3 (`crates/stratum-e2e/src/lib.rs:1`).
 
 ## ES-05.4 The fake engine against the real runner
 
@@ -156,7 +156,7 @@ sequenceDiagram
 
 **Debt:** the subset is kept in step with the runner's calls by a hand-copied list in the crate documentation (`crates/stratum-fake-docker/src/lib.rs:22-24`), so a new runner call surfaces as a 501 in a test and not as a compile error.
 
-**Tension:** the fake cannot show the mount namespace a real daemon gives a job, since the process sees host paths and the harness passes the bind sources as flags (`crates/stratum-fake-docker/src/lib.rs:53-57`), so isolation by mount is proved only on a host run.
+**Debt:** the fake cannot show the mount namespace a real daemon gives a job, since the process sees host paths and the harness passes the bind sources as flags (`crates/stratum-fake-docker/src/lib.rs:53-57`), so isolation by mount is proved only on a host run.
 
 ## ES-05.5 From expectation to test to evidence
 
@@ -189,7 +189,7 @@ stateDiagram-v2
 
 **Why it is this way.** D15 and D17 both use the wording "built ... accepted only on the host run" for their lifecycle (`docs/design/ADR.md:71`, `docs/design/ADR.md:115`).
 
-**Debt:** the mapping from scenarios to expectations lives in evidence files named in the crate documentation, not in a machine-checked index (`crates/stratum-e2e/src/lib.rs:13-16`).
+**Debt:** the mapping from scenarios to expectations lives in evidence files named in the crate documentation, not in a machine-checked index (`crates/stratum-e2e/src/lib.rs:16-20`).
 
 ## ES-05.6 Host-only checks that CI cannot run
 
@@ -218,4 +218,4 @@ flowchart TB
 
 **Why it is this way.** The host script hard-sets its `PATH`, so shims cannot reach it, and each case sources the script in a subshell and redefines the few functions that touch the host (`deploy/host/tests/stratum-host-test.sh:10-14`).
 
-**Open:** which acceptance runs have been made on an arm64 host, since CI proves the images build and the tests pass there and the workflow states that a running node is not proved (`.github/workflows/ci.yml:226`).
+**Open:** which acceptance runs have been made on an arm64 host, since CI proves the images build and the tests pass there and the workflow states that a running node is not proved (`.github/workflows/ci.yml:224-227`).

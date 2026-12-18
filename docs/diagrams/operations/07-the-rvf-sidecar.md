@@ -61,7 +61,7 @@ flowchart TB
 
 **Why it is this way.** Pack builds the store and pin under temporary names beside their destinations and renames both only when the store has been written, a pin described from it, and a verification of the pair has passed, so a failure leaves neither file (`sidecars/stratum-rvf/src/pack.rs:104`, `sidecars/stratum-rvf/src/pack.rs:84`). By default it refuses to overwrite either file, and it refuses the same path for both (`sidecars/stratum-rvf/src/pack.rs:58`, `sidecars/stratum-rvf/src/pack.rs:61`).
 
-**Invariant:** `pack` re-verifies its own output with the same `verify` before it places the files (`sidecars/stratum-rvf/src/pack.rs:104`).
+**Invariant:** `pack` re-verifies its own output with the same `verify` before it places the files (`sidecars/stratum-rvf/src/pack.rs:128`).
 
 ## OP-07.2 Witness chain
 
@@ -123,7 +123,7 @@ flowchart TB
 
 **Why it is this way.** The sidecar is offered to workspaces that may be adversarial, so every path is confined to one directory and there is no network code: the only listener is the Unix socket (`sidecars/stratum-rvf/src/serve.rs:14`). Packs run one at a time because a pack writes beside its destination under fixed temporary names (`sidecars/stratum-rvf/src/serve.rs:164`).
 
-**Tension (path-name confinement vs a racing writer):** confinement checks a path and then uses it in two steps, so a process that can rename directories inside the root between them can still win a race; the module states this as a limit of confinement by path name without `openat2` and says the root should be a directory only the operator and the sidecar write (`sidecars/stratum-rvf/src/confine.rs:21`, `sidecars/stratum-rvf/src/confine.rs:22`).
+**Debt:** confinement checks a path and then uses it in two steps, so a process that can rename directories inside the root between them can still win a race; the module states this as a limit of confinement by path name without `openat2` and says the root should be a directory only the operator and the sidecar write (`sidecars/stratum-rvf/src/confine.rs:19-23`).
 
 ## OP-07.4 Pin and refusal cases
 

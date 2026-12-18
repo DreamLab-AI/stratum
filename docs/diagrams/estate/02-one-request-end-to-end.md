@@ -67,7 +67,7 @@ sequenceDiagram
 
 **Why it is this way.** D04 puts a thin gate in front of the pod server, verifying the request far enough to identify the requester, enforcing membership for owner and requester, then forwarding the original `Authorization` header (`docs/design/ADR.md:24`). The decisions are kept in one function, in the contract's order, and the lint exception says so (`crates/stratum-gate/src/handler.rs:1336`).
 
-**Invariant:** the exchange with the pod runs in a spawned task that holds the write permit, the body reservations and the request until it ends, and marks the node unanswered if the exchange failed after a permit was taken (`crates/stratum-gate/src/handler.rs:1605`).
+**Invariant:** the exchange with the pod runs in a spawned task that holds the write permit, the body reservations and the request until it ends, and marks the node unanswered if the exchange failed after a permit was taken (`crates/stratum-gate/src/handler.rs:1604-1613`).
 
 ## ES-02.2 The refusal ladder in order
 
@@ -212,11 +212,11 @@ sequenceDiagram
     PS-->>GT: 401 from the pod server
     GT-->>PP: relayed
     PP-->>JB: pod_auth_refused (crates/stratum-pod-proxy/src/handler.rs:332)
-    Note over PP: DEBT: a 401 from the gate itself is logged as an error<br/>and relayed as it is, crates/stratum-pod-proxy/src/handler.rs:336
+    Note over PP: a 401 from the gate itself is logged as an error<br/>and relayed as it is, crates/stratum-pod-proxy/src/handler.rs:334
 ```
 
 **What it shows.** A failure is turned into a different answer at each hop. The proxy answers its own checks directly, maps signer refusals to retryable or final answers, and distinguishes a 401 from the pod server from a 401 from the gate (`crates/stratum-pod-proxy/src/handler.rs:516`).
 
 **Why it is this way.** A closed signing window is retryable because a signer restart closes every window until the controller reopens it (`crates/stratum-pod-proxy/src/handler.rs:556`).
 
-**Debt:** the proxy relays a 401 from the gate unchanged and only logs it, since the proxy built the request and should never see one (`crates/stratum-pod-proxy/src/handler.rs:336`).
+**Debt:** the proxy relays a 401 from the gate unchanged and only logs it, since the proxy built the request and should never see one (`crates/stratum-pod-proxy/src/handler.rs:334-337`).

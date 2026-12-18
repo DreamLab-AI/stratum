@@ -5,6 +5,9 @@ area: estate
 governing: [docs/design/scope.md, docs/design/PRD.md, deploy/README.md, docs/design/ADR.md]
 adrs: [D01, D05, D07, D08]
 sources:
+  - crates/stratum-deploy/tests/overlay.rs
+  - crates/stratum-deploy/src/images.rs
+  - crates/stratum-deploy/src/preflight.rs
   - deploy/compose.yml
   - deploy/compose.pods-only.yml
   - deploy/compose.federation.yml
@@ -65,7 +68,7 @@ flowchart TB
 
 **Why it is this way.** D01 starts on Docker Compose and keeps the runner behind a trait with one Docker implementation (`docs/design/ADR.md:21`). The compose file leaves out `depends_on` so stopping the node alone leaves the gate and pod server running (`deploy/compose.yml:30-38`).
 
-**Invariant:** the tenant project publishes no port and has no `depends_on`, and the runner has no network (`deploy/tenant-compose.yml:65`).
+**Invariant:** the tenant project publishes no port and has no `depends_on` (`deploy/tenant-compose.yml:39`), and the runner has no network (`deploy/tenant-compose.yml:65`).
 
 ## ES-04.2 Pods-only
 
@@ -95,7 +98,7 @@ flowchart TB
 
 **Debt:** the overlay's node command and volumes are hand copies of the base file's, kept in step by a test and a comment (`deploy/compose.pods-only.yml:27-29`).
 
-**Invariant:** pods-only cannot be layered with egress or federation, because the first sets a variable the node refuses without the work flags and the second replaces the whole command (`deploy/README.md:100`).
+**Invariant:** the guided deploy refuses pods-only together with egress or federation (`crates/stratum-deploy/src/preflight.rs:389-401`), and refuses to build when the resolved configuration still holds any part of the work plane (`crates/stratum-deploy/src/images.rs:402-411`). The first overlay sets a variable the node refuses without the work flags, and the second replaces the whole command (`deploy/README.md:100`). A hand-run `docker compose` with both files is not checked.
 
 ## ES-04.3 A two-node federated pair
 
@@ -122,9 +125,9 @@ flowchart TB
 
 **Why it is this way.** D07 sends federation node to node only, over an agreed peer transport, and uses two Stratum nodes for acceptance (`docs/design/ADR.md:15`, `docs/design/ADR.md:27`). The alias sits on the federation network only, so exactly one network carries it (`deploy/compose.federation.yml:55-56`).
 
-**Debt:** the overlay repeats the full node command with one more flag, so a flag added to the base command must be copied here, and the cited files name a drift test only for pods-only (`deploy/compose.federation.yml:20-42`, `deploy/compose.pods-only.yml:29`).
+**Debt:** the overlay repeats the full node command with one more flag (`deploy/compose.federation.yml:20-42`), so a flag added to the base command must be copied here by hand; `the_federation_overlay_command_is_the_base_command_plus_the_ca_flag` fails until it is (`crates/stratum-deploy/tests/overlay.rs:184`).
 
-**Tension:** the placement of the published admin port depends on which network holds the default route, which the overlay does not set, and a new Docker release that changes it stops the admin port answering on host loopback after `up -d` (`deploy/compose.federation.yml:62-63`).
+**Debt:** the placement of the published admin port depends on which network holds the default route, which the overlay does not set, and a new Docker release that changes it stops the admin port answering on host loopback after `up -d` (`deploy/compose.federation.yml:62-63`).
 
 ## ES-04.4 With the memory sidecar
 
@@ -181,7 +184,7 @@ flowchart TB
 
 **Debt:** narrowing what the egress service itself may reach is left to the host firewall, and the file records that a host run found the host's own private ports reachable from `egress-out` (`deploy/compose.egress.yml:24-28`).
 
-**Open:** the `gcpu.toml` comment tells the operator to set the owner uid before installation, and the file ships a placeholder value of 1000 (`deploy/gcpu/gcpu.toml:1-3`).
+The `gcpu.toml` file ships `socket_owner = 1000` as a placeholder for the operator's uid (`deploy/gcpu/gcpu.toml:1-3`); OP-06 records it.
 
 ## ES-04.6 Which overlay adds which service
 
@@ -210,4 +213,4 @@ flowchart TB
 
 **Why it is this way.** Compose merges `networks` by key, which would keep the base alias on `node-edge`, and an older plugin would merge the lists and leave the work plane in, so the overlays that must replace use `!override` (`deploy/compose.federation.yml:56-58`).
 
-**Open:** whether any check enforces a layering order that mixes overlays: egress sets its variable through the environment and leaves the node command alone (`deploy/compose.egress.yml:43`), federation replaces the whole command (`deploy/compose.federation.yml:20-42`), and the only statement of which orders work is prose (`deploy/compose.federation.yml:60-61`, `deploy/README.md:100`).
+**Open:** whether any check enforces the order of the overlays that add to the node (egress, memory, provider) relative to federation, which drops any node network an earlier overlay added (`deploy/compose.federation.yml:60-61`). The pods-only conflicts are refused by the guided flow (`crates/stratum-deploy/src/preflight.rs:389-401`); for the rest the only statement is prose (`deploy/README.md:100`).

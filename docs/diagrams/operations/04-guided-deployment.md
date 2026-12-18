@@ -5,6 +5,7 @@ area: operations
 governing: [docs/expectations/guided-deployment.md, docs/guides/guided-setup.md, docs/crates/stratum-deploy.md, docs/design/ADR.md]
 adrs: [D08]
 sources:
+  - docs/expectations/guided-deployment.md
   - crates/stratum-deploy/src/lib.rs
   - crates/stratum-deploy/src/main.rs
   - crates/stratum-deploy/src/stages.rs
@@ -41,6 +42,7 @@ It will not run unless it is the machine's administrator, and it refuses to run 
 flowchart TB
     START["stratum-deploy as root<br/>main.rs:344 guard"]
     GUARD{"root, and not in a container?<br/>runner.rs:19"}
+    SEC["refuse secret-shaped inputs, full profile with archives<br/>runner.rs:47-53"]
     REL["verify release scripts and state directory<br/>root-owned, no links, not nosuid<br/>runner.rs:65"]
     INST["validate instance files through the script<br/>runner.rs:66"]
     PRE["S0 preflight, read-only<br/>runner.rs:67"]
@@ -54,11 +56,12 @@ flowchart TB
     S4["S4 host preparation, full profile only<br/>stages.rs:85"]
     S5["S5 images<br/>stages.rs:87"]
     END["print what is not built<br/>runner.rs:91"]
+    EXIT["exit after preflight<br/>runner.rs:69"]
     REFUSED["refused"]
     START --> GUARD
     GUARD -- no --> REFUSED
-    GUARD -- yes --> REL --> INST --> PRE --> PO
-    PO -- yes --> END
+    GUARD -- yes --> SEC --> REL --> INST --> PRE --> PO
+    PO -- yes --> EXIT
     PO -- no --> IMG
     IMG -- pull --> REFUSED
     IMG -- build or archive --> LOCK --> S1 --> S2 --> DL --> S3 --> S4 --> S5 --> END
@@ -68,9 +71,9 @@ flowchart TB
 
 **Why it is this way.** The release scripts run as root, so the script, the state directory and every directory above them must be safe from everyone else before root runs anything, and the flow checks this first (`crates/stratum-deploy/src/runner.rs:102`). `--images pull` is refused before anything is fetched because no image is published and the Compose files name images by an unqualified tag (`crates/stratum-deploy/src/runner.rs:361`). The pods-only profile has no tenant account, daemon or bridge directories, so S4 does not apply (`crates/stratum-deploy/src/stages.rs:104`).
 
-**Invariant:** one run at a time on a state directory; a dry run writes nothing and takes no lock (`crates/stratum-deploy/src/runner.rs:76`).
+**Invariant:** a dry run writes nothing and takes no lock (`crates/stratum-deploy/src/runner.rs:76-81`).
 
-**Open:** the code and the crate documentation cite "decision D1" for the refusal to pull images (`crates/stratum-deploy/src/runner.rs:362`); the decision record that numbers its decisions D01 to D23 (`docs/design/ADR.md`) has no decision of that name about images, so the identifier's owner is not stated in the cited files.
+"Decision D1" in the code (`crates/stratum-deploy/src/runner.rs:358`, `crates/stratum-deploy/src/runner.rs:362`) is D1 of the guided-deployment contract, "Publish prebuilt images? Not at first" (`docs/expectations/guided-deployment.md:21`), not ADR D01.
 
 ## OP-04.2 One stage: check, show, ask, run
 

@@ -5,6 +5,7 @@ area: federation
 governing: [docs/guides/team-memory.md, docs/guides/memory-grants.md, docs/design/agent-runtime.md]
 adrs: [D07, D16]
 sources:
+  - crates/stratum-controller/src/federation.rs
   - crates/stratum-controller/src/memory/mod.rs
   - crates/stratum-controller/src/memory/answer.rs
   - crates/stratum-controller/src/memory/remote.rs
@@ -62,7 +63,7 @@ sequenceDiagram
 
 **Invariant:** the executed-request table takes a request only after a grant naming this signer is found, so a peer cannot fill it with keys of its own (`crates/stratum-controller/src/memory/answer.rs:288`).
 
-**Open:** which component calls `admit` for each inbound request, and what the inbox does before it, is outside this topic's sources (the header says steps 1 to 3 happen in `commit_federation_inbox`, `crates/stratum-controller/src/memory/answer.rs:5`).
+The controller's inbound path calls `admit` after committing the inbox row (`crates/stratum-controller/src/federation.rs:862`); see FD-02.
 
 ## FD-03.2 Grant model
 
@@ -98,7 +99,7 @@ classDiagram
 
 **Why it is this way.** Revocation only removes access, so any member state may revoke (`crates/stratum-controller/src/api/memory.rs:108`), while creating needs an active member and a configured grant directory. Without `--memory-grant-dir` grant creation is refused and every federated read answers `unavailable` (`crates/stratum-controller/src/memory/mod.rs:11`).
 
-**Invariant:** creating a grant needs an active member and a configured grant directory, while revoking needs only a member in any state, because revoking only removes access (`crates/stratum-controller/src/api/memory.rs:123`, `crates/stratum-controller/src/api/memory.rs:108`).
+**Invariant:** creating a grant needs an active member and a configured grant directory, while revoking needs only a member in any state, because revoking only removes access (`crates/stratum-controller/src/api/memory.rs:119-125`, `crates/stratum-controller/src/api/memory.rs:108-113`).
 
 ## FD-03.3 Rate and tally
 

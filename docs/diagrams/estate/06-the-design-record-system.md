@@ -58,7 +58,7 @@ flowchart TB
 
 **Why it is this way.** The ADR header says each decision records the intended behaviour and that host evidence determines which parts are accepted (`docs/design/ADR.md:3`). The ledger was moved out of the README on 14 December 2026 so that the README became a short tour (`docs/status.md:3`).
 
-**Drift:** the PRD still says its implementation choices are proposed (`docs/design/PRD.md:3`), while the ledger lists release 0.1.0-alpha.28 as the latest published pre-release (`docs/status.md:7`).
+**Tension:** the PRD still says its implementation choices are proposed (`docs/design/PRD.md:5`), while the ledger lists release 0.1.0-alpha.28 as the latest published pre-release (`docs/status.md:7`).
 
 ## ES-06.2 The life of a decision, proposed to accepted on host
 
@@ -93,7 +93,7 @@ stateDiagram-v2
 
 **Why it is this way.** The roadmap states the rule once: each step ends with an acceptance run on the target host and is ticked only after it (`docs/design/roadmap.md:3`). D15 and D17 repeat it in their own wording (`docs/design/ADR.md:71`, `docs/design/ADR.md:115`).
 
-**Open:** open roadmap items such as Step 4b and Step 4c are unticked while their slices are released and recorded, so the roadmap does not say which slice of an unticked step has been accepted (`docs/design/roadmap.md:24`, `docs/design/roadmap.md:25`).
+**Open:** Steps 4b and 4c are unticked while slices of each are released and host-run; the roadmap records per slice what was run and what is still open (`docs/design/roadmap.md:24`, `docs/design/roadmap.md:25`), but ticks only whole steps (`docs/design/roadmap.md:3`), so no slice carries an accepted mark of its own.
 
 ## ES-06.3 Anatomy of an expectation contract
 
@@ -118,9 +118,9 @@ flowchart TB
 
 **What it shows.** A contract is a fixed set of sections. It begins by naming the requirements and decisions it is built from, states its trust boundary, and lists numbered cases. Later contracts add a decision record of numbered questions and a section for where the contract differs from the design (`docs/expectations/step-5.md:15`, `docs/expectations/step-5.md:108`).
 
-**Why it is this way.** A conflict inside the contract is resolved by the build lead using the trust boundary and the simpler mechanism, with the text changed and the change logged, while irreversible or owner-level choices go back to the owner (`docs/expectations/step-1.md:7`).
+**Why it is this way.** A conflict inside the contract is resolved by the build lead using the trust boundary and the simpler mechanism, with the text changed and the change logged, while irreversible or owner-level choices go back to the owner (`docs/expectations/step-1.md:9`).
 
-**Tension:** the Step 1 contract calls itself a working draft that the build is distilling (`docs/expectations/step-1.md:7`), yet the roadmap ticks Step 1 as complete (`docs/design/roadmap.md:15`).
+**Tension:** the Step 1 contract calls itself a working draft that the build is distilling (`docs/expectations/step-1.md:9`), yet the roadmap ticks Step 1 as complete (`docs/design/roadmap.md:15`).
 
 ## ES-06.4 Review rounds and triage
 
