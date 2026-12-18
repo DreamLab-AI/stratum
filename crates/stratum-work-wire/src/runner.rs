@@ -1221,9 +1221,12 @@ impl RunnerClient {
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] with `not_found`, `not_gated` or `conflict`
-    /// (the limits no longer match, and the runner has killed the
-    /// container); [`ClientError::Io`] and [`ClientError::Protocol`].
+    /// [`ClientError::Refused`] with `not_found`, `not_gated` or `conflict`;
+    /// the runner answers `conflict` when the container has not been
+    /// started, when it is not running and was never released, when the
+    /// limits no longer match (it has then killed the container), and when
+    /// the release marker could not be written; [`ClientError::Io`] and
+    /// [`ClientError::Protocol`].
     pub fn release(&self, lease: &LeaseId) -> Result<Released, ClientError> {
         self.post(&format!("/v1/containers/{lease}/release"), None)
     }
