@@ -2,7 +2,7 @@
 id: OP-02
 title: The operator TUI
 area: operations
-governing: [README.md, docs/guided-setup.md]
+governing: [README.md, docs/guides/guided-setup.md]
 adrs: [D08]
 sources:
   - crates/stratum-node-cli/src/lib.rs

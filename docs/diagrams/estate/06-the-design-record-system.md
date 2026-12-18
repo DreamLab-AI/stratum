@@ -2,7 +2,7 @@
 id: ES-06
 title: The design-record system
 area: estate
-governing: [docs/design/PRD.md, docs/design/ADR.md, docs/design/DDD.md, docs/design/roadmap.md, docs/design/agentbox-retirement.md, docs/design/diagram-review.md]
+governing: [docs/design/PRD.md, docs/design/ADR.md, docs/design/DDD.md, docs/design/roadmap.md, docs/design/agentbox-retirement.md, docs/design/archive/diagram-review.md]
 adrs: [D13, D22, D23]
 sources:
   - docs/status.md
@@ -14,14 +14,14 @@ sources:
   - docs/design/DDD.md
   - docs/design/roadmap.md
   - docs/design/agentbox-retirement.md
-  - docs/design/diagram-review.md
+  - docs/design/archive/diagram-review.md
   - docs/expectations/step-1-design-review.md
-  - docs/review/2026-12-05-triage.md
+  - docs/reviews/2026-12-05-triage.md
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 ## For developers
 
-The repository keeps its reasoning in files beside the code, and each kind of file has one job. Requirements are in the PRD, decisions in the ADR, the domain model in the DDD, delivery order in the roadmap, per-step contracts under `docs/expectations/`, research and run records under `docs/evidence/`, review records under `docs/review/` and `docs/reviews/`, and a ledger of what has run on a real host in `docs/status.md`. This topic maps how they relate and how a claim moves from proposed to accepted. It reads these files as a system and does not treat them as evidence of how the code behaves; the other topics do that against the code.
+The repository keeps its reasoning in files beside the code, and each kind of file has one job. Requirements are in the PRD, decisions in the ADR, the domain model in the DDD, delivery order in the roadmap, per-step contracts under `docs/expectations/`, research and run records under `docs/evidence/`, review records under `docs/reviews/` and `docs/reviews/`, and a ledger of what has run on a real host in `docs/status.md`. This topic maps how they relate and how a claim moves from proposed to accepted. It reads these files as a system and does not treat them as evidence of how the code behaves; the other topics do that against the code.
 
 D13 records which Agentbox capabilities Stratum takes or leaves (`docs/design/ADR.md:40`), and D22 and D23 plan the transfer and retirement of that fleet (`docs/design/agentbox-retirement.md:7`, `docs/design/agentbox-retirement.md:49`). It did not read the evidence directories beyond the files named in its sources.
 
@@ -131,8 +131,8 @@ flowchart TB
     FIND["findings are hypotheses, each with its disposition<br/>docs/expectations/step-1-design-review.md:9"]
     REVN["contract revision records the review<br/>docs/expectations/step-1.md:5"]
     CHG["contract changes table logs each change<br/>docs/expectations/step-1.md:89"]
-    CODE["code reviews in docs/reviews and beside the contracts<br/>docs/design/diagram-review.md:1"]
-    TRI["triage of a diagram corpus, topics re-authored not edited<br/>docs/review/2026-12-05-triage.md:1"]
+    CODE["code reviews in docs/reviews and beside the contracts<br/>docs/design/archive/diagram-review.md:1"]
+    TRI["triage of a diagram corpus, topics re-authored not edited<br/>docs/reviews/2026-12-05-triage.md:1"]
     DRAFT --> DREV --> FIND --> REVN --> CHG
     CHG --> CODE
     CODE --> CHG
@@ -143,7 +143,7 @@ flowchart TB
 
 **Why it is this way.** The reviewer saw an abridged contract and its findings are hypotheses about a design, not demonstrated defects (`docs/expectations/step-1-design-review.md:9`).
 
-**Debt:** the 5 December 2026 triage is titled 15 of 15 topics to re-author, and each entry in its re-author list carries the note that the model call failed and that unsure means yes, so the list rests on a fail-safe rule and not on a finding per topic (`docs/review/2026-12-05-triage.md:1`, `docs/review/2026-12-05-triage.md:7`).
+**Debt:** the 5 December 2026 triage is titled 15 of 15 topics to re-author, and each entry in its re-author list carries the note that the model call failed and that unsure means yes, so the list rests on a fail-safe rule and not on a finding per topic (`docs/reviews/2026-12-05-triage.md:1`, `docs/reviews/2026-12-05-triage.md:7`).
 
 **Open:** whether the design-review documents beside the contracts and the reviews under `docs/reviews/` follow one filing rule, since the Step 1 code reviews live in `docs/reviews/` while the Step 2 and Step 3 reviews sit in `docs/expectations/` (`docs/expectations/step-1-design-review.md:1`).
 
@@ -189,7 +189,7 @@ flowchart TB
     AMD["amendment: D22 and D23 apply only to the Agentbox deployment<br/>docs/design/ADR.md:15"]
     R20["roadmap item R20, Agentbox estate only, unticked<br/>docs/design/roadmap.md:8"]
     PLAN["deployment plan, sequence awaits host trials<br/>docs/design/agentbox-retirement.md:5"]
-    REVIEW["Agentbox diagram pack reviewed for features to carry<br/>docs/design/diagram-review.md:1"]
+    REVIEW["Agentbox diagram pack reviewed for features to carry<br/>docs/design/archive/diagram-review.md:1"]
     GEN["D20 and D21 apply to general Stratum<br/>docs/design/ADR.md:15"]
     D13 --> D22 --> D23
     AMD --> D22

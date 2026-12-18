@@ -300,8 +300,8 @@ Revision labels are author declarations. This index checks structure and referen
 | [docs/design/ADR.md](../../docs/design/ADR.md) | [ES-01](estate/01-repository-composition.md), [ES-02](estate/02-one-request-end-to-end.md), [ES-03](estate/03-trust-boundaries.md), [ES-04](estate/04-deployment-topologies.md), [ES-05](estate/05-test-and-gate-system.md), [ES-06](estate/06-the-design-record-system.md), [ES-07](estate/07-keys-and-cryptography-inventory.md), [FD-01](federation/01-relay-transport-and-tls.md), [FD-02](federation/02-federation-in-the-node.md), [GT-01](gate/01-request-pipeline.md), [GT-02](gate/02-replay-rate-budgets-streaming.md), [GT-03](gate/03-pod-server-launcher.md), [ND-01](node/01-controller-composition-and-boot.md), [ND-02](node/02-identity-and-signed-requests.md), [ND-03](node/03-node-configuration.md), [ND-04](node/04-durable-state.md), [ND-05](node/05-membership-admission-and-pod-provisioning.md), [ND-06](node/06-key-custody-the-signer.md), [ND-07](node/07-backup-restore-purge-and-archive.md), [ND-08](node/08-controller-http-surface.md), [OP-04](operations/04-guided-deployment.md), [OP-05](operations/05-images-and-the-node-project.md), [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md), [OP-07](operations/07-the-rvf-sidecar.md), [WK-01](work/01-applications-installations-grants.md), [WK-07](work/07-egress-and-secrets.md), [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-02](workspace/02-the-projector.md), [WS-03](workspace/03-the-session-plane.md), [WS-05](workspace/05-the-mcp-hub.md), [WS-06](workspace/06-memory.md), [WS-07](workspace/07-the-model-gateway.md), [WS-08](workspace/08-the-floor-and-the-decline-recorder.md) |
 | [docs/design/agent-runtime.md](../../docs/design/agent-runtime.md) | [FD-03](federation/03-shared-memory-across-nodes.md), [FD-04](federation/04-federated-telemetry.md), [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-03](workspace/03-the-session-plane.md), [WS-06](workspace/06-memory.md), [WS-07](workspace/07-the-model-gateway.md) |
 | [docs/design/agentbox-retirement.md](../../docs/design/agentbox-retirement.md) | [ES-06](estate/06-the-design-record-system.md) |
+| [docs/design/archive/diagram-review.md](../../docs/design/archive/diagram-review.md) | [ES-06](estate/06-the-design-record-system.md) |
 | [docs/design/DDD.md](../../docs/design/DDD.md) | [ES-02](estate/02-one-request-end-to-end.md), [ES-06](estate/06-the-design-record-system.md), [ND-01](node/01-controller-composition-and-boot.md), [ND-04](node/04-durable-state.md), [ND-08](node/08-controller-http-surface.md) |
-| [docs/design/diagram-review.md](../../docs/design/diagram-review.md) | [ES-06](estate/06-the-design-record-system.md) |
 | [docs/design/extensions.md](../../docs/design/extensions.md) | [ES-01](estate/01-repository-composition.md), [OP-05](operations/05-images-and-the-node-project.md), [WK-01](work/01-applications-installations-grants.md), [WS-04](workspace/04-the-skill-store.md) |
 | [docs/design/PRD.md](../../docs/design/PRD.md) | [ES-04](estate/04-deployment-topologies.md), [ES-05](estate/05-test-and-gate-system.md), [ES-06](estate/06-the-design-record-system.md), [FD-02](federation/02-federation-in-the-node.md), [ND-05](node/05-membership-admission-and-pod-provisioning.md), [ND-07](node/07-backup-restore-purge-and-archive.md), [OP-01](operations/01-the-stratum-client.md) |
 | [docs/design/roadmap.md](../../docs/design/roadmap.md) | [ES-06](estate/06-the-design-record-system.md) |
@@ -313,17 +313,17 @@ Revision labels are author declarations. This index checks structure and referen
 | [docs/expectations/step-4e.md](../../docs/expectations/step-4e.md) | [FD-01](federation/01-relay-transport-and-tls.md), [FD-02](federation/02-federation-in-the-node.md) |
 | [docs/expectations/step-4f.md](../../docs/expectations/step-4f.md) | [WK-07](work/07-egress-and-secrets.md) |
 | [docs/expectations/web-surface.md](../../docs/expectations/web-surface.md) | [GT-04](gate/04-web-page-logic.md) |
-| [docs/extension-examples.md](../../docs/extension-examples.md) | [WS-04](workspace/04-the-skill-store.md) |
-| [docs/guided-setup.md](../../docs/guided-setup.md) | [OP-02](operations/02-the-operator-tui.md), [OP-04](operations/04-guided-deployment.md) |
-| [docs/memory-grants.md](../../docs/memory-grants.md) | [FD-03](federation/03-shared-memory-across-nodes.md), [WS-06](workspace/06-memory.md) |
-| [docs/pod-applications.md](../../docs/pod-applications.md) | [GT-03](gate/03-pod-server-launcher.md), [WK-01](work/01-applications-installations-grants.md), [WK-08](work/08-report-application-and-probe.md) |
-| [docs/quick-start.md](../../docs/quick-start.md) | [OP-01](operations/01-the-stratum-client.md) |
-| [docs/rvf-exports.md](../../docs/rvf-exports.md) | [OP-07](operations/07-the-rvf-sidecar.md) |
-| [docs/scheduled-jobs.md](../../docs/scheduled-jobs.md) | [WK-08](work/08-report-application-and-probe.md) |
-| [docs/team-memory.md](../../docs/team-memory.md) | [FD-03](federation/03-shared-memory-across-nodes.md), [WS-06](workspace/06-memory.md) |
-| [docs/vault-sync.md](../../docs/vault-sync.md) | [OP-03](operations/03-vault-sync.md) |
-| [docs/web-surface.md](../../docs/web-surface.md) | [GT-04](gate/04-web-page-logic.md), [GT-05](gate/05-browser-view-and-build.md) |
-| [docs/workspace-defaults.md](../../docs/workspace-defaults.md) | [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
+| [docs/guides/extension-examples.md](../../docs/guides/extension-examples.md) | [WS-04](workspace/04-the-skill-store.md) |
+| [docs/guides/guided-setup.md](../../docs/guides/guided-setup.md) | [OP-02](operations/02-the-operator-tui.md), [OP-04](operations/04-guided-deployment.md) |
+| [docs/guides/memory-grants.md](../../docs/guides/memory-grants.md) | [FD-03](federation/03-shared-memory-across-nodes.md), [WS-06](workspace/06-memory.md) |
+| [docs/guides/pod-applications.md](../../docs/guides/pod-applications.md) | [GT-03](gate/03-pod-server-launcher.md), [WK-01](work/01-applications-installations-grants.md), [WK-08](work/08-report-application-and-probe.md) |
+| [docs/guides/quick-start.md](../../docs/guides/quick-start.md) | [OP-01](operations/01-the-stratum-client.md) |
+| [docs/guides/rvf-exports.md](../../docs/guides/rvf-exports.md) | [OP-07](operations/07-the-rvf-sidecar.md) |
+| [docs/guides/scheduled-jobs.md](../../docs/guides/scheduled-jobs.md) | [WK-08](work/08-report-application-and-probe.md) |
+| [docs/guides/team-memory.md](../../docs/guides/team-memory.md) | [FD-03](federation/03-shared-memory-across-nodes.md), [WS-06](workspace/06-memory.md) |
+| [docs/guides/vault-sync.md](../../docs/guides/vault-sync.md) | [OP-03](operations/03-vault-sync.md) |
+| [docs/guides/web-surface.md](../../docs/guides/web-surface.md) | [GT-04](gate/04-web-page-logic.md), [GT-05](gate/05-browser-view-and-build.md) |
+| [docs/guides/workspace-defaults.md](../../docs/guides/workspace-defaults.md) | [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
 | [README.md](../../README.md) | [ES-01](estate/01-repository-composition.md), [OP-02](operations/02-the-operator-tui.md) |
 | [SECURITY.md](../../SECURITY.md) | [ES-03](estate/03-trust-boundaries.md) |
 | [sidecars/stratum-rvf/README.md](../../sidecars/stratum-rvf/README.md) | [OP-07](operations/07-the-rvf-sidecar.md) |
@@ -748,8 +748,8 @@ Revision labels are author declarations. This index checks structure and referen
 | `docs/design/ADR.md` | [ES-01](estate/01-repository-composition.md), [ES-02](estate/02-one-request-end-to-end.md), [ES-03](estate/03-trust-boundaries.md), [ES-04](estate/04-deployment-topologies.md), [ES-05](estate/05-test-and-gate-system.md), [ES-06](estate/06-the-design-record-system.md), [ES-07](estate/07-keys-and-cryptography-inventory.md), [FD-01](federation/01-relay-transport-and-tls.md), [FD-02](federation/02-federation-in-the-node.md), [GT-02](gate/02-replay-rate-budgets-streaming.md), [GT-03](gate/03-pod-server-launcher.md), [ND-04](node/04-durable-state.md), [ND-05](node/05-membership-admission-and-pod-provisioning.md), [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-02](workspace/02-the-projector.md), [WS-03](workspace/03-the-session-plane.md), [WS-04](workspace/04-the-skill-store.md), [WS-05](workspace/05-the-mcp-hub.md), [WS-06](workspace/06-memory.md), [WS-07](workspace/07-the-model-gateway.md), [WS-08](workspace/08-the-floor-and-the-decline-recorder.md) |
 | `docs/design/agent-runtime.md` | [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-03](workspace/03-the-session-plane.md), [WS-04](workspace/04-the-skill-store.md), [WS-07](workspace/07-the-model-gateway.md) |
 | `docs/design/agentbox-retirement.md` | [ES-06](estate/06-the-design-record-system.md) |
+| `docs/design/archive/diagram-review.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/design/DDD.md` | [ES-06](estate/06-the-design-record-system.md) |
-| `docs/design/diagram-review.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/design/extensions.md` | [WS-04](workspace/04-the-skill-store.md) |
 | `docs/design/PRD.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/design/roadmap.md` | [ES-06](estate/06-the-design-record-system.md) |
@@ -760,11 +760,11 @@ Revision labels are author declarations. This index checks structure and referen
 | `docs/expectations/step-4b-profile.md` | [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-02](workspace/02-the-projector.md), [WS-05](workspace/05-the-mcp-hub.md), [WS-08](workspace/08-the-floor-and-the-decline-recorder.md) |
 | `docs/expectations/step-4b-sessions.md` | [WS-03](workspace/03-the-session-plane.md) |
 | `docs/expectations/step-5.md` | [ES-06](estate/06-the-design-record-system.md) |
-| `docs/memory-grants.md` | [FD-03](federation/03-shared-memory-across-nodes.md) |
-| `docs/review/2026-12-05-triage.md` | [ES-06](estate/06-the-design-record-system.md) |
+| `docs/guides/memory-grants.md` | [FD-03](federation/03-shared-memory-across-nodes.md) |
+| `docs/guides/team-memory.md` | [WS-06](workspace/06-memory.md) |
+| `docs/guides/workspace-defaults.md` | [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
+| `docs/reviews/2026-12-05-triage.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/status.md` | [ES-06](estate/06-the-design-record-system.md) |
-| `docs/team-memory.md` | [WS-06](workspace/06-memory.md) |
-| `docs/workspace-defaults.md` | [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
 | `scripts/build-web.sh` | [GT-05](gate/05-browser-view-and-build.md) |
 | `SECURITY.md` | [ES-03](estate/03-trust-boundaries.md) |
 | `sidecars/stratum-rvf/Cargo.toml` | [ES-01](estate/01-repository-composition.md), [OP-07](operations/07-the-rvf-sidecar.md) |
@@ -782,7 +782,7 @@ Revision labels are author declarations. This index checks structure and referen
 
 ## Uncovered sources
 
-396/866 non-test source files under `crates`, `deploy`, `sidecars/stratum-rvf/src` are cited by at least one topic. Files no topic cites:
+396/867 non-test source files under `crates`, `deploy`, `sidecars/stratum-rvf/src` are cited by at least one topic. Files no topic cites:
 
 - `crates/stratum-controller/clippy.toml`
 - `crates/stratum-controller/src/api/backups.rs`
@@ -1250,6 +1250,7 @@ Revision labels are author declarations. This index checks structure and referen
 - `deploy/host/tests/stratum-memory-backup-test.sh`
 - `deploy/host/tests/stratum-memory-provision-test.sh`
 - `deploy/host/tests/stratum-node-daemon-test.sh`
+- `deploy/host/tests/workspace-bundle-test.sh`
 - `deploy/host/tests/workspace-socket-mounts.sh`
 - `deploy/tenant-compose.projects.yml`
 - `deploy/workhorse/meta-tools.toml`

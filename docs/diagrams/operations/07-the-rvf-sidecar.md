@@ -2,7 +2,7 @@
 id: OP-07
 title: The RVF sidecar
 area: operations
-governing: [docs/rvf-exports.md, sidecars/stratum-rvf/README.md, docs/design/ADR.md]
+governing: [docs/guides/rvf-exports.md, sidecars/stratum-rvf/README.md, docs/design/ADR.md]
 adrs: [D05]
 sources:
   - sidecars/stratum-rvf/src/lib.rs

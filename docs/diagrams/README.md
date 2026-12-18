@@ -50,7 +50,7 @@ _43 topic files, 244 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | ES-03 | [Trust boundaries](estate/03-trust-boundaries.md) | 6 | flowchart | [ADR.md](../../docs/design/ADR.md), [SECURITY.md](../../SECURITY.md) | D04, D12, D14 |
 | ES-04 | [Deployment topologies](estate/04-deployment-topologies.md) | 6 | flowchart | [scope.md](../../docs/design/scope.md), [PRD.md](../../docs/design/PRD.md), [README.md](../../deploy/README.md), [ADR.md](../../docs/design/ADR.md) | D01, D05, D07, D08 |
 | ES-05 | [Test and gate system](estate/05-test-and-gate-system.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [step-3b.md](../../docs/expectations/step-3b.md), [PRD.md](../../docs/design/PRD.md), [ADR.md](../../docs/design/ADR.md) | D06, D08 |
-| ES-06 | [The design-record system](estate/06-the-design-record-system.md) | 6 | flowchart, stateDiagram-v2 | [PRD.md](../../docs/design/PRD.md), [ADR.md](../../docs/design/ADR.md), [DDD.md](../../docs/design/DDD.md), [roadmap.md](../../docs/design/roadmap.md), [agentbox-retirement.md](../../docs/design/agentbox-retirement.md), [diagram-review.md](../../docs/design/diagram-review.md) | D13, D22, D23 |
+| ES-06 | [The design-record system](estate/06-the-design-record-system.md) | 6 | flowchart, stateDiagram-v2 | [PRD.md](../../docs/design/PRD.md), [ADR.md](../../docs/design/ADR.md), [DDD.md](../../docs/design/DDD.md), [roadmap.md](../../docs/design/roadmap.md), [agentbox-retirement.md](../../docs/design/agentbox-retirement.md), [diagram-review.md](../../docs/design/archive/diagram-review.md) | D13, D22, D23 |
 | ES-07 | [Keys and cryptography inventory](estate/07-keys-and-cryptography-inventory.md) | 6 | flowchart, stateDiagram-v2, sequenceDiagram | [ADR.md](../../docs/design/ADR.md) | D10, D14 |
 
 ### node
@@ -72,29 +72,29 @@ _43 topic files, 244 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 |----|-------|----------|-------|-----------|------|
 | GT-01 | [The gate's request pipeline](gate/01-request-pipeline.md) | 6 | flowchart, sequenceDiagram | [stratum-gate.md](../../docs/crates/stratum-gate.md), [ADR.md](../../docs/design/ADR.md) | D03, D04 |
 | GT-02 | [Replay, rate limits, budgets and streaming](gate/02-replay-rate-budgets-streaming.md) | 5 | stateDiagram-v2, flowchart, sequenceDiagram | [ADR.md](../../docs/design/ADR.md), [stratum-gate.md](../../docs/crates/stratum-gate.md) | D13 |
-| GT-03 | [The pod server and its launcher](gate/03-pod-server-launcher.md) | 5 | sequenceDiagram, flowchart | [ADR.md](../../docs/design/ADR.md), [pod-applications.md](../../docs/pod-applications.md) | D04 |
-| GT-04 | [The web page logic](gate/04-web-page-logic.md) | 7 | flowchart, sequenceDiagram, stateDiagram-v2 | [web-surface.md](../../docs/web-surface.md), [web-surface.md](../../docs/expectations/web-surface.md) | D03, D10 |
-| GT-05 | [The browser view and its build](gate/05-browser-view-and-build.md) | 5 | flowchart, sequenceDiagram | [web-surface.md](../../docs/web-surface.md) | D03 |
+| GT-03 | [The pod server and its launcher](gate/03-pod-server-launcher.md) | 5 | sequenceDiagram, flowchart | [ADR.md](../../docs/design/ADR.md), [pod-applications.md](../../docs/guides/pod-applications.md) | D04 |
+| GT-04 | [The web page logic](gate/04-web-page-logic.md) | 7 | flowchart, sequenceDiagram, stateDiagram-v2 | [web-surface.md](../../docs/guides/web-surface.md), [web-surface.md](../../docs/expectations/web-surface.md) | D03, D10 |
+| GT-05 | [The browser view and its build](gate/05-browser-view-and-build.md) | 5 | flowchart, sequenceDiagram | [web-surface.md](../../docs/guides/web-surface.md) | D03 |
 
 ### work
 
 | ID | Topic | Diagrams | Kinds | Governing | ADRs |
 |----|-------|----------|-------|-----------|------|
-| WK-01 | [Applications, installations and grants](work/01-applications-installations-grants.md) | 6 | classDiagram, sequenceDiagram, stateDiagram-v2, flowchart | [pod-applications.md](../../docs/pod-applications.md), [extensions.md](../../docs/design/extensions.md), [ADR.md](../../docs/design/ADR.md) | D05, D20 |
+| WK-01 | [Applications, installations and grants](work/01-applications-installations-grants.md) | 6 | classDiagram, sequenceDiagram, stateDiagram-v2, flowchart | [pod-applications.md](../../docs/guides/pod-applications.md), [extensions.md](../../docs/design/extensions.md), [ADR.md](../../docs/design/ADR.md) | D05, D20 |
 | WK-06 | [The pod proxy and the job SDK](work/06-pod-proxy-and-job-sdk.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [stratum-pod-proxy.md](../../docs/crates/stratum-pod-proxy.md), [stratum-node-sdk.md](../../docs/crates/stratum-node-sdk.md) | D04, D05 |
 | WK-07 | [Egress and secrets for applications](work/07-egress-and-secrets.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4f.md](../../docs/expectations/step-4f.md) | D05, D12 |
-| WK-08 | [The report application and probe](work/08-report-application-and-probe.md) | 5 | sequenceDiagram, stateDiagram-v2, classDiagram, flowchart | [pod-applications.md](../../docs/pod-applications.md), [scheduled-jobs.md](../../docs/scheduled-jobs.md) | D05 |
+| WK-08 | [The report application and probe](work/08-report-application-and-probe.md) | 5 | sequenceDiagram, stateDiagram-v2, classDiagram, flowchart | [pod-applications.md](../../docs/guides/pod-applications.md), [scheduled-jobs.md](../../docs/guides/scheduled-jobs.md) | D05 |
 
 ### workspace
 
 | ID | Topic | Diagrams | Kinds | Governing | ADRs |
 |----|-------|----------|-------|-----------|------|
-| WS-01 | [Workspace anatomy and the profile](workspace/01-workspace-anatomy-and-profile.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [workspace-defaults.md](../../docs/workspace-defaults.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D09, D15 |
+| WS-01 | [Workspace anatomy and the profile](workspace/01-workspace-anatomy-and-profile.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [workspace-defaults.md](../../docs/guides/workspace-defaults.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D09, D15 |
 | WS-02 | [The projector](workspace/02-the-projector.md) | 5 | sequenceDiagram, flowchart | [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D15 |
 | WS-03 | [The session plane](workspace/03-the-session-plane.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [step-4b-sessions.md](../../docs/expectations/step-4b-sessions.md), [agent-runtime.md](../../docs/design/agent-runtime.md), [ADR.md](../../docs/design/ADR.md) | D09 |
-| WS-04 | [The skill store](workspace/04-the-skill-store.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [extensions.md](../../docs/design/extensions.md), [extension-examples.md](../../docs/extension-examples.md), [capabilities.md](../../docs/capabilities.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md) | D15, D20 |
+| WS-04 | [The skill store](workspace/04-the-skill-store.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [extensions.md](../../docs/design/extensions.md), [extension-examples.md](../../docs/guides/extension-examples.md), [capabilities.md](../../docs/capabilities.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md) | D15, D20 |
 | WS-05 | [The MCP hub](workspace/05-the-mcp-hub.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4b-profile.md](../../docs/expectations/step-4b-profile.md) | D15 |
-| WS-06 | [Memory](workspace/06-memory.md) | 6 | flowchart, sequenceDiagram | [agent-runtime.md](../../docs/design/agent-runtime.md), [memory-grants.md](../../docs/memory-grants.md), [team-memory.md](../../docs/team-memory.md), [ADR.md](../../docs/design/ADR.md) | D16 |
+| WS-06 | [Memory](workspace/06-memory.md) | 6 | flowchart, sequenceDiagram | [agent-runtime.md](../../docs/design/agent-runtime.md), [memory-grants.md](../../docs/guides/memory-grants.md), [team-memory.md](../../docs/guides/team-memory.md), [ADR.md](../../docs/design/ADR.md) | D16 |
 | WS-07 | [The model gateway](workspace/07-the-model-gateway.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [ADR.md](../../docs/design/ADR.md) | D13 |
 | WS-08 | [The floor and the decline recorder](workspace/08-the-floor-and-the-decline-recorder.md) | 5 | sequenceDiagram, flowchart, stateDiagram-v2 | [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D13 |
 
@@ -104,18 +104,18 @@ _43 topic files, 244 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 |----|-------|----------|-------|-----------|------|
 | FD-01 | [Relay transport and TLS](federation/01-relay-transport-and-tls.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [ADR.md](../../docs/design/ADR.md), [step-4e.md](../../docs/expectations/step-4e.md) | D07, D14 |
 | FD-02 | [Federation in the node](federation/02-federation-in-the-node.md) | 6 | stateDiagram-v2, sequenceDiagram, flowchart | [ADR.md](../../docs/design/ADR.md), [PRD.md](../../docs/design/PRD.md), [step-4e.md](../../docs/expectations/step-4e.md) | D07 |
-| FD-03 | [Shared memory across nodes](federation/03-shared-memory-across-nodes.md) | 5 | sequenceDiagram, classDiagram, flowchart | [team-memory.md](../../docs/team-memory.md), [memory-grants.md](../../docs/memory-grants.md), [agent-runtime.md](../../docs/design/agent-runtime.md) | D07, D16 |
+| FD-03 | [Shared memory across nodes](federation/03-shared-memory-across-nodes.md) | 5 | sequenceDiagram, classDiagram, flowchart | [team-memory.md](../../docs/guides/team-memory.md), [memory-grants.md](../../docs/guides/memory-grants.md), [agent-runtime.md](../../docs/design/agent-runtime.md) | D07, D16 |
 | FD-04 | [Federated telemetry](federation/04-federated-telemetry.md) | 5 | stateDiagram-v2, sequenceDiagram, flowchart | [agent-runtime.md](../../docs/design/agent-runtime.md) | D07 |
 
 ### operations
 
 | ID | Topic | Diagrams | Kinds | Governing | ADRs |
 |----|-------|----------|-------|-----------|------|
-| OP-01 | [The stratum client](operations/01-the-stratum-client.md) | 6 | flowchart, sequenceDiagram | [stratum-node-cli.md](../../docs/crates/stratum-node-cli.md), [quick-start.md](../../docs/quick-start.md), [PRD.md](../../docs/design/PRD.md) | D02, D03, D08 |
-| OP-02 | [The operator TUI](operations/02-the-operator-tui.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [README.md](../../README.md), [guided-setup.md](../../docs/guided-setup.md) | D08 |
-| OP-03 | [Vault sync](operations/03-vault-sync.md) | 5 | sequenceDiagram, flowchart, classDiagram, stateDiagram-v2 | [vault-sync.md](../../docs/vault-sync.md) | D11 |
-| OP-04 | [Guided deployment](operations/04-guided-deployment.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [guided-deployment.md](../../docs/expectations/guided-deployment.md), [guided-setup.md](../../docs/guided-setup.md), [stratum-deploy.md](../../docs/crates/stratum-deploy.md), [ADR.md](../../docs/design/ADR.md) | D08 |
+| OP-01 | [The stratum client](operations/01-the-stratum-client.md) | 6 | flowchart, sequenceDiagram | [stratum-node-cli.md](../../docs/crates/stratum-node-cli.md), [quick-start.md](../../docs/guides/quick-start.md), [PRD.md](../../docs/design/PRD.md) | D02, D03, D08 |
+| OP-02 | [The operator TUI](operations/02-the-operator-tui.md) | 5 | flowchart, sequenceDiagram, stateDiagram-v2 | [README.md](../../README.md), [guided-setup.md](../../docs/guides/guided-setup.md) | D08 |
+| OP-03 | [Vault sync](operations/03-vault-sync.md) | 5 | sequenceDiagram, flowchart, classDiagram, stateDiagram-v2 | [vault-sync.md](../../docs/guides/vault-sync.md) | D11 |
+| OP-04 | [Guided deployment](operations/04-guided-deployment.md) | 6 | flowchart, sequenceDiagram, stateDiagram-v2 | [guided-deployment.md](../../docs/expectations/guided-deployment.md), [guided-setup.md](../../docs/guides/guided-setup.md), [stratum-deploy.md](../../docs/crates/stratum-deploy.md), [ADR.md](../../docs/design/ADR.md) | D08 |
 | OP-05 | [Images and the node project](operations/05-images-and-the-node-project.md) | 6 | flowchart, sequenceDiagram | [README.md](../../deploy/README.md), [ADR.md](../../docs/design/ADR.md), [extensions.md](../../docs/design/extensions.md) | D01, D08, D21 |
 | OP-06 | [Host scripts, instances and the GPU host](operations/06-host-scripts-instances-and-the-gpu-host.md) | 6 | flowchart, stateDiagram-v2, sequenceDiagram | [README.md](../../deploy/host/README.md), [README.md](../../deploy/gcpu/README.md), [ADR.md](../../docs/design/ADR.md) | D01, D08 |
-| OP-07 | [The RVF sidecar](operations/07-the-rvf-sidecar.md) | 5 | flowchart, sequenceDiagram | [rvf-exports.md](../../docs/rvf-exports.md), [README.md](../../sidecars/stratum-rvf/README.md), [ADR.md](../../docs/design/ADR.md) | D05 |
+| OP-07 | [The RVF sidecar](operations/07-the-rvf-sidecar.md) | 5 | flowchart, sequenceDiagram | [rvf-exports.md](../../docs/guides/rvf-exports.md), [README.md](../../sidecars/stratum-rvf/README.md), [ADR.md](../../docs/design/ADR.md) | D05 |
 <!-- END GENERATED DIAGRAM INDEX -->

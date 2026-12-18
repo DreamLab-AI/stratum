@@ -2,7 +2,7 @@
 id: FD-03
 title: Shared memory across nodes
 area: federation
-governing: [docs/team-memory.md, docs/memory-grants.md, docs/design/agent-runtime.md]
+governing: [docs/guides/team-memory.md, docs/guides/memory-grants.md, docs/design/agent-runtime.md]
 adrs: [D07, D16]
 sources:
   - crates/stratum-controller/src/memory/mod.rs
@@ -12,7 +12,7 @@ sources:
   - crates/stratum-controller/src/memory/sidecar.rs
   - crates/stratum-controller/src/memory/tally.rs
   - crates/stratum-controller/src/api/memory.rs
-  - docs/memory-grants.md
+  - docs/guides/memory-grants.md
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 ## For developers
@@ -138,7 +138,7 @@ flowchart TB
     J -->|no| X
     J -->|yes| S{"record_memory_remote_answer: pending, same peer, in the window<br/>crates/stratum-controller/src/memory/remote.rs:54"}
     S -->|no| X
-    S -->|yes| ST["answer stored in plaintext against the member's row<br/>docs/memory-grants.md:13"]
+    S -->|yes| ST["answer stored in plaintext against the member's row<br/>docs/guides/memory-grants.md:13"]
     ST --> RD["member reads status: row deleted at once, 404 if older than the answer window<br/>crates/stratum-controller/src/api/memory.rs:380"]
     ST --> PR["not read: hidden at ten minutes, deleted by the minute prune<br/>crates/stratum-controller/src/memory/mod.rs:38"]
     PD["pending beyond the window reads expired<br/>crates/stratum-controller/src/api/memory.rs:393"]
@@ -146,7 +146,7 @@ flowchart TB
 
 **What it shows.** An answer is stored on the asking node only if it names a pending request that this peer was sent, parses as an answer and arrives within the pending window. It stays in the node's database in readable form until the member reads it, which deletes it, or until it expires.
 
-**Why it is this way.** An answer is a federated message from a peer, and the member reads it by polling their own node. The plaintext note says answers are unencrypted at rest on the asking node (`docs/memory-grants.md:13`).
+**Why it is this way.** An answer is a federated message from a peer, and the member reads it by polling their own node. The plaintext note says answers are unencrypted at rest on the asking node (`docs/guides/memory-grants.md:13`).
 
 **Debt:** the status route deletes an answered row before it checks the age and parses the stored text, so a stored answer that fails to parse is deleted and the member sees an internal error (`crates/stratum-controller/src/api/memory.rs:380`, `crates/stratum-controller/src/api/memory.rs:390`).
 

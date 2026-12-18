@@ -2,7 +2,7 @@
 id: WK-08
 title: The report application and probe
 area: work
-governing: [docs/pod-applications.md, docs/scheduled-jobs.md]
+governing: [docs/guides/pod-applications.md, docs/guides/scheduled-jobs.md]
 adrs: [D05]
 sources:
   - crates/stratum-report/src/lib.rs

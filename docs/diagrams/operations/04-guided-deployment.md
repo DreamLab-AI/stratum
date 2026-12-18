@@ -2,7 +2,7 @@
 id: OP-04
 title: Guided deployment
 area: operations
-governing: [docs/expectations/guided-deployment.md, docs/guided-setup.md, docs/crates/stratum-deploy.md, docs/design/ADR.md]
+governing: [docs/expectations/guided-deployment.md, docs/guides/guided-setup.md, docs/crates/stratum-deploy.md, docs/design/ADR.md]
 adrs: [D08]
 sources:
   - crates/stratum-deploy/src/lib.rs

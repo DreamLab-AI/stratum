@@ -2,7 +2,7 @@
 id: GT-04
 title: The web page logic
 area: gate
-governing: [docs/web-surface.md, docs/expectations/web-surface.md]
+governing: [docs/guides/web-surface.md, docs/expectations/web-surface.md]
 adrs: [D03, D10]
 sources:
   - crates/stratum-web-core/src/lib.rs
@@ -60,7 +60,7 @@ flowchart TB
 
 **What it shows.** Every state change is `update`: a message goes in, the model changes and a list of effects comes out. A network reply is itself a message, `Response(Tag, Result)`, routed by tag to a handler (`crates/stratum-web-core/src/state.rs:980`). Every effect passes through `planned`, so no request leaves the core without the key the page is using at that moment (`crates/stratum-web-core/src/state.rs:660`).
 
-**Why it is this way.** The page's behaviour is a table (`#[expect]` on `apply` says "one arm per message", `crates/stratum-web-core/src/state.rs:872`), which keeps the logic pure and lets the view stay thin. D10 and D03 govern the surface (`docs/web-surface.md`).
+**Why it is this way.** The page's behaviour is a table (`#[expect]` on `apply` says "one arm per message", `crates/stratum-web-core/src/state.rs:872`), which keeps the logic pure and lets the view stay thin. D10 and D03 govern the surface (`docs/guides/web-surface.md`).
 
 **Invariant:** a signed request planned while no key is held carries none, and the view refuses it unsigned (`crates/stratum-web-core/src/state.rs:653`).
 

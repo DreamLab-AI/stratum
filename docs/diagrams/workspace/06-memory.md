@@ -4,8 +4,8 @@ title: Memory
 area: workspace
 governing:
   - docs/design/agent-runtime.md
-  - docs/memory-grants.md
-  - docs/team-memory.md
+  - docs/guides/memory-grants.md
+  - docs/guides/team-memory.md
   - docs/design/ADR.md
 adrs: [D16]
 sources:
@@ -17,7 +17,7 @@ sources:
   - crates/stratum-memory/src/team.rs
   - crates/stratum-node-core/src/memory.rs
   - docs/design/ADR.md
-  - docs/team-memory.md
+  - docs/guides/team-memory.md
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 ## For developers
@@ -212,4 +212,4 @@ flowchart TB
 
 **Invariant:** the team request type refuses unknown fields, so a broker call carries exactly the fields it was built with (`crates/stratum-memory/src/team.rs:89`).
 
-**Open:** the broker contract lists roles of reader, contributor and curator by operation (`docs/team-memory.md:20`), and where those roles are granted to a member was not read in this topic's sources.
+**Open:** the broker contract lists roles of reader, contributor and curator by operation (`docs/guides/team-memory.md:20`), and where those roles are granted to a member was not read in this topic's sources.

@@ -4,7 +4,7 @@ title: The skill store
 area: workspace
 governing:
   - docs/design/extensions.md
-  - docs/extension-examples.md
+  - docs/guides/extension-examples.md
   - docs/capabilities.md
   - docs/expectations/step-4b-profile.md
 adrs: [D15, D20]

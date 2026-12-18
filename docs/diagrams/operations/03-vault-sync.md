@@ -2,7 +2,7 @@
 id: OP-03
 title: Vault sync
 area: operations
-governing: [docs/vault-sync.md]
+governing: [docs/guides/vault-sync.md]
 adrs: [D11]
 sources:
   - crates/stratum-node-cli/src/vault/mod.rs

@@ -4,7 +4,7 @@ title: Workspace anatomy and the profile
 area: workspace
 governing:
   - docs/design/agent-runtime.md
-  - docs/workspace-defaults.md
+  - docs/guides/workspace-defaults.md
   - docs/expectations/step-4b-profile.md
   - docs/design/ADR.md
 adrs: [D09, D15]
@@ -21,7 +21,7 @@ sources:
   - deploy/examples/profile.example.toml
   - docs/design/ADR.md
   - docs/design/agent-runtime.md
-  - docs/workspace-defaults.md
+  - docs/guides/workspace-defaults.md
   - docs/expectations/step-4b-profile.md
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
@@ -29,7 +29,7 @@ verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 
 A member's workspace is one container per member, one fixed-size disk slot mounted at `/workspace`, and an agent environment declared as data. This topic maps that anatomy and the profile document that declares the environment. It does not cover how the projector writes the profile out (WS-02), the session plane (WS-03), or what the runner does inside the container (held for a later pass).
 
-"Profile" names three unrelated things in this repository. The workspace profile is a TOML document of features (`crates/stratum-skills/src/profile.rs:48`). The member's pod profile is a JSON-LD card at a fixed path (`crates/stratum-node-core/src/profile.rs:32`). The runner's `workspace` profile is a container hardening class (`docs/workspace-defaults.md:5`). Only the first is meant when this corpus says "the profile".
+"Profile" names three unrelated things in this repository. The workspace profile is a TOML document of features (`crates/stratum-skills/src/profile.rs:48`). The member's pod profile is a JSON-LD card at a fixed path (`crates/stratum-node-core/src/profile.rs:32`). The runner's `workspace` profile is a container hardening class (`docs/guides/workspace-defaults.md:5`). Only the first is meant when this corpus says "the profile".
 
 D15 declares the environment in three tiers (`docs/design/ADR.md:76`, `docs/design/ADR.md:77`, `docs/design/ADR.md:81`): policy applied by the runner at container creation, projection applied by one projector on every attach, and services outside the workspace reached over sockets. A feature is data and runs no code (`docs/design/ADR.md:75`).
 
@@ -80,8 +80,8 @@ flowchart TB
 flowchart TB
     subgraph WSC["workspace container, one per member"]
         direction TB
-        HEAD["read-only image, cap-drop ALL, no-new-privileges<br/>network none, private IPC and cgroup<br/>docs/workspace-defaults.md:5"]
-        VOL["/workspace, fixed-size ext4 slot<br/>docs/workspace-defaults.md:7"]
+        HEAD["read-only image, cap-drop ALL, no-new-privileges<br/>network none, private IPC and cgroup<br/>docs/guides/workspace-defaults.md:5"]
+        VOL["/workspace, fixed-size ext4 slot<br/>docs/guides/workspace-defaults.md:7"]
         REG["registry of local servers<br/>deploy/workhorse/mcp.json:3"]
         PRF["feature profile<br/>deploy/workhorse/profile.toml:8"]
         TOOLS["toolchain layers baked at build<br/>deploy/workhorse/tools.toml:15"]

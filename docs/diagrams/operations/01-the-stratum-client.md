@@ -2,7 +2,7 @@
 id: OP-01
 title: The stratum client
 area: operations
-governing: [docs/crates/stratum-node-cli.md, docs/quick-start.md, docs/design/PRD.md]
+governing: [docs/crates/stratum-node-cli.md, docs/guides/quick-start.md, docs/design/PRD.md]
 adrs: [D02, D03, D08]
 sources:
   - crates/stratum-node-cli/src/lib.rs

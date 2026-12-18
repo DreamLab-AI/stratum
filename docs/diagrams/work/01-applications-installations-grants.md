@@ -2,7 +2,7 @@
 id: WK-01
 title: Applications, installations and grants
 area: work
-governing: [docs/pod-applications.md, docs/design/extensions.md, docs/design/ADR.md]
+governing: [docs/guides/pod-applications.md, docs/design/extensions.md, docs/design/ADR.md]
 adrs: [D05, D20]
 sources:
   - crates/stratum-node-core/src/manifest.rs

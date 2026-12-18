@@ -2,7 +2,7 @@
 id: GT-05
 title: The browser view and its build
 area: gate
-governing: [docs/web-surface.md]
+governing: [docs/guides/web-surface.md]
 adrs: [D03]
 sources:
   - crates/stratum-web/src/lib.rs

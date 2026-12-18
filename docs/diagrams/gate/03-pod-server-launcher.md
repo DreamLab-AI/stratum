@@ -2,7 +2,7 @@
 id: GT-03
 title: The pod server and its launcher
 area: gate
-governing: [docs/design/ADR.md, docs/pod-applications.md]
+governing: [docs/design/ADR.md, docs/guides/pod-applications.md]
 adrs: [D04]
 sources:
   - crates/stratum-pod-launch/src/lib.rs
