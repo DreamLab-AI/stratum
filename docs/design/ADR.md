@@ -8,7 +8,7 @@ Stratum is a general node for member-owned pods and independently installed appl
 
 | Question | Decisions |
 |---|---|
-| What must every node enforce? | D01–D04 deployment and authority, D06–D08 recovery and federation ([D25 host services for a member](host-reconciler.md), draft), D10–D12 identity and trust, D14 cryptography |
+| What must every node enforce? | D01–D04 deployment and authority, D06–D08 recovery and federation ([D25 host services for a member](host-reconciler.md) and [D26 their retirement](member-retirement.md), both drafts), D10–D12 identity and trust, D14 cryptography |
 | How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D20 extension boundaries and D21 builds](extensions.md) |
 | How does the existing estate move? | D13 capability choices, [D22 transfer and D23 fleet retirement](agentbox-retirement.md) |
 
