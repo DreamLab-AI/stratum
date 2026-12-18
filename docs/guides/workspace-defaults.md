@@ -373,3 +373,38 @@ The workspace worker's ceilings are set on the runner, by flag or, under the shi
 `STRATUM_WORKSPACE_PROFILE` is set to `workhorse` in the workhorse image's environment (`deploy/Dockerfile.workspace.workhorse`). Nothing in this repository reads it; it labels the image's profile for tools inside the workspace.
 
 The allowlisting proxy takes `--allow <pattern>` (repeatable), `--allowlist-file <path>`, `--allow-port <port>` (repeatable; the default is 443 alone) and `--no-defaults`, which starts from an empty list instead of the built-in one (section 4). `--allow-port` replaces the default port list rather than adding to it, so name 443 again if it should stay.
+
+### Terminal animations
+
+The workhorse bundle can include [stratum-animate](../../deploy/workspace/stratum-animate).
+It uses Python 3 and a UTF-8 terminal with braille glyphs. Add a member tab in
+`/workspace/.stratum-auth/sessions.toml` with an unused order, then run
+`stratum-sessions check` and `stratum-sessions apply --reorder`.
+
+```toml
+[[sessions.tabs]]
+slug = "animation"
+name = "Animation"
+order = 95
+command = ["/usr/local/bin/stratum-animate"]
+on_exit = "restart"
+```
+
+Press **1** for the federation, **2** for the voice character, or **3** for
+terrain. Space pauses and resumes. **V** cycles through idle, listening,
+thinking, speaking and automatic mode in the simulated voice scene. There
+is no microphone or voice connection. **Q** quits. Run `stratum-sessions apply`
+to restart an exited tab.
+
+The federation reads version 1 snapshots from `/run/telemetry` every two
+seconds while visible. Opening those files signals demand to the telemetry
+service. Remote samples normally arrive every 150 seconds. Samples over 330 seconds old appear amber. Use repeated `--expect HOST` options to label missing peers. Orbits and pulses are
+illustrative. CPU and RAM come from the named hosts. Use `--telemetry DIR`
+to point at a fixture directory.
+
+Generate a 16-second terminal recording with
+`stratum-animate voice --cast /workspace/exchange/voice.cast`.
+The output is asciicast v2 at 100 columns by 32 rows. Choose a new file
+each time. Federation recordings include host aliases and a snapshot of
+utilisation. Review them before sharing. Use `--seconds 8 --fps 15` to
+change duration and frame rate.

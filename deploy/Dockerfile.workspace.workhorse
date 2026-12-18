@@ -16,6 +16,7 @@
 #     --template deploy/Dockerfile.workspace.workhorse --out <ctx> \
 #     --binary <stratum-ws-bridge> --binary <stratum-skills> \
 #     --binary <stratum-floor> --binary <stratum-sessions> \
+#     --binary deploy/workspace/stratum-animate \
 #     --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml \
 #     --etc deploy/workhorse/meta-tools.toml \
 #     --etc deploy/workspace/tmux.conf --etc deploy/workspace/sessions.toml \

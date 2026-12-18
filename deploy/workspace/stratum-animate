@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Procedural Unicode scenes for a Stratum terminal. No network or dependencies."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from math import cos, sin, pi, tau
+
+SCENES = ("federation", "voice", "terrain")
+STATES = ("idle", "listening", "thinking", "speaking")
+COLORS = (60, 67, 75, 80, 122, 183, 222, 231)
+DOTS = ((1, 2, 4, 64), (8, 16, 32, 128))
+ESC = "\033["
+
+
+# Remote peers publish at 150s intervals. Allow one missed frame plus polling.
+STALE = 330
+
+
+def telemetry(root, expected=()):
+    """Only display host aliases and utilisation. Never render arbitrary input."""
+    hosts = []
+    for path in sorted(root.glob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if not re.fullmatch(r"[\w.-]{1,63}", path.stem, re.ASCII):
+            continue
+        try:
+            with path.open("rb") as f:
+                stamp = os.fstat(f.fileno()).st_mtime
+                frame = json.loads(f.read(65537))
+            snap = frame["snapshot"]
+            cpu, ram = float(snap["cpu_pct"]), float(snap["mem_pct"])
+            if frame["v"] != 1 or not all(0 <= x <= 100 for x in (cpu, ram)):
+                continue
+            hosts.append((path.stem, stamp, cpu, ram))
+        except (ValueError, TypeError, KeyError, OSError, OverflowError, RecursionError):
+            continue
+    seen = {host[0] for host in hosts}
+    return hosts + [(name, None, None, None) for name in dict.fromkeys(expected)
+                    if name not in seen]
+
+
+class Canvas:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.rows = [{} for _ in range(h)]
+        self.scale = min(w * .81, h * 1.87)
+        self.tags = {}
+        self.offset = 0
+
+    def point(self, x, y, color):
+        # Four by two braille dots per cell. One dot is roughly square.
+        x = round(self.w + x * self.scale)
+        y = round(self.h * 2 + y * self.scale)
+        if 0 <= x < self.w * 2 and 0 <= y < self.h * 4:
+            row = self.rows[y // 4]
+            prev, ink = row.get(x // 2, (0, 0))
+            row[x // 2] = (prev | DOTS[x % 2][y % 4], max(color, ink))
+
+    def curve(self, fn, color, samples=200):
+        for i in range(samples + 1):
+            self.point(*fn(i / samples), color)
+
+    def oval(self, x, y, a, b, color):
+        self.curve(lambda u: (x + a*cos(tau*u), y + b*sin(tau*u)), color,
+                   max(12, int(tau * self.scale * max(a, b))))
+
+    def lines(self):
+        for index, row in enumerate(self.rows):
+            line, ink, last = [], None, -1
+            for x, (bits, color) in sorted(row.items()):
+                if color != ink:
+                    line.append(paint(color))
+                    ink = color
+                line.append(" " * (x - last - 1) + chr(0x2800 + bits))
+                last = x
+            if index in self.tags:
+                column, color, name = self.tags[index]
+                line.append(f"{ESC}{column}G" + paint(color) + name)
+            yield "".join(line)
+
+
+def paint(index):
+    return f"{ESC}38;5;{COLORS[index]}m"
+
+
+def federation(c, t, hosts):
+    # Tilted wire sphere with a bright near hemisphere.
+    for i in range(15):
+        lon = i * tau / 15 + t * .18
+        for j in range(-50, 51):
+            lat = j * pi / 100
+            x, y = cos(lon)*cos(lat), sin(lat)
+            c.point(.64*x + .18*y, .64*y - .18*x, 2 if sin(lon) > 0 else 0)
+    for i in range(-5, 6):
+        lat = i * pi / 12
+        for j in range(160):
+            lon = tau * j / 160
+            x, y = cos(lon)*cos(lat), sin(lat)
+            c.point(.64*x + .18*y, .64*y - .18*x, 3 if j < 80 else 0)
+    c.oval(0, 0, .68, .68, 4)
+    # Orbiting beacons are a schematic. Only fresh hosts emit pulses.
+    for i, (name, age, cpu, _) in enumerate(hosts):
+        a = .24*t + tau*i/len(hosts)
+        x, y = 1.04*cos(a), .49*sin(a) - .31*cos(a)
+        color = 1 if age is None else 6 if age > STALE else (4 if i % 2 == 0 else 5)
+        c.curve(lambda u: (x*u, y*u - .42*sin(pi*u)), 1, 70)
+        c.oval(x, y, .045, .045, color)
+        c.point(x, y, 7)
+        # Keep labels outside the sphere and its orbit.
+        if len(hosts) <= 4 and c.w > 1.1*c.scale + 36:
+            side = 1 if x >= 0 else -1
+            end = side * 1.12
+            c.curve(lambda u: (x + (end-x)*u, y), 1, 50)
+            row = round(c.h*2 + y*c.scale) // 4
+            while row in c.tags:
+                row += 1
+            name = name[:14].upper()
+            col = round((c.w + end*c.scale)/2) + (3 if side == 1 else -len(name)-1)
+            c.tags[row] = (col + c.offset, color, name)
+        if age is not None and age <= STALE:
+            u = (t*.48 + i*.3) % 1
+            c.oval(x*u, y*u - .42*sin(pi*u), .024, .024, 7)
+            r = .06 + (.1 + cpu*.001) * ((t*.8) % 1)
+            c.oval(x, y, r, r, color)
+    c.oval(0, 0, .055, .055, 7)
+
+
+def voice(c, t, state):
+    # A floating radio with articulated eyes, antenna and speech envelope.
+    y = .045*sin(t*2)
+    lean = .08*sin(t*1.7)
+    for radius, ink in ((1, 2), (.93, 4)):
+        def bezel(u):
+            a, b = cos(tau*u), sin(tau*u)
+            return (.79*radius*a/(abs(a)+.17), y+.57*radius*b/(abs(b)+.17))
+        c.curve(bezel, ink, 420)
+    c.curve(lambda u: (lean*u, y-.49-.23*u), 3, 40)
+    c.oval(lean, y-.75, .055, .055, 6)
+    for side in (-1, 1):
+        c.oval(side*.74, y, .06, .19, 5)
+        h = .012 if t % 3.8 < .16 else (.135 if state == "listening" else .095)
+        for dx in (-.03, 0, .03):
+            c.oval(side*.27+lean+dx, y-.1, .03, h, 7)
+        if state == "listening":
+            for j in range(3):
+                c.oval(side*(.9+j*.1), y, .024, .12+.09*sin(6*t-j), 4)
+    if state == "thinking":
+        for j in range(3):
+            c.oval((j-1)*.14, y+.21-.05*sin(t*6-j), .035, .035, 5)
+    elif state == "speaking":
+        for j in range(-10, 11):
+            height = .02 + .125*abs(sin(j*.72+t*13)*cos(t*5-j*.17))
+            c.curve(lambda u: (j*.04, y+.2+height*(2*u-1)), 4, 24)
+    else:
+        c.curve(lambda u: (.4*u-.2, y+.18+.07*sin(pi*u)), 4, 60)
+    c.oval(0, .77, .38+.07*sin(2*t), .044, 1)
+
+
+def terrain(c, t):
+    c.oval(.32, -.43, .26, .26, 6)
+    for i in range(22):
+        z = ((i + t*1.4) % 22) / 22
+        for j in range(c.w*2):
+            x = (j-c.w)/c.scale
+            y = .04 + .82*z*z + .14*sin(4*x+6*z+t*.4) + .062*cos(9*x-5*z+t)
+            c.point(x, y, min(4, int(z*5)))
+
+
+def draw(width, height, scene, t, hosts, state, paused=False):
+    w, h = min(width-1, 150), min(height, 50)
+    if w < 32 or h < 14:
+        return ["Resize to 33 x 14"[:max(w, 0)]]
+    def label(text, ink=7):
+        return paint(ink) + text[:w].center(w)
+    rows = [label("S T R A T U M    /    " + scene.upper(), 4)]
+    if scene == "federation":
+        data = [(name, None if stamp is None else max(0, int(time.time()-stamp)), cpu, ram)
+                for name, stamp, cpu, ram in hosts]
+        limit = min(6, max(1, h//6))
+        visible = data[:limit]
+        details = []
+        for name, age, cpu, ram in visible:
+            if age is None:
+                details.append(label(f"{name[:16]}   /   awaiting frame", 2))
+                continue
+            fresh = age <= STALE
+            text = f"{name[:16]:16}   CPU {cpu:5.1f}%   RAM {ram:5.1f}%   " + (
+                f"{age}s ago" if fresh else f"STALE {age}s")
+            if w < len(text):
+                text = f"{name[:9]}  {cpu:.0f}%  {ram:.0f}%  " + ("old " if not fresh else "") + f"{age}s"
+            details.append(label(text, 4 if fresh else 6))
+        if len(data) > limit:
+            details.append(label(f"+ {len(data)-limit} other hosts", 2))
+        if not data:
+            details.append(label("Waiting for telemetry", 6))
+        subtitle = "Host telemetry  /  schematic orbits"
+    elif scene == "voice":
+        state = state or STATES[int(t/4) % 4]
+        subtitle = "Character study  /  simulated voice"
+        details = [label(state.upper() + "   [v] change state", 5)]
+    else:
+        subtitle = "Moving contour study"
+        details = [label("H O R I Z O N", 6)]
+    rows.append(label("PAUSED" if paused else subtitle, 2))
+    keys = "1 Federation    2 Voice    3 Terrain    Space Pause    Q Quit"
+    if w < len(keys):
+        keys = "1/2/3 scene   Space pause   Q"
+    c = Canvas(w, h-len(details)-4)
+    c.offset = max(0, (width-150)//2)
+    if scene == "federation":
+        federation(c, t, visible)
+    elif scene == "voice":
+        voice(c, t, state)
+    else:
+        terrain(c, t)
+    return rows + list(c.lines()) + details + ["", label(keys, 3)]
+
+
+def frame(size, lines, previous):
+    x, y = max(1, (size[0]-150)//2+1), max(1, (size[1]-50)//2+1)
+    if len(previous) != len(lines):
+        previous = []
+    parts = [] if previous else [ESC+"2J"]
+    for i, line in enumerate(lines):
+        if not previous or line != previous[i]:
+            parts.append(f"{ESC}{y+i};{x}H{ESC}2K" + line)
+    return "".join(parts) + ESC+"0m"
+
+
+def watching():
+    if not os.environ.get("TMUX_PANE"):
+        return True
+    try:
+        output = subprocess.check_output(
+            ["tmux", "display-message", "-p", "-t", os.environ["TMUX_PANE"],
+             "#{window_active} #{session_attached}"], timeout=1, stderr=subprocess.DEVNULL)
+        return output.startswith(b"1 ") and output.strip() != b"1 0"
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+def run(args):
+    scene, state = args.scene, None
+    previous, hosts, size = [], [], None
+    t = next_check = next_read = 0
+    paused, visible = False, True
+    last = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if now >= next_check:
+            visible = watching()
+            next_check = now+1
+        if not paused and visible:
+            t += min(now-last, .25)
+        last = now
+        if visible or size is None:
+            new_size = shutil.get_terminal_size()
+            if size != new_size:
+                previous, size = [], new_size
+            if scene == "federation" and now >= next_read and not paused:
+                hosts = telemetry(args.telemetry, args.expect)
+                next_read = now+2
+            if not paused or not previous:
+                lines = draw(*size, scene, t, hosts, state, paused)
+                sys.stdout.write(frame(size, lines, previous))
+                sys.stdout.flush()
+                previous = lines
+        delay = 1/args.fps if visible and not paused else .3
+        if select.select([sys.stdin], [], [], max(0, delay-(time.monotonic()-now)))[0]:
+            key = os.read(0, 1).lower()
+            if key in (b"q", b"\x03", b""):
+                break
+            if key in (b"1", b"2", b"3"):
+                scene, t, state = SCENES[int(key)-1], 0, None
+                next_read = 0
+            elif key == b" ":
+                paused = not paused
+            elif key == b"v" and scene == "voice":
+                choices = (None,) + STATES
+                state = choices[(choices.index(state)+1) % len(choices)]
+            previous = []
+            next_check = 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scene", nargs="?", choices=SCENES, default="federation")
+    parser.add_argument("--telemetry", type=Path, default=Path("/run/telemetry"))
+    parser.add_argument("--expect", action="append", default=[], metavar="HOST",
+                        help="show a pending host until its first telemetry frame (repeatable)")
+    parser.add_argument("--fps", type=int, choices=range(1, 25), default=10)
+    parser.add_argument("--cast", type=Path, help="write an asciicast v2 file with current host readings")
+    parser.add_argument("--seconds", type=int, choices=range(1, 301), metavar="1..300", default=16)
+    args = parser.parse_args()
+    if any(not re.fullmatch(r"[\w.-]{1,63}", name, re.ASCII) for name in args.expect):
+        parser.error("expected a plain host alias")
+    if args.cast:
+        size = (100, 32)
+        hosts = telemetry(args.telemetry, args.expect) if args.scene == "federation" else []
+        with args.cast.open("x", encoding="utf-8") as out:
+            print(json.dumps(dict(version=2, width=size[0], height=size[1])), file=out)
+            previous = []
+            for i in range(args.seconds * args.fps):
+                t = i/args.fps
+                lines = draw(*size, args.scene, t, hosts, None)
+                print(json.dumps([t, "o", frame(size, lines, previous)], ensure_ascii=False), file=out)
+                previous = lines
+        return
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        parser.error("use a terminal or --cast FILE")
+    old = termios.tcgetattr(0)
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    try:
+        tty.setcbreak(0)
+        print(ESC+"?1049h"+ESC+"?25l", end="", flush=True)
+        run(args)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+        print(ESC+"0m"+ESC+"?25h"+ESC+"?1049l", end="", flush=True)
+
+
+if __name__ == "__main__":
+    main()
