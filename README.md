@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/media/stratum-hero.gif" width="100%" alt="Stratum — Personal pods. Shared compute. Animated layers of a shared node.">
+</p>
+
 # Stratum
 
 **A shared Linux node for private coding workspaces, personal data and scheduled jobs.**
