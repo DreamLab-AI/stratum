@@ -6,7 +6,8 @@ governing:
   - docs/crates/stratum-runner.md
   - docs/expectations/step-3b.md
   - deploy/README.md
-adrs: [D05, D06, D12]
+  - docs/design/ADR.md
+adrs: [D05, D06]
 sources:
   - crates/stratum-runner/src/lib.rs
   - crates/stratum-runner/src/main.rs
@@ -26,6 +27,7 @@ sources:
   - deploy/tenant-compose.gate.yml
   - docs/crates/stratum-runner.md
   - deploy/README.md
+  - docs/design/ADR.md
 verified_commit: bed2fc6fbf0775c3afda95a9d4c9a99d17dd7bb0
 ---
 ## For developers
@@ -40,7 +42,7 @@ Not covered here: workspace slots, the wipe walk and the workspace worker contai
 
 A scheduled job runs in a sealed box with no network. The runner is the node's only hand on the machinery that makes those boxes. The controller says what is wanted, and the runner makes the box the same way every time: the job cannot name a bigger allowance, a different user or an extra door.
 
-The runner also checks that the box really got the memory, processor and process allowance it was promised, and shuts it down at once if it did not. A very short job can finish before that check on some hosts, and the job is then counted as having failed to start and is tried again. A newer, optional mode holds the job at the door until the check has passed. That mode is switched off, and the project's own notes say it has not yet been tried on a real host, so that held mode is not yet something to rely on in production. The ordinary mode has been run on real hosts.
+The runner also checks that the box really got the memory, processor and process allowance it was promised, and shuts it down at once if it did not. A very short job can finish before that check on some hosts, and the job is then counted as having failed to start and is tried again. A newer, optional mode holds the job at the door until the check has passed. That mode is switched off, and the project's own notes say it has not yet been tried on a real host, so that held mode is not yet something to rely on in production. The ordinary mode has had host runs, according to the project's notes.
 
 ## WK-03.1 Where the runner sits
 
@@ -50,7 +52,7 @@ flowchart TB
     RT["router, one route per call<br/>crates/stratum-runner/src/server.rs:373"]
     RN["Runner, per-owner lock<br/>crates/stratum-runner/src/service.rs:557"]
     BE["RuntimeBackend, the only way to a daemon<br/>crates/stratum-runner/src/backend.rs:306"]
-    DK["DockerBackend, bollard over a Unix socket<br/>crates/stratum-runner/src/docker.rs:161"]
+    DK["DockerBackend, bollard over a Unix socket<br/>crates/stratum-runner/src/docker.rs:141"]
     TD["tenant daemon"]
     CG["cgroup slice mount, read only<br/>crates/stratum-runner/src/cgroup.rs:131"]
     GD["start gate: shim and release directories<br/>crates/stratum-runner/src/start_gate.rs:63"]
@@ -61,9 +63,9 @@ flowchart TB
     TD -.->|"binds shim and directory into the job"| GD
 ```
 
-**What it shows.** The controller reaches the runner only over its socket, whose mode is set to 0660 after `bind` (`crates/stratum-runner/src/server.rs:416`). Every call goes through `RuntimeBackend`, and `DockerBackend` is its one real implementation (`crates/stratum-runner/src/docker.rs:161`). The runner reads limits from a read-only mount of the tenant user's container slice, and it checks that the mount is a directory before it serves (`crates/stratum-runner/src/cli.rs:1062`). At start it also refuses a daemon with `live-restore` on, a cgroup version other than 2, a driver other than systemd, or no seccomp (`crates/stratum-runner/src/service.rs:125`, `crates/stratum-runner/src/service.rs:128`, `crates/stratum-runner/src/service.rs:131`, `crates/stratum-runner/src/service.rs:139`).
+**What it shows.** The controller reaches the runner only over its socket, whose mode is set to 0660 after `bind` (`crates/stratum-runner/src/server.rs:416`). Every call goes through `RuntimeBackend`, and `DockerBackend` is its one real implementation (`crates/stratum-runner/src/docker.rs:141`). The runner reads limits from a read-only mount of the tenant user's container slice, and it checks that the mount is a directory before it serves (`crates/stratum-runner/src/cli.rs:1062`). At start it also refuses a daemon with `live-restore` on, a cgroup version other than 2, a driver other than systemd, or no seccomp (`crates/stratum-runner/src/service.rs:125`, `crates/stratum-runner/src/service.rs:128`, `crates/stratum-runner/src/service.rs:131`, `crates/stratum-runner/src/service.rs:139`).
 
-**Why it is this way.** The runner page states the intent: the runner is the only process that talks to the tenant daemon, and nothing in a request can change how a container is confined (`docs/crates/stratum-runner.md:11`). Putting the trait between the service and bollard lets the fake engine and the in-process fake backend stand in for a daemon in tests. The start gate directories are drawn dotted because the runner writes them and the daemon only binds them, from the same host path (`deploy/tenant-compose.gate.yml:39`).
+**Why it is this way.** The runner page states the intent: the runner is the only process that talks to the tenant daemon, and nothing in a request can change how a container is confined (`docs/crates/stratum-runner.md:11`). D05 starts with one Docker implementation against a dedicated rootless daemon (`docs/design/ADR.md:25`). Putting the trait between the service and bollard lets the fake engine and the in-process fake backend stand in for a daemon in tests. The start gate directories are drawn dotted because the runner writes them and the daemon only binds them, from the same host path (`deploy/tenant-compose.gate.yml:39`).
 
 **Invariant:** the runner treats a container as its own only if its `org.stratum.node` label equals the runner's node DID (`crates/stratum-runner/src/service.rs:569`, `crates/stratum-runner/src/service.rs:574`).
 
@@ -81,7 +83,7 @@ sequenceDiagram
     SV->>SV: read at most 64 KiB, parse strictly (:157)
     SV->>RN: parsed request
     RN->>RN: validate against ceilings (:623)
-    RN->>RN: register the lease as pending, take the owner's turn (:625)
+    RN->>RN: register the lease as pending, take the owner's turn (:624, :625)
     RN->>RN: refuse if not_after has passed (:627)
     RN->>PF: build the fixed spec (:650)
     PF-->>RN: spec with labels and mounts
@@ -97,7 +99,7 @@ sequenceDiagram
 
 **What it shows.** The request is bounded and parsed before any state is touched (`crates/stratum-runner/src/server.rs:157`, `crates/stratum-runner/src/validate.rs:85`). The create then waits for its owner's turn, and only once that turn is held does it test `not_after` against the monotonic clock (`crates/stratum-runner/src/service.rs:625`, `crates/stratum-runner/src/service.rs:627`). The work after that runs in its own task, so a caller that disconnects cannot leave a container half made (`crates/stratum-runner/src/service.rs:635`). If the name already exists with the same labels and profile the create resumes it, and if either differs it is `container_identity_conflict` (`crates/stratum-runner/src/service.rs:689`, `crates/stratum-runner/src/service.rs:698`, `crates/stratum-runner/src/service.rs:703`). A failed create or start discards what the daemon made (`crates/stratum-runner/src/service.rs:742`, `crates/stratum-runner/src/service.rs:748`).
 
-**Why it is this way.** Calls for one owner run in arrival order so that a wipe or a stop never overtakes a create in flight, and a create is registered as pending before it waits so that a list cannot miss it (`crates/stratum-runner/src/service.rs:624`). The expiry test runs after the wait because a create that queued past its window must not start (`crates/stratum-runner/src/service.rs:627`).
+**Why it is this way.** Calls for one owner run in arrival order so that a wipe or a stop never overtakes a create in flight, and a create is registered as pending before it waits so that a list cannot miss it (`crates/stratum-runner/src/service.rs:624`). The expiry test runs after the wait because a create that queued past its window must not start (`crates/stratum-runner/src/service.rs:627`). A create for a lease whose container already exists with the same identity resumes it, so the controller can send a create again by its lease ID, which is the runner's half of D06's reconcile by stable operation ID (`crates/stratum-runner/src/service.rs:703`, `docs/design/ADR.md:26`).
 
 **Invariant:** a create whose `not_after` has passed when its turn begins is refused with `create_expired` and nothing is created (`crates/stratum-runner/src/service.rs:627`).
 
@@ -146,18 +148,22 @@ flowchart TB
     RT -->|"no route"| R404["404 not_found<br/>crates/stratum-runner/src/server.rs:253"]
     RT -->|"wrong method"| R405["405 bad_request<br/>crates/stratum-runner/src/server.rs:257"]
     RT -->|yes| BODY{"body within 64 KiB and strict JSON?"}
-    BODY -->|no| R400A["400 bad_request, field body<br/>crates/stratum-runner/src/validate.rs:87"]
+    BODY -->|no| R400A["400 bad_request, field body<br/>crates/stratum-runner/src/server.rs:158"]
     BODY -->|yes| LIM{"limits non-zero, within ceilings, tmp below memory?"}
     LIM -->|no| R400B["400 bad_request, field names the limit<br/>crates/stratum-runner/src/validate.rs:299"]
     LIM -->|yes| ENV{"environment names this installation and pod?"}
     ENV -->|no| R400C["400 bad_request, env field<br/>crates/stratum-runner/src/validate.rs:331"]
     ENV -->|yes| EXP{"not_after not passed?"}
     EXP -->|no| R409A["409 create_expired<br/>crates/stratum-runner/src/service.rs:629"]
-    EXP -->|yes| ID{"name free or same identity?"}
+    EXP -->|yes| DIR{"egress bridge, egress directory, slot and gate directory acceptable?"}
+    DIR -->|no| R409D["409 conflict or workspace_mismatch<br/>crates/stratum-runner/src/service.rs:653"]
+    DIR -->|yes| ID{"name free or same identity?"}
     ID -->|no| R409B["409 container_identity_conflict<br/>crates/stratum-runner/src/service.rs:698"]
     ID -->|yes| IMG{"image present, no volume, a command if gated?"}
     IMG -->|no| R409C["409 image_absent, image_has_volumes, image_has_no_command<br/>crates/stratum-runner/src/service.rs:709"]
-    IMG -->|yes| DM{"daemon answers?"}
+    IMG -->|yes| MK{"gated, and a release marker already there?"}
+    MK -->|yes| R409E["409 conflict<br/>crates/stratum-runner/src/service.rs:731"]
+    MK -->|no| DM{"daemon answers?"}
     DM -->|"unreachable"| R503["503 daemon_unavailable, outcome unknown<br/>crates/stratum-runner/src/refusal.rs:87"]
     DM -->|"refused or unreadable"| R502["502 daemon_error<br/>crates/stratum-runner/src/refusal.rs:95"]
     DM -->|yes| OK["created and started"]
@@ -165,7 +171,7 @@ flowchart TB
 
 **What it shows.** Refusals are built as `Refusal` values with a status, a code, a fixed message and an optional field name (`crates/stratum-runner/src/refusal.rs:12`). Validation names the member that failed, such as `limits.pids` or `env.STRATUM_POD` (`crates/stratum-runner/src/validate.rs:299`, `crates/stratum-runner/src/validate.rs:337`). Image refusals sit after the identity check (`crates/stratum-runner/src/service.rs:709`, `crates/stratum-runner/src/service.rs:715`, `crates/stratum-runner/src/service.rs:723`). A gate fault becomes a 409 `conflict` (`crates/stratum-runner/src/start_gate.rs:127`).
 
-**Why it is this way.** The messages are static strings, so a refusal has no room for the lease secret the request body held (`crates/stratum-runner/src/refusal.rs:12`). The parser overwrites the body's strings after a failed parse (`crates/stratum-runner/src/validate.rs:102`, `crates/stratum-runner/src/validate.rs:96`). A daemon that cannot be reached is an unknown outcome and not a refusal that something is stopped: the controller is meant never to treat 503 or 502 as proof (`crates/stratum-runner/src/refusal.rs:84`).
+**Why it is this way.** The messages are static strings, so a refusal has no room for the lease secret the request body held (`crates/stratum-runner/src/refusal.rs:12`). The parser overwrites the body's strings after a failed parse (`crates/stratum-runner/src/validate.rs:102`, `crates/stratum-runner/src/validate.rs:96`). A daemon that cannot be reached is an unknown outcome and not a refusal that something is stopped: the runner page says the controller never takes either as evidence that a container is stopped (`docs/crates/stratum-runner.md:134`).
 
 **Invariant:** a create body over 64 KiB is refused while being read, before any parse (`crates/stratum-runner/src/server.rs:157`, `crates/stratum-runner/src/validate.rs:25`).
 
@@ -212,7 +218,7 @@ sequenceDiagram
     participant SH as run<br/>crates/stratum-start-gate/src/lib.rs:87
     Note over CL,GT: at start, flags given together or not at all, otherwise off
     CL->>GT: check shim and directory (:1029)
-    Note over GT: regular file, owner uid 0, mode 0755 or 0555,<br/>no setuid setgid sticky bit<br/>crates/stratum-runner/src/start_gate.rs:142<br/>static ELF, native machine, no PT_INTERP<br/>crates/stratum-runner/src/start_gate.rs:385
+    Note over GT: regular file, owner uid 0 as the runner sees it<br/>crates/stratum-runner/src/start_gate.rs:140<br/>mode 0755 or 0555, no setuid setgid sticky bit<br/>crates/stratum-runner/src/start_gate.rs:142<br/>static ELF, native machine, no PT_INTERP<br/>crates/stratum-runner/src/start_gate.rs:385
     GT-->>CL: ok, or the runner refuses to start
     CT->>RN: create, held (create path, see WK-03.2)
     RN->>GT: prepare the lease's release directory
@@ -224,7 +230,7 @@ sequenceDiagram
     CG-->>RN: matched
     RN->>GT: write marker go through a temporary file and a rename
     GT-->>RN: written, or already there
-    SH->>SH: sees the marker within 20 ms, then exec the image command (:75)
+    SH->>SH: sees the marker within 20 ms, then exec the image command (:75, :92)
     Note over RN,SH: kill of a held container, no marker<br/>crates/stratum-runner/src/service.rs:1047
 ```
 
@@ -236,9 +242,9 @@ Release works under the owner's turn, accepts only a gated profile version and a
 
 **Invariant:** the marker is written only after a read of the container's own scope that matched, and only under the owner's turn (`crates/stratum-runner/src/service.rs:913`, `crates/stratum-runner/src/service.rs:939`, `crates/stratum-runner/src/service.rs:953`).
 
-**Invariant:** the runner refuses to start with the gate on unless the shim passes the static ELF check (`crates/stratum-runner/src/start_gate.rs:385`).
+**Invariant:** the runner refuses to start with the gate on unless the shim passes the static ELF check (`crates/stratum-runner/src/start_gate.rs:385`, `crates/stratum-runner/src/cli.rs:1029`).
 
-**Invariant:** the marker appears under its final name only by `renameat` of a synced temporary file (`crates/stratum-runner/src/start_gate.rs:486`).
+**Invariant:** a job cannot release itself: the lease's release directory is bound into the container read-only and the shim's release directory is a compiled-in constant (`crates/stratum-runner/src/start_gate.rs:354`, `crates/stratum-runner/src/start_gate.rs:356`, `crates/stratum-start-gate/src/lib.rs:42`).
 
 
 ## WK-03.7 A held container across a resume
@@ -247,9 +253,9 @@ Release works under the owner's turn, accepts only a gated profile version and a
 stateDiagram-v2
     [*] --> Created: create, shim as entrypoint
     Created --> RunningHeld: start then verify, held true
-    Created --> Killed: limits never matched
     RunningHeld --> RunningReleased: release writes go
-    RunningHeld --> Killed: mismatch at release or stop
+    RunningHeld --> Killed: limits never matched in the window, mismatch at release, or stop
+    RunningReleased --> Killed: mismatch on resume
     RunningReleased --> Exited: payload ends
     RunningHeld --> ExitedHeld: exits with no marker
     Exited --> [*]: reported released
@@ -259,6 +265,6 @@ stateDiagram-v2
 
 **What it shows.** A create for a name that already exists, with the same gated profile, goes to `resume_held` (`crates/stratum-runner/src/service.rs:703`, `crates/stratum-runner/src/service.rs:797`). `Created` is started and verified as held. `Running` with the marker is verified once and not reported held, and `Running` without it is verified as held again (`crates/stratum-runner/src/service.rs:805`, `crates/stratum-runner/src/service.rs:810`, `crates/stratum-runner/src/service.rs:816`). `Exited` with the marker is answered as verified and released, and `Exited` without it is answered unverified, which the controller counts as an attempt (`crates/stratum-runner/src/service.rs:825`, `crates/stratum-runner/src/service.rs:835`). The `Killed` state on a failed release is reached through `crates/stratum-runner/src/service.rs:948`.
 
-**Why it is this way.** The restart policy is `no` and only a container in `Created` is started on a resume, so the payload cannot run twice, and the marker records on disk across a runner restart whether the payload was released (`crates/stratum-runner/src/service.rs:797`, `crates/stratum-runner/src/start_gate.rs:459`).
+**Why it is this way.** The restart policy is `no` and only a container in `Created` is started on a resume (`crates/stratum-runner/src/service.rs:805`), so the payload cannot run twice, and the marker records on disk across a runner restart whether the payload was released (`crates/stratum-runner/src/service.rs:797`, `crates/stratum-runner/src/start_gate.rs:459`).
 
 **Invariant:** a fresh create is refused when a release marker for the lease already exists, because a container made behind it would run its payload at once with no limits verified (`crates/stratum-runner/src/service.rs:731`).
