@@ -22,8 +22,9 @@ fn main() -> io::Result<()> {
     for i in 0..48 {
         emit("federation", Scene::Federation, f64::from(i) / 7.)?;
     }
-    for (i, _) in (0..).zip(Pose::ALL) {
-        for j in 0..12 {
+    for (i, pose) in (0..).zip(Pose::ALL) {
+        let frames = if pose == Pose::Delighted { 32 } else { 12 };
+        for j in 0..frames {
             emit(
                 "voice",
                 Scene::Voice(None),

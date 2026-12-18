@@ -1,3 +1,4 @@
+mod celebration;
 use super::{
     canvas::{Canvas, Point, CLEAR},
     Pose,
@@ -93,7 +94,6 @@ fn spring(s: &mut Canvas, t: f64) {
 }
 
 pub(super) fn draw(s: &mut Canvas, t: f64, pose: Pose) {
-    spring(s, t);
     let breath = 0.018 * (t * 2.).sin();
     let beat = (t * 5.).sin().abs();
     // Reach, shoulder lift, head pitch and ear swivel.
@@ -102,11 +102,12 @@ pub(super) fn draw(s: &mut Canvas, t: f64, pose: Pose) {
         Pose::Listening => (0.12, 0.05, -0.13, -0.35 + 0.15 * (t * 7.).sin()),
         Pose::Thinking => (-0.07, 0.02, -0.27 + breath, 0.45),
         Pose::Speaking => (0.05, 0.04 * beat, -0.05 * beat, 0.1),
-        Pose::Delighted => (0., 0.11 * beat, -0.16, -0.2),
+        Pose::Delighted => return celebration::draw(s, t.rem_euclid(4.)),
         Pose::Startled => (-0.1, 0.12, -0.09, -0.45),
         Pose::Shy => (-0.04, -0.09, 0.15, 0.85),
         Pose::Sleepy => (0.07, -0.19, 0.21 + breath * 3., 1.1),
     };
+    spring(s, t);
     let lift = lift + breath;
     let (x, y) = (reach - 0.1, -0.13 - lift);
     s.path(
@@ -173,16 +174,15 @@ pub(super) fn draw(s: &mut Canvas, t: f64, pose: Pose) {
     );
     s.oval(CREAM, head((-0.15, -0.525)), 0.019, 0.014, CREAM);
 
-    paws(s, &head, pose, beat, breath);
+    paws(s, &head, pose, breath);
     accents(s, pose, t, y);
 }
 
-fn paws(s: &mut Canvas, head: &impl Fn(Point) -> Point, pose: Pose, beat: f64, breath: f64) {
+fn paws(s: &mut Canvas, head: &impl Fn(Point) -> Point, pose: Pose, breath: f64) {
     for side in [-1., 1.] {
         let (px, py) = match pose {
             Pose::Thinking if side > 0. => head((0.23, 0.32)),
             Pose::Shy => head((0.11 + side * 0.23, 0.18)),
-            Pose::Delighted => (-0.07 + side * 0.75, 0.08 - 0.22 * beat),
             Pose::Startled => (-0.07 + side * 0.65, 0.01),
             Pose::Sleepy => continue,
             _ => (-0.12 + side * 0.3, 0.44 + breath),
@@ -231,7 +231,7 @@ fn accents(s: &mut Canvas, pose: Pose, t: f64, y: f64) {
                     None,
                 );
             }
-            Pose::Delighted | Pose::Startled => {
+            Pose::Startled => {
                 let (a, b) = (-0.83 + j * 0.115, -0.35 - 0.105 * j);
                 s.path(LIGHT, &[(a, b), (a - 0.06, b - 0.09)], None);
             }
@@ -270,7 +270,6 @@ fn face(s: &mut Canvas, head: &impl Fn(Point) -> Point, pose: Pose, t: f64, beat
     let opening = match pose {
         Pose::Speaking => 0.025 + 0.075 * beat,
         Pose::Startled => 0.072,
-        Pose::Delighted => 0.063,
         _ => 0.,
     };
     if opening > 0. {
@@ -308,15 +307,10 @@ fn face(s: &mut Canvas, head: &impl Fn(Point) -> Point, pose: Pose, t: f64, beat
             None,
         );
     }
-    if matches!(pose, Pose::Delighted | Pose::Sleepy | Pose::Shy) || t % 3.7 > 3.54 {
-        let arc = if pose == Pose::Delighted {
-            -0.052
-        } else {
-            0.038
-        };
+    if matches!(pose, Pose::Sleepy | Pose::Shy) || t % 3.7 > 3.54 {
         s.path(
             CREAM,
-            &[(-0.065, -0.075), (0.02, -0.075 + arc), (0.105, -0.075)].map(head),
+            &[(-0.065, -0.075), (0.02, -0.037), (0.105, -0.075)].map(head),
             None,
         );
     } else {

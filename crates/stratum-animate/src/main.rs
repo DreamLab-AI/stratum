@@ -132,6 +132,16 @@ impl Drop for Screen {
     }
 }
 
+fn advance_pose(view: &mut Scene, t: &mut f64) {
+    if let Scene::Voice(pose) = *view {
+        let next = pose.unwrap_or_else(|| Pose::automatic(*t)).next();
+        if next == Pose::Delighted {
+            *t = 0.;
+        }
+        *view = Scene::Voice(Some(next));
+    }
+}
+
 fn run(args: &Args) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
@@ -219,11 +229,7 @@ fn run(args: &Args) -> Result<()> {
                     Playback::Playing
                 }
             }
-            'v' => {
-                if let Scene::Voice(pose) = view {
-                    view = Scene::Voice(Some(pose.unwrap_or_else(|| Pose::automatic(t)).next()));
-                }
-            }
+            'v' => advance_pose(&mut view, &mut t),
             _ => continue,
         }
         previous.clear();
@@ -238,4 +244,16 @@ fn main() -> Result<()> {
         return record(&args, File::create_new(path)?);
     }
     run(&args)
+}
+
+#[test]
+fn manual_celebration_starts_at_the_pullback() {
+    let mut view = Scene::Voice(None);
+    let mut elapsed = 14.6;
+    advance_pose(&mut view, &mut elapsed);
+    assert!(
+        matches!(view, Scene::Voice(Some(Pose::Delighted))),
+        "speaking advances to delighted"
+    );
+    assert!(elapsed.abs() < f64::EPSILON, "the orbit starts at zero");
 }
