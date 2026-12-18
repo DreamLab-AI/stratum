@@ -18,7 +18,7 @@ A member can install an application to run at stated times: every day at 06:30, 
 
 ### Run once at a future UTC minute
 
-Use a client and controller built from source with one-off support. The published alpha.28 binaries predate this syntax. Older builds cannot parse a stored one-off calendar. Keep a compatible restore build and a backup from before the first such installation.
+Use a client and controller at `0.1.0-alpha.29` or later. The published alpha.28 binaries predate this syntax. Older builds cannot parse a stored one-off calendar. Keep a compatible restore build and a backup from before the first such installation.
 
 ```sh
 stratum app install 0123456789abcdef0123456789abcdef --calendar "once 2030-01-01T02:00Z" \

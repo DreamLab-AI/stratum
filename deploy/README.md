@@ -80,7 +80,7 @@ The workspace builds and passes its test suite in CI on a native arm64 Linux run
 
 ### How the images are built
 
-For [unreleased sidecars](../docs/guides/pod-applications.md) use `--build-arg STRATUM_LIBRARIES=source` on workspace image builds. The current controller requires these local libraries until the next release. This development option keeps the pinned third-party dependency graph. The bundled CLI stays on the release version. The following list describes the default release build.
+When the controller in a checkout needs library changes made after the last release, use `--build-arg STRATUM_LIBRARIES=source` on workspace image builds. At `0.1.0-alpha.29` the published libraries match the source, so the default build is enough for [sidecars](../docs/guides/pod-applications.md). The development option keeps the pinned third-party dependency graph, and the bundled CLI stays on the release version. The following list describes the default release build.
 
 - `stratum-node-core` and `stratum-node-config` come from crates.io, pinned by checksum in `deploy/Cargo.lock`. The internal crates come from this repository; `deploy/registry-workspace.sh` builds the workspace that joins the two.
 - `stratum` is installed from crates.io with its own lock file, and its archive is checked against `deploy/stratum-node-cli.sha256`.
@@ -344,7 +344,7 @@ A calendar schedule may be `once YYYY-MM-DDTHH:MMZ`, one whole UTC minute, with 
 
 ### Supervised pod application sidecars and member-scoped tools
 
-A manifest may now have the profile `sidecar` with one to sixteen `tools` names, and no `schedule` and no workspace mode. The controller supervises such an installation with its existing pod grant, runner lease and proxy socket, and exposes signed capability discovery and bounded dispatch; the client gains `stratum app capabilities`, `invoke`, `stop`, `start` and `mcp`, and the TUI an Applications view. **A manifest with the profile `job` is refused if it carries `tools`, and an older node refuses a `sidecar` manifest**, so add no sidecar application until the node and the client are at alpha.29. Nothing changes for an installed job. The walk-through is [pod applications](../docs/guides/pod-applications.md). The published alpha.28 libraries predate the sidecar profile, so a source-built image needs `--build-arg STRATUM_LIBRARIES=source` until the libraries are on crates.io (the notes at the top of "How the images are built"). **Not run on a host.**
+A manifest may now have the profile `sidecar` with one to sixteen `tools` names, and no `schedule` and no workspace mode. The controller supervises such an installation with its existing pod grant, runner lease and proxy socket, and exposes signed capability discovery and bounded dispatch; the client gains `stratum app capabilities`, `invoke`, `stop`, `start` and `mcp`, and the TUI an Applications view. **A manifest with the profile `job` is refused if it carries `tools`, and an older node refuses a `sidecar` manifest**, so add no sidecar application until the node and the client are at alpha.29. Nothing changes for an installed job. The walk-through is [pod applications](../docs/guides/pod-applications.md). The alpha.29 libraries on crates.io carry the sidecar profile, so the default image build needs no extra argument; the published alpha.28 libraries predate it. **Not run on a host.**
 
 ### The job start gate (issue 129), off by default
 
@@ -1450,7 +1450,7 @@ Update every workspace's systemscape to 0.5.1 before starting the daemon. An old
 
 ### Updating an existing telemetry service
 
-For the System and Activity panels, build the CLI and daemon from the same source checkout. The [egress node upgrade](../docs/evidence/step-5/alpha28-host-run.md#16-december-egress-node) used `d7bc4590`. The published alpha.28 CLI predates these panels.
+For the System and Activity panels, build the CLI and daemon from the same source checkout. The [egress node upgrade](../docs/evidence/step-5/alpha28-host-run.md#16-december-egress-node) used `d7bc4590`. The published alpha.28 CLI predates these panels; the alpha.29 CLI on crates.io has them.
 
 ```sh
 cargo build --release --locked -p stratum-node-cli -p stratum-telemetry

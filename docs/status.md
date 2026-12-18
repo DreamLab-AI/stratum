@@ -6,7 +6,7 @@ This is the full record of how far each part of Stratum has been run on a real h
 
 The latest published pre-release is `0.1.0-alpha.28` on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.28). Its three crates (`stratum-node-core`, `stratum-node-config` and `stratum-node-cli`) are on crates.io at the same version. The deployment lock and client checksum match those archives. `stratum-hub` remains at `0.1.0-alpha.23`. **Back up before upgrading.** The schema 11 migration is one way. See the [upgrade notes](../deploy/README.md#upgrading-from-010-alpha27) and the [host record](#release-by-release) for the checks completed through alpha.28.
 
-`0.1.0-alpha.29` is prepared on `main` and is not published. Its three crates are not on crates.io yet. It adds no store schema change (the schema stays at 11). **Nothing new in alpha.29 has been run on a host.** See the [upgrade notes](../deploy/README.md#upgrading-from-010-alpha28).
+The three crates are also on crates.io at `0.1.0-alpha.29`, published on 18 December 2026 from `main`, and the deployment lock and client checksum on `main` match those archives. That version has no tag or GitHub release yet. It adds no store schema change (the schema stays at 11). **Nothing new in alpha.29 has been run on a host.** See the [upgrade notes](../deploy/README.md#upgrading-from-010-alpha28).
 
 **What works today.** Install a node, claim it, invite members and give each a pod behind the gate. Run approved applications as isolated jobs on a schedule, with secrets and approved egress. Open a private AI coding workspace with `stratum attach`. Connect two nodes and share memory between them under a grant. Back up, restore and read a hash-chained audit trail. Since `0.1.0-alpha.14`, the node also serves browser origins the operator lists, takes steward invitations, mounts named project directories into a workspace, and runs several nodes on one host.
 
@@ -18,7 +18,7 @@ The latest published pre-release is `0.1.0-alpha.28` on [GitHub](https://github.
 
 #### `0.1.0-alpha.29`
 
-**Not yet.** Nothing in `0.1.0-alpha.29` has been run on a host, and it is not published. It follows the alpha.28 host runs with no store schema change. It adds one-occurrence calendar schedules (`once YYYY-MM-DDTHH:MMZ`) and missed-run handling for them, supervised pod application sidecars with member-scoped tools, the job start gate (off by default, flags `--start-gate` and `--start-gate-dir`), pinned harness bundles with a provenance manifest, a reworked workhorse profile and read-only workspace service sockets. All are tested against fakes and stand-ins only. The notes are in [Upgrading from `0.1.0-alpha.28`](../deploy/README.md#upgrading-from-010-alpha28).
+**Not yet.** Nothing in `0.1.0-alpha.29` has been run on a host. Its crates are on crates.io; it has no tag or GitHub release yet. It follows the alpha.28 host runs with no store schema change. It adds one-occurrence calendar schedules (`once YYYY-MM-DDTHH:MMZ`) and missed-run handling for them, supervised pod application sidecars with member-scoped tools, the job start gate (off by default, flags `--start-gate` and `--start-gate-dir`), pinned harness bundles with a provenance manifest, a reworked workhorse profile and read-only workspace service sockets. All are tested against fakes and stand-ins only. The notes are in [Upgrading from `0.1.0-alpha.28`](../deploy/README.md#upgrading-from-010-alpha28).
 
 #### `0.1.0-alpha.28`
 

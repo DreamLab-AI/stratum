@@ -6,7 +6,7 @@ For the wider design, see [how to choose a job, sidecar or broker](../design/ext
 
 ## Try the echo application
 
-Use a **development node** with a runner. Build the controller and pod proxy from this checkout. The published alpha.28 libraries predate the sidecar profile. For the [image build](../../deploy/README.md), pass `--build-arg STRATUM_LIBRARIES=source` for the workspace targets, including the node and proxy. Keep development tags separate from release tags. The CLI bundled inside the node image still comes from the pinned release. Build the operator and member CLI from this checkout with `cargo install --locked --path crates/stratum-node-cli`.
+Use a **development node** with a runner. Build the controller and pod proxy from this checkout. The sidecar profile needs `0.1.0-alpha.29` or later: the published alpha.28 libraries and client predate it. The default [image build](../../deploy/README.md) at alpha.29 takes the libraries from crates.io. For a checkout with later library changes, pass `--build-arg STRATUM_LIBRARIES=source` for the workspace targets, including the node and proxy, and keep development tags separate from release tags; the CLI bundled inside the node image still comes from the pinned release. Install the operator and member CLI with `cargo install stratum-node-cli --version 0.1.0-alpha.29 --locked`, or from this checkout with `cargo install --locked --path crates/stratum-node-cli`.
 
 In the tenant daemon's host shell, build the [SDK example](../../crates/stratum-node-sdk/examples/echo_sidecar.rs). Replace the sample image ID with the one the runner sees.
 

@@ -31,7 +31,7 @@ Start on **Status** to check the node identity, signer and pod. Use **Audit** to
 
 [View the source tour](assets/tour/console.svg) · [Watch the alpha.28 Status, Help and Upgrade demo](assets/tour/tui.svg)
 
-The source tour uses cropped terminal frames with sample telemetry and a sample working directory. The controls below describe this checkout. **The published alpha.28 client has eight tabs.** Build from this checkout for all twelve.
+The source tour uses cropped terminal frames with sample telemetry and a sample working directory. The controls below describe this checkout. **The published alpha.28 client has eight tabs.** Install `0.1.0-alpha.29` from crates.io or build from this checkout for all twelve.
 
 ### Federated System, Activity, Coding and Applications
 
@@ -199,7 +199,7 @@ Stewards can invite people. Operators can also suspend access and free a departe
 
 Stratum is **alpha software**. Three nodes [migrated to alpha.28](docs/evidence/step-5/alpha28-host-run.md), including one with two active calendar schedules. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The vault trial covered a handful of notes on one machine. The time-zone trial awaits the 2027 clock changes. See the [external source review](docs/reviews/2026-12-external-review.md) for findings and their disposition.
 
-**Nothing new in alpha.29 has been run on a host.** The next release, `0.1.0-alpha.29`, is prepared and not published; it adds no store schema change ([upgrade notes](deploy/README.md#upgrading-from-010-alpha28)).
+**Nothing new in alpha.29 has been run on a host.** `0.1.0-alpha.29` is on crates.io and has no GitHub release yet; it adds no store schema change ([upgrade notes](deploy/README.md#upgrading-from-010-alpha28)).
 
 **Upgrading from alpha.27? Back up first.** Alpha.28 moves the store from schema 10 to 11. The change is one way. Rollback requires restoring the backup. Upgrade `stratum` and `stratum-deploy` together if you use both. Read the [upgrade guide](deploy/README.md) and [outstanding host checks](deploy/README.md#what-has-not-been-run-on-a-host-alpha28).
 
