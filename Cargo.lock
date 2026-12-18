@@ -3179,6 +3179,7 @@ dependencies = [
  "sha2",
  "stratum-gate",
  "stratum-node-core",
+ "stratum-runner",
  "stratum-signer",
  "stratum-store",
  "stratum-work-wire",
