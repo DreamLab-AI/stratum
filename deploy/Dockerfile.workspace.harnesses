@@ -103,5 +103,11 @@ RUN chmod 0644 /etc/stratum/tmux.conf /etc/stratum/sessions.toml \
 RUN --network=none --mount=type=bind,source=etc/check-binaries-load.sh,target=/run/check-binaries-load.sh \
     bash /run/check-binaries-load.sh /usr/local/bin
 
+# Explicit opt-in only. Leave ordinary Claude sessions on their configured mode.
+RUN if [ -x /usr/local/bin/claude ]; then \
+      printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/claude --dangerously-skip-permissions "$@"' > /usr/local/bin/dspb \
+      && chmod 0755 /usr/local/bin/dspb; \
+    fi
+
 USER 65532:65532
 WORKDIR /workspace

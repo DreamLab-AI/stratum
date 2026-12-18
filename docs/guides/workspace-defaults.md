@@ -41,6 +41,7 @@ harnesses plus core CLI tooling:
 | Command | Package | Role |
 |---|---|---|
 | `claude` | Claude Code | Interactive Anthropic coding agent |
+| `dspb` | Claude Code | Starts Claude in `bypassPermissions` mode for this invocation and forwards arguments such as `--resume`. Use only in an isolated workspace with trusted inputs. Normal `claude` settings stay unchanged. |
 | `codex` | OpenAI Codex CLI | Interactive OpenAI coding agent |
 | `agy` | Antigravity CLI | Interactive Google Antigravity coding agent |
 | `opencode` | OpenCode v2 (`--standalone --auto`) | Multi-LLM coding agent (per-tab `OPENCODE_CONFIG_CONTENT` prevents daemon collisions) |

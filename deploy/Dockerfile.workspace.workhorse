@@ -161,6 +161,12 @@ ENV PATH=/opt/stratum/bin:/usr/local/bin:/usr/bin:/bin \
 ENV META_DATA_DIR=/workspace/.stratum-auth/meta \
     META_WORKTREES=/workspace/meta-sets
 
+# Explicit opt-in only. Leave ordinary Claude sessions on their configured mode.
+RUN if [ -x /opt/stratum/bin/claude ]; then \
+      printf '%s\n' '#!/bin/sh' 'exec /opt/stratum/bin/claude --dangerously-skip-permissions "$@"' > /usr/local/bin/dspb \
+      && chmod 0755 /usr/local/bin/dspb; \
+    fi
+
 USER 65532:65532
 WORKDIR /workspace
 
