@@ -336,14 +336,14 @@ Revision labels are author declarations. This index checks structure and referen
 | `Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
 | `clippy.toml` | [ES-01](estate/01-repository-composition.md) |
 | `crates/stratum-controller/Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
-| `crates/stratum-controller/src/api/admin.rs` | [ND-08](node/08-controller-http-surface.md) |
+| `crates/stratum-controller/src/api/admin.rs` | [ND-03](node/03-node-configuration.md), [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/bootstrap.rs` | [ND-05](node/05-membership-admission-and-pod-provisioning.md), [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/catalogue.rs` | [ND-08](node/08-controller-http-surface.md), [WK-01](work/01-applications-installations-grants.md), [WK-07](work/07-egress-and-secrets.md), [WK-08](work/08-report-application-and-probe.md) |
 | `crates/stratum-controller/src/api/context.rs` | [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/egress.rs` | [WK-07](work/07-egress-and-secrets.md) |
 | `crates/stratum-controller/src/api/error.rs` | [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/federation.rs` | [FD-02](federation/02-federation-in-the-node.md) |
-| `crates/stratum-controller/src/api/gate.rs` | [ND-08](node/08-controller-http-surface.md) |
+| `crates/stratum-controller/src/api/gate.rs` | [GT-02](gate/02-replay-rate-budgets-streaming.md), [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/installations.rs` | [WK-01](work/01-applications-installations-grants.md) |
 | `crates/stratum-controller/src/api/installations/egress.rs` | [WK-07](work/07-egress-and-secrets.md) |
 | `crates/stratum-controller/src/api/installations/secrets.rs` | [WK-07](work/07-egress-and-secrets.md) |
@@ -353,7 +353,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-controller/src/api/mod.rs` | [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/policy.rs` | [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/proxy.rs` | [ND-08](node/08-controller-http-surface.md), [WK-07](work/07-egress-and-secrets.md) |
-| `crates/stratum-controller/src/api/public.rs` | [ND-08](node/08-controller-http-surface.md) |
+| `crates/stratum-controller/src/api/public.rs` | [GT-03](gate/03-pod-server-launcher.md), [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/sessions.rs` | [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
 | `crates/stratum-controller/src/api/setup.rs` | [ND-08](node/08-controller-http-surface.md) |
 | `crates/stratum-controller/src/api/steward.rs` | [ND-05](node/05-membership-admission-and-pod-provisioning.md) |
@@ -367,9 +367,10 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-controller/src/clock.rs` | [ND-01](node/01-controller-composition-and-boot.md) |
 | `crates/stratum-controller/src/configs.rs` | [ND-03](node/03-node-configuration.md) |
 | `crates/stratum-controller/src/control.rs` | [GT-03](gate/03-pod-server-launcher.md) |
+| `crates/stratum-controller/src/convert.rs` | [WK-01](work/01-applications-installations-grants.md) |
 | `crates/stratum-controller/src/directory.rs` | [ND-05](node/05-membership-admission-and-pod-provisioning.md) |
 | `crates/stratum-controller/src/egress.rs` | [WK-07](work/07-egress-and-secrets.md) |
-| `crates/stratum-controller/src/federation.rs` | [FD-02](federation/02-federation-in-the-node.md) |
+| `crates/stratum-controller/src/federation.rs` | [FD-01](federation/01-relay-transport-and-tls.md), [FD-02](federation/02-federation-in-the-node.md), [FD-03](federation/03-shared-memory-across-nodes.md) |
 | `crates/stratum-controller/src/fsutil.rs` | [ND-01](node/01-controller-composition-and-boot.md) |
 | `crates/stratum-controller/src/keysync.rs` | [ND-07](node/07-backup-restore-purge-and-archive.md), [WK-01](work/01-applications-installations-grants.md) |
 | `crates/stratum-controller/src/lib.rs` | [ND-01](node/01-controller-composition-and-boot.md) |
@@ -385,32 +386,35 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-controller/src/podarchive.rs` | [ND-07](node/07-backup-restore-purge-and-archive.md) |
 | `crates/stratum-controller/src/poddata.rs` | [ND-07](node/07-backup-restore-purge-and-archive.md) |
 | `crates/stratum-controller/src/purge.rs` | [ND-07](node/07-backup-restore-purge-and-archive.md) |
-| `crates/stratum-controller/src/quota.rs` | [ND-05](node/05-membership-admission-and-pod-provisioning.md) |
+| `crates/stratum-controller/src/quota.rs` | [ND-01](node/01-controller-composition-and-boot.md), [ND-05](node/05-membership-admission-and-pod-provisioning.md) |
 | `crates/stratum-controller/src/readiness_work.rs` | [ND-01](node/01-controller-composition-and-boot.md) |
 | `crates/stratum-controller/src/reconcile.rs` | [ND-05](node/05-membership-admission-and-pod-provisioning.md) |
-| `crates/stratum-controller/src/restore.rs` | [ND-07](node/07-backup-restore-purge-and-archive.md) |
+| `crates/stratum-controller/src/restore.rs` | [ND-06](node/06-key-custody-the-signer.md), [ND-07](node/07-backup-restore-purge-and-archive.md) |
 | `crates/stratum-controller/src/server.rs` | [ND-01](node/01-controller-composition-and-boot.md), [WK-01](work/01-applications-installations-grants.md) |
 | `crates/stratum-controller/src/signer_client.rs` | [ND-06](node/06-key-custody-the-signer.md) |
 | `crates/stratum-controller/src/sockets.rs` | [ND-01](node/01-controller-composition-and-boot.md) |
 | `crates/stratum-controller/src/statelock.rs` | [ND-01](node/01-controller-composition-and-boot.md) |
 | `crates/stratum-controller/src/token.rs` | [ND-01](node/01-controller-composition-and-boot.md) |
 | `crates/stratum-controller/src/work/enforce.rs` | [WK-01](work/01-applications-installations-grants.md) |
+| `crates/stratum-controller/src/work/slots.rs` | [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
+| `crates/stratum-deploy/Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
 | `crates/stratum-deploy/src/check.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/claim.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/exec.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/facts.rs` | [OP-04](operations/04-guided-deployment.md) |
-| `crates/stratum-deploy/src/images.rs` | [OP-04](operations/04-guided-deployment.md) |
+| `crates/stratum-deploy/src/images.rs` | [ES-04](estate/04-deployment-topologies.md), [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/instance.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/lib.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/main.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/node.rs` | [OP-04](operations/04-guided-deployment.md) |
-| `crates/stratum-deploy/src/preflight.rs` | [OP-04](operations/04-guided-deployment.md) |
+| `crates/stratum-deploy/src/preflight.rs` | [ES-04](estate/04-deployment-topologies.md), [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/runner.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/sanitize.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/stages.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/state.rs` | [OP-04](operations/04-guided-deployment.md) |
 | `crates/stratum-deploy/src/ui.rs` | [OP-04](operations/04-guided-deployment.md) |
-| `crates/stratum-e2e/Cargo.toml` | [ES-05](estate/05-test-and-gate-system.md) |
+| `crates/stratum-deploy/tests/overlay.rs` | [ES-04](estate/04-deployment-topologies.md) |
+| `crates/stratum-e2e/Cargo.toml` | [ES-01](estate/01-repository-composition.md), [ES-05](estate/05-test-and-gate-system.md) |
 | `crates/stratum-e2e/src/lib.rs` | [ES-05](estate/05-test-and-gate-system.md) |
 | `crates/stratum-e2e/tests/e2e/main.rs` | [ES-05](estate/05-test-and-gate-system.md) |
 | `crates/stratum-e2e/tests/e2e/support/binaries.rs` | [ES-05](estate/05-test-and-gate-system.md), [WK-08](work/08-report-application-and-probe.md) |
@@ -457,7 +461,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-gate/src/main.rs` | [GT-01](gate/01-request-pipeline.md) |
 | `crates/stratum-gate/src/poller.rs` | [GT-01](gate/01-request-pipeline.md), [GT-02](gate/02-replay-rate-budgets-streaming.md) |
 | `crates/stratum-gate/src/ratelimit.rs` | [GT-02](gate/02-replay-rate-budgets-streaming.md) |
-| `crates/stratum-gate/src/replay.rs` | [ES-02](estate/02-one-request-end-to-end.md), [GT-02](gate/02-replay-rate-budgets-streaming.md) |
+| `crates/stratum-gate/src/replay.rs` | [ES-02](estate/02-one-request-end-to-end.md), [GT-02](gate/02-replay-rate-budgets-streaming.md), [GT-04](gate/04-web-page-logic.md) |
 | `crates/stratum-gate/src/stream_pump.rs` | [GT-02](gate/02-replay-rate-budgets-streaming.md) |
 | `crates/stratum-gate/src/upstream.rs` | [ES-02](estate/02-one-request-end-to-end.md), [GT-01](gate/01-request-pipeline.md) |
 | `crates/stratum-gate/src/web.rs` | [GT-01](gate/01-request-pipeline.md), [GT-05](gate/05-browser-view-and-build.md) |
@@ -486,12 +490,14 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-hub/src/rpc.rs` | [WS-05](workspace/05-the-mcp-hub.md) |
 | `crates/stratum-hub/src/socket.rs` | [WS-05](workspace/05-the-mcp-hub.md) |
 | `crates/stratum-instance-lock/src/lib.rs` | [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
+| `crates/stratum-memory/Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
 | `crates/stratum-memory/src/compact.rs` | [WS-06](workspace/06-memory.md) |
 | `crates/stratum-memory/src/guard.rs` | [WS-06](workspace/06-memory.md) |
 | `crates/stratum-memory/src/identity.rs` | [WS-06](workspace/06-memory.md) |
 | `crates/stratum-memory/src/main.rs` | [WS-06](workspace/06-memory.md) |
 | `crates/stratum-memory/src/team.rs` | [WS-06](workspace/06-memory.md) |
 | `crates/stratum-memory/src/tenant_vectors.rs` | [WS-06](workspace/06-memory.md) |
+| `crates/stratum-node-cli/Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
 | `crates/stratum-node-cli/src/admin.rs` | [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/claim.rs` | [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/client.rs` | [OP-01](operations/01-the-stratum-client.md) |
@@ -499,6 +505,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-node-cli/src/error.rs` | [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/exit.rs` | [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/gate.rs` | [OP-01](operations/01-the-stratum-client.md) |
+| `crates/stratum-node-cli/src/guide.rs` | [ND-03](node/03-node-configuration.md) |
 | `crates/stratum-node-cli/src/join.rs` | [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/key.rs` | [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/lib.rs` | [OP-01](operations/01-the-stratum-client.md), [OP-02](operations/02-the-operator-tui.md) |
@@ -507,7 +514,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-node-cli/src/redact.rs` | [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/resume.rs` | [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/session.rs` | [OP-01](operations/01-the-stratum-client.md) |
-| `crates/stratum-node-cli/src/setup.rs` | [OP-01](operations/01-the-stratum-client.md) |
+| `crates/stratum-node-cli/src/setup.rs` | [ND-03](node/03-node-configuration.md), [OP-01](operations/01-the-stratum-client.md) |
 | `crates/stratum-node-cli/src/tui_map.rs` | [OP-02](operations/02-the-operator-tui.md) |
 | `crates/stratum-node-cli/src/tui.rs` | [OP-02](operations/02-the-operator-tui.md) |
 | `crates/stratum-node-cli/src/tui/catalogue.rs` | [OP-02](operations/02-the-operator-tui.md) |
@@ -533,7 +540,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-node-config/src/public.rs` | [ND-03](node/03-node-configuration.md) |
 | `crates/stratum-node-config/src/recipient.rs` | [ND-03](node/03-node-configuration.md) |
 | `crates/stratum-node-config/src/rules.rs` | [ND-03](node/03-node-configuration.md) |
-| `crates/stratum-node-config/src/schema.rs` | [FD-02](federation/02-federation-in-the-node.md), [ND-03](node/03-node-configuration.md) |
+| `crates/stratum-node-config/src/schema.rs` | [FD-02](federation/02-federation-in-the-node.md), [ND-03](node/03-node-configuration.md), [ND-05](node/05-membership-admission-and-pod-provisioning.md), [OP-03](operations/03-vault-sync.md) |
 | `crates/stratum-node-config/src/seed.rs` | [ND-03](node/03-node-configuration.md) |
 | `crates/stratum-node-core/Cargo.toml` | [ES-01](estate/01-repository-composition.md), [ES-07](estate/07-keys-and-cryptography-inventory.md) |
 | `crates/stratum-node-core/src/admission.rs` | [ND-05](node/05-membership-admission-and-pod-provisioning.md) |
@@ -543,8 +550,8 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-node-core/src/claim.rs` | [ND-02](node/02-identity-and-signed-requests.md) |
 | `crates/stratum-node-core/src/did.rs` | [ND-02](node/02-identity-and-signed-requests.md) |
 | `crates/stratum-node-core/src/encoding.rs` | [ND-02](node/02-identity-and-signed-requests.md) |
-| `crates/stratum-node-core/src/error_code.rs` | [ND-02](node/02-identity-and-signed-requests.md) |
-| `crates/stratum-node-core/src/event.rs` | [ND-02](node/02-identity-and-signed-requests.md) |
+| `crates/stratum-node-core/src/error_code.rs` | [ND-02](node/02-identity-and-signed-requests.md), [WK-06](work/06-pod-proxy-and-job-sdk.md) |
+| `crates/stratum-node-core/src/event.rs` | [FD-01](federation/01-relay-transport-and-tls.md), [ND-02](node/02-identity-and-signed-requests.md) |
 | `crates/stratum-node-core/src/federation.rs` | [FD-02](federation/02-federation-in-the-node.md) |
 | `crates/stratum-node-core/src/grant.rs` | [WK-01](work/01-applications-installations-grants.md) |
 | `crates/stratum-node-core/src/id.rs` | [ND-02](node/02-identity-and-signed-requests.md) |
@@ -555,10 +562,10 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-node-core/src/memory.rs` | [WS-06](workspace/06-memory.md) |
 | `crates/stratum-node-core/src/pod_path.rs` | [ND-02](node/02-identity-and-signed-requests.md) |
 | `crates/stratum-node-core/src/profile.rs` | [GT-04](gate/04-web-page-logic.md), [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
-| `crates/stratum-node-core/src/request.rs` | [ES-02](estate/02-one-request-end-to-end.md), [ND-02](node/02-identity-and-signed-requests.md) |
+| `crates/stratum-node-core/src/request.rs` | [ES-02](estate/02-one-request-end-to-end.md), [GT-04](gate/04-web-page-logic.md), [ND-02](node/02-identity-and-signed-requests.md) |
 | `crates/stratum-node-core/src/schnorr.rs` | [ES-07](estate/07-keys-and-cryptography-inventory.md), [ND-02](node/02-identity-and-signed-requests.md) |
 | `crates/stratum-node-core/src/secret.rs` | [ES-07](estate/07-keys-and-cryptography-inventory.md) |
-| `crates/stratum-node-core/src/sessions.rs` | [ES-07](estate/07-keys-and-cryptography-inventory.md), [WS-03](workspace/03-the-session-plane.md) |
+| `crates/stratum-node-core/src/sessions.rs` | [ES-07](estate/07-keys-and-cryptography-inventory.md), [FD-01](federation/01-relay-transport-and-tls.md), [WS-03](workspace/03-the-session-plane.md) |
 | `crates/stratum-node-core/src/workspace.rs` | [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
 | `crates/stratum-node-sdk/Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
 | `crates/stratum-node-sdk/src/client.rs` | [WK-06](work/06-pod-proxy-and-job-sdk.md), [WK-07](work/07-egress-and-secrets.md), [WK-08](work/08-report-application-and-probe.md) |
@@ -591,6 +598,8 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-report/src/main.rs` | [WK-08](work/08-report-application-and-probe.md) |
 | `crates/stratum-report/src/probe.rs` | [WK-08](work/08-report-application-and-probe.md) |
 | `crates/stratum-report/src/report.rs` | [WK-08](work/08-report-application-and-probe.md) |
+| `crates/stratum-runner/Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
+| `crates/stratum-runner/src/profile.rs` | [WS-08](workspace/08-the-floor-and-the-decline-recorder.md) |
 | `crates/stratum-sessions/src/declare.rs` | [WS-03](workspace/03-the-session-plane.md) |
 | `crates/stratum-sessions/src/main.rs` | [WS-03](workspace/03-the-session-plane.md) |
 | `crates/stratum-sessions/src/pick.rs` | [WS-03](workspace/03-the-session-plane.md) |
@@ -602,7 +611,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-signer/src/client.rs` | [ES-02](estate/02-one-request-end-to-end.md), [ND-06](node/06-key-custody-the-signer.md) |
 | `crates/stratum-signer/src/custody.rs` | [ES-02](estate/02-one-request-end-to-end.md), [ES-07](estate/07-keys-and-cryptography-inventory.md), [FD-02](federation/02-federation-in-the-node.md), [ND-06](node/06-key-custody-the-signer.md) |
 | `crates/stratum-signer/src/custody/secret_ops.rs` | [ND-06](node/06-key-custody-the-signer.md) |
-| `crates/stratum-signer/src/export.rs` | [ND-06](node/06-key-custody-the-signer.md) |
+| `crates/stratum-signer/src/export.rs` | [ND-06](node/06-key-custody-the-signer.md), [ND-07](node/07-backup-restore-purge-and-archive.md) |
 | `crates/stratum-signer/src/http.rs` | [ND-06](node/06-key-custody-the-signer.md) |
 | `crates/stratum-signer/src/keylock.rs` | [ND-06](node/06-key-custody-the-signer.md) |
 | `crates/stratum-signer/src/keymove.rs` | [ND-06](node/06-key-custody-the-signer.md) |
@@ -634,13 +643,16 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-skills/src/member.rs` | [WS-04](workspace/04-the-skill-store.md) |
 | `crates/stratum-skills/src/profile.rs` | [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-02](workspace/02-the-projector.md) |
 | `crates/stratum-skills/src/project.rs` | [WS-02](workspace/02-the-projector.md) |
+| `crates/stratum-skills/src/project/tests.rs` | [WS-02](workspace/02-the-projector.md) |
 | `crates/stratum-skills/src/reach.rs` | [WS-02](workspace/02-the-projector.md) |
 | `crates/stratum-skills/src/serve.rs` | [WS-04](workspace/04-the-skill-store.md) |
 | `crates/stratum-skills/src/stdlib.rs` | [WS-04](workspace/04-the-skill-store.md) |
+| `crates/stratum-store/Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
 | `crates/stratum-store/src/app_key.rs` | [WK-01](work/01-applications-installations-grants.md) |
 | `crates/stratum-store/src/application.rs` | [WK-01](work/01-applications-installations-grants.md) |
 | `crates/stratum-store/src/audit.rs` | [FD-02](federation/02-federation-in-the-node.md), [ND-04](node/04-durable-state.md) |
 | `crates/stratum-store/src/db.rs` | [ND-04](node/04-durable-state.md) |
+| `crates/stratum-store/src/egress.rs` | [WK-07](work/07-egress-and-secrets.md) |
 | `crates/stratum-store/src/error.rs` | [ND-04](node/04-durable-state.md) |
 | `crates/stratum-store/src/federation.rs` | [FD-02](federation/02-federation-in-the-node.md), [ND-04](node/04-durable-state.md) |
 | `crates/stratum-store/src/installation.rs` | [WK-01](work/01-applications-installations-grants.md) |
@@ -652,6 +664,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-store/src/plans.rs` | [ND-04](node/04-durable-state.md) |
 | `crates/stratum-store/src/schema.rs` | [ND-04](node/04-durable-state.md) |
 | `crates/stratum-store/src/secret.rs` | [ND-04](node/04-durable-state.md) |
+| `crates/stratum-store/src/slot.rs` | [WS-01](workspace/01-workspace-anatomy-and-profile.md) |
 | `crates/stratum-store/src/snapshot.rs` | [ND-04](node/04-durable-state.md) |
 | `crates/stratum-store/src/store.rs` | [ND-04](node/04-durable-state.md) |
 | `crates/stratum-telemetry/src/activity.rs` | [FD-04](federation/04-federated-telemetry.md) |
@@ -682,6 +695,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `crates/stratum-web/src/view.rs` | [GT-05](gate/05-browser-view-and-build.md) |
 | `crates/stratum-work-wire/Cargo.toml` | [ES-01](estate/01-repository-composition.md) |
 | `crates/stratum-work-wire/src/lease.rs` | [ES-07](estate/07-keys-and-cryptography-inventory.md) |
+| `crates/stratum-work-wire/src/proxy.rs` | [WK-08](work/08-report-application-and-probe.md) |
 | `deny.toml` | [ES-01](estate/01-repository-composition.md) |
 | `deploy/cargo-auditable.sha256` | [OP-05](operations/05-images-and-the-node-project.md) |
 | `deploy/compose.egress.yml` | [ES-04](estate/04-deployment-topologies.md) |
@@ -713,15 +727,16 @@ Revision labels are author declarations. This index checks structure and referen
 | `deploy/host/RELEASE_VERSION` | [ES-01](estate/01-repository-composition.md) |
 | `deploy/host/stratum-egress-proxy@.service` | [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
 | `deploy/host/stratum-gateway.service` | [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
-| `deploy/host/stratum-host.sh` | [ES-01](estate/01-repository-composition.md), [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
+| `deploy/host/stratum-host.sh` | [ES-01](estate/01-repository-composition.md), [ES-03](estate/03-trust-boundaries.md), [OP-05](operations/05-images-and-the-node-project.md), [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
 | `deploy/host/stratum-hub.service` | [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
 | `deploy/host/stratum-instance` | [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
 | `deploy/host/stratum-relay.service` | [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
 | `deploy/host/stratum-sidecar-relay.service` | [OP-06](operations/06-host-scripts-instances-and-the-gpu-host.md) |
 | `deploy/host/stratum-telemetry.service` | [FD-04](federation/04-federated-telemetry.md) |
+| `deploy/host/tests/refresh-lock-test.sh` | [ES-01](estate/01-repository-composition.md) |
 | `deploy/host/tests/stratum-host-test.sh` | [ES-01](estate/01-repository-composition.md), [ES-05](estate/05-test-and-gate-system.md) |
-| `deploy/README.md` | [ES-04](estate/04-deployment-topologies.md) |
-| `deploy/refresh-lock.sh` | [OP-05](operations/05-images-and-the-node-project.md) |
+| `deploy/README.md` | [ES-03](estate/03-trust-boundaries.md), [ES-04](estate/04-deployment-topologies.md), [OP-05](operations/05-images-and-the-node-project.md) |
+| `deploy/refresh-lock.sh` | [ES-01](estate/01-repository-composition.md), [OP-05](operations/05-images-and-the-node-project.md) |
 | `deploy/registry-workspace.sh` | [ES-01](estate/01-repository-composition.md), [OP-05](operations/05-images-and-the-node-project.md) |
 | `deploy/skills/catalogue.toml` | [WS-04](workspace/04-the-skill-store.md) |
 | `deploy/skills/meta.catalogue.toml` | [WS-04](workspace/04-the-skill-store.md) |
@@ -745,7 +760,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `deploy/workspace/stratum-workspace-attach.sh` | [WS-03](workspace/03-the-session-plane.md) |
 | `deploy/workspace/tmux.conf` | [WS-03](workspace/03-the-session-plane.md) |
 | `docs/crates/stratum-gate.md` | [GT-04](gate/04-web-page-logic.md) |
-| `docs/design/ADR.md` | [ES-01](estate/01-repository-composition.md), [ES-02](estate/02-one-request-end-to-end.md), [ES-03](estate/03-trust-boundaries.md), [ES-04](estate/04-deployment-topologies.md), [ES-05](estate/05-test-and-gate-system.md), [ES-06](estate/06-the-design-record-system.md), [ES-07](estate/07-keys-and-cryptography-inventory.md), [FD-01](federation/01-relay-transport-and-tls.md), [FD-02](federation/02-federation-in-the-node.md), [GT-02](gate/02-replay-rate-budgets-streaming.md), [GT-03](gate/03-pod-server-launcher.md), [ND-04](node/04-durable-state.md), [ND-05](node/05-membership-admission-and-pod-provisioning.md), [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-02](workspace/02-the-projector.md), [WS-03](workspace/03-the-session-plane.md), [WS-04](workspace/04-the-skill-store.md), [WS-05](workspace/05-the-mcp-hub.md), [WS-06](workspace/06-memory.md), [WS-07](workspace/07-the-model-gateway.md), [WS-08](workspace/08-the-floor-and-the-decline-recorder.md) |
+| `docs/design/ADR.md` | [ES-01](estate/01-repository-composition.md), [ES-02](estate/02-one-request-end-to-end.md), [ES-03](estate/03-trust-boundaries.md), [ES-04](estate/04-deployment-topologies.md), [ES-05](estate/05-test-and-gate-system.md), [ES-06](estate/06-the-design-record-system.md), [ES-07](estate/07-keys-and-cryptography-inventory.md), [FD-01](federation/01-relay-transport-and-tls.md), [FD-02](federation/02-federation-in-the-node.md), [GT-02](gate/02-replay-rate-budgets-streaming.md), [GT-03](gate/03-pod-server-launcher.md), [ND-04](node/04-durable-state.md), [ND-05](node/05-membership-admission-and-pod-provisioning.md), [OP-03](operations/03-vault-sync.md), [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-02](workspace/02-the-projector.md), [WS-03](workspace/03-the-session-plane.md), [WS-04](workspace/04-the-skill-store.md), [WS-05](workspace/05-the-mcp-hub.md), [WS-06](workspace/06-memory.md), [WS-07](workspace/07-the-model-gateway.md), [WS-08](workspace/08-the-floor-and-the-decline-recorder.md) |
 | `docs/design/agent-runtime.md` | [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-03](workspace/03-the-session-plane.md), [WS-04](workspace/04-the-skill-store.md), [WS-07](workspace/07-the-model-gateway.md) |
 | `docs/design/agentbox-retirement.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/design/archive/diagram-review.md` | [ES-06](estate/06-the-design-record-system.md) |
@@ -754,6 +769,7 @@ Revision labels are author declarations. This index checks structure and referen
 | `docs/design/PRD.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/design/roadmap.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/evidence/step-3/design-facts.md` | [ES-06](estate/06-the-design-record-system.md) |
+| `docs/expectations/guided-deployment.md` | [OP-04](operations/04-guided-deployment.md) |
 | `docs/expectations/step-1-design-review.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/expectations/step-1.md` | [ES-06](estate/06-the-design-record-system.md) |
 | `docs/expectations/step-3b.md` | [ES-05](estate/05-test-and-gate-system.md) |
@@ -782,14 +798,13 @@ Revision labels are author declarations. This index checks structure and referen
 
 ## Uncovered sources
 
-396/867 non-test source files under `crates`, `deploy`, `sidecars/stratum-rvf/src` are cited by at least one topic. Files no topic cites:
+411/867 non-test source files under `crates`, `deploy`, `sidecars/stratum-rvf/src` are cited by at least one topic. Files no topic cites:
 
 - `crates/stratum-controller/clippy.toml`
 - `crates/stratum-controller/src/api/backups.rs`
 - `crates/stratum-controller/src/api/installations/sidecar/provider.rs`
 - `crates/stratum-controller/src/api/lifecycle.rs`
 - `crates/stratum-controller/src/broker.rs`
-- `crates/stratum-controller/src/convert.rs`
 - `crates/stratum-controller/src/projection.rs`
 - `crates/stratum-controller/src/proxyview.rs`
 - `crates/stratum-controller/src/runner_client.rs`
@@ -801,7 +816,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-controller/src/work/results.rs`
 - `crates/stratum-controller/src/work/runner.rs`
 - `crates/stratum-controller/src/work/scheduler.rs`
-- `crates/stratum-controller/src/work/slots.rs`
 - `crates/stratum-controller/src/work/wake.rs`
 - `crates/stratum-controller/tests/acceptance/audit.rs`
 - `crates/stratum-controller/tests/acceptance/auth.rs`
@@ -867,7 +881,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-controller/tests/step5a/hold.rs`
 - `crates/stratum-controller/tests/step5a/main.rs`
 - `crates/stratum-controller/tests/step5a/relay.rs`
-- `crates/stratum-deploy/Cargo.toml`
 - `crates/stratum-deploy/src/error.rs`
 - `crates/stratum-deploy/src/exchange.rs`
 - `crates/stratum-deploy/src/names.rs`
@@ -880,7 +893,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-deploy/tests/connect.rs`
 - `crates/stratum-deploy/tests/flow.rs`
 - `crates/stratum-deploy/tests/node_daemon.rs`
-- `crates/stratum-deploy/tests/overlay.rs`
 - `crates/stratum-deploy/tests/preflight.rs`
 - `crates/stratum-deploy/tests/profiles.rs`
 - `crates/stratum-e2e/tests/e2e/admission.rs`
@@ -973,10 +985,8 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-hub/tests/per_connection.rs`
 - `crates/stratum-hub/tests/resident.rs`
 - `crates/stratum-instance-lock/Cargo.toml`
-- `crates/stratum-memory/Cargo.toml`
 - `crates/stratum-memory/tests/single_instance.rs`
 - `crates/stratum-memory/tests/tenant_expiry.rs`
-- `crates/stratum-node-cli/Cargo.toml`
 - `crates/stratum-node-cli/src/acl.rs`
 - `crates/stratum-node-cli/src/app.rs`
 - `crates/stratum-node-cli/src/app/egress.rs`
@@ -989,7 +999,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-node-cli/src/debug_log.rs`
 - `crates/stratum-node-cli/src/export.rs`
 - `crates/stratum-node-cli/src/federation.rs`
-- `crates/stratum-node-cli/src/guide.rs`
 - `crates/stratum-node-cli/src/lifecycle.rs`
 - `crates/stratum-node-cli/src/listing.rs`
 - `crates/stratum-node-cli/src/memory.rs`
@@ -1108,7 +1117,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-report/tests/probe.rs`
 - `crates/stratum-report/tests/report.rs`
 - `crates/stratum-report/tests/workspace.rs`
-- `crates/stratum-runner/Cargo.toml`
 - `crates/stratum-runner/src/backend.rs`
 - `crates/stratum-runner/src/bin/fake_slots.rs`
 - `crates/stratum-runner/src/cgroup.rs`
@@ -1118,7 +1126,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-runner/src/fake.rs`
 - `crates/stratum-runner/src/lib.rs`
 - `crates/stratum-runner/src/main.rs`
-- `crates/stratum-runner/src/profile.rs`
 - `crates/stratum-runner/src/projects.rs`
 - `crates/stratum-runner/src/refusal.rs`
 - `crates/stratum-runner/src/server.rs`
@@ -1166,7 +1173,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-skills/src/filter/tests.rs`
 - `crates/stratum-skills/src/layer/tests.rs`
 - `crates/stratum-skills/src/member/tests.rs`
-- `crates/stratum-skills/src/project/tests.rs`
 - `crates/stratum-skills/src/serve/tests.rs`
 - `crates/stratum-skills/testdata/golden/claude-settings.json`
 - `crates/stratum-skills/testdata/golden/claude.json`
@@ -1180,13 +1186,10 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-skills/tests/cli.rs`
 - `crates/stratum-skills/tests/fixtures/agy-mcp_config.json`
 - `crates/stratum-skills/tests/workhorse.rs`
-- `crates/stratum-store/Cargo.toml`
 - `crates/stratum-store/src/backup_record.rs`
-- `crates/stratum-store/src/egress.rs`
 - `crates/stratum-store/src/job.rs`
 - `crates/stratum-store/src/lease.rs`
 - `crates/stratum-store/src/schedule.rs`
-- `crates/stratum-store/src/slot.rs`
 - `crates/stratum-store/tests/acceptance/app_keys.rs`
 - `crates/stratum-store/tests/acceptance/apply.rs`
 - `crates/stratum-store/tests/acceptance/audit.rs`
@@ -1228,7 +1231,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-work-wire/src/http.rs`
 - `crates/stratum-work-wire/src/ids.rs`
 - `crates/stratum-work-wire/src/lib.rs`
-- `crates/stratum-work-wire/src/proxy.rs`
 - `crates/stratum-work-wire/src/runner.rs`
 - `crates/stratum-work-wire/src/testing.rs`
 - `crates/stratum-work-wire/tests/boundary.rs`
@@ -1245,7 +1247,6 @@ Revision labels are author declarations. This index checks structure and referen
 - `deploy/examples/profile.gateway.example.toml`
 - `deploy/examples/project-mounts.example.toml`
 - `deploy/examples/sidecars.example.toml`
-- `deploy/host/tests/refresh-lock-test.sh`
 - `deploy/host/tests/stratum-instance-test.sh`
 - `deploy/host/tests/stratum-memory-backup-test.sh`
 - `deploy/host/tests/stratum-memory-provision-test.sh`
