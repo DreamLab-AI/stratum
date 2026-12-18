@@ -24,17 +24,21 @@ sources:
   - deploy/tenant-compose.gate.yml
   - docs/design/ADR.md
   - docs/guides/scheduled-jobs.md
+  - crates/stratum-store/src/schema.rs
+  - crates/stratum-runner/src/cli.rs
+  - deploy/README.md
+  - docs/crates/stratum-runner.md
 verified_commit: bed2fc6fbf0775c3afda95a9d4c9a99d17dd7bb0
 ---
 ## For developers
 
 An installed application that runs on a calendar becomes three kinds of record, each with its own small state machine. A **period** is only arithmetic: an interval schedule anchors on the activation time rounded down to a multiple of the interval (`crates/stratum-node-core/src/schedule.rs:74`), and a calendar schedule names a period by whole minutes since the epoch (`crates/stratum-node-core/src/calendar.rs:584`). A **job** is the store's row for one period of one installation, with up to three attempts (`crates/stratum-store/src/lease.rs:705`). A **lease** is one attempt: a claim that lets the controller start one container, hold its signing window and accept one result.
 
-The controller runs the loop. The scheduler wakes every second or on a cause (`crates/stratum-controller/src/work/scheduler.rs:105`) and does three things in order: make period jobs, make calendar jobs, claim eligible jobs (`crates/stratum-controller/src/work/scheduler.rs:117`, `crates/stratum-controller/src/work/scheduler.rs:120`, `crates/stratum-controller/src/work/scheduler.rs:123`). Each claimed lease is launched by its own task under the owner's lock (`crates/stratum-controller/src/work/scheduler.rs:575`, `crates/stratum-controller/src/work/launch.rs:182`). A second worker, the reconcile, runs every 2 seconds while any lease is current and does a full pass at least every 30 seconds. It judges leases against the runner's list of containers, so a controller restart resumes from the last recorded step (`crates/stratum-controller/src/work/reconcile.rs:163`, `crates/stratum-controller/src/work/reconcile.rs:146`).
+The controller runs the loop. The scheduler wakes every second or on a cause (`crates/stratum-controller/src/work/scheduler.rs:105`) and does four things in order: supervise sidecar epochs, make period jobs, make calendar jobs, claim eligible jobs (`crates/stratum-controller/src/work/scheduler.rs:114`, `crates/stratum-controller/src/work/scheduler.rs:117`, `crates/stratum-controller/src/work/scheduler.rs:120`, `crates/stratum-controller/src/work/scheduler.rs:123`). Each claimed lease is launched by its own task under the owner's lock (`crates/stratum-controller/src/work/scheduler.rs:575`, `crates/stratum-controller/src/work/launch.rs:182`). A second worker, the reconcile, runs every 2 seconds while any lease is current and does a full pass at least every 30 seconds. It judges leases against the runner's list of containers, at the intervals set at `crates/stratum-controller/src/work/reconcile.rs:59` and `crates/stratum-controller/src/work/reconcile.rs:62`. A controller restart resumes from the last recorded step: the first successful pass reopens every started lease's window and a claimed lease is judged from the runner's list (`crates/stratum-controller/src/work/reconcile.rs:198`, `crates/stratum-controller/src/work/reconcile.rs:469`).
 
 The store decides every transition inside one transaction, and the controller never decides alone. Both the planner and the claim re-check one job at a time per installation (`crates/stratum-store/src/schedule.rs:642`, `crates/stratum-store/src/lease.rs:848`).
 
-The start gate (issue 129, merged into `bed2fc6f`) changed the tail of a launch. When the runner holds the container, the controller records the lease `started` first and sends the release second, and the reconcile re-sends the release for a started lease whose container the runner still lists as held (`crates/stratum-controller/src/work/launch.rs:349`, `crates/stratum-controller/src/work/launch.rs:364`, `crates/stratum-controller/src/work/reconcile.rs:450`). The gate is **off by default**: it exists only on a runner started with the flags, whose paths `deploy/tenant-compose.gate.yml` supplies as an overlay (`deploy/tenant-compose.gate.yml:30`), and the `held` field is absent from the runner's answer without it (`crates/stratum-work-wire/src/runner.rs:843`). With the flag off the controller takes the plain path (`crates/stratum-controller/src/work/launch.rs:252`). The runner's own half of the gate is WK-03.
+The start gate (issue 129, merged into `bed2fc6f`) changed the tail of a launch. When the runner holds the container, the controller records the lease `started` first and sends the release second, and the reconcile re-sends the release for a started lease whose container the runner still lists as held (`crates/stratum-controller/src/work/launch.rs:349`, `crates/stratum-controller/src/work/launch.rs:364`, `crates/stratum-controller/src/work/reconcile.rs:450`). The gate is **off by default**: the runner turns it on only when given both `--start-gate` and `--start-gate-dir`, which default to empty, and both empty means no gate (`crates/stratum-runner/src/cli.rs:79`, `crates/stratum-runner/src/cli.rs:86`, `crates/stratum-runner/src/cli.rs:1010`). `deploy/tenant-compose.gate.yml` sets them through their environment forms (`deploy/tenant-compose.gate.yml:30`), and the deployment notes keep it off until the real-engine runs pass (`deploy/README.md:254`, `docs/crates/stratum-runner.md:19`). A runner without the gate omits `held`, which the controller reads as false (`crates/stratum-work-wire/src/runner.rs:843`). The controller has no flag of its own: it branches only on the runner's answer, and a held-false answer takes the plain path (`crates/stratum-controller/src/work/launch.rs:249`, `crates/stratum-controller/src/work/launch.rs:252`). The runner's own half of the gate is WK-03.
 
 Not covered: how the runner creates and verifies a container (WK-03), the workspace slot a job mounts (WK-04), the wire types and lease secret (WK-05), the pod proxy that serves a started lease (WK-06), approved egress and secrets for a job (WK-07), and the result route's idempotency.
 
@@ -42,11 +46,11 @@ Not covered: how the runner creates and verifies a container (WK-03), the worksp
 
 A member can ask for an application to run at set times, such as every morning at 06:30 or every five minutes. The node makes one job for each time. If the node was down or the member was suspended and several times went by, it runs only the most recent one, and notes in its audit log how many it passed over. If the member prefers that a late run never happens, the `skip` choice drops even that one when it is more than five minutes old.
 
-Two things are guaranteed to the member. An installation never has two jobs running at once, so a slow run does not pile up a queue behind itself. And at the default settings no member can take more than two of the node's four job slots, and the node serves the member with the fewest running jobs first. A job that fails to start gets up to three tries, with a pause of 30 then 120 seconds between them.
+Two things are guaranteed to the member. An installation never has two jobs running at once, so a slow run does not pile up a queue behind itself. And at the default settings no member can take more than two of the node's four job slots, and the node serves the member with the fewest running jobs first. A job gets up to three counted attempts, with a pause of 30 then 120 seconds between them; an attempt the node refused before starting it does not count.
 
-When a member is suspended, their running jobs lose their authority and waiting ones are cancelled at the moment the suspension is recorded, and the node then stops the running containers. On resume, the latest missed time runs once, not all of them.
+When a member is suspended, their jobs, running or waiting, are cancelled and lose their authority at the moment the suspension is recorded, and the node then stops the running containers. On resume, the latest missed time runs once, not all of them, unless the member chose `skip` and that time is more than five minutes old.
 
-The start gate is an optional safety step an administrator can switch on for a node. With it, a very short job is held until the node has checked its limits and opened its signing window, so it cannot finish before the node is ready to record what it did. Without it, such a job can be counted as a failed attempt and retried.
+The start gate is an optional safety step an administrator can switch on for a node. With it, a very short job is held until the node has checked its limits, so it cannot finish before the node is ready to record what it did. Without it, such a job can be counted as a failed attempt and retried.
 
 ## WK-02.1 Periods: interval arithmetic and calendar occurrences
 
@@ -77,20 +81,20 @@ flowchart TB
 
 **Why it is this way.** A controller that was down must not cause a burst of runs, so only the latest period runs (`crates/stratum-node-core/src/schedule.rs:122`). `stratum-node-core` does arithmetic only and the controller passes `now` (`crates/stratum-controller/src/work/scheduler.rs:149`). The decision is made from a read first, and a write transaction opens only when a job is to be made, because the scheduler asks every second (`crates/stratum-store/src/schedule.rs:878`, `crates/stratum-store/src/schedule.rs:889`). Under `skip`, a calendar job never leased and scheduled more than 300 seconds ago is recorded `skipped` with outcome `late` instead of being claimed (`crates/stratum-store/src/schedule.rs:529`, `crates/stratum-store/src/schedule.rs:1107`).
 
-**Invariant:** a period that already has a job gets no second one: a calendar job is made only when its minute has none, and an interval pass counts only periods above the highest job (`crates/stratum-store/src/schedule.rs:335`, `crates/stratum-node-core/src/schedule.rs:122`).
+**Invariant:** a period that already has a job gets no second one: the schema's `UNIQUE (installation_id, period)` refuses it, and the planners check first so the refusal is not the normal path (`crates/stratum-store/src/schema.rs:391`, `crates/stratum-store/src/schedule.rs:335`, `crates/stratum-store/src/schedule.rs:721`).
 
 ## WK-02.2 The job's states
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: job.created for a period
+    [*] --> pending: job.created for a period, crates/stratum-store/src/schedule.rs:1023
     pending --> running: claim_lease, crates/stratum-store/src/lease.rs:926
     pending --> skipped: calendar job under skip, 300 s late, crates/stratum-store/src/schedule.rs:752
     pending --> failed: ceiling, workspace or secret refusal, crates/stratum-store/src/job.rs:1014
     pending --> cancelled: withdrawal, suspension, disable or removal, crates/stratum-store/src/lease.rs:652
     running --> succeeded: result created or existing, crates/stratum-store/src/job.rs:241
-    running --> conflict: result conflict
-    running --> failed: result that ends the job, or attempts exhausted, crates/stratum-store/src/lease.rs:707
+    running --> conflict: result conflict, crates/stratum-store/src/job.rs:242
+    running --> failed: result that ends the job, workspace refused or attempts exhausted, crates/stratum-store/src/lease.rs:755, crates/stratum-store/src/lease.rs:707
     running --> pending: attempt ended, retry after 30 s then 120 s, crates/stratum-store/src/lease.rs:727
     running --> cancelled: lease revoked, crates/stratum-store/src/lease.rs:652
     succeeded --> [*]
@@ -123,7 +127,7 @@ sequenceDiagram
     SC->>JB: eligible_jobs with the per-member limit (scheduler.rs:316)
     Note over JB: one job per installation, fewest running<br/>jobs of the member first<br/>job.rs:645, job.rs:650
     JB-->>SC: jobs in claim order
-    SC->>SC: wait for earlier leases of the installation to settle (scheduler.rs:567)
+    SC->>SC: skip a candidate until its earlier leases have settled (scheduler.rs:568)
     SC->>LS: claim_lease with node and member limits (scheduler.rs:617)
     Note over LS: re-checks node capacity, installation busy,<br/>member capacity in its own transaction<br/>lease.rs:846, lease.rs:849, lease.rs:853
     LS-->>SC: lease claimed, job running (lease.rs:926)
@@ -131,9 +135,9 @@ sequenceDiagram
     SC->>LN: spawn the launch task with the secret (scheduler.rs:575)
 ```
 
-**What it shows.** The controller owns the clock and the store owns the decisions. The pass makes jobs first, then reads the eligible ones in the store's claim order and claims them one at a time, each claim re-counting the node's, the installation's and the member's current leases inside its own transaction (`crates/stratum-store/src/lease.rs:846`, `crates/stratum-store/src/lease.rs:848`, `crates/stratum-store/src/lease.rs:853`). A job that cannot be claimed yet does not keep other members' jobs out of the pass (`crates/stratum-controller/src/work/scheduler.rs:326`, `crates/stratum-controller/src/work/scheduler.rs:336`).
+**What it shows.** The controller owns the clock and the store owns the decisions. The pass makes jobs first, then reads the eligible ones in the store's claim order and claims them one at a time, each claim re-counting the node's, the installation's and the member's current leases inside its own transaction (`crates/stratum-store/src/lease.rs:846`, `crates/stratum-store/src/lease.rs:848`, `crates/stratum-store/src/lease.rs:853`). A candidate that cannot be claimed yet is passed over and does not keep other members' jobs out of the pass (`crates/stratum-controller/src/work/scheduler.rs:340`, `crates/stratum-controller/src/work/scheduler.rs:577`). At the defaults a member holds at most two of four slots (`docs/guides/scheduled-jobs.md:134`).
 
-**Why it is this way.** Fairness and the single running job are in the read: the eligible query excludes any installation with a current lease, takes one job per installation, and ranks each by the member's current leases plus the job's place in the member's own queue (`crates/stratum-store/src/job.rs:636`, `crates/stratum-store/src/job.rs:645`, `crates/stratum-store/src/job.rs:650`). The claim then repeats the checks so two owners cannot race past a limit (`crates/stratum-store/src/lease.rs:846`). A claim also waits until each earlier lease of the job, and the latest lease of its installation, is shown stopped with its window closed, because the next job could otherwise start while a container is still being stopped (`crates/stratum-controller/src/work/scheduler.rs:567`, `crates/stratum-store/src/lease.rs:1428`).
+**Why it is this way.** Fairness and the single running job are in the read: the eligible query excludes any installation with a current lease, takes one job per installation, and ranks each by the member's current leases plus the job's place in the member's own queue (`crates/stratum-store/src/job.rs:636`, `crates/stratum-store/src/job.rs:645`, `crates/stratum-store/src/job.rs:650`). The claim then repeats the checks so two owners cannot race past a limit (`crates/stratum-store/src/lease.rs:846`). A claim is also skipped until each earlier lease of the job, and the latest lease of its installation, is shown stopped with its window closed, because the next job could otherwise start while a container is still being stopped (`crates/stratum-controller/src/work/scheduler.rs:567`, `crates/stratum-store/src/lease.rs:1428`).
 
 **Invariant:** the claim refuses a second current lease for an installation inside its own write transaction, so one installation never holds two current leases even if two passes raced; the settle barrier before the claim is what keeps a stopping container of an expired lease from overlapping the next (`crates/stratum-store/src/lease.rs:848`, `crates/stratum-store/src/lease.rs:849`, `crates/stratum-controller/src/work/scheduler.rs:567`).
 
@@ -145,7 +149,7 @@ stateDiagram-v2
     claimed --> started: start_lease records the container, crates/stratum-store/src/lease.rs:972
     claimed --> expired: ClaimLost, LimitsNotApplied or WorkspaceRefused, crates/stratum-store/src/lease.rs:1250
     claimed --> expired: Deadline, crates/stratum-store/src/lease.rs:1249
-    started --> expired: Deadline or SidecarUnresponsive, crates/stratum-store/src/lease.rs:1249
+    started --> expired: Deadline or SidecarUnresponsive, crates/stratum-store/src/lease.rs:1247
     started --> ended: result recorded, crates/stratum-store/src/lease.rs:1088
     started --> ended: container exited without a result, crates/stratum-store/src/lease.rs:1155
     claimed --> revoked: suspension, removal, withdrawal or disable, crates/stratum-store/src/lease.rs:621
@@ -163,11 +167,11 @@ stateDiagram-v2
 
 **What it shows.** `claimed` and `started` are the only current states (`crates/stratum-store/src/lease.rs:90`). A lease is `started` only once the controller has recorded the container name and the start time and has counted the attempt (`crates/stratum-store/src/lease.rs:972`, `crates/stratum-store/src/lease.rs:980`). It leaves `started` by a result (`crates/stratum-store/src/lease.rs:1088`), by an exit without a result (`crates/stratum-store/src/lease.rs:1155`), by its deadline (`crates/stratum-store/src/lease.rs:1249`) or by revocation (`crates/stratum-store/src/lease.rs:621`). Which expiry causes may take which state is in one match (`crates/stratum-store/src/lease.rs:1247`).
 
-**Why it is this way.** Without the start gate, `started` is recorded only for a container already running (`crates/stratum-controller/src/work/launch.rs:278`). With it, a held container is recorded `started` before the release, so a controller that dies after the release has a started lease whose window the first reconcile pass reopens, and not a claimed lease that the reconcile would expire under a running payload (`crates/stratum-controller/src/work/launch.rs:349`, `crates/stratum-controller/src/work/reconcile.rs:198`). A definite refusal of the release leaves the lease `started`, and the exit poll ends it without a result once the container is stopped (`crates/stratum-controller/src/work/launch.rs:366`, `crates/stratum-controller/src/work/launch.rs:371`, `crates/stratum-controller/src/work/launch.rs:372`, `crates/stratum-controller/src/work/reconcile.rs:432`).
+**Why it is this way.** Without the start gate, `started` is recorded only for a container already running (`crates/stratum-controller/src/work/launch.rs:278`). With it, a held container is recorded `started` before the release, so a controller that dies after the release has a started lease whose window the reconcile reopens on every pass until one call reopens them all, and not a claimed lease that the reconcile would expire under a running payload (`crates/stratum-controller/src/work/launch.rs:349`, `crates/stratum-controller/src/work/reconcile.rs:198`). A definite refusal of the release leaves the lease `started`, and the exit poll ends it without a result once the container is stopped (`crates/stratum-controller/src/work/launch.rs:366`, `crates/stratum-controller/src/work/launch.rs:371`, `crates/stratum-controller/src/work/launch.rs:372`, `crates/stratum-controller/src/work/reconcile.rs:432`).
 
 **Invariant:** a `started` transition re-reads the lease, the job and the owner's generation in its own transaction, so a stale launch completion does nothing (`crates/stratum-store/src/lease.rs:965`, `crates/stratum-store/src/lease.rs:967`).
 
-**Debt:** a refused release costs the job an attempt: `start_lease` has counted it (`crates/stratum-store/src/lease.rs:980`), and the controller's own comment says nothing ran (`crates/stratum-controller/src/work/launch.rs:367`); the exit poll then ends the lease with the count unchanged (`crates/stratum-store/src/lease.rs:1170`).
+**Debt:** a refused release costs the job an attempt: `start_lease` has counted it (`crates/stratum-store/src/lease.rs:980`), and the controller's own comment says nothing ran (`crates/stratum-controller/src/work/launch.rs:367`); the exit poll then ends the lease with the count unchanged (`crates/stratum-store/src/lease.rs:1170`). By contrast a create refused before anything began counts no attempt (`crates/stratum-controller/src/work/launch.rs:509`), and the runner's page counts a never-released exited container on purpose (`docs/crates/stratum-runner.md:35`); the refusal path's attempt cost is not stated as a rule in any governing page.
 
 ## WK-02.5 Launching a lease, with and without the start gate
 
@@ -193,10 +197,14 @@ sequenceDiagram
         LN->>LN: re-check launchable (launch.rs:235)
         LN->>SG: open the signing window until the deadline (launch.rs:725)
         LN->>LN: re-check launchable, close the window if stale (launch.rs:244)
-        alt flag off, held is false
+        alt held is false: no gate, or released and running
             LN->>ST: record started, nudge the proxy view (launch.rs:278)
-        else flag on, held is true
+        else held is true
             LN->>ST: record started first (launch.rs:349)
+            alt start_lease stale or store unreachable
+                LN->>SG: close the window (launch.rs:352)
+                LN->>RN: stop the held container (launch.rs:353)
+            else recorded
             LN->>RN: release, sent once under the lock (launch.rs:364)
             alt released
                 RN-->>LN: payload runs
@@ -206,13 +214,16 @@ sequenceDiagram
             else outcome unknown
                 Note over LN: lease stays started, window open,<br/>the reconcile sends the release again<br/>launch.rs:379
             end
+            end
         end
     end
 ```
 
 **What it shows.** A launch is a chain of re-checks around three external effects: the runner's create, the signer's window and the release. Every effect is preceded by `Store.lease_launchable` under the owner lock, which requires the lease `claimed`, the job `running`, the installation `active` in its generation, the owner `active` and the key enabled (`crates/stratum-controller/src/work/launch.rs:183`, `crates/stratum-store/src/lease.rs:1579`, `crates/stratum-store/src/lease.rs:1600`). A refused create is classed by `create_failed`: unknown outcome is recorded and left to the reconcile, a workspace mismatch expires the lease `WorkspaceRefused` and every other refusal expires it counting the attempt unless the runner never began it (`crates/stratum-controller/src/work/launch.rs:446`, `crates/stratum-controller/src/work/launch.rs:462`, `crates/stratum-controller/src/work/launch.rs:465`).
 
-**Why it is this way.** Issue 129: on a rootless daemon a very short job can be gone, with its scope, before the runner reads its cgroup limits, so the attempt was counted `limits_not_applied` and retried (`docs/guides/scheduled-jobs.md:98`, `crates/stratum-controller/src/work/launch.rs:204`). The gate holds the payload until limits are verified and the window is open (`crates/stratum-controller/src/work/launch.rs:249`). Recording `started` before the release means a crash between them leaves a lease the reconcile can act on, where the reverse order would have left a running payload under a `claimed` lease. The release is sent once under the lock because resending an unknown outcome would hold the owner's lock for a client timeout per send while the runner is unhealthy (`crates/stratum-controller/src/work/launch.rs:323`, `crates/stratum-controller/src/work/launch.rs:328`).
+**Why it is this way.** Issue 129: on a rootless daemon a very short job can be gone, with its scope, before the runner reads its cgroup limits, so the attempt was counted `limits_not_applied` and retried (`docs/guides/scheduled-jobs.md:98`, `crates/stratum-controller/src/work/launch.rs:204`). The gate holds the payload until limits are verified and the window is open (`crates/stratum-controller/src/work/launch.rs:249`). If `start_lease` is stale or the store cannot be reached, nothing has run: the window is closed and the held container stopped (`crates/stratum-controller/src/work/launch.rs:350`). Recording `started` before the release means a crash between them leaves a lease the reconcile can act on, where the reverse order would have left a running payload under a `claimed` lease. The release is sent once under the lock because resending an unknown outcome would hold the owner's lock for a client timeout per send while the runner is unhealthy (`crates/stratum-controller/src/work/launch.rs:323`, `crates/stratum-controller/src/work/launch.rs:328`).
+
+**Open:** a held container whose release was refused and whose stop then failed is still listed held, and the reconcile releases it again with its window closed (`crates/stratum-controller/src/work/launch.rs:372`, `crates/stratum-controller/src/work/reconcile.rs:450`); the record does not say whether that second release can succeed, for example after a `conflict` for an unwritable marker (`docs/crates/stratum-runner.md:112`).
 
 **Invariant:** the launch releases a held container only after the signing window is open and `started` is recorded, in that order in code (`crates/stratum-controller/src/work/launch.rs:239`, `crates/stratum-controller/src/work/launch.rs:349`, `crates/stratum-controller/src/work/launch.rs:364`).
 
@@ -225,7 +236,7 @@ flowchart TB
     SC -->|"woken or 30 s due: full list of the node"| FL["runner.containers none<br/>crates/stratum-controller/src/work/reconcile.rs:246"]
     SC -->|"otherwise: each owner with a current lease"| OL["runner.containers some owner<br/>crates/stratum-controller/src/work/reconcile.rs:223"]
     W --> EX["expire started leases past deadline first<br/>crates/stratum-controller/src/work/reconcile.rs:188"]
-    W --> RW["first pass only: reopen the window of every started lease<br/>crates/stratum-controller/src/work/reconcile.rs:198"]
+    W --> RW["every pass until one reopens them all: started leases windows<br/>crates/stratum-controller/src/work/reconcile.rs:197"]
     FL --> AO["act_on_owner under the owner lock<br/>crates/stratum-controller/src/work/reconcile.rs:409"]
     OL --> AO
     AO --> SK{"launch of this process<br/>still in flight?"}
@@ -233,6 +244,7 @@ flowchart TB
     SK -->|"no"| ST{"lease state"}
     ST -->|"started, container exited"| EN["end without a result, exit code kept<br/>crates/stratum-controller/src/work/reconcile.rs:432"]
     ST -->|"started, held and running"| RL["release again, a failure is retried next pass<br/>crates/stratum-controller/src/work/reconcile.rs:456"]
+    ST -->|"started, container absent from the list"| EA["end without a result at once<br/>crates/stratum-controller/src/work/reconcile.rs:496"]
     ST -->|"claimed, not launching"| LC["judge_lost_claim<br/>crates/stratum-controller/src/work/reconcile.rs:468"]
     ST -->|"not current"| SR["stop and remove the container<br/>crates/stratum-controller/src/work/reconcile.rs:484"]
     LC -->|"container shown started"| CT["expire ClaimLost counted, stop<br/>crates/stratum-controller/src/work/reconcile.rs:94"]
@@ -242,7 +254,7 @@ flowchart TB
 
 **What it shows.** One worker does both the quick exit poll and the full reconcile. A pass lists the runner's containers and acts owner by owner under the owner's lock; each lease is judged by its recorded state against what the list shows (`crates/stratum-controller/src/work/reconcile.rs:261`, `crates/stratum-controller/src/work/reconcile.rs:429`). The start-gate addition is the `started` and held branch: the runner lists a container as held only while it is running, gated and unreleased, and the controller sends the release again (`crates/stratum-controller/src/work/reconcile.rs:450`, `crates/stratum-work-wire/src/runner.rs:912`). That branch runs in both the full and the owner-scoped pass, so a held container is retried about every 2 seconds, not every 30 (`crates/stratum-controller/src/work/reconcile.rs:233`, `crates/stratum-controller/src/work/reconcile.rs:264`).
 
-**Why it is this way.** An unreachable runner, or a failed call, is never evidence that a container stopped, so a list proves a container absent only if it began after every create of unknown outcome could have landed and at least 30 seconds after this process started (`crates/stratum-controller/src/work/reconcile.rs:98`, `crates/stratum-controller/src/work/owners.rs:103`). The held release extends the same stance: an unknown release is left open and retried, and only a definite refusal stops the container (`crates/stratum-controller/src/work/launch.rs:379`). What makes a repeat release harmless is that the runner answers a released container without writing, which the controller relies on and the runner (WK-03) provides (`crates/stratum-controller/src/work/reconcile.rs:454`).
+**Why it is this way.** An unreachable runner, or a failed call, is never evidence that a container stopped, so a list proves a *claimed* lease's container absent only if it began after every create of unknown outcome could have landed and at least 30 seconds after this process started (`crates/stratum-controller/src/work/reconcile.rs:98`, `crates/stratum-controller/src/work/owners.rs:103`). The held release extends the same stance: an unknown release is left open and retried, and only a definite refusal stops the container (`crates/stratum-controller/src/work/launch.rs:379`). What makes a repeat release harmless is that the runner answers a released container without writing, which the controller relies on and the runner (WK-03) provides (`crates/stratum-controller/src/work/reconcile.rs:454`).
 
 **Invariant:** the container loop skips any lease this process is still launching, so a reconcile pass cannot judge a claim whose create is in flight; and a failed runner list ends the pass with nothing concluded (`crates/stratum-controller/src/work/reconcile.rs:422`, `crates/stratum-controller/src/work/reconcile.rs:250`).
 
@@ -260,16 +272,17 @@ sequenceDiagram
     LS->>LS: every current lease revoked (lease.rs:621)
     LS->>LS: every pending or running job cancelled (lease.rs:652)
     Note over EN: woken with a Suspension cause, re-checks it<br/>enforce.rs:452
-    EN->>EN: ask the signer to sync, close the owner's windows (enforce.rs:474)
+    EN->>EN: ask the signer to sync, close the owner's windows (enforce.rs:474, enforce.rs:477)
     EN->>RN: stop_owner, then list to prove stopped (enforce.rs:493)
     Note over LC,SK: no job is made or claimed for a suspended member<br/>crates/stratum-store/src/schedule.rs:598, crates/stratum-store/src/job.rs:633
     LC->>SK: resume_member calls it in the resume transaction (lifecycle.rs:609)
     SK->>SK: one schedule.missed with reason suspended (crates/stratum-store/src/schedule.rs:489)
+    Note over SK: calendar installations only, an interval<br/>installation records the gap as downtime<br/>crates/stratum-store/src/schedule.rs:455, crates/stratum-store/src/schedule.rs:1053
     SK->>SK: job for the latest only if the policy allows, derived id (crates/stratum-store/src/schedule.rs:493)
 ```
 
 **What it shows.** Suspension and removal revoke the member's leases and cancel their jobs in the same transaction that records the suspension, so no reader sees a suspended member with a live lease (`crates/stratum-store/src/lifecycle.rs:515`, `crates/stratum-store/src/lease.rs:604`). The enforcement worker then does the effects the store cannot: it closes the owner's signing windows and stops every container of the owner, of every generation, and proves it with a list (`crates/stratum-controller/src/work/enforce.rs:477`, `crates/stratum-controller/src/work/enforce.rs:493`). On resume, a calendar installation gets one `schedule.missed` record and one job for the latest occurrence if the policy lets it run, in the resume transaction, so a scheduler pass that comes late writes no second record (`crates/stratum-store/src/schedule.rs:469`, `crates/stratum-store/src/schedule.rs:489`).
 
-**Why it is this way.** The authority to run is in the store, so revocation must commit before anything else acts. Enforcement is repeatable: a resumed member's queued suspension work finds the member no longer suspended with that number and does nothing (`crates/stratum-controller/src/work/enforce.rs:452`). The job made on resume has an identifier derived from the installation and the period because the store has no caller to draw one (`crates/stratum-store/src/schedule.rs:493`); a second job for the same minute is prevented by the period check (`crates/stratum-store/src/schedule.rs:335`).
+**Why it is this way.** The authority to run is in the store, so revocation must commit before anything else acts. Enforcement is repeatable: a resumed member's queued suspension work finds the member no longer suspended with that number and does nothing (`crates/stratum-controller/src/work/enforce.rs:452`). The job made on resume has an identifier derived from the installation and the period because the store has no caller to draw one (`crates/stratum-store/src/schedule.rs:493`); a second job for the same minute is refused by the schema (`crates/stratum-store/src/schema.rs:391`, `crates/stratum-store/src/schedule.rs:335`).
 
 **Invariant:** no job is claimed for a member who is not `active` in the job's generation, in the eligible read and again in the claim (`crates/stratum-store/src/job.rs:633`, `crates/stratum-store/src/lease.rs:820`).
