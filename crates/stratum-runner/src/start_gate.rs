@@ -72,8 +72,11 @@ pub struct StartGate {
 pub enum GateFault {
     /// The shim is missing, is a symlink or is not a regular file.
     ShimNotAFile,
-    /// The shim is not owned by root.
+    /// The shim is not owned by UID 0 as the runner sees it.
     ShimNotRoot,
+    /// The shim is not a statically linked ELF executable: it names a
+    /// program interpreter (`PT_INTERP`), or it is a script or unreadable.
+    ShimNotStatic,
     /// The shim is writable by its group or others, has a setuid, setgid or
     /// sticky bit, or is not readable and executable by everyone.
     ShimMode,
@@ -100,7 +103,10 @@ impl GateFault {
     pub const fn message(self) -> &'static str {
         match self {
             Self::ShimNotAFile => "the start gate shim is missing or is not a regular file",
-            Self::ShimNotRoot => "the start gate shim is not owned by root",
+            Self::ShimNotRoot => "the start gate shim is not owned by UID 0 as the runner sees it",
+            Self::ShimNotStatic => {
+                "the start gate shim is not a statically linked ELF executable (it names a program interpreter, or is a script)"
+            }
             Self::ShimMode => "the start gate shim is not mode 0755 or 0555",
             Self::DirNotADirectory => "the start gate directory is missing or is not a directory",
             Self::DirWrongOwner => {
@@ -138,6 +144,92 @@ pub fn shim_fault(kind: FileType, uid: u32, mode: u32) -> Option<GateFault> {
     } else {
         None
     }
+}
+
+/// The program header type that names a program interpreter.
+const PT_INTERP: u32 = 3;
+
+/// The most program headers read from a shim: far above any real binary.
+const MAX_PROGRAM_HEADERS: u64 = 1024;
+
+/// Whether `file` is an ELF executable with no program interpreter: no
+/// `PT_INTERP` program header, so the kernel runs it without loading
+/// anything from the file system it is started in. A script, a truncated
+/// file or a malformed header table is not.
+///
+/// This reads the ELF header and the program header table only, for both
+/// classes and both byte orders. It does not prove the file is a good
+/// program; the mode and owner checks and the operator's build do that.
+pub fn is_static_elf(file: &std::fs::File) -> bool {
+    static_elf(file).unwrap_or(false)
+}
+
+fn static_elf(file: &std::fs::File) -> Option<bool> {
+    use std::os::unix::fs::FileExt as _;
+
+    let mut ident = [0_u8; 64];
+    file.read_exact_at(&mut ident, 0).ok()?;
+    if ident[..4] != [0x7f, b'E', b'L', b'F'] {
+        return Some(false);
+    }
+    let wide = match ident[4] {
+        1 => false,
+        2 => true,
+        _ => return Some(false),
+    };
+    let big = match ident[5] {
+        1 => false,
+        2 => true,
+        _ => return Some(false),
+    };
+    let half = |at: usize| {
+        let raw = [ident[at], ident[at + 1]];
+        u64::from(if big {
+            u16::from_be_bytes(raw)
+        } else {
+            u16::from_le_bytes(raw)
+        })
+    };
+    let word = |at: usize| {
+        let raw = [ident[at], ident[at + 1], ident[at + 2], ident[at + 3]];
+        u64::from(if big {
+            u32::from_be_bytes(raw)
+        } else {
+            u32::from_le_bytes(raw)
+        })
+    };
+    let quad = |bytes: &[u8]| {
+        let mut raw = [0_u8; 8];
+        raw.copy_from_slice(bytes);
+        if big {
+            u64::from_be_bytes(raw)
+        } else {
+            u64::from_le_bytes(raw)
+        }
+    };
+    let (table, entry_size, count) = if wide {
+        (quad(&ident[32..40]), half(54), half(56))
+    } else {
+        (word(28), half(42), half(44))
+    };
+    let minimum = if wide { 56 } else { 32 };
+    if count == 0 || count > MAX_PROGRAM_HEADERS || entry_size < minimum {
+        return Some(false);
+    }
+    let mut headers = vec![0_u8; usize::try_from(entry_size.checked_mul(count)?).ok()?];
+    file.read_exact_at(&mut headers, table).ok()?;
+    for entry in headers.chunks_exact(usize::try_from(entry_size).ok()?) {
+        let raw = [entry[0], entry[1], entry[2], entry[3]];
+        let kind = if big {
+            u32::from_be_bytes(raw)
+        } else {
+            u32::from_le_bytes(raw)
+        };
+        if kind == PT_INTERP {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// What is wrong with the gate directory: a directory owned by the runner's
@@ -254,6 +346,12 @@ impl StartGate {
             stat.st_mode,
         ) {
             return Err(fault);
+        }
+        // The shim runs inside the job's root file system. A dynamic one
+        // would be loaded by the image's own loader and libc, so code the
+        // image chooses would run before the limits are verified.
+        if !is_static_elf(&std::fs::File::from(shim)) {
+            return Err(GateFault::ShimNotStatic);
         }
         self.open_root(rustix::process::geteuid().as_raw())
             .map(|_| ())
@@ -382,11 +480,10 @@ pub fn limits_of(profile: &NormalisedProfile) -> CgroupLimits {
     CgroupLimits {
         cpu_max: MilliCpus::new(millicpus).cpu_max(),
         memory_max: profile.memory.to_string(),
-        memory_swap_max: if profile.memory_swap == profile.memory {
-            "0".to_owned()
-        } else {
-            "max".to_owned()
-        },
+        // A runner-made job never has swap (its swap limit equals its
+        // memory), so the file must read 0, as `CgroupLimits::expected`
+        // has it. A profile that differs is not accepted as unlimited.
+        memory_swap_max: "0".to_owned(),
         pids_max: profile.pids_limit.to_string(),
     }
 }
@@ -399,7 +496,7 @@ mod tests {
     use rustix::fs::FileType;
     use stratum_work_wire::lease::LeaseId;
 
-    use super::{shim_fault, GateFault, StartGate};
+    use super::{is_static_elf, shim_fault, GateFault, StartGate};
 
     fn lease(byte: u8) -> LeaseId {
         format!("{byte:02x}").repeat(16).parse().expect("lease")
@@ -491,5 +588,56 @@ mod tests {
         assert_eq!(release.target, "/.stratum/release");
         assert!(release.source.ends_with(&lease(4).to_hex()), "{release:?}");
         assert!(shim.read_only && release.read_only, "read-only");
+    }
+    /// An ELF file of one program header, little-endian 64-bit, of `kind`.
+    fn elf64(kind: u32) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 64 + 56];
+        bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[64..68].copy_from_slice(&kind.to_le_bytes());
+        bytes
+    }
+
+    fn file_of(bytes: &[u8]) -> fs::File {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shim");
+        fs::write(&path, bytes).expect("write");
+        fs::File::open(path).expect("open")
+    }
+
+    #[test]
+    fn g129_a_shim_with_a_program_interpreter_or_no_elf_header_is_refused() {
+        assert!(is_static_elf(&file_of(&elf64(1))), "a load segment only");
+        assert!(!is_static_elf(&file_of(&elf64(3))), "PT_INTERP");
+        assert!(!is_static_elf(&file_of(b"#!/bin/sh\nexec true\n")), "script");
+        assert!(!is_static_elf(&file_of(&elf64(1)[..70])), "truncated table");
+        let mut none = elf64(1);
+        none[56..58].copy_from_slice(&0_u16.to_le_bytes());
+        assert!(!is_static_elf(&file_of(&none)), "no program headers");
+        let mut wide = elf64(1);
+        wide[54..56].copy_from_slice(&u16::MAX.to_le_bytes());
+        wide[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(!is_static_elf(&file_of(&wide)), "an absurd table");
+        let exe = fs::File::open(std::env::current_exe().expect("exe")).expect("open");
+        assert!(
+            !is_static_elf(&exe) || !std::env::consts::OS.eq("linux"),
+            "the glibc test binary names an interpreter"
+        );
+    }
+
+    #[test]
+    fn g129_the_limits_expect_no_swap_whatever_the_profile_says() {
+        let spec = crate::profile::build_spec(
+            &crate::tests::node(),
+            "/bridge",
+            &crate::tests::request(crate::tests::node(), lease(9)),
+        );
+        let mut profile = crate::profile::expected(&spec);
+        profile.memory_swap = profile.memory + 1;
+        assert_eq!(super::limits_of(&profile).memory_swap_max, "0");
     }
 }
