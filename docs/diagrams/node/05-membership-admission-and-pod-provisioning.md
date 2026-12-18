@@ -8,6 +8,7 @@ sources:
   - docs/design/ADR.md
   - crates/stratum-node-core/src/admission.rs
   - crates/stratum-node-config/src/config.rs
+  - crates/stratum-node-config/src/schema.rs
   - crates/stratum-controller/src/api/bootstrap.rs
   - crates/stratum-controller/src/api/members.rs
   - crates/stratum-controller/src/api/steward.rs
@@ -131,7 +132,7 @@ flowchart TB
 
 **Invariant:** the audit record of a steward's invitation names the steward as actor with `via: steward` (`crates/stratum-store/src/membership.rs:688-690`).
 
-**Tension:** the steward route and the administrator route take the same request shape but bound the lifetime differently: the steward module imports the administrator's lower bound `MIN_INVITATION_TTL_SECS` and reads its upper bound from `membership.steward_invitation_ttl_secs` (`crates/stratum-controller/src/api/steward.rs:53`, `crates/stratum-controller/src/api/steward.rs:133-140`), while the administrator's upper bound is the constant of 30 days (`crates/stratum-controller/src/api/members.rs:39-40`). A change to the lower bound moves both routes and a change to the upper bound moves only one.
+**Debt:** the steward route and the administrator route take the same request shape but bound the lifetime differently: the steward module imports the administrator's lower bound `MIN_INVITATION_TTL_SECS` and reads its upper bound from `membership.steward_invitation_ttl_secs` (`crates/stratum-controller/src/api/steward.rs:53`, `crates/stratum-controller/src/api/steward.rs:133-140`), while the administrator's upper bound is the constant of 30 days (`crates/stratum-controller/src/api/members.rs:39-40`). A change to the lower bound moves both routes and a change to the upper bound moves only one. The config field's own bounds are a third copy (`crates/stratum-node-config/src/schema.rs:608`).
 
 ## ND-05.5 Pod provisioning resumes after a crash
 
@@ -208,7 +209,7 @@ flowchart TB
 
 **Invariant:** `holds_slot` is the one definition of which members count against capacity, and the store builds its SQL from it (`crates/stratum-store/src/membership.rs:1587-1592`).
 
-**Tension:** the administrator's invitation has no capacity rule at issue (`crates/stratum-store/src/membership.rs:1570-1573`), so an administrator can issue more invitations than there are places; the refusal then comes at redemption as `CapacityExhausted`, to a person who already holds an invitation (`crates/stratum-store/src/membership.rs:904-909`).
+**Debt:** the administrator's invitation has no capacity rule at issue (`crates/stratum-store/src/membership.rs:1570-1573`), so an administrator can issue more invitations than there are places; the refusal then comes at redemption as `CapacityExhausted`, to a person who already holds an invitation (`crates/stratum-store/src/membership.rs:904-909`).
 
 **Open:** after a start the stored `over_quota` flag stands until the first walk of that pod (`crates/stratum-controller/src/quota.rs:23-24`); how long that window is for a node with many members depends on the 60-second round and one-at-a-time walks, and the cited files do not state a bound.
 

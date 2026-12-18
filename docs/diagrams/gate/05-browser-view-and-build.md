@@ -146,7 +146,7 @@ flowchart TB
 
 **Debt:** the script refuses a wrong wasm-bindgen or wasm-opt but only prints the compiler version (`scripts/build-web.sh:54`), so a bundle built with another rustc than CI uses can differ and be rejected by the CI job. The script's own header says so.
 
-**Debt:** the committed wasm is 502,032 bytes against a budget of 512,000 (`scripts/build-web.sh:24`), leaving under 10 KB before the script fails.
+**Debt:** the committed wasm is 503,647 bytes against a budget of 512,000 (`scripts/build-web.sh:24`), leaving about 8 KB before the script fails.
 
 ## GT-05.5 CI drift check
 

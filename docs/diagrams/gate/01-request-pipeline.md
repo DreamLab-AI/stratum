@@ -50,10 +50,11 @@ flowchart TB
     E --> F
     F -->|"421 or 403"| R
     F --> G
-    G -->|"OPTIONS from listed origin"| R
+    G -->|"preflight refused: 403"| R
+    G -->|"preflight answered: 204"| B
     G --> H
     H -->|"Stop::Refuse"| R
-    H -->|"answer relayed"| A
+    H -->|"answer relayed"| B
 ```
 
 **What it shows.** A connection is read head by head. Each head is parsed, classified, tested against the directory and routed. Any refusal ends the connection, while a relayed answer returns the connection to the read loop for keep-alive.
@@ -91,7 +92,7 @@ flowchart TB
 
 **Why it is this way.** The gate treats every byte as hostile (`docs/crates/stratum-gate.md`), so ambiguities that enable request smuggling are refused rather than interpreted: bare line feeds, folded lines, duplicate framing fields and `Transfer-Encoding`.
 
-**Drift:** the `GrammarError::UpgradeOrExpect` documentation says any `Upgrade` or `Expect` field is refused (`crates/stratum-gate/src/http.rs:76`), while the parser admits `Upgrade: websocket` on a `GET` of the session stream target (`crates/stratum-gate/src/http.rs:298`).
+**Drift:** the `GrammarError::UpgradeOrExpect` documentation says any `Upgrade` or `Expect` field is refused (`crates/stratum-gate/src/http.rs:80`), while the parser admits `Upgrade: websocket` on a `GET` of the session stream target (`crates/stratum-gate/src/http.rs:303`).
 
 ## GT-01.3 Route confinement
 

@@ -128,7 +128,7 @@ erDiagram
 
 **Invariant:** the store records the name and state of a secret, never a value, a ciphertext or a signature (`crates/stratum-store/src/secret.rs:5-7`).
 
-**Debt:** the table description in the crate documentation mixes the schema in which a table arrived with the step in which it was used, so a reader cannot tell from `lib.rs` alone which tables a schema 4 file holds (`crates/stratum-store/src/lib.rs:38-41`).
+**Debt:** the table in the crate documentation is not complete: `installation_secret` and `secret_release` give a Step instead of a schema (`crates/stratum-store/src/lib.rs:20`, `crates/stratum-store/src/lib.rs:21`), and the egress tables of schemas 9 and 10 have no row at all, appearing only in the schema-version prose (`crates/stratum-store/src/lib.rs:50`).
 
 ## ND-04.3 A mutation from verified request to commit
 
@@ -243,7 +243,7 @@ sequenceDiagram
 
 **Invariant:** `snapshot_into` on a read-only handle returns `ReadOnlyStore` before it creates anything (`crates/stratum-store/src/store.rs:1126-1128`).
 
-**Open:** the snapshot is a plaintext SQLite file at the moment it exists; the backup that wraps it encrypts it afterwards, and ND-07 records that gap as debt (`crates/stratum-controller/src/backup.rs:119`).
+The snapshot is a plaintext SQLite file while it exists; the backup encrypts it afterwards, which ND-07.1 records as debt (`crates/stratum-controller/src/backup.rs:119`).
 
 ## ND-04.7 Secure delete and file settings
 
@@ -272,7 +272,7 @@ flowchart TB
 
 **Why it is this way.** The asking node holds a peer's memory answers in plaintext until they are read or pruned, so a deleted row must be overwritten in the file and not left in a free page (`crates/stratum-store/src/lib.rs:10-12`). The same discipline applies to federation rows, which are pruned in batches once final (`crates/stratum-store/src/federation.rs:998-1020`), while a queued outbox row is never pruned (`crates/stratum-store/src/federation.rs:1474`).
 
-**Tension:** `secure_delete` overwrites the main file but the crate documentation itself says a page image written before the delete may survive in the write-ahead log until it is checkpointed and reused (`crates/stratum-store/src/lib.rs:12-14`). The node therefore does not promise that a pruned answer is unrecoverable from disk, only that it is not left in a free page.
+**Debt:** `secure_delete` overwrites the main file but the crate documentation itself says a page image written before the delete may survive in the write-ahead log until it is checkpointed and reused (`crates/stratum-store/src/lib.rs:12-14`). The node therefore does not promise that a pruned answer is unrecoverable from disk, only that it is not left in a free page.
 
 **Drift:** D06 lists sessions (`authority_rev`) among what the SQLite database holds (`docs/design/ADR.md:26`), and the store crate holds no `authority_rev` and no session table in its schema (`crates/stratum-store/src/schema.rs:107-173`).
 

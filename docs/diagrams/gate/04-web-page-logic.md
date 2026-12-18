@@ -15,10 +15,12 @@ sources:
   - crates/stratum-web-core/src/profile.rs
   - crates/stratum-web-core/src/tenant.rs
   - crates/stratum-node-core/src/profile.rs
+  - crates/stratum-node-core/src/request.rs
   - crates/stratum-web-core/src/files.rs
   - crates/stratum-web-core/src/failure.rs
   - crates/stratum-web-core/src/format.rs
   - crates/stratum-gate/src/handler.rs
+  - crates/stratum-gate/src/replay.rs
   - docs/crates/stratum-gate.md
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
@@ -113,7 +115,7 @@ sequenceDiagram
 
 **Why it is this way.** The extension is outside the page's control, and the gate and pod server each verify the signature again, so the page's own check exists to avoid sending anything the member did not intend and to give a precise message (`SignedEventProblem`, `crates/stratum-web-core/src/sign.rs:131`).
 
-**Open:** the sources do not state who is responsible when the extension signs with a different key between the key question and the signing request, beyond the refusal text returned (`crates/stratum-web-core/src/state.rs:40`).
+**Open:** the sources do not state who is responsible when the extension signs with a different key between the key question and the signing request, beyond the refusal text returned (`crates/stratum-web-core/src/state.rs:44`).
 
 ## GT-04.4 Join flow
 
@@ -143,7 +145,7 @@ sequenceDiagram
 
 **Why it is this way.** Admission is a two-step operation on the node (D03), and the page resumes a pending join only when the member presses resume: `resume_join` requires `resume_asked`, so nothing is signed by itself after a reload (`crates/stratum-web-core/src/state.rs:791`).
 
-**Invariant:** the invitation is held in the model, not in the address, and an invitation being redeemed is not swapped for another (`crates/stratum-web-core/src/state.rs:744`).
+**Invariant:** the invitation is held in the model, not in the address, and an invitation being redeemed is not swapped for another (`crates/stratum-web-core/src/state.rs:741`, route replaced at `crates/stratum-web-core/src/state.rs:744`).
 
 ## GT-04.5 Session states
 
@@ -194,8 +196,6 @@ flowchart TB
 
 **Why it is this way.** The page must never overwrite a card it did not write without asking, so the states separate "standard" from "names owner" and from "conflict" (`crates/stratum-web-core/src/profile.rs:98`).
 
-**Drift:** the gate's record says the unsigned profile read is answered only for "a small Turtle document" (`docs/crates/stratum-gate.md:40`), while the gate serves and accepts `application/ld+json` and the page requires that exact type (defined as `application/ld+json` at `crates/stratum-node-core/src/profile.rs:43`; used at `crates/stratum-gate/src/handler.rs:2161`, `crates/stratum-gate/src/handler.rs:2241`, `crates/stratum-web-core/src/profile.rs:92`).
-
 ## GT-04.7 Refusal meanings
 
 ```mermaid
@@ -217,4 +217,4 @@ flowchart TB
 
 **Why it is this way.** The messages follow the codes the gate emits (GT-01, GT-02), so a rate limit reads as "try again in N s" and a skewed clock names the direction of the skew. The 60-second signing window quoted in the text equals the replay retention (`crates/stratum-web-core/src/failure.rs:212`).
 
-**Debt:** the 60-second window is a separate literal in the page (`crates/stratum-web-core/src/failure.rs:212`) and in the gate's replay retention (`crates/stratum-gate/src/handler.rs:27`), with nothing tying them together.
+**Debt:** the page's 60-second signing window is its own literal (`crates/stratum-web-core/src/failure.rs:212`), while the gate's replay retention (`crates/stratum-gate/src/replay.rs:16`) is pinned by a test to `stratum-node-core`'s `DEFAULT_MAX_CLOCK_SKEW` (`crates/stratum-gate/src/replay.rs:227`, `crates/stratum-node-core/src/request.rs:87`); nothing ties the page's copy, though the crate already depends on `stratum-node-core`.

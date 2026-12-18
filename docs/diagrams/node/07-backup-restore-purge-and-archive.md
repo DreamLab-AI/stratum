@@ -16,6 +16,7 @@ sources:
   - crates/stratum-node-core/src/backups.rs
   - crates/stratum-signer/src/backup.rs
   - crates/stratum-signer/src/archive.rs
+  - crates/stratum-signer/src/export.rs
   - deploy/stratum-memory-backup.sh
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
@@ -121,7 +122,7 @@ sequenceDiagram
 
 **Why it is this way.** A backup is restorable only by someone who holds both identities (the backup identity and the signer's identity file), and only for the node they name. If the final rename succeeds but the parent directory sync fails, the result is reported as `InstalledUnconfirmed` and not as an error, because the destination is already installed (`crates/stratum-controller/src/restore.rs:1098`). On a later failure, installed pod directories and keystore files are rolled back (`crates/stratum-controller/src/restore.rs:1041`).
 
-**Invariant:** a restore never overwrites: the destination must be absent or empty and `install_into` refuses any non-empty keys directory except one that holds only a recipients file (`crates/stratum-controller/src/restore.rs:729`).
+**Invariant:** a restore never overwrites: the destination must be absent or empty and `install_into` refuses any non-empty keys directory except one that holds only a recipients file (`crates/stratum-controller/src/restore.rs:729`, keys directory at `crates/stratum-controller/src/restore.rs:830` into `crates/stratum-signer/src/export.rs:152`).
 
 **Open:** `verify_restore` proves the live signer holds the restored node key by asking it to answer a random 32-byte challenge (`crates/stratum-controller/src/restore.rs:1294`); the record does not say how long after a restore an operator is expected to run it.
 

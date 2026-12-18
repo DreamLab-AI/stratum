@@ -13,6 +13,7 @@ sources:
   - crates/stratum-pod-launch/src/server_env.rs
   - crates/stratum-pod-launch/src/error.rs
   - crates/stratum-controller/src/control.rs
+  - crates/stratum-controller/src/api/public.rs
   - docs/design/ADR.md
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
@@ -110,7 +111,7 @@ flowchart TB
 
 **Why it is this way.** D03 and D04 make admission the node's own invitation flow, with membership and pod provisioning done by the controller (`docs/design/ADR.md:24`).
 
-**Open:** which component confirms that the running pod server reports registration closed through NodeInfo is not stated in the sources of this topic; the launcher has no code that queries it (`crates/stratum-pod-launch/src/lib.rs:209`).
+**Invariant:** the controller reads the pod server's NodeInfo on each readiness answer and reports the node degraded if it says registration is open (`crates/stratum-controller/src/api/public.rs:53`); the launcher itself queries nothing (`crates/stratum-pod-launch/src/lib.rs:209`).
 
 ## GT-03.4 How the control files are read
 
@@ -160,6 +161,6 @@ flowchart TB
 
 **Why it is this way.** The two programs share no code, so the contract is the table at the head of the controller's `control.rs` plus two independent parsers.
 
-**Drift:** the controller's header says the admin key has no newline, and its reader and the launcher's both tolerate one (`crates/stratum-controller/src/control.rs:106`, `crates/stratum-pod-launch/src/admin_key.rs:56`), while the origin file demands a newline in the launcher (`crates/stratum-pod-launch/src/origin.rs:96`).
+**Debt:** the two control files differ on the trailing newline: the admin key is written without one and both readers tolerate one (`crates/stratum-controller/src/control.rs:95`, `crates/stratum-pod-launch/src/admin_key.rs:56`), while the canonical origin is written with one and the launcher requires it (`crates/stratum-controller/src/control.rs:117`, `crates/stratum-pod-launch/src/origin.rs:96`).
 
 **Debt:** the 64-hex length is written as two constants, `ADMIN_KEY_BYTES` times two in the controller and `ADMIN_KEY_HEX_LEN` in the launcher (`crates/stratum-controller/src/control.rs:24`, `crates/stratum-pod-launch/src/admin_key.rs:8`).

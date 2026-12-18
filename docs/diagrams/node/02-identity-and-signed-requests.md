@@ -166,7 +166,7 @@ flowchart TB
 
 **Why it is this way.** D10 adopts one canonical `did:nostr` for every authority relationship. Upper-case hex is refused, not normalised, because `decode_lower_hex` accepts lower-case only (`crates/stratum-node-core/src/encoding.rs:7`), which keeps ordering and hashing consistent with the hex text.
 
-**Invariant:** the canonical text, serde and `Display` agree (`crates/stratum-node-core/src/did.rs:11`, `crates/stratum-node-core/src/did.rs:64`).
+**Invariant:** the canonical text, serde and `Display` agree: `Serialize` writes the `Display` form and `Deserialize` parses with `FromStr` (`crates/stratum-node-core/src/did.rs:106`, `crates/stratum-node-core/src/did.rs:118`, `crates/stratum-node-core/src/did.rs:138`, `crates/stratum-node-core/src/did.rs:144`).
 
 ## ND-02.5 Error code taxonomy
 

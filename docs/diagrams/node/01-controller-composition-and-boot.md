@@ -10,6 +10,7 @@ sources:
   - crates/stratum-controller/src/boot.rs
   - crates/stratum-controller/src/server.rs
   - crates/stratum-controller/src/listener.rs
+  - crates/stratum-controller/src/quota.rs
   - crates/stratum-controller/src/sockets.rs
   - crates/stratum-controller/src/statelock.rs
   - crates/stratum-controller/src/readiness_work.rs
@@ -36,7 +37,7 @@ The controller is the one program on a node that owns the member list, the node'
 ```mermaid
 flowchart TB
     subgraph FRONT["Front end"]
-        MAIN["main.rs: clap commands<br/>main.rs:658 run"]
+        MAIN["main.rs: clap commands<br/>main.rs:656 run"]
     end
     subgraph CORE["Composition"]
         LIB["lib.rs: module list<br/>lib.rs:343"]
@@ -70,13 +71,13 @@ flowchart TB
 
 **Why it is this way.** D01 ships a modular Rust workspace with the controller as the single composition root, and D06 keeps authoritative state in one local transactional store that only the controller opens. The module list at `crates/stratum-controller/src/lib.rs:343` is private (`mod`), with a small `pub use` surface at `crates/stratum-controller/src/lib.rs:378`, so the binary and the integration tests see only the options, the commands and the constants.
 
-**Invariant:** the clock is injected, not read ambiently: `Clock` has `now` and `monotonic` (`crates/stratum-controller/src/clock.rs:16`), and `start` reads `options.clock.now()` once at entry (`crates/stratum-controller/src/server.rs:1080`).
+**Invariant:** wall-clock time is injected, not read ambiently: `Clock` has `now` and `monotonic` (`crates/stratum-controller/src/clock.rs:16`), the only `SystemTime::now` is the `SystemClock` implementation (`crates/stratum-controller/src/clock.rs:37`), and `start` reads `options.clock.now()` once at entry (`crates/stratum-controller/src/server.rs:1080`). Interval timing outside the gate lease (request-head deadlines at `crates/stratum-controller/src/listener.rs:63`, quota rounds at `crates/stratum-controller/src/quota.rs:104`) still reads `Instant::now` directly.
 
 ## ND-01.2 Boot sequence
 
 ```mermaid
 sequenceDiagram
-    participant CLI as run<br/>main.rs:658
+    participant CLI as run<br/>main.rs:656
     participant ST as start<br/>server.rs:1079
     participant LK as acquire<br/>statelock.rs:107
     participant BT as boot<br/>boot.rs:301
@@ -103,7 +104,7 @@ sequenceDiagram
 
 **Why it is this way.** The lock is taken before boot so that a controller still draining under the old lock cannot overlap the new one (comment at `crates/stratum-controller/src/server.rs:1092`). The signer is settled before the audit check so that the node DID the store records is checked against the signer's key before anything is served (`crates/stratum-controller/src/boot.rs:339`). D06 owns the store; the order here is recorded in the `lib.rs` crate documentation, steps 1 to 8 (`crates/stratum-controller/src/lib.rs:160`).
 
-**Drift:** the boot order in the crate documentation (`crates/stratum-controller/src/lib.rs:156`) lists eight steps and none of them is the state directory lock, which is described separately (`crates/stratum-controller/src/lib.rs:143`) and taken in `start` before `boot` runs (`crates/stratum-controller/src/server.rs:1086`); a reader of `boot` alone does not see it.
+**Drift:** the boot order in the crate documentation (`crates/stratum-controller/src/lib.rs:155`) lists eight steps and none of them is the state directory lock, which is described separately (`crates/stratum-controller/src/lib.rs:143`) and taken in `start` before `boot` runs (`crates/stratum-controller/src/server.rs:1086`); a reader of `boot` alone does not see it. Step 1 of that list, the non-loopback `--listen` refusal, likewise runs in `lock_state_dir` before the lock is taken (`crates/stratum-controller/src/server.rs:1247`), not in `boot`.
 
 ## ND-01.3 Listeners and sockets
 
@@ -218,10 +219,10 @@ flowchart TB
     RESTORE --> EXIT
 ```
 
-**What it shows.** The six commands. Three take the exclusive state lock (`serve`, `restore`, `purge`, named at `crates/stratum-controller/src/lib.rs:138`); the three verifiers read only. `restore` has a distinct exit status 3 for the case where the directory was installed but its parent directory could not be synced.
+**What it shows.** The six commands. Three take the exclusive state lock (`serve`, `restore`, `purge`, named at `crates/stratum-controller/src/lib.rs:143`); the three verifiers read only. `restore` has a distinct exit status 3 for the case where the directory was installed but its parent directory could not be synced.
 
 **Why it is this way.** Each command is a library entry (`restore_with_pods`, `PurgeRun`, `verify_archive`, `audit_verify`) so the same code runs under test and in the binary (`crates/stratum-controller/src/main.rs:659`). The detail of backup, restore and purge is ND-07.
 
-**Debt:** `verify-restore` and `verify-archive` print findings through hand-rolled `out` and `say` helpers (`crates/stratum-controller/src/main.rs:376`, `crates/stratum-controller/src/main.rs:382`) rather than a structured result, so a caller reads text.
+The binary prints each library report line by line through `out` (`crates/stratum-controller/src/main.rs:376`); `say` (`crates/stratum-controller/src/main.rs:382`) is used only by `purge`, which must not delete before its basis is on the console (`crates/stratum-controller/src/main.rs:594`).
 
 **Open:** the `lib.rs` crate documentation says the three state-lock commands refuse "while another holds it" (`crates/stratum-controller/src/lib.rs:145`), and says nothing about how long an operator should expect `serve` to drain before `restore` can run; `wait` releases the lock only after every background task ends (`crates/stratum-controller/src/server.rs:1008`).

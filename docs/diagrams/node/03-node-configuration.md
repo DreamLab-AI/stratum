@@ -16,6 +16,9 @@ sources:
   - crates/stratum-node-config/src/exchange.rs
   - crates/stratum-node-config/src/recipient.rs
   - crates/stratum-controller/src/configs.rs
+  - crates/stratum-controller/src/api/admin.rs
+  - crates/stratum-node-cli/src/setup.rs
+  - crates/stratum-node-cli/src/guide.rs
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 
@@ -78,7 +81,7 @@ classDiagram
 
 **Why it is this way.** D02 wants one place where a field is defined, so that the file, the editor, the public view and the served schema cannot disagree. `schema()` is the only entry (`crates/stratum-node-config/src/schema.rs:444`) and `Config::from_values` runs only after analysis reports no error (`crates/stratum-node-config/src/document.rs:104`).
 
-**Invariant:** a document carries `schema_version = 1` and any other version is rejected (`crates/stratum-node-config/src/schema.rs:16`).
+**Invariant:** a document carries `schema_version = 1` and any other version is rejected (`crates/stratum-node-config/src/schema.rs:16`, rejected at `crates/stratum-node-config/src/document.rs:238`).
 
 ## ND-03.2 Validate and edit pipeline
 
@@ -136,7 +139,7 @@ flowchart TB
 
 **Why it is this way.** The order is the derive order of the enum (`crates/stratum-node-config/src/schema.rs:78`), so `max` is the rule and no table is needed. The caller then knows what it must do for the change to take effect, which is why the setup page can say "restart needed" before committing.
 
-**Open:** nothing in this crate states which of the three classes the controller itself acts on at apply time; `strictest_difference` only reports the maximum (`crates/stratum-controller/src/configs.rs:35`), and the effect of a non-live change at the next start is described in the controller boot order (ND-01.2).
+**Invariant:** an applied revision takes effect at once only when every changed field is `live`; any stricter class answers `restart_required` and waits for the next start (`crates/stratum-controller/src/api/admin.rs:112`, `crates/stratum-controller/src/api/admin.rs:123`, `strictest_difference` at `crates/stratum-controller/src/configs.rs:35`).
 
 ## ND-03.4 Public view and hash
 
@@ -207,4 +210,4 @@ flowchart TB
 
 **Invariant:** backup recipients must be post-quantum hybrid `age1pq` keys, checked structurally without the `age` crate; a classical `age1` recipient is refused with its own error (`crates/stratum-node-config/src/recipient.rs:101`, `crates/stratum-node-config/src/rules.rs:173`).
 
-**Tension (D02 wording vs crate):** D02 says the CLI also calls the validator; this crate's only evidence of the three callers is its own doc comment and the controller (`crates/stratum-node-config/src/lib.rs:9`), and the caller list in the CLI and setup page lies in crates outside this topic's sources, so the diagram shows those two as one route.
+D02's three callers are the controller (this topic), the CLI (`crates/stratum-node-cli/src/setup.rs:329`, `crates/stratum-node-cli/src/guide.rs:266`) and the setup page; the diagram shows the CLI and setup page as one route.

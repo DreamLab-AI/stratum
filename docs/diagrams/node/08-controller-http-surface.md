@@ -67,7 +67,7 @@ flowchart TB
 
 **Why it is this way.** Separating the routers by socket means that the gate and the proxy, which are the least-trusted callers, can reach only their own routes. The proxy and egress routers are wrapped in `internal_socket`, which pauses the head deadline for the long poll and adds the security headers (`crates/stratum-controller/src/api/mod.rs:153`). The proxy comment is explicit: never put these routes on the loopback or tenant router (`crates/stratum-controller/src/api/proxy.rs:9`).
 
-**Tension (loopback vs gate on method errors):** the loopback and tenant routers answer a wrong method as 404 (`crates/stratum-controller/src/api/mod.rs:213`, `crates/stratum-controller/src/api/tenant.rs:340`), while the gate socket answers `HEAD` on its one route as 405 with `Allow: GET` (`crates/stratum-controller/src/api/gate.rs:295`), and the proxy socket answers `HEAD` on the lease route as 405 (`crates/stratum-controller/src/api/proxy.rs:57`).
+The loopback and tenant routers answer a wrong method as 404 (`crates/stratum-controller/src/api/mod.rs:213`, `crates/stratum-controller/src/api/tenant.rs:340`), while the gate socket answers `HEAD` on its one route as 405 with `Allow: GET`, because axum would otherwise run the `GET` handler and record a gate report (`crates/stratum-controller/src/api/gate.rs:292`, `crates/stratum-controller/src/api/gate.rs:295`), and the proxy socket answers `HEAD` on the lease route as 405 (`crates/stratum-controller/src/api/proxy.rs:57`).
 
 **Invariant:** the tenant socket authenticates every request itself, whatever the gate checked before forwarding it (`crates/stratum-controller/src/api/tenant.rs:5`).
 
@@ -160,7 +160,7 @@ sequenceDiagram
 
 **Why it is this way.** The page runs inside a node that is not yet trusted to hold a key, so it only prepares the claim. Preview adds one check the pure validator cannot make: it knows the host's own addresses and refuses a LAN range that holds one (`crates/stratum-controller/src/api/public.rs:171`, `crates/stratum-controller/src/api/public.rs:176`). The challenge handler refuses once an administrator is bound and refuses a base revision that is not the head (`crates/stratum-controller/src/api/bootstrap.rs:53`). The claim handler authenticates the signed request, checks the challenge nonce and the bootstrap token through the store, and applies the same LAN-range rule to the first configuration (`crates/stratum-controller/src/api/bootstrap.rs:126`, `crates/stratum-controller/src/api/bootstrap.rs:147`, `crates/stratum-controller/src/api/bootstrap.rs:162`).
 
-**Tension (D03 closed start vs open preview):** D03 begins admission closed, yet preview is open to anyone who can reach the loopback address until an administrator is bound (`crates/stratum-controller/src/api/public.rs:161`); the surface that opens is read-only and returns no stored value.
+Until an administrator is bound, preview is open on the loopback address (D02's local bootstrap); afterwards it requires the administrator (`crates/stratum-controller/src/api/public.rs:161`). It is read-only and returns no stored value.
 
 ## ND-08.5 Public readiness view
 

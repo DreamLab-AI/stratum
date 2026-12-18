@@ -21,6 +21,7 @@ sources:
   - crates/stratum-signer/src/export.rs
   - crates/stratum-signer/src/client.rs
   - crates/stratum-controller/src/signer_client.rs
+  - crates/stratum-controller/src/restore.rs
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 
@@ -110,7 +111,7 @@ flowchart TB
 
 **Invariant:** keys are plaintext at rest, and the protection is the volume and the mode `0600` (`crates/stratum-signer/src/lib.rs:38`).
 
-**Open:** D12 states that the administrator holds root on the host; nothing in this crate encrypts keys against that holder, and the crate states so (`crates/stratum-signer/src/secrets.rs:22`).
+D12 places root with the administrator; the signer's custody is against the controller, the gate and the network, not the host's owner (`crates/stratum-signer/src/secrets.rs:22`).
 
 ## ND-06.3 Application key states
 
@@ -201,9 +202,9 @@ stateDiagram-v2
 
 **Why it is this way.** The controller refuses to start while any key file remains in the state directory (ND-01.2), so the move is the only path from the old layout to the new one. A different key already present in `keys` is a conflict, never an overwrite.
 
-**Invariant:** the source is unlinked only after the copy has been read back and compared (`crates/stratum-signer/src/keymove.rs:116`).
+**Invariant:** the source is unlinked only after the copy has been read back and compared (`crates/stratum-signer/src/keymove.rs:172`, unlink at `crates/stratum-signer/src/keymove.rs:181`).
 
-**Debt:** the version 1 `NodeSigner` is kept in the library "until it is wired to the sockets", and for reading version 1 keystores during the move and a restore (`crates/stratum-signer/src/lib.rs:20`); the controller also still carries a `legacy_key_material` guard that depends on it (`crates/stratum-signer/src/keymove.rs:377`).
+**Drift:** the crate documentation says the version 1 `NodeSigner` stays "for the controller until it is wired to the sockets, and for reading version 1 keystores during the move and a restore" (`crates/stratum-signer/src/lib.rs:20`), while the controller talks to the signer over its sockets (`crates/stratum-controller/src/signer_client.rs:228`), restores through the version 2 `import_keystore` (`crates/stratum-controller/src/restore.rs:755`), and names `NodeSigner` only in tests; its boot guard `legacy_key_material` reads directory entries, not `NodeSigner` (`crates/stratum-signer/src/keymove.rs:377`).
 
 ## ND-06.6 Secret records per application
 

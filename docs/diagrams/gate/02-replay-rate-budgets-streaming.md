@@ -16,6 +16,7 @@ sources:
   - crates/stratum-gate/src/lib.rs
   - crates/stratum-gate/src/poller.rs
   - docs/design/ADR.md
+  - crates/stratum-controller/src/api/gate.rs
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 ## For developers
@@ -49,7 +50,7 @@ stateDiagram-v2
 
 **What it shows.** An event id is reserved once, for sixty seconds from its own creation time. A second presentation inside that window is a duplicate, one whose window has already ended is stale and a full cache refuses new ids without evicting live ones. Reserved ids are purged lazily, at the next reserve call, when their expiry is behind the cache's clock (`crates/stratum-gate/src/replay.rs:91`). The checks are in order: duplicate (`crates/stratum-gate/src/replay.rs:98`), stale (`crates/stratum-gate/src/replay.rs:102`), full (`crates/stratum-gate/src/replay.rs:105`). Default capacity is 65,536 (`crates/stratum-gate/src/replay.rs:29`).
 
-**Why it is this way.** The retention equals the signing window of sixty seconds (`crates/stratum-gate/src/replay.rs:16`), so anything older cannot verify and need not be remembered. The clock used for purging never steps back by more than a second (`crates/stratum-gate/src/replay.rs:88`), which stops a clock set back from reviving purged ids.
+**Why it is this way.** The retention equals the signing window of sixty seconds (`crates/stratum-gate/src/replay.rs:16`), so anything older cannot verify and need not be remembered. The cache's time is the caller's reading raised to the last reservation's by at most one second (`crates/stratum-gate/src/replay.rs:88`): of two requests whose readings straddle a second, the earlier cannot re-insert an entry the later one purged (`crates/stratum-gate/src/replay.rs:194`), while a clock set back further is followed, so a jump ahead does not leave the cache refusing fresh events (`crates/stratum-gate/src/replay.rs:214`).
 
 **Invariant:** a full cache never evicts a live entry, so a flood of fresh ids returns 503 `replay_full` and does not make an old event replayable (`crates/stratum-gate/src/replay.rs:105`, refusal at `crates/stratum-gate/src/handler.rs:1569`).
 
@@ -128,7 +129,7 @@ sequenceDiagram
 
 **Why it is this way.** A quiet connection is not a fault: the pump applies a stall bound to writes, not an idle timeout on reads, so a stream that is silent for an hour stays open (test `crates/stratum-gate/src/stream_pump.rs:303`). Only a stalled or never-closing client is reset instead of closed (`crates/stratum-gate/src/stream_pump.rs:69`).
 
-**Invariant:** bytes already read with the head are written first and counted, so the byte tally in the log line equals bytes moved in each direction (`crates/stratum-gate/src/stream_pump.rs:401`).
+**Invariant:** bytes already read with the head are written first and counted, so the byte tally in the log line equals bytes moved in each direction (`crates/stratum-gate/src/stream_pump.rs:133`, `crates/stratum-gate/src/stream_pump.rs:166`; test at `crates/stratum-gate/src/stream_pump.rs:401`).
 
 ## GT-02.5 Restart and boot identifier
 
@@ -148,11 +149,11 @@ sequenceDiagram
     RQ->>SG: created more than 5 s ahead of gate clock
     SG-->>RQ: 401 clock_ahead (handler.rs:1729)
     Note over SG: INVARIANT: hold ends at start plus 5 plus 60 s (handler.rs:1736)
-    Note over GT: DEBT: the replay cache is memory only, so the start hold is the whole substitute for persistence (replay.rs:16)
+    Note over GT: DEBT: the replay cache is memory only, so the start hold is the whole substitute for persistence (handler.rs:1705)
 ```
 
 **What it shows.** Because the replay cache is empty after a start, the gate cannot know whether an old event was already spent. For mutations it refuses events dated up to the start plus five seconds until they could no longer be fresh, 503 for a client that signed after the start, 401 for one that signed before. The boot identifier lets the controller tell a new gate process from the same one reconnecting.
 
 **Why it is this way.** Any event accepted before the restart was dated before the start plus the five-second allowance, so refusing mutations dated up to that floor for the retention period closes the replay gap without persisting the cache (`crates/stratum-gate/src/replay.rs:16`, `crates/stratum-gate/src/replay.rs:26`). Reads have a nil allowance and keep the strict test.
 
-**Open:** the sources do not say what the controller does with the boot identifier beyond receiving it in the poll query (`crates/stratum-gate/src/poller.rs:58`).
+The controller keeps one gate, the newest identifier; a replaced gate's poll is recorded as a report, renews no lease and is refused (`crates/stratum-controller/src/api/gate.rs:9`).
