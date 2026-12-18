@@ -40,3 +40,7 @@ Test support only: the scripted runner's `RecordedCreate` also keeps `period_sta
 ## Step 4f additions: secrets (slice 2)
 
 `ViewLease` gains `secrets`: the names the manifest declares, the only ones the proxy will ask for (absent when there are none). New in `proxy`: `SECRET_RELEASE_PATH` (`POST /internal/v1/secrets/release` on `proxy.sock`), `SecretReleaseRequest { lease, name }` and `LEASE_SECRETS_PREFIX` (`/_lease/v1/secrets/`).
+
+## Start gate additions (issue 129)
+
+Not run on a host; off by default. In `runner`: the profile versions `job/3` (`PROFILE_VERSION_GATED`) and `job/4` (`PROFILE_VERSION_GATED_EGRESS`), `GATE_TARGET` (`/.stratum/gate`), `RELEASE_DIR_TARGET` (`/.stratum/release`) and `RELEASE_MARKER` (`go`). `Created` gains `held` (the runner has verified the limits and not released the container) and `released` (the gate had already released it); each is absent from the answer when false, and from a runner without the gate. `ContainerEntry` gains `held` on the same terms, for a running, gated, unreleased container. `Released { state }` answers `POST /v1/containers/{lease}/release`, which `RunnerClient::release` calls. The runner's refusals gain `image_has_no_command` and `not_gated`. The scripted runner's behaviour for these is test support only. See [the runner page](stratum-runner.md#the-start-gate-issue-129).
