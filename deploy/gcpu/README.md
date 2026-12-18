@@ -32,6 +32,19 @@ for. Loom's scaffold mode returned whole JSON even
 with `stream: true`. To stream through the façade, include
 `"loom_options":{"scaffold":false}` in the chat request. This bypasses grounding.
 Switching either backend requires updating the corresponding upstream alias.
+
+**If Loom caller tokens are turned on.** The fragment has no `key_file`, which
+is right while the Loom on the HP runs without `LOOM_AUTH_TOKENS_FILE` (its
+default, and the state these routes were tested in). With that variable set, the
+Loom asks for a bearer token on every route except `GET /health`, so the `loom`
+route answers `502 upstream_auth_failed` until it carries one. Before turning
+tokens on, add a line for the gateway to the Loom's token file, put the token in
+a root-owned file of mode 0600, and name it in the route as
+`key_file = "/etc/stratum/gateway/loom.key"` (the path is an example). The
+gateway reads the key at start, so restart it, then turn the tokens on. The
+`house` route goes to llama.cpp on 8085 and is not affected. The gateway forwards
+chat requests only, so the Loom's ontology tools (`POST /mcp`) are not reachable
+through either route. Not run on the HP.
 GCPU executes tools independently. Its documented [Qwen4 setup](https://github.com/Generated-Computers/GCPU/blob/ef6cfbfdf996985dfa1f06dc0793df7989f6329b/docs/QWEN4_SETUP.md)
 uses a 60 GB FP8 checkpoint. The HP has two 24 GiB cards and serves GGUF with llama.cpp.
 
