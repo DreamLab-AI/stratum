@@ -17,6 +17,7 @@ sources:
   - crates/stratum-skills/src/reach.rs
   - docs/design/ADR.md
   - docs/expectations/step-4b-profile.md
+  - crates/stratum-skills/src/project/tests.rs
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 ## For developers
@@ -27,7 +28,7 @@ Three properties carry the design. The output is a pure function of the profile,
 
 This topic does not cover the skill store the links point into (WS-04), nor the profile grammar (WS-01), nor `edit.rs`'s per-format editing beyond its refusal type. The golden-file tests D15 promises per harness were not read here.
 
-**Debt:** the projector is declared security-relevant and promises golden-file tests per harness (`docs/design/ADR.md:89`), but this topic read none of them, and `HOOK_EVENTS` is admitted to be unchecked against the harness (`crates/stratum-skills/src/profile.rs:53`).
+The per-harness golden files D15 promises are checked by one test (`crates/stratum-skills/src/project/tests.rs:237`).
 
 ## For the business
 
@@ -184,6 +185,6 @@ flowchart TB
 
 **Why it is this way.** Claude hooks go only to Claude's settings, because no other harness's hook format is projected (`deploy/workhorse/profile.toml` carries this as a comment, read in WS-08). A real skill directory with a catalogued name is moved to a `.retired` sibling, never deleted (`crates/stratum-skills/src/project.rs:25`).
 
-**Open:** a feature's `instruction` text for OpenCode or Antigravity is accepted by the profile grammar yet has no file to land in (`crates/stratum-skills/src/project.rs:254`). Whether the report says so was not read.
+**Invariant:** instruction text can name only Claude Code or Codex; the profile parser refuses any other harness (`crates/stratum-skills/src/profile.rs:962`), so `md_target`'s `None` arm is never reached from a valid profile (`crates/stratum-skills/src/project.rs:258`).
 
 **Invariant:** a file that exists but cannot be read is treated as the owner's and the run fails, never as an empty file to overwrite (`crates/stratum-skills/src/project.rs:660`).

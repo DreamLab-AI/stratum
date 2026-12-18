@@ -185,4 +185,4 @@ flowchart TB
 
 **Why it is this way.** A lock answers whether another gateway is serving, because under the shipped unit root without `CAP_DAC_OVERRIDE` cannot connect to another user's 0600 socket, so a live socket looks dead (`crates/stratum-gateway/src/lock.rs:3`). The member's socket is created in a staging directory and then renamed into place, as the hub does (`crates/stratum-gateway/src/socket.rs:1`).
 
-**Invariant:** a key is never sent in clear, so a route with a key file cannot also accept plaintext on the LAN (`deploy/examples/gateway.example.toml:66`).
+**Invariant:** a key is never sent in clear across the network: a route with `key_file` cannot set `plaintext_lan` (`crates/stratum-gateway/src/config.rs:896`), and plain http without `plaintext_lan` is accepted only to a loopback host (`crates/stratum-gateway/src/config.rs:882`).

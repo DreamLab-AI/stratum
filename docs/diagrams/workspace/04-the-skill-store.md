@@ -131,7 +131,7 @@ sequenceDiagram
 
 **Why it is this way.** D09 chose local discovery over cloud-judged prompt routing so that no prompt or rubric leaves the workspace (`docs/design/agent-runtime.md:76`). A member skill loads with a notice on the first line, because it was made on the node and reviewed by nobody (`crates/stratum-skills/src/serve.rs:18`).
 
-**Invariant:** the server reads the stores and answers on standard output only, with no network call in this file (`crates/stratum-skills/src/serve.rs:490`).
+**Invariant:** no prompt or query leaves the workspace; the only outbound contacts are readiness probes over Unix sockets (hub health, sidecar sockets, application readiness), and none carries the query (`crates/stratum-skills/src/serve.rs:27`, `crates/stratum-skills/src/serve.rs:256`, `crates/stratum-skills/src/serve.rs:268`).
 
 ## WS-04.4 Member store lifecycle
 
@@ -152,7 +152,7 @@ stateDiagram-v2
 
 **Invariant:** a store left larger than before and over its limits is refused with a distinct error and exit code (`crates/stratum-skills/src/member.rs:339`, `crates/stratum-skills/src/main.rs:343`).
 
-**Open:** the size limits default to 256 MiB and 256 skills, and the code states they guard an honest author, not a quota, since whoever can run `add` can write the directory (`crates/stratum-skills/src/member.rs:56`, `crates/stratum-skills/src/member.rs:59`).
+**Debt:** the member store's limits (256 MiB, `crates/stratum-skills/src/member.rs:56`; 256 skills, `crates/stratum-skills/src/member.rs:59`) guard an honest author or tool, not a quota: whoever can run `add` can also write the directory (`crates/stratum-skills/src/member.rs:28`).
 
 ## WS-04.5 Layers and tool filters
 

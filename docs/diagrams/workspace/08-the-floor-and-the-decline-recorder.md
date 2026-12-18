@@ -18,6 +18,7 @@ sources:
   - deploy/workhorse/profile.toml
   - docs/expectations/step-4b-profile.md
   - docs/design/ADR.md
+  - crates/stratum-runner/src/profile.rs
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 ## For developers
@@ -103,7 +104,7 @@ flowchart TB
 
 **Invariant:** a record's files are removed when both marks exist and at no other time (`crates/stratum-floor/src/spool.rs:182`).
 
-**Open:** a repeated record, the same stem again, clears its read mark and is shown again, which is what the spool does for an identical decline made twice (`crates/stratum-floor/src/spool.rs:150`). Whether that is the intended reading of a repeat is not stated.
+**Invariant:** a repeated record (same stem) is not written again; its read mark is cleared so it is shown again, by design, "since the same words were said again" (`crates/stratum-floor/src/spool.rs:140`, `crates/stratum-floor/src/spool.rs:150`).
 
 ## WS-08.3 Shown at the next turn
 
@@ -175,6 +176,6 @@ flowchart TB
 
 **Why it is this way.** Through a bind mount the runner sees a symlink's target, so its symlink refusal does not hold, and the file must be kept root-owned and mode 0644 (`deploy/tenant-compose.floor.yml:19`). D15 puts the floor in tier 1, applied by the runner when it creates the container, so members cannot alter it (`docs/design/ADR.md:76`).
 
-**Invariant:** a job container never gets the floor file (`deploy/tenant-compose.floor.yml:12`).
+**Invariant:** a job container never gets the floor file (`crates/stratum-runner/src/profile.rs:596`, `deploy/tenant-compose.floor.yml:12`).
 
-**Open:** the floor reaches Claude Code at its managed-policy path and every harness at a neutral path, but only Claude Code is documented as loading it in a session and a subagent (`docs/expectations/step-4b-profile.md:68`).
+**Open:** the floor is mounted for Claude Code at its managed-policy path and for every harness at a neutral path, but no harness has been checked loading it in a session or a subagent; F3's host evidence covers mount and immutability only (`docs/expectations/step-4b-profile.md:68`).

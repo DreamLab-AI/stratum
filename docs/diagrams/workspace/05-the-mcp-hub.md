@@ -32,8 +32,6 @@ This topic does not cover the in-workspace bridge that turns a socket name into 
 
 **Tension (D15 scope vs deployment):** D15 says the hub is node-shared and meant for a single-operator node, with a hub per member waiting on the package contract (`docs/design/ADR.md:83`), yet a resident child is shared by every client that reaches the socket (`crates/stratum-hub/src/lib.rs:10`). On a node with several members, one member's call and another's reach the same process.
 
-**Debt:** the example file says its address and name values are examples and each deployment must supply its own (`deploy/examples/hub.example.toml:8`).
-
 ## For the business
 
 Some tools an assistant uses need a password or an API key, such as a research service or a code-review consultant. The hub keeps those keys on the host, in a file the member's workspace can never see, and lets the workspace use the tool without ever holding the key. If the workspace were compromised, the key would not be inside it.
@@ -128,7 +126,7 @@ sequenceDiagram
 
 **Why it is this way.** The place among the requests in flight is taken only after the whole body is read, so slow bodies cannot hold every place (`crates/stratum-hub/src/http.rs:247`). Ids are rewritten because many clients share one child (`crates/stratum-hub/src/resident.rs:1`).
 
-**Invariant:** only `tools/*`, `resources/list|read|templates/list`, `prompts/*`, `completion/complete` and `ping` reach a child, and any other method answers -32601 whatever its id (`crates/stratum-hub/src/rpc.rs:20`).
+**Invariant:** only `tools/*`, `resources/list|read|templates/list`, `prompts/*`, `completion/complete` and `ping` reach a child; `initialize` is answered by the hub itself, and any other method is refused with -32601 (`crates/stratum-hub/src/rpc.rs:15`, `crates/stratum-hub/src/rpc.rs:20`).
 
 ## WS-05.4 Child process environment and sockets
 
@@ -156,7 +154,7 @@ flowchart TB
 
 **Why it is this way.** A server left as root with the Docker socket reachable is host root, so the config advice is to name an unprivileged `user` for every server (`crates/stratum-hub/src/lib.rs:32`). The staging directory removes the instant between bind and `chmod` that a bind-then-chmod order leaves at the process's umask (`crates/stratum-hub/src/socket.rs:3`).
 
-**Debt:** the shipped unit does not grant `CAP_FOWNER`, so the order of mode before owner in the binder is load-bearing and commented, not enforced by a type (`crates/stratum-hub/src/socket.rs:160`).
+**Debt:** the shipped unit does not grant `CAP_FOWNER`, so the order of mode before owner in the binder is load-bearing and commented, not enforced by a type (`crates/stratum-hub/src/socket.rs:178`).
 
 ## WS-05.5 Resident lifecycle and restart
 
@@ -180,6 +178,6 @@ stateDiagram-v2
 
 **Invariant:** concurrent first requests share one start, which no caller can cancel (`crates/stratum-hub/src/resident.rs:487`).
 
-**Drift:** the example config says an env file is root-owned and mode 0600 (`deploy/examples/hub.example.toml:9`), while the code refuses only group or other permission bits and accepts an owner of root or the hub's own user (`crates/stratum-hub/src/config.rs:674`).
+**Drift:** the example config says an env file is root-owned and mode 0600 (`deploy/examples/hub.example.toml:55`), while the code refuses only group or other permission bits and accepts an owner of root or the hub's own user (`crates/stratum-hub/src/config.rs:674`).
 
-**Open:** the examples name a 30 second stable time as a default, and nothing in this topic's sources says how that figure was chosen (`deploy/examples/hub.example.toml:40`).
+**Open:** the examples name a 30 second stable time as a default, and nothing in this topic's sources says how that figure was chosen (`deploy/examples/hub.example.toml:41`).

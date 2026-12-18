@@ -28,6 +28,7 @@ sources:
   - crates/stratum-controller/src/api/installations/secrets.rs
   - crates/stratum-pod-proxy/src/handler.rs
   - crates/stratum-node-sdk/src/client.rs
+  - crates/stratum-store/src/egress.rs
 verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
 ---
 ## For developers
@@ -209,4 +210,4 @@ stateDiagram-v2
 
 **Why it is this way.** Both routes check what the store would refuse before the signer is changed, so a refused request does not leave the signer and the store disagreeing (`crates/stratum-controller/src/api/installations/secrets.rs:137`). The view never carries a value or part of a ciphertext (`crates/stratum-node-core/src/app_secrets.rs:148`).
 
-**Open:** the byte counters the egress service reports are cumulative and the store takes only growth, but how the controller bounds the rows it keeps per lease is in the store, which this topic does not cite (`crates/stratum-controller/src/api/egress.rs:48`, `crates/stratum-controller/src/api/egress.rs:95`).
+**Invariant:** the egress byte counters are cumulative and the store takes only growth; it keeps at most 16 usage destinations per lease (`crates/stratum-store/src/egress.rs:34`), enforced in `record_egress_usage` (`crates/stratum-store/src/egress.rs:399`), and the controller refuses an oversized poll first (`crates/stratum-controller/src/api/egress.rs:95`).

@@ -98,8 +98,6 @@ sequenceDiagram
 
 **Why it is this way.** D16 item 4 requires every tool call to say whether it worked, in both modes (`docs/design/ADR.md:102`). A configured embedder that fails refuses the store and writes nothing, because a row with no vector would be invisible to semantic search (`crates/stratum-memory/src/guard.rs:488`).
 
-**Invariant:** `admit` is called before any argument is read or query built (`crates/stratum-memory/src/guard.rs:94`).
-
 **Debt:** with no embedder configured, a store proceeds and writes a row with no embedding, which the file's own header lists among the gaps it chose not to close (`crates/stratum-memory/src/main.rs:47`).
 
 ## WS-06.3 Search paths
@@ -212,4 +210,4 @@ flowchart TB
 
 **Invariant:** the team request type refuses unknown fields, so a broker call carries exactly the fields it was built with (`crates/stratum-memory/src/team.rs:89`).
 
-**Open:** the broker contract lists roles of reader, contributor and curator by operation (`docs/guides/team-memory.md:20`), and where those roles are granted to a member was not read in this topic's sources.
+**Open:** the broker contract lists roles of reader, contributor and curator by operation (`docs/guides/team-memory.md:22`), and where those roles are granted to a member was not read in this topic's sources.

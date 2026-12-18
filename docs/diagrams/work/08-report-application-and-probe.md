@@ -17,6 +17,7 @@ sources:
   - crates/stratum-controller/src/api/catalogue.rs
   - crates/stratum-e2e/tests/e2e/support/binaries.rs
   - deploy/Dockerfile
+  - crates/stratum-work-wire/src/proxy.rs
 verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
 ---
 ## For developers
@@ -126,7 +127,7 @@ classDiagram
 
 **Why it is this way.** The two reportable refusals, an empty 403 and a 507, are turned into results with no resource, so the controller records a reason and not a failed process (`crates/stratum-report/src/report.rs:148`, `crates/stratum-report/src/report.rs:157`).
 
-**Open:** the `Outcome` and `JobResult` types are defined in the work wire crate, which this topic does not cite, so the full set of outcomes the controller accepts is not shown here beyond the five this crate names in code (`crates/stratum-report/src/report.rs:96`).
+The wire `Outcome` has exactly the five outcomes this crate names (`crates/stratum-work-wire/src/proxy.rs:279`).
 
 ## WK-08.4 The probe's use in tests
 

@@ -23,6 +23,8 @@ sources:
   - docs/design/agent-runtime.md
   - docs/guides/workspace-defaults.md
   - docs/expectations/step-4b-profile.md
+  - crates/stratum-controller/src/work/slots.rs
+  - crates/stratum-store/src/slot.rs
 verified_commit: 131594a05271fee5127352597ceefc3213fb4328
 ---
 ## For developers
@@ -37,7 +39,7 @@ The attach path is the one place the controller touches the workspace on a membe
 
 **Tension (D15 vs D09):** D09 says the declared tab plane "is built as `stratum-sessions` and not yet run on a host" (`docs/design/ADR.md:32`), while the D15 consequences say `stratum-sessions` "is still unbuilt" (`docs/design/ADR.md:89`). One of the two sentences is stale.
 
-**Tension (D15 tier names vs D09 skill tiers):** D15 numbers its layers tier 1 policy, tier 2 projection, tier 3 services (`docs/design/ADR.md:76`), while the runtime design numbers skill layers tier 0, 1 and 2 (`docs/design/agent-runtime.md:76`). The same word means two different ladders in two records.
+**Tension (D15 tier names vs D09 skill tiers):** D15 numbers its layers tier 1 policy, tier 2 projection, tier 3 services (`docs/design/ADR.md:76`), while the runtime design numbers skill layers tier 0, 1 and 2 (`docs/design/agent-runtime.md:75`, `docs/design/agent-runtime.md:79`). The same word means two different ladders in two records.
 
 ## For the business
 
@@ -103,7 +105,7 @@ flowchart TB
 
 **Why it is this way.** D09 puts one large persistent volume at `/workspace`, separate from the per-session harness home and from the pod, so recreating the worker or upgrading the image leaves member work intact (`docs/design/agent-runtime.md:44`). The registry carries servers that need nothing outside the workspace, while the profile carries features that depend on optional tools or node services (`deploy/workhorse/profile.toml:2`).
 
-**Debt:** the workhorse profile's own comment says the hub's host entry for `stratum-hub` must be added to the workspace by hand (`deploy/workhorse/profile.toml:11`).
+**Debt:** the workhorse profile's own comment says the hub's host entry for `stratum-hub` must be added to the workspace by hand (`deploy/workhorse/profile.toml:13`).
 
 ## WS-01.3 Profile structure
 
@@ -176,7 +178,9 @@ stateDiagram-v2
     assigned --> wipe_pending: released early
     wipe_pending --> free: wipe finished
     free --> quarantined: marker or emptiness mismatch
+    reserved --> quarantined: marker or emptiness mismatch
     assigned --> quarantined: marker or emptiness mismatch
+    wipe_pending --> quarantined: wipe refused for marker or filesystem
     quarantined --> assigned: reinstate when marker and filesystem match
     quarantined --> free: administrator wipe
 ```
@@ -185,4 +189,4 @@ stateDiagram-v2
 
 **Why it is this way.** A wipe records its intent first and holds no controller lock across the runner call, which can take 30 minutes (`crates/stratum-controller/src/api/workspace.rs:25`). The edges into `quarantined` are drawn from the enum's own description of a mismatch, not from a single transition function (`crates/stratum-node-core/src/installations.rs:602`).
 
-**Open:** which states a slot may enter `quarantined` from is spread across the store and the runner's report, and neither the controller's route table nor the node-core enum lists the allowed edges (`crates/stratum-controller/src/api/workspace.rs:5`).
+**Invariant:** the edges into `quarantined` are two tables, not the enum: the slot reconcile's matrix `plan` quarantines from `free`, `reserved` or `assigned` (`crates/stratum-controller/src/work/slots.rs:846`), and a wipe the runner refuses for a mismatch quarantines from the slot's current state, `wipe_pending` or `quarantined` (`crates/stratum-controller/src/api/workspace.rs:47`). The store checks only that the state has not changed since it was read (`crates/stratum-store/src/slot.rs:803`).

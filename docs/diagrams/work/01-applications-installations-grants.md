@@ -17,6 +17,7 @@ sources:
   - crates/stratum-store/src/application.rs
   - crates/stratum-store/src/installation.rs
   - crates/stratum-store/src/app_key.rs
+  - crates/stratum-controller/src/convert.rs
 verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
 ---
 ## For developers
@@ -75,7 +76,7 @@ classDiagram
 
 **Why it is this way.** The key belongs to the installation, not to the application, so that withdrawing one member's installation never touches another's, and the application-wide emergency stop can still reach every key through the installations (`crates/stratum-store/src/application.rs:549`). The grant rows are stored as rendered Turtle and a hash so that consent compares like with like.
 
-**Debt:** the application state enum is defined twice, in `stratum-node-core` and in `stratum-store`, with the same three members and the same names (`crates/stratum-node-core/src/installations.rs:220`, `crates/stratum-store/src/application.rs:49`). The two copies must be kept equal by hand.
+**Debt:** the application state enum is defined twice, in `stratum-node-core` and in `stratum-store`, with the same three members and the same names (`crates/stratum-node-core/src/installations.rs:220`, `crates/stratum-store/src/application.rs:49`). A name conversion and a parity test hold them together (`crates/stratum-controller/src/convert.rs:82`, `crates/stratum-controller/src/convert.rs:526`), but the test's store-side list is written by hand, so a store variant added without updating it is caught only at run time.
 
 ## WK-01.2 Approve and install
 
@@ -130,7 +131,7 @@ stateDiagram-v2
 
 **Why it is this way.** The node holds no credential for the member's pod ACLs, so it cannot remove a grant itself. What it can do at once is stop the key: the withdrawal adds the `withdrawal` reason, revokes every live lease and cancels pending jobs in one transaction (`crates/stratum-store/src/installation.rs:1555`). The reply to the member is `enforcing`, because the signer and the containers are stopped afterwards by a worker (`crates/stratum-controller/src/api/installations.rs:1331`).
 
-**Invariant:** a cleanup report must say `read_back` is true, so the client must have read the ACL back before it claims the container is clean (`crates/stratum-controller/src/api/installations.rs:1389`).
+**Invariant:** a cleanup report is refused unless the client asserts `read_back: true` (`crates/stratum-controller/src/api/installations.rs:1399`); the node cannot verify the read-back itself (see the Open below).
 
 **Open:** whether the pod's ACL has in fact been removed is not known to the node. The grant record says only that the client reported it, and no cited code reads the ACL from the pod afterwards (`crates/stratum-node-core/src/installations.rs:283`).
 

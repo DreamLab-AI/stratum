@@ -33,7 +33,7 @@ The launch script is the caller. On `stratum attach` it exports the environment,
 
 This topic does not cover the host-side fleet picker beyond naming it, or what each default tab runs.
 
-**Drift (D09 text vs code):** D09 describes a sessions picker with "busy/idle status" and worktree switching (`docs/design/agent-runtime.md:33`), while `pick` prints a numbered list of windows with slug, name and running command, and selects one (`crates/stratum-sessions/src/pick.rs:43`, `crates/stratum-sessions/src/pick.rs:67`).
+**Drift (D09 text vs code):** D09 describes a sessions picker with "busy/idle status" and worktree switching (`docs/design/agent-runtime.md:33`), while `pick` prints a numbered list of windows with slug, name and running command, and selects one (`crates/stratum-sessions/src/pick.rs:43`, `crates/stratum-sessions/src/pick.rs:67`). Whether the list is the end state or a stand-in is not recorded.
 
 **Drift (D09 text vs code):** the design names ownership markers `@stratum-owned`, `@stratum-slug`, `@stratum-did`, `@stratum-lease-gen` and `@stratum-tool` (`docs/design/agent-runtime.md:38`), while the driver sets owned, slug, a fingerprint and a seeded marker only (`crates/stratum-sessions/src/tmux.rs:39`, `crates/stratum-sessions/src/tmux.rs:43`, `crates/stratum-sessions/src/tmux.rs:45`).
 
@@ -147,7 +147,7 @@ stateDiagram-v2
 
 **Why it is this way.** A tab that closes with its command and was created earlier is recorded as seeded, so `apply` can tell closed from never created (`crates/stratum-sessions/src/plan.rs:102`, `crates/stratum-sessions/src/tmux.rs:45`). Changes after start are listed as `Changed` drift, never applied (`crates/stratum-sessions/src/plan.rs:217`).
 
-**Invariant:** the declaration fingerprint covers command, directory, variable names and exit rule, never variable values (`crates/stratum-sessions/src/declare.rs:99`).
+**Invariant:** the declaration fingerprint covers command, directory, variable names and exit rule, never variable values (`crates/stratum-sessions/src/declare.rs:107`).
 
 ## WS-03.5 Picker and private server
 
@@ -171,5 +171,3 @@ flowchart TB
 **What it shows.** The picker is a numbered prompt over the same driver. Every call, picker included, names the private server's socket and strips the variables that could resolve against another tmux.
 
 **Why it is this way.** D09 puts one private tmux server in each member's workspace so scrollback, paste buffers and tab lists stay inside that boundary (`docs/design/agent-runtime.md:30`). The host-side `stratum-fleet` is a separate chooser for people with workspaces on several nodes, run only on a trusted login machine and never inside a workspace (`deploy/workspace/stratum-fleet:1`).
-
-**Open:** whether the numbered list is the intended end state or a stand-in for the busy and idle picker D09 describes is not recorded (`docs/design/agent-runtime.md:33`, `crates/stratum-sessions/src/pick.rs:1`).

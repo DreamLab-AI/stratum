@@ -20,6 +20,7 @@ sources:
   - crates/stratum-node-sdk/src/egress.rs
   - crates/stratum-node-sdk/src/clock.rs
   - crates/stratum-gate/src/handler.rs
+  - crates/stratum-node-core/src/error_code.rs
 verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
 ---
 ## For developers
@@ -88,7 +89,7 @@ sequenceDiagram
     P->>P: governing grant, method allowed, body not over max
     P->>L: reserve in-flight and body budget
     P->>L: take tokens for the application key
-    P->>J: read the whole body, 10 s stall, 60 s in all
+    J->>P: whole body (10 s stall, 60 s in all)
     P->>P: look up the lease again, same secret hash, state again
     P->>G: sign method, URL and payload hash
     G-->>P: Authorization header
@@ -135,7 +136,7 @@ flowchart TD
 
 **Why it is this way.** Pressure is answered before the body is read, so a hostile job cannot make the proxy hold a large body it will then refuse (`crates/stratum-pod-proxy/src/handler.rs:303`). The token bucket is per application key and also in all, taken together as the gate takes them (`crates/stratum-pod-proxy/src/limits.rs:142`).
 
-**Open:** the HTTP status of the `lease_*`, `busy`, `outside_grant`, `key_disabled` and `outside_pod` codes is set by the shared error-code type in the work wire crate, which this topic does not cite. The constructors pass only the code and a message (`crates/stratum-pod-proxy/src/respond.rs:93`, `crates/stratum-pod-proxy/src/respond.rs:109`).
+Each refusal takes its status from node-core's error-code table (`crates/stratum-pod-proxy/src/respond.rs:42`): `lease_revoked`, `outside_grant`, `key_disabled` and `outside_pod` are 403; `lease_starting`, `lease_expired` and `busy` are 503 (`crates/stratum-node-core/src/error_code.rs:97`, `crates/stratum-node-core/src/error_code.rs:145`).
 
 ## WK-06.4 Job environment
 
@@ -160,7 +161,7 @@ flowchart LR
 
 **Why it is this way.** The pod is a path, never a URL, so the job cannot be pointed at a different host. The proxy chooses the host from the canonical origin in its view (`crates/stratum-pod-proxy/src/view.rs:70`).
 
-**Invariant:** an environment error names the variable and the problem, and never carries a value (`crates/stratum-node-sdk/src/env.rs:93`).
+**Invariant:** an environment error names the variable and the problem, and never carries a value (`crates/stratum-node-sdk/src/env.rs:250`).
 
 ## WK-06.5 SDK client calls
 
