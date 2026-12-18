@@ -36,7 +36,7 @@ This topic does not cover how a workspace container is hardened or how its slot 
 
 A node operator can give one member's workspace a view of project folders that already live on the node's host machine, without copying them into the member's storage. The folders appear at the same path as on the host, so tools that record absolute paths, such as git worktrees, keep working. By default the member can read but not change them. The operator can allow writing per folder.
 
-The decision is deliberately the operator's alone. A member, an administrator signed in to the web console, and the node's controller cannot add or widen a folder, because the list is a file that only the host's root can edit. If the file is wrong the node's runner will not start at all, and it says which entry is at fault. Taking a folder away, or narrowing it from writable to read-only, takes effect when the runner is restarted. The member's running workspace is replaced then, even if nobody opens it.
+The decision is deliberately the operator's alone. A member, an administrator signed in to the web console, and the node's controller cannot add or widen a folder, because the list is a file that only the host's root can edit. If the file is wrong the node's runner will not start at all, and it says which entry is at fault. Taking a folder away, or narrowing it from writable to read-only, takes effect when the runner is restarted. The member's running workspace is removed then, even if nobody opens it, and a new one is made the next time the member opens it.
 
 The cost is that a writable folder is real access to the host's files. Anything a member, or an AI assistant acting for them, writes there can later run on the host as whoever next uses that checkout. The guide says to prefer read-only and to review a writable checkout before using it on the host.
 
@@ -79,11 +79,10 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    subgraph FILE["the file itself"]
+    subgraph FILE["the file in load, then the shape in parse"]
         F1["symlink, not regular, over 64 KiB<br/>crates/stratum-runner/src/projects.rs:720"]
         F2["writable by group or others<br/>crates/stratum-runner/src/projects.rs:729"]
         F3["unknown key or version other than 1<br/>crates/stratum-runner/src/projects.rs:602"]
-        F4["owner that cannot be host root<br/>crates/stratum-runner/src/projects.rs:796"]
     end
     subgraph ENT["one entry, in file order"]
         E1["member must be did:nostr and 64 hex digits, mode ro or rw<br/>crates/stratum-runner/src/projects.rs:902"]
@@ -97,20 +96,21 @@ flowchart TB
         R2["nested source, any member<br/>crates/stratum-runner/src/projects.rs:1038"]
         R3["same source for two members when either is rw<br/>crates/stratum-runner/src/projects.rs:1044"]
     end
+    subgraph OWN["after parse, at serve"]
+        F4["owner as seen may be host root<br/>crates/stratum-runner/src/cli.rs:626"]
+    end
     subgraph HOST["only on the host, by check-project-mounts"]
         H1["owner is uid 0, ancestors root's alone to write<br/>crates/stratum-runner/src/cli.rs:789"]
         H2["each source exists, is a directory, has no symlink, is canonical<br/>crates/stratum-runner/src/projects.rs:1055"]
     end
-    FILE --> ENT --> REL --> HOST
+    FILE --> ENT --> REL --> OWN --> HOST
 ```
 
-**What it shows.** The refusal ladder in the order `parse` applies it, then the two host-only checks the runner cannot make. The file's shape is judged first, then each entry's own fields, then its relation to earlier entries (`crates/stratum-runner/src/projects.rs:588`). Source system roots number 17 (`crates/stratum-runner/src/projects.rs:61`) and reserved destinations 20 (`crates/stratum-runner/src/projects.rs:69`). The owner rule accepts uid 0 only where the uid map is the identity map, and otherwise only the overflow uid, which is how host root shows under a rootless daemon (`crates/stratum-runner/src/projects.rs:797`).
+**What it shows.** The refusal ladder in the order the runner applies it: the file's metadata in `load` (`crates/stratum-runner/src/projects.rs:720`), then `parse`'s shape, entry and relation checks (`crates/stratum-runner/src/projects.rs:588`), then the owner as seen (`crates/stratum-runner/src/cli.rs:626`), then the host-only checks the runner cannot make. A file with a bad entry and a non-root owner is therefore refused for the entry first. Source system roots number 17 (`crates/stratum-runner/src/projects.rs:61`) and reserved destinations 20 (`crates/stratum-runner/src/projects.rs:69`). The owner rule accepts uid 0 only where the uid map is the identity map, and otherwise only the overflow uid, which is how host root shows under a rootless daemon (`crates/stratum-runner/src/projects.rs:797`), and that rule is applied by the caller after `parse` has returned.
 
 **Why it is this way.** A source that lies inside another's, for any member, is refused because through a writable outer mount a member could swap a component of the inner path for a link and redirect the inner bind at its next creation (`crates/stratum-runner/src/projects.rs:1035`). A source shared between members is refused when either entry is `rw`, because either member could plant a git hook that runs in the other's workspace (`crates/stratum-runner/src/projects.rs:1041`). The host check exists because the runner's container cannot see host paths, and the runner says so in its start log (`crates/stratum-runner/src/cli.rs:1159`).
 
-**Debt:** the rules compare sources as text, so one directory reachable under two unrelated-looking paths, through a host bind mount, defeats both the nesting rule and the shared-`rw` rule, and neither the runner nor the host check can see it: `crates/stratum-runner/src/projects.rs:1021` against `docs/guides/project-mounts.md:55`.
-
-**Debt:** the runner protects the tenant user's home only when the daemon's data root sits at the rootless default beneath it, a heuristic its own comment calls the runner's only view of the home: `crates/stratum-runner/src/projects.rs:249`. The reliable route is the host check's `--tenant-home` (`crates/stratum-runner/src/cli.rs:748`).
+The guide states two limits of these rules as deliberate. The rules compare sources as text, so one directory reachable under two paths through a host bind mount defeats the nesting and shared-`rw` rules, and the operator must keep each source under one path (`docs/guides/project-mounts.md:55`, `crates/stratum-runner/src/projects.rs:1021`). The runner protects the tenant user's home only when its data root sits at the rootless default beneath it, a heuristic its own comment calls its only view of the home (`crates/stratum-runner/src/projects.rs:229`, `crates/stratum-runner/src/projects.rs:249`, `docs/guides/project-mounts.md:42`). The host check's `--tenant-home` is the reliable route (`crates/stratum-runner/src/cli.rs:748`).
 
 ## WS-09.3 Revocation at start
 
@@ -133,7 +133,7 @@ sequenceDiagram
             RN->>RN: leave it (crates/stratum-runner/src/workspaces.rs:264)
         else binds differ or the worker will not inspect
             RN->>DM: force remove (crates/stratum-runner/src/workspaces.rs:282)
-            opt the daemon will not remove it
+            opt the daemon will not remove it and it names an owner
                 RN->>HD: hold the owner, ensure and attach refused (crates/stratum-runner/src/workspaces.rs:293)
             end
         end
@@ -141,13 +141,13 @@ sequenceDiagram
     Note over RN,DM: an attach or ensure that finds other mounts removes the worker too,<br/>crates/stratum-runner/src/workspaces.rs:489 and crates/stratum-runner/src/workspaces.rs:754
 ```
 
-**What it shows.** The start sequence from the daemon's data root to the sweep. Only workers labelled with this node and the workspace role are touched, so jobs and other nodes' containers are never listed or inspected (`crates/stratum-runner/src/workspaces.rs:257`). The comparison reads each worker's binds that carry bind options, which only project mounts do. A bind that was `ro` and is now `rw` is counted as added, anything else that differs as revoked (`crates/stratum-runner/src/profile.rs:940`).
+**What it shows.** The start sequence from the daemon's data root to the sweep. Only workers labelled with this node and the workspace role are touched, so jobs and other nodes' containers are never listed or inspected: the daemon is asked only for containers carrying both labels (`crates/stratum-runner/src/docker.rs:533`) and each is checked again (`crates/stratum-runner/src/workspaces.rs:257`). The comparison reads each worker's binds that carry bind options, which only project mounts do. A bind that was `ro` and is now `rw` is counted as added, anything else that differs as revoked (`crates/stratum-runner/src/profile.rs:940`).
 
 **Why it is this way.** A revoked entry ends when the runner is recreated, not at the member's next attach (`crates/stratum-runner/src/cli.rs:948`). A worker the daemon will not remove does not stop the start, because refusing the whole node would not end that worker's access and would stop every other member's service. It is logged and its owner is held (`crates/stratum-runner/src/workspaces.rs:286`). `release_held` retries the removal at the owner's next ensure or attach (`crates/stratum-runner/src/workspaces.rs:360`). The sweep compares project binds only, since fixed mounts depend on the slot, which a start does not check (`crates/stratum-runner/src/workspaces.rs:229`). The next ensure compares every mount and returns `reused: true` only when nothing differs (`crates/stratum-runner/src/workspaces.rs:471`). An attach that finds differing mounts removes the worker and answers 409 with field `mounts` (`crates/stratum-runner/src/workspaces.rs:756`).
 
-**Debt:** a worker whose inspect fails is removed as if its mounts could not be shown to be granted, so a transient daemon failure at start can remove a current worker and end its sessions: `crates/stratum-runner/src/workspaces.rs:270` against `docs/expectations/project-mounts.md:97`, which names it follow-up FU1.
+**Debt:** a worker whose inspect fails is removed as if its mounts could not be shown to be granted, so a transient daemon failure at start can remove a current worker and end its sessions: the listing turns every failed inspect into an unreadable worker (`crates/stratum-runner/src/docker.rs:556`), the sweep removes it (`crates/stratum-runner/src/workspaces.rs:270`), and the contract names it follow-up FU1 (`docs/expectations/project-mounts.md:97`).
 
-**Debt:** one listed container whose ID does not parse fails the whole list and so refuses the start: `crates/stratum-runner/src/workspaces.rs:252` against `docs/expectations/project-mounts.md:98`, which names it FU3.
+**Debt:** one listed container whose ID does not parse fails the whole list and so refuses the start: the listing returns an error for an ID that does not parse (`crates/stratum-runner/src/docker.rs:550`), the sweep maps any list error to a refused start (`crates/stratum-runner/src/workspaces.rs:252`), and the contract names it FU3 (`docs/expectations/project-mounts.md:98`).
 
 ## WS-09.4 Who is trusted with the file
 
@@ -160,7 +160,7 @@ flowchart TB
     end
     subgraph ROOT["root on the host"]
         R1["file owned by root, directories above it root's alone<br/>crates/stratum-runner/src/projects.rs:855"]
-        R2["file mode 0644, not writable by group or others<br/>crates/stratum-runner/src/projects.rs:729"]
+        R2["file not writable by group or others<br/>crates/stratum-runner/src/projects.rs:729"]
     end
     subgraph RUN["the runner at start"]
         U1["owner as seen may be host root<br/>crates/stratum-runner/src/cli.rs:626"]
@@ -179,14 +179,14 @@ flowchart TB
 
 **Why it is this way.** D17 weighed node policy or an admin route and rejected both: a compromised administrator session or the controller could then widen what the tenant daemon binds (`docs/design/ADR.md:115`). The cost is that two checks live outside the running node. The guide states the controller's remaining reach: it is already trusted with slot assignment and now also reaches host directories through the owner an ensure names (`docs/guides/project-mounts.md:167`).
 
-**Invariant:** the runner reads the file once and keeps the checked list in memory, because the serve path reads it through `load`, called once from `project_mounts` at start (`crates/stratum-runner/src/cli.rs:611`).
+**Invariant:** the runner reads the file once and keeps the checked list in memory, because the serve path has one caller of `project_mounts`, in `run` (`crates/stratum-runner/src/cli.rs:1059`), and that calls `load` once (`crates/stratum-runner/src/cli.rs:611`).
 
 ## WS-09.5 What `rw` gives the workspace
 
 ```mermaid
 flowchart TB
     RW["entry with mode rw<br/>crates/stratum-runner/src/projects.rs:99"]
-    BIND["writable bind, no nosuid, no nodev<br/>crates/stratum-runner/src/docker.rs:223"]
+    BIND["writable bind, propagation and recursion options only<br/>crates/stratum-runner/src/docker.rs:226"]
     SB["inside the workspace<br/>no capabilities, no-new-privileges, no network<br/>crates/stratum-runner/src/profile.rs:555"]
     PL["planted by code in the workspace<br/>git hooks, git config, build scripts, links<br/>docs/guides/project-mounts.md:141"]
     HO["run on the host<br/>as whoever next uses the checkout<br/>docs/guides/project-mounts.md:141"]
@@ -202,11 +202,7 @@ flowchart TB
 
 **What it shows.** The risk the workspace's hardening does not close. The container drops every capability, sets `no-new-privileges` and has no network (`crates/stratum-runner/src/profile.rs:555`). None of that stops a write through a writable bind from being run later by a host user, and the guide lists the routes: `.git/config`, `.git/hooks`, build scripts and planted links (`docs/guides/project-mounts.md:141`).
 
-**Why it is this way.** The Engine API offers neither `nosuid` nor `nodev` for a bind, so `bind_options` can set only propagation and recursion (`crates/stratum-runner/src/docker.rs:226`). D17 records this as a cost (`docs/design/ADR.md:115`). The guide says `no-new-privileges` covers what `nosuid` would, and that nothing covers `nodev` (`docs/guides/project-mounts.md:65`). The runner closes only the route between members, by refusing a shared source when either entry is `rw` (`crates/stratum-runner/src/projects.rs:1044`).
-
-**Debt:** a source holds what a previous `rw` grantee left, and moving an entry to another member moves the directory, not a copy, so a re-granted source can still carry hooks and config: `crates/stratum-runner/src/projects.rs:1044` refuses only a concurrent share, against `docs/guides/project-mounts.md:56`.
-
-**Debt:** no `nodev` for a project bind, so a device node already present in a source can be opened from the workspace if its permissions allow: `crates/stratum-runner/src/docker.rs:226` against `docs/guides/project-mounts.md:65`.
+**Why it is this way.** D17 records as a cost that the Engine API offers neither `nosuid` nor `nodev` for a bind (`docs/design/ADR.md:115`), so `bind_options` sets only propagation and recursion (`crates/stratum-runner/src/docker.rs:226`). The guide says `no-new-privileges` covers what `nosuid` would, and that nothing covers `nodev` (`docs/guides/project-mounts.md:65`). The runner closes only the route between members, by refusing a shared source when either entry is `rw` (`crates/stratum-runner/src/projects.rs:1044`). The guide states a second limit as deliberate: a re-granted source still holds what an earlier `rw` grantee left, and the runner refuses only a concurrent share (`docs/guides/project-mounts.md:56`).
 
 ## WS-09.6 Repositories, worktrees and the workspace layout
 
