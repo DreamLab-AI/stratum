@@ -14,11 +14,12 @@ sources:
   - crates/stratum-fake-docker/src/engine.rs
   - crates/stratum-fake-docker/src/docker.rs
   - crates/stratum-fake-docker/src/control.rs
+  - crates/stratum-fake-docker/Cargo.toml
   - crates/stratum-gate/Cargo.toml
   - deploy/host/tests/stratum-host-test.sh
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
 ---
 ## For developers
 
@@ -42,32 +43,32 @@ flowchart TB
         MAC["macos-client: node-cli lib tests<br/>.github/workflows/ci.yml:68"]
         WEB["web-dist: rebuild bundle, git diff must be empty<br/>.github/workflows/ci.yml:101"]
         DEP["deploy-scripts: shellcheck and host tests<br/>.github/workflows/ci.yml:119"]
-        WFL["workflow-lint: actionlint and zizmor<br/>.github/workflows/ci.yml:150"]
-        SUP["supply-chain: cargo-deny on the root<br/>.github/workflows/ci.yml:160"]
-        RVF["rvf-sidecar: own fmt, clippy, test, doc, deny<br/>.github/workflows/ci.yml:202"]
+        WFL["workflow-lint: actionlint and zizmor<br/>.github/workflows/ci.yml:151"]
+        SUP["supply-chain: cargo-deny on the root<br/>.github/workflows/ci.yml:161"]
+        RVF["rvf-sidecar: own fmt, clippy, test, doc, deny<br/>.github/workflows/ci.yml:203"]
     end
-    ARM["arm-scope: decide whether arm64 runs<br/>.github/workflows/ci.yml:241"]
-    A64["aarch64: workspace tests, host tests, image builds<br/>.github/workflows/ci.yml:269"]
+    ARM["arm-scope: decide whether arm64 runs<br/>.github/workflows/ci.yml:242"]
+    A64["aarch64: workspace tests, host tests, image builds<br/>.github/workflows/ci.yml:270"]
     TRG --> CON
     CON --> PAR
     CON --> ARM
     ARM -->|needs, run == true| A64
 ```
 
-**What it shows.** Eight jobs have no ordering and run side by side. The ninth, `arm-scope`, decides whether the arm64 job runs: always on a push to main or a manual run, and on a pull request only when the diff touches deploy files, the runner, deploy or egress crates, the lock file, the toolchain file or the workflow directory (`.github/workflows/ci.yml:262-265`). The `check` job sets `STRATUM_TEST_POD_SERVER` to the installed pod server, because the end-to-end suite fails without it (`.github/workflows/ci.yml:41`).
+**What it shows.** Eight jobs have no ordering and run side by side. The ninth, `arm-scope`, decides whether the arm64 job runs: always on a push to main or a manual run, and on a pull request only when the diff touches deploy files, the runner, deploy or egress crates, the lock file, the toolchain file or the workflow directory (`.github/workflows/ci.yml:263-266`). The `check` job sets `STRATUM_TEST_POD_SERVER` to the installed pod server, because the end-to-end suite fails without it (`.github/workflows/ci.yml:41`).
 
-**Why it is this way.** The arm64 job does not repeat the architecture-neutral jobs, and `web-dist` stays x86-64 only because its optimiser is pinned as an x86-64 tarball (`.github/workflows/ci.yml:227-231`). Every merge to main is tested on arm64 before a release is tagged (`.github/workflows/ci.yml:237-240`).
+**Why it is this way.** The arm64 job does not repeat the architecture-neutral jobs, and `web-dist` stays x86-64 only because its optimiser is pinned as an x86-64 tarball (`.github/workflows/ci.yml:228-232`). Every merge to main is tested on arm64 before a release is tagged (`.github/workflows/ci.yml:238-241`).
 
 **Invariant:** the workflow runs with read-only repository permissions (`.github/workflows/ci.yml:8-9`), and a docs warning fails the `check` job because `RUSTDOCFLAGS` is set to deny warnings (`.github/workflows/ci.yml:17`).
 
-**Debt:** the `aarch64` job repeats the `check` job's steps by hand rather than reusing them (`.github/workflows/ci.yml:297-302`, `.github/workflows/ci.yml:41-46`), so a step added to one must be copied to the other.
+**Debt:** the `aarch64` job repeats the `check` job's steps by hand rather than reusing them (`.github/workflows/ci.yml:298-303`, `.github/workflows/ci.yml:41-46`), so a step added to one must be copied to the other.
 
 ## ES-05.2 Test layers by crate
 
 ```mermaid
 flowchart TB
     subgraph UNIT["In-crate tests, run by cargo test workspace"]
-        U1["unit tests beside the code<br/>crates/stratum-fake-docker/src/engine.rs:1188"]
+        U1["unit tests beside the code<br/>crates/stratum-fake-docker/src/engine.rs:1246"]
         U2["integration target real_pod against the real pod server<br/>crates/stratum-gate/Cargo.toml:18"]
     end
     subgraph E2E["End-to-end suite, one named target"]
@@ -76,11 +77,11 @@ flowchart TB
     end
     subgraph SHELL["Shell tests under deploy/host/tests"]
         S1["host script cases, stubbed, no root<br/>deploy/host/tests/stratum-host-test.sh:1"]
-        S2["instance, node-daemon, memory and lock-refresh tests<br/>.github/workflows/ci.yml:119"]
+        S2["instance, node-daemon, memory, lock-refresh and bundle tests<br/>.github/workflows/ci.yml:119-125"]
     end
     subgraph BLD["Build reproducibility"]
         B1["committed wasm bundle equals the source's<br/>.github/workflows/ci.yml:101"]
-        B2["sidecar build did not set the nightly cfg<br/>.github/workflows/ci.yml:216"]
+        B2["sidecar build did not set the nightly cfg<br/>.github/workflows/ci.yml:217"]
     end
     CHK["cargo test workspace, locked<br/>.github/workflows/ci.yml:45"]
     CHK --> U1
@@ -90,7 +91,7 @@ flowchart TB
     DEP --> S2
 ```
 
-**What it shows.** Unit tests sit beside the code they test, integration targets sit under each crate's `tests/`, and the end-to-end crate is one named target so the whole suite is one command. The shell tests run in their own job. Two checks are not tests but reproducibility proofs: the committed browser bundle must equal a fresh build, and the sidecar build output must not carry the nightly flag that its advisory exception relies on (`.github/workflows/ci.yml:207-216`).
+**What it shows.** Unit tests sit beside the code they test, integration targets sit under each crate's `tests/`, and the end-to-end crate is one named target so the whole suite is one command. The shell tests run in their own job. Two checks are not tests but reproducibility proofs: the committed browser bundle must equal a fresh build, and the sidecar build output must not carry the nightly flag that its advisory exception relies on (`.github/workflows/ci.yml:208-217`).
 
 **Why it is this way.** The bundle is committed so a server build needs no wasm toolchain, and it runs in members' browsers with a signing extension behind it, so CI rebuilds it and fails on any difference (`.github/workflows/ci.yml:69-74`).
 
@@ -133,7 +134,7 @@ sequenceDiagram
     autonumber
     participant RN as runner via bollard
     participant DS as dispatch<br/>crates/stratum-fake-docker/src/docker.rs:121
-    participant EN as start<br/>crates/stratum-fake-docker/src/engine.rs:754
+    participant EN as start<br/>crates/stratum-fake-docker/src/engine.rs:813
     participant CT as handle<br/>crates/stratum-fake-docker/src/control.rs:26
     participant TS as test
     RN->>DS: create container with mounts and limits
@@ -141,7 +142,8 @@ sequenceDiagram
     DS-->>RN: 201 with an id
     RN->>DS: start container
     DS->>EN: run the job image binary as a host process (docker.rs:484)
-    EN-->>RN: 204, process in its own group (engine.rs:806)
+    Note over EN: a gated job runs the engine's own binary<br/>in hold mode instead (engine.rs:400)
+    EN-->>RN: 204, process in its own group (engine.rs:864)
     RN->>DS: a call outside the pinned subset
     DS-->>RN: 501 not implemented (docker.rs:199)
     TS->>CT: read the request record, set behaviour, hold, release
@@ -152,9 +154,13 @@ sequenceDiagram
 
 **What it shows.** The fake answers the subset of the Docker API the runner uses over a Unix socket, records every request, and runs a started container as a host process in its own process group so it outlives a killed runner. A control route under a reserved prefix lets a test read the record, set delays, hold requests at a point, restart the "daemon" and inject environment (`crates/stratum-fake-docker/src/lib.rs:99-106`). Any call outside the subset is a loud 501 (`crates/stratum-fake-docker/src/lib.rs:16-18`).
 
+It also stands in for the runner's start gate (issue 129, off by default in the runner, `docs/expectations/step-3b.md:618`). A create whose `Entrypoint` is the single entry `/.stratum/gate` is a held job (`crates/stratum-fake-docker/src/engine.rs:424-428`). Its start spawns the fake's own binary with the hold flag, the bound release directory and the create's `Cmd` (`crates/stratum-fake-docker/src/engine.rs:400-420`), and `hold_entry` then runs the real `stratum_start_gate::run` on them (`crates/stratum-fake-docker/src/lib.rs:135-146`). The runner can therefore read the cgroup limit files, which the fake writes at spawn, while the payload has not run. The fake's crate now depends on `stratum-start-gate` (`crates/stratum-fake-docker/Cargo.toml:25`), and the end-to-end crate on `stratum-runner`, to ask the runner's own check which file it accepts as the shim (`crates/stratum-e2e/Cargo.toml:32`).
+
 **Why it is this way.** It exists so the runner's request building, with bind `Mounts` and never `Binds`, no storage options, logging `none` and network `none`, is compared with the expected profile without a container daemon (`crates/stratum-fake-docker/src/lib.rs:6-11`). It is test support and never put in an image (`crates/stratum-fake-docker/src/lib.rs:3-4`).
 
 **Debt:** the subset is kept in step with the runner's calls by a hand-copied list in the crate documentation (`crates/stratum-fake-docker/src/lib.rs:22-24`), so a new runner call surfaces as a 501 in a test and not as a compile error.
+
+**Debt:** the doc comment `32 random bytes in hex: a container or daemon ID` now sits above `process_command` (`crates/stratum-fake-docker/src/engine.rs:394`) and `random_id` carries none (`crates/stratum-fake-docker/src/engine.rs:443`), because the gate change inserted the new functions between a comment and its item.
 
 **Debt:** the fake cannot show the mount namespace a real daemon gives a job, since the process sees host paths and the harness passes the bind sources as flags (`crates/stratum-fake-docker/src/lib.rs:53-57`), so isolation by mount is proved only on a host run.
 
@@ -173,7 +179,7 @@ stateDiagram-v2
     end note
     note right of Built
         Scenario name starts with the ids it covers
-        crates/stratum-e2e/src/lib.rs:12
+        crates/stratum-e2e/src/lib.rs:20
     end note
     note right of Accepted
         Accepted only on the host run
@@ -185,11 +191,11 @@ stateDiagram-v2
     end note
 ```
 
-**What it shows.** A decision starts as a written contract, is built when its tests pass, and is accepted only after a run on the host recorded as evidence. A later contract can change a rule, in which case the tests move and the contract says which. Scenario names carry the expectation ids they cover, such as `e3a_7_` (`crates/stratum-e2e/src/lib.rs:12-16`).
+**What it shows.** A decision starts as a written contract, is built when its tests pass, and is accepted only after a run on the host recorded as evidence. A later contract can change a rule, in which case the tests move and the contract says which. Scenario names carry the expectation ids they cover, such as `e3a_7_` (`crates/stratum-e2e/src/lib.rs:20-22`).
 
 **Why it is this way.** D15 and D17 both use the wording "built ... accepted only on the host run" for their lifecycle (`docs/design/ADR.md:71`, `docs/design/ADR.md:115`).
 
-**Debt:** the mapping from scenarios to expectations lives in evidence files named in the crate documentation, not in a machine-checked index (`crates/stratum-e2e/src/lib.rs:16-20`).
+**Debt:** the mapping from scenarios to expectations lives in evidence files named in the crate documentation, not in a machine-checked index (`crates/stratum-e2e/src/lib.rs:15-22`).
 
 ## ES-05.6 Host-only checks that CI cannot run
 
@@ -198,11 +204,11 @@ flowchart TB
     subgraph CI["What CI covers about the host"]
         C1["host script cases source the script and stub root, daemon, mounts<br/>deploy/host/tests/stratum-host-test.sh:5"]
         C2["every shell script found by its shebang, shellchecked<br/>.github/workflows/ci.yml:117"]
-        C3["arm64 image builds for twelve targets<br/>.github/workflows/ci.yml:322"]
+        C3["arm64 image builds for twelve targets<br/>.github/workflows/ci.yml:324"]
     end
     subgraph NOT["What CI states it does not prove"]
-        N1["a node running on an arm64 host<br/>.github/workflows/ci.yml:226"]
-        N2["the workspace and harness images on arm64<br/>.github/workflows/ci.yml:233"]
+        N1["a node running on an arm64 host<br/>.github/workflows/ci.yml:227"]
+        N2["the workspace and harness images on arm64<br/>.github/workflows/ci.yml:234"]
         N3["the fake engine cannot show a real mount namespace<br/>crates/stratum-fake-docker/src/lib.rs:53"]
     end
     ACC["accepted only on the host run, recorded as evidence<br/>docs/design/ADR.md:71"]
@@ -218,4 +224,4 @@ flowchart TB
 
 **Why it is this way.** The host script hard-sets its `PATH`, so shims cannot reach it, and each case sources the script in a subshell and redefines the few functions that touch the host (`deploy/host/tests/stratum-host-test.sh:10-14`).
 
-**Open:** which acceptance runs have been made on an arm64 host, since CI proves the images build and the tests pass there and the workflow states that a running node is not proved (`.github/workflows/ci.yml:224-227`).
+**Open:** which acceptance runs have been made on an arm64 host, since CI proves the images build and the tests pass there and the workflow states that a running node is not proved (`.github/workflows/ci.yml:225-228`).
