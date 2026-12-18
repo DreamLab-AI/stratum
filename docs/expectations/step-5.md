@@ -115,7 +115,7 @@ The node makes backups and, until this slice, never listed or deleted them: each
 ## Changes to earlier contracts
 
 - **Step 4e, MG18.** On a held node a federated memory request is dropped before the signer opens it, so it is no longer counted as a refusal with reason `egress` there. See [Step 4e](step-4e.md#changes-to-earlier-contracts).
-- **Step 4a.** A relay subscription needs `federation.egress_enabled`. A node with it off and a CA file used to subscribe to each trusted inbound peer's relay; it no longer does. Upgrade note in [deploy/README.md](../../deploy/README.md#notes-for-010-alpha25-unreleased).
+- **Step 4a.** A relay subscription needs `federation.egress_enabled`. A node with it off and a CA file used to subscribe to each trusted inbound peer's relay; it no longer does. Upgrade note in [deploy/README.md](../../deploy/README.md#upgrading-from-010-alpha24).
 - **Step 1 (restore).** `/readyz` `restored` is true from a restore until the release, not until the next apply. Restores recorded before this contract keep the old rule.
 
 ## 5b: vault sync

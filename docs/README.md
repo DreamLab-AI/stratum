@@ -32,6 +32,7 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 - [Product requirements](design/PRD.md), [deployment scope](design/scope.md) and [roadmap](design/roadmap.md).
 - [Extensions](design/extensions.md): the contract for independently installed packages.
 - [Agentbox retirement](design/agentbox-retirement.md): the plan for replacing the running fleet.
+- [Host services for a member](design/host-reconciler.md): a draft decision for one host command per member.
 - [Agent runtime](design/agent-runtime.md): tenants, agents, harnesses and model providers.
 - [Knowledge and history](design/knowledge-and-history.md): DID ownership, pod history and the governed graph.
 - [Design archive](design/archive/): superseded notes, kept for history.

@@ -11,6 +11,7 @@ Stratum is a general node for member-owned pods and independently installed appl
 | What must every node enforce? | D01–D04 deployment and authority, D06–D08 recovery and federation, D10–D12 identity and trust, D14 cryptography |
 | How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D20 extension boundaries and D21 builds](extensions.md) |
 | How does the existing estate move? | D13 capability choices, [D22 transfer and D23 fleet retirement](agentbox-retirement.md) |
+| What does the operator do on the host for each member? | [D25 host services for a member](host-reconciler.md) (draft) |
 
 **Amendment of 16 December 2026.** D20 and D21 apply to general Stratum. D22 and D23 apply only to the Agentbox deployment. D07 now uses two Stratum nodes for acceptance. Earlier inventories, host reports and handoffs describe their recorded revisions.
 
@@ -86,7 +87,7 @@ Stratum is a general node for member-owned pods and independently installed appl
 
 *Alternatives considered.* Porting the entrypoint keeps order-dependent repairs that exist only because boot scripts and agents edit the same files. A general plugin API gives every plugin write access to harness configuration and returns the same problem. One attach-time layer alone cannot write the floor tier or own a service.
 
-*Consequences.* The projector is security-relevant and carries golden-file tests per harness. The hub is a host daemon that starts processes for an untrusted caller, so its limits and its cleared child environment are part of the contract. `stratum-sessions` (D09) is still unbuilt and D15 does not depend on it.
+*Consequences.* The projector is security-relevant and carries golden-file tests per harness. The hub is a host daemon that starts processes for an untrusted caller, so its limits and its cleared child environment are part of the contract. `stratum-sessions` (D09) is a separate crate and D15 does not depend on it.
 
 *Open.* Harness plugins from the content-addressed store; a trust rule for new worktrees; host-to-workspace token convergence and voice (neither carried until decided).
 
