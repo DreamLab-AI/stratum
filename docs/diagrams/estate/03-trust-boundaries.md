@@ -18,7 +18,7 @@ sources:
   - crates/stratum-egress/src/lib.rs
   - crates/stratum-hub/src/lib.rs
   - crates/stratum-gateway/src/lib.rs
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
 ---
 ## For developers
 
@@ -126,6 +126,10 @@ flowchart TB
 **Invariant:** the signer, controller and proxy run as one user, so the 0600 mode separates nothing between them and the separation is which volume each service mounts, which the compose file sets and the signer does not enforce (`crates/stratum-signer/src/server.rs:38-41`, `deploy/compose.yml:231-232`).
 
 The lease and runner sockets are set to 0660 (`deploy/tenant-compose.yml:95`, `crates/stratum-pod-proxy/src/lib.rs:8`); who may connect is decided by named ACL entries that the host script's item 6 sets on each bridge, not by a group (`deploy/host/stratum-host.sh:1655-1660`, `deploy/README.md:231`).
+
+The runner's optional job start gate widens the list of what a job can mount. It is off by default and the README says that nothing in it has been run on a host (`deploy/README.md:254`). With it on, a job's container also has the shim and a release directory bound in, which the operator installs on the host and layers in through `deploy/tenant-compose.gate.yml` so that the runner and the tenant daemon see the same paths (`deploy/README.md:260-262`).
+
+**Open:** whether a gated job sees only its own `<dir>/<lease>/` release subdirectory or the whole release directory. The README says the runner makes a subdirectory per lease and that nothing else may write there (`deploy/README.md:260`), but does not say what is bound into the job, and the runner's source is outside this topic's sources.
 
 ## ES-03.4 The workspace with no network and its host sockets
 
