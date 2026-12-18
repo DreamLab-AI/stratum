@@ -900,6 +900,11 @@ fn g129_a_held_create_is_released_only_after_the_window_opens() {
         let _ = proxy.poll(0);
         the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
     });
+    // `started` is recorded before the release is sent, so the release may
+    // still be on its way when the lease first reads as started.
+    wait_for("the release was sent", ACT, || {
+        !at_release.lock().expect("lock").is_empty()
+    });
     assert_eq!(
         *at_release.lock().expect("lock"),
         vec![1],
