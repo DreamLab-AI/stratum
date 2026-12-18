@@ -968,7 +968,11 @@ fn g129_a_release_with_an_unknown_outcome_is_sent_again() {
             .any(|call| matches!(call, RunnerCall::Stop(_))),
         "nothing was stopped"
     );
-    assert_eq!(windows(&signer_admin, seeded.pk), 1, "the window stays open");
+    assert_eq!(
+        windows(&signer_admin, seeded.pk),
+        1,
+        "the window stays open"
+    );
     assert_eq!(audit_count(&work.node, action::LEASE_EXPIRED), 0);
 }
 
@@ -989,10 +993,14 @@ fn g129_a_release_that_stays_unknown_keeps_the_lease_started_and_the_window_open
         let _ = proxy.poll(0);
         the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
     });
-    wait_for("the release was tried the bounded number of times", ACT, || {
-        let _ = proxy.poll(0);
-        releases(&work) >= 3
-    });
+    wait_for(
+        "the release was tried the bounded number of times",
+        ACT,
+        || {
+            let _ = proxy.poll(0);
+            releases(&work) >= 3
+        },
+    );
     assert_eq!(releases(&work), 3, "bounded");
     assert_eq!(windows(&signer_admin, seeded.pk), 1, "the window is open");
     assert!(

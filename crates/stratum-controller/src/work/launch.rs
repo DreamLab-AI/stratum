@@ -206,16 +206,7 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         return Ended::Refused;
     }
     if created.released && created.state != stratum_work_wire::runner::ContainerState::Running {
-        // The gate had released it and the payload has already ended: the
-        // attempt ran. Record it as started and let the exit poll and the
-        // result path decide; do not count a limits failure or a lost claim.
-        let started = record_started(app, lease, created.name).await;
-        drop(guard);
-        return match started {
-            Some(true) => Ended::Started,
-            Some(false) => Ended::Stale,
-            None => Ended::GaveUp,
-        };
+        return released_exit(guard, app, lease, created.name).await;
     }
     if created.state != stratum_work_wire::runner::ContainerState::Running {
         // A job that finishes within milliseconds is already exited here:
@@ -257,7 +248,33 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
     if created.held {
         return held_start(app, runner, guard, (owner, app_pk), lease, created.name).await;
     }
-    let started = record_started(app, lease, created.name).await;
+    plain_start(app, guard, (owner, app_pk), lease, created.name).await
+}
+
+/// The end of a launch whose container the gate had released and whose
+/// payload has already ended: the attempt ran. It is recorded as started
+/// and the exit poll and the result path decide; no limits failure and no
+/// lost claim is counted.
+async fn released_exit(guard: OwnerGuard, app: &App, lease: LeaseId, name: String) -> Ended {
+    let started = record_started(app, lease, name).await;
+    drop(guard);
+    match started {
+        Some(true) => Ended::Started,
+        Some(false) => Ended::Stale,
+        None => Ended::GaveUp,
+    }
+}
+
+/// The end of a launch whose container is running and was not held: record
+/// `started` and announce it to the proxy view.
+async fn plain_start(
+    app: &App,
+    guard: OwnerGuard,
+    (owner, app_pk): (DidNostr, DidNostr),
+    lease: LeaseId,
+    name: String,
+) -> Ended {
+    let started = record_started(app, lease, name).await;
     drop(guard);
     match started {
         Some(true) => {

@@ -786,7 +786,7 @@ mod start_gate {
         PROFILE_VERSION_EGRESS, PROFILE_VERSION_GATED, RELEASE_DIR_TARGET,
     };
 
-    use super::{daemon, did, image, kills, lease, node, stops, request, BRIDGE};
+    use super::{daemon, did, image, kills, lease, node, request, stops, BRIDGE};
     use crate::fake::{FakeBackend, FakeCall, FakeCgroup, LimitsMode};
     use crate::profile::build_spec;
     use crate::service::{Runner, RunnerConfig};
@@ -930,7 +930,11 @@ mod start_gate {
             .expect("created");
         h.runner.stop(&lease(1)).await.expect("stopped");
         assert_eq!(kills(&h.backend), 1, "a held container is killed at once");
-        assert_eq!(stops(&h.backend), 0, "no grace period for a payload that never ran");
+        assert_eq!(
+            stops(&h.backend),
+            0,
+            "no grace period for a payload that never ran"
+        );
         assert!(!h.payload_ran(), "no payload");
 
         h.runner

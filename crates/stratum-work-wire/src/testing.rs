@@ -1207,6 +1207,7 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
             released: false,
         }));
     }
+    let released_exit = s.create == CreateBehaviour::ReleasedExited;
     let (verified, hang) = match s.create.clone() {
         CreateBehaviour::Run | CreateBehaviour::Held | CreateBehaviour::ReleasedExited => {
             (true, Duration::ZERO)
@@ -1224,17 +1225,9 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         owner: request.owner,
         generation: request.generation,
         installation: request.installation,
-        state: if verified && s.create != CreateBehaviour::ReleasedExited {
-            ContainerState::Running
-        } else {
-            ContainerState::Exited
-        },
+        state: scripted_end(&s.create).0,
         started_at: Some(now_unix()),
-        exit_code: if s.create == CreateBehaviour::ReleasedExited {
-            Some(0)
-        } else {
-            (!verified).then_some(137)
-        },
+        exit_code: scripted_end(&s.create).1,
         slot: request.workspace.as_ref().map(|mount| mount.slot.clone()),
     };
     let answer = Created {
@@ -1243,7 +1236,7 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         state: entry.state,
         limits_verified: verified,
         held: s.create == CreateBehaviour::Held,
-        released: s.create == CreateBehaviour::ReleasedExited,
+        released: released_exit,
     };
     s.containers.insert(
         request.lease,
@@ -1255,6 +1248,17 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
     );
     let (status, body) = ok(&answer);
     (status, body, hang)
+}
+
+/// The state and exit code a scripted create leaves its container in: running
+/// when verified, exited 137 when the limits failed, exited 0 when the gate
+/// had already released it and the payload ended.
+fn scripted_end(behaviour: &CreateBehaviour) -> (ContainerState, Option<i64>) {
+    match behaviour {
+        CreateBehaviour::ReleasedExited => (ContainerState::Exited, Some(0)),
+        CreateBehaviour::LimitsNotVerified => (ContainerState::Exited, Some(137)),
+        _ => (ContainerState::Running, None),
+    }
 }
 
 fn record_create(request: &CreateRequest, state: &Mutex<RunnerState>) {

@@ -71,8 +71,8 @@ pub struct ServeArgs {
     )]
     pub egress_bridge_dir: PathBuf,
     /// The start gate shim (issue 129), as the tenant daemon resolves it:
-    /// the `stratum-start-gate` binary, a regular file owned by root,
-    /// mode 0755 or 0555. With `--start-gate-dir` a job is created behind it, held
+    /// the `stratum-start-gate` binary, a statically linked regular file
+    /// owned by UID 0 as the runner sees it, mode 0755 or 0555. With `--start-gate-dir` a job is created behind it, held
     /// until the controller releases it. Both flags or neither; absent, a
     /// job starts as it always has. Off by default until the real-engine
     /// test has passed.
@@ -211,7 +211,7 @@ pub struct WorkspaceHostPaths {
     #[arg(long, default_value = "")]
     pub workspace_skills_dir: String,
     /// Operator-managed per-owner stores and private pod sockets under
-    /// ROOT/<owner-hex>/{skills,sockets}. Replaces --workspace-skills-dir.
+    /// `ROOT/<owner-hex>/{skills,sockets}`. Replaces `--workspace-skills-dir`.
     #[arg(long, default_value = "")]
     pub workspace_bindings_root: String,
     /// Optional host path to the floor instruction file: one regular file,

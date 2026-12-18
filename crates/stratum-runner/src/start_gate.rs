@@ -613,7 +613,10 @@ mod tests {
     fn g129_a_shim_with_a_program_interpreter_or_no_elf_header_is_refused() {
         assert!(is_static_elf(&file_of(&elf64(1))), "a load segment only");
         assert!(!is_static_elf(&file_of(&elf64(3))), "PT_INTERP");
-        assert!(!is_static_elf(&file_of(b"#!/bin/sh\nexec true\n")), "script");
+        assert!(
+            !is_static_elf(&file_of(b"#!/bin/sh\nexec true\n")),
+            "script"
+        );
         assert!(!is_static_elf(&file_of(&elf64(1)[..70])), "truncated table");
         let mut none = elf64(1);
         none[56..58].copy_from_slice(&0_u16.to_le_bytes());
