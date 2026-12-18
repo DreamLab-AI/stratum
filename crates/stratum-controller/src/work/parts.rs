@@ -604,6 +604,7 @@ mod tests {
             started_at: None,
             exit_code: None,
             slot: None,
+            held: false,
         }
     }
 

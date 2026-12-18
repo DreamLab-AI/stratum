@@ -105,6 +105,8 @@ struct FakeState {
     program: Option<Program>,
     info: Option<DaemonInfo>,
     images: BTreeMap<String, Vec<String>>,
+    /// The `Entrypoint` and `Cmd` each image declares; absent means neither.
+    commands: BTreeMap<String, (Vec<String>, Vec<String>)>,
     containers: Vec<FakeContainer>,
     next_id: u64,
     calls: Vec<FakeCall>,
@@ -156,6 +158,7 @@ impl FakeBackend {
                 program: None,
                 info: Some(Self::good_daemon()),
                 images: BTreeMap::new(),
+                commands: BTreeMap::new(),
                 containers: Vec::new(),
                 next_id: 1,
                 calls: Vec::new(),
@@ -258,6 +261,18 @@ impl FakeBackend {
         self.lock().images.insert(
             image.as_str().to_owned(),
             volumes.iter().map(|v| (*v).to_owned()).collect(),
+        );
+    }
+
+    /// Gives an image the `Entrypoint` and `Cmd` its configuration declares.
+    /// An image without them declares neither, as `scratch` images often do.
+    pub fn set_image_command(&self, image: &ImageId, entrypoint: &[&str], cmd: &[&str]) {
+        self.lock().commands.insert(
+            image.as_str().to_owned(),
+            (
+                entrypoint.iter().map(|word| (*word).to_owned()).collect(),
+                cmd.iter().map(|word| (*word).to_owned()).collect(),
+            ),
         );
     }
 
@@ -441,6 +456,16 @@ impl RuntimeBackend for FakeBackend {
         Ok(guard.images.get(id.as_str()).map(|volumes| ImageFacts {
             image_id: id.clone(),
             volumes: volumes.clone(),
+            entrypoint: guard
+                .commands
+                .get(id.as_str())
+                .map(|(entrypoint, _)| entrypoint.clone())
+                .unwrap_or_default(),
+            cmd: guard
+                .commands
+                .get(id.as_str())
+                .map(|(_, cmd)| cmd.clone())
+                .unwrap_or_default(),
         }))
     }
 
@@ -503,7 +528,23 @@ impl RuntimeBackend for FakeBackend {
                 container.state = ContainerState::Running;
                 container.started_at = Some(now());
                 container.cgroup = FakeBackend::cgroup_for(&container.spec, mode);
-                program.map(|program| (program, container.spec.clone()))
+                // A held job's process is the gate, which runs nothing until
+                // the marker is in the release directory.
+                let held = container
+                    .spec
+                    .mounts
+                    .iter()
+                    .find(|mount| mount.target == stratum_work_wire::runner::RELEASE_DIR_TARGET)
+                    .is_some_and(|mount| {
+                        !std::path::Path::new(&mount.source)
+                            .join(stratum_work_wire::runner::RELEASE_MARKER)
+                            .exists()
+                    });
+                if held {
+                    None
+                } else {
+                    program.map(|program| (program, container.spec.clone()))
+                }
             } else {
                 None
             }

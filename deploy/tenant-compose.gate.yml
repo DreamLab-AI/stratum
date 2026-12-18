@@ -1,0 +1,43 @@
+# The job start gate (issue 129), the tenant daemon's side. Used with the
+# tenant project's file, and only after the shim and the release directory
+# are installed (deploy/README.md, "The job start gate"):
+#
+#     docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.gate.yml up -d
+#
+# STRATUM_START_GATE is the host path of the static stratum-start-gate
+# binary and STRATUM_START_GATE_DIR the host path of the directory of
+# per-lease release directories, each as the tenant daemon resolves it. The
+# runner reads them in its own container and the daemon binds them from the
+# host, so both are mounted into the runner at the SAME path as on the host:
+# the shim read-only, the release directory read-write (the runner makes
+# <dir>/<lease>/ and writes `go` there).
+#
+# Owner rule, in the runner's user namespace: on the rootless tenant daemon
+# the runner is container UID 0, which is the tenant daemon's user on the
+# host, and a file owned by host root shows there as the overflow UID 65534.
+# So the shim must be owned by the tenant daemon's user (UID 0 as the runner
+# sees it), not by host root, and the runner refuses to start otherwise. This
+# is no loss: that user already controls the daemon. On a rootful daemon,
+# UID 0 is host root. The release directory must be owned by the runner's
+# user (or UID 0) and writable by neither group nor others.
+#
+# Without this file the runner has neither path and, with the flags on,
+# refuses to start; with the flags off nothing changes.
+
+services:
+  runner:
+    environment:
+      STRATUM_START_GATE: ${STRATUM_START_GATE:?set STRATUM_START_GATE to the host path of stratum-start-gate}
+      STRATUM_START_GATE_DIR: ${STRATUM_START_GATE_DIR:?set STRATUM_START_GATE_DIR to the host path of the release directory}
+    volumes:
+      - type: bind
+        source: ${STRATUM_START_GATE:?set STRATUM_START_GATE to the host path of stratum-start-gate}
+        target: ${STRATUM_START_GATE:?set STRATUM_START_GATE to the host path of stratum-start-gate}
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${STRATUM_START_GATE_DIR:?set STRATUM_START_GATE_DIR to the host path of the release directory}
+        target: ${STRATUM_START_GATE_DIR:?set STRATUM_START_GATE_DIR to the host path of the release directory}
+        bind:
+          create_host_path: false

@@ -3179,6 +3179,7 @@ dependencies = [
  "sha2",
  "stratum-gate",
  "stratum-node-core",
+ "stratum-runner",
  "stratum-signer",
  "stratum-store",
  "stratum-work-wire",
@@ -3221,6 +3222,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "stratum-start-gate",
  "tempfile",
  "time",
  "tokio",
@@ -3582,6 +3584,10 @@ dependencies = [
  "toml_edit",
  "walkdir",
 ]
+
+[[package]]
+name = "stratum-start-gate"
+version = "0.1.0-alpha.28"
 
 [[package]]
 name = "stratum-store"

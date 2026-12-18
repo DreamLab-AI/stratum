@@ -70,6 +70,21 @@ pub struct ServeArgs {
         default_value = crate::egress_dir::DEFAULT_LOCAL_DIR
     )]
     pub egress_bridge_dir: PathBuf,
+    /// The start gate shim (issue 129), as the tenant daemon resolves it:
+    /// the `stratum-start-gate` binary, a statically linked regular file
+    /// owned by UID 0 as the runner sees it, mode 0755 or 0555. With `--start-gate-dir` a job is created behind it, held
+    /// until the controller releases it. Both flags or neither; absent, a
+    /// job starts as it always has. Off by default until the real-engine
+    /// test has passed.
+    #[arg(long, env = "STRATUM_START_GATE", default_value = "")]
+    pub start_gate: String,
+    /// The directory of the per-lease release directories, as both the
+    /// runner and the tenant daemon see it. The runner makes
+    /// `<dir>/<lease>/` there and writes `go` into it to release a job. It
+    /// must belong to the runner's user or root and be writable by neither
+    /// group nor others. Used only with `--start-gate`.
+    #[arg(long, env = "STRATUM_START_GATE_DIR", default_value = "")]
+    pub start_gate_dir: String,
     /// The read-only mount of the tenant user manager's container slice.
     #[arg(long, default_value = "/run/cgroup-tenant")]
     pub cgroup_root: PathBuf,
@@ -196,7 +211,7 @@ pub struct WorkspaceHostPaths {
     #[arg(long, default_value = "")]
     pub workspace_skills_dir: String,
     /// Operator-managed per-owner stores and private pod sockets under
-    /// ROOT/<owner-hex>/{skills,sockets}. Replaces --workspace-skills-dir.
+    /// `ROOT/<owner-hex>/{skills,sockets}`. Replaces `--workspace-skills-dir`.
     #[arg(long, default_value = "")]
     pub workspace_bindings_root: String,
     /// Optional host path to the floor instruction file: one regular file,
@@ -988,6 +1003,34 @@ fn check_egress_bridge(lease_bridge: &str, egress_bridge: &str) -> anyhow::Resul
     Ok(())
 }
 
+/// What the two start gate flags ask for: `None` when both are empty, an
+/// error when only one is given or a path is not absolute.
+fn check_start_gate_flags(shim: &str, dir: &str) -> anyhow::Result<Option<()>> {
+    match (shim.is_empty(), dir.is_empty()) {
+        (true, true) => Ok(None),
+        (false, false) => {
+            if !shim.starts_with('/') || !dir.starts_with('/') {
+                bail!("--start-gate and --start-gate-dir must be absolute paths");
+            }
+            Ok(Some(()))
+        }
+        _ => bail!("--start-gate and --start-gate-dir are given together or not at all"),
+    }
+}
+
+/// The start gate the runner was started with, checked as the runner sees
+/// it: `None` without `--start-gate`.
+fn start_gate_of(args: &ServeArgs) -> anyhow::Result<Option<crate::start_gate::StartGate>> {
+    if check_start_gate_flags(&args.start_gate, &args.start_gate_dir)?.is_none() {
+        return Ok(None);
+    }
+    let gate =
+        crate::start_gate::StartGate::new(args.start_gate.clone(), args.start_gate_dir.clone());
+    gate.check()
+        .map_err(|fault| anyhow::anyhow!("the start gate is refused: {}", fault.message()))?;
+    Ok(Some(gate))
+}
+
 /// The egress bridge the runner was started with, checked as the runner
 /// sees it: `None` without `--egress-bridge`.
 fn egress_bridge_of(args: &ServeArgs) -> anyhow::Result<Option<crate::egress_dir::EgressBridge>> {
@@ -1033,6 +1076,7 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
         );
     }
     let egress_bridge = egress_bridge_of(&args)?;
+    let start_gate = start_gate_of(&args)?;
     let backend = DockerBackend::connect(&args.docker_socket)
         .context("the tenant daemon socket is missing")?;
     let config = RunnerConfig {
@@ -1059,6 +1103,7 @@ async fn run(args: ServeArgs, probe: ProbeKind) -> anyhow::Result<()> {
     .context("the runner refuses to start")?
     .with_workspace_image(workspace_image)
     .with_egress_bridge(egress_bridge)
+    .with_start_gate(start_gate)
     .with_workspace_egress_socket(if args.host_paths.workspace_egress_socket.is_empty() {
         None
     } else {
@@ -1161,13 +1206,33 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{check_egress_bridge, check_probe, ProbeKind, ServeArgs};
+    use super::{check_egress_bridge, check_probe, check_start_gate_flags, ProbeKind, ServeArgs};
     use crate::slots::DEFAULT_WORKSPACE_ROOT;
 
     const NODE: &str = "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
     /// SJ95: the egress bridge is empty (no egress) or an absolute path
     /// apart from the lease bridge, neither holding the other.
+    #[test]
+    fn g129_the_start_gate_flags_come_together_and_are_absolute() {
+        assert_eq!(check_start_gate_flags("", "").expect("off"), None, "off");
+        assert!(
+            check_start_gate_flags("/opt/gate", "/run/gate").is_ok(),
+            "both"
+        );
+        for (shim, dir) in [
+            ("/opt/gate", ""),
+            ("", "/run/gate"),
+            ("gate", "/run/gate"),
+            ("/opt/gate", "gate"),
+        ] {
+            assert!(
+                check_start_gate_flags(shim, dir).is_err(),
+                "{shim:?} {dir:?} is refused"
+            );
+        }
+    }
+
     #[test]
     fn sj95_the_egress_bridge_is_absolute_and_apart_from_the_lease_bridge() {
         assert!(check_egress_bridge("/srv/bridge/lease", "").is_ok(), "none");

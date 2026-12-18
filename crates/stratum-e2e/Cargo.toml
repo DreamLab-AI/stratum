@@ -27,6 +27,9 @@ serde_json.workspace = true
 sha2.workspace = true
 stratum-gate.workspace = true
 stratum-node-core.workspace = true
+# The harness asks the runner's own start gate check which file it accepts as
+# the shim, instead of copying the check.
+stratum-runner = { path = "../stratum-runner" }
 stratum-signer.workspace = true
 stratum-store.workspace = true
 stratum-work-wire.workspace = true

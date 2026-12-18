@@ -67,6 +67,25 @@ pub const PROFILE_VERSION: &str = "job/1";
 /// and one more read-only mount, the lease's directory of the egress
 /// bridge at `/run/stratum-egress`. Still no network of its own.
 pub const PROFILE_VERSION_EGRESS: &str = "job/2";
+/// The profile of a job held by the start gate (issue 129): `job/1`, an
+/// entrypoint that is the gate, the image's own entrypoint and command as
+/// its command, and two more read-only mounts ([`GATE_TARGET`] and
+/// [`RELEASE_DIR_TARGET`]). `job/2` is the egress profile, so the gated
+/// profiles start at `job/3`.
+pub const PROFILE_VERSION_GATED: &str = "job/3";
+/// The profile of a held job with approved egress: [`PROFILE_VERSION_GATED`]
+/// and the egress mount of [`PROFILE_VERSION_EGRESS`].
+pub const PROFILE_VERSION_GATED_EGRESS: &str = "job/4";
+/// Where a held job's container sees the start gate shim: the container's
+/// entrypoint.
+pub const GATE_TARGET: &str = "/.stratum/gate";
+/// Where a held job's container sees the lease's release directory,
+/// read-only. The runner releases the job by writing [`RELEASE_MARKER`]
+/// there.
+pub const RELEASE_DIR_TARGET: &str = "/.stratum/release";
+/// The name of the file whose presence in the release directory releases a
+/// held job.
+pub const RELEASE_MARKER: &str = "go";
 /// The label naming the workspace slot a container mounts: on a job
 /// container with a workspace, and on every wipe and check container.
 pub const LABEL_SLOT: &str = "org.stratum.slot";
@@ -131,6 +150,12 @@ pub mod codes {
     /// 409: the wipe's wait ran out and its container still runs. Sending
     /// the wipe again attaches to it.
     pub const WIPE_RUNNING: &str = "wipe_running";
+    /// 409: the create is for a held job and the image names neither an
+    /// entrypoint nor a command, so the gate would have nothing to run.
+    pub const IMAGE_HAS_NO_COMMAND: &str = "image_has_no_command";
+    /// 409: a release was asked for a container the start gate does not
+    /// hold: the runner has no gate, or the container was made without it.
+    pub const NOT_GATED: &str = "not_gated";
     /// 500: the wipe container ended without a valid report. The marker
     /// still records the wipe as begun.
     pub const WIPE_FAILED: &str = "wipe_failed";
@@ -556,6 +581,16 @@ pub struct ImageFacts {
     pub image_id: ImageId,
     /// The image configuration's `Volumes` entries; approval refuses any.
     pub volumes: Vec<String>,
+    /// The image configuration's `Entrypoint`, empty when it has none. The
+    /// runner reads it from the daemon to build a held job's command. It is
+    /// runner-internal and never serialised, so `GET /v1/images/{image_id}`
+    /// answers exactly what it always has.
+    #[serde(skip)]
+    pub entrypoint: Vec<String>,
+    /// The image configuration's `Cmd`, empty when it has none; runner-internal
+    /// and never serialised, like `entrypoint`.
+    #[serde(skip)]
+    pub cmd: Vec<String>,
 }
 
 /// The limits of one create, from the manifest with defaults applied.
@@ -800,6 +835,26 @@ pub struct Created {
     /// `false` means the runner has already killed the container: the
     /// controller fails the attempt `limits_not_applied`.
     pub limits_verified: bool,
+    /// `true` when the start gate holds the job's original command: the
+    /// runner has verified the limits and has not released the container.
+    /// The controller releases it ([`RunnerClient::release`]) once the
+    /// signing window is open. `false`, and absent from the answer, for a
+    /// runner without the gate and for a container already released.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// `true` when the start gate had already released the container: its
+    /// payload may have run, and may have exited. The controller records the
+    /// lease as started instead of counting a limits failure. Absent when
+    /// false, and from a runner without the gate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released: bool,
+}
+
+/// The answer to `POST /v1/containers/{lease}/release`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Released {
+    /// The container's state after the release.
+    pub state: ContainerState,
 }
 
 /// The answer to `POST /v1/containers/{lease}/stop`.
@@ -849,6 +904,12 @@ pub struct ContainerEntry {
     /// The workspace slot mounted, from the [`LABEL_SLOT`] label; `null`
     /// for a job without a workspace.
     pub slot: Option<String>,
+    /// `true` when the start gate still holds the job: running, gated and
+    /// not released. The controller's reconcile sends the release again for
+    /// a started lease whose container is held. Absent when false and from
+    /// a runner without the gate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// The answer to `GET /v1/containers`.
@@ -1153,6 +1214,18 @@ impl RunnerClient {
     pub fn create(&self, request: &CreateRequest) -> Result<Created, ClientError> {
         let body = Zeroizing::new(serde_json::to_vec(request).map_err(|_| ClientError::Protocol)?);
         self.post("/v1/containers", Some(&body))
+    }
+
+    /// `POST /v1/containers/{lease}/release`: lets a held job's original
+    /// command run. The runner reads the limits again first. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with `not_found`, `not_gated` or `conflict`
+    /// (the limits no longer match, and the runner has killed the
+    /// container); [`ClientError::Io`] and [`ClientError::Protocol`].
+    pub fn release(&self, lease: &LeaseId) -> Result<Released, ClientError> {
+        self.post(&format!("/v1/containers/{lease}/release"), None)
     }
 
     /// `POST /v1/containers/{lease}/stop`: SIGTERM, 10 s, then SIGKILL.
