@@ -19,7 +19,7 @@ sources:
   - docs/expectations/step-4b-profile.md
   - docs/design/ADR.md
   - crates/stratum-runner/src/profile.rs
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
 ---
 ## For developers
 
@@ -176,6 +176,6 @@ flowchart TB
 
 **Why it is this way.** Through a bind mount the runner sees a symlink's target, so its symlink refusal does not hold, and the file must be kept root-owned and mode 0644 (`deploy/tenant-compose.floor.yml:19`). D15 puts the floor in tier 1, applied by the runner when it creates the container, so members cannot alter it (`docs/design/ADR.md:76`).
 
-**Invariant:** a job container never gets the floor file (`crates/stratum-runner/src/profile.rs:596`, `deploy/tenant-compose.floor.yml:12`).
+**Invariant:** a job container never gets the floor file (`crates/stratum-runner/src/profile.rs:640`, `deploy/tenant-compose.floor.yml:12`).
 
 **Open:** the floor is mounted for Claude Code at its managed-policy path and for every harness at a neutral path, but no harness has been checked loading it in a session or a subagent; F3's host evidence covers mount and immutability only (`docs/expectations/step-4b-profile.md:68`).
