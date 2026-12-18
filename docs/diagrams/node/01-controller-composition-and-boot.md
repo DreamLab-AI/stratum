@@ -17,7 +17,7 @@ sources:
   - crates/stratum-controller/src/clock.rs
   - crates/stratum-controller/src/fsutil.rs
   - crates/stratum-controller/src/token.rs
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
 ---
 
 ## For developers
