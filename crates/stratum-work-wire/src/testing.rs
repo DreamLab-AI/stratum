@@ -33,8 +33,9 @@ use crate::proxy::{
 use crate::runner::{
     call, codes, pty_frame, BlockedEntry, ClientError, ContainerEntry, ContainerList,
     ContainerState, CreateRequest, Created, DaemonInfo, EgressPrepared, ImageFacts, Info,
-    OwnerStopped, RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits, RunnerClient,
-    SlotInfo, SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceEntry, WorkspaceMount,
+    OwnerStopped, Released, RemainingContainer, Removed, ReserveRequest, Reserved, RunLimits,
+    RunnerClient, SlotInfo, SlotMarker, Stopped, WipeRequest, Wiped, WireError, WorkspaceEntry,
+    WorkspaceMount,
 };
 
 /// How a [`ScriptedRunner`] answers `POST /v1/slots/{slot}/reserve`.
@@ -104,6 +105,13 @@ pub enum CreateBehaviour {
         /// The `error.code`.
         code: String,
     },
+    /// The start gate holds the job: the container is `running`, the limits
+    /// are verified and the answer has `held: true`. The runner waits for
+    /// `POST /v1/containers/{lease}/release`.
+    Held,
+    /// The container was released and has already exited: the answer has
+    /// `released: true`, `limits_verified: true` and state `exited`.
+    ReleasedExited,
     /// Create the container, then hold the answer for this long, so the
     /// caller's timeout makes the outcome unknown.
     Hang(Duration),
@@ -123,6 +131,8 @@ pub enum RunnerCall {
     BadCreate,
     /// `POST /v1/containers/{lease}/stop`.
     Stop(LeaseId),
+    /// `POST /v1/containers/{lease}/release`.
+    Release(LeaseId),
     /// `POST /v1/owners/{pk}/stop`.
     StopOwner(DidNostr),
     /// `GET /v1/containers`, with the owner if one was asked.
@@ -205,6 +215,29 @@ enum PtyInput {
     Stalled,
 }
 
+/// Whether a release takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseBehaviour {
+    /// It answers the container's state.
+    Allow,
+    /// It fails with 503: the outcome is unknown to the caller.
+    Fail,
+    /// It fails with 503 this many times, then answers as `Allow`.
+    FailFirst(u32),
+    /// It is refused with 409 `conflict`: a definite refusal.
+    Refuse,
+}
+
+/// A hook a test sets to look at the world when a release arrives.
+#[derive(Clone)]
+struct ReleaseHook(Arc<dyn Fn(LeaseId) + Send + Sync>);
+
+impl std::fmt::Debug for ReleaseHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReleaseHook")
+    }
+}
+
 #[derive(Debug)]
 struct RunnerState {
     info: Info,
@@ -218,6 +251,9 @@ struct RunnerState {
     delay: Duration,
     unreachable: bool,
     stops_fail: bool,
+    release: ReleaseBehaviour,
+    /// Called with the lease when a release arrives, before it is answered.
+    on_release: Option<ReleaseHook>,
     owner_stops_fail: bool,
     owner_stops_keeping_workspaces: u32,
     workspaces: Vec<WorkspaceEntry>,
@@ -308,6 +344,8 @@ impl ScriptedRunner {
             delay: Duration::ZERO,
             unreachable: false,
             stops_fail: false,
+            release: ReleaseBehaviour::Allow,
+            on_release: None,
             owner_stops_fail: false,
             owner_stops_keeping_workspaces: 0,
             workspaces: Vec::new(),
@@ -354,6 +392,8 @@ impl ScriptedRunner {
             ImageFacts {
                 image_id: image,
                 volumes,
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
         );
     }
@@ -535,6 +575,38 @@ impl ScriptedRunner {
     /// The call is still recorded.
     pub fn fail_stops(&self) {
         lock(&self.state).stops_fail = true;
+    }
+
+    /// Makes every release fail with 503 `daemon_unavailable`, leaving the
+    /// container held. The call is still recorded.
+    pub fn fail_releases(&self) {
+        lock(&self.state).release = ReleaseBehaviour::Fail;
+    }
+
+    /// Makes releases take effect again after [`Self::fail_releases`] or
+    /// [`Self::refuse_releases`].
+    pub fn allow_releases(&self) {
+        lock(&self.state).release = ReleaseBehaviour::Allow;
+    }
+
+    /// Makes every release fail with 503 for the first `count` calls, then
+    /// answer normally. The calls are recorded.
+    pub fn fail_first_releases(&self, count: u32) {
+        lock(&self.state).release = ReleaseBehaviour::FailFirst(count);
+    }
+
+    /// Makes every release answer 409 `conflict`: a definite refusal, after
+    /// which the container is still held. The call is recorded.
+    pub fn refuse_releases(&self) {
+        lock(&self.state).release = ReleaseBehaviour::Refuse;
+    }
+
+    /// Calls `hook` with the lease whenever a release arrives, before the
+    /// release is answered, on the double's own thread. A test uses it to
+    /// read what else had happened by then, such as whether a signing
+    /// window was open.
+    pub fn on_release(&self, hook: impl Fn(LeaseId) + Send + Sync + 'static) {
+        lock(&self.state).on_release = Some(ReleaseHook(Arc::new(hook)));
     }
 
     /// Makes stops work again after [`ScriptedRunner::fail_stops`].
@@ -843,6 +915,7 @@ fn route(request: &Request, state: &Mutex<RunnerState>) -> Option<(u16, Vec<u8>,
         }
         ("POST", ["v1", "containers"]) => create(&request.body, state),
         ("POST", ["v1", "containers", lease, "stop"]) => plain(stop(lease, state)),
+        ("POST", ["v1", "containers", lease, "release"]) => plain(release(lease, state)),
         ("POST", ["v1", "owners", pk, "stop"]) => plain(stop_owner(pk, state)),
         ("POST", ["v1", "workspaces", "ensure"]) => plain(ensure_workspace(request, state)),
         ("GET", ["v1", "containers"]) => plain(list(query, state)),
@@ -1136,10 +1209,15 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
             id: existing.id.clone(),
             state: existing.entry.state,
             limits_verified: true,
+            held: false,
+            released: false,
         }));
     }
+    let released_exit = s.create == CreateBehaviour::ReleasedExited;
     let (verified, hang) = match s.create.clone() {
-        CreateBehaviour::Run => (true, Duration::ZERO),
+        CreateBehaviour::Run | CreateBehaviour::Held | CreateBehaviour::ReleasedExited => {
+            (true, Duration::ZERO)
+        }
         CreateBehaviour::LimitsNotVerified => (false, Duration::ZERO),
         CreateBehaviour::Hang(hang) => (true, hang),
         CreateBehaviour::Refuse { status, code } => {
@@ -1153,20 +1231,19 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
         owner: request.owner,
         generation: request.generation,
         installation: request.installation,
-        state: if verified {
-            ContainerState::Running
-        } else {
-            ContainerState::Exited
-        },
+        state: scripted_end(&s.create).0,
         started_at: Some(now_unix()),
-        exit_code: (!verified).then_some(137),
+        exit_code: scripted_end(&s.create).1,
         slot: request.workspace.as_ref().map(|mount| mount.slot.clone()),
+        held: s.create == CreateBehaviour::Held,
     };
     let answer = Created {
         name,
         id: id.clone(),
         state: entry.state,
         limits_verified: verified,
+        held: s.create == CreateBehaviour::Held,
+        released: released_exit,
     };
     s.containers.insert(
         request.lease,
@@ -1178,6 +1255,17 @@ fn create(body: &[u8], state: &Mutex<RunnerState>) -> (u16, Vec<u8>, Duration) {
     );
     let (status, body) = ok(&answer);
     (status, body, hang)
+}
+
+/// The state and exit code a scripted create leaves its container in: running
+/// when verified, exited 137 when the limits failed, exited 0 when the gate
+/// had already released it and the payload ended.
+fn scripted_end(behaviour: &CreateBehaviour) -> (ContainerState, Option<i64>) {
+    match behaviour {
+        CreateBehaviour::ReleasedExited => (ContainerState::Exited, Some(0)),
+        CreateBehaviour::LimitsNotVerified => (ContainerState::Exited, Some(137)),
+        _ => (ContainerState::Running, None),
+    }
 }
 
 fn record_create(request: &CreateRequest, state: &Mutex<RunnerState>) {
@@ -1232,6 +1320,55 @@ fn stop(lease: &str, state: &Mutex<RunnerState>) -> Answer {
             ok(&Stopped {
                 state: model.entry.state,
                 exit_code: model.entry.exit_code,
+            })
+        }
+        None => refuse(404, codes::NOT_FOUND, "no container for that lease", None),
+    }
+}
+
+fn release(lease: &str, state: &Mutex<RunnerState>) -> Answer {
+    let Ok(lease) = lease.parse::<LeaseId>() else {
+        return refuse(400, codes::BAD_REQUEST, "malformed lease", Some("lease"));
+    };
+    record(state, RunnerCall::Release(lease));
+    let hook = lock(state).on_release.clone();
+    if let Some(ReleaseHook(hook)) = hook {
+        hook(lease);
+    }
+    let mut s = lock(state);
+    match s.release {
+        ReleaseBehaviour::Fail => {
+            return refuse(
+                503,
+                codes::DAEMON_UNAVAILABLE,
+                "scripted: the release did not take effect",
+                None,
+            );
+        }
+        ReleaseBehaviour::FailFirst(left) if left > 0 => {
+            s.release = ReleaseBehaviour::FailFirst(left - 1);
+            return refuse(
+                503,
+                codes::DAEMON_UNAVAILABLE,
+                "scripted: the release did not take effect",
+                None,
+            );
+        }
+        ReleaseBehaviour::Refuse => {
+            return refuse(
+                409,
+                codes::CONFLICT,
+                "scripted: the release was refused",
+                None,
+            );
+        }
+        ReleaseBehaviour::Allow | ReleaseBehaviour::FailFirst(_) => {}
+    }
+    match s.containers.get_mut(&lease) {
+        Some(model) => {
+            model.entry.held = false;
+            ok(&Released {
+                state: model.entry.state,
             })
         }
         None => refuse(404, codes::NOT_FOUND, "no container for that lease", None),

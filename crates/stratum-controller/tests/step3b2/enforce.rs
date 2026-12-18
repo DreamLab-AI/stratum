@@ -110,6 +110,7 @@ fn container(owner: DidNostr, generation: u64, lease: u8, installation: u8) -> C
         started_at: Some(UnixTime::from_secs(T0)),
         exit_code: None,
         slot: None,
+        held: false,
     }
 }
 

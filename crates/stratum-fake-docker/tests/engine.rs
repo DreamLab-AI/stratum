@@ -1269,3 +1269,77 @@ fn e3b_29_injected_environment_reaches_only_the_next_create_whose_name_contains_
         assert_eq!(refused.status, 400, "{bad} is refused: {:?}", refused.body);
     }
 }
+
+/// A create body for a held job (issue 129): the gate as the entrypoint,
+/// the job script as the command, the shim file and the lease's release
+/// directory as read-only binds.
+fn gated_body(fake: &Fake, lease: &str, mode: &str) -> (Value, PathBuf) {
+    let release = fake.root.path().join(format!("release-{lease}"));
+    std::fs::create_dir_all(&release).expect("release directory");
+    let mut body = profile_body(fake, REPORT, NODE_A, lease, mode);
+    body["Entrypoint"] = json!(["/.stratum/gate"]);
+    body["Cmd"] = json!([fake.job.display().to_string(), "--serve"]);
+    body["HostConfig"]["Mounts"] = json!([
+        { "Type": "bind", "Source": fake.lease_dir(lease), "Target": "/run/stratum", "ReadOnly": true },
+        { "Type": "bind", "Source": fake.job, "Target": "/.stratum/gate", "ReadOnly": true },
+        { "Type": "bind", "Source": release, "Target": "/.stratum/release", "ReadOnly": true },
+    ]);
+    (body, release)
+}
+
+#[test]
+fn g129_a_gated_container_has_its_scope_at_start_and_runs_nothing_until_the_marker() {
+    let fake = Fake::start();
+    let (body, release) = gated_body(&fake, "gate1", "exit");
+    let id = fake.create("gate1", &body).body["Id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    start(&fake, "gate1");
+    let scope = fake.cgroup.join(format!("docker-{id}.scope"));
+    assert!(
+        scope.join("memory.max").exists(),
+        "the scope is written at start"
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        !fake.record("gate1").with_extension("args").exists(),
+        "the payload has not run"
+    );
+    assert_eq!(
+        fake.inspect("gate1").body["State"]["Status"],
+        "running",
+        "held"
+    );
+    std::fs::write(release.join("go"), b"go").expect("marker");
+    let args = recorded(&fake, "gate1", "args");
+    assert_eq!(
+        args[0], "--serve",
+        "the command after the entrypoint: {args:?}"
+    );
+    let code = eventually("the job to exit", || {
+        let state = fake.inspect("gate1").body["State"].clone();
+        (state["Status"] == "exited").then(|| state["ExitCode"].clone())
+    });
+    assert_eq!(code, 3, "its own exit code");
+}
+
+#[test]
+fn g129_a_kill_while_held_ends_in_137_and_nothing_is_spawned() {
+    let fake = Fake::start();
+    let (body, release) = gated_body(&fake, "gate2", "run");
+    assert_eq!(fake.create("gate2", &body).status, 201, "created");
+    start(&fake, "gate2");
+    let killed = fake.call("POST", "/v1.47/containers/gate2/kill", None);
+    assert_eq!(killed.status, 204, "killed");
+    let state = fake.inspect("gate2").body["State"].clone();
+    assert_eq!(state["Status"], "exited", "exited");
+    assert_eq!(state["ExitCode"], 137, "killed");
+    // A marker written after the kill starts nothing.
+    std::fs::write(release.join("go"), b"go").expect("marker");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !fake.record("gate2").with_extension("args").exists(),
+        "no payload ever ran"
+    );
+}

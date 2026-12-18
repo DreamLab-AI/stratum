@@ -143,6 +143,11 @@ pub struct ContainerSpec {
     /// `Config.Cmd`. Empty for a job, so the image's own command runs; a
     /// one-off container names the runner's subcommand here.
     pub cmd: Vec<String>,
+    /// `Config.Entrypoint`. Empty for every container but a held job, so no
+    /// `Entrypoint` is sent and the image's own runs; a held job names the
+    /// start gate shim here and carries the image's entrypoint and command
+    /// in `cmd`.
+    pub entrypoint: Vec<String>,
     /// `User`, overriding the image's.
     pub user: String,
     /// `HostConfig.ReadonlyRootfs`.

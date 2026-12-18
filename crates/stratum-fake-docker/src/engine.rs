@@ -40,6 +40,13 @@ pub(crate) const WORKSPACE_TARGET: &str = "/workspace";
 /// process as `--report`: a wipe or check container's report file
 /// (`stratum_work_wire::runner::WIPE_REPORT_TARGET`).
 pub(crate) const REPORT_TARGET: &str = "/run/stratum-wipe/report.json";
+/// Where a held job's release directory is mounted (issue 129).
+pub(crate) const RELEASE_TARGET: &str = "/.stratum/release";
+/// The entrypoint of a held job: the start gate shim.
+pub(crate) const GATE_ENTRYPOINT: &str = "/.stratum/gate";
+/// The first argument that makes this binary behave as the start gate for
+/// one held container, instead of as an engine.
+pub const HOLD_FLAG: &str = "__stratum-hold";
 
 /// Where a bind mount must target for its source to be passed to the
 /// process as `--auth-dir`, `--cache-dir` or `--member-skills-dir`: a
@@ -163,6 +170,9 @@ pub(crate) struct BindSources {
     pub(crate) egress_dir: Option<PathBuf>,
     /// The source of the bind at [`REPORT_TARGET`]: `--report`.
     pub(crate) report: Option<PathBuf>,
+    /// The source of the bind at [`RELEASE_TARGET`] (issue 129): where a
+    /// held container's gate looks for the marker. Not an argument.
+    pub(crate) release_dir: Option<PathBuf>,
     /// The sources of the binds at [`MEMBER_TARGETS`], in that order: each
     /// its own flag.
     pub(crate) member_dirs: [Option<PathBuf>; 3],
@@ -179,6 +189,7 @@ impl BindSources {
             (WORKSPACE_TARGET, _) => &mut self.workspace_dir,
             (EGRESS_TARGET, _) => &mut self.egress_dir,
             (REPORT_TARGET, _) => &mut self.report,
+            (RELEASE_TARGET, _) => &mut self.release_dir,
             (_, Some(index)) => &mut self.member_dirs[index],
             _ => return,
         };
@@ -381,6 +392,54 @@ pub(crate) struct Engine {
 }
 
 /// 32 random bytes in hex: a container or daemon ID.
+/// The process a start runs: the image's binary with `args`, or, for a held
+/// job (issue 129), this binary in its hold mode, which is the start gate
+/// with the release directory the create bound. The scope is written after
+/// the spawn as for any start, so the runner reads it while the payload has
+/// not run.
+fn process_command(
+    container: &Container,
+    image: &ImageSpec,
+    args: &[String],
+) -> Result<tokio::process::Command, StartError> {
+    let held = gate_command(&container.config).zip(container.sources.release_dir.as_ref());
+    if let Some((payload, release)) = held {
+        let exe = std::env::current_exe()
+            .map_err(|err| StartError::Refused(format!("the engine's own path: {err}")))?;
+        let mut command = tokio::process::Command::new(exe);
+        command
+            .arg(HOLD_FLAG)
+            .arg(release)
+            .args(payload)
+            .args(container.sources.args());
+        return Ok(command);
+    }
+    let mut command = tokio::process::Command::new(&image.binary);
+    command.args(args);
+    Ok(command)
+}
+
+/// The command a held job runs after release: the create's `Cmd`, when its
+/// `Entrypoint` is the start gate. `None` for any other container.
+fn gate_command(config: &Map<String, Value>) -> Option<Vec<String>> {
+    let entrypoint = config.get("Entrypoint")?.as_array()?;
+    if entrypoint.len() != 1 || entrypoint[0].as_str() != Some(GATE_ENTRYPOINT) {
+        return None;
+    }
+    Some(
+        config
+            .get("Cmd")
+            .and_then(Value::as_array)
+            .map(|cmd| {
+                cmd.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
 pub(crate) fn random_id() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("the operating system's random generator answers");
@@ -794,9 +853,8 @@ impl Engine {
                 return Err(StartError::Refused(format!("output files: {err}")));
             }
         };
-        let mut command = tokio::process::Command::new(&image.binary);
+        let mut command = process_command(container, image, &args)?;
         command
-            .args(&args)
             .env_clear()
             .envs(env_pairs(&container.config, &container.injected_env))
             .current_dir(&container.dir)

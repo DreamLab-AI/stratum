@@ -184,6 +184,16 @@ async fn stop<B: RuntimeBackend, C: CgroupReader>(
     }
 }
 
+async fn release<B: RuntimeBackend, C: CgroupReader>(
+    State(runner): State<Arc<Runner<B, C>>>,
+    UrlPath(lease): UrlPath<String>,
+) -> Response {
+    match lease_param(&lease) {
+        Ok(lease) => answer(runner.release(&lease).await),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 async fn stop_owner<B: RuntimeBackend, C: CgroupReader>(
     State(runner): State<Arc<Runner<B, C>>>,
     UrlPath(owner): UrlPath<String>,
@@ -366,6 +376,7 @@ pub fn router<B: RuntimeBackend, C: CgroupReader>(runner: Arc<Runner<B, C>>) -> 
         .route("/v1/images/{image_id}", get(image::<B, C>))
         .route("/v1/containers", post(create::<B, C>).get(list::<B, C>))
         .route("/v1/containers/{lease}/stop", post(stop::<B, C>))
+        .route("/v1/containers/{lease}/release", post(release::<B, C>))
         .route("/v1/egress/{lease}", post(prepare_egress::<B, C>))
         .route(
             "/v1/containers/{lease}",

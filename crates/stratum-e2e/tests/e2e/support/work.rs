@@ -682,10 +682,84 @@ pub(crate) struct WorkDirs {
     pub(crate) docker: PathBuf,
     /// The proxy's and runner's logs.
     pub(crate) logs: PathBuf,
+    /// The start gate (issue 129) the runner is given: the shim file and
+    /// the directory of the per-lease release directories. `None`, the
+    /// default, starts the runner without the two flags.
+    pub(crate) start_gate: Option<(PathBuf, PathBuf)>,
     root: TempDir,
 }
 
+/// The paths of the glibc dynamic loader on the Linux architectures the
+/// project builds for, each a symlink or the file itself.
+const LOADERS: [&str; 8] = [
+    "/lib64/ld-linux-x86-64.so.2",
+    "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/usr/lib64/ld-linux-x86-64.so.2",
+    "/usr/lib/ld-linux-x86-64.so.2",
+    "/lib/ld-linux-aarch64.so.1",
+    "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+    "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+];
+
+/// A file the runner's own start gate check accepts as a shim, found by
+/// asking that check, with the production code untouched.
+///
+/// The candidate is the glibc dynamic loader. Every glibc system has one,
+/// because no dynamically linked program runs without it, and it is the one
+/// file that is by construction owned by root, mode 0755, an ELF file for
+/// this machine with no program interpreter (it is what the interpreter
+/// names). The fake engine never executes the shim, so what it is does not
+/// matter; the runner's check reads only its owner, mode and headers. A
+/// musl or static-only host has no such loader: the test then fails with the
+/// requirement named, and does not skip.
+///
+/// # Panics
+///
+/// With the paths tried and what is needed, when none passes.
+fn shim_the_runner_accepts(probe: &Path) -> PathBuf {
+    for candidate in LOADERS {
+        let Ok(path) = std::fs::canonicalize(candidate) else {
+            continue;
+        };
+        let Some(text) = path.to_str() else {
+            continue;
+        };
+        if stratum_runner::start_gate::StartGate::new(text, probe)
+            .check()
+            .is_ok()
+        {
+            return path;
+        }
+    }
+    panic!(
+        "the start gate tests need a root-owned, mode 0755 or 0555 ELF file for this machine \
+         with no program interpreter, and found none among {LOADERS:?}: the glibc dynamic \
+         loader is the file expected on every glibc Linux host"
+    );
+}
+
 impl WorkDirs {
+    /// Turns the start gate on: the runner is started with `--start-gate`
+    /// naming a file the runner's check accepts (a regular file owned by
+    /// root with mode 0755 or 0555 and no ELF program interpreter, found
+    /// by [`shim_the_runner_accepts`]; the fake engine never executes it, its gate is
+    /// the engine's own hold mode) and `--start-gate-dir` naming a fresh
+    /// directory.
+    ///
+    /// # Panics
+    ///
+    /// When the host has no glibc dynamic loader the runner accepts.
+    pub(crate) fn enable_start_gate(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = self.root.path().join("gate");
+        std::fs::create_dir(&dir).expect("create the start gate directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod the start gate directory");
+        let shim = shim_the_runner_accepts(&dir);
+        self.start_gate = Some((shim, dir));
+    }
+
     /// The temporary root holding every directory of the work stack.
     pub(crate) fn root(&self) -> &Path {
         self.root.path()
@@ -711,6 +785,7 @@ impl WorkDirs {
             cgroup: at("cgroup"),
             docker: at("docker"),
             logs: at("logs"),
+            start_gate: None,
             root,
         };
         let lease_socket = dirs.leases.join("0".repeat(32)).join("pod.sock");
@@ -1278,8 +1353,22 @@ impl WorkStack {
         Self::with_provider(images, None)
     }
 
+    /// As [`WorkStack::fresh_with`], with the runner started behind the
+    /// start gate (issue 129): a job is held until the controller releases
+    /// it, after its limits are read and its signing window is open.
+    pub(crate) fn fresh_gated(images: Vec<JobImage>) -> Self {
+        let mut dirs = WorkDirs::new();
+        dirs.enable_start_gate();
+        let mut stack = Self::with_dirs(images, dirs, None);
+        stack.node.claim_fresh(&[]);
+        stack
+    }
+
     pub(crate) fn with_provider(images: Vec<JobImage>, socket: Option<&std::path::Path>) -> Self {
-        let dirs = WorkDirs::new();
+        Self::with_dirs(images, WorkDirs::new(), socket)
+    }
+
+    fn with_dirs(images: Vec<JobImage>, dirs: WorkDirs, socket: Option<&std::path::Path>) -> Self {
         let fake = FakeDocker::start(&dirs.docker, &dirs.cgroup, images);
         let mut flags = dirs.controller_args();
         if let Some(path) = socket {
@@ -2272,6 +2361,13 @@ fn serve_command(binary: &Path, dirs: &WorkDirs, docker_socket: &Path, node: &st
         .arg(&dirs.egress_bridge)
         .arg("--cgroup-root")
         .arg(&dirs.cgroup);
+    if let Some((shim, gate_dir)) = &dirs.start_gate {
+        command
+            .arg("--start-gate")
+            .arg(shim)
+            .arg("--start-gate-dir")
+            .arg(gate_dir);
+    }
     command
 }
 

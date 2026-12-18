@@ -17,7 +17,7 @@ use std::sync::Arc;
 use stratum_node_core::DidNostr;
 use stratum_work_wire::lease::LeaseId;
 use stratum_work_wire::runner::{
-    ClientError, ContainerList, CreateRequest, Created, Info, RunnerClient,
+    ClientError, ContainerList, CreateRequest, Created, Info, Released, RunnerClient,
 };
 
 /// Why a call to the runner failed (see [`ServerHandle::runner_info`](crate::ServerHandle::runner_info)).
@@ -114,6 +114,28 @@ impl RunnerHandle {
     /// interrupted call leaves the create's outcome unknown.
     pub(crate) async fn create(&self, request: CreateRequest) -> Result<Created, RunnerError> {
         self.call(move |client| client.create(&request)).await
+    }
+
+    /// `POST /v1/containers/{lease}/release`: lets a held job's original
+    /// command run (issue 129). Idempotent on the runner.
+    ///
+    /// # Errors
+    ///
+    /// [`RunnerError`] when the call fails; an unreachable runner leaves
+    /// the outcome unknown.
+    pub(crate) async fn release(&self, lease: LeaseId) -> Result<Released, RunnerError> {
+        self.call(move |client| client.release(&lease)).await
+    }
+
+    /// `POST /v1/containers/{lease}/stop`.
+    ///
+    /// # Errors
+    ///
+    /// [`RunnerError`] when the call fails.
+    pub(crate) async fn stop(&self, lease: LeaseId) -> Result<(), RunnerError> {
+        self.call(move |client| client.stop(&lease))
+            .await
+            .map(|_| ())
     }
 
     /// `GET /v1/containers[?owner=<hex>]`.

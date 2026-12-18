@@ -50,6 +50,19 @@
 //! 7. **Record `started`** (`Store::start_lease` re-checks lease and job in
 //!    its own transaction; a stale completion does nothing) and announce it
 //!    to the proxy view. The owner lock is released last.
+//!
+//! With the start gate (issue 129) a held container (`held: true`) is
+//! released only after step 6, and `started` is recorded **before** the
+//! release, so a controller that dies after the release has a started lease
+//! and its window is reopened, not a claimed lease that the reconcile would
+//! expire under a running payload. A release is sent once under the lock;
+//! one whose outcome is unknown leaves the lease started with its window
+//! open and nothing stopped, and the reconcile sends it again while the
+//! runner lists the container as held (the runner answers a repeat without
+//! writing again). Only a definite refusal closes
+//! the window and stops the container, which has run nothing. A container
+//! that was released and has already exited (`released: true`) is recorded
+//! as started, not as a limits failure.
 
 use std::fmt;
 use std::time::Duration;
@@ -130,7 +143,9 @@ pub(crate) enum Ended {
     GaveUp,
     /// The create's outcome is unknown; the reconcile judges the claim.
     Unknown,
-    /// The runner refused or failed the attempt; the lease expired.
+    /// The runner refused or failed the attempt; the lease expired, or, for
+    /// a held container whose release was refused, was left to end without
+    /// a result.
     Refused,
 }
 
@@ -191,6 +206,9 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         expire(app, lease, owner, ExpiryCause::LimitsNotApplied).await;
         return Ended::Refused;
     }
+    if created.released && created.state != stratum_work_wire::runner::ContainerState::Running {
+        return released_exit(guard, app, lease, created.name).await;
+    }
     if created.state != stratum_work_wire::runner::ContainerState::Running {
         // A job that finishes within milliseconds is already exited here:
         // its attempt counts, and its exit code is kept with it.
@@ -228,26 +246,146 @@ async fn steps(app: &App, runner: &RunnerHandle, launch: Launch) -> Ended {
         app.work().wake(&WakeCause::Lease { lease, owner });
         return Ended::Stale;
     }
-    let lease_hex = lease.to_hex();
-    let name = created.name;
-    let started = with_store(app, move |store, now| {
-        store.start_lease(&lease_hex, &name, now)
-    })
-    .await;
+    if created.held {
+        return held_start(app, runner, guard, (owner, app_pk), lease, created.name).await;
+    }
+    plain_start(app, guard, (owner, app_pk), lease, created.name).await
+}
+
+/// The end of a launch whose container the gate had released and whose
+/// payload has already ended: the attempt ran. It is recorded as started
+/// and the exit poll and the result path decide; no limits failure and no
+/// lost claim is counted.
+async fn released_exit(guard: OwnerGuard, app: &App, lease: LeaseId, name: String) -> Ended {
+    let started = record_started(app, lease, name).await;
     drop(guard);
     match started {
-        Some(Ok(_)) => {
+        Some(true) => Ended::Started,
+        Some(false) => Ended::Stale,
+        None => Ended::GaveUp,
+    }
+}
+
+/// The end of a launch whose container is running and was not held: record
+/// `started` and announce it to the proxy view.
+async fn plain_start(
+    app: &App,
+    guard: OwnerGuard,
+    (owner, app_pk): (DidNostr, DidNostr),
+    lease: LeaseId,
+    name: String,
+) -> Ended {
+    let started = record_started(app, lease, name).await;
+    drop(guard);
+    match started {
+        Some(true) => {
             app.proxy_view().nudge();
             Ended::Started
         }
-        Some(Err(err)) => {
-            tracing::info!(lease = %lease, error = %err, "a stale start did nothing");
+        Some(false) => {
             let _ = super::runner::close_window(app, app_pk, lease).await;
             app.work().wake(&WakeCause::Lease { lease, owner });
             Ended::Stale
         }
         None => Ended::GaveUp,
     }
+}
+
+/// Records `started` for `lease`: `Some(true)` when the store did,
+/// `Some(false)` when the lease was stale (it did nothing) and `None` when
+/// the store could not be reached.
+async fn record_started(app: &App, lease: LeaseId, name: String) -> Option<bool> {
+    let lease_hex = lease.to_hex();
+    match with_store(app, move |store, now| {
+        store.start_lease(&lease_hex, &name, now)
+    })
+    .await
+    {
+        Some(Ok(_)) => Some(true),
+        Some(Err(err)) => {
+            tracing::info!(lease = %lease, error = %err, "a stale start did nothing");
+            Some(false)
+        }
+        None => None,
+    }
+}
+
+/// What became of a release.
+enum Release {
+    /// The runner answered: the payload runs.
+    Done,
+    /// The runner refused it, so nothing ran.
+    Refused(RunnerError),
+    /// No answer, or a 5xx: the payload may have run.
+    Unknown,
+}
+
+/// Sends the release once, under the owner's lock. An unknown outcome is
+/// not resent here: that would hold the lock for a client timeout per send
+/// while the runner is unhealthy. The reconcile sends it again for a
+/// started lease whose container the runner lists as held, which is safe
+/// because the runner answers a container already released without writing.
+async fn release_held(runner: &RunnerHandle, lease: LeaseId) -> Release {
+    match runner.release(lease).await {
+        Ok(_) => Release::Done,
+        Err(err) if !outcome_unknown(&err) => Release::Refused(err),
+        Err(err) => {
+            tracing::warn!(lease = %lease, error = %err, "the outcome of releasing the held container is unknown; the reconcile sends it again");
+            Release::Unknown
+        }
+    }
+}
+
+/// The end of a launch whose container is held (issue 129): record
+/// `started`, then release.
+async fn held_start(
+    app: &App,
+    runner: &RunnerHandle,
+    guard: OwnerGuard,
+    (owner, app_pk): (DidNostr, DidNostr),
+    lease: LeaseId,
+    name: String,
+) -> Ended {
+    let recorded = record_started(app, lease, name).await;
+    if recorded != Some(true) {
+        // Nothing ran: the container is held. Stop it and close the window.
+        let _ = super::runner::close_window(app, app_pk, lease).await;
+        if let Err(err) = runner.stop(lease).await {
+            tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
+        }
+        drop(guard);
+        app.work().wake(&WakeCause::Lease { lease, owner });
+        return if recorded.is_none() {
+            Ended::GaveUp
+        } else {
+            Ended::Stale
+        };
+    }
+    match release_held(runner, lease).await {
+        Release::Done => {}
+        Release::Refused(err) => {
+            // A definite refusal: nothing ran. The lease is already
+            // started, so the exit poll ends it without a result once the
+            // container is stopped.
+            tracing::warn!(lease = %lease, error = %err, "the held container was not released; it is stopped");
+            let _ = super::runner::close_window(app, app_pk, lease).await;
+            if let Err(err) = runner.stop(lease).await {
+                tracing::warn!(lease = %lease, error = %err, "stopping the held container failed");
+            }
+            drop(guard);
+            app.work().wake(&WakeCause::Lease { lease, owner });
+            return Ended::Refused;
+        }
+        Release::Unknown => {
+            // The payload may be running: leave it, with its window open so
+            // that a result can still be signed. If it was never released
+            // it stays held to the deadline and the lease ends without one.
+            tracing::warn!(lease = %lease, "the release stayed unknown; the lease stays started with its window open");
+        }
+    }
+    drop(guard);
+    app.proxy_view().nudge();
+    Ended::Started
 }
 
 /// The exit code the runner reads for `lease`'s container, from the
@@ -634,6 +772,7 @@ mod tests {
             started_at: Some(stratum_node_core::UnixTime::from_secs(5)),
             exit_code,
             slot: None,
+            held: false,
         }
     }
 

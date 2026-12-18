@@ -877,6 +877,255 @@ fn e3b_15_limits_not_applied_fail_the_attempt() {
     assert_eq!(jobs["jobs"][0]["attempts"], 1);
 }
 
+/// Issue 129: a held create is released once, and only after the signing
+/// window is open; the lease then starts as it does without the gate.
+#[test]
+fn g129_a_held_create_is_released_only_after_the_window_opens() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xaa, 0xba, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    let at_release = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let seen = std::sync::Arc::clone(&at_release);
+        let admin_socket = signer_admin.clone();
+        let pk = seeded.pk;
+        work.runner.on_release(move |_lease| {
+            seen.lock().expect("lock").push(windows(&admin_socket, pk));
+        });
+    }
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
+    });
+    // `started` is recorded before the release is sent, so the release may
+    // still be on its way when the lease first reads as started.
+    wait_for("the release was sent", ACT, || {
+        !at_release.lock().expect("lock").is_empty()
+    });
+    assert_eq!(
+        *at_release.lock().expect("lock"),
+        vec![1],
+        "one release, with the window already open"
+    );
+    let calls = work.runner.calls();
+    let create = calls
+        .iter()
+        .position(|call| matches!(call, RunnerCall::Create(_)))
+        .expect("a create");
+    let release = calls
+        .iter()
+        .position(|call| matches!(call, RunnerCall::Release(_)))
+        .expect("a release");
+    assert!(create < release, "created, then released: {calls:?}");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, RunnerCall::Release(_)))
+            .count(),
+        1,
+        "released once"
+    );
+    assert_eq!(
+        windows(&signer_admin, seeded.pk),
+        1,
+        "the window stays open"
+    );
+}
+
+/// The number of release calls the scripted runner has recorded.
+fn releases(work: &WorkNode) -> usize {
+    work.runner
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, RunnerCall::Release(_)))
+        .count()
+}
+
+/// Issue 129: a release whose outcome is unknown (here a 503) is sent once
+/// under the lock; the reconcile sends it again while the runner lists the
+/// container as held. The payload is never stopped on the strength of an
+/// answer that did not arrive.
+#[test]
+fn g129_a_release_with_an_unknown_outcome_is_sent_again() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xab, 0xbb, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    work.runner.fail_first_releases(1);
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
+    });
+    wait_for("the release was sent again", ACT, || {
+        let _ = proxy.poll(0);
+        releases(&work) >= 2
+    });
+    assert_eq!(releases(&work), 2, "one failed, one answered");
+    assert!(
+        !work
+            .runner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RunnerCall::Stop(_))),
+        "nothing was stopped"
+    );
+    assert_eq!(
+        windows(&signer_admin, seeded.pk),
+        1,
+        "the window stays open"
+    );
+    assert_eq!(audit_count(&work.node, action::LEASE_EXPIRED), 0);
+}
+
+/// Issue 129: a release that never gets a definite answer leaves the lease
+/// started with its window open, so a result that was released can still be
+/// signed. It is not stopped, not expired as a lost claim and not retried as
+/// a new job; the reconcile keeps sending the release.
+#[test]
+fn g129_a_release_that_stays_unknown_keeps_the_lease_started_and_the_window_open() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xac, 0xbc, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    work.runner.fail_releases();
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
+    });
+    wait_for(
+        "the release was tried the bounded number of times",
+        ACT,
+        || {
+            let _ = proxy.poll(0);
+            releases(&work) >= 3
+        },
+    );
+    assert_eq!(releases(&work), 3, "bounded");
+    assert_eq!(windows(&signer_admin, seeded.pk), 1, "the window is open");
+    assert!(
+        !work
+            .runner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RunnerCall::Stop(_))),
+        "the container was not stopped"
+    );
+    assert_eq!(audit_count(&work.node, action::LEASE_EXPIRED), 0);
+    assert_eq!(audit_count(&work.node, action::LEASE_STARTED), 1);
+}
+
+/// Issue 129 (restart): the controller dies after recording `started` and
+/// before a release that took effect; the new process finds a started lease
+/// and a held running container, sends the release, and the payload is
+/// released once: the lease is neither expired nor retried.
+#[test]
+fn g129_a_restarted_controller_releases_a_started_lease_whose_container_is_held() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xaf, 0xbf, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    work.runner.fail_releases();
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started)
+    });
+    assert!(
+        work.runner.containers().iter().all(|c| c.held),
+        "the container is still held"
+    );
+    let work = restart(work);
+    work.runner.allow_releases();
+    wait_for("the container was released", ACT, || {
+        work.runner.containers().iter().all(|c| !c.held)
+    });
+    assert!(
+        the_lease(&work.node, &job).is_some_and(|l| l.state() == LeaseState::Started),
+        "still started"
+    );
+    assert_eq!(audit_count(&work.node, action::LEASE_EXPIRED), 0);
+    assert_eq!(
+        work.runner
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, RunnerCall::Create(_)))
+            .count(),
+        1,
+        "one create: nothing runs twice"
+    );
+}
+
+/// Issue 129: a definite refusal of the release (409) means nothing ran.
+/// The lease was recorded as started first, so a controller that dies
+/// between the release and the record cannot lose a running payload; the
+/// window is closed and the held container is stopped.
+#[test]
+fn g129_a_refused_release_closes_the_window_and_stops_the_held_container() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xad, 0xbd, 0);
+    work.runner.set_create(CreateBehaviour::Held);
+    work.runner.refuse_releases();
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the container was stopped", ACT, || {
+        let _ = proxy.poll(0);
+        work.runner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RunnerCall::Stop(_)))
+    });
+    wait_for("the lease ended without a result", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() != LeaseState::Started)
+    });
+    assert_eq!(job_state(&work.node, &job).attempts(), 1, "counted once");
+    assert_eq!(releases(&work), 1, "a definite answer is not retried");
+    assert_eq!(
+        audit_count(&work.node, action::LEASE_STARTED),
+        1,
+        "started was recorded before the release"
+    );
+    assert_eq!(windows(&signer_admin, seeded.pk), 0, "the window is closed");
+    assert_eq!(
+        audit_details(&work.node, action::LEASE_EXPIRED, "cause"),
+        Vec::<String>::new(),
+        "not expired as a claim lost"
+    );
+    assert!(the_lease(&work.node, &job).is_some());
+}
+
+/// Issue 129: a create answered for a container that was released and has
+/// already exited is a started lease, not `limits_not_applied`.
+#[test]
+fn g129_an_exited_released_container_is_recorded_as_started() {
+    let work = work_node();
+    let signer_admin = work.volume.signer_admin.clone();
+    let seeded = seed(&work.node, &signer_admin, &tenant_a(), 0xae, 0xbe, 0);
+    work.runner.set_create(CreateBehaviour::ReleasedExited);
+    let mut proxy = work.scripted_proxy(1);
+    let job = job(&work.node, &seeded, 1);
+    wait_for("the lease started", ACT, || {
+        let _ = proxy.poll(0);
+        audit_count(&work.node, action::LEASE_STARTED) == 1
+    });
+    assert!(
+        !audit_details(&work.node, action::LEASE_EXPIRED, "cause")
+            .contains(&"limits_not_applied".to_owned()),
+        "no limits failure"
+    );
+    assert_eq!(releases(&work), 0, "nothing to release");
+    assert!(the_lease(&work.node, &job).is_some());
+}
+
 /// The values of `key` in every audit record named `name`, oldest first.
 fn audit_details(node: &Node, name: &str, key: &str) -> Vec<String> {
     node.store()
@@ -1070,6 +1319,7 @@ fn e3b_18_a_start_the_runner_records_is_counted_once_after_a_restart() {
             started_at: Some(UnixTime::from_secs(real_now())),
             exit_code: None,
             slot: None,
+            held: false,
         },
         image(),
     );

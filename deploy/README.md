@@ -249,6 +249,38 @@ Released in `0.1.0-alpha.19`. The LAN class (SJ170, SJ171, SJ174) has **not** be
 - **The node's own address on the LAN is refused (from `0.1.0-alpha.21`).** The service excludes the networks it is attached to (its bridge, whose gateway is the host) by itself, and the host's other addresses from the list in `STRATUM_EGRESS_HOST_ADDRESSES`. With the node at `192.0.2.10` and `egress.lan_cidrs = ["192.0.2.0/24"]`: `config apply` refuses that range (422, "entry N holds an address of the node's host") when the controller has been given the host's addresses, and the egress service refuses a dial to `192.0.2.10` (the job sees `address_class`; the usage row and audit trail record `lan_host_address`) while it still connects to the other addresses in the range; with the list empty it refuses every LAN tunnel as `host_addresses_unset`. **Keep the ranges off every address the host holds anyway:** the list is read at start, so an address the host gains later is not on it, and the firewall rules above are for rootful Docker with the iptables backend only, with none documented or measured under rootless Docker (SJ171, SJ175a). A range stored by an earlier release is not re-checked at start: see [Upgrading from `0.1.0-alpha.20`](#upgrading-from-010-alpha20).
 - **The service now depends on `rustls` 0.23** with no features but `std` (only `rustls::server::Acceptor`, to read the server name out of a `ClientHello`; no provider, no certificate). `cargo tree -p stratum-egress` shows no `ring` and no `aws-lc` under it, so the `egress-jobs` image gains no TLS provider.
 
+## The job start gate (issue 129)
+
+**Nothing in this section has been run on a host.** It is tested against the fake engines only, and it is off by default. Leave it off until the real-engine runs listed below have passed.
+
+The gate holds a job's original command until the runner has read the container's real cgroup limits and the controller has opened the signing window. It exists because, on a rootless daemon with the systemd driver, a very short job can be gone, with its scope, before the runner reads its limits. Without the gate that attempt is counted `limits_not_applied` and retried. The design is on [the runner's page](../docs/crates/stratum-runner.md#the-start-gate-issue-129).
+
+**Installing the shim.** Build `stratum-start-gate` as a static binary (for example `cargo build --release -p stratum-start-gate --target x86_64-unknown-linux-musl`) and install it on the host where the tenant daemon can reach it: a regular file, mode 0755 (or 0555, as a file in a read-only store has it), in a directory only its owner can write. **The owner is UID 0 as the runner sees it.** On the rootless tenant daemon the runner is container UID 0, which is the tenant daemon's user on the host, and a file owned by host root shows there as the overflow UID 65534 and is refused. So install the shim owned by the tenant daemon's user (that user already controls the daemon, so nothing is lost); on a rootful daemon, UID 0 is root. The runner refuses to start with the flags on if the file is a symlink, is not owned by UID 0, is writable by its group or others, has a setuid, setgid or sticky bit, or is not a statically linked ELF executable for the runner's own architecture: a shim with a program interpreter (`PT_INTERP`) or a script would be loaded by the image's own loader or shell and run image code before the limits are verified. The runner checks the file once, at start, and does not check the directories above it, so keep them writable by the shim's owner only. The tenant daemon's user needs read and execute access to the file and to every directory above it, and the file system must allow execution (no `noexec` mount).
+
+**The release directory.** Make one directory for the per-lease release directories, owned by the runner's user (on the rootless tenant daemon that is container UID 0, which is the tenant daemon's user on the host, so `chown` it to that user and not to another account) and writable by neither group nor others (mode 0755). The runner makes `<dir>/<lease>/` in it and writes `go` there to release a job. The runner and the tenant daemon must see this directory at the same path, and the daemon's user must be able to read it. Nothing else may write there. A refused create can leave an empty `<dir>/<lease>/` behind; the egress bridge has the same residual, and it is safe to remove an empty one.
+
+**The compose overlay.** The runner reads the shim and the directory in its own container, and the daemon binds them from the host, so both must be at the same path in both. Layer `deploy/tenant-compose.gate.yml` over the tenant project's file with `STRATUM_START_GATE` and `STRATUM_START_GATE_DIR` set to the host paths. It mounts the shim read-only and the directory read-write at those paths and sets the two environment variables, which are the flags below:
+
+```sh
+docker compose -f deploy/tenant-compose.yml -f deploy/tenant-compose.gate.yml up -d
+```
+
+Without the overlay the runner has neither path and does not start with the flags on.
+
+**The flags.** Give the runner both, or neither:
+
+```sh
+stratum-runner serve ... \
+  --start-gate /opt/stratum/stratum-start-gate \
+  --start-gate-dir /srv/stratum/release-gate
+```
+
+The environment variables `STRATUM_START_GATE` and `STRATUM_START_GATE_DIR` do the same. With neither flag, every create is exactly what it was before. With the flags on, a job's profile is `job/3` (`job/4` with approved egress), so a container created by an older runner and not yet started is refused as `container_identity_conflict` rather than started without the gate. An image with neither an entrypoint nor a command is refused with `image_has_no_command`.
+
+**The deployment order.** The controller must have the release call before the runner's flags are turned on. A controller without it never sends a release, so every gated job would sit held until its lease deadline. Install the shim and the directory, upgrade the controller and check it, then restart the runner with the flags (the overlay).
+
+**Not run on a host:** the shim as PID 1 of a container, where it has no SIGTERM handler (the runner kills a held container instead of stopping it, so no stop waits the 10 s grace; the fake engine does not show PID 1 behaviour); an image with `/.stratum` in its own layers or as a symlink, whose bind targets resolve through the image; the rootless daemon binding the shim file and the release directory; the shim under a read-only root, all capabilities dropped and no-new-privileges, in scratch, distroless and musl images; the scope staying in place with the final limits while the job is held, and the 2 s poll being enough; a fast successful exit, failed verification with no payload side effect, and an interrupted start (the runner killed between start and release, and again after the marker was written), each on a real rootless daemon.
+
 ## Known issues in `0.1.0-alpha.18`: the egress overlay
 
 Both were found on a real host ([record](../docs/evidence/step-4f/alpha18-host-run.md)). The first stops the node; the second stops a job's egress. The record shows that the node did not report ready and that the volume was worked round by hand; the log line quoted below is not in the captured output.
