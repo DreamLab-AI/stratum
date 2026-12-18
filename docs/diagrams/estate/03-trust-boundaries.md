@@ -14,6 +14,7 @@ sources:
   - crates/stratum-gate/src/lib.rs
   - crates/stratum-signer/src/lib.rs
   - crates/stratum-signer/src/server.rs
+  - crates/stratum-runner/src/start_gate.rs
   - crates/stratum-pod-proxy/src/lib.rs
   - crates/stratum-egress/src/lib.rs
   - crates/stratum-hub/src/lib.rs
@@ -129,7 +130,7 @@ The lease and runner sockets are set to 0660 (`deploy/tenant-compose.yml:95`, `c
 
 The runner's optional job start gate widens the list of what a job can mount. It is off by default and the README says that nothing in it has been run on a host (`deploy/README.md:254`). With it on, a job's container also has the shim and a release directory bound in, which the operator installs on the host and layers in through `deploy/tenant-compose.gate.yml` so that the runner and the tenant daemon see the same paths (`deploy/README.md:260-262`).
 
-**Open:** whether a gated job sees only its own `<dir>/<lease>/` release subdirectory or the whole release directory. The README says the runner makes a subdirectory per lease and that nothing else may write there (`deploy/README.md:260`), but does not say what is bound into the job, and the runner's source is outside this topic's sources.
+A gated job sees only its own lease's release subdirectory, and sees it read-only: the runner binds the shim and that one subdirectory into the job, both read-only (`crates/stratum-runner/src/start_gate.rs:345`, `crates/stratum-runner/src/start_gate.rs:354`). The README does not say this; it says only that the runner makes a subdirectory per lease and that nothing else may write there (`deploy/README.md:260`).
 
 ## ES-03.4 The workspace with no network and its host sockets
 
