@@ -6,7 +6,7 @@
 
 Give a teammate a coding workspace, run a report every morning or share a folder with someone on another node. Each member signs requests with their own Nostr key. Files live in a [Solid pod](https://solidproject.org/). The operator approves software and controls the host, so [host trust matters](#who-you-trust).
 
-**Rust** · **AGPL-3.0-only** · [Alpha.28 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.28) · [Set up a node](docs/guides/quick-start.md) · [Open the TUI](#operator-tui) · [Host results](#maturity)
+**Rust** · **AGPL-3.0-only** · [Alpha.29 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.29) · [Set up a node](docs/guides/quick-start.md) · [Open the TUI](#operator-tui) · [Host results](#maturity)
 
 ## At a glance
 
@@ -199,7 +199,7 @@ Stewards can invite people. Operators can also suspend access and free a departe
 
 Stratum is **alpha software**. Three nodes [migrated to alpha.28](docs/evidence/step-5/alpha28-host-run.md), including one with two active calendar schedules. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The vault trial covered a handful of notes on one machine. The time-zone trial awaits the 2027 clock changes. See the [external source review](docs/reviews/2026-12-external-review.md) for findings and their disposition.
 
-**Nothing new in alpha.29 has been run on a host.** `0.1.0-alpha.29` is on crates.io and has no GitHub release yet; it adds no store schema change ([upgrade notes](deploy/README.md#upgrading-from-010-alpha28)).
+**Nothing new in alpha.29 has been run on a host.** `0.1.0-alpha.29` is the latest pre-release, on GitHub and crates.io; it adds no store schema change ([upgrade notes](deploy/README.md#upgrading-from-010-alpha28)).
 
 **Upgrading from alpha.27? Back up first.** Alpha.28 moves the store from schema 10 to 11. The change is one way. Rollback requires restoring the backup. Upgrade `stratum` and `stratum-deploy` together if you use both. Read the [upgrade guide](deploy/README.md) and [outstanding host checks](deploy/README.md#what-has-not-been-run-on-a-host-alpha28).
 
