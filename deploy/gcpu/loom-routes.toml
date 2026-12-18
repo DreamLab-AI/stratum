@@ -34,4 +34,8 @@ base_url = "http://127.0.0.1:8084/mcp"
 api = "mcp"
 locality = "local"
 data_class = "internal"
-tools = ["loom.manifest", "loom.browse", "loom.resolve", "loom.sparql", "loom.neighbours", "loom.paths"]
+# `loom.sparql` is left out on purpose: the Loom runs a SPARQL query
+# synchronously on a worker with no deadline, so one member's expensive query
+# can stall the Loom for everyone, and the gateway's timeout does not stop the
+# work. Add it to this list only after the Loom bounds queries with a deadline.
+tools = ["loom.manifest", "loom.browse", "loom.resolve", "loom.neighbours", "loom.paths"]

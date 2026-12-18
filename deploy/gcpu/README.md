@@ -64,13 +64,36 @@ for `api = "mcp"` and `tools`, so leave the `loom-tools` table out of the file
 until the gateway is upgraded, and remove it before any downgrade.
 
 The `loom-tools` route (`api = "mcp"`) lets a member's agents call the Loom's
-corpus tools (`loom.manifest`, `loom.browse`, `loom.resolve`, `loom.sparql`,
+corpus tools (`loom.manifest`, `loom.browse`, `loom.resolve`,
 `loom.neighbours`, `loom.paths`) through the member's gateway socket, at
 `POST /mcp/loom-tools`. The gateway holds the route's key and counts each call
 in its usage ledger. The Loom sees one caller for every member, so that ledger is
 the only per-member record of tool use. The behaviour, limits and charges are on
 the [gateway page](../../docs/crates/stratum-gateway.md#tool-routes) and in
 [D27](../../docs/design/gateway-tools.md).
+
+**`loom.sparql` is not in the allowlist, on purpose.** The Loom runs a SPARQL
+query synchronously on a worker with no deadline, so one member's expensive query
+can stall the Loom for everyone, and the gateway's timeout frees the member's slot
+without stopping the work. To add it back, put `"loom.sparql"` in the route's
+`tools` list and restart the gateway; do that only once the Loom bounds queries
+with a deadline.
+
+**Run the Loom on loopback.** Its default bind is all interfaces. On the HP set
+`LOOM_FACADE_BIND=127.0.0.1`, or turn caller tokens on, so that the gateway's grants
+and budgets cannot be bypassed from elsewhere on the network.
+
+**Budget the tool calls.** `initialize`, `ping` and `tools/list` are not charged,
+and a member with no budget covering `loom-tools` has unlimited tool calls. Give
+each member who has the route a budget such as:
+
+```toml
+[[member.budget]]
+name = "tools"
+period = "day"
+requests = 500
+routes = ["loom-tools"]
+```
 
 To point a member's harnesses at it, add the opt-in fragment
 [loom-tools.profile.inc.toml](loom-tools.profile.inc.toml) to that member's

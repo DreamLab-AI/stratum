@@ -66,7 +66,7 @@ A refusal has one shape, which clients of both API styles read: `{"type": "error
 | `ledger_unavailable` | 503 | Usage cannot be written, so nothing is sent. |
 | `request_too_large` | 413 | The body is over `max_request_bytes`. |
 | `request_timeout` | 408 | The request body did not arrive within `body_timeout_secs`. |
-| `invalid_request` | 400 | The body is not a JSON object naming a model, has more than 128 top-level fields, asks for `n` above 128, or its output limit is above the route's. On a tool route: the body is not one JSON-RPC 2.0 object (a batch is refused), `id` is not a string or a whole number, a notification other than the two carried, or `params.name` of a `tools/call` is missing. |
+| `invalid_request` | 400 | The body is not a JSON object naming a model, has more than 128 top-level fields, asks for `n` above 128, or its output limit is above the route's. On a tool route: the body is not one JSON-RPC 2.0 object (a batch is refused), `id` is not a string or a whole number, a notification other than the two carried, `jsonrpc` is not `"2.0"`, `method` is not a string, `params` of a `tools/call` is not an object, or `params.name` is missing or not a string. |
 | `upstream_unreachable` | 502 | The upstream did not resolve, resolved to no address of the route's kind, refused the connection or failed TLS. Nothing was sent. |
 | `upstream_auth_failed` | 502 | The upstream answered 401 or 403. Its body is not passed on. |
 | `upstream_timeout` | 504 | The upstream did not begin to answer, or stopped. |
@@ -130,7 +130,7 @@ base_url = "http://127.0.0.1:8084/mcp"
 api = "mcp"
 locality = "local"
 data_class = "internal"
-tools = ["loom.manifest", "loom.browse", "loom.resolve", "loom.sparql", "loom.neighbours", "loom.paths"]
+tools = ["loom.manifest", "loom.browse", "loom.resolve", "loom.neighbours", "loom.paths"]
 # key_file = "/etc/stratum/gateway/loom-tools.key"   # when the Loom's caller tokens are on
 ```
 
@@ -140,7 +140,9 @@ The route is granted to a member like any other. The member's agent sends `POST 
 
 **Order of checks.** The route from the path (one `404 route_not_found` for every miss), then the method (`POST` only, `405` otherwise), then the member's in-flight slot and byte room, which tool calls share with chat, then consent for a `remote` route, then the body, then, for a `tools/call` only, whether usage can be written and whether a budget has a request left.
 
-**What comes back.** Whole, never streamed. The answer must be `application/json` and a JSON-RPC 2.0 object whose `id` equals the request's (as values, not text) with exactly one of `result` and `error`; otherwise `502 upstream_error`. A JSON-RPC `error` from the upstream is passed on unchanged. A `tools/list` result is cut to the route's `tools`; its other fields are kept. An answer holding the route's key is withheld, as for chat. No `Mcp-Session-Id` is sent or returned, so an upstream that needs sessions, server-sent events, sampling or elicitation does not work through a tool route.
+**Before the body.** A request that carries an `Origin` header is `403 origin_not_allowed`, and one whose `content-type` is not `application/json` (parameters allowed) is `415 unsupported_media_type`; nothing is sent upstream or charged. No harness CLI sends `Origin`; this keeps web pages in a workspace off the route. The chat endpoints do not check `Origin`: a known limit.
+
+**What comes back.** Whole, never streamed. The answer must be `application/json` and a JSON-RPC 2.0 object whose `id` equals the request's (as values, not text) with exactly one of `result` and `error`; otherwise `502 upstream_error`. A 202 is not an answer to a request with an id and is `502 upstream_error`, charged like any 2xx that was not usable. A JSON-RPC `error` from the upstream must be an object with an integer `code`, and is then passed on unchanged. An upstream non-2xx answer reaches the member with its status and body unchanged and is not charged, as on chat. A `tools/list` result is cut to the route's `tools`; its other fields are kept. An answer holding the route's key is withheld, as for chat. No `Mcp-Session-Id` is sent or returned, so an upstream that needs sessions, server-sent events, sampling or elicitation does not work through a tool route.
 
 **Charges.**
 
@@ -153,7 +155,7 @@ The route is granted to a member like any other. The member's agent sends `POST 
 
 The ledger row is `(member, day, route, tool name)` with `requests` and no tokens or cost; `GET /stratum/usage` shows it with the chat rows. The log line `request` for a tool route also carries `method`, `tool` and `rpc_error` (the JSON-RPC error code, or `none`). The ledger keeps no error code.
 
-**What the gateway does not do to results.** It passes tool results and the server's `initialize` instructions on unchanged. It does not scan, sanitise or label them, and it does not inspect SPARQL: the Loom's own checks apply to every query. Text a reviewer gets into the corpus can reach a member's agent through this path. What guards against that is the harness's treatment of tool results and the corpus's governance (D11), not the gateway.
+**What the gateway does not do to results.** It passes tool results and the server's `initialize` instructions on unchanged. It does not scan, sanitise or label them, and it does not inspect SPARQL. The shipped HP route leaves `loom.sparql` out, because the Loom evaluates a query with no deadline and the gateway's timeout does not stop that work; the Loom's own limits are not a backstop for it. Text a reviewer gets into the corpus can reach a member's agent through this path. What guards against that is the harness's treatment of tool results and the corpus's governance (D11), not the gateway.
 
 **Who the Loom sees.** Every member reaches the Loom with the route's one credential, so the Loom cannot tell members apart. The gateway ledger is the only per-member record of tool use. Give the gateway its own `read` token for this route, apart from the chat route's.
 

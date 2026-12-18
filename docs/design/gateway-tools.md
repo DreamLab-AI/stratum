@@ -34,6 +34,14 @@ The operator agreed the decision above and asked for it to be built. These point
 - There is no listing endpoint for tool routes.
 - Per-member identity at the Loom is not provided. It is not needed while the corpus is shared by the node.
 
+### Known limits
+
+- The scan for a leaked key reads the raw bytes, so a JSON-escaped copy of the key in an answer is not caught.
+- There is no cap across members on one route: a route's in-flight limit is each member's own.
+- `loom.sparql` is not in the shipped HP allowlist. The Loom evaluates a SPARQL query synchronously with no deadline, so one member's expensive query can stall the Loom for every member, and the gateway's timeout frees the member's slot but does not stop the work. The Loom's own limits are not a backstop for this. It should be added only after the Loom bounds queries with a deadline.
+- A member with no budget covering the tool route has unlimited tool calls.
+- A request that names an `Origin`, or is not `application/json`, is refused on tool routes only. The chat endpoints do not check `Origin`.
+
 ### Not done, not verified
 
 - No host has run it. No stock MCP client (Claude Code, Codex, OpenCode, Antigravity) has been pointed at it; the gateway closes each member connection after one request, which a stock client is expected to tolerate and which is untested.
