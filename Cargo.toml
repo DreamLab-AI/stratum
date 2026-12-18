@@ -18,6 +18,7 @@ authors = ["DreamLab AI"]
 # Sibling crates are pinned exactly because pre-release versions are not
 # semver-compatible with one another.
 [workspace.dependencies]
+stratum-animation = { version = "=0.1.0-alpha.29", path = "crates/stratum-animation" }
 stratum-node-core = { version = "=0.1.0-alpha.29", path = "crates/stratum-node-core" }
 stratum-node-config = { version = "=0.1.0-alpha.29", path = "crates/stratum-node-config" }
 stratum-store = { version = "=0.1.0-alpha.29", path = "crates/stratum-store" }

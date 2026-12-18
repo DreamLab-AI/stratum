@@ -1302,7 +1302,7 @@ Build the static workspace binaries for the worker architecture from a clean Str
 
 ```sh
 T=x86_64-unknown-linux-musl   # use aarch64-unknown-linux-musl on arm64
-cargo build --locked --release --target "$T" -p stratum-skills -p stratum-egress -p stratum-floor -p stratum-sessions
+cargo build --locked --release --target "$T" -p stratum-skills -p stratum-egress -p stratum-floor -p stratum-sessions -p stratum-animate
 B=target/$T/release
 "$B/stratum-skills" build --strict --source "$SKILLS" --catalogue "$SKILLS/catalogue.toml" --out "$STORE"
 ```
@@ -1317,7 +1317,7 @@ For routine workspace builds set `TOOLCHAIN_IMAGE` to a trusted, architecture-ma
 "$B/stratum-skills" bundle --toolchain-image "$TOOLCHAIN_IMAGE" \
   --template deploy/Dockerfile.workspace.workhorse --out "$CTX" \
   --binary "$B/stratum-ws-bridge" --binary "$B/stratum-skills" --binary "$B/stratum-floor" --binary "$B/stratum-sessions" \
-  --binary deploy/workspace/stratum-animate \
+  --binary "$B/stratum-animate" \
   --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml --etc deploy/workhorse/meta-tools.toml \
   --etc deploy/workspace/tmux.conf --etc deploy/workspace/sessions.toml \
   --etc deploy/workspace/stratum-workspace-attach.sh

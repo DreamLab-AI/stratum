@@ -9,6 +9,11 @@ governing:
 adrs: [D09]
 sources:
   - deploy/workspace/stratum-animate
+  - crates/stratum-animate/src/main.rs
+  - crates/stratum-animate/src/telemetry.rs
+  - crates/stratum-animation/src/lib.rs
+  - crates/stratum-animation/src/voice.rs
+  - crates/stratum-animation/src/canvas.rs
   - crates/stratum-sessions/src/main.rs
   - crates/stratum-sessions/src/declare.rs
   - crates/stratum-sessions/src/plan.rs
@@ -178,12 +183,12 @@ flowchart TB
 ```mermaid
 flowchart TB
     A["Member adds a tab with its own command<br/>crates/stratum-sessions/src/declare.rs:279"]
-    B{"Visible in tmux?<br/>deploy/workspace/stratum-animate:241"}
-    C["Wait for a viewer or key press<br/>deploy/workspace/stratum-animate:253"]
-    D["Read local telemetry snapshots<br/>deploy/workspace/stratum-animate:273"]
-    E["Generate a character or terrain locally<br/>deploy/workspace/stratum-animate:139"]
-    F["Write changed terminal rows<br/>deploy/workspace/stratum-animate:230"]
-    G["Optional recording from a single snapshot<br/>deploy/workspace/stratum-animate:310"]
+    B{"Visible in tmux?<br/>crates/stratum-animate/src/main.rs:105"}
+    C["Wait for a viewer or key press<br/>crates/stratum-animate/src/main.rs:135"]
+    D["Read local telemetry snapshots<br/>crates/stratum-animate/src/main.rs:176"]
+    E["Generate a character or terrain locally<br/>crates/stratum-animation/src/voice.rs:95"]
+    F["Write changed terminal rows<br/>crates/stratum-animate/src/main.rs:64"]
+    G["Optional recording from a single snapshot<br/>crates/stratum-animate/src/main.rs:82"]
     A --> B
     B -->|Hidden after first frame| C
     B -->|Federation| D
@@ -193,6 +198,6 @@ flowchart TB
     A -->|cast option| G
 ```
 
-**What it shows.** A member can run a visual tool in a normal tab. The federation view reads the same frame files as other telemetry viewers. It marks a missing expected peer as awaiting a frame. The positions are illustrative. CPU, memory and sample age come from the files (`deploy/workspace/stratum-animate:180`).
+**What it shows.** A member can run a visual tool in a normal tab. The federation view reads the same frame files as other telemetry viewers. It marks a missing expected peer as awaiting a frame. The positions are illustrative. CPU, memory and sample age come from the files (`crates/stratum-animation/src/lib.rs:150`).
 
-**Why it is this way.** Reading a frame signals demand for remote samples. After the initial draw, the idle loop checks visibility before polling again (`deploy/workspace/stratum-animate:253`). The character simulates voice states locally. A federation recording includes the displayed aliases and readings, so use synthetic fixtures for a public demonstration.
+**Why it is this way.** Reading a frame signals demand for remote samples. After the initial draw, the idle loop checks visibility before polling again (`crates/stratum-animate/src/main.rs:135`). The capybara simulates voice states locally. A federation recording includes the displayed aliases and readings, so use synthetic fixtures for a public demonstration.

@@ -6,19 +6,19 @@ Attach from a laptop, leave a build running and pick it up from another terminal
 
 [Set up a node](docs/guides/quick-start.md) · [Join a workspace](#ai-coding-workspaces) · [Explore the operator TUI](#operator-tui) · [Architecture diagrams](docs/diagrams/README.md) · [Release history](https://github.com/DreamLab-AI/stratum/releases)
 
-<img src="assets/tour/terminal.gif" width="100%" alt="Four sample peers orbit a globe with CPU and memory readings. A radio character cycles through voice states, then a terrain scene scrolls past.">
+<img src="assets/tour/terminal.gif" width="100%" alt="Four sample peers orbit a globe with CPU and memory readings. A capybara cycles through eight poses in a hot spring, then a terrain scene scrolls past.">
 
 *The optional animation tab, rendered with synthetic readings.* The federation scene follows host telemetry. The voice character and terrain run locally. [See how the tab works](docs/diagrams/workspace/03-the-session-plane.md#ws-036-optional-animation-tab) · [Reproduce this preview](assets/tour/render-terminal.py)
 
 ### Try it from a checkout
 
-Run the animation with Python 3 in a UTF-8 terminal. No account or running node is needed for the character and terrain.
+Run the animation with Cargo in a UTF-8 terminal. No account or running node is needed for the character and terrain.
 
 ```sh
 ./deploy/workspace/stratum-animate voice
 ```
 
-Press **1** for federation, **2** for voice, **3** for terrain, **Space** to pause and **Q** to quit. [Install it in a workspace](docs/guides/workspace-defaults.md#terminal-animations) to see available peers. [View a static workspace diagram](assets/tour/workspace.svg).
+Press **1** for federation, **2** for the capybara, **V** for the next pose, **3** for terrain, **Space** to pause and **Q** to quit. [Install it in a workspace](docs/guides/workspace-defaults.md#terminal-animations) to see available peers. [View a static workspace diagram](assets/tour/workspace.svg).
 
 **Rust** · **AGPL-3.0-only** · [Alpha.29 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.29) · [Host results](#maturity)
 

@@ -378,7 +378,9 @@ The allowlisting proxy takes `--allow <pattern>` (repeatable), `--allowlist-file
 ### Terminal animations
 
 The workhorse bundle can include [stratum-animate](../../deploy/workspace/stratum-animate).
-It uses Python 3 and a UTF-8 terminal with braille glyphs. Add a member tab in
+Build it with `cargo build --locked --release -p stratum-animate` and bundle
+the resulting binary. The [Rust renderer](../../crates/stratum-animation)
+uses a UTF-8 terminal with Braille glyphs. Add a member tab in
 `/workspace/.stratum-auth/sessions.toml` with an unused order, then run
 `stratum-sessions check` and `stratum-sessions apply --reorder`.
 
@@ -391,9 +393,11 @@ command = ["/usr/local/bin/stratum-animate"]
 on_exit = "restart"
 ```
 
-Press **1** for the federation, **2** for the voice character, or **3** for
-terrain. Space pauses and resumes. **V** cycles through idle, listening,
-thinking, speaking and automatic mode in the simulated voice scene. There
+Press **1** for the federation, **2** for the capybara, or **3** for
+terrain. Space pauses and resumes. The Voice scene changes pose every four seconds.
+**V** advances one pose and holds it. The cycle includes idle, listening,
+thinking, speaking, delighted, startled, shy and sleepy. Press **2** to
+restart automatic playback. There
 is no microphone or voice connection. **Q** quits. Run `stratum-sessions apply`
 to restart an exited tab.
 
@@ -403,8 +407,8 @@ service. Remote samples normally arrive every 150 seconds. Samples over 330 seco
 illustrative. CPU and RAM come from the named hosts. Use `--telemetry DIR`
 to point at a fixture directory.
 
-Generate a 16-second terminal recording with
-`stratum-animate voice --cast /workspace/exchange/voice.cast`.
+Record all eight poses in 32 seconds with
+`stratum-animate voice --seconds 32 --cast /workspace/exchange/voice.cast`.
 The output is asciicast v2 at 100 columns by 32 rows. Choose a new file
 each time. Federation recordings include host aliases and a snapshot of
 utilisation. Review them before sharing. Use `--seconds 8 --fps 15` to
@@ -432,7 +436,7 @@ git fetch origin
 mkdir -p /workspace/changes
 git worktree add -b feature/terminal /workspace/changes/terminal origin/main
 cd /workspace/changes/terminal
-python3 deploy/workspace/check-animation.py
+cargo test --locked -p stratum-animation -p stratum-animate
 git status --short
 ```
 

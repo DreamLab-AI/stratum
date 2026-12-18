@@ -3105,6 +3105,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "stratum-animate"
+version = "0.1.0-alpha.29"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossterm",
+ "serde_json",
+ "signal-hook",
+ "stratum-animation",
+ "tempfile",
+]
+
+[[package]]
+name = "stratum-animation"
+version = "0.1.0-alpha.29"
+
+[[package]]
 name = "stratum-controller"
 version = "0.1.0-alpha.29"
 dependencies = [

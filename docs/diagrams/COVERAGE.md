@@ -845,6 +845,11 @@ Revision labels are author declarations. This index checks structure and referen
 | `deploy/workspace/check-binaries-load.sh` | [WS-03](workspace/03-the-session-plane.md) |
 | `deploy/workspace/check-fleet.sh` | [WS-03](workspace/03-the-session-plane.md) |
 | `deploy/workspace/sessions.toml` | [WS-03](workspace/03-the-session-plane.md) |
+| `crates/stratum-animate/src/main.rs` | [WS-03](workspace/03-the-session-plane.md) |
+| `crates/stratum-animate/src/telemetry.rs` | [WS-03](workspace/03-the-session-plane.md) |
+| `crates/stratum-animation/src/canvas.rs` | [WS-03](workspace/03-the-session-plane.md) |
+| `crates/stratum-animation/src/lib.rs` | [WS-03](workspace/03-the-session-plane.md) |
+| `crates/stratum-animation/src/voice.rs` | [WS-03](workspace/03-the-session-plane.md) |
 | `deploy/workspace/stratum-animate` | [WS-03](workspace/03-the-session-plane.md) |
 | `deploy/workspace/stratum-fleet` | [WS-03](workspace/03-the-session-plane.md) |
 | `deploy/workspace/stratum-workspace-attach.sh` | [WS-03](workspace/03-the-session-plane.md) |
@@ -1318,4 +1323,4 @@ Revision labels are author declarations. This index checks structure and referen
 - `deploy/host/tests/workspace-socket-mounts.sh`
 - `deploy/workhorse/meta-tools.toml`
 - `deploy/workhorse/tools-compat.toml`
-- `deploy/workspace/check-animation.py`
+- `crates/stratum-animate/tests/cast.rs`

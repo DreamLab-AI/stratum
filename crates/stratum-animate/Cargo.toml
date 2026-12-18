@@ -1,0 +1,25 @@
+[package]
+name = "stratum-animate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+description = "Interactive terminal and asciicast player for Stratum scenes"
+
+[lints]
+workspace = true
+
+[dependencies]
+stratum-animation.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
