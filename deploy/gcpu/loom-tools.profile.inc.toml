@@ -1,0 +1,24 @@
+# Opt-in profile fragment for the HP: the Ontology Loom's corpus tools, through
+# the member's model gateway. Not part of the default workhorse profile.
+#
+# Append it to a private profile only after the node's gateway has a route of
+# the `mcp` API named `loom-tools` (deploy/gcpu/loom-routes.toml) and that route
+# is granted to the member:
+#
+#   cat deploy/workhorse/profile.toml deploy/gcpu/loom-tools.profile.inc.toml > "$owner/profile.toml"
+#
+# When the member's gateway socket is mounted, the projector writes one MCP
+# server of type "http" into every harness's configuration (Claude Code, Codex,
+# OpenCode and Antigravity). Without the socket the feature is left out whole.
+#
+# The feature checks that the socket exists and nothing more. A member who is
+# not granted the route gets a server that fails at `initialize` with a 404.
+# No header is written: the gateway holds the Loom's credential and reads
+# nothing a harness sends as one.
+[[feature]]
+name = "loom-tools"
+requires = ["socket:/run/gateway/gateway.sock"]
+
+[feature.mcp.loom]
+type = "http"
+url = "http://127.0.0.1:8119/mcp/loom-tools"

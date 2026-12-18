@@ -12,7 +12,10 @@ five-minute idle timeout. No TCP listener, workspace mount or pod grant is added
 `/etc/stratum/gateway.toml`. Verify the model ID on both loopback
 `/v1/models` endpoints before using it or swapping models. Back up the
 current configuration. Replace the old test route with the fragment and grant
-`routes = ["house", "loom"]` to the intended members. Keep their budgets,
+`routes = ["house", "loom", "loom-tools"]` to the intended members (the third
+only once the gateway is newer than alpha.29). The third
+route carries the Loom's ontology tools (see [below](#the-looms-tools-for-members-agents)),
+and a member needs its grant separately from `loom`'s. Keep their budgets,
 socket settings, consent file and ledger. Check the complete file with
 `sudo stratum-gateway check --config /etc/stratum/gateway.toml` before restarting
 `stratum-gateway`. A restart interrupts outstanding requests.
@@ -33,20 +36,84 @@ with `stream: true`. To stream through the façade, include
 `"loom_options":{"scaffold":false}` in the chat request. This bypasses grounding.
 Switching either backend requires updating the corresponding upstream alias.
 
-**If Loom caller tokens are turned on.** The fragment has no `key_file`, which
-is right while the Loom on the HP runs without `LOOM_AUTH_TOKENS_FILE` (its
-default, and the state these routes were tested in). With that variable set, the
-Loom asks for a bearer token on every route except `GET /health`, so the `loom`
-route answers `502 upstream_auth_failed` until it carries one. Before turning
-tokens on, add a line for the gateway to the Loom's token file, put the token in
-a root-owned file of mode 0600, and name it in the route as
-`key_file = "/etc/stratum/gateway/loom.key"` (the path is an example). The
-gateway reads the key at start, so restart it, then turn the tokens on. The
-`house` route goes to llama.cpp on 8085 and is not affected. The gateway forwards
-chat requests only, so the Loom's ontology tools (`POST /mcp`) are not reachable
-through either route. Not run on the HP.
+**If Loom caller tokens are turned on.** The fragment's `loom` and `loom-tools`
+routes have no `key_file`, which is right while the Loom on the HP runs without
+`LOOM_AUTH_TOKENS_FILE` (its default, and the state these routes were tested in).
+With that variable set, the Loom asks for a bearer token on every route except
+`GET /health`, so both routes answer `502 upstream_auth_failed` until they carry
+one. Give each route its own token, so the Loom's log can tell chat from tool
+traffic: add two lines to the Loom's token file, each with scope `read` (the tools
+endpoint, `POST /mcp`, needs nothing more, and neither route needs `attest`).
+Put each token in a root-owned file of mode 0600 and name it in its route as
+`key_file = "/etc/stratum/gateway/loom.key"` and
+`key_file = "/etc/stratum/gateway/loom-tools.key"` (the paths are examples).
+Do it in this order, key first and tokens after: add the lines to the Loom's
+token file, add both `key_file`s, restart the gateway (it reads keys at start),
+then turn the Loom's tokens on. Until that last step the Loom ignores the
+header, so nothing breaks in between. The `house` route goes to llama.cpp on 8085
+and is not affected. Not run on the HP.
+
 GCPU executes tools independently. Its documented [Qwen4 setup](https://github.com/Generated-Computers/GCPU/blob/ef6cfbfdf996985dfa1f06dc0793df7989f6329b/docs/QWEN4_SETUP.md)
 uses a 60 GB FP8 checkpoint. The HP has two 24 GiB cards and serves GGUF with llama.cpp.
+
+## The Loom's tools for members' agents
+
+**The route needs a gateway built after `0.1.0-alpha.29`** (unreleased when this
+was written). An alpha.29 or older gateway refuses the whole configuration file
+for `api = "mcp"` and `tools`, so leave the `loom-tools` table out of the file
+until the gateway is upgraded, and remove it before any downgrade.
+
+The `loom-tools` route (`api = "mcp"`) lets a member's agents call the Loom's
+corpus tools (`loom.manifest`, `loom.browse`, `loom.resolve`,
+`loom.neighbours`, `loom.paths`) through the member's gateway socket, at
+`POST /mcp/loom-tools`. The gateway holds the route's key and counts each call
+in its usage ledger. The Loom sees one caller for every member, so that ledger is
+the only per-member record of tool use. The behaviour, limits and charges are on
+the [gateway page](../../docs/crates/stratum-gateway.md#tool-routes) and in
+[D27](../../docs/design/gateway-tools.md).
+
+**`loom.sparql` is not in the allowlist, on purpose.** The Loom runs a SPARQL
+query synchronously on a worker with no deadline, so one member's expensive query
+can stall the Loom for everyone, and the gateway's timeout frees the member's slot
+without stopping the work. To add it back, put `"loom.sparql"` in the route's
+`tools` list and restart the gateway; do that only once the Loom bounds queries
+with a deadline.
+
+**Run the Loom on loopback.** Its default bind is all interfaces. On the HP set
+`LOOM_FACADE_BIND=127.0.0.1`, or turn caller tokens on, so that the gateway's grants
+and budgets cannot be bypassed from elsewhere on the network.
+
+**Budget the tool calls.** `initialize`, `ping` and `tools/list` are not charged,
+and a member with no budget covering `loom-tools` has unlimited tool calls. Give
+each member who has the route a budget such as:
+
+```toml
+[[member.budget]]
+name = "tools"
+period = "day"
+requests = 500
+routes = ["loom-tools"]
+```
+
+To point a member's harnesses at it, add the opt-in fragment
+[loom-tools.profile.inc.toml](loom-tools.profile.inc.toml) to that member's
+private profile. It is not part of the default workhorse profile:
+
+```sh
+cat deploy/workhorse/profile.toml deploy/gcpu/loom-tools.profile.inc.toml > "$owner/profile.toml"
+```
+
+Then reattach. With the gateway socket mounted, each of Claude Code, Codex,
+OpenCode and Antigravity gets one HTTP MCP server named `loom` at
+`http://127.0.0.1:8119/mcp/loom-tools`. The feature checks that the socket
+exists and nothing more: a member who has not been granted `loom-tools` gets a
+server that fails at `initialize` with a 404. To cap a member's use, add
+`requests = <n>` to one of their `[[member.budget]]` tables; it counts calls and
+also chat requests on the routes that budget covers.
+
+Not run on the HP. The projection is tested for all four harnesses, and the
+gateway against a stand-in tool server. No stock client has been pointed at
+the route, and the Loom itself has not answered through it.
 
 ## DeepSeek V4.1 Flash on the HP
 

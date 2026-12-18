@@ -2214,6 +2214,81 @@ fn gateway_the_shipped_profile_points_opencode_and_only_opencode_at_the_gateway(
     }
 }
 
+/// The opt-in `loom-tools` fragment (D27): when the member's gateway socket
+/// is mounted, every harness gets one `http` MCP server that points at the
+/// gateway's tool route; without the socket none does, and the default
+/// profile never writes it.
+#[test]
+fn gateway_loom_tools_fragment_projects_an_http_server_into_all_four_harnesses() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    const FRAGMENT: &str = include_str!("../../../../deploy/gcpu/loom-tools.profile.inc.toml");
+    const SOCKET: &str = "socket:/run/gateway/gateway.sock";
+    const URL: &str = "http://127.0.0.1:8119/mcp/loom-tools";
+    let files = [
+        ".claude.json",
+        ".mcp.json",
+        ".codex/config.toml",
+        ".gemini/config/mcp_config.json",
+        ".config/opencode/opencode.json",
+    ];
+    let profile = format!("{SHIPPED}\n{FRAGMENT}");
+
+    // The default profile never names the route, with or without a socket.
+    let default = Fx::seeded();
+    default.run(Some(SHIPPED), &[SOCKET]);
+    for rel in files {
+        assert!(!default.read(rel).contains("loom-tools"), "{rel}");
+    }
+
+    // The fragment with the socket: one server in each harness's own file.
+    let up = Fx::seeded();
+    let out = up.run(Some(&profile), &[SOCKET]);
+    assert!(
+        out.report.clashes.is_empty() && out.report.refused.is_empty(),
+        "{:?}",
+        out.report
+    );
+    let feature = out
+        .report
+        .features
+        .iter()
+        .find(|f| f.name == "loom-tools")
+        .expect("the feature is in the report");
+    assert_eq!(feature.status, Status::Applied, "{:?}", feature.reasons);
+    for rel in files {
+        let config = up.read(rel);
+        assert_eq!(config.matches(URL).count(), 1, "{rel}: {config}");
+    }
+
+    // Without the socket it is left out whole, with a reason.
+    let down = Fx::seeded();
+    let out = down.run(Some(&profile), &[]);
+    let feature = out
+        .report
+        .features
+        .iter()
+        .find(|f| f.name == "loom-tools")
+        .expect("the feature is in the report");
+    assert_ne!(feature.status, Status::Applied);
+    assert!(
+        feature
+            .reasons
+            .iter()
+            .any(|r| r.contains("/run/gateway/gateway.sock")),
+        "{:?}",
+        feature.reasons
+    );
+    for rel in files {
+        assert!(!down.read(rel).contains("loom-tools"), "{rel}");
+    }
+
+    // Taking the fragment away again removes the server.
+    up.run(Some(SHIPPED), &[SOCKET]);
+    for rel in files {
+        assert!(!up.read(rel).contains("loom-tools"), "{rel} after removal");
+    }
+}
+
 // ---- agy reads ~/.gemini/config/mcp_config.json (P8) -------------------------------
 
 /// What `agy` 1.5.20 wrote for four servers (invented names, `example.org`):

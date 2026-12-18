@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::config::{Config, Locality};
+use crate::config::{Api, Config, Locality};
 use crate::consent::{Consents, Verdict};
 use crate::ledger::{Clock, Ledger, LedgerError};
 use crate::lock::{InstanceLock, LockError, SOCKET_LOCK, STATE_LOCK};
@@ -201,16 +201,23 @@ pub fn describe(config: &Config) -> Result<Vec<String>, StartError> {
             } else {
                 "no key"
             };
-            let models: Vec<&str> = route.models.iter().map(|m| m.name.as_str()).collect();
+            let (offers, names): (&str, Vec<&str>) = if route.api == Api::Mcp {
+                ("tools", route.tools.iter().map(String::as_str).collect())
+            } else {
+                (
+                    "models",
+                    route.models.iter().map(|m| m.name.as_str()).collect(),
+                )
+            };
             lines.push(format!(
-                "  route {} ({} {}, {} at {}, class {}, {key}): {standing}; models {}",
+                "  route {} ({} {}, {} at {}, class {}, {key}): {standing}; {offers} {}",
                 route.name,
                 route.api.as_str(),
                 route.locality.as_str(),
                 if route.tls { "https" } else { "http" },
                 route.host,
                 route.data_class,
-                models.join(", ")
+                names.join(", ")
             ));
         }
         for budget in &member.budgets {
@@ -218,11 +225,12 @@ pub fn describe(config: &Config) -> Result<Vec<String>, StartError> {
                 value.map_or_else(String::new, |value| format!(" {name}={value}"))
             };
             lines.push(format!(
-                "  budget {} per {}:{}{}",
+                "  budget {} per {}:{}{}{}",
                 budget.name,
                 budget.period.as_str(),
                 limit("tokens", budget.tokens),
-                limit("cost_micros", budget.cost_micros)
+                limit("cost_micros", budget.cost_micros),
+                limit("requests", budget.requests)
             ));
         }
         if member.budgets.is_empty() {

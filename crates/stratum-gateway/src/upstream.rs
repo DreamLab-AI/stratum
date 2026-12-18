@@ -233,6 +233,7 @@ mod tests {
             max_output_tokens: 1,
             stream_usage: true,
             max_tokens_field: None,
+            tools: Vec::new(),
         }
     }
 
