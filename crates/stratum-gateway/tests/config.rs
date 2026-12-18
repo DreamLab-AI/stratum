@@ -647,7 +647,7 @@ fn g44_existing_files_parse_unchanged() {
     // routes are renamed, since the fragment is meant to be appended to a
     // file that has none of these.
     let text = format!(
-        "{}\n{fragment}\n[[member]]\nid = \"{BOB}\"\nroutes = [\"house\", \"loom\"]\n",
+        "{}\n{fragment}\n[[member]]\nid = \"{BOB}\"\nroutes = [\"house\", \"loom\", \"loom-tools\"]\n",
         base(d)
             .replacen("name = \"house\"", "name = \"base-house\"", 1)
             .replacen("\"house\", \"provider\"", "\"base-house\", \"provider\"", 1)
@@ -668,7 +668,10 @@ fn g44_existing_files_parse_unchanged() {
         assert!(described.contains(line), "{line}\nin\n{described}");
     }
     assert!(
-        !described.contains("(mcp"),
-        "no tool route in it: {described}"
+        described.contains(
+            "route loom-tools (mcp local, http at 127.0.0.1, class internal, no key): usable; \
+             tools loom.manifest, loom.browse, loom.resolve, loom.sparql, loom.neighbours, loom.paths"
+        ),
+        "{described}"
     );
 }

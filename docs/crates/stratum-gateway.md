@@ -130,7 +130,7 @@ base_url = "http://127.0.0.1:8084/mcp"
 api = "mcp"
 locality = "local"
 data_class = "internal"
-tools = ["loom.manifest", "loom.browse", "loom.resolve", "loom.neighbours", "loom.paths"]
+tools = ["loom.manifest", "loom.browse", "loom.resolve", "loom.sparql", "loom.neighbours", "loom.paths"]
 # key_file = "/etc/stratum/gateway/loom-tools.key"   # when the Loom's caller tokens are on
 ```
 

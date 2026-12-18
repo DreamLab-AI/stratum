@@ -1,4 +1,4 @@
-# Route fragment for the HP. Grant both routes to the intended members.
+# Route fragment for the HP. Grant the routes to the intended members.
 [[route]]
 name = "house"
 base_url = "http://127.0.0.1:8085/v1"
@@ -16,3 +16,17 @@ locality = "local"
 data_class = "internal"
 models = [{ name = "loom", upstream = "qwen4-35b-a3b-uncensored-q8e6" }]
 max_output_tokens = 32768
+
+# The Loom's corpus tools (POST /mcp on the same façade), for members' agents.
+# `base_url` is the MCP endpoint itself. A member reaches it at
+# POST /mcp/loom-tools on their gateway socket. Grant it separately from
+# `loom`: a grant of the model does not give the tools, or the reverse.
+# When the Loom's caller tokens are on, give this route its own `read` token
+# and `key_file`, apart from `loom`'s (see README.md).
+[[route]]
+name = "loom-tools"
+base_url = "http://127.0.0.1:8084/mcp"
+api = "mcp"
+locality = "local"
+data_class = "internal"
+tools = ["loom.manifest", "loom.browse", "loom.resolve", "loom.sparql", "loom.neighbours", "loom.paths"]
