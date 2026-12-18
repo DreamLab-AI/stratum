@@ -2527,8 +2527,10 @@ version = "0.1.0-alpha.28"
 dependencies = [
  "anyhow",
  "clap",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "stratum-instance-lock",
  "tempfile",
  "tokio",
