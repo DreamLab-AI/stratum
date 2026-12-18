@@ -10,7 +10,7 @@ This document specifies each default feature as it moves into Stratum.
 
 ## Pick a node from one terminal
 
-Run [stratum-fleet](../deploy/workspace/stratum-fleet) on a trusted login machine with Bash and tmux. Each entry opens that member's real workspace on a different node. The login machine holds the member credentials. Never install the picker or its keys inside a tenant workspace. Use a separate login account per person.
+Run [stratum-fleet](../../deploy/workspace/stratum-fleet) on a trusted login machine with Bash and tmux. Each entry opens that member's real workspace on a different node. The login machine holds the member credentials. Never install the picker or its keys inside a tenant workspace. Use a separate login account per person.
 
 Each node needs an active membership, available workspace capacity and a reachable gate. A trusted federation peer does not automatically grant membership. Create a private directory at `~/.config/stratum/fleet` or set `STRATUM_FLEET_DIR`. Each profile is a trusted executable named for a node, starting with a lowercase letter and containing lowercase letters, digits, underscores or hyphens. Give the directory and profiles mode 0700. For example, a profile named `north` could contain
 
@@ -45,7 +45,7 @@ harnesses plus core CLI tooling:
 | `agy` | Antigravity CLI | Interactive Google Antigravity coding agent |
 | `opencode` | OpenCode v2 (`--standalone --auto`) | Multi-LLM coding agent (per-tab `OPENCODE_CONFIG_CONTENT` prevents daemon collisions) |
 | `systemscape` | Systemscape TUI | Tenant-scoped live system & activity monitor (`systemscape` and `systemscape --activity`) |
-| [`stratum-sessions`](crates/stratum-sessions.md) | Workspace tabs | Use `list` to inspect windows and `pick` to select one for the session |
+| [`stratum-sessions`](../crates/stratum-sessions.md) | Workspace tabs | Use `list` to inspect windows and `pick` to select one for the session |
 | `fish`, `bash`, `tmux`, `git`, `rg`, `jq`, `curl`, `less` | Core shell & dev utilities | Interactive shell environment |
 
 All binaries live on the immutable read-only root filesystem (`/usr/local/bin`
@@ -64,11 +64,11 @@ opens eight named tabs inside the tenant's isolated tmux server and focuses
 The tabs are declared, not scripted: the node's default is
 `/etc/stratum/sessions.toml` (`deploy/workspace/sessions.toml`), and the attach
 script applies it with `stratum-sessions apply`
-([`stratum-sessions`](crates/stratum-sessions.md),
-[contract](expectations/step-4b-sessions.md)). **Run on a host in part:**
+([`stratum-sessions`](../crates/stratum-sessions.md),
+[contract](../expectations/step-4b-sessions.md)). **Run on a host in part:**
 `stratum-sessions` applied the declared tabs in a real workspace at `0.1.0-alpha.10`
-([record](evidence/step-4b/alpha10-host-run.md)), and T29 (list) passed at
-`0.1.0-alpha.17`; T30 and T31 passed at `0.1.0-alpha.20` ([contract](expectations/step-4b-sessions.md)). An image
+([record](../evidence/step-4b/alpha10-host-run.md)), and T29 (list) passed at
+`0.1.0-alpha.17`; T30 and T31 passed at `0.1.0-alpha.20` ([contract](../expectations/step-4b-sessions.md)). An image
 without it (an older one, or the slim `deploy/Dockerfile.workspace`) seeds the
 same eight tabs from the script, as before.
 
@@ -260,7 +260,7 @@ and per-tenant MCP bridges:
   endpoint (3 seconds at most) and reports `active` only if it answered, or
   `unreachable` with the reason. In `agentbox` mode a store whose embedding
   fails is refused. Tenant databases use full text by default. With
-  [optional tenant vectors](crates/stratum-memory.md#optional-tenant-semantic-search)
+  [optional tenant vectors](../crates/stratum-memory.md#optional-tenant-semantic-search)
   enabled, a failed embedding also refuses the tenant write or search.
 - **Shared existing RuVector Postgres & local embeddings:** For single-user
   hosts already running an `AgentBox` `ruvector-postgres` sidecar (with
@@ -292,7 +292,7 @@ and per-tenant MCP bridges:
   socket files, so restarting `stratum-egress-proxy` or `stratum-memory` on the
   host (which unlinks and re-binds the socket inode) remains transparent to
   long-lived workspace containers. Shared relay and hub sockets at
-  `/run/sidecars` also use a read-only directory. See the [upgrade check](../deploy/README.md#before-switching-to-the-source-built-runner) for existing workers.
+  `/run/sidecars` also use a read-only directory. See the [upgrade check](../../deploy/README.md#before-switching-to-the-source-built-runner) for existing workers.
 - **Host convenience launcher:** Operators can install a one-line wrapper at
   `/usr/local/bin/stratum-shell` (`stratum-shell [session]`) that invokes
   `stratum --key-file <member.nsec> attach "${1:-main}" --origin <origin> --connect 127.0.0.1:7461`
@@ -309,8 +309,8 @@ with `--build-arg WITH_META=1` carries [meta](https://github.com/gitkb/meta)
 The default image carries none of it, and nothing below applies to it.
 Details, limits and what is still unconfirmed:
 [multi-repo workspaces](multi-repo-workspaces.md) ·
-[contract](expectations/multi-repo-workspaces.md) ·
-[host run record](evidence/multi-repo-workspaces/alpha19-host-run.md).
+[contract](../expectations/multi-repo-workspaces.md) ·
+[host run record](../evidence/multi-repo-workspaces/alpha19-host-run.md).
 
 - **MCP server, read-only by default:** on an image with meta, the profile
   feature `meta` gives every harness one server, `meta`, started through
@@ -340,7 +340,7 @@ Details, limits and what is still unconfirmed:
 
 ## 8. Host Project Directories (Operator Opt-In, Off by Default)
 
-**Run on a host in part (alpha.20, [record](evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)).** The host operator may bind existing checkouts
+**Run on a host in part (alpha.20, [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)).** The host operator may bind existing checkouts
 on the host into a named member's workspace, at their host path, read-only
 unless an entry says `rw`, from a root-written file the runner reads at start
 (`--project-mounts-file`, `deploy/tenant-compose.projects.yml`). Nothing a
@@ -354,7 +354,7 @@ next uses that checkout there (git hooks and config, build scripts): see the
 guide before granting one. Inside the workspace `findmnt` lists them with
 their mode. Details,
 refusals and the operator's steps: [project mounts](project-mounts.md) ·
-[contract](expectations/project-mounts.md).
+[contract](../expectations/project-mounts.md).
 
 ## 9. Workspace limits and variables
 

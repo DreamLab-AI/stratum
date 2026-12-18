@@ -1,6 +1,6 @@
 # Public origin expectations: the client reaches the canonical name over TLS
 
-Roadmap: [Public origin](../design/roadmap.md). Decision: [ADR D14](../design/ADR.md) (public origin, TLS that Stratum itself opens, the acceptance paragraph). Plan row: [scope, "Public origin"](../design/scope.md). How an operator sets it up: [quick start, step 6](../quick-start.md) and [the client reference](../crates/stratum-node-cli.md#public-origin).
+Roadmap: [Public origin](../design/roadmap.md). Decision: [ADR D14](../design/ADR.md) (public origin, TLS that Stratum itself opens, the acceptance paragraph). Plan row: [scope, "Public origin"](../design/scope.md). How an operator sets it up: [quick start, step 6](../guides/quick-start.md) and [the client reference](../crates/stratum-node-cli.md#public-origin).
 
 ## Status of this contract
 

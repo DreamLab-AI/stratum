@@ -1,6 +1,6 @@
 # Web surface expectations: the node's front page
 
-What a member sees and does: [the web front page](../web-surface.md). Crates: [`stratum-web-core`](../crates/stratum-web-core.md), [`stratum-web`](../crates/stratum-web.md), served by [`stratum-gate`](../crates/stratum-gate.md).
+What a member sees and does: [the web front page](../guides/web-surface.md). Crates: [`stratum-web-core`](../crates/stratum-web-core.md), [`stratum-web`](../crates/stratum-web.md), served by [`stratum-gate`](../crates/stratum-gate.md).
 
 ## Status of this contract
 

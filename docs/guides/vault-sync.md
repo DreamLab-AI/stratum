@@ -1,6 +1,6 @@
 # Vault sync: an Obsidian folder in your own pod
 
-`stratum vault` mirrors a folder that a note editor such as Obsidian edits into your own pod, and back. It is a command you run on your own computer with your own key file. Nothing about your key, your notes or your pod passes through anyone else: every request is signed by you, through the node's gate, to your pod only. The contract is [rows VS1 to VS39](expectations/step-5.md#5b-vault-sync); the client reference is [stratum-node-cli](crates/stratum-node-cli.md#step-5b-additions-vault-sync).
+`stratum vault` mirrors a folder that a note editor such as Obsidian edits into your own pod, and back. It is a command you run on your own computer with your own key file. Nothing about your key, your notes or your pod passes through anyone else: every request is signed by you, through the node's gate, to your pod only. The contract is [rows VS1 to VS39](../expectations/step-5.md#5b-vault-sync); the client reference is [stratum-node-cli](../crates/stratum-node-cli.md#step-5b-additions-vault-sync).
 
 ## What you get
 
@@ -15,7 +15,7 @@
 - **Content names are visible to anyone you let list the container.** A blob's name is the SHA-256 of the file, so someone who can list `vault/<name>/blobs/` can confirm that a file they already have is in your vault. Your pod's access control keeps that list to you unless you change it.
 - **Sharing one note is not designed.** There is no way to give another person read access to a single note: the notes are not separate resources you can name.
 - **Not a backup of your history.** The pod holds the current revision and, briefly, bytes that a later push deletes. A deleted note leaves the pod at the next push.
-- **Not the node's own backup.** The node's backups hold your pod as it is; see the operator's [Backup](../deploy/README.md#backup).
+- **Not the node's own backup.** The node's backups hold your pod as it is; see the operator's [Backup](../../deploy/README.md#list-and-delete-backups).
 
 ## Set up
 

@@ -115,12 +115,12 @@ The node makes backups and, until this slice, never listed or deleted them: each
 ## Changes to earlier contracts
 
 - **Step 4e, MG18.** On a held node a federated memory request is dropped before the signer opens it, so it is no longer counted as a refusal with reason `egress` there. See [Step 4e](step-4e.md#changes-to-earlier-contracts).
-- **Step 4a.** A relay subscription needs `federation.egress_enabled`. A node with it off and a CA file used to subscribe to each trusted inbound peer's relay; it no longer does. Upgrade note in [deploy/README.md](../../deploy/README.md#notes-for-010-alpha25-unreleased).
+- **Step 4a.** A relay subscription needs `federation.egress_enabled`. A node with it off and a CA file used to subscribe to each trusted inbound peer's relay; it no longer does. Upgrade note in [deploy/README.md](../../deploy/README.md#upgrading-from-010-alpha24).
 - **Step 1 (restore).** `/readyz` `restored` is true from a restore until the release, not until the next apply. Restores recorded before this contract keep the old rule.
 
 ## 5b: vault sync
 
-A member mirrors a local folder that a note editor (Obsidian) edits into their own pod with `stratum vault push|pull|sync|status|repair <dir>`, signed by their own key file like every other member command. No node change, no gate change, no change to `stratum-node-core` (decision Q2: `PodPath` is not widened; the client maps names). Member guide: [Vault sync](../vault-sync.md). Client reference: [`stratum-node-cli`](../crates/stratum-node-cli.md#step-5b-additions-vault-sync).
+A member mirrors a local folder that a note editor (Obsidian) edits into their own pod with `stratum vault push|pull|sync|status|repair <dir>`, signed by their own key file like every other member command. No node change, no gate change, no change to `stratum-node-core` (decision Q2: `PodPath` is not widened; the client maps names). Member guide: [Vault sync](../guides/vault-sync.md). Client reference: [`stratum-node-cli`](../crates/stratum-node-cli.md#step-5b-additions-vault-sync).
 
 ### Decision taken for the operator, and open to being overturned
 

@@ -22,7 +22,18 @@
 # runs deploy/workspace/check-binaries-load.sh, which fails it if any binary
 # cannot load.
 #
-# Environment: SYSTEMSCAPE_BIN overrides the systemscape found on PATH.
+# Environment, per harness tool (CLAUDE, CODEX, AGY, OPENCODE, SYSTEMSCAPE):
+#   <TOOL>_BIN     explicit path, used instead of the PATH lookup; a path that
+#                  is not executable fails the bundle.
+#   <TOOL>_SHA256  expected sha256 of the file that is bundled (after the Nix
+#                  wrapper is unwrapped); a mismatch fails the bundle. A tool
+#                  with a pin that is not found also fails it.
+# Provenance: etc/harness-manifest.tsv (-> /etc/stratum/harness-manifest.tsv in
+# the image) has one line per bundled binary: name, source path, version
+# string, sha256. Also for a prebuilt stratum-ws-bridge or stratum-sessions.
+# A Nix store path the binary names (interpreter, RUNPATH) that does not exist
+# on the build host fails the bundle, as does a staged Nix glibc with no
+# libgcc_s.so.1 in a directory its loader names.
 set -euo pipefail
 
 OUT_DIR="${1:?usage: $0 <out_context_dir> <path_to_stratum_ws_bridge | -> [path_to_stratum_sessions | -]}"
@@ -47,15 +58,29 @@ fi
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/nix-store" "$OUT_DIR/bin" "$OUT_DIR/etc" "$OUT_DIR/src" "$OUT_DIR/pins"
 
+MANIFEST="$OUT_DIR/etc/harness-manifest.tsv"
+printf '# name\tsource\tversion\tsha256\n' >"$MANIFEST"
+die() { echo "error: $*" >&2; exit 1; }
+
+# record_manifest <name> <source path> <staged file>
+record_manifest() {
+  local ver sum
+  sum="$(sha256sum "$3" | cut -d' ' -f1)"
+  ver="$(timeout 10 "$3" --version </dev/null 2>/dev/null | head -n 1 | tr '\t\r' '  ' || true)"
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${ver:-unknown}" "$sum" >>"$MANIFEST"
+}
+
 cp "$SCRIPT_DIR/workspace/tmux.conf" "$OUT_DIR/etc/tmux.conf"
 cp "$SCRIPT_DIR/workspace/stratum-workspace-attach.sh" "$OUT_DIR/etc/stratum-workspace-attach.sh"
 cp "$SCRIPT_DIR/workspace/sessions.toml" "$OUT_DIR/etc/sessions.toml"
 cp "$SCRIPT_DIR/workspace/check-binaries-load.sh" "$OUT_DIR/etc/check-binaries-load.sh"
 if [ -n "$BRIDGE_BIN" ]; then
   cp "$BRIDGE_BIN" "$OUT_DIR/bin/stratum-ws-bridge"
+  record_manifest stratum-ws-bridge "$BRIDGE_BIN" "$OUT_DIR/bin/stratum-ws-bridge"
 fi
 if [ -n "$SESSIONS_BIN" ]; then
   cp "$SESSIONS_BIN" "$OUT_DIR/bin/stratum-sessions"
+  record_manifest stratum-sessions "$SESSIONS_BIN" "$OUT_DIR/bin/stratum-sessions"
 fi
 if [ -z "$BRIDGE_BIN" ] || [ -z "$SESSIONS_BIN" ]; then
   # Stage the deployment workspace (internal crates, published crates from
@@ -91,12 +116,19 @@ store_root_of() {
 
 BUNDLED=()
 for tool in claude codex agy opencode systemscape; do
-  if [ "$tool" = "systemscape" ] && [ -n "${SYSTEMSCAPE_BIN:-}" ] && [ -x "${SYSTEMSCAPE_BIN}" ]; then
-    bin_path="${SYSTEMSCAPE_BIN}"
+  upper="$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')"
+  override_var="${upper}_BIN"
+  sha_var="${upper}_SHA256"
+  override="${!override_var:-}"
+  expected_sha="${!sha_var:-}"
+  if [ -n "$override" ]; then
+    [ -x "$override" ] || die "$override_var=$override is not executable"
+    bin_path="$override"
   else
     bin_path="$(command -v "$tool" 2>/dev/null || true)"
   fi
   if [ -z "$bin_path" ]; then
+    [ -z "$expected_sha" ] || die "$sha_var is set but $tool was not found (set $override_var)"
     echo "warn: $tool not found on PATH; skipping" >&2
     continue
   fi
@@ -111,6 +143,11 @@ for tool in claude codex agy opencode systemscape; do
   # Copy the binary directly into /usr/local/bin/<tool>
   cp -L "$real_bin" "$OUT_DIR/bin/$tool"
   chmod 0755 "$OUT_DIR/bin/$tool"
+  if [ -n "$expected_sha" ]; then
+    actual_sha="$(sha256sum "$OUT_DIR/bin/$tool" | cut -d' ' -f1)"
+    [ "$actual_sha" = "$expected_sha" ] || die "$tool sha256 mismatch: $real_bin is $actual_sha, $sha_var expects $expected_sha"
+  fi
+  record_manifest "$tool" "$real_bin" "$OUT_DIR/bin/$tool"
 
   # With Nix on the build host, the whole runtime closure of the package the
   # binary came from: whatever it, or its glibc, loads at run time.
@@ -123,7 +160,8 @@ for tool in claude codex agy opencode systemscape; do
   # Inspect ELF interpreter and RUNPATH for /nix/store/<pkg> runtime deps
   if command -v readelf >/dev/null 2>&1; then
     while IFS= read -r nix_dir; do
-      [ -d "$nix_dir" ] && copy_nix_dir "$nix_dir"
+      [ -d "$nix_dir" ] || die "$tool ($real_bin) names $nix_dir, which does not exist on this host: the dependency cannot be resolved"
+      copy_nix_dir "$nix_dir"
     done < <(
       {
         readelf -l "$real_bin" 2>/dev/null | grep -oE '/nix/store/[^/ ]+' || true
@@ -152,7 +190,7 @@ if ! command -v nix-store >/dev/null 2>&1; then
     have_gcc_lib=0
     for _ in "$OUT_DIR"/nix-store/*/lib/libgcc_s.so.1; do have_gcc_lib=1; done
     if [ "$have_gcc_lib" -eq 0 ]; then
-      echo "warn: $(basename "$glibc_dir") names no directory with libgcc_s.so.1; the image's load check will fail" >&2
+      die "$(basename "$glibc_dir") names no directory with libgcc_s.so.1 (glibc loads it for unwinding); install nix-store on the build host or bundle a libgcc"
     fi
   done
   shopt -u nullglob

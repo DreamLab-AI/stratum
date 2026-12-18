@@ -26,7 +26,7 @@ Clocks, timeouts and limits are constants, not flags. The library exposes `start
 2. The socket's lease in a current view: no view or a run-out view lease is 503 `lease_expired`; a lease no longer listed is 403 `lease_revoked`.
 3. `Authorization: Bearer <secret>`: 64 lower-case hex whose SHA-256 equals this lease's hash, compared in constant time, else 401.
 4. No query string, else 400.
-5. `POST /_lease/v1/result` goes to the result route; a path under `/pods/` to the pod route; anything else is 404.
+5. `/_lease/v1/exchange` goes to the exchange route (POST only, else 405; a declared length over 32 KiB is 413); `/_lease/v1/result` to the result route (`POST`, else 404); a path under `/_lease/v1/secrets/` to the secrets route; a path under `/pods/` to the pod route; anything else is 404.
 6. Pod route: the lease `started` and before its deadline (403 `lease_revoked`); method `GET`, `HEAD`, `PUT` or `DELETE` (405); the owner's own pod, not an ACL, inside a granted container (403 `outside_grant`); a method that container declares (405); a declared length within the lease's `max_body_bytes` (413).
 7. Tokens: 10 a second, burst 20, per application key, and 20 a second, burst 20, for all keys, all or nothing (429 with `Retry-After`).
 8. A reservation: 2 in flight per lease, 16 in all, 128 MiB of bodies (503 `busy`, `Retry-After: 1`).

@@ -315,7 +315,7 @@ A quota the member cannot exceed (M3), and a notice inside the harness for a lin
 
 ## Tool filter
 
-`stratum-skills tool-filter` is what a profile names when a server's tools are to be granted group by group. The harness starts the filter; the filter starts the server and sits between them. Contract cases MR1 to MR6 in the [multi-repo workspaces expectations](../expectations/multi-repo-workspaces.md); its first user is the feature `meta` ([multi-repo workspaces](../multi-repo-workspaces.md)). Tested here against a stand-in server; not yet run in a workspace.
+`stratum-skills tool-filter` is what a profile names when a server's tools are to be granted group by group. The harness starts the filter; the filter starts the server and sits between them. Contract cases MR1 to MR6 in the [multi-repo workspaces expectations](../expectations/multi-repo-workspaces.md); its first user is the feature `meta` ([multi-repo workspaces](../guides/multi-repo-workspaces.md)). Tested here against a stand-in server; not yet run in a workspace.
 
 ```toml
 [feature.mcp.notes]
@@ -414,7 +414,7 @@ stratum-skills build --strict --source "$PROJECT_SKILLS" \
   --out "$NEW_STORE"
 ```
 
-Build with the [member’s bindings and base profile](../pod-applications.md#per-member-workhorse-stores). The builder looks up the exact application skill name in the validated bindings and records its private pod server in the workflow. Several workflows can use the same installation. The binding grants no additional tools or pod access.
+Build with the [member’s bindings and base profile](../guides/pod-applications.md#per-member-workhorse-stores). The builder looks up the exact application skill name in the validated bindings and records its private pod server in the workflow. Several workflows can use the same installation. The binding grants no additional tools or pod access.
 
 Without a matching binding, the requirement stays visible in the index. The dependency report explains what is missing, the skill server marks the workflow unavailable and projection skips its link. A shared MCP entry of the same name cannot satisfy it. Rebuild after installing or replacing the application. Keep each resulting store private to its member and use the current source build of stratum-skills for both building and serving.
 
