@@ -21,7 +21,10 @@ Only the member socket and database provide member isolation.
 * Type `remember: build the parser before the client` to save a short
   single-line note. Avoid secrets. The pattern filter cannot detect all of them.
 * Claude and Codex retrieve the latest note and Git checkpoint at startup.
-  Prompt hooks search private notes by keyword. Antigravity uses
+  Prompt hooks search private notes with up to twelve words in order
+  and a keyword fallback. With [tenant vectors](../../docs/crates/stratum-memory.md)
+  enabled, the memory service sends those queries and saved notes to the
+  configured embedding endpoint for hybrid recall. Antigravity uses
   PreInvocation for context. Stop records just the current Git HEAD when
   available. The hook never opens transcripts or stores normal prompts.
 * `recall: parser` also queries an optional read-only `/run/memory/legacy.sock`

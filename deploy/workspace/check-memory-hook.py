@@ -22,6 +22,18 @@ class Hooks(unittest.TestCase):
             self.assertIn('PreInvocation', json.loads(
                 (home / '.gemini/config/hooks.json').read_text())['stratum-memory'])
 
+    def test_phrase(self):
+        handle = module['handle']
+        with patch.dict(handle.__globals__):
+            from unittest.mock import Mock
+            lookup = Mock(return_value=dict(mode='hybrid', results=[
+                dict(key='note-1', value='A mechanic repaired the automobile.')]))
+            handle.__globals__['call'] = lookup
+            result = handle(dict(hook_event_name='UserPromptSubmit', prompt='car motor fix'))
+            self.assertIn('automobile', str(result))
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(lookup.call_args.kwargs['query'], 'car motor fix')
+
     def test_recall(self):
         store = {}
 

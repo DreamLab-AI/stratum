@@ -85,13 +85,22 @@ def handle(data):
         explicit = prompt.lower().startswith('recall:')
         terms = re.findall(r'[\w-]{3,}', prompt.partition(':')[2] if explicit else prompt)
         seen = set()
-        for term in sorted(set(terms), key=len, reverse=True)[:2]:
-            results = call('search', namespace=ns, query=term, limit=4)['results']
+        # Preserve word order for vector similarity. Only send a bounded
+        # selection of words, never the raw hook payload or transcript.
+        phrase = ' '.join(terms[:12])
+        queries = [phrase] if phrase else []
+        if len(terms) > 1:
+            queries.append(max(terms, key=len))
+        for query in queries:
+            response = call('search', namespace=ns, query=query, limit=4)
+            results = response['results']
             for row in results:
                 value = row.get('value')
                 if row.get('key', '').startswith('note-') and safe(value) and value not in seen:
                     lines.append(value)
                     seen.add(value)
+            if seen and response.get('mode') == 'hybrid':
+                break
         if explicit and terms and (ROOT / 'legacy.sock').is_socket():
             try:
                 rows = call('search', legacy=True, namespace='*',
