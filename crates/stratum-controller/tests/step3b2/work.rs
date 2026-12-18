@@ -1035,6 +1035,11 @@ fn g129_a_refused_release_closes_the_window_and_stops_the_held_container() {
             .iter()
             .any(|call| matches!(call, RunnerCall::Stop(_)))
     });
+    wait_for("the lease ended without a result", ACT, || {
+        let _ = proxy.poll(0);
+        the_lease(&work.node, &job).is_some_and(|l| l.state() != LeaseState::Started)
+    });
+    assert_eq!(job_state(&work.node, &job).attempts(), 1, "counted once");
     assert_eq!(releases(&work), 1, "a definite answer is not retried");
     assert_eq!(
         audit_count(&work.node, action::LEASE_STARTED),

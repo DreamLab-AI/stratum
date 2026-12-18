@@ -689,10 +689,76 @@ pub(crate) struct WorkDirs {
     root: TempDir,
 }
 
+/// A file the runner's start gate check accepts as a shim: a regular file
+/// owned by root, mode 0755 or 0555, that is an ELF file with no program
+/// interpreter (`PT_INTERP`), looked for among the files of the usual
+/// binary and library directories. The fake engine never executes it, so a
+/// shared object serves where the host has no static executable; the
+/// runner's check reads only the headers.
+fn static_root_file() -> Option<PathBuf> {
+    use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
+
+    fn no_interpreter(path: &Path) -> bool {
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut head = [0_u8; 64];
+        if file.read_exact_at(&mut head, 0).is_err() || head[..6] != [0x7f, b'E', b'L', b'F', 2, 1]
+        {
+            return false;
+        }
+        let table = u64::from_le_bytes(head[32..40].try_into().expect("8 bytes"));
+        let size = u64::from(u16::from_le_bytes([head[54], head[55]]));
+        let count = u64::from(u16::from_le_bytes([head[56], head[57]]));
+        if size < 56 || count == 0 || count > 1024 {
+            return false;
+        }
+        let mut headers = vec![0_u8; usize::try_from(size * count).expect("small")];
+        if file.read_exact_at(&mut headers, table).is_err() {
+            return false;
+        }
+        headers
+            .chunks_exact(usize::try_from(size).expect("small"))
+            .all(|entry| u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) != 3)
+    }
+
+    for directory in [
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+    ] {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::canonicalize(entry.path()).ok())
+            .collect();
+        paths.sort();
+        let found = paths.into_iter().find(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                let mode = meta.permissions().mode();
+                meta.file_type().is_file()
+                    && meta.uid() == 0
+                    && mode & 0o7022 == 0
+                    && mode & 0o555 == 0o555
+            }) && no_interpreter(path)
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 impl WorkDirs {
     /// Turns the start gate on: the runner is started with `--start-gate`
     /// naming a file the runner's check accepts (a regular file owned by
-    /// root with mode 0755 or 0555, found through any symlink; the fake engine never executes it, its gate is
+    /// root with mode 0755 or 0555 and no ELF program interpreter, found
+    /// by [`static_root_file`]; the fake engine never executes it, its gate is
     /// the engine's own hold mode) and `--start-gate-dir` naming a fresh
     /// directory.
     ///
@@ -700,26 +766,10 @@ impl WorkDirs {
     ///
     /// When the host has no such file among the usual places.
     pub(crate) fn enable_start_gate(&mut self) {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        let shim = [
-            "/usr/bin/env",
-            "/bin/env",
-            "/usr/bin/true",
-            "/bin/true",
-            "/usr/bin/sh",
-        ]
-        .into_iter()
-        .filter_map(|path| std::fs::canonicalize(path).ok())
-        .find(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|meta| {
-                let mode = meta.permissions().mode();
-                meta.file_type().is_file()
-                    && meta.uid() == 0
-                    && mode & 0o7022 == 0
-                    && mode & 0o555 == 0o555
-            })
-        })
-        .expect("a root-owned regular file of mode 0755 or 0555 for the start gate shim");
+        use std::os::unix::fs::PermissionsExt as _;
+        let shim = static_root_file().expect(
+            "a root-owned, statically linked ELF file of mode 0755 or 0555 for the start gate shim",
+        );
         let dir = self.root.path().join("gate");
         std::fs::create_dir(&dir).expect("create the start gate directory");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
