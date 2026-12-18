@@ -196,7 +196,7 @@ pub struct WorkspaceHostPaths {
     #[arg(long, default_value = "")]
     pub workspace_skills_dir: String,
     /// Operator-managed per-owner stores and private pod sockets under
-    /// ROOT/<owner-hex>/{skills,sockets}. Replaces --workspace-skills-dir.
+    /// `ROOT/<owner-hex>/{skills,sockets}`. Replaces `--workspace-skills-dir`.
     #[arg(long, default_value = "")]
     pub workspace_bindings_root: String,
     /// Optional host path to the floor instruction file: one regular file,
