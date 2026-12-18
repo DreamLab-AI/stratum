@@ -239,6 +239,9 @@ pub enum Api {
     /// `POST <base_url>/v1/messages`, usage as `input_tokens` and
     /// `output_tokens`.
     Anthropic,
+    /// `POST <base_url>`, one JSON-RPC message of the Model Context Protocol
+    /// per request, answered whole. The route offers tools, not models.
+    Mcp,
 }
 
 impl Api {
@@ -248,6 +251,7 @@ impl Api {
         match self {
             Self::Openai => "openai",
             Self::Anthropic => "anthropic",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -392,6 +396,9 @@ pub struct Route {
     pub(crate) anthropic_beta: BTreeSet<String>,
     /// Whether a request may define tools the upstream itself runs.
     pub(crate) server_tools: ServerTools,
+    /// The tool names a member may call on a route of the mcp API; empty on
+    /// every other route.
+    pub(crate) tools: Vec<String>,
 }
 
 impl Route {
@@ -513,33 +520,25 @@ struct RawRoute {
     data_class: String,
     /// Each a name, or a table read as [`RawModelTable`]; taken as plain
     /// values so a mistyped key in a table is reported by its name.
-    models: Vec<toml::Value>,
+    models: Option<Vec<toml::Value>>,
     key_file: Option<PathBuf>,
     auth: Option<AuthStyle>,
     #[serde(default)]
     plaintext_lan: bool,
-    #[serde(default)]
-    input_price: u64,
-    #[serde(default)]
-    output_price: u64,
-    #[serde(default = "default_max_output_tokens")]
-    max_output_tokens: u64,
-    #[serde(default = "default_true")]
-    stream_usage: bool,
+    input_price: Option<u64>,
+    output_price: Option<u64>,
+    max_output_tokens: Option<u64>,
+    stream_usage: Option<bool>,
     max_tokens_field: Option<MaxTokensField>,
-    #[serde(default)]
-    anthropic_beta: Vec<String>,
-    #[serde(default)]
-    server_tools: bool,
+    anthropic_beta: Option<Vec<String>>,
+    server_tools: Option<bool>,
+    /// The tool names a route of the mcp API may call.
+    tools: Option<Vec<String>>,
 }
 
 /// The default `max_output_tokens` of a route.
 fn default_max_output_tokens() -> u64 {
     32_768
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Deserialize)]
@@ -859,7 +858,7 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn validate_route(raw: RawRoute, rules: Rules) -> Result<Route, ConfigError> {
-    let name = raw.name;
+    let name = raw.name.clone();
     if !is_valid_name(&name) {
         return Err(invalid(format!(
             "route name {name:?} must match [a-z0-9][a-z0-9-]{{0,62}}"
@@ -899,16 +898,22 @@ fn validate_route(raw: RawRoute, rules: Rules) -> Result<Route, ConfigError> {
              unencrypted; a route with a key uses https (or http to this machine only)"
         )));
     }
-    let anthropic_beta = validate_beta(&name, raw.api, raw.anthropic_beta)?;
-    if raw.max_output_tokens == 0 {
+    let tools = validate_kind(&name, &raw)?;
+    let anthropic_beta = validate_beta(&name, raw.api, raw.anthropic_beta.unwrap_or_default())?;
+    let max_output_tokens = raw
+        .max_output_tokens
+        .unwrap_or_else(default_max_output_tokens);
+    if max_output_tokens == 0 {
         return Err(invalid(format!(
             "route {name}: max_output_tokens must be at least 1"
         )));
     }
-    if raw.models.is_empty() {
-        return Err(invalid(format!("route {name}: models is empty")));
-    }
-    let models = validate_models(&name, raw.models, raw.input_price, raw.output_price)?;
+    let models = validate_offered(
+        &name,
+        raw.models,
+        raw.input_price.unwrap_or(0),
+        raw.output_price.unwrap_or(0),
+    )?;
     let key = match &raw.key_file {
         None => None,
         Some(file) => {
@@ -921,17 +926,10 @@ fn validate_route(raw: RawRoute, rules: Rules) -> Result<Route, ConfigError> {
         }
     };
     let auth = raw.auth.unwrap_or(match raw.api {
-        Api::Openai => AuthStyle::Bearer,
+        Api::Openai | Api::Mcp => AuthStyle::Bearer,
         Api::Anthropic => AuthStyle::XApiKey,
     });
-    let max_tokens_field = match (raw.api, raw.max_tokens_field) {
-        (Api::Anthropic, Some(MaxTokensField::MaxCompletionTokens)) => {
-            return Err(invalid(format!(
-                "route {name}: the anthropic API has only max_tokens"
-            )));
-        }
-        (_, field) => field,
-    };
+    let max_tokens_field = validate_max_tokens_field(&name, raw.api, raw.max_tokens_field)?;
     Ok(Route {
         name,
         api: raw.api,
@@ -945,16 +943,89 @@ fn validate_route(raw: RawRoute, rules: Rules) -> Result<Route, ConfigError> {
         key,
         auth,
         models,
-        max_output_tokens: raw.max_output_tokens,
-        stream_usage: raw.stream_usage,
+        max_output_tokens,
+        stream_usage: raw.stream_usage.unwrap_or(true),
         max_tokens_field,
         anthropic_beta,
-        server_tools: if raw.server_tools {
+        server_tools: if raw.server_tools.unwrap_or(false) {
             ServerTools::Allowed
         } else {
             ServerTools::Refused
         },
+        tools,
     })
+}
+
+/// The route's own `max_tokens_field`, which the anthropic API has no choice in.
+fn validate_max_tokens_field(
+    name: &str,
+    api: Api,
+    field: Option<MaxTokensField>,
+) -> Result<Option<MaxTokensField>, ConfigError> {
+    match (api, field) {
+        (Api::Anthropic, Some(MaxTokensField::MaxCompletionTokens)) => Err(invalid(format!(
+            "route {name}: the anthropic API has only max_tokens"
+        ))),
+        (_, field) => Ok(field),
+    }
+}
+
+/// The keys a route's API allows, and its tools. A route of the mcp API
+/// offers tools and none of the model keys; every other route offers models
+/// and no tools.
+fn validate_kind(name: &str, raw: &RawRoute) -> Result<Vec<String>, ConfigError> {
+    if raw.api != Api::Mcp {
+        if raw.tools.is_some() {
+            return Err(invalid(format!(
+                "route {name}: tools applies only to a route of the mcp API"
+            )));
+        }
+        if raw.models.is_none() {
+            return Err(invalid(format!("route {name}: models is empty")));
+        }
+        return Ok(Vec::new());
+    }
+    if raw.models.is_some() {
+        return Err(invalid(format!(
+            "route {name}: a route of the mcp API offers tools, not models; remove models"
+        )));
+    }
+    let not_applicable = [
+        ("input_price", raw.input_price.is_some()),
+        ("output_price", raw.output_price.is_some()),
+        ("max_output_tokens", raw.max_output_tokens.is_some()),
+        ("stream_usage", raw.stream_usage.is_some()),
+        ("max_tokens_field", raw.max_tokens_field.is_some()),
+        ("anthropic_beta", raw.anthropic_beta.is_some()),
+        ("server_tools", raw.server_tools.is_some()),
+    ];
+    if let Some((key, _)) = not_applicable.iter().find(|(_, set)| *set) {
+        return Err(invalid(format!(
+            "route {name}: {key} does not apply to a route of the mcp API"
+        )));
+    }
+    let tools = match &raw.tools {
+        Some(tools) if !tools.is_empty() => tools,
+        _ => {
+            return Err(invalid(format!(
+                "route {name}: a route of the mcp API needs tools, the tool names it may call"
+            )));
+        }
+    };
+    let mut seen = BTreeSet::new();
+    for tool in tools {
+        if !is_valid_model(tool) {
+            return Err(invalid(format!(
+                "route {name}: each of tools is 1 to 128 visible ASCII characters"
+            )));
+        }
+        if !seen.insert(tool.as_str()) {
+            return Err(invalid(format!(
+                "route {name}: tool {tool:?} is listed twice"
+            )));
+        }
+    }
+    Ok(tools.clone())
 }
 
 /// A route's allowed `anthropic-beta` names.
@@ -982,6 +1053,23 @@ fn validate_beta(
         allowed.insert(value);
     }
     Ok(allowed)
+}
+
+/// A route's models, if it offers any: a route of the mcp API has none, and
+/// any other has at least one.
+fn validate_offered(
+    name: &str,
+    entries: Option<Vec<toml::Value>>,
+    input_price: u64,
+    output_price: u64,
+) -> Result<Vec<Model>, ConfigError> {
+    match entries {
+        None => Ok(Vec::new()),
+        Some(entries) if entries.is_empty() => {
+            Err(invalid(format!("route {name}: models is empty")))
+        }
+        Some(entries) => validate_models(name, entries, input_price, output_price),
+    }
 }
 
 /// A route's models: each a name, or a table with its upstream name and

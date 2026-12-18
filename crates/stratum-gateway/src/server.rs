@@ -460,7 +460,7 @@ fn client_tool(api: Api, kind: Option<&str>) -> bool {
         (Api::Anthropic, Some(kind)) => ANTHROPIC_CLIENT_TOOLS
             .iter()
             .any(|prefix| kind.starts_with(prefix)),
-        (Api::Openai, Some(_)) => false,
+        (Api::Openai | Api::Mcp, Some(_)) => false,
     }
 }
 
@@ -495,6 +495,7 @@ fn server_side(api: Api, fields: &Fields) -> Result<Option<String>, String> {
     let connectors: &[&str] = match api {
         Api::Anthropic => &["mcp_servers", "container"],
         Api::Openai => &["web_search_options"],
+        Api::Mcp => &[],
     };
     if let Some(field) = connectors.iter().find(|field| fields.holds(field)) {
         return Ok(Some((*field).to_owned()));
@@ -1444,6 +1445,7 @@ mod tests {
             max_tokens_field: None,
             anthropic_beta: std::collections::BTreeSet::new(),
             server_tools: crate::config::ServerTools::Refused,
+            tools: Vec::new(),
         };
         (route, model)
     }

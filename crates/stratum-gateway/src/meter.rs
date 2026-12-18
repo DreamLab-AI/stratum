@@ -40,6 +40,8 @@ fn from_usage(api: Api, usage: &Value) -> Reported {
             input: count(usage, "prompt_tokens"),
             output: count(usage, "completion_tokens"),
         },
+        // A tool call is counted as a request, never in tokens.
+        Api::Mcp => Reported::default(),
         Api::Anthropic => {
             let input = count(usage, "input_tokens").map(|tokens| {
                 tokens
@@ -68,6 +70,8 @@ pub(crate) fn from_body(api: Api, body: &[u8]) -> Reported {
 fn is_end(api: Api, data: &[u8]) -> bool {
     match api {
         Api::Openai => data.trim_ascii() == b"[DONE]",
+        // A route of the mcp API is never streamed.
+        Api::Mcp => false,
         Api::Anthropic => {
             contains(data, b"message_stop")
                 && serde_json::from_slice::<Value>(data).is_ok_and(|event| {

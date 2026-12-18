@@ -465,3 +465,198 @@ fn the_shipped_examples_are_valid_and_agree_with_each_other() {
         "the example's limits are the built-in ones"
     );
 }
+
+/// A base configuration with a route of the mcp API added.
+fn with_tools(dir: &Path, route_lines: &str) -> String {
+    format!(
+        r#"{}
+[[route]]
+name = "loom-tools"
+base_url = "http://127.0.0.1:8084/mcp"
+api = "mcp"
+locality = "local"
+data_class = "internal"
+{route_lines}
+"#,
+        base(dir)
+    )
+}
+
+#[test]
+fn g44_an_mcp_route_needs_tools_and_refuses_model_keys() {
+    let dir = scratch();
+    let d = dir.path();
+    let tools = "tools = [\"loom.browse\", \"loom.sparql\"]";
+    let config = Config::parse(&with_tools(d, tools)).expect("a valid mcp route");
+    let route = config
+        .routes()
+        .iter()
+        .find(|route| route.name() == "loom-tools")
+        .expect("the route");
+    assert_eq!(route.upstream_host(), "127.0.0.1");
+    let granted = with_tools(d, tools)
+        .replacen(
+            "routes = [\"house\", \"provider\"]",
+            "routes = [\"house\", \"loom-tools\"]",
+            1,
+        )
+        .replacen(
+            "socket_mode",
+            &format!("ca_file = \"{FIXTURE_CA}\"\nsocket_mode"),
+            1,
+        );
+    let described = stratum_gateway::describe(&Config::parse(&granted).expect("granted"))
+        .expect("describe")
+        .join("\n");
+    assert!(
+        described.contains("route loom-tools (mcp local, http at 127.0.0.1, class internal, no key): usable; tools loom.browse, loom.sparql"),
+        "{described}"
+    );
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "models = [\"m\"]\ntools = [\"loom.browse\"]",
+            "a route of the mcp API offers tools, not models; remove models",
+        ),
+        (
+            "",
+            "a route of the mcp API needs tools, the tool names it may call",
+        ),
+        (
+            "tools = []",
+            "a route of the mcp API needs tools, the tool names it may call",
+        ),
+        (
+            "tools = [\"a\"]\ninput_price = 1",
+            "input_price does not apply to a route of the mcp API",
+        ),
+        (
+            "tools = [\"a\"]\noutput_price = 1",
+            "output_price does not apply",
+        ),
+        (
+            "tools = [\"a\"]\nmax_output_tokens = 9",
+            "max_output_tokens does not apply",
+        ),
+        (
+            "tools = [\"a\"]\nstream_usage = true",
+            "stream_usage does not apply",
+        ),
+        (
+            "tools = [\"a\"]\nmax_tokens_field = \"max_tokens\"",
+            "max_tokens_field does not apply",
+        ),
+        (
+            "tools = [\"a\"]\nanthropic_beta = []",
+            "anthropic_beta does not apply",
+        ),
+        (
+            "tools = [\"a\"]\nserver_tools = false",
+            "server_tools does not apply",
+        ),
+        (
+            "tools = [\"\"]",
+            "each of tools is 1 to 128 visible ASCII characters",
+        ),
+        (
+            "tools = [\"has space\"]",
+            "each of tools is 1 to 128 visible ASCII characters",
+        ),
+        ("tools = [\"a\", \"a\"]", "tool \"a\" is listed twice"),
+    ];
+    for (lines, expected) in cases {
+        let message = Config::parse(&with_tools(d, lines))
+            .err()
+            .unwrap_or_else(|| panic!("accepted: {lines}"))
+            .to_string();
+        assert!(message.contains(expected), "{lines:?}: {message}");
+        assert!(message.contains("route loom-tools"), "{message}");
+    }
+}
+
+#[test]
+fn g44_tools_apply_only_to_an_mcp_route() {
+    let dir = scratch();
+    let message = refusal(
+        dir.path(),
+        "models = [\"house-model\"]",
+        "models = [\"house-model\"]\ntools = [\"a\"]",
+    );
+    assert!(
+        message.contains("route house: tools applies only to a route of the mcp API"),
+        "{message}"
+    );
+    let message = refusal(dir.path(), "models = [\"house-model\"]", "models = []");
+    assert!(
+        message.contains("route house: models is empty"),
+        "{message}"
+    );
+}
+
+#[test]
+fn g44_an_mcp_base_url_follows_the_url_rules() {
+    let dir = scratch();
+    let d = dir.path();
+    let tools = "tools = [\"a\"]";
+    let from = "http://127.0.0.1:8084/mcp";
+    for (to, expected) in [
+        (
+            "http://user:pw@127.0.0.1:8084/mcp",
+            "must not hold credentials",
+        ),
+        (
+            "http://127.0.0.1:8084/mcp?x=1",
+            "must not have a query or a fragment",
+        ),
+        (
+            "http://127.0.0.1:8084/mcp#f",
+            "must not have a query or a fragment",
+        ),
+        ("http://10.1.2.3:8084/mcp", "set plaintext_lan = true"),
+        ("ftp://127.0.0.1/mcp", "must begin with https:// or http://"),
+    ] {
+        let text = with_tools(d, tools).replacen(from, to, 1);
+        let message = Config::parse(&text).expect_err(to).to_string();
+        assert!(message.contains(expected), "{to}: {message}");
+    }
+    let remote = with_tools(d, tools)
+        .replacen(from, "http://tools.example.com/mcp", 1)
+        .replacen(
+            "api = \"mcp\"\nlocality = \"local\"",
+            "api = \"mcp\"\nlocality = \"remote\"",
+            1,
+        );
+    let message = Config::parse(&remote)
+        .expect_err("remote over http")
+        .to_string();
+    assert!(
+        message.contains("a remote route must use https"),
+        "{message}"
+    );
+}
+
+#[test]
+fn g44_existing_files_parse_unchanged() {
+    let dir = scratch();
+    let d = dir.path();
+    let fragment = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/gcpu/loom-routes.toml"),
+    )
+    .expect("the HP fragment");
+    let text = format!(
+        "{}\n{fragment}",
+        base(d).replace(
+            "[[route]]\nname = \"house\"",
+            "[[route]]\nname = \"base-house\""
+        )
+    );
+    // The fragment's `house` route sits beside the base's two routes.
+    let config = Config::parse(&text).expect("the HP routes parse");
+    for route in config.routes() {
+        assert!(
+            route.name() != "loom-tools" || route.locality() == stratum_gateway::Locality::Local,
+            "{}",
+            route.name()
+        );
+    }
+}
