@@ -50,6 +50,12 @@ pub(crate) const SCHEMA: &str = "stratum-profile/1";
 /// The name of the implicit feature the MCP registry is projected as.
 pub(crate) const REGISTRY_FEATURE: &str = "registry";
 
+/// The name of the projector's own instruction block, which tells agents
+/// what is missing in this workspace (an essential feature left out, a tool
+/// named in the member's instructions that no server provides). Reserved:
+/// no profile feature may take it.
+pub(crate) const NOTICES_FEATURE: &str = "projector-notices";
+
 /// Claude Code hook events a profile may name. A closed list on purpose: a
 /// misspelt event never fires, which for a security hook is silent failure.
 /// Names seen in a working Claude Code settings file; not checked against
@@ -270,7 +276,9 @@ impl Discovery {
         for feature in profile.features {
             result.declare(feature.mcp.keys());
             // Only infer readiness for stdio tools explicitly gated by their own
-            // command. Never execute a profile command or probe arbitrary HTTP URLs.
+            // command, or by the socket their own arguments name (a bridge such
+            // as stratum-ws-bridge to that socket). Never execute a profile
+            // command or probe arbitrary HTTP URLs.
             if !feature.env.is_empty()
                 || !feature
                     .requires
@@ -280,10 +288,17 @@ impl Discovery {
                 continue;
             }
             for (name, server) in feature.mcp {
-                if let Some(command) = server.command {
-                    if feature.requires.contains(&Requirement::Command(command)) {
-                        result.local.insert(name, feature.requires.clone());
+                let Some(command) = server.command else {
+                    continue;
+                };
+                let own_socket = feature.requires.iter().any(|r| match r {
+                    Requirement::Socket(path) => {
+                        server.args.iter().any(|a| Path::new(a) == path.as_path())
                     }
+                    _ => false,
+                });
+                if own_socket || feature.requires.contains(&Requirement::Command(command)) {
+                    result.local.insert(name, feature.requires.clone());
                 }
             }
         }
@@ -471,6 +486,14 @@ pub(crate) struct Feature {
     pub(crate) hooks: Vec<Hook>,
     /// Harness settings.
     pub(crate) settings: Vec<Setting>,
+    /// Whether leaving the feature out is a warning, not only a note: the
+    /// report lists it under `warnings`, and the projector tells agents in
+    /// the workspace that it is missing instead of letting them assume it.
+    pub(crate) essential: bool,
+    /// Features of the same profile this one stands in for. Lets an include
+    /// appended to a base profile swap a base feature out without editing
+    /// the base.
+    pub(crate) replaces: Vec<String>,
 }
 
 impl Feature {
@@ -594,6 +617,10 @@ pub(crate) struct Profile {
     pub(crate) features: Vec<Feature>,
     /// What to do with member skills.
     pub(crate) member_skills: MemberSkills,
+    /// Features another feature replaces, by name, with the name of the
+    /// feature that replaces each. They are not in `features`: nothing of
+    /// theirs is projected, and they are reported as omitted.
+    pub(crate) replaced: BTreeMap<String, String>,
     resolves: BTreeMap<(Harness, String), Resolution>,
 }
 
@@ -620,6 +647,10 @@ struct RawSkills {
 #[serde(deny_unknown_fields)]
 struct RawFeature {
     name: String,
+    #[serde(default)]
+    essential: bool,
+    #[serde(default)]
+    replaces: Vec<String>,
     #[serde(default)]
     requires: Vec<String>,
     #[serde(default)]
@@ -761,11 +792,18 @@ pub(crate) fn check_file(path: &Path, registry: Option<&Path>) -> Result<String>
             .collect();
         bail!("{}\n{} unresolved clash(es)", lines.join("\n"), lines.len());
     }
-    Ok(format!(
+    let mut lines = vec![format!(
         "profile ok: {} feature(s), sha256 {}",
         profile.features.len(),
         profile.sha256
-    ))
+    )];
+    lines.extend(
+        profile
+            .replaced
+            .iter()
+            .map(|(name, by)| format!("feature `{name}` replaced by `{by}`")),
+    );
+    Ok(lines.join("\n"))
 }
 
 impl Profile {
@@ -798,10 +836,13 @@ impl Profile {
                 pair[0].name
             );
         }
+        let replaced = replacements(&features)?;
+        features.retain(|f| !replaced.contains_key(&f.name));
         let mut profile = Self {
             sha256: hex::encode(Sha256::digest(text.as_bytes())),
             features,
             member_skills: raw.skills.member,
+            replaced,
             resolves: BTreeMap::new(),
         };
         let claims = profile.claims();
@@ -1038,17 +1079,66 @@ impl Setting {
     }
 }
 
+/// Which features are replaced, and by which: every name in a feature's
+/// `replaces`, checked.
+///
+/// # Errors
+///
+/// When a feature replaces itself or a name the profile does not declare,
+/// when two features replace the same one, or when a replaced feature
+/// itself replaces another (one level only, so what is projected never
+/// depends on the order of a chain).
+fn replacements(features: &[Feature]) -> Result<BTreeMap<String, String>> {
+    let declared: BTreeSet<&str> = features.iter().map(|f| f.name.as_str()).collect();
+    let mut replaced: BTreeMap<String, String> = BTreeMap::new();
+    for f in features {
+        for name in &f.replaces {
+            ensure!(*name != f.name, "feature `{name}` replaces itself");
+            ensure!(
+                declared.contains(name.as_str()),
+                "feature `{}` replaces `{name}`, which the profile does not declare",
+                f.name
+            );
+            if let Some(other) = replaced.insert(name.clone(), f.name.clone()) {
+                bail!(
+                    "feature `{name}` is replaced by both `{other}` and `{}`",
+                    f.name
+                );
+            }
+        }
+    }
+    for f in features {
+        if let (Some(by), Some(first)) = (replaced.get(&f.name), f.replaces.first()) {
+            bail!(
+                "feature `{}` is replaced by `{by}` and itself replaces `{first}`; replace both from `{by}`",
+                f.name
+            );
+        }
+    }
+    Ok(replaced)
+}
+
+/// Refuses a feature name that is malformed or reserved.
+fn check_feature_name(name: &str) -> Result<()> {
+    ensure!(
+        valid_feature_name(name),
+        "feature name `{name}` is not [a-z0-9][a-z0-9-]{{0,62}}"
+    );
+    ensure!(
+        name != REGISTRY_FEATURE,
+        "feature name `{REGISTRY_FEATURE}` is reserved for the MCP registry"
+    );
+    ensure!(
+        name != NOTICES_FEATURE,
+        "feature name `{NOTICES_FEATURE}` is reserved for the projector's notices"
+    );
+    Ok(())
+}
+
 impl Feature {
     fn from_raw(raw: RawFeature) -> Result<Self> {
         let name = raw.name;
-        ensure!(
-            valid_feature_name(&name),
-            "feature name `{name}` is not [a-z0-9][a-z0-9-]{{0,62}}"
-        );
-        ensure!(
-            name != REGISTRY_FEATURE,
-            "feature name `{REGISTRY_FEATURE}` is reserved for the MCP registry"
-        );
+        check_feature_name(&name)?;
         let ctx = |what: &str| format!("feature `{name}`: {what}");
         let mut requires = raw
             .requires
@@ -1138,6 +1228,8 @@ impl Feature {
             instructions,
             hooks,
             settings,
+            essential: raw.essential,
+            replaces: raw.replaces,
         })
     }
 }
@@ -1145,6 +1237,41 @@ impl Feature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_gated_by_its_own_socket_is_checked_by_that_socket() {
+        let dir = tempfile::tempdir().expect("dir");
+        let socket = dir.path().join("member.sock");
+        let profile = dir.path().join("profile.toml");
+        let text = format!(
+            "schema = \"stratum-profile/1\"\n\
+             [[feature]]\nname = \"member-memory\"\nrequires = [\"socket:{s}\"]\n\
+             [feature.mcp.stratum-memory]\ncommand = \"/usr/local/bin/stratum-ws-bridge\"\n\
+             args = [\"stdio\", \"--socket\", \"{s}\"]\n\
+             [[feature]]\nname = \"elsewhere\"\nrequires = [\"socket:{s}\"]\n\
+             [feature.mcp.unrelated]\ncommand = \"/usr/local/bin/other\"\nargs = [\"--x\"]\n",
+            s = socket.display()
+        );
+        fs::write(&profile, text).expect("profile");
+        let discovery = Discovery::load(dir.path(), Some(&profile)).expect("load");
+        assert!(
+            matches!(
+                discovery.workspace("stratum-memory", dir.path()),
+                Some(Err(_))
+            ),
+            "known locally, and down while nothing listens"
+        );
+        assert!(
+            discovery.workspace("unrelated", dir.path()).is_none(),
+            "a socket the server does not name says nothing about it"
+        );
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        assert_eq!(
+            discovery.workspace("stratum-memory", dir.path()),
+            Some(Ok(())),
+            "ready once its socket answers"
+        );
+    }
 
     const GOOD: &str = r#"
 schema = "stratum-profile/1"

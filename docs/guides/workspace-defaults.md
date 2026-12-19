@@ -292,6 +292,37 @@ and per-tenant MCP bridges:
   (e.g. local Xinference `bge-small-en-v1.5`) to enable live HNSW cosine search
   while keeping the workspace container `network_mode: none`. The governed
   memory service retains responsibility for shared writes.
+- **What makes agents use it (workhorse image).** On a workhorse image the
+  attach script's own wiring above is off, and the workhorse profile's
+  `member-memory` feature projects the `stratum-memory` server into every
+  harness, only while `/run/memory/memory.sock` answers. The image refuses
+  to build without that profile. The feature also adds the instruction
+  that names the tools (namespaces `project-state`
+  and `personal-context`; no file-based auto-memory) and three Claude Code
+  hooks run by [`stratum-recall`](../crates/stratum-recall.md). Those hooks
+  bring relevant entries into each session and prompt, save
+  `remember: <note>` prompts, and record each session's git HEAD. Where an
+  operator has mounted an earlier deployment's memory at
+  `/run/memory/legacy.sock`, the `legacy-memory` feature projects a
+  read-only `legacy-memory` server, and the hook searches that history too.
+- **Missing memory is never silent.** `member-memory` is marked essential.
+  When `/run/memory/memory.sock` does not answer at attach, the projection
+  prints a `warning:` line and records it in its report, and agents find a
+  "missing in this workspace" notice in `CLAUDE.md` and `AGENTS.md`. The
+  projector also warns when the member's own instruction files name
+  `mcp__<server>__` tools that no server on the node provides, such as an
+  instruction file carried over from Agentbox that still names
+  `mcp__claude-flow__*`
+  ([details](../crates/stratum-skills.md#essential-features-and-missing-tools)).
+  The projector doesn't edit the member's text: replace those names with the
+  `stratum-memory` tools.
+- **One pool on a single-owner node.** An operator whose governed memory
+  server should be the only memory appends
+  `deploy/examples/owner-single-pool.profile.inc.toml` instead of
+  `owner-memory.profile.inc.toml`, and does not start the member's
+  `stratum-memory` server. The include's `shared-memory` feature replaces
+  `member-memory` and points the recall and floor hooks at the pool
+  ([decision](../design/single-owner-memory-pool.md)).
 
 ---
 

@@ -1,6 +1,11 @@
 # Single-owner installations only. Append to a private copy of the base
 # profile before building the workspace and any combined member profiles.
 # The matching hub configuration belongs on the same dedicated host.
+#
+# This include adds the governed memory beside the member's own store, which
+# stays the default memory. To make the governed server the only memory (one
+# pool, one writer, no member store), append owner-single-pool.profile.inc.toml
+# instead; appending both is refused because both declare `shared-memory`.
 # The operator's existing governed memory, written only by its own server
 # (decision D16). The hub starts one server process per connection
 # (kind = "per_connection", name "shared-memory"); the workspace holds no

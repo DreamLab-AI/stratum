@@ -3495,6 +3495,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-recall"
+version = "0.1.0-alpha.29"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "regex",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "stratum-report"
 version = "0.1.0-alpha.29"
 dependencies = [

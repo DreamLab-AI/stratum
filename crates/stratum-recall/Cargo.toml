@@ -1,0 +1,29 @@
+[package]
+name = "stratum-recall"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+description = "Workspace memory hook: injects relevant entries from the member's store and the carried-over history at session start and on each prompt, saves `remember:` notes and records each session's git checkpoint."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap = { workspace = true, features = ["env"] }
+hex.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "stratum-recall"
+path = "src/main.rs"

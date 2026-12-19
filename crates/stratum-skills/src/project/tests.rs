@@ -2555,10 +2555,13 @@ fn removing_the_owner_profile_with_a_live_socket_preserves_private_memory() {
     let owner = format!("{base}\n{addon}");
     let registry = include_str!("../../../../deploy/workhorse/mcp.json");
     fs::write(fx.dir.path().join("registry.json"), registry).unwrap();
-    let up = ["socket:/run/sidecars/shared-memory.sock"];
+    // The member's store answers throughout; its server now comes from the
+    // profile's member-memory feature, so it follows that socket.
+    let member = "socket:/run/memory/memory.sock";
+    let up = [member, "socket:/run/sidecars/shared-memory.sock"];
     for (profile, sockets, shared) in [
         (base, up.as_slice(), false),
-        (owner.as_str(), &[][..], false),
+        (owner.as_str(), &[member][..], false),
         (owner.as_str(), up.as_slice(), true),
         (base, up.as_slice(), false),
     ] {
@@ -2633,5 +2636,475 @@ fn paid_hub_compatibility_routes_are_independent_and_removed_on_reattach() {
                 );
             }
         }
+    }
+}
+
+// ---- essential features and stale tool names ----------------------------------
+
+const MEMORY_PROFILE: &str = r#"
+schema = "stratum-profile/1"
+
+[[feature]]
+name = "member-memory"
+essential = true
+requires = ["socket:/run/memory/memory.sock"]
+
+[[feature.instruction]]
+text = "Durable facts go through mcp__member-memory__memory_store."
+"#;
+
+#[test]
+fn an_essential_feature_left_out_is_a_warning_and_a_notice() {
+    let fx = Fx::seeded();
+    let out = fx.run(Some(MEMORY_PROFILE), &[]);
+    assert_eq!(
+        out.report.warnings,
+        vec![
+            "essential feature `member-memory` omitted: socket:/run/memory/memory.sock: no answer"
+        ],
+        "in the report"
+    );
+    assert!(
+        out.advisories()
+            .iter()
+            .any(|l| l.starts_with("warning: essential feature `member-memory`")),
+        "on the projector's output"
+    );
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("<!-- stratum:feature:projector-notices:begin -->")
+            && md.contains("`member-memory` is not available in this session"),
+        "agents are told: {md}"
+    );
+    assert!(
+        fx.read(".codex/AGENTS.md")
+            .contains("`member-memory` is not available"),
+        "Codex too"
+    );
+    assert_eq!(
+        fx.report()["warnings"][0]
+            .as_str()
+            .map(|s| s.contains("member-memory")),
+        Some(true)
+    );
+}
+
+#[test]
+fn the_notice_goes_when_the_feature_comes_back() {
+    let fx = Fx::seeded();
+    fx.run(Some(MEMORY_PROFILE), &[]);
+    let out = fx.run(Some(MEMORY_PROFILE), &["socket:/run/memory/memory.sock"]);
+    assert!(out.report.warnings.is_empty(), "no warning once applied");
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(!md.contains("projector-notices"), "notice removed: {md}");
+    assert!(
+        md.contains("mcp__member-memory__memory_store"),
+        "instruction applied"
+    );
+    assert!(md.starts_with("# Mine\n\nMy own notes."), "owner text kept");
+}
+
+#[test]
+fn a_feature_that_is_not_essential_is_left_out_quietly_as_before() {
+    let fx = Fx::seeded();
+    let out = fx.run(Some(TWO_FEATURES), &[]);
+    assert!(out.report.warnings.is_empty(), "alpha is not essential");
+    assert!(!fx.read(".claude/CLAUDE.md").contains("projector-notices"));
+}
+
+#[test]
+fn tools_of_an_absent_server_in_the_owners_instructions_are_reported() {
+    let fx = Fx::seeded();
+    fx.put(
+        ".claude/CLAUDE.md",
+        "# Mine\n\nUse `mcp__claude-flow__memory_store` and mcp__claude-flow__memory_search.\n\
+         Also mcp__mine__x, mcp__skills__skills_search, mcp__ide__getDiagnostics and \
+         mcp__claude_ai_Gmail__search.\n",
+    );
+    fx.put(".gemini/GEMINI.md", "Call mcp__agentbox-memory__*.\n");
+    let out = fx.run(None, &[]);
+    assert_eq!(
+        out.report.stale_tools,
+        vec![
+            StaleTools {
+                file: "~/.claude/CLAUDE.md".into(),
+                server: "claude-flow".into(),
+                tools: vec!["memory_search".into(), "memory_store".into()],
+            },
+            StaleTools {
+                file: "~/.gemini/GEMINI.md".into(),
+                server: "agentbox-memory".into(),
+                tools: vec!["*".into()],
+            },
+        ],
+        "projected (skills), owner-configured (mine) and harness-provided (ide, claude_ai_*) \
+         servers are not stale"
+    );
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("names tools of an MCP server `claude-flow` that does not exist on this node")
+            && md.contains("`mcp__claude-flow__memory_store`"),
+        "{md}"
+    );
+    assert!(
+        out.advisories()
+            .iter()
+            .any(|l| l.contains("server `claude-flow`")),
+        "advisory"
+    );
+}
+
+#[test]
+fn the_projectors_own_notice_is_not_read_back_as_a_stale_reference() {
+    let fx = Fx::seeded();
+    fx.put(
+        ".claude/CLAUDE.md",
+        "# Mine\n\nmcp__claude-flow__memory_store\n",
+    );
+    fx.run(None, &[]);
+    // The owner fixes their file; the notice (which itself names the tool)
+    // must not keep the warning alive.
+    let md = fx
+        .read(".claude/CLAUDE.md")
+        .replace("\nmcp__claude-flow__memory_store\n", "\n");
+    fx.put(".claude/CLAUDE.md", &md);
+    let out = fx.run(None, &[]);
+    assert!(
+        out.report.stale_tools.is_empty(),
+        "{:?}",
+        out.report.stale_tools
+    );
+    assert!(!fx.read(".claude/CLAUDE.md").contains("projector-notices"));
+}
+
+#[test]
+fn a_projection_with_notices_is_stable() {
+    let fx = Fx::seeded();
+    fx.put(
+        ".claude/CLAUDE.md",
+        "# Mine\n\nmcp__claude-flow__memory_store\n",
+    );
+    fx.run(Some(MEMORY_PROFILE), &[]);
+    let first = fx.snapshot();
+    fx.run(Some(MEMORY_PROFILE), &[]);
+    assert_eq!(fx.snapshot(), first, "byte-identical on a second run");
+}
+
+#[test]
+fn tool_references_are_found_in_any_text() {
+    assert_eq!(
+        tool_references("x mcp__a-b__c_d, mcp__no_tool mcp__é mcp__s__* mcp____"),
+        vec![
+            ("a-b".to_owned(), "c_d".to_owned()),
+            ("s".to_owned(), "*".to_owned())
+        ],
+        "a name without a second `__` is no tool name"
+    );
+    assert_eq!(
+        without_managed_blocks("a<!-- stratum:x:begin -->mcp__q__r<!-- stratum:x:end -->b"),
+        "ab"
+    );
+    assert_eq!(
+        without_managed_blocks("a<!-- stratum:x:begin -->mcp__q__r"),
+        "amcp__q__r",
+        "an unclosed marker hides nothing"
+    );
+}
+
+#[test]
+fn the_notices_name_is_reserved() {
+    let err = Profile::parse(
+        "schema = \"stratum-profile/1\"\n[[feature]]\nname = \"projector-notices\"\n",
+    )
+    .expect_err("reserved");
+    assert!(err.to_string().contains("reserved") || format!("{err:#}").contains("reserved"));
+}
+
+/// The shipped workhorse profile carries the member's memory, essential, with
+/// the three recall hooks; with the memory socket down the projection warns
+/// and tells agents. A profile edit that drops the feature again (as one did
+/// at the cutover, leaving agents with no memory instruction and no hook)
+/// fails here.
+#[test]
+fn the_shipped_profile_makes_member_memory_essential_with_recall_hooks() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    const MEMORY: &str = "socket:/run/memory/memory.sock";
+
+    let fx = Fx::seeded();
+    let out = fx.run(Some(SHIPPED), &[MEMORY]);
+    assert!(out.report.warnings.is_empty(), "{:?}", out.report.warnings);
+    let settings = fx.json(".claude/settings.json");
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        let command = format!("/usr/local/bin/stratum-recall hook {event}");
+        assert!(
+            settings["hooks"][event].to_string().contains(&command),
+            "{event}: {settings}"
+        );
+    }
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("mcp__stratum-memory__memory_store") && md.contains("auto-memory"),
+        "the memory instruction is projected"
+    );
+    assert!(!md.contains("projector-notices"), "nothing missing");
+
+    let fx = Fx::seeded();
+    let out = fx.run(Some(SHIPPED), &[]);
+    assert_eq!(
+        out.report.warnings,
+        [format!(
+            "essential feature `member-memory` omitted: {MEMORY}: no answer"
+        )],
+        "only member-memory is essential; legacy-memory is absent on most nodes"
+    );
+    assert!(fx
+        .read(".claude/CLAUDE.md")
+        .contains("`member-memory` is not available in this session"));
+    assert!(
+        !fx.read(".claude/settings.json").contains("stratum-recall"),
+        "no recall hook without the store"
+    );
+}
+
+// ---- replacing a base feature: the single-owner, single-pool include ---------
+
+const POOL: &str = "socket:/run/sidecars/shared-memory.sock";
+
+fn single_pool_profile() -> String {
+    let base = include_str!("../../../../deploy/workhorse/profile.toml");
+    let addon = include_str!("../../../../deploy/examples/owner-single-pool.profile.inc.toml");
+    format!("{base}\n{addon}")
+}
+
+fn status_of(out: &Outcome, name: &str) -> (Status, Vec<String>) {
+    out.report
+        .features
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| (f.status, f.reasons.clone()))
+        .expect("the feature is in the report")
+}
+
+#[test]
+fn a_replaced_feature_is_reported_as_replaced_and_never_warns() {
+    let fx = Fx::seeded();
+    let profile = single_pool_profile();
+    // The member store is down and stays down: with one pool it is never
+    // started, and its essential feature must not warn.
+    let out = fx.run(Some(&profile), &[POOL]);
+    assert_eq!(
+        status_of(&out, "member-memory"),
+        (
+            Status::Omitted,
+            vec!["replaced by `shared-memory`".to_owned()]
+        )
+    );
+    assert_eq!(
+        status_of(&out, "floor-recorder"),
+        (
+            Status::Omitted,
+            vec!["replaced by `pool-floor-recorder`".to_owned()]
+        )
+    );
+    assert_eq!(status_of(&out, "shared-memory").0, Status::Applied);
+    assert!(out.report.warnings.is_empty(), "{:?}", out.report.warnings);
+    let names: Vec<&str> = out
+        .report
+        .features
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let mut sorted = names[1..].to_vec();
+    sorted.sort_unstable();
+    assert_eq!(names[1..], sorted[..], "name order after the registry");
+
+    let settings = fx.read(".claude/settings.json");
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        assert!(
+            settings.contains(&format!(
+                "stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook {event}"
+            )),
+            "recall {event} points at the pool"
+        );
+    }
+    for event in ["Stop", "SubagentStop", "UserPromptSubmit"] {
+        assert!(
+            settings.contains(&format!(
+                "stratum-floor --socket /run/sidecars/shared-memory.sock hook {event}"
+            )),
+            "floor {event} points at the pool"
+        );
+    }
+    assert!(
+        !settings.contains("stratum-recall hook") && !settings.contains("stratum-floor hook"),
+        "the replaced hooks are not projected: {settings}"
+    );
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("mcp__shared-memory__memory_store"),
+        "pool instruction"
+    );
+    assert!(
+        !md.contains("mcp__stratum-memory__memory_store"),
+        "not the replaced one"
+    );
+}
+
+#[test]
+fn the_pool_down_warns_and_the_floor_still_records() {
+    let fx = Fx::seeded();
+    let out = fx.run(Some(&single_pool_profile()), &[]);
+    assert_eq!(
+        out.report.warnings,
+        [format!(
+            "essential feature `shared-memory` omitted: {POOL}: no answer"
+        )],
+        "the pool, not the replaced member store"
+    );
+    assert_eq!(status_of(&out, "pool-floor-recorder").0, Status::Applied);
+    assert!(fx
+        .read(".claude/settings.json")
+        .contains("stratum-floor --socket /run/sidecars/shared-memory.sock hook Stop"));
+}
+
+#[test]
+fn switching_to_the_pool_and_back_leaves_no_stray_hooks() {
+    let fx = Fx::seeded();
+    let base = include_str!("../../../../deploy/workhorse/profile.toml");
+    let up = ["socket:/run/memory/memory.sock", POOL];
+    fx.run(Some(base), &up);
+    let before = fx.snapshot();
+    fx.run(Some(&single_pool_profile()), &up);
+    let pool = fx.read(".claude/settings.json");
+    assert_eq!(
+        pool.matches("stratum-recall").count(),
+        3,
+        "one recall per event"
+    );
+    assert_eq!(
+        pool.matches("stratum-floor").count(),
+        3,
+        "one floor per event"
+    );
+    let again = fx.run(Some(base), &up);
+    assert!(
+        again.report.warnings.is_empty(),
+        "{:?}",
+        again.report.warnings
+    );
+    assert_eq!(fx.snapshot(), before, "back to the base, byte for byte");
+}
+
+fn feature_toml(name: &str, replaces: &[&str]) -> String {
+    format!("[[feature]]\nname = \"{name}\"\nreplaces = {replaces:?}\n")
+}
+
+#[test]
+fn a_replacement_that_cannot_be_followed_is_refused_at_parse() {
+    let head = "schema = \"stratum-profile/1\"\n[[feature]]\nname = \"base\"\n";
+    for (body, expected) in [
+        (
+            feature_toml("pool", &["absent"]),
+            "feature `pool` replaces `absent`, which the profile does not declare",
+        ),
+        (
+            feature_toml("pool", &["pool"]),
+            "feature `pool` replaces itself",
+        ),
+        (
+            format!(
+                "{}{}",
+                feature_toml("a", &["base"]),
+                feature_toml("b", &["base"])
+            ),
+            "feature `base` is replaced by both `a` and `b`",
+        ),
+        (
+            format!(
+                "{}{}",
+                feature_toml("a", &["base"]),
+                feature_toml("b", &["a"])
+            ),
+            "feature `a` is replaced by `b` and itself replaces `base`",
+        ),
+        (
+            feature_toml("pool", &["registry"]),
+            "feature `pool` replaces `registry`, which the profile does not declare",
+        ),
+    ] {
+        let err = Profile::parse(&format!("{head}{body}")).expect_err(expected);
+        assert!(
+            format!("{err:#}").contains(expected),
+            "{err:#} should say {expected}"
+        );
+    }
+    let ok = Profile::parse(&format!("{head}{}", feature_toml("pool", &["base"]))).expect("ok");
+    assert_eq!(
+        ok.features
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["pool"],
+        "the replaced feature is gone from what is projected"
+    );
+    assert_eq!(ok.replaced.get("base").map(String::as_str), Some("pool"));
+}
+
+/// The member's store server is the profile's, not the registry's: it is
+/// projected only while its socket answers, into every harness, and goes
+/// when a single-pool include replaces member-memory.
+#[test]
+fn the_member_store_server_lives_in_member_memory_not_the_registry() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    const REGISTRY: &str = include_str!("../../../../deploy/workhorse/mcp.json");
+    const MEMORY: &str = "socket:/run/memory/memory.sock";
+    const HARNESS_FILES: [&str; 5] = [
+        ".claude.json",
+        ".mcp.json",
+        ".codex/config.toml",
+        ".gemini/config/mcp_config.json",
+        ".config/opencode/opencode.json",
+    ];
+    let registry: Value = serde_json::from_str(REGISTRY).expect("registry");
+    assert!(
+        registry["mcpServers"].get("stratum-memory").is_none(),
+        "the registry has no requirements, so it must not carry the member store"
+    );
+    let profile = Profile::parse(SHIPPED).expect("profile");
+    let owner: Vec<&str> = profile
+        .features
+        .iter()
+        .filter(|f| f.mcp.contains_key("stratum-memory"))
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(owner, ["member-memory"], "declared by member-memory alone");
+
+    let fx = Fx::seeded();
+    fs::write(fx.dir.path().join("registry.json"), REGISTRY).expect("registry");
+    fx.run(Some(SHIPPED), &[MEMORY]);
+    for file in HARNESS_FILES {
+        assert!(
+            fx.read(file).contains("/run/memory/memory.sock"),
+            "{file} reaches the member store while it answers"
+        );
+    }
+    fx.run(Some(SHIPPED), &[]);
+    for file in HARNESS_FILES {
+        assert!(
+            !fx.read(file).contains("/run/memory/memory.sock"),
+            "{file} has no dead member-store server"
+        );
+    }
+    fx.run(Some(&single_pool_profile()), &[MEMORY, POOL]);
+    for file in HARNESS_FILES {
+        let text = fx.read(file);
+        assert!(
+            !text.contains("/run/memory/memory.sock"),
+            "{file}: replaced with member-memory, even with its socket up"
+        );
+        assert!(
+            text.contains("/run/sidecars/shared-memory.sock"),
+            "{file}: the pool"
+        );
     }
 }

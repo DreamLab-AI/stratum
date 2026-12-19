@@ -1302,7 +1302,7 @@ Build the static workspace binaries for the worker architecture from a clean Str
 
 ```sh
 T=x86_64-unknown-linux-musl   # use aarch64-unknown-linux-musl on arm64
-cargo build --locked --release --target "$T" -p stratum-skills -p stratum-egress -p stratum-floor -p stratum-sessions -p stratum-animate
+cargo build --locked --release --target "$T" -p stratum-skills -p stratum-egress -p stratum-floor -p stratum-recall -p stratum-sessions -p stratum-animate
 B=target/$T/release
 "$B/stratum-skills" build --strict --source "$SKILLS" --catalogue "$SKILLS/catalogue.toml" --out "$STORE"
 ```
@@ -1316,12 +1316,14 @@ For routine workspace builds set `TOOLCHAIN_IMAGE` to a trusted, architecture-ma
 ```sh
 "$B/stratum-skills" bundle --toolchain-image "$TOOLCHAIN_IMAGE" \
   --template deploy/Dockerfile.workspace.workhorse --out "$CTX" \
-  --binary "$B/stratum-ws-bridge" --binary "$B/stratum-skills" --binary "$B/stratum-floor" --binary "$B/stratum-sessions" \
+  --binary "$B/stratum-ws-bridge" --binary "$B/stratum-skills" --binary "$B/stratum-floor" --binary "$B/stratum-recall" --binary "$B/stratum-sessions" \
   --binary "$B/stratum-animate" \
   --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml --etc deploy/workhorse/meta-tools.toml \
   --etc deploy/workspace/tmux.conf --etc deploy/workspace/sessions.toml \
   --etc deploy/workspace/stratum-workspace-attach.sh
 ```
+
+The bundle must include both `deploy/workhorse/mcp.json` and `deploy/workhorse/profile.toml`; the image build fails without either. The member's memory server, `stratum-memory`, is declared by the profile's `member-memory` feature, not by the registry, so it is offered to harnesses only while `/run/memory/memory.sock` answers, and a single-pool include can replace it. A private registry copy made from an older release still lists `stratum-memory`: delete that entry, or every attach reports the server as a clash between the registry and `member-memory` and writes it nowhere.
 
 The generated Dockerfile imports only `/nix/store`, `/opt/stratum/bin` and `/etc/stratum/toolchain.env`. The worker supplies its own runtime user, attach script, permissions, profile and registry. Additional workspace binaries supplied with `--binary` must be self-contained or have their dependencies in the selected image. The bundler records the reference in `bundle-report.txt`. It makes no registry requests. The Docker build resolves the digest and checks the worker commands as UID 65532.
 
