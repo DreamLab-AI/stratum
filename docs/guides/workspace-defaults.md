@@ -313,6 +313,13 @@ and per-tenant MCP bridges:
   ([details](../crates/stratum-skills.md#essential-features-and-missing-tools)).
   The projector doesn't edit the member's text: replace those names with the
   `stratum-memory` tools.
+- **One pool on a single-owner node.** An operator whose governed memory
+  server should be the only memory appends
+  `deploy/examples/owner-single-pool.profile.inc.toml` instead of
+  `owner-memory.profile.inc.toml`, and does not start the member's
+  `stratum-memory` server. The include's `shared-memory` feature replaces
+  `member-memory` and points the recall and floor hooks at the pool
+  ([decision](../design/single-owner-memory-pool.md)).
 
 ---
 

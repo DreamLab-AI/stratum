@@ -2,7 +2,7 @@
 
 The workspace memory hook, and its binary, `stratum-recall`. Internal to the node: it is not published to crates.io (`publish = false`). It has no library; the binary is a Claude Code hook.
 
-**Status: built; run by hand against a node's live stores, not yet from a harness.** `cargo test -p stratum-recall` passes (unit tests, and the binary's socket client against a scripted memory server on a Unix socket). On 19 December 2026 the release binary was run on the host, as the workspace's uid, against one member's live member store (alpha.29) and carried-over history (alpha.24), for `SessionStart` and `UserPromptSubmit` only: it returned the project's checkpoint at session start, two history entries for a prompt about the project's own work in 216 ms, nothing for an unrelated prompt, and hits from both stores for a `recall:` prompt. `Stop`, `remember:` and the hook run by Claude Code itself have not been tried. No image carrying it has been built.
+**Status: built; run by hand against a node's live stores, not yet from a harness.** `cargo test -p stratum-recall` passes (unit tests, and the binary's socket client against a scripted memory server on a Unix socket). On 19 December 2026 the release binary was run on the host, as the workspace's uid, against one member's live member store (alpha.29) and carried-over history (alpha.24), for `SessionStart` and `UserPromptSubmit` only: it returned the project's checkpoint at session start, two history entries for a prompt about the project's own work in 216 ms, nothing for an unrelated prompt, and hits from both stores for a `recall:` prompt. The same day it was run, again as the workspace's uid, against a governed memory server serving as the node's only memory ([one memory pool](../design/single-owner-memory-pool.md)). It took 0.33 to 0.56 seconds a prompt, three connections in parallel, each with its own handshake, and returned the same entries from the pool's `project-state` and `personal-context` namespaces. `Stop`, `remember:` and the hook run by Claude Code itself have not been tried. No image carrying it has been built.
 
 ## What it is for
 
@@ -24,8 +24,9 @@ Options, each with an environment variable:
 
 | Option | Variable | Default | Meaning |
 |---|---|---|---|
-| `--memory-socket` | `STRATUM_MEMORY_SOCKET` | `/run/memory/memory.sock` | The member's store. Read and written. The attach script already sets this variable in every pane. |
-| `--legacy-socket` | `STRATUM_LEGACY_MEMORY_SOCKET` | `/run/memory/legacy.sock` | The carried-over history. Searched and read only; the client refuses any other tool on it. Skipped when the path is not a socket. |
+| `--memory-socket` | `STRATUM_MEMORY_SOCKET` | `/run/memory/memory.sock` | The member's store. Read and written. The attach script already sets this variable in every pane, to the default, so a hook for another store names it on its command line. Empty means the default. |
+| `--legacy-socket` | `STRATUM_LEGACY_MEMORY_SOCKET` | `/run/memory/legacy.sock` | The carried-over history. Searched and read only; the client refuses any other tool on it. Skipped when the path is not a socket. An empty value (`--legacy-socket=`, or the variable set to nothing) means there is no history, and so does the memory socket's own path, which is never searched twice. |
+| `--memory-server` | `STRATUM_MEMORY_SERVER` | `stratum-memory` | The MCP server name agents reach the member's store by, used in each answer's "save durable facts with `mcp__<server>__memory_store`". `shared-memory` on a single-pool node. |
 | `--budget-ms` | `STRATUM_RECALL_BUDGET_MS` | `5000` | The most time one run spends on both stores in total. Every connection, read and write ends at this one deadline. |
 
 ## Where it looks
@@ -58,6 +59,10 @@ The hook never searches the namespace `*`. On the carried-over history that took
 
 `remember: <note>` saves the note, unchanged, to the project's namespace twice: once under `note-<20 hex of its SHA-256>` and once under `latest`. The answer is `Saved project note <key>`. A note that is empty, over 480 characters, has a control character or matches the credential screen is not saved, and the answer says it was declined. A `remember:` prompt at session start is not saved.
 
+## Servers it speaks to
+
+Any MCP memory server with the tools `memory_search`, `memory_retrieve` and `memory_store`, over newline-delimited JSON-RPC on a Unix socket. Every connection starts with the `initialize` handshake, which some servers require before any tool call. A search row's text is read from `snippet` (`stratum-memory`) or, failing that, from `value` (a governed server, which may cut it short). A store counts when the answer says `success: true` or `stored: true`.
+
 ## Failure
 
 Each store call is separate. A store that does not answer, refuses or answers out of shape costs only its own lines: the other searches still count. When nothing is found the hook writes nothing. Nothing is retried and nothing is spooled. A checkpoint that was not stored is written again at the next `Stop`. A note that was not saved gets no confirmation line, so the member sees that it was not kept.
@@ -67,6 +72,8 @@ Each store call is separate. A store that does not answer, refuses or answers ou
 ## Deployment
 
 The shipped workhorse profile (`deploy/workhorse/profile.toml`) carries the hook in the feature `member-memory`: the memory instruction and the three hooks, each with a harness timeout of 10 seconds. The feature requires `socket:/run/memory/memory.sock` and is `essential`. When the socket does not answer at attach, the projector leaves it out, warns in its output and report, and tells agents in their instruction files that memory is missing ([`stratum-skills`](stratum-skills.md#essential-features-and-missing-tools)). The feature `legacy-memory` projects the read-only bridge to the history where its socket exists. The hook searches the history whichever features are projected.
+
+On a single-owner node whose governed server is the only memory, [`owner-single-pool.profile.inc.toml`](../../deploy/examples/owner-single-pool.profile.inc.toml) replaces `member-memory` with a `shared-memory` feature. That feature runs the same hooks as `stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook <event>` ([decision](../design/single-owner-memory-pool.md)).
 
 The workhorse image template installs `/usr/local/bin/stratum-recall`; pass the binary to `stratum-skills bundle` with `--binary`. The image build runs `stratum-recall --help` as the workspace user and fails without it. The slim workspace image has no projector and so no hook.
 
