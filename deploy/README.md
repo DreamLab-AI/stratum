@@ -9,7 +9,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach the node's own listeners: the gate's member port and the administrative API are published on the host's loopback address, and each listener is bound on one network of its container, not on every network (the administrator listener on `node-edge`, so the pod server on `node-pod` cannot reach it). The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.29 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.30 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
