@@ -2987,7 +2987,7 @@ fn switching_to_the_pool_and_back_leaves_no_stray_hooks() {
         "one floor per event"
     );
     let again = fx.run(Some(base), &up);
-    assert!(again.report.warnings.is_empty());
+    assert!(again.report.warnings.is_empty(), "{:?}", again.report.warnings);
     assert_eq!(fx.snapshot(), before, "back to the base, byte for byte");
 }
 
