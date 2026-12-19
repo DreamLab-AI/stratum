@@ -72,6 +72,26 @@ pub(crate) const HOOK_EVENTS: [&str; 9] = [
     "SessionEnd",
 ];
 
+/// Codex hook events a profile may name: the events whose input and output
+/// schemas Codex 0.172 carries (`<event>.command.input` and `.output`).
+/// Codex reads hooks from `~/.codex/hooks.json` in Claude Code's shape.
+pub(crate) const CODEX_HOOK_EVENTS: [&str; 8] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "Stop",
+    "SubagentStart",
+    "SubagentStop",
+    "PreToolUse",
+    "PostToolUse",
+    "PermissionRequest",
+];
+
+/// Antigravity (`agy`) hook events a profile may name: only the keys seen
+/// in a working `~/.gemini/config/hooks.json`. agy has more hook kinds
+/// (after an invocation, around a tool call, at session start) whose keys
+/// have not been seen working; add them here once they have.
+pub(crate) const ANTIGRAVITY_HOOK_EVENTS: [&str; 2] = ["PreInvocation", "Stop"];
+
 /// A harness the projector writes settings for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Harness {
@@ -116,7 +136,8 @@ impl FromStr for Harness {
         Ok(match s {
             "claude" => Self::Claude,
             "codex" => Self::Codex,
-            "antigravity" => Self::Antigravity,
+            // `agy` is Antigravity's command; either name is accepted.
+            "antigravity" | "agy" => Self::Antigravity,
             "opencode" => Self::OpenCode,
             other => {
                 bail!("unknown harness `{other}` (one of claude, codex, antigravity, opencode)")
@@ -448,13 +469,17 @@ pub(crate) struct Instruction {
 /// One Claude Code hook.
 #[derive(Debug, Clone)]
 pub(crate) struct Hook {
-    /// One of [`HOOK_EVENTS`].
+    /// The harness whose hook file it goes in: Claude Code, Codex or
+    /// Antigravity.
+    pub(crate) harness: Harness,
+    /// One of that harness's events ([`HOOK_EVENTS`],
+    /// [`CODEX_HOOK_EVENTS`], [`ANTIGRAVITY_HOOK_EVENTS`]).
     pub(crate) event: String,
-    /// The tool matcher; absent means every tool.
+    /// The tool matcher; absent means every tool. Not for Antigravity.
     pub(crate) matcher: Option<String>,
-    /// The shell command Claude Code runs.
+    /// The shell command the harness runs.
     pub(crate) command: String,
-    /// Seconds before Claude Code abandons the command.
+    /// Seconds before the harness abandons the command.
     pub(crate) timeout: Option<u32>,
 }
 
@@ -1016,22 +1041,32 @@ impl Instruction {
 
 impl Hook {
     fn from_raw(h: RawHook) -> Result<Self> {
+        let harness: Harness = h.harness.parse()?;
+        let events: &[&str] = match harness {
+            Harness::Claude => &HOOK_EVENTS,
+            Harness::Codex => &CODEX_HOOK_EVENTS,
+            Harness::Antigravity => &ANTIGRAVITY_HOOK_EVENTS,
+            Harness::OpenCode => {
+                bail!("hooks are written for claude, codex and antigravity, not opencode")
+            }
+        };
         ensure!(
-            h.harness.parse::<Harness>()? == Harness::Claude,
-            "hooks are written for claude only, not {}",
-            h.harness
-        );
-        ensure!(
-            HOOK_EVENTS.contains(&h.event.as_str()),
-            "unknown hook event `{}` (one of {})",
+            events.contains(&h.event.as_str()),
+            "unknown hook event `{}` for {harness} (one of {})",
             h.event,
-            HOOK_EVENTS.join(", ")
+            events.join(", ")
+        );
+        let matcher = h.matcher.filter(|m| !m.is_empty());
+        ensure!(
+            harness != Harness::Antigravity || matcher.is_none(),
+            "antigravity hooks take no matcher"
         );
         ensure!(!h.command.trim().is_empty(), "hook command is empty");
         ensure!(h.timeout != Some(0), "hook timeout of 0 seconds");
         Ok(Self {
+            harness,
             event: h.event,
-            matcher: h.matcher.filter(|m| !m.is_empty()),
+            matcher,
             command: h.command,
             timeout: h.timeout,
         })
@@ -1414,8 +1449,8 @@ value = ["/bin/other"]
             ),
             (
                 "harness = \"claude\"\nevent",
-                "harness = \"codex\"\nevent",
-                "claude only",
+                "harness = \"opencode\"\nevent",
+                "not opencode",
             ),
             (
                 "schema = \"stratum-profile/1\"",

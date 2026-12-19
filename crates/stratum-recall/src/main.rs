@@ -19,10 +19,15 @@
 //!   `recall:` searches without the relevance threshold.
 //! - `stratum-recall hook Stop`: stores the project's git HEAD as its
 //!   checkpoint.
+//! - `stratum-recall hook PreInvocation`: Antigravity (`agy`). On the first
+//!   model invocation of a turn, does what `SessionStart` and
+//!   `UserPromptSubmit` do together; later invocations get nothing.
 //!
-//! The hook's JSON is read on standard input; an answer, when there is one,
-//! is Claude Code's `hookSpecificOutput` with `additionalContext`, which
-//! Codex reads too.
+//! The hook's JSON is read on standard input. Claude Code and Codex send
+//! the same fields (`cwd`, `prompt`) and read the same answer, Claude Code's
+//! `hookSpecificOutput` with `additionalContext`. Antigravity sends
+//! `workspacePaths`, `lastUserInput` and `invocationNum`, and is answered
+//! with `injectSteps`, one system message.
 //!
 //! # What leaves the hook and what comes back
 //!
@@ -110,7 +115,8 @@ enum Command {
     /// Run as a harness hook; the hook's JSON is read from standard input.
     /// Always exits 0.
     Hook {
-        /// `SessionStart`, `UserPromptSubmit` or `Stop`.
+        /// `SessionStart`, `UserPromptSubmit` or `Stop` (Claude Code, Codex,
+        /// Antigravity's `Stop`), or `PreInvocation` (Antigravity).
         event: String,
     },
 }

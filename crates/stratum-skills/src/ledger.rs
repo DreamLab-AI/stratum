@@ -53,11 +53,15 @@ pub(crate) enum Target {
     ClaudeMd,
     /// `~/.codex/AGENTS.md`: Codex's instructions.
     CodexMd,
+    /// `~/.codex/hooks.json`: Codex's hooks, in Claude Code's shape.
+    CodexHooks,
+    /// `~/.gemini/config/hooks.json`: Antigravity's hooks, in named groups.
+    AntigravityHooks,
 }
 
 impl Target {
     /// Every target, in the order they are written.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::ClaudeJson,
         Self::McpJson,
         Self::ClaudeSettings,
@@ -67,6 +71,8 @@ impl Target {
         Self::CodexConfig,
         Self::ClaudeMd,
         Self::CodexMd,
+        Self::CodexHooks,
+        Self::AntigravityHooks,
     ];
 
     /// Path under the home; also the ledger key.
@@ -81,6 +87,8 @@ impl Target {
             Self::OpenCodeConfig => ".config/opencode/opencode.json",
             Self::ClaudeMd => ".claude/CLAUDE.md",
             Self::CodexMd => ".codex/AGENTS.md",
+            Self::CodexHooks => ".codex/hooks.json",
+            Self::AntigravityHooks => ".gemini/config/hooks.json",
         }
     }
 
@@ -89,7 +97,33 @@ impl Target {
     pub(crate) fn has_servers(self) -> bool {
         !matches!(
             self,
-            Self::ClaudeSettings | Self::GeminiSettings | Self::ClaudeMd | Self::CodexMd
+            Self::ClaudeSettings
+                | Self::GeminiSettings
+                | Self::ClaudeMd
+                | Self::CodexMd
+                | Self::CodexHooks
+                | Self::AntigravityHooks
+        )
+    }
+
+    /// The file holding this harness's hooks, for a harness that has one.
+    pub(crate) fn hooks_of(harness: crate::profile::Harness) -> Option<Self> {
+        use crate::profile::Harness;
+        match harness {
+            Harness::Claude => Some(Self::ClaudeSettings),
+            Harness::Codex => Some(Self::CodexHooks),
+            Harness::Antigravity => Some(Self::AntigravityHooks),
+            Harness::OpenCode => None,
+        }
+    }
+
+    /// A file that holds only what profiles put there (hooks, settings),
+    /// never servers or instructions: not created while there is nothing to
+    /// write, and removed again when the projector made it and it empties.
+    pub(crate) fn profile_only(self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeSettings | Self::CodexHooks | Self::AntigravityHooks
         )
     }
 
@@ -105,7 +139,7 @@ impl Target {
     }
 }
 
-/// One hook the projector added to Claude Code's settings.
+/// One hook the projector added to a harness's hook file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HookRecord {
@@ -113,7 +147,8 @@ pub(crate) struct HookRecord {
     pub(crate) feature: String,
     /// The hook event.
     pub(crate) event: String,
-    /// Hex sha256 of the compact JSON of the matcher group written.
+    /// Hex sha256 of the compact JSON of what was written: the matcher
+    /// group (Claude Code, Codex) or the handler (Antigravity).
     pub(crate) hash: String,
 }
 

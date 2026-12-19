@@ -53,12 +53,14 @@ pub(crate) struct HookEntry {
     pub(crate) feature: String,
     /// The event.
     pub(crate) event: String,
-    /// The matcher group to add to the event's list.
+    /// What to add to the event's list: a matcher group (Claude Code,
+    /// Codex, [`hook_group`]) or a bare handler (Antigravity,
+    /// [`hook_handler`]).
     pub(crate) group: Value,
 }
 
 impl HookEntry {
-    /// Hex sha256 of the compact JSON of the group.
+    /// Hex sha256 of the compact JSON of the group or handler.
     pub(crate) fn hash(&self) -> String {
         hash_json(&self.group)
     }
@@ -111,20 +113,33 @@ pub(crate) fn hash_json(v: &Value) -> String {
     hex::encode(Sha256::digest(v.to_string().as_bytes()))
 }
 
-/// The Claude Code hook group for one declared hook.
-pub(crate) fn hook_group(matcher: Option<&str>, command: &str, timeout: Option<u32>) -> Value {
+/// One command handler: `{"type": "command", "command": …, "timeout": …}`,
+/// the same in all three harnesses' hook files.
+pub(crate) fn hook_handler(command: &str, timeout: Option<u32>) -> Value {
     let mut hook = Map::new();
     hook.insert("type".into(), json!("command"));
     hook.insert("command".into(), json!(command));
     if let Some(t) = timeout {
         hook.insert("timeout".into(), json!(t));
     }
+    Value::Object(hook)
+}
+
+/// The Claude Code (and Codex) hook group for one declared hook.
+pub(crate) fn hook_group(matcher: Option<&str>, command: &str, timeout: Option<u32>) -> Value {
     let mut group = Map::new();
     if let Some(m) = matcher {
         group.insert("matcher".into(), json!(m));
     }
-    group.insert("hooks".into(), json!([Value::Object(hook)]));
+    group.insert("hooks".into(), json!([hook_handler(command, timeout)]));
     Value::Object(group)
+}
+
+/// The name of the Antigravity hook group that holds one feature's hooks.
+/// Antigravity's file is an object of named groups; the projector owns the
+/// groups of this form that its ledger records, and no other.
+pub(crate) fn antigravity_group(feature: &str) -> String {
+    format!("stratum-feature-{feature}")
 }
 
 // ---- servers --------------------------------------------------------------
@@ -700,6 +715,111 @@ fn edit_hooks(root: &mut Value, desired: &[HookEntry], old: &[HookRecord], acc: 
     acc.entries.hooks.sort();
 }
 
+/// Antigravity's hooks: `{"<group>": {"<event>": [handler, …]}, …}`. Each
+/// feature's hooks are one group, [`antigravity_group`]. A group of that
+/// name the ledger does not record is the owner's, and so is one of ours
+/// whose handlers no longer match what was recorded (the owner changed it):
+/// both are left alone and reported. Everything else under that name is
+/// rewritten from the plan, and dropped when the plan has nothing for it.
+fn edit_antigravity_hooks(
+    root: &mut Value,
+    desired: &[HookEntry],
+    old: &[HookRecord],
+    acc: &mut Acc<'_>,
+) {
+    let mut wanted: BTreeMap<String, Vec<&HookEntry>> = BTreeMap::new();
+    for h in desired {
+        wanted
+            .entry(antigravity_group(&h.feature))
+            .or_default()
+            .push(h);
+    }
+    let mut recorded: BTreeMap<String, Vec<&HookRecord>> = BTreeMap::new();
+    for h in old {
+        recorded
+            .entry(antigravity_group(&h.feature))
+            .or_default()
+            .push(h);
+    }
+    let names: BTreeSet<String> = wanted.keys().chain(recorded.keys()).cloned().collect();
+    if names.is_empty() {
+        return;
+    }
+    if !root.is_object() {
+        if root.is_null() {
+            *root = json!({});
+        } else {
+            for h in desired {
+                acc.refuse(
+                    &h.feature,
+                    format!("hook {}", h.event),
+                    "the file is not an object of hook groups",
+                );
+            }
+            return;
+        }
+    }
+    let Some(groups) = root.as_object_mut() else {
+        return;
+    };
+    for name in names {
+        let ours = recorded.get(&name);
+        let present = groups.get(&name);
+        let refusal = match (ours, present) {
+            (None, Some(_)) => Some("the owner already has a hook group of this name"),
+            (Some(records), Some(group)) if !matches_records(group, records) => {
+                Some("the owner changed this hook group after it was written; it is theirs now")
+            }
+            _ => None,
+        };
+        if let Some(reason) = refusal {
+            for h in wanted.get(&name).into_iter().flatten() {
+                acc.refuse(&h.feature, format!("hook {} ({name})", h.event), reason);
+            }
+            continue;
+        }
+        groups.remove(&name);
+        let Some(entries) = wanted.get(&name) else {
+            continue;
+        };
+        let mut group = Map::new();
+        for h in entries {
+            let list = group.entry(h.event.clone()).or_insert_with(|| json!([]));
+            if let Some(list) = list.as_array_mut() {
+                list.push(h.group.clone());
+            }
+            acc.entries.hooks.push(HookRecord {
+                feature: h.feature.clone(),
+                event: h.event.clone(),
+                hash: h.hash(),
+            });
+        }
+        groups.insert(name, Value::Object(group));
+    }
+    acc.entries.hooks.sort();
+}
+
+/// Whether an Antigravity group holds exactly the handlers recorded for it.
+fn matches_records(group: &Value, records: &[&HookRecord]) -> bool {
+    let Some(events) = group.as_object() else {
+        return false;
+    };
+    let mut found: Vec<(String, String)> = Vec::new();
+    for (event, list) in events {
+        let Some(list) = list.as_array() else {
+            return false;
+        };
+        found.extend(list.iter().map(|h| (event.clone(), hash_json(h))));
+    }
+    let mut want: Vec<(String, String)> = records
+        .iter()
+        .map(|r| (r.event.clone(), r.hash.clone()))
+        .collect();
+    found.sort();
+    want.sort();
+    found == want
+}
+
 // ---- the editors ----------------------------------------------------------
 
 fn parse_json(text: &str, file: &str) -> Result<Value> {
@@ -800,8 +920,14 @@ pub(crate) fn edit_json(
     ) {
         edit_settings(&mut root, &desired.settings, &old.settings, &mut acc);
     }
-    if target == Target::ClaudeSettings {
-        edit_hooks(&mut root, &desired.hooks, &old.hooks, &mut acc);
+    match target {
+        Target::ClaudeSettings | Target::CodexHooks => {
+            edit_hooks(&mut root, &desired.hooks, &old.hooks, &mut acc);
+        }
+        Target::AntigravityHooks => {
+            edit_antigravity_hooks(&mut root, &desired.hooks, &old.hooks, &mut acc);
+        }
+        _ => {}
     }
     let empty = root.as_object().is_some_and(Map::is_empty);
     Ok(Edited {

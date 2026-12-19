@@ -198,6 +198,9 @@ impl Fx {
             },
             usable: &|skill| !skill.commands.iter().any(|c| c == "absent-tool"),
             reach,
+            // Every hook program is there unless its name says otherwise, so
+            // that no result depends on what this machine has installed.
+            runnable: &|program| !program.contains("absent"),
         })
     }
 
@@ -1049,8 +1052,8 @@ fn d14_the_shipped_profile_projects_the_decline_recorder_and_can_take_it_away() 
     }
     assert_eq!(
         ledger.matches(r#""feature":"floor-recorder""#).count(),
-        3,
-        "three entries and no more"
+        6,
+        "three entries for Claude Code, three for Codex, and no more"
     );
 
     // Without the feature, the workspace holds what it would had the
@@ -2841,6 +2844,32 @@ fn the_shipped_profile_makes_member_memory_essential_with_recall_hooks() {
             "{event}: {settings}"
         );
     }
+    let codex = fx.read(".codex/hooks.json");
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        assert!(
+            codex.contains(&format!("/usr/local/bin/stratum-recall hook {event}")),
+            "Codex {event}: {codex}"
+        );
+    }
+    for event in ["Stop", "SubagentStop", "UserPromptSubmit"] {
+        assert!(
+            codex.contains(&format!("/usr/local/bin/stratum-floor hook {event}")),
+            "Codex floor {event}"
+        );
+    }
+    let agy = fx.json(".gemini/config/hooks.json");
+    let group = &agy["stratum-feature-member-memory"];
+    for event in ["PreInvocation", "Stop"] {
+        assert_eq!(
+            group[event][0]["command"],
+            format!("/usr/local/bin/stratum-recall hook {event}"),
+            "Antigravity {event}: {agy}"
+        );
+    }
+    assert!(
+        !agy.to_string().contains("stratum-floor"),
+        "no recorder for Antigravity"
+    );
     let md = fx.read(".claude/CLAUDE.md");
     assert!(
         md.contains("mcp__stratum-memory__memory_store") && md.contains("auto-memory"),
@@ -2938,6 +2967,27 @@ fn a_replaced_feature_is_reported_as_replaced_and_never_warns() {
     assert!(
         !settings.contains("stratum-recall hook") && !settings.contains("stratum-floor hook"),
         "the replaced hooks are not projected: {settings}"
+    );
+    let pool_args = "--memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory";
+    let codex = fx.read(".codex/hooks.json");
+    assert!(
+        codex.contains(&format!("stratum-recall {pool_args} hook UserPromptSubmit"))
+            && codex.contains("stratum-floor --socket /run/sidecars/shared-memory.sock hook Stop"),
+        "Codex points at the pool: {codex}"
+    );
+    assert!(
+        !codex.contains("stratum-recall hook") && !codex.contains("stratum-floor hook"),
+        "no replaced Codex hook"
+    );
+    let agy = fx.json(".gemini/config/hooks.json");
+    assert!(
+        agy.get("stratum-feature-member-memory").is_none(),
+        "replaced"
+    );
+    assert_eq!(
+        agy["stratum-feature-shared-memory"]["PreInvocation"][0]["command"],
+        format!("/usr/local/bin/stratum-recall {pool_args} hook PreInvocation"),
+        "Antigravity points at the pool"
     );
     let md = fx.read(".claude/CLAUDE.md");
     assert!(
@@ -3106,5 +3156,343 @@ fn the_member_store_server_lives_in_member_memory_not_the_registry() {
             text.contains("/run/sidecars/shared-memory.sock"),
             "{file}: the pool"
         );
+    }
+}
+
+// ---- hooks for Codex and Antigravity -------------------------------------------
+
+const HARNESS_HOOKS: &str = r#"
+schema = "stratum-profile/1"
+
+[[feature]]
+name = "recall"
+
+[[feature.hook]]
+harness = "codex"
+event = "UserPromptSubmit"
+command = "/usr/local/bin/recall hook UserPromptSubmit"
+timeout = 6
+
+[[feature.hook]]
+harness = "codex"
+event = "Stop"
+command = "/usr/local/bin/recall hook Stop"
+timeout = 6
+
+[[feature.hook]]
+harness = "agy"
+event = "PreInvocation"
+command = "/usr/local/bin/recall hook PreInvocation"
+timeout = 6
+
+[[feature.hook]]
+harness = "antigravity"
+event = "Stop"
+command = "/usr/local/bin/recall hook Stop"
+timeout = 6
+"#;
+
+const CODEX_HOOKS: &str = ".codex/hooks.json";
+const AGY_HOOKS: &str = ".gemini/config/hooks.json";
+
+#[test]
+fn codex_hooks_follow_the_owners_and_go_with_the_feature() {
+    let fx = Fx::seeded();
+    let owner =
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"theirs-stop"}]}]},"extra":1}"#;
+    fx.put(CODEX_HOOKS, owner);
+    let out = fx.run(Some(HARNESS_HOOKS), &[]);
+    assert!(out.report.refused.is_empty(), "{:?}", out.report.refused);
+    let v = fx.json(CODEX_HOOKS);
+    assert_eq!(
+        v["hooks"]["Stop"][0]["hooks"][0]["command"], "theirs-stop",
+        "owner first"
+    );
+    assert_eq!(
+        v["hooks"]["Stop"][1]["hooks"][0],
+        serde_json::json!({"type": "command", "command": "/usr/local/bin/recall hook Stop", "timeout": 6}),
+        "ours after, in Claude Code's group shape"
+    );
+    assert_eq!(
+        v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+        "/usr/local/bin/recall hook UserPromptSubmit"
+    );
+    assert!(
+        !fx.read(".claude/settings.json")
+            .contains("/usr/local/bin/recall"),
+        "a Codex hook is not Claude's"
+    );
+    let first = fx.read(CODEX_HOOKS);
+    fx.run(Some(HARNESS_HOOKS), &[]);
+    assert_eq!(fx.read(CODEX_HOOKS), first, "a second run changes nothing");
+
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.json(CODEX_HOOKS),
+        serde_json::from_str::<Value>(owner).expect("owner"),
+        "the owner's file, as it was"
+    );
+}
+
+#[test]
+fn a_hook_file_the_projector_made_goes_when_it_empties() {
+    let fx = Fx::seeded();
+    fx.run(Some(HARNESS_HOOKS), &[]);
+    assert!(fx.path(CODEX_HOOKS).is_file() && fx.path(AGY_HOOKS).is_file());
+    fx.run(None, &[]);
+    assert!(
+        !fx.path(CODEX_HOOKS).exists(),
+        "made by the projector, removed"
+    );
+    assert!(
+        !fx.path(AGY_HOOKS).exists(),
+        "made by the projector, removed"
+    );
+    let fx = Fx::seeded();
+    fx.run(Some(TWO_FEATURES), &[]);
+    assert!(
+        !fx.path(CODEX_HOOKS).exists() && !fx.path(AGY_HOOKS).exists(),
+        "nothing to write: not created"
+    );
+}
+
+#[test]
+fn antigravity_hooks_are_one_named_group_beside_the_owners() {
+    let fx = Fx::seeded();
+    let owner = r#"{"mine":{"Stop":[{"type":"command","command":"theirs-stop","timeout":3}]}}"#;
+    fx.put(AGY_HOOKS, owner);
+    let out = fx.run(Some(HARNESS_HOOKS), &[]);
+    assert!(out.report.refused.is_empty(), "{:?}", out.report.refused);
+    let v = fx.json(AGY_HOOKS);
+    assert_eq!(
+        v["mine"],
+        serde_json::from_str::<Value>(owner).expect("owner")["mine"]
+    );
+    assert_eq!(
+        v["stratum-feature-recall"],
+        serde_json::json!({
+            "PreInvocation": [{"type": "command", "command": "/usr/local/bin/recall hook PreInvocation", "timeout": 6}],
+            "Stop": [{"type": "command", "command": "/usr/local/bin/recall hook Stop", "timeout": 6}],
+        }),
+        "handlers straight under each event, as agy reads them"
+    );
+    let first = fx.read(AGY_HOOKS);
+    fx.run(Some(HARNESS_HOOKS), &[]);
+    assert_eq!(fx.read(AGY_HOOKS), first, "a second run changes nothing");
+    fx.run(None, &[]);
+    assert_eq!(
+        fx.json(AGY_HOOKS),
+        serde_json::from_str::<Value>(owner).expect("owner"),
+        "the group goes with the feature"
+    );
+}
+
+#[test]
+fn an_antigravity_group_that_is_the_owners_is_left_and_reported() {
+    // An owner group of the projector's name, there before the projector.
+    let fx = Fx::seeded();
+    let taken = r#"{"stratum-feature-recall":{"Stop":[{"type":"command","command":"theirs"}]}}"#;
+    fx.put(AGY_HOOKS, taken);
+    let out = fx.run(Some(HARNESS_HOOKS), &[]);
+    assert_eq!(
+        fx.json(AGY_HOOKS),
+        serde_json::from_str::<Value>(taken).expect("json")
+    );
+    assert!(
+        out.report
+            .refused
+            .iter()
+            .any(|r| r.reason.contains("already has a hook group of this name")),
+        "{:?}",
+        out.report.refused
+    );
+
+    // One of ours that the owner changed afterwards becomes theirs: the
+    // next run leaves it and says why, and it is never removed later.
+    let fx = Fx::seeded();
+    fx.run(Some(HARNESS_HOOKS), &[]);
+    let mut v = fx.json(AGY_HOOKS);
+    v["stratum-feature-recall"]["Stop"][0]["timeout"] = serde_json::json!(30);
+    fx.put(AGY_HOOKS, &serde_json::to_string(&v).expect("json"));
+    let out = fx.run(Some(HARNESS_HOOKS), &[]);
+    assert_eq!(fx.json(AGY_HOOKS), v, "not overwritten");
+    assert!(
+        out.report
+            .refused
+            .iter()
+            .any(|r| r.reason.contains("the owner changed this hook group")),
+        "{:?}",
+        out.report.refused
+    );
+    fx.run(None, &[]);
+    assert_eq!(fx.json(AGY_HOOKS), v, "not removed with the feature");
+}
+
+#[test]
+fn hooks_name_a_harness_with_a_hook_file_and_one_of_its_events() {
+    let hook = |harness: &str, event: &str, extra: &str| {
+        format!(
+            "schema = \"stratum-profile/1\"\n[[feature]]\nname = \"f\"\n[[feature.hook]]\n\
+             harness = \"{harness}\"\nevent = \"{event}\"\ncommand = \"/bin/h\"\n{extra}"
+        )
+    };
+    for (harness, event) in [
+        ("codex", "SessionStart"),
+        ("codex", "SubagentStop"),
+        ("agy", "PreInvocation"),
+        ("antigravity", "Stop"),
+    ] {
+        Profile::parse(&hook(harness, event, "")).expect(event);
+    }
+    for (text, want) in [
+        (
+            hook("agy", "SessionStart", ""),
+            "unknown hook event `SessionStart` for antigravity",
+        ),
+        (
+            hook("codex", "PreCompact", ""),
+            "unknown hook event `PreCompact` for codex",
+        ),
+        (
+            hook("agy", "Stop", "matcher = \"Bash\"\n"),
+            "antigravity hooks take no matcher",
+        ),
+        (hook("opencode", "Stop", ""), "not opencode"),
+    ] {
+        let err = format!("{:#}", Profile::parse(&text).expect_err(want));
+        assert!(err.contains(want), "{err} should say {want}");
+    }
+}
+
+// ---- hooks whose program is missing -------------------------------------------
+
+#[test]
+fn a_hook_whose_program_is_missing_is_reported_in_every_hook_file() {
+    let fx = Fx::seeded();
+    // The owner's own hooks, one dead in each file, one alive in each.
+    let claude = r#"{"hooks":{"Stop":[{"hooks":[
+        {"type":"command","command":"/opt/absent/bin/old-hook Stop"},
+        {"type":"command","command":"/usr/bin/fine"}]}]}}"#;
+    let codex = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[
+        {"type":"command","command":"env MEMORY=1 /opt/absent/recall hook UserPromptSubmit","timeout":6}]}]}}"#;
+    let agy = r#"{"mine":{"PreInvocation":[
+        {"type":"command","command":"FOO=bar absent-recall --flag","timeout":6},
+        {"type":"command","command":"true"}]}}"#;
+    fx.put(".claude/settings.json", claude);
+    fx.put(CODEX_HOOKS, codex);
+    fx.put(AGY_HOOKS, agy);
+    let out = fx.run(None, &[]);
+    let dead: Vec<(&str, &str, &str)> = out
+        .report
+        .dead_hooks
+        .iter()
+        .map(|d| (d.file.as_str(), d.event.as_str(), d.command.as_str()))
+        .collect();
+    assert_eq!(
+        dead,
+        [
+            (
+                "~/.claude/settings.json",
+                "Stop",
+                "/opt/absent/bin/old-hook Stop"
+            ),
+            (
+                "~/.codex/hooks.json",
+                "UserPromptSubmit",
+                "env MEMORY=1 /opt/absent/recall hook UserPromptSubmit"
+            ),
+            (
+                "~/.gemini/config/hooks.json",
+                "PreInvocation",
+                "FOO=bar absent-recall --flag"
+            ),
+        ],
+        "the real program behind env and assignments; builtins and present programs pass"
+    );
+    assert!(
+        out.advisories()
+            .iter()
+            .any(|l| l == "warning: ~/.codex/hooks.json has a UserPromptSubmit hook whose program does not exist: env MEMORY=1 /opt/absent/recall hook UserPromptSubmit"),
+        "{:?}",
+        out.advisories()
+    );
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("projector-notices") && md.contains("runs `/opt/absent/bin/old-hook Stop`"),
+        "{md}"
+    );
+    assert_eq!(
+        fx.json(".claude/settings.json"),
+        serde_json::from_str::<Value>(claude).expect("json")
+    );
+    assert_eq!(
+        fx.json(CODEX_HOOKS),
+        serde_json::from_str::<Value>(codex).expect("json")
+    );
+    assert_eq!(
+        fx.json(AGY_HOOKS),
+        serde_json::from_str::<Value>(agy).expect("json"),
+        "never edited"
+    );
+    let report = fx.report();
+    assert_eq!(
+        report["dead_hooks"].as_array().map(Vec::len),
+        Some(3),
+        "in the report"
+    );
+}
+
+#[test]
+fn a_projected_hook_whose_program_is_missing_is_reported_too() {
+    let fx = Fx::seeded();
+    let profile = HARNESS_HOOKS.replace(
+        "/usr/local/bin/recall hook Stop",
+        "/opt/absent/recall hook Stop",
+    );
+    let out = fx.run(Some(&profile), &[]);
+    let files: Vec<&str> = out
+        .report
+        .dead_hooks
+        .iter()
+        .map(|d| d.file.as_str())
+        .collect();
+    assert_eq!(
+        files,
+        ["~/.codex/hooks.json", "~/.gemini/config/hooks.json"]
+    );
+    // Nothing dead: no field, no notice.
+    let fx = Fx::seeded();
+    let out = fx.run(Some(HARNESS_HOOKS), &[]);
+    assert!(
+        out.report.dead_hooks.is_empty(),
+        "{:?}",
+        out.report.dead_hooks
+    );
+    assert!(fx.report().get("dead_hooks").is_none(), "absent when empty");
+    assert!(!fx.read(".claude/CLAUDE.md").contains("projector-notices"));
+}
+
+#[test]
+fn a_hooks_program_is_read_as_a_shell_would_without_running_one() {
+    let home = Path::new("/home/member");
+    for (command, program) in [
+        ("/usr/local/bin/x hook Stop", Some("/usr/local/bin/x")),
+        ("x --flag", Some("x")),
+        ("A=1 B_2=two x", Some("x")),
+        ("env -i A=1 -u B /bin/x", Some("/bin/x")),
+        ("/usr/bin/env A=1 x", Some("x")),
+        ("'/opt/with space/x' arg", Some("/opt/with space/x")),
+        ("\"/opt/q\\\"x\" arg", Some("/opt/q\"x")),
+        ("~/bin/x", Some("/home/member/bin/x")),
+        ("x; y", Some("x")),
+        ("$HOME/bin/x", None),
+        ("./relative/x", None),
+        ("(subshell)", None),
+        ("env -S 'a b'", None),
+        ("'unclosed", None),
+        ("A=1", None),
+        ("", None),
+    ] {
+        assert_eq!(hook_program(command, home).as_deref(), program, "{command}");
     }
 }

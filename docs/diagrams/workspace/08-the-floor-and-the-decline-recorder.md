@@ -29,7 +29,7 @@ The decline recorder is what makes the floor's other promise true: that a report
 
 This topic does not cover the runner's mount and its start-up checks on the floor file (held for a later pass), or the memory server's side of the store call (WS-06).
 
-**Debt:** the recorder is Claude Code only. The projector writes hooks for no other harness, so a decline in Codex, OpenCode or Antigravity is not recorded, although the floor tells every agent it will be (`deploy/workhorse/profile.toml:58`, `docs/design/ADR.md:76`).
+**Debt:** the recorder runs in Claude Code and Codex only. Antigravity's payloads are not ones it reads and OpenCode has no hook file, so a decline there is not recorded, although the floor tells every agent it will be (`deploy/workhorse/profile.toml:58`, `docs/design/ADR.md:76`).
 
 **Drift (example floor vs recorder):** the recorder treats `FLOOR:` as a second marker (`crates/stratum-floor/src/detect.rs:70`), while the example floor text never mentions it and says only that where declines are recorded is set by the operator (`deploy/examples/floor.example.md:11`).
 

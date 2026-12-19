@@ -47,7 +47,8 @@ The attach script sets `STRATUM_MEMORY_SOCKET` to the member store's socket in e
 
 ### Known limits
 
-- **Recall in Claude Code only.** The projector writes hooks only for Claude Code. Codex and the other harnesses get the instruction and the `shared-memory` tools, but no automatic recall or decline recording.
+- **Recall in three harnesses, decline recording in two.** The include projects the recall hooks for Claude Code, Codex and Antigravity, and the decline recorder for Claude Code and Codex. Antigravity has no recorder, because `stratum-floor` does not read its payloads. OpenCode has no hook file, so it gets the instruction and the `shared-memory` tools only.
+- **Codex hooks need review once.** Codex runs a projected hook only after the member has reviewed it in Codex, and again after it changes or moves. The projector does not approve hooks on the member's behalf ([why](../crates/stratum-skills.md#hooks-for-codex-and-antigravity)).
 - **`stratum-floor list` in a pane.** Run in a terminal pane, the command reads the pane's variable, which still names the member store. Pass `--socket /run/sidecars/shared-memory.sock` to it.
 - **Older notes name older servers.** Notes in the pool, and a member's own instruction files, may name the same tools under an earlier server's name. The projector's stale-tool check reports such names in instruction files whenever that server is absent from the node. That is intended: the member should rename them.
 - **Different response shapes.** The pool's server does not answer exactly as `stratum-memory` does:

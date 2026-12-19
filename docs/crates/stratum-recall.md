@@ -1,6 +1,6 @@
 # stratum-recall
 
-The workspace memory hook, and its binary, `stratum-recall`. Internal to the node: it is not published to crates.io (`publish = false`). It has no library; the binary is a Claude Code hook.
+The workspace memory hook, and its binary, `stratum-recall`. Internal to the node: it is not published to crates.io (`publish = false`). It has no library; the binary is a hook for Claude Code, Codex and Antigravity.
 
 **Status: built; run by hand against a node's live stores, not yet from a harness.** `cargo test -p stratum-recall` passes (unit tests, and the binary's socket client against a scripted memory server on a Unix socket). On 19 December 2026 the release binary was run on the host, as the workspace's uid, against one member's live member store (alpha.29) and carried-over history (alpha.24), for `SessionStart` and `UserPromptSubmit` only: it returned the project's checkpoint at session start, two history entries for a prompt about the project's own work in 216 ms, nothing for an unrelated prompt, and hits from both stores for a `recall:` prompt. The same day it was run, again as the workspace's uid, against a governed memory server serving as the node's only memory ([one memory pool](../design/single-owner-memory-pool.md)). It took 0.33 to 0.56 seconds a prompt, three connections in parallel, each with its own handshake, and returned the same entries from the pool's `project-state` and `personal-context` namespaces. `Stop`, `remember:` and the hook run by Claude Code itself have not been tried. No image carrying it has been built.
 
@@ -16,9 +16,10 @@ A workspace's agents reach memory through MCP tools: `stratum-memory` (the membe
 |---|---|
 | `stratum-recall hook SessionStart` | Reads the project's `checkpoint` and `latest` keys from the member store, then searches for the project's name (below). Answers with what it found. |
 | `stratum-recall hook UserPromptSubmit` | Searches for the prompt's words and answers with the hits. A prompt beginning `remember:` (or `remember this:`) saves the rest as a project note instead. A prompt beginning `recall:` searches for the words after the colon with no relevance threshold. |
+| `stratum-recall hook PreInvocation` | Antigravity's hook before a model invocation. On the first invocation of a turn (`invocationNum` 1, or absent) it does what `SessionStart` does and then what `UserPromptSubmit` does with `lastUserInput`, `remember:` and `recall:` included, in one answer. Later invocations of the same turn answer nothing. |
 | `stratum-recall hook Stop` | Stores `Last session in <project> ended at HEAD <12 hex>` as the project's `checkpoint`, when the project is a git repository. Answers nothing. |
 
-Every `hook` command reads the hook's JSON on standard input (`cwd` and `prompt` are the fields used) and always exits 0, bad arguments included, because Claude Code reads exit status 2 as "block this turn". An answer is one line of `{"hookSpecificOutput": {"hookEventName": …, "additionalContext": …}}`. Setting `STRATUM_RECALL_OFF` to any value makes every run do nothing.
+Every `hook` command reads the hook's JSON on standard input. From Claude Code and Codex, which send the same fields, it uses `cwd` and `prompt`. From Antigravity it uses the first of `workspacePaths` (a `file://` prefix removed) as the project, `lastUserInput` as the prompt and `invocationNum`, read at the top level or inside the protobuf-JSON `common` or `*HookArgs` objects. It always exits 0, bad arguments included, because Claude Code and Codex read exit status 2 as "block this turn". An answer is one line: `{"hookSpecificOutput": {"hookEventName": …, "additionalContext": …}}` for Claude Code and Codex, and `{"injectSteps": [{"systemMessage": {"systemMessage": …}}]}` for Antigravity. Setting `STRATUM_RECALL_OFF` to any value makes every run do nothing.
 
 Options, each with an environment variable:
 
@@ -77,8 +78,16 @@ On a single-owner node whose governed server is the only memory, [`owner-single-
 
 The workhorse image template installs `/usr/local/bin/stratum-recall`; pass the binary to `stratum-skills bundle` with `--binary`. The image build runs `stratum-recall --help` as the workspace user and fails without it. The slim workspace image has no projector and so no hook.
 
-Only Claude Code hooks are projected. Codex and the other harnesses get the instruction and the MCP tools, not automatic recall.
+Both profiles project the hooks for three harnesses, each with the same arguments and a timeout of 10 seconds:
+
+- **Claude Code:** `SessionStart`, `UserPromptSubmit` and `Stop`, in `~/.claude/settings.json`.
+- **Codex:** the same three events, in `~/.codex/hooks.json`. Codex runs a new or changed hook only after the member has reviewed it once in Codex ([why](stratum-skills.md#hooks-for-codex-and-antigravity)).
+- **Antigravity:** `PreInvocation` and `Stop`, in `~/.gemini/config/hooks.json`.
+
+OpenCode has no hook file: it gets the instruction and the MCP tools, without automatic recall.
+
+The Codex and Antigravity payloads and answers are taken from those harnesses' own schemas, in the builds this was written against (Codex 0.172), and from a hook that ran in each. The tests cover parsing and the answer's shape for each harness. The projected hooks have not yet been run from Codex or Antigravity on a node.
 
 ## Checked by
 
-`cargo test -p stratum-recall`, and in `stratum-skills` the test `the_shipped_profile_makes_member_memory_essential_with_recall_hooks`. That test projects the shipped profile and fails if `member-memory`, its `essential` flag or any of the three hooks is removed.
+`cargo test -p stratum-recall`, and in `stratum-skills` the test `the_shipped_profile_makes_member_memory_essential_with_recall_hooks`. That test projects the shipped profile and fails if `member-memory`, its `essential` flag or any of the hooks is removed, in Claude Code's, Codex's or Antigravity's hook file.

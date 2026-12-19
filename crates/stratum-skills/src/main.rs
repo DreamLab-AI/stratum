@@ -671,6 +671,7 @@ fn run_project(paths: &project::Paths<'_>, sidecars: &Path, apps: &Path) -> Resu
         paths,
         usable: &usable,
         reach: &reach,
+        runnable: &project::runnable,
     })?;
     let mut stdout = io::stdout().lock();
     let omitted = out

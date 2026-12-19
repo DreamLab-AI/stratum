@@ -63,6 +63,42 @@ event = "Stop"
 command = "/usr/local/bin/stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook Stop"
 timeout = 10
 
+# The same hooks for Codex (~/.codex/hooks.json; its hook input and answer
+# are Claude Code's) and Antigravity (~/.gemini/config/hooks.json; its
+# first PreInvocation of a turn is the session start and the prompt).
+# Codex runs a new or changed hook only after the member has reviewed it
+# once in Codex.
+
+[[feature.hook]]
+harness = "codex"
+event = "SessionStart"
+command = "/usr/local/bin/stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook SessionStart"
+timeout = 10
+
+[[feature.hook]]
+harness = "codex"
+event = "UserPromptSubmit"
+command = "/usr/local/bin/stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook UserPromptSubmit"
+timeout = 10
+
+[[feature.hook]]
+harness = "codex"
+event = "Stop"
+command = "/usr/local/bin/stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook Stop"
+timeout = 10
+
+[[feature.hook]]
+harness = "antigravity"
+event = "PreInvocation"
+command = "/usr/local/bin/stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook PreInvocation"
+timeout = 10
+
+[[feature.hook]]
+harness = "antigravity"
+event = "Stop"
+command = "/usr/local/bin/stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook Stop"
+timeout = 10
+
 [[feature]]
 name = "pool-floor-recorder"
 replaces = ["floor-recorder"]
@@ -81,6 +117,28 @@ timeout = 30
 
 [[feature.hook]]
 harness = "claude"
+event = "UserPromptSubmit"
+command = "/usr/local/bin/stratum-floor --socket /run/sidecars/shared-memory.sock hook UserPromptSubmit"
+timeout = 10
+
+# The recorder for Codex too: Codex sends the same fields (last_assistant_message,
+# agent_id) and reads the same answer. Not for Antigravity, whose payloads
+# the recorder does not read.
+
+[[feature.hook]]
+harness = "codex"
+event = "Stop"
+command = "/usr/local/bin/stratum-floor --socket /run/sidecars/shared-memory.sock hook Stop"
+timeout = 30
+
+[[feature.hook]]
+harness = "codex"
+event = "SubagentStop"
+command = "/usr/local/bin/stratum-floor --socket /run/sidecars/shared-memory.sock hook SubagentStop"
+timeout = 30
+
+[[feature.hook]]
+harness = "codex"
 event = "UserPromptSubmit"
 command = "/usr/local/bin/stratum-floor --socket /run/sidecars/shared-memory.sock hook UserPromptSubmit"
 timeout = 10
