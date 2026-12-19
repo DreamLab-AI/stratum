@@ -298,10 +298,11 @@ and per-tenant MCP bridges:
   harness, only while `/run/memory/memory.sock` answers. The image refuses
   to build without that profile. The feature also adds the instruction
   that names the tools (namespaces `project-state`
-  and `personal-context`; no file-based auto-memory) and three Claude Code
-  hooks run by [`stratum-recall`](../crates/stratum-recall.md). Those hooks
-  bring relevant entries into each session and prompt, save
-  `remember: <note>` prompts, and record each session's git HEAD. Where an
+  and `personal-context`; no file-based auto-memory) and hooks run by
+  [`stratum-recall`](../crates/stratum-recall.md) for Claude Code, Codex
+  and Antigravity. Those hooks bring relevant entries into each session
+  and prompt, save `remember: <note>` prompts, and record each session's
+  git HEAD. Codex runs them once the member has reviewed them in Codex. Where an
   operator has mounted an earlier deployment's memory at
   `/run/memory/legacy.sock`, the `legacy-memory` feature projects a
   read-only `legacy-memory` server, and the hook searches that history too.
@@ -315,7 +316,9 @@ and per-tenant MCP bridges:
   `mcp__claude-flow__*`
   ([details](../crates/stratum-skills.md#essential-features-and-missing-tools)).
   The projector doesn't edit the member's text: replace those names with the
-  `stratum-memory` tools.
+  `stratum-memory` tools. It also warns about any hook in Claude Code's,
+  Codex's or Antigravity's hook file, the member's own included, whose
+  program does not exist, since such a hook fails every time it fires.
 - **One pool on a single-owner node.** An operator whose governed memory
   server should be the only memory appends
   `deploy/examples/owner-single-pool.profile.inc.toml` instead of

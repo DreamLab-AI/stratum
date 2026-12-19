@@ -183,7 +183,7 @@ flowchart TB
 
 **What it shows.** Each target is written in its own format. Instruction text and the skills block reach only Claude Code and Codex.
 
-**Why it is this way.** Claude hooks go only to Claude's settings, because no other harness's hook format is projected (`deploy/workhorse/profile.toml` carries this as a comment, read in WS-08). A real skill directory with a catalogued name is moved to a `.retired` sibling, never deleted (`crates/stratum-skills/src/project.rs:25`).
+**Why it is this way.** Each hook goes to the file of the harness it names: Claude Code's settings, Codex's `~/.codex/hooks.json` or Antigravity's `~/.gemini/config/hooks.json`; OpenCode has no hook file. A real skill directory with a catalogued name is moved to a `.retired` sibling, never deleted (`crates/stratum-skills/src/project.rs:25`).
 
 **Invariant:** instruction text can name only Claude Code or Codex; the profile parser refuses any other harness (`crates/stratum-skills/src/profile.rs:962`), so `md_target`'s `None` arm is never reached from a valid profile (`crates/stratum-skills/src/project.rs:258`).
 

@@ -100,11 +100,11 @@ A message that contains a NUL character cannot be stored by `stratum-memory` (Po
 
 ## Projection
 
-The shipped workhorse profile (`deploy/workhorse/profile.toml`) carries the feature `floor-recorder`: three hooks for Claude Code, with harness timeouts of 30, 30 and 10 seconds. The feature has no `requires`, because it must be projected while the memory socket is down. The projector records the three hooks in its ledger and removes exactly those when the feature is taken out of the profile ([`stratum-skills`](stratum-skills.md)). The workhorse image template installs `/usr/local/bin/stratum-floor`; pass the binary to `stratum-skills bundle` with `--binary`. The slim workspace image has no projector and so no recorder.
+The shipped workhorse profile (`deploy/workhorse/profile.toml`) carries the feature `floor-recorder`: three hooks for Claude Code, and the same three for Codex, with harness timeouts of 30, 30 and 10 seconds. The feature has no `requires`, because it must be projected while the memory socket is down. The projector records the three hooks in its ledger and removes exactly those when the feature is taken out of the profile ([`stratum-skills`](stratum-skills.md)). The workhorse image template installs `/usr/local/bin/stratum-floor`; pass the binary to `stratum-skills bundle` with `--binary`. The slim workspace image has no projector and so no recorder.
 
 ## What it does not do
 
-- **Other harnesses.** The projector writes hooks for Claude Code only. A decline made in Codex, Antigravity or OpenCode is not recorded.
+- **Other harnesses.** The projector writes the recorder's hooks for Claude Code and Codex: Codex 0.172 sends the same fields (`last_assistant_message`, `agent_transcript_path`, `agent_id`) and reads the same answer. A decline made in Antigravity or OpenCode is not recorded: Antigravity's hook payloads are not ones the recorder reads, and OpenCode has no hook file. The Codex hooks have not been run from Codex itself, and Codex runs them only after the member has reviewed them once ([`stratum-skills`](stratum-skills.md#hooks-for-codex-and-antigravity)).
 - **Protect records from the agent.** The agent runs as the member's own user. It can read, change or delete the spool and the store, and it can run `list --clear`. The recorder keeps an honest agent's words; it is not a tamper-proof log.
 - **Hide the spool from a job on a node without `--workspace-auth-root`.** There the credential directory is inside the slot, and a job granted that slot can read it, as it can the harness logins.
 - **Give the administrator a way to read records.** There is no such path. Whoever is root on the host can read any file on it; that is outside the contract.

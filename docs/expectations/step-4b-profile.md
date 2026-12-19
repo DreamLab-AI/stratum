@@ -95,7 +95,7 @@ A record is kept in two places, both the member's own. The **spool** is a direct
 
 What the recorder does not do, stated so that nobody relies on it:
 
-- **Other harnesses.** The projector writes hooks for Claude Code only. A decline made in Codex, Antigravity or OpenCode is not recorded.
+- **Other harnesses.** The projector writes the recorder's hooks for Claude Code and, since the hooks were extended to other harnesses, for Codex, whose hook payloads match. A decline made in Antigravity or OpenCode is not recorded. No case here covers Codex yet.
 - **The agent itself.** The agent runs as the member's own user, so it can read, change or delete the spool and the store, and it can run `list --clear`. The recorder keeps an honest agent's words; it is not a tamper-proof log.
 - **A node without `--workspace-auth-root`.** There the credential directory lies inside the slot, so a job granted that slot can read the spool, as it can the harness logins.
 - **The administrator.** The recorder gives the administrator no way to read a member's records. Whoever is root on the host can read any file on it; that is outside this contract.

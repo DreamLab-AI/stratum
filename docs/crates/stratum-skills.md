@@ -51,7 +51,7 @@ args = ["stdio", "--socket", "/run/sidecars/memory-8080.sock"]
 harness = ["claude", "codex"]               # omitted = both
 text = "Durable notes go through the `memory` tools."
 
-[[feature.hook]]                            # Claude Code only
+[[feature.hook]]                            # claude, codex or antigravity (agy)
 harness = "claude"
 event = "UserPromptSubmit"
 matcher = "Bash"                            # optional
@@ -81,7 +81,13 @@ Where each thing goes:
 | Antigravity (`agy`) | `~/.gemini/config/mcp_config.json` | `~/.gemini/settings.json` | none | none |
 | `OpenCode` | `~/.config/opencode/opencode.json` | `~/.config/opencode/opencode.json` | none | none |
 
-Hook events are a closed list (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Notification`, `Stop`, `SubagentStop`, `PreCompact`, `SessionStart`, `SessionEnd`): a misspelt event would never fire. A settings key may not reach into a harness's MCP section or Claude Code's `hooks`; those are accounted for through `[feature.mcp]` and `[[feature.hook]]`.
+Hook events are a closed list per harness, because a misspelt event would never fire:
+
+- **Claude Code:** `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Notification`, `Stop`, `SubagentStop`, `PreCompact`, `SessionStart` and `SessionEnd`.
+- **Codex:** `SessionStart`, `UserPromptSubmit`, `Stop`, `SubagentStart`, `SubagentStop`, `PreToolUse`, `PostToolUse` and `PermissionRequest`. These are the events whose hook input and output schemas Codex 0.172 carries.
+- **Antigravity:** `PreInvocation` and `Stop` only, the keys seen in a working hook file. Antigravity has other hook kinds whose keys have not been seen working.
+
+An Antigravity hook takes no `matcher`, and `opencode` has no hook file. A settings key may not reach into a harness's MCP section or Claude Code's `hooks`; those are accounted for through `[feature.mcp]` and `[[feature.hook]]`.
 
 `agy` reads its servers from `~/.gemini/config/mcp_config.json` and ignores `mcpServers` in `settings.json`. Up to alpha.20 the projector wrote them to `settings.json`. From alpha.21 it writes `mcp_config.json` in `agy`'s own shape (`command`, `args` and `env` for stdio; `serverUrl` and `headers` for HTTP; no `type`; `disabled: false`), and the next run removes the servers the ledger records in `settings.json`, leaving any entry the owner put there. A ledger written by alpha.20 reads unchanged. The shape is the one `agy mcp add` writes (fixture: `crates/stratum-skills/tests/fixtures/agy-mcp_config.json`, captured from `agy` 1.5.20). Servers a member disables with `agy mcp disable` are written enabled again at the next projection, as for any other entry the ledger owns.
 
@@ -98,6 +104,33 @@ Hook events are a closed list (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, 
 - **Requirements.** A feature whose `requires` do not all answer is omitted whole, and what it wrote on an earlier run is removed. It is reported in the run's output, in the log line `feature <name> omitted: <why>` and in the report. `socket:` and `sidecar:` need a Unix socket that accepts a connection within 500 ms and then does not close it straight away: the probe waits up to 300 ms, and an immediate end of file or reset means "does not answer" (the sidecar relay accepts first and drops the client when its upstream is down), while a connection still open after the wait, or one that sends something, answers. A socket or sidecar check therefore costs at most 800 ms, always under 1 s, and a healthy silent peer costs the full 300 ms (a sidecar is `<name>-<port>.sock` in `--sidecars`; the TCP leg that `check` also tries is not part of this). `command:` needs an executable on `PATH`. Unset `env` names are reported, never printed, and do not omit the feature.
 - **Single slots.** If several features set the same key in one harness, the profile must name one `owner`, or an ordered `chain` for a key whose values are all arrays (they are concatenated in order). An unresolved clash is an error naming every claimant: nothing is written for that slot (and what was written before is removed), everything else is projected, the report lists the clash, and `project` exits non-zero. A key lying inside another feature's key (`a` and `a.b`) is a clash no `[[resolve]]` can settle. If the owner (or every member of a chain) is omitted because a service does not answer, the slot is left empty and the report says so; no other claimant takes it over.
 - **The owner wins.** A server name the owner already defines, a settings key the owner already sets, and a key whose value the owner changed after it was written are left alone and reported (`left alone … in <file>`). The previous value is not saved and restored, because it is never overwritten. This is a change from the first version, which overwrote an owner's server of the same name as a registry server.
+
+### Hooks for Codex and Antigravity
+
+A `[[feature.hook]]` is written to the file of the harness it names:
+
+| Harness | File | Shape | Ours |
+|---|---|---|---|
+| `claude` | `~/.claude/settings.json` | `hooks.<event>` is a list of matcher groups, each `{"matcher"?, "hooks": [handler]}` | groups appended after the owner's, recognised by hash |
+| `codex` | `~/.codex/hooks.json` | the same as Claude Code's | the same |
+| `antigravity` | `~/.gemini/config/hooks.json` | top-level named groups, `<group>.<event>` a list of handlers | one group per feature, `stratum-feature-<name>` |
+
+A handler is `{"type": "command", "command": …, "timeout": …}` in all three files.
+
+How each file is managed:
+
+- **Unchanged rules.** Removal, owner precedence and byte-stable reruns work as for Claude Code.
+- **Name already taken.** If the owner already has an Antigravity group with the projector's name, the projector leaves it alone and reports it.
+- **Owner edits.** If the owner changes one of the projector's Antigravity groups, the group becomes theirs: it is not rewritten and not removed.
+- **Creating and removing files.** The two new files, like Claude Code's settings, are not created while there is nothing to write. They are removed again if the projector made them and they end up empty.
+
+**Codex reviews hooks before it runs them.** Codex 0.172 records the member's approval of each hook in `~/.codex/config.toml`, as `[hooks.state."<hooks.json path>:<event>:<group>:<index>"]` with `trusted_hash = "sha256:…"`. Its interface says how many hooks "need review before they can run". This was found in the Codex binary and a member's configuration, not in published documentation.
+
+What follows from that:
+
+- **Review needed.** A newly projected Codex hook does not run until the member reviews it once in Codex. It needs reviewing again when its entry changes, or when its position does: the key includes the group's index, and the projector's groups follow the owner's.
+- **No pre-approval.** The projector does not write that table. The hash is over a form Codex does not document: none of the obvious serialisations reproduced it. Writing approval on the member's behalf would also defeat the review Codex asks for.
+- **Bypass.** `codex --dangerously-bypass-hook-trust` runs hooks without review, for one invocation.
 
 ### Essential features and missing tools
 
@@ -116,6 +149,16 @@ Names are compared ignoring case and the difference between `-` and `_`. Any oth
 The projector never edits the member's own text. It reports, and the owner or member fixes the file. The block goes when the cause does: it is rewritten on every attach and removed when there is nothing to say. Both checks are advisory: neither changes the exit status. Gemini reads no projected instruction block, so a stale name in `GEMINI.md` is reported but not answered with a notice there.
 
 Older notes and instruction files can name a previous server for the same tools: for example, an instruction written before a node moved its memory to a [single pool](../design/single-owner-memory-pool.md) under another server name. The check reports those names too, and that is intended. The tools may well exist under the new name, but an agent cannot call them by the old one, so the file should be corrected.
+
+**Hooks whose program is missing.** After writing the harness files, the projector reads every hook in Claude Code's settings, Codex's `hooks.json` and Antigravity's `hooks.json`, the owner's as well as its own, and works out which program each runs:
+
+- the first word, quoted as a shell would quote it;
+- after any `NAME=value` assignments, and after an `env` prefix with its options and assignments;
+- with `~/` read as the home.
+
+An absolute path must be an executable file, and a bare name must be on the projector's `PATH`. Some commands cannot be judged without running a shell: a variable, a substitution, a subshell, a relative path (which depends on the directory the harness runs it in), or `env -S`. Those are passed over, and so are shell builtins.
+
+A missing program is reported under `dead_hooks` (file, event and command). It is also printed as a `warning:` line and named in the notices block. The projector never edits the owner's hooks: it reports them.
 
 This catches the failure seen at the cutover from Agentbox. There, a member's `CLAUDE.md` still named `mcp__claude-flow__memory_*` and the profile projected no memory feature, so agents called tools that did not exist for weeks.
 
@@ -201,7 +244,7 @@ Things the projector does not do, stated so they are not mistaken for guarantees
 
 ## The report
 
-`--report <file>` writes JSON with the schema `stratum-projection-report/1`: the sha256 of the profile and the registry, one entry per feature (`applied` or `omitted`, with each unanswered requirement and the unset `env` names), every clash, everything left alone because the owner got there first, and notes. When there are any, it also has `warnings` (essential features omitted) and `stale_tools` (`file`, `server`, `tools`), as described under [essential features and missing tools](#essential-features-and-missing-tools); both are absent when empty, so a report with nothing to warn about is unchanged. It has no timestamp. Where there is a member store it also has `member_skills`: the `mode` the profile asked for, and the member skills `linked` and `unavailable`; a member skill hidden by a reviewed name is a line in `notes`.
+`--report <file>` writes JSON with the schema `stratum-projection-report/1`: the sha256 of the profile and the registry, one entry per feature (`applied` or `omitted`, with each unanswered requirement and the unset `env` names), every clash, everything left alone because the owner got there first, and notes. When there are any, it also has `warnings` (essential features omitted), `stale_tools` (`file`, `server`, `tools`) and `dead_hooks` (`file`, `event`, `command`), as described under [essential features and missing tools](#essential-features-and-missing-tools); both are absent when empty, so a report with nothing to warn about is unchanged. It has no timestamp. Where there is a member store it also has `member_skills`: the `mode` the profile asked for, and the member skills `linked` and `unavailable`; a member skill hidden by a reviewed name is a line in `notes`.
 
 ## Skills
 
