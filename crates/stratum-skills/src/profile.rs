@@ -481,6 +481,10 @@ pub(crate) struct Feature {
     /// report lists it under `warnings`, and the projector tells agents in
     /// the workspace that it is missing instead of letting them assume it.
     pub(crate) essential: bool,
+    /// Features of the same profile this one stands in for. Lets an include
+    /// appended to a base profile swap a base feature out without editing
+    /// the base.
+    pub(crate) replaces: Vec<String>,
 }
 
 impl Feature {
@@ -604,6 +608,10 @@ pub(crate) struct Profile {
     pub(crate) features: Vec<Feature>,
     /// What to do with member skills.
     pub(crate) member_skills: MemberSkills,
+    /// Features another feature replaces, by name, with the name of the
+    /// feature that replaces each. They are not in `features`: nothing of
+    /// theirs is projected, and they are reported as omitted.
+    pub(crate) replaced: BTreeMap<String, String>,
     resolves: BTreeMap<(Harness, String), Resolution>,
 }
 
@@ -632,6 +640,8 @@ struct RawFeature {
     name: String,
     #[serde(default)]
     essential: bool,
+    #[serde(default)]
+    replaces: Vec<String>,
     #[serde(default)]
     requires: Vec<String>,
     #[serde(default)]
@@ -773,11 +783,18 @@ pub(crate) fn check_file(path: &Path, registry: Option<&Path>) -> Result<String>
             .collect();
         bail!("{}\n{} unresolved clash(es)", lines.join("\n"), lines.len());
     }
-    Ok(format!(
+    let mut lines = vec![format!(
         "profile ok: {} feature(s), sha256 {}",
         profile.features.len(),
         profile.sha256
-    ))
+    )];
+    lines.extend(
+        profile
+            .replaced
+            .iter()
+            .map(|(name, by)| format!("feature `{name}` replaced by `{by}`")),
+    );
+    Ok(lines.join("\n"))
 }
 
 impl Profile {
@@ -810,10 +827,13 @@ impl Profile {
                 pair[0].name
             );
         }
+        let replaced = replacements(&features)?;
+        features.retain(|f| !replaced.contains_key(&f.name));
         let mut profile = Self {
             sha256: hex::encode(Sha256::digest(text.as_bytes())),
             features,
             member_skills: raw.skills.member,
+            replaced,
             resolves: BTreeMap::new(),
         };
         let claims = profile.claims();
@@ -1050,6 +1070,45 @@ impl Setting {
     }
 }
 
+/// Which features are replaced, and by which: every name in a feature's
+/// `replaces`, checked.
+///
+/// # Errors
+///
+/// When a feature replaces itself or a name the profile does not declare,
+/// when two features replace the same one, or when a replaced feature
+/// itself replaces another (one level only, so what is projected never
+/// depends on the order of a chain).
+fn replacements(features: &[Feature]) -> Result<BTreeMap<String, String>> {
+    let declared: BTreeSet<&str> = features.iter().map(|f| f.name.as_str()).collect();
+    let mut replaced: BTreeMap<String, String> = BTreeMap::new();
+    for f in features {
+        for name in &f.replaces {
+            ensure!(*name != f.name, "feature `{name}` replaces itself");
+            ensure!(
+                declared.contains(name.as_str()),
+                "feature `{}` replaces `{name}`, which the profile does not declare",
+                f.name
+            );
+            if let Some(other) = replaced.insert(name.clone(), f.name.clone()) {
+                bail!(
+                    "feature `{name}` is replaced by both `{other}` and `{}`",
+                    f.name
+                );
+            }
+        }
+    }
+    for f in features {
+        if let (Some(by), Some(first)) = (replaced.get(&f.name), f.replaces.first()) {
+            bail!(
+                "feature `{}` is replaced by `{by}` and itself replaces `{first}`; replace both from `{by}`",
+                f.name
+            );
+        }
+    }
+    Ok(replaced)
+}
+
 /// Refuses a feature name that is malformed or reserved.
 fn check_feature_name(name: &str) -> Result<()> {
     ensure!(
@@ -1161,6 +1220,7 @@ impl Feature {
             hooks,
             settings,
             essential: raw.essential,
+            replaces: raw.replaces,
         })
     }
 }

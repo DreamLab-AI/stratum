@@ -303,6 +303,15 @@ fn judge_features(
     missing: &mut Vec<(String, String)>,
 ) -> BTreeSet<String> {
     let mut applied = BTreeSet::from([REGISTRY_FEATURE.to_owned()]);
+    let start = out.len();
+    for (name, by) in profile.map(|p| &p.replaced).into_iter().flatten() {
+        out.push(FeatureReport {
+            name: name.clone(),
+            status: Status::Omitted,
+            reasons: vec![format!("replaced by `{by}`")],
+            env_missing: Vec::new(),
+        });
+    }
     for f in profile.map(|p| p.features.as_slice()).unwrap_or_default() {
         let reasons: Vec<String> = f
             .requires
@@ -331,6 +340,8 @@ fn judge_features(
             env_missing,
         });
     }
+    // Replaced features among the rest, in name order like the others.
+    out[start..].sort_by(|a, b| a.name.cmp(&b.name));
     applied
 }
 

@@ -1010,6 +1010,7 @@ fn h8_nothing_shipped_for_a_workspace_names_a_host_outside_the_node() {
         "examples/consultant-perplexity.profile.inc.toml",
         "examples/consultant-deepseek.profile.inc.toml",
         "examples/owner-memory.profile.inc.toml",
+        "examples/owner-single-pool.profile.inc.toml",
     ] {
         let text = std::fs::read_to_string(format!("{root}{file}")).expect(file);
         let mut strings = Vec::new();

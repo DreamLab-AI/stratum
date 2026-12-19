@@ -2862,3 +2862,183 @@ fn the_shipped_profile_makes_member_memory_essential_with_recall_hooks() {
         "no recall hook without the store"
     );
 }
+
+// ---- replacing a base feature: the single-owner, single-pool include ---------
+
+const POOL: &str = "socket:/run/sidecars/shared-memory.sock";
+
+fn single_pool_profile() -> String {
+    let base = include_str!("../../../../deploy/workhorse/profile.toml");
+    let addon = include_str!("../../../../deploy/examples/owner-single-pool.profile.inc.toml");
+    format!("{base}\n{addon}")
+}
+
+fn status_of(out: &Outcome, name: &str) -> (Status, Vec<String>) {
+    out.report
+        .features
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| (f.status, f.reasons.clone()))
+        .expect("the feature is in the report")
+}
+
+#[test]
+fn a_replaced_feature_is_reported_as_replaced_and_never_warns() {
+    let fx = Fx::seeded();
+    let profile = single_pool_profile();
+    // The member store is down and stays down: with one pool it is never
+    // started, and its essential feature must not warn.
+    let out = fx.run(Some(&profile), &[POOL]);
+    assert_eq!(
+        status_of(&out, "member-memory"),
+        (
+            Status::Omitted,
+            vec!["replaced by `shared-memory`".to_owned()]
+        )
+    );
+    assert_eq!(
+        status_of(&out, "floor-recorder"),
+        (
+            Status::Omitted,
+            vec!["replaced by `pool-floor-recorder`".to_owned()]
+        )
+    );
+    assert_eq!(status_of(&out, "shared-memory").0, Status::Applied);
+    assert!(out.report.warnings.is_empty(), "{:?}", out.report.warnings);
+    let names: Vec<&str> = out
+        .report
+        .features
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let mut sorted = names[1..].to_vec();
+    sorted.sort_unstable();
+    assert_eq!(names[1..], sorted[..], "name order after the registry");
+
+    let settings = fx.read(".claude/settings.json");
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        assert!(
+            settings.contains(&format!(
+                "stratum-recall --memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory hook {event}"
+            )),
+            "recall {event} points at the pool"
+        );
+    }
+    for event in ["Stop", "SubagentStop", "UserPromptSubmit"] {
+        assert!(
+            settings.contains(&format!(
+                "stratum-floor --socket /run/sidecars/shared-memory.sock hook {event}"
+            )),
+            "floor {event} points at the pool"
+        );
+    }
+    assert!(
+        !settings.contains("stratum-recall hook") && !settings.contains("stratum-floor hook"),
+        "the replaced hooks are not projected: {settings}"
+    );
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("mcp__shared-memory__memory_store"),
+        "pool instruction"
+    );
+    assert!(
+        !md.contains("mcp__stratum-memory__memory_store"),
+        "not the replaced one"
+    );
+}
+
+#[test]
+fn the_pool_down_warns_and_the_floor_still_records() {
+    let fx = Fx::seeded();
+    let out = fx.run(Some(&single_pool_profile()), &[]);
+    assert_eq!(
+        out.report.warnings,
+        [format!(
+            "essential feature `shared-memory` omitted: {POOL}: no answer"
+        )],
+        "the pool, not the replaced member store"
+    );
+    assert_eq!(status_of(&out, "pool-floor-recorder").0, Status::Applied);
+    assert!(fx
+        .read(".claude/settings.json")
+        .contains("stratum-floor --socket /run/sidecars/shared-memory.sock hook Stop"));
+}
+
+#[test]
+fn switching_to_the_pool_and_back_leaves_no_stray_hooks() {
+    let fx = Fx::seeded();
+    let base = include_str!("../../../../deploy/workhorse/profile.toml");
+    let up = ["socket:/run/memory/memory.sock", POOL];
+    fx.run(Some(base), &up);
+    let before = fx.snapshot();
+    fx.run(Some(&single_pool_profile()), &up);
+    let pool = fx.read(".claude/settings.json");
+    assert_eq!(
+        pool.matches("stratum-recall").count(),
+        3,
+        "one recall per event"
+    );
+    assert_eq!(
+        pool.matches("stratum-floor").count(),
+        3,
+        "one floor per event"
+    );
+    let again = fx.run(Some(base), &up);
+    assert!(again.report.warnings.is_empty());
+    assert_eq!(fx.snapshot(), before, "back to the base, byte for byte");
+}
+
+fn feature_toml(name: &str, replaces: &[&str]) -> String {
+    format!("[[feature]]\nname = \"{name}\"\nreplaces = {replaces:?}\n")
+}
+
+#[test]
+fn a_replacement_that_cannot_be_followed_is_refused_at_parse() {
+    let head = "schema = \"stratum-profile/1\"\n[[feature]]\nname = \"base\"\n";
+    for (body, expected) in [
+        (
+            feature_toml("pool", &["absent"]),
+            "feature `pool` replaces `absent`, which the profile does not declare",
+        ),
+        (
+            feature_toml("pool", &["pool"]),
+            "feature `pool` replaces itself",
+        ),
+        (
+            format!(
+                "{}{}",
+                feature_toml("a", &["base"]),
+                feature_toml("b", &["base"])
+            ),
+            "feature `base` is replaced by both `a` and `b`",
+        ),
+        (
+            format!(
+                "{}{}",
+                feature_toml("a", &["base"]),
+                feature_toml("b", &["a"])
+            ),
+            "feature `a` is replaced by `b` and itself replaces `base`",
+        ),
+        (
+            feature_toml("pool", &["registry"]),
+            "feature `pool` replaces `registry`, which the profile does not declare",
+        ),
+    ] {
+        let err = Profile::parse(&format!("{head}{body}")).expect_err(expected);
+        assert!(
+            format!("{err:#}").contains(expected),
+            "{err:#} should say {expected}"
+        );
+    }
+    let ok = Profile::parse(&format!("{head}{}", feature_toml("pool", &["base"]))).expect("ok");
+    assert_eq!(
+        ok.features
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["pool"],
+        "the replaced feature is gone from what is projected"
+    );
+    assert_eq!(ok.replaced.get("base").map(String::as_str), Some("pool"));
+}
