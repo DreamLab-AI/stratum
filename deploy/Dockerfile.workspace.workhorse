@@ -15,7 +15,7 @@
 #   stratum-skills bundle --tools deploy/workhorse/tools.toml \
 #     --template deploy/Dockerfile.workspace.workhorse --out <ctx> \
 #     --binary <stratum-ws-bridge> --binary <stratum-skills> \
-#     --binary <stratum-floor> --binary <stratum-sessions> \
+#     --binary <stratum-floor> --binary <stratum-recall> --binary <stratum-sessions> \
 #     --binary <stratum-animate> \
 #     --etc deploy/workhorse/mcp.json --etc deploy/workhorse/profile.toml \
 #     --etc deploy/workhorse/meta-tools.toml \
@@ -132,7 +132,7 @@ RUN test "${WITH_META}" = 0 \
  || { echo "WITH_META=1 needs --etc deploy/workhorse/meta-tools.toml in the bundle" >&2; exit 1; }
 RUN mv /etc/stratum/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach \
  && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge /usr/local/bin/stratum-skills \
-      /usr/local/bin/stratum-floor /usr/local/bin/stratum-sessions \
+      /usr/local/bin/stratum-floor /usr/local/bin/stratum-recall /usr/local/bin/stratum-sessions \
  && chmod 0644 /etc/stratum/tmux.conf /etc/stratum/sessions.toml /etc/stratum/mcp.json /etc/stratum/toolchain.env
 
 ENV PATH=/opt/stratum/bin:/usr/local/bin:/usr/bin:/bin \
@@ -171,8 +171,10 @@ USER 65532:65532
 WORKDIR /workspace
 
 # Check under the runtime UID, including when importing a toolchain by digest.
+# stratum-recall is the memory hook the profile's member-memory feature names:
+# an image without it would project hooks that fail on every turn.
 RUN set -eu; \
-    for tool in stratum-ws-bridge stratum-floor stratum-sessions stratum-skills; do \
+    for tool in stratum-ws-bridge stratum-floor stratum-recall stratum-sessions stratum-skills; do \
         "$tool" --help >/dev/null; \
     done; \
     for tool in codebase-memory-mcp claude codex agy opencode systemscape cargo rustc node python3; do \

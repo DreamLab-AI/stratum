@@ -2816,3 +2816,49 @@ fn the_notices_name_is_reserved() {
     .expect_err("reserved");
     assert!(err.to_string().contains("reserved") || format!("{err:#}").contains("reserved"));
 }
+
+/// The shipped workhorse profile carries the member's memory, essential, with
+/// the three recall hooks; with the memory socket down the projection warns
+/// and tells agents. A profile edit that drops the feature again (as one did
+/// at the cutover, leaving agents with no memory instruction and no hook)
+/// fails here.
+#[test]
+fn the_shipped_profile_makes_member_memory_essential_with_recall_hooks() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    const MEMORY: &str = "socket:/run/memory/memory.sock";
+
+    let fx = Fx::seeded();
+    let out = fx.run(Some(SHIPPED), &[MEMORY]);
+    assert!(out.report.warnings.is_empty(), "{:?}", out.report.warnings);
+    let settings = fx.json(".claude/settings.json");
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        let command = format!("/usr/local/bin/stratum-recall hook {event}");
+        assert!(
+            settings["hooks"][event].to_string().contains(&command),
+            "{event}: {settings}"
+        );
+    }
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("mcp__stratum-memory__memory_store") && md.contains("auto-memory"),
+        "the memory instruction is projected"
+    );
+    assert!(!md.contains("projector-notices"), "nothing missing");
+
+    let fx = Fx::seeded();
+    let out = fx.run(Some(SHIPPED), &[]);
+    assert_eq!(
+        out.report.warnings,
+        [format!(
+            "essential feature `member-memory` omitted: {MEMORY}: no answer"
+        )],
+        "only member-memory is essential; legacy-memory is absent on most nodes"
+    );
+    assert!(fx
+        .read(".claude/CLAUDE.md")
+        .contains("`member-memory` is not available in this session"));
+    assert!(
+        !fx.read(".claude/settings.json").contains("stratum-recall"),
+        "no recall hook without the store"
+    );
+}
