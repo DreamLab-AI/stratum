@@ -56,6 +56,9 @@ use recall::Sockets;
 /// The most bytes of hook input read.
 const PAYLOAD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The member's store when nothing else is named.
+const MEMORY_SOCKET: &str = "/run/memory/memory.sock";
+
 /// How long `git rev-parse` may take for the checkpoint.
 const GIT_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -63,22 +66,33 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug, Parser)]
 #[command(name = "stratum-recall", version)]
 struct Cli {
-    /// The member's memory server socket.
+    /// The member's memory server socket. Empty means the default.
     #[arg(
         long,
         global = true,
         env = "STRATUM_MEMORY_SOCKET",
-        default_value = "/run/memory/memory.sock"
+        default_value = MEMORY_SOCKET
     )]
-    memory_socket: PathBuf,
-    /// The carried-over history's socket; absent on most nodes.
+    memory_socket: String,
+    /// The carried-over history's socket; absent on most nodes. Empty
+    /// (`--legacy-socket=`) means there is none, and so does the memory
+    /// socket's own path.
     #[arg(
         long,
         global = true,
         env = "STRATUM_LEGACY_MEMORY_SOCKET",
         default_value = "/run/memory/legacy.sock"
     )]
-    legacy_socket: PathBuf,
+    legacy_socket: String,
+    /// The MCP server name agents use for the member's store, named in
+    /// each answer as where to save (`shared-memory` on a single-pool node).
+    #[arg(
+        long,
+        global = true,
+        env = "STRATUM_MEMORY_SERVER",
+        default_value = recall::DEFAULT_SERVER
+    )]
+    memory_server: String,
     /// Milliseconds one run may spend on the stores in total.
     #[arg(
         long,
@@ -130,9 +144,18 @@ fn main() -> ExitCode {
     let Ok(payload) = serde_json::from_slice::<Value>(&input) else {
         return ExitCode::SUCCESS;
     };
+    // Strings, not paths: clap refuses an empty path, and an empty value
+    // must mean "none" or "the default", never a refusal that silently
+    // turns recall off.
+    let memory = PathBuf::from(if cli.memory_socket.trim().is_empty() {
+        MEMORY_SOCKET
+    } else {
+        cli.memory_socket.as_str()
+    });
     let stores = Sockets {
-        memory: cli.memory_socket,
-        legacy: cli.legacy_socket,
+        legacy: recall::legacy_store(&memory, &cli.legacy_socket),
+        memory,
+        server: cli.memory_server,
         deadline: Instant::now() + Duration::from_millis(cli.budget_ms),
     };
     if let Some(answer) = recall::handle(&event, &payload, &stores, &git_head) {
@@ -225,8 +248,9 @@ mod tests {
         fake_server(&legacy, 0.8);
         let stores = Sockets {
             memory,
-            legacy,
+            legacy: Some(legacy),
             deadline: Instant::now() + Duration::from_secs(5),
+            server: recall::DEFAULT_SERVER.to_owned(),
         };
         assert!(stores.has_legacy(), "the history socket is seen");
         let rows = stores
@@ -258,8 +282,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let stores = Sockets {
             memory: dir.path().join("none.sock"),
-            legacy: dir.path().join("none-either.sock"),
+            legacy: Some(dir.path().join("none-either.sock")),
             deadline: Instant::now() + Duration::from_millis(200),
+            server: recall::DEFAULT_SERVER.to_owned(),
         };
         let started = Instant::now();
         assert!(recall::handle(
@@ -270,6 +295,39 @@ mod tests {
         )
         .is_none());
         assert!(started.elapsed() < Duration::from_secs(2), "bounded");
+    }
+
+    #[test]
+    fn empty_socket_values_parse() {
+        for args in [
+            &["stratum-recall", "--legacy-socket=", "hook", "Stop"][..],
+            &[
+                "stratum-recall",
+                "--memory-socket=",
+                "--legacy-socket=",
+                "hook",
+                "Stop",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("an empty value is accepted");
+            assert!(cli.legacy_socket.is_empty(), "empty kept as empty");
+        }
+    }
+
+    #[test]
+    fn an_empty_environment_value_means_no_history() {
+        // The one test that reads this variable; the others pass arguments.
+        std::env::set_var("STRATUM_LEGACY_MEMORY_SOCKET", "");
+        let cli = Cli::try_parse_from(["stratum-recall", "hook", "Stop"]);
+        std::env::remove_var("STRATUM_LEGACY_MEMORY_SOCKET");
+        let cli = cli.expect("parses");
+        let memory = PathBuf::from(MEMORY_SOCKET);
+        assert_eq!(
+            recall::legacy_store(&memory, &cli.legacy_socket),
+            None,
+            "empty in the environment is no history, not the default path ({:?})",
+            cli.legacy_socket
+        );
     }
 
     #[test]
