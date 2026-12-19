@@ -12,7 +12,7 @@ A Stratum workspace is a hardened container a member attaches to. `stratum-skill
 |---|---|
 | `audit <root>` | Records, per skill under `<root>`, the commands, MCP servers, endpoints, packages, host paths and credential variables it appears to need. The output feeds a reviewed table; nothing installs from it. |
 | `closure [--names-only] <paths>` | Lists the Nix runtime closure an image must carry, one entry per line with its size and then the total; `--names-only` prints the names alone, for copying. |
-| `build --source --catalogue --out [--overlay DIR] [--strict]` | Makes the content-addressed skill store from the reviewed catalogue. A skill that cannot be carried is left out and reported; `--strict` fails at the first one. |
+| `build --out (--source --catalogue and/or --module DIR...) [--overlay DIR] [--strict]` | Makes the content-addressed skill store from the reviewed catalogue, from [skill modules](#skill-modules), or from both. A catalogue skill that cannot be carried is left out and reported; `--strict` fails at the first one. |
 | `check [--profile <file>] [--store <dir>] [--sidecars <dir>] [--mcp <file>] [--json <file>] [--markdown <file>] [--member-store <dir>]` | Decides, inside a workspace, which skills can work there (commands on `PATH`, sidecar sockets, MCP servers that answer, credential variables set). Where there is a member store its skills are checked too, and every skill says its origin. |
 | `serve [--profile <file>] [--mcp <file>] [--member-store <dir>]` | The Tier 1 discovery MCP server (`skills_search`, `skills_load`, `skills_list`) over stdio, over the reviewed store and, when one is named, the member store. |
 | `add <dir> [--name] [--store] [--member-store] [--member-max-bytes] [--member-max-skills]` | Adds one skill directory to the member store on a running node, unreviewed. Exits 3, adding nothing, when the store would grow past a limit. Described under [Skills added at run time](#skills-added-at-run-time). |
@@ -439,7 +439,36 @@ Because the filter is the process a harness starts, the grant holds in Claude Co
 | `src/reach.rs` | Service probes behind `requires`. |
 | `src/filter.rs` | `tool-filter`: the groups file, the two directions of the filter, `--check` and `--audit`. |
 | `testdata/golden/` | Expected output per harness for the golden tests. |
+| `tests/modules.rs` | `build --module`, and the modules published under `skills/` ([contract](../expectations/skill-modules.md)). |
 | `tests/cli.rs` | The binary run as a command: exit statuses, the limits' flags and variables, and unchanged output without a member store. |
+
+## Skill modules
+
+A module is a directory holding a `catalogue.toml` and one complete directory per skill. This repository publishes some under [`skills/`](../../skills/README.md) ([D29](../design/skill-modules.md)); a project can keep its own in the same form. None is installed by default. Name each one you want when building a store.
+
+```sh
+stratum-skills build --strict --module skills/github --module skills/engineering --out "$NEW_STORE"
+```
+
+Modules alone make a store, so `--source` and `--catalogue` may both be left out. Give them together to combine modules with a catalogue.
+
+```sh
+stratum-skills build --strict --source "$SOURCE" --catalogue deploy/skills/catalogue.toml \
+  --module skills/evidence --overlay "$PROJECT/skills" --out "$NEW_STORE"
+```
+
+| A module entry whose name | Result |
+|---|---|
+| the catalogue does not mention | Added to the store. |
+| the catalogue marks `overlay` | Fills the slot. |
+| the catalogue carries (`keep` or `adapt`) | Replaces it, text and requirements, as an overlay entry would. No migration note is appended. |
+| the catalogue merges or drops | Refused. A module cannot bring back a skill the catalogue decided against. |
+| another module also offers | Refused, naming both modules. |
+| the project `--overlay` also supplies | The overlay's skill is stored. A project replacement wins over a published module. |
+
+Every module entry must use `action = "keep"` and supply the whole directory and the full requirements. A module skill that cannot be read fails the build with or without `--strict`, and no index is written. A module's skills are stored with provenance `node:<name>`, like any skill the administrator chose: selecting the module is the review, so read what it adds, including `egress-allowlist.txt` in the new store, before mounting it.
+
+Published modules are not part of the workhorse store or the workspace bundle. A node that wants them builds its store with the flags above.
 
 ## Reviewed project replacements
 

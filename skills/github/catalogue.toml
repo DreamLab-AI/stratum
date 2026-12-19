@@ -1,0 +1,52 @@
+# Stratum skill module `github` (docs/design/skill-modules.md, D29).
+#
+# Five GitHub workflows over the `gh` and `git` commands: review, several
+# repositories, projects, releases and Actions. Each needs the member's own
+# GH_TOKEN and approved access to api.github.com.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/github --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "github-code-review"
+action = "keep"
+class = "toolchain"
+commands = ["gh", "git"]
+egress_hosts = ["api.github.com"]
+credentials = ["GH_TOKEN"]
+
+[[skill]]
+name = "github-multi-repo"
+action = "keep"
+class = "toolchain"
+commands = ["git", "gh"]
+egress_hosts = ["api.github.com"]
+credentials = ["GH_TOKEN"]
+
+[[skill]]
+name = "github-project-management"
+action = "keep"
+class = "toolchain"
+commands = ["gh"]
+egress_hosts = ["api.github.com"]
+credentials = ["GH_TOKEN"]
+
+[[skill]]
+name = "github-release-management"
+action = "keep"
+class = "toolchain"
+commands = ["gh", "git", "sha256sum"]
+egress_hosts = ["api.github.com"]
+credentials = ["GH_TOKEN"]
+
+[[skill]]
+name = "github-workflow-automation"
+action = "keep"
+class = "toolchain"
+commands = ["gh", "git"]
+egress_hosts = ["api.github.com"]
+credentials = ["GH_TOKEN"]

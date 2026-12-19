@@ -1,0 +1,43 @@
+# Stratum skill module `engineering` (docs/design/skill-modules.md, D29).
+#
+# Engineering workflows that need only a checkout and public tools:
+# documentation checks, skill authoring, structural code search, planning from
+# requirements and Jujutsu.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/engineering --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "agentic-jujutsu"
+action = "keep"
+class = "toolchain"
+commands = ["jj", "git"]
+
+[[skill]]
+name = "codebase-memory"
+action = "keep"
+class = "toolchain"
+commands = ["git", "codebase-memory-mcp"]
+mcp = ["codebase-memory"]
+tier0 = true
+
+[[skill]]
+name = "docs-alignment"
+action = "keep"
+class = "toolchain"
+commands = ["git"]
+
+[[skill]]
+name = "prd2build"
+action = "keep"
+class = "prompt"
+
+[[skill]]
+name = "skill-builder"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-skills"]

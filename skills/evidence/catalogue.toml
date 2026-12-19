@@ -1,0 +1,25 @@
+# Stratum skill module `evidence` (docs/design/skill-modules.md, D29).
+#
+# Citation checks on local files, and PDF signing. Third-party text keeps its
+# licence beside it.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/evidence --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "citation-audit"
+action = "keep"
+class = "toolchain"
+commands = ["node", "pandoc", "pdftotext"]
+
+[[skill]]
+name = "pdf-signing"
+action = "keep"
+class = "toolchain"
+commands = ["pdfsig", "python3"]
+egress_hosts = ["timestamp.digicert.com"]
+python = ["pyhanko", "cryptography", "requests", "PIL", "asn1crypto", "pyhanko_certvalidator"]

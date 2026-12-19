@@ -180,6 +180,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 | When you need to… | Choose | Example |
 |---|---|---|
 | Teach several coding assistants the same procedure | [Workspace skill](docs/crates/stratum-skills.md) | Review a pull request against its exact commit |
+| Start from published skills | [Skill modules](skills/README.md) | Build a store with the GitHub and engineering modules |
 | Run a tool beside the member’s files | [Optional workspace command](docs/crates/stratum-skills.md#optional-workspace-commands) | Resize a set of project images with ImageMagick |
 | Keep a tool ready for interactive use | [Supervised sidecar](docs/guides/pod-applications.md) | Check a Markdown snapshot or compare paired test results |
 | Coordinate parallel work | [Member application](docs/guides/pod-applications.md#per-member-workhorse-stores) | Reserve independent tasks and review results in a private pod before combining them |
@@ -188,6 +189,8 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 | Look up library documentation | [Member application binding](docs/crates/stratum-skills.md#named-applications) | Resolve a public library and check which version the documentation covers |
 
 **Check what is installed.** Run `stratum app capabilities` with your member identity. Inside a coding workspace, run `stratum-skills check` to find missing commands, services and credentials. A skill teaches a procedure. It cannot give itself permission to run a tool.
+
+**Published skills.** Three optional [skill modules](skills/README.md) hold 12 skills that need only public tools: GitHub workflows, engineering, and citation checks with PDF signing. None is installed by default. Choose modules when building a store with `stratum-skills build --module`. They are in the source tree after `0.1.0-alpha.29`, unreleased, and have not been mounted in a workspace on a host. [The decision](docs/design/skill-modules.md) records which skills were considered and why the rest are not published.
 
 [Explore project extensions](docs/guides/extension-examples.md) for coding reviews, private browser sessions, model routing, maps, CAD, publishing and scheduled improvement proposals. Projects supply these separately. The [catalogue builder](docs/crates/stratum-skills.md#named-applications) binds each workflow to the member’s installation.
 

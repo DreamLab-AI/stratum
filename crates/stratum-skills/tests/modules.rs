@@ -1,0 +1,431 @@
+//! Skill modules (`build --module`) and the modules this repository
+//! publishes under `skills/` (contract cases SM1 to SM12 in
+//! `docs/expectations/skill-modules.md`).
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_stratum-skills"))
+        .args(args)
+        .env_remove("STRATUM_SKILLS_MEMBER_STORE")
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .output()
+        .expect("run stratum-skills")
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Writes a module (or a source directory with its catalogue) holding the
+/// named skills, each `action = "keep"` unless `action` says otherwise.
+fn skills(dir: &Path, names: &[&str], action: &str, body: &str) {
+    let mut catalogue = String::new();
+    for name in names {
+        fs::create_dir_all(dir.join(name)).expect("mkdir");
+        fs::write(
+            dir.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {body}\n---\n{body}\n"),
+        )
+        .expect("write");
+        writeln!(
+            catalogue,
+            "[[skill]]\nname = \"{name}\"\naction = \"{action}\"\nclass = \"prompt\"\n"
+        )
+        .expect("write to a string");
+    }
+    fs::write(dir.join("catalogue.toml"), catalogue).expect("write");
+}
+
+/// The names in a built store's index, in order.
+fn index(store: &Path) -> Vec<String> {
+    let raw = fs::read_to_string(store.join("index.json")).expect("index");
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let mut names: Vec<String> = json["skills"]
+        .as_array()
+        .expect("skills")
+        .iter()
+        .map(|s| s["name"].as_str().expect("name").to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn stored(store: &Path, name: &str) -> String {
+    fs::read_to_string(store.join(name).join("SKILL.md")).expect("stored skill")
+}
+
+#[test]
+fn sm1_modules_alone_make_a_store() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (a, b, out) = (
+        tmp.path().join("a"),
+        tmp.path().join("b"),
+        tmp.path().join("store"),
+    );
+    skills(&a, &["one", "two"], "keep", "from a");
+    skills(&b, &["three"], "keep", "from b");
+    let built = run(&[
+        "build",
+        "--strict",
+        "--module",
+        text(&a),
+        "--module",
+        text(&b),
+        "--out",
+        text(&out),
+    ]);
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert_eq!(index(&out), ["one", "three", "two"]);
+    assert!(stored(&out, "three").contains("provenance: node:three"));
+}
+
+#[test]
+fn sm2_a_build_needs_a_catalogue_or_a_module() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path().join("store");
+    let none = run(&["build", "--out", text(&out)]);
+    assert!(!none.status.success());
+    let half = run(&["build", "--source", text(tmp.path()), "--out", text(&out)]);
+    assert!(!half.status.success(), "a source needs its catalogue");
+    assert!(!out.join("index.json").exists());
+}
+
+#[test]
+fn sm3_two_modules_may_not_offer_one_name() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (a, b, out) = (
+        tmp.path().join("a"),
+        tmp.path().join("b"),
+        tmp.path().join("store"),
+    );
+    skills(&a, &["one"], "keep", "from a");
+    skills(&b, &["one"], "keep", "from b");
+    let built = run(&[
+        "build",
+        "--module",
+        text(&a),
+        "--module",
+        text(&b),
+        "--out",
+        text(&out),
+    ]);
+    assert!(!built.status.success());
+    let err = stderr(&built);
+    assert!(err.contains("one: offered by two modules"), "{err}");
+    assert!(!out.join("index.json").exists());
+}
+
+#[test]
+fn sm4_a_module_adds_to_a_catalogue_and_fills_an_overlay_slot() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (src, module, out) = (
+        tmp.path().join("src"),
+        tmp.path().join("module"),
+        tmp.path().join("store"),
+    );
+    skills(&src, &["base"], "keep", "from the source");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(src.join("catalogue.toml"))
+        .and_then(|mut f| {
+            use std::io::Write as _;
+            f.write_all(b"[[skill]]\nname = \"slot\"\naction = \"overlay\"\nclass = \"prompt\"\n")
+        })
+        .expect("append");
+    skills(&module, &["slot", "extra"], "keep", "from the module");
+    let built = run(&[
+        "build",
+        "--strict",
+        "--source",
+        text(&src),
+        "--catalogue",
+        text(&src.join("catalogue.toml")),
+        "--module",
+        text(&module),
+        "--out",
+        text(&out),
+    ]);
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert_eq!(index(&out), ["base", "extra", "slot"]);
+    assert!(stored(&out, "slot").contains("from the module"));
+}
+
+#[test]
+fn sm5_a_module_replaces_a_carried_skill_but_not_a_merged_or_dropped_one() {
+    for (decided, replaced) in [("keep", true), ("adapt", true), ("drop", false)] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src, module, out) = (
+            tmp.path().join("src"),
+            tmp.path().join("module"),
+            tmp.path().join("store"),
+        );
+        skills(&src, &["same"], decided, "from the source");
+        skills(&module, &["same"], "keep", "from the module");
+        let built = run(&[
+            "build",
+            "--source",
+            text(&src),
+            "--catalogue",
+            text(&src.join("catalogue.toml")),
+            "--module",
+            text(&module),
+            "--out",
+            text(&out),
+        ]);
+        assert_eq!(built.status.success(), replaced, "{decided}");
+        if replaced {
+            let body = stored(&out, "same");
+            assert!(body.contains("from the module"), "{decided}");
+            assert!(!body.contains("Running in Stratum"), "{decided}");
+        } else {
+            let err = stderr(&built);
+            assert!(err.contains("merges or drops"), "{decided}: {err}");
+            assert!(!out.join("index.json").exists());
+        }
+    }
+}
+
+#[test]
+fn sm6_a_project_overlay_replaces_a_module_skill() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (module, overlay, out) = (
+        tmp.path().join("module"),
+        tmp.path().join("overlay"),
+        tmp.path().join("store"),
+    );
+    skills(&module, &["one", "two"], "keep", "from the module");
+    skills(&overlay, &["one"], "keep", "from the project");
+    let built = run(&[
+        "build",
+        "--strict",
+        "--module",
+        text(&module),
+        "--overlay",
+        text(&overlay),
+        "--out",
+        text(&out),
+    ]);
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(stored(&out, "one").contains("from the project"));
+    assert!(stored(&out, "two").contains("from the module"));
+}
+
+#[test]
+fn sm7_a_broken_module_fails_the_build_without_strict() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (module, out) = (tmp.path().join("module"), tmp.path().join("store"));
+    skills(&module, &["one", "gone"], "keep", "from the module");
+    fs::remove_dir_all(module.join("gone")).expect("remove");
+    let built = run(&["build", "--module", text(&module), "--out", text(&out)]);
+    assert!(!built.status.success());
+    assert!(stderr(&built).contains("gone"), "{}", stderr(&built));
+    assert!(!out.join("index.json").exists());
+}
+
+#[test]
+fn sm8_a_module_entry_must_be_keep() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (module, out) = (tmp.path().join("module"), tmp.path().join("store"));
+    skills(&module, &["one"], "adapt", "from the module");
+    let built = run(&["build", "--module", text(&module), "--out", text(&out)]);
+    assert!(!built.status.success());
+    assert!(
+        stderr(&built).contains("a module entry must use action"),
+        "{}",
+        stderr(&built)
+    );
+}
+
+// The modules this repository publishes.
+
+fn published() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
+        .expect("skills/")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    assert!(!dirs.is_empty(), "no modules under {}", root.display());
+    dirs
+}
+
+#[derive(serde::Deserialize)]
+struct Catalogue {
+    skill: Vec<Skill>,
+}
+
+#[derive(serde::Deserialize)]
+struct Skill {
+    name: String,
+    action: String,
+    #[serde(default)]
+    commands: Vec<String>,
+    #[serde(default)]
+    sidecars: Vec<String>,
+    #[serde(default)]
+    mcp: Vec<String>,
+}
+
+fn catalogue(module: &Path) -> Catalogue {
+    let raw = fs::read_to_string(module.join("catalogue.toml")).expect("catalogue.toml");
+    toml::from_str(&raw).expect("parse catalogue.toml")
+}
+
+#[test]
+fn sm9_each_published_module_builds_alone_and_all_build_together() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let modules = published();
+    let mut all = vec!["build".to_owned(), "--strict".to_owned()];
+    let mut expected = BTreeSet::new();
+    for (n, module) in modules.iter().enumerate() {
+        let out = tmp.path().join(format!("one-{n}"));
+        let built = run(&[
+            "build",
+            "--strict",
+            "--module",
+            text(module),
+            "--out",
+            text(&out),
+        ]);
+        assert!(
+            built.status.success(),
+            "{}: {}",
+            module.display(),
+            stderr(&built)
+        );
+        let names: BTreeSet<String> = catalogue(module)
+            .skill
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            index(&out).into_iter().collect::<BTreeSet<_>>(),
+            names,
+            "{}",
+            module.display()
+        );
+        expected.extend(names);
+        all.extend(["--module".to_owned(), text(module).to_owned()]);
+    }
+    let out = tmp.path().join("all");
+    all.extend(["--out".to_owned(), text(&out).to_owned()]);
+    let built = run(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert_eq!(index(&out).into_iter().collect::<BTreeSet<_>>(), expected);
+}
+
+#[test]
+fn sm10_a_published_module_is_complete_and_described() {
+    for module in published() {
+        assert!(
+            module.join("README.md").is_file(),
+            "{}: no README.md",
+            module.display()
+        );
+        let listed: BTreeSet<String> = catalogue(&module)
+            .skill
+            .into_iter()
+            .map(|s| {
+                assert_eq!(s.action, "keep", "{}", s.name);
+                s.name
+            })
+            .collect();
+        let present: BTreeSet<String> = fs::read_dir(&module)
+            .expect("module")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.is_dir())
+            .map(|p| p.file_name().expect("name").to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            listed,
+            present,
+            "{}: catalogue and directories",
+            module.display()
+        );
+    }
+}
+
+/// A published skill works with what anyone can install: no member
+/// application, no sidecar, and no command of this project other than the
+/// ones this repository builds.
+#[test]
+fn sm11_a_published_skill_needs_nothing_unpublished() {
+    const BUILT_HERE: [&str; 2] = ["stratum-skills", "stratum"];
+    for module in published() {
+        for skill in catalogue(&module).skill {
+            assert!(skill.sidecars.is_empty(), "{}: sidecars", skill.name);
+            for server in &skill.mcp {
+                assert!(
+                    !server.starts_with("app:"),
+                    "{}: needs {server}",
+                    skill.name
+                );
+            }
+            for command in &skill.commands {
+                assert!(
+                    !command.starts_with("stratum") || BUILT_HERE.contains(&command.as_str()),
+                    "{}: needs {command}",
+                    skill.name
+                );
+            }
+        }
+    }
+}
+
+/// Published text names no private address, home directory or key, every
+/// relative link resolves, and no link inside a skill leaves the module.
+#[test]
+fn sm12_published_text_carries_nothing_private() {
+    let private = regex::Regex::new(
+        r"\b(10\.\d{1,3}|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b|/home/[a-z][a-z0-9_-]+/|BEGIN [A-Z ]*PRIVATE KEY|\b(ghp|gho|github_pat)_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|\bnsec1[a-z0-9]{20,}|\bAKIA[A-Z0-9]{16}\b",
+    )
+    .expect("regex");
+    let link = regex::Regex::new(r"\]\(((?:\.\./)+)[^)]*\)").expect("regex");
+    let local = regex::Regex::new(r"\]\(([^)#:\s]+)(?:#[^)]*)?\)").expect("regex");
+    for module in published() {
+        for file in walkdir::WalkDir::new(&module) {
+            let file = file.expect("walk");
+            if !file.file_type().is_file() {
+                continue;
+            }
+            let Ok(body) = fs::read_to_string(file.path()) else {
+                continue;
+            };
+            let at = file.path().display();
+            if let Some(hit) = private.find(&body) {
+                panic!("{at}: {}", hit.as_str());
+            }
+            let depth = file
+                .path()
+                .strip_prefix(&module)
+                .expect("under the module")
+                .components()
+                .count()
+                - 1;
+            if file.path().extension().is_some_and(|e| e == "md") {
+                let dir = file.path().parent().expect("a file has a parent");
+                for cap in local.captures_iter(&body) {
+                    assert!(dir.join(&cap[1]).exists(), "{at}: {} is missing", &cap[0]);
+                }
+            }
+            for cap in link.captures_iter(&body) {
+                assert!(
+                    cap[1].len() / 3 <= depth,
+                    "{at}: {} leaves the module",
+                    &cap[0]
+                );
+            }
+        }
+    }
+}
