@@ -38,6 +38,16 @@ The operator records each actual consumer, owner, host, criticality, dependencie
 | Federation, System and Activity | Local workspace control and Stratum peer agreements, with bounded telemetry on explicit view demand | Check peer withdrawal, local continuity and expiry of remote Activity requests after leaving the tab |
 | Obsolete boot repairs, duplicate launchers and unused tools | Retire with a recorded reason and retained source | Identify dependants and show clean startup without the component |
 
+### Interim: hub servers with file credentials (outstanding)
+
+The target in the second row is not built yet. Until it is, a single-operator node may carry an old deployment's MCP servers as `stratum-hub` resident servers, such as provider consultants, search tools and a read-only knowledge base. Each runs as the hub's unprivileged child account with its credential in its own `env_file` (root-owned, `0600`, one credential per file), as [stratum-hub](../crates/stratum-hub.md) specifies. This keeps keys out of workspaces, profiles and the process command line, but it is not the end state:
+
+- **Stratum's secrets manager is not used.** `stratum app secret` encrypts a value to the node's signer and releases it to one installation's jobs while they run. Hub servers are not installations, so it cannot reach them. File credentials are readable by root, are unrecorded in the audit log and are not scoped to a member.
+- **Every member on the node shares the hub's tools.** That is acceptable only while the node has one member. It fails the row's evidence: two members must not discover each other's tools, sessions or secrets.
+- **Copied credentials count as shared with a retained service** under D23 and need rotation after the old deployment is retired.
+
+**Outstanding work.** Repackage each carried server as a per-installation application, with its credential set through `stratum app secret set`, its destinations approved and its tools scoped to the installation. Then remove the hub entry and its `env_file`, and rotate the credential. A node may not admit a second member while any hub server holds a file credential.
+
 ### Transfer state and schedules
 
 Run comparisons on isolated copies. Before transfer stop new dispatch, drain leases and reconcile any unknown external effects. Disable the source scheduler, revoke its write access and record the final snapshot, schema, checksum and last completed occurrence. Verify the imported copy before enabling a single new writer or scheduler. A missed occurrence requires an explicit replay decision. Never retry an uncertain external action under a fresh ID without checking its effect.
