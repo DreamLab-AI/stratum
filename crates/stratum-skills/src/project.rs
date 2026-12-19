@@ -14,8 +14,10 @@
 //!   `~/.mcp.json`, each in that harness's own format. `${VAR}` is resolved
 //!   from the environment at projection time, because not every harness
 //!   expands it.
-//! - **Hooks** in `~/.claude/settings.json`, as matcher groups appended after
-//!   the owner's.
+//! - **Hooks** for Claude Code in `~/.claude/settings.json` and for Codex in
+//!   `~/.codex/hooks.json`, as matcher groups appended after the owner's;
+//!   for Antigravity in `~/.gemini/config/hooks.json`, as one named group
+//!   per feature beside the owner's groups.
 //! - **Settings keys** in each harness's settings file, by dotted path.
 //! - **Instruction blocks**, one per feature, in `~/.claude/CLAUDE.md` and
 //!   `~/.codex/AGENTS.md`, each between markers that name the feature.
@@ -75,7 +77,8 @@ use crate::blocks::{self, edit_md, feature_block, SKILLS_BEGIN, SKILLS_END};
 use crate::catalogue::{IndexEntry, Origin};
 use crate::check::{read_registry, Server};
 use crate::edit::{
-    edit_codex, edit_json, hook_group, Desired, Edited, HookEntry, Refusal, SettingClaim,
+    edit_codex, edit_json, hook_group, hook_handler, Desired, Edited, HookEntry, Refusal,
+    SettingClaim,
 };
 use crate::layer::{self, Layered};
 use crate::ledger::{Entries, Ledger, Target};
@@ -461,11 +464,19 @@ fn plan(
                 }
             }
             for h in &f.hooks {
-                if let Some(d) = desired.get_mut(&Target::ClaudeSettings) {
+                let Some(target) = Target::hooks_of(h.harness) else {
+                    continue;
+                };
+                let group = if h.harness == Harness::Antigravity {
+                    hook_handler(&h.command, h.timeout)
+                } else {
+                    hook_group(h.matcher.as_deref(), &h.command, h.timeout)
+                };
+                if let Some(d) = desired.get_mut(&target) {
                     d.hooks.push(HookEntry {
                         feature: f.name.clone(),
                         event: h.event.clone(),
-                        group: hook_group(h.matcher.as_deref(), &h.command, h.timeout),
+                        group,
                     });
                 }
             }
@@ -892,7 +903,7 @@ fn apply_target(
     let old = ledger.entries(target);
     // Files that carry only profile content are left alone, not created,
     // when there is nothing to do.
-    if target == Target::ClaudeSettings && !desired.has_profile_content() && old.is_empty() {
+    if target.profile_only() && !desired.has_profile_content() && old.is_empty() {
         return Ok(Vec::new());
     }
     // Antigravity's settings carry no servers now: with no settings key to
@@ -939,7 +950,7 @@ fn apply_target(
         }
         _ => edit_json(target, &text, desired, &old)?,
     };
-    if target == Target::ClaudeSettings {
+    if target.profile_only() {
         edited.entries.created = old.created || (!existed && !edited.entries.is_empty());
         if edited.entries.created && edited.entries.is_empty() && edited.empty {
             // The projector made this file and nothing of the owner's is in it.
