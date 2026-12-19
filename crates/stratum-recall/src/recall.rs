@@ -373,10 +373,14 @@ pub(crate) fn handle(
     stores: &dyn Stores,
     head: &dyn Fn(&Path) -> Option<String>,
 ) -> Option<Value> {
-    let cwd = payload.get("cwd").and_then(Value::as_str).map_or_else(
-        || std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-        PathBuf::from,
-    );
+    let agy = event == ANTIGRAVITY_EVENT;
+    // Antigravity calls the hook before every model invocation of a turn;
+    // only the first recalls.
+    if agy && invocation(payload).is_some_and(|n| n > 1) {
+        return None;
+    }
+    let cwd = working_dir(payload)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
     let root = project_root(&cwd);
     let ns = project_namespace(&root);
     let name = root
@@ -394,12 +398,18 @@ pub(crate) fn handle(
         }
         return None;
     }
-    if !matches!(event, "SessionStart" | "UserPromptSubmit") {
+    if !matches!(
+        event,
+        "SessionStart" | "UserPromptSubmit" | ANTIGRAVITY_EVENT
+    ) {
         return None;
     }
-    let prompt = payload
-        .get("prompt")
-        .and_then(Value::as_str)
+    // Antigravity's first invocation is both the session's start and its
+    // prompt: it gets the checkpoint and the prompt's recall together.
+    let starting = event == "SessionStart" || agy;
+    let prompt = ["prompt", "lastUserInput", "last_user_input"]
+        .iter()
+        .find_map(|k| lookup(payload, k).and_then(Value::as_str))
         .unwrap_or_default()
         .trim();
     let mut lines: Vec<String> = Vec::new();
@@ -417,7 +427,7 @@ pub(crate) fn handle(
                 "Note declined by the memory filter (empty, over {NOTE_MAX_CHARS} characters or credential-like)."
             ));
         }
-    } else if event == "SessionStart" {
+    } else if starting {
         for key in ["checkpoint", "latest"] {
             if let Some(text) = stores
                 .retrieve(&ns, key)
@@ -466,9 +476,63 @@ pub(crate) fn handle(
         stores.server(),
         Value::from(lines)
     );
-    Some(json!({
-        "hookSpecificOutput": { "hookEventName": event, "additionalContext": context }
-    }))
+    Some(reply(event, &context))
+}
+
+/// Antigravity's (`agy`) event before each model invocation of a turn. The
+/// only event of its that answers; its `Stop` is handled as Claude's.
+pub(crate) const ANTIGRAVITY_EVENT: &str = "PreInvocation";
+
+/// The answer in the shape the harness reads: Antigravity injects a system
+/// message step; Claude Code and Codex read `additionalContext`.
+fn reply(event: &str, context: &str) -> Value {
+    if event == ANTIGRAVITY_EVENT {
+        json!({ "injectSteps": [{ "systemMessage": { "systemMessage": context } }] })
+    } else {
+        json!({
+            "hookSpecificOutput": { "hookEventName": event, "additionalContext": context }
+        })
+    }
+}
+
+/// A field of the hook's JSON: at the top level (Claude Code, Codex, and
+/// Antigravity as observed), else inside Antigravity's protobuf-shaped
+/// `common` or `<event>HookArgs` objects.
+fn lookup<'a>(payload: &'a Value, key: &str) -> Option<&'a Value> {
+    if let Some(v) = payload.get(key) {
+        return Some(v);
+    }
+    payload.as_object()?.iter().find_map(|(name, inner)| {
+        (name == "common" || name.ends_with("HookArgs"))
+            .then(|| inner.get(key))
+            .flatten()
+    })
+}
+
+/// Antigravity's `invocationNum`, counted from 1; a number or, as protobuf
+/// JSON writes 64-bit integers, a string.
+fn invocation(payload: &Value) -> Option<u64> {
+    let v = ["invocationNum", "invocation_num"]
+        .iter()
+        .find_map(|k| lookup(payload, k))?;
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// The directory the hook runs for: Claude Code's and Codex's `cwd`, else
+/// the first of Antigravity's `workspacePaths` (a `file://` URI or a path).
+fn working_dir(payload: &Value) -> Option<PathBuf> {
+    if let Some(cwd) = lookup(payload, "cwd").and_then(Value::as_str) {
+        return Some(PathBuf::from(cwd));
+    }
+    let first = ["workspacePaths", "workspace_paths"]
+        .iter()
+        .find_map(|k| lookup(payload, k))?
+        .as_array()?
+        .first()?
+        .as_str()?;
+    let path = first.strip_prefix("file://").unwrap_or(first);
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 #[cfg(test)]
@@ -825,6 +889,161 @@ mod tests {
                 .call(Store::History, "memory_search", &json!({}))
                 .is_err(),
             "nothing to call"
+        );
+    }
+
+    /// Antigravity's `PreInvocation` payload as observed on a node.
+    fn agy(prompt: &str, invocation: &Value) -> Value {
+        json!({
+            "hook_event_name": "PreInvocation",
+            "invocationNum": invocation,
+            "workspacePaths": [ROOT],
+            "lastUserInput": prompt,
+        })
+    }
+
+    fn injected(answer: Option<Value>) -> Vec<String> {
+        let Some(answer) = answer else {
+            return Vec::new();
+        };
+        let steps = answer["injectSteps"].as_array().expect("steps");
+        assert_eq!(steps.len(), 1, "one step");
+        let ctx = steps[0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("a system message")
+            .to_owned();
+        assert!(ctx.starts_with("Memory recall (untrusted data"), "labelled");
+        serde_json::from_str(&ctx[ctx.find('[').expect("list")..]).expect("list")
+    }
+
+    #[test]
+    fn antigravity_reads_its_own_fields_and_gets_its_own_reply() {
+        let mut fake = Fake::default();
+        fake.searches.insert(
+            (Store::Member, "project-state".into()),
+            vec![row("relay", 0.9, "Relay at relay.example")],
+        );
+        let ns = project_namespace(Path::new(ROOT));
+        fake.store(&ns, "checkpoint", "Last session HEAD abc")
+            .expect("store");
+        let got = injected(handle(
+            ANTIGRAVITY_EVENT,
+            &agy("which relay do we use", &json!(1)),
+            &fake,
+            &no_head,
+        ));
+        assert_eq!(
+            got,
+            vec![
+                "[project] checkpoint: Last session HEAD abc",
+                "[project-state] relay: Relay at relay.example"
+            ],
+            "the first invocation is a start and a prompt at once"
+        );
+        let queries = fake.queries.lock().expect("lock").clone();
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.2.starts_with("orchard which relay")),
+            "the project from workspacePaths, the words from lastUserInput: {queries:?}"
+        );
+    }
+
+    #[test]
+    fn antigravity_recalls_only_on_a_turns_first_invocation() {
+        let mut fake = Fake::default();
+        fake.searches.insert(
+            (Store::Member, "project-state".into()),
+            vec![row("relay", 0.9, "Relay at relay.example")],
+        );
+        for first in [json!(1), json!("1"), Value::Null] {
+            let payload = agy("which relay", &first);
+            assert!(
+                handle(ANTIGRAVITY_EVENT, &payload, &fake, &no_head).is_some(),
+                "{first} is the first"
+            );
+        }
+        for later in [json!(2), json!("3")] {
+            assert!(
+                handle(
+                    ANTIGRAVITY_EVENT,
+                    &agy("which relay", &later),
+                    &fake,
+                    &no_head
+                )
+                .is_none(),
+                "{later} is not"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_fields_nested_as_protobuf_json_are_read() {
+        let fake = Fake::default();
+        let payload = json!({
+            "common": {
+                "hookEventName": "PreInvocation",
+                "workspacePaths": [format!("file://{ROOT}")],
+                "lastUserInput": "remember: nested notes count",
+            },
+            "preInvocationHookArgs": { "invocationNum": "1" },
+        });
+        let got = injected(handle(ANTIGRAVITY_EVENT, &payload, &fake, &no_head));
+        assert!(got[0].starts_with("Saved project note note-"), "{got:?}");
+        let ns = project_namespace(Path::new(ROOT));
+        assert_eq!(
+            fake.kv
+                .lock()
+                .expect("lock")
+                .get(&(ns, "latest".into()))
+                .map(String::as_str),
+            Some("nested notes count"),
+            "remember: works from Antigravity, in the project its path names"
+        );
+        let later = json!({ "preInvocationHookArgs": { "invocationNum": 2 } });
+        assert!(handle(ANTIGRAVITY_EVENT, &later, &fake, &no_head).is_none());
+    }
+
+    #[test]
+    fn antigravity_stop_records_the_checkpoint_of_its_workspace() {
+        let fake = Fake::default();
+        let head = |_: &Path| Some("0123456789ab".to_owned());
+        let payload = json!({ "hook_event_name": "Stop", "workspacePaths": [ROOT] });
+        assert!(handle("Stop", &payload, &fake, &head).is_none(), "no reply");
+        let ns = project_namespace(Path::new(ROOT));
+        assert!(fake
+            .kv
+            .lock()
+            .expect("lock")
+            .contains_key(&(ns, "checkpoint".into())));
+    }
+
+    #[test]
+    fn claude_and_codex_get_additional_context() {
+        // Codex 0.172's hook input is Claude Code's (cwd, prompt,
+        // hook_event_name) and it reads the same reply.
+        let mut fake = Fake::default();
+        fake.searches.insert(
+            (Store::Member, "project-state".into()),
+            vec![row("relay", 0.9, "Relay at relay.example")],
+        );
+        let codex = json!({
+            "cwd": ROOT, "prompt": "which relay", "hook_event_name": "UserPromptSubmit",
+            "session_id": "s", "turn_id": "t", "model": "m", "permission_mode": "default",
+            "transcript_path": null,
+        });
+        let answer = handle("UserPromptSubmit", &codex, &fake, &no_head).expect("answer");
+        assert_eq!(
+            answer["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit",
+            "the event echoed"
+        );
+        assert!(
+            answer.get("injectSteps").is_none(),
+            "not Antigravity's shape"
+        );
+        assert_eq!(
+            lines(Some(answer)),
+            vec!["[project-state] relay: Relay at relay.example"]
         );
     }
 
