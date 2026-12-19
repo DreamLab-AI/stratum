@@ -198,6 +198,9 @@ impl Fx {
             },
             usable: &|skill| !skill.commands.iter().any(|c| c == "absent-tool"),
             reach,
+            // Every hook program is there unless its name says otherwise, so
+            // that no result depends on what this machine has installed.
+            runnable: &|program| !program.contains("absent"),
         })
     }
 
@@ -3358,5 +3361,138 @@ fn hooks_name_a_harness_with_a_hook_file_and_one_of_its_events() {
     ] {
         let err = format!("{:#}", Profile::parse(&text).expect_err(want));
         assert!(err.contains(want), "{err} should say {want}");
+    }
+}
+
+// ---- hooks whose program is missing -------------------------------------------
+
+#[test]
+fn a_hook_whose_program_is_missing_is_reported_in_every_hook_file() {
+    let fx = Fx::seeded();
+    // The owner's own hooks, one dead in each file, one alive in each.
+    let claude = r#"{"hooks":{"Stop":[{"hooks":[
+        {"type":"command","command":"/opt/absent/bin/old-hook Stop"},
+        {"type":"command","command":"/usr/bin/fine"}]}]}}"#;
+    let codex = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[
+        {"type":"command","command":"env MEMORY=1 /opt/absent/recall hook UserPromptSubmit","timeout":6}]}]}}"#;
+    let agy = r#"{"mine":{"PreInvocation":[
+        {"type":"command","command":"FOO=bar absent-recall --flag","timeout":6},
+        {"type":"command","command":"true"}]}}"#;
+    fx.put(".claude/settings.json", claude);
+    fx.put(CODEX_HOOKS, codex);
+    fx.put(AGY_HOOKS, agy);
+    let out = fx.run(None, &[]);
+    let dead: Vec<(&str, &str, &str)> = out
+        .report
+        .dead_hooks
+        .iter()
+        .map(|d| (d.file.as_str(), d.event.as_str(), d.command.as_str()))
+        .collect();
+    assert_eq!(
+        dead,
+        [
+            (
+                "~/.claude/settings.json",
+                "Stop",
+                "/opt/absent/bin/old-hook Stop"
+            ),
+            (
+                "~/.codex/hooks.json",
+                "UserPromptSubmit",
+                "env MEMORY=1 /opt/absent/recall hook UserPromptSubmit"
+            ),
+            (
+                "~/.gemini/config/hooks.json",
+                "PreInvocation",
+                "FOO=bar absent-recall --flag"
+            ),
+        ],
+        "the real program behind env and assignments; builtins and present programs pass"
+    );
+    assert!(
+        out.advisories()
+            .iter()
+            .any(|l| l == "warning: ~/.codex/hooks.json has a UserPromptSubmit hook whose program does not exist: env MEMORY=1 /opt/absent/recall hook UserPromptSubmit"),
+        "{:?}",
+        out.advisories()
+    );
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("projector-notices") && md.contains("runs `/opt/absent/bin/old-hook Stop`"),
+        "{md}"
+    );
+    assert_eq!(
+        fx.json(".claude/settings.json"),
+        serde_json::from_str::<Value>(claude).expect("json")
+    );
+    assert_eq!(
+        fx.json(CODEX_HOOKS),
+        serde_json::from_str::<Value>(codex).expect("json")
+    );
+    assert_eq!(
+        fx.json(AGY_HOOKS),
+        serde_json::from_str::<Value>(agy).expect("json"),
+        "never edited"
+    );
+    let report = fx.report();
+    assert_eq!(
+        report["dead_hooks"].as_array().map(Vec::len),
+        Some(3),
+        "in the report"
+    );
+}
+
+#[test]
+fn a_projected_hook_whose_program_is_missing_is_reported_too() {
+    let fx = Fx::seeded();
+    let profile = HARNESS_HOOKS.replace(
+        "/usr/local/bin/recall hook Stop",
+        "/opt/absent/recall hook Stop",
+    );
+    let out = fx.run(Some(&profile), &[]);
+    let files: Vec<&str> = out
+        .report
+        .dead_hooks
+        .iter()
+        .map(|d| d.file.as_str())
+        .collect();
+    assert_eq!(
+        files,
+        ["~/.codex/hooks.json", "~/.gemini/config/hooks.json"]
+    );
+    // Nothing dead: no field, no notice.
+    let fx = Fx::seeded();
+    let out = fx.run(Some(HARNESS_HOOKS), &[]);
+    assert!(
+        out.report.dead_hooks.is_empty(),
+        "{:?}",
+        out.report.dead_hooks
+    );
+    assert!(fx.report().get("dead_hooks").is_none(), "absent when empty");
+    assert!(!fx.read(".claude/CLAUDE.md").contains("projector-notices"));
+}
+
+#[test]
+fn a_hooks_program_is_read_as_a_shell_would_without_running_one() {
+    let home = Path::new("/home/member");
+    for (command, program) in [
+        ("/usr/local/bin/x hook Stop", Some("/usr/local/bin/x")),
+        ("x --flag", Some("x")),
+        ("A=1 B_2=two x", Some("x")),
+        ("env -i A=1 -u B /bin/x", Some("/bin/x")),
+        ("/usr/bin/env A=1 x", Some("x")),
+        ("'/opt/with space/x' arg", Some("/opt/with space/x")),
+        ("\"/opt/q\\\"x\" arg", Some("/opt/q\"x")),
+        ("~/bin/x", Some("/home/member/bin/x")),
+        ("x; y", Some("x")),
+        ("$HOME/bin/x", None),
+        ("./relative/x", None),
+        ("(subshell)", None),
+        ("env -S 'a b'", None),
+        ("'unclosed", None),
+        ("A=1", None),
+        ("", None),
+    ] {
+        assert_eq!(hook_program(command, home).as_deref(), program, "{command}");
     }
 }

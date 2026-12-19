@@ -99,6 +99,21 @@ pub(crate) type Reach<'a> = &'a dyn Fn(&Requirement) -> Result<(), String>;
 /// there right now. Asked only about skills that may be linked.
 pub(crate) type Usable<'a> = &'a dyn Fn(&IndexEntry) -> bool;
 
+/// Answers whether a hook's program exists and can be run: an absolute path
+/// (an executable file there) or a bare name (one on `PATH`). [`runnable`]
+/// is the real answer.
+pub(crate) type Runnable<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Whether `program`, an absolute path or a bare name, is an executable
+/// file, at that path or in a directory on the projector's own `PATH`.
+pub(crate) fn runnable(program: &str) -> bool {
+    if program.starts_with('/') {
+        fs::metadata(program).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    } else {
+        crate::check::which(program).is_some()
+    }
+}
+
 /// Where everything is.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Paths<'a> {
@@ -126,6 +141,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) usable: Usable<'a>,
     /// Whether a requirement is met now.
     pub(crate) reach: Reach<'a>,
+    /// Whether a hook's program exists.
+    pub(crate) runnable: Runnable<'a>,
 }
 
 /// Whether a feature was applied.
@@ -186,6 +203,21 @@ pub(crate) struct Report {
     /// nothing on this node provides.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) stale_tools: Vec<StaleTools>,
+    /// Hooks, the owner's and the projector's, in any harness's hook file,
+    /// whose program does not exist: each fails every time it fires.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dead_hooks: Vec<DeadHook>,
+}
+
+/// A hook whose program is not there.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct DeadHook {
+    /// The hook file, relative to the harness home.
+    pub(crate) file: String,
+    /// The event it fires on.
+    pub(crate) event: String,
+    /// The command as written.
+    pub(crate) command: String,
 }
 
 /// Tools of one absent MCP server, named in one instruction file.
@@ -242,6 +274,12 @@ impl Outcome {
                 t.file,
                 t.server,
                 t.tools.join(", ")
+            ));
+        }
+        for d in &self.report.dead_hooks {
+            lines.push(format!(
+                "warning: {} has a {} hook whose program does not exist: {}",
+                d.file, d.event, d.command
             ));
         }
         for f in &self.report.features {
@@ -421,6 +459,7 @@ fn plan(
         member_skills: None,
         warnings: Vec::new(),
         stale_tools: Vec::new(),
+        dead_hooks: Vec::new(),
     };
     let mut missing = Vec::new();
     let applied = judge_features(profile, reach, &mut report.features, &mut missing);
@@ -600,17 +639,7 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         )?);
     }
 
-    // The harness configs now hold this run's servers and the owner's, so a
-    // tool named in an instruction file can be checked against both.
-    let known = known_servers(inputs.paths.home, &plan.servers);
-    out.report.stale_tools = stale_tools(inputs.paths.home, &known);
-    if let Some(block) = notices_block(&plan.missing, &out.report.stale_tools) {
-        for target in [Target::ClaudeMd, Target::CodexMd] {
-            if let Some(d) = plan.desired.get_mut(&target) {
-                d.blocks.insert(NOTICES_FEATURE.to_owned(), block.clone());
-            }
-        }
-    }
+    check_what_was_written(inputs, &mut plan, &mut out.report);
 
     link_skills(inputs, &layered, mode, &plan, &mut out)?;
     out.report.notes.extend(
@@ -685,6 +714,27 @@ fn skills_block(layered: &Layered, out: &Outcome) -> String {
     }
     let _ = writeln!(block, "{SKILLS_END}");
     block
+}
+
+/// Checks the harness files as this run left them, and tells agents what is
+/// wrong in a notices block for the instruction files still to be written:
+/// MCP tools named in the member's instructions that nothing provides, and
+/// hooks whose program is missing.
+fn check_what_was_written(inputs: &Inputs<'_>, plan: &mut Plan, report: &mut Report) {
+    // The harness configs now hold this run's servers and the owner's, so a
+    // tool named in an instruction file can be checked against both.
+    let known = known_servers(inputs.paths.home, &plan.servers);
+    report.stale_tools = stale_tools(inputs.paths.home, &known);
+    // The hook files are written too: every hook in them, the owner's and
+    // ours, is checked for a program that is there.
+    report.dead_hooks = dead_hooks(inputs.paths.home, inputs.runnable);
+    if let Some(block) = notices_block(&plan.missing, &report.stale_tools, &report.dead_hooks) {
+        for target in [Target::ClaudeMd, Target::CodexMd] {
+            if let Some(d) = plan.desired.get_mut(&target) {
+                d.blocks.insert(NOTICES_FEATURE.to_owned(), block.clone());
+            }
+        }
+    }
 }
 
 /// The instruction files a member may write that agents read, relative to
@@ -827,8 +877,12 @@ fn stale_tools(home: &Path, known: &BTreeSet<String>) -> Vec<StaleTools> {
 
 /// The block that tells agents what this workspace lacks, or `None` when
 /// it lacks nothing the projector knows of.
-fn notices_block(missing: &[(String, String)], stale: &[StaleTools]) -> Option<String> {
-    if missing.is_empty() && stale.is_empty() {
+fn notices_block(
+    missing: &[(String, String)],
+    stale: &[StaleTools],
+    dead: &[DeadHook],
+) -> Option<String> {
+    if missing.is_empty() && stale.is_empty() && dead.is_empty() {
         return None;
     }
     let mut texts = vec!["## Missing in this workspace
@@ -857,8 +911,187 @@ Written by the projector at attach; it changes when the workspace does."
             }
         ));
     }
+    for d in dead {
+        texts.push(format!(
+            "- {} has a `{}` hook that runs `{}`, whose program does not exist on this node, so it fails every time it fires. It is not the projector's to change: mention it if the member asks about hooks or memory.",
+            d.file, d.event, d.command
+        ));
+    }
     let parts: Vec<&str> = texts.iter().map(String::as_str).collect();
     Some(feature_block(NOTICES_FEATURE, &parts))
+}
+
+/// Every hook command in one harness's hook file, as (event, command):
+/// Claude Code's and Codex's matcher groups (`hooks.<event>[].hooks[]`), or
+/// Antigravity's named groups (`<group>.<event>[]`).
+fn hook_commands(target: Target, root: &Value) -> Vec<(String, String)> {
+    let command = |h: &Value| h.get("command").and_then(Value::as_str).map(str::to_owned);
+    let mut found = Vec::new();
+    let events_of = |events: &Value, found: &mut Vec<(String, String)>, nested: bool| {
+        for (event, list) in events.as_object().into_iter().flatten() {
+            for item in list.as_array().into_iter().flatten() {
+                if nested {
+                    for h in item
+                        .get("hooks")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        found.extend(command(h).map(|c| (event.clone(), c)));
+                    }
+                } else {
+                    found.extend(command(item).map(|c| (event.clone(), c)));
+                }
+            }
+        }
+    };
+    if target == Target::AntigravityHooks {
+        for group in root.as_object().into_iter().flatten().map(|(_, g)| g) {
+            events_of(group, &mut found, false);
+        }
+    } else if let Some(events) = root.get("hooks") {
+        events_of(events, &mut found, true);
+    }
+    found
+}
+
+/// Shell builtins a hook may start with: never a missing program.
+const SHELL_BUILTINS: [&str; 16] = [
+    ":", ".", "[", "cd", "echo", "eval", "exec", "exit", "export", "false", "printf", "read",
+    "set", "source", "test", "true",
+];
+
+/// The program a hook command runs, if it can be told without running a
+/// shell: leading `NAME=value` assignments, and an `env` with its options
+/// and assignments, are skipped; `~/` is the home. `None` when it cannot be
+/// told (a variable, a substitution, a subshell, a relative path, which
+/// depends on the directory the harness runs it in, or `env -S`).
+fn hook_program(command: &str, home: &Path) -> Option<String> {
+    let words = shell_words(command)?;
+    let is_assignment = |w: &str| {
+        w.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && name.chars().enumerate().all(|(i, c)| {
+                    c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
+                })
+        })
+    };
+    let mut rest = words
+        .iter()
+        .map(String::as_str)
+        .skip_while(|w| is_assignment(w));
+    let mut first = rest.next()?;
+    if first == "env" || first.ends_with("/env") {
+        loop {
+            first = rest.next()?;
+            match first {
+                "-S" | "--split-string" => return None,
+                "-u" | "--unset" | "-C" | "--chdir" => {
+                    rest.next()?;
+                }
+                w if w.starts_with('-') || is_assignment(w) => {}
+                _ => break,
+            }
+        }
+    }
+    if first.contains(['$', '`', '(', ')', '{', '}', '*', '?']) {
+        return None;
+    }
+    if let Some(under_home) = first.strip_prefix("~/") {
+        return Some(home.join(under_home).to_string_lossy().into_owned());
+    }
+    if first.starts_with('/') || !first.contains('/') {
+        return Some(first.to_owned());
+    }
+    None
+}
+
+/// Splits a command into words as a POSIX shell would for quoting (single
+/// and double quotes, backslash), stopping at the first `;`, `|`, `&` or
+/// newline outside quotes: only the first command matters. `None` when a
+/// quote is not closed.
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        q => word.push(q),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => word.push(chars.next()?),
+                        q => word.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.push(chars.next()?);
+            }
+            ';' | '|' | '&' | '\n' => break,
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// Hooks in Claude Code's, Codex's and Antigravity's hook files whose
+/// program is missing. A file that is absent or not JSON is skipped (an
+/// unreadable owner file is reported where it is edited).
+fn dead_hooks(home: &Path, runnable: Runnable<'_>) -> Vec<DeadHook> {
+    let mut dead = Vec::new();
+    for target in [
+        Target::ClaudeSettings,
+        Target::CodexHooks,
+        Target::AntigravityHooks,
+    ] {
+        let Some(root) = fs::read_to_string(home.join(target.rel()))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            continue;
+        };
+        for (event, command) in hook_commands(target, &root) {
+            let Some(program) = hook_program(&command, home) else {
+                continue;
+            };
+            if SHELL_BUILTINS.contains(&program.as_str()) || runnable(&program) {
+                continue;
+            }
+            dead.push(DeadHook {
+                file: format!("~/{}", target.rel()),
+                event,
+                command,
+            });
+        }
+    }
+    dead.sort();
+    dead.dedup();
+    dead
 }
 
 /// Takes the run lock: an exclusive `flock` on `<ledger>.lock`, beside the
