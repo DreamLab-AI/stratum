@@ -37,7 +37,8 @@ schema = "stratum-profile/1"
 member = "search"                           # "search" (default) | "link": see Skills, below
 
 [[feature]]
-name = "shared-memory"                      # [a-z0-9][a-z0-9-]{0,62}; "registry" is reserved
+name = "shared-memory"                      # [a-z0-9][a-z0-9-]{0,62}; "registry" and "projector-notices" are reserved
+essential = true                            # optional: omitting it is a warning, and agents are told
 requires = ["sidecar:memory:8080"]          # socket:<abs path> | sidecar:<name>:<port> | command:<name>
 env = ["MEMORY_TOKEN"]                      # names only
 
@@ -91,9 +92,28 @@ Hook events are a closed list (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, 
 - **Reserved name.** An MCP server may not be called `servers`, in a profile or in the registry: `OpenCode` keeps its servers in a table of that name.
 - **Pure and repeatable.** The files written are a function of the profile, the registry, the harness and which services answer now. A second run changes nothing, byte for byte, the ledger and the report included. JSON files the projector rewrites come back with sorted keys, because `serde_json` here keeps maps ordered; values are untouched.
 - **The registry is a feature.** `--mcp` works as before: its servers are the implicit feature `registry`, with no requirements. A server name defined by two features, the registry included, is a clash.
+- **Essential features.** A feature with `essential = true` is omitted on the same terms as any other, but the omission is a warning (below), not only a line in the report.
 - **Requirements.** A feature whose `requires` do not all answer is omitted whole, and what it wrote on an earlier run is removed. It is reported in the run's output, in the log line `feature <name> omitted: <why>` and in the report. `socket:` and `sidecar:` need a Unix socket that accepts a connection within 500 ms and then does not close it straight away: the probe waits up to 300 ms, and an immediate end of file or reset means "does not answer" (the sidecar relay accepts first and drops the client when its upstream is down), while a connection still open after the wait, or one that sends something, answers. A socket or sidecar check therefore costs at most 800 ms, always under 1 s, and a healthy silent peer costs the full 300 ms (a sidecar is `<name>-<port>.sock` in `--sidecars`; the TCP leg that `check` also tries is not part of this). `command:` needs an executable on `PATH`. Unset `env` names are reported, never printed, and do not omit the feature.
 - **Single slots.** If several features set the same key in one harness, the profile must name one `owner`, or an ordered `chain` for a key whose values are all arrays (they are concatenated in order). An unresolved clash is an error naming every claimant: nothing is written for that slot (and what was written before is removed), everything else is projected, the report lists the clash, and `project` exits non-zero. A key lying inside another feature's key (`a` and `a.b`) is a clash no `[[resolve]]` can settle. If the owner (or every member of a chain) is omitted because a service does not answer, the slot is left empty and the report says so; no other claimant takes it over.
 - **The owner wins.** A server name the owner already defines, a settings key the owner already sets, and a key whose value the owner changed after it was written are left alone and reported (`left alone … in <file>`). The previous value is not saved and restored, because it is never overwritten. This is a change from the first version, which overwrote an owner's server of the same name as a registry server.
+
+### Essential features and missing tools
+
+Two failures leave agents reaching for tools that are not there, and a projection that only logs them leaves the agents unaware. The projector now reports both as warnings and tells the agents.
+
+**An essential feature left out.** When a feature marked `essential = true` is omitted, three things record it. The report carries ``essential feature `<name>` omitted: <why>`` under `warnings`. `project` prints the same line, prefixed `warning:`, after its summary. And the projector writes a managed block, `projector-notices`, into `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`, telling agents the feature is not available in this session and not to work around it. The shipped workhorse profile marks `member-memory` essential ([`stratum-recall`](stratum-recall.md#deployment)).
+
+**Tools named in the member's own instructions that no server provides.** After writing the harness configurations, the projector reads `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md` for tool names of the form `mcp__<server>__<tool>`. A server counts as present in any of these cases:
+
+- this run projected it;
+- the owner configured it in a harness file (`~/.claude.json`, `~/.mcp.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`, `~/.gemini/config/mcp_config.json` or `~/.config/opencode/opencode.json`);
+- the harness provides it itself (`ide`, and names beginning `claude_ai_` or `plugin_`).
+
+Names are compared ignoring case and the difference between `-` and `_`. Any other server is reported under `stale_tools`, with the file, the server and the tool names. It is printed as a `warning:` line and named in the same notices block. Text inside the projector's own managed blocks is not read, so the notice does not keep itself alive. A begin marker with no end marker hides nothing.
+
+The projector never edits the member's own text. It reports, and the owner or member fixes the file. The block goes when the cause does: it is rewritten on every attach and removed when there is nothing to say. Both checks are advisory: neither changes the exit status. Gemini reads no projected instruction block, so a stale name in `GEMINI.md` is reported but not answered with a notice there.
+
+This catches the failure seen at the cutover from Agentbox. There, a member's `CLAUDE.md` still named `mcp__claude-flow__memory_*` and the profile projected no memory feature, so agents called tools that did not exist for weeks.
 
 ### Optional workspace commands
 
@@ -177,7 +197,7 @@ Things the projector does not do, stated so they are not mistaken for guarantees
 
 ## The report
 
-`--report <file>` writes JSON with the schema `stratum-projection-report/1`: the sha256 of the profile and the registry, one entry per feature (`applied` or `omitted`, with each unanswered requirement and the unset `env` names), every clash, everything left alone because the owner got there first, and notes. It has no timestamp. Where there is a member store it also has `member_skills`: the `mode` the profile asked for, and the member skills `linked` and `unavailable`; a member skill hidden by a reviewed name is a line in `notes`.
+`--report <file>` writes JSON with the schema `stratum-projection-report/1`: the sha256 of the profile and the registry, one entry per feature (`applied` or `omitted`, with each unanswered requirement and the unset `env` names), every clash, everything left alone because the owner got there first, and notes. When there are any, it also has `warnings` (essential features omitted) and `stale_tools` (`file`, `server`, `tools`), as described under [essential features and missing tools](#essential-features-and-missing-tools); both are absent when empty, so a report with nothing to warn about is unchanged. It has no timestamp. Where there is a member store it also has `member_skills`: the `mode` the profile asked for, and the member skills `linked` and `unavailable`; a member skill hidden by a reviewed name is a line in `notes`.
 
 ## Skills
 

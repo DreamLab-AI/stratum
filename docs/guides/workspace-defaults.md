@@ -292,6 +292,27 @@ and per-tenant MCP bridges:
   (e.g. local Xinference `bge-small-en-v1.5`) to enable live HNSW cosine search
   while keeping the workspace container `network_mode: none`. The governed
   memory service retains responsibility for shared writes.
+- **What makes agents use it (workhorse image).** The registry entry only
+  makes the tools available. The workhorse profile's `member-memory`
+  feature adds the instruction that names them (namespaces `project-state`
+  and `personal-context`; no file-based auto-memory) and three Claude Code
+  hooks run by [`stratum-recall`](../crates/stratum-recall.md). Those hooks
+  bring relevant entries into each session and prompt, save
+  `remember: <note>` prompts, and record each session's git HEAD. Where an
+  operator has mounted an earlier deployment's memory at
+  `/run/memory/legacy.sock`, the `legacy-memory` feature projects a
+  read-only `legacy-memory` server, and the hook searches that history too.
+- **Missing memory is never silent.** `member-memory` is marked essential.
+  When `/run/memory/memory.sock` does not answer at attach, the projection
+  prints a `warning:` line and records it in its report, and agents find a
+  "missing in this workspace" notice in `CLAUDE.md` and `AGENTS.md`. The
+  projector also warns when the member's own instruction files name
+  `mcp__<server>__` tools that no server on the node provides, such as an
+  instruction file carried over from Agentbox that still names
+  `mcp__claude-flow__*`
+  ([details](../crates/stratum-skills.md#essential-features-and-missing-tools)).
+  The projector doesn't edit the member's text: replace those names with the
+  `stratum-memory` tools.
 
 ---
 
