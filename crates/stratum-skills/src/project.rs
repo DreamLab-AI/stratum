@@ -822,16 +822,16 @@ fn notices_block(missing: &[(String, String)], stale: &[StaleTools]) -> Option<S
     }
     let mut texts = vec!["## Missing in this workspace
 
-Written by the projector at attach; it changes when the          workspace does."
+Written by the projector at attach; it changes when the workspace does."
         .to_owned()];
     for (name, why) in missing {
         texts.push(format!(
-            "- `{name}` is not available in this session ({why}). Its tools, hooks and              instructions are absent: say so when a task needs it, and do not work around it."
+            "- `{name}` is not available in this session ({why}). Its tools, hooks and instructions are absent: say so when a task needs it, and do not work around it."
         ));
     }
     for t in stale {
         texts.push(format!(
-            "- {} names tools of an MCP server `{}` that does not exist on this node{}. Do not              try to call them; use the tools this workspace lists.",
+            "- {} names tools of an MCP server `{}` that does not exist on this node{}. Do not try to call them; use the tools this workspace lists.",
             t.file,
             t.server,
             if t.tools.is_empty() {
