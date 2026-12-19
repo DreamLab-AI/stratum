@@ -53,6 +53,7 @@ membership.stewards = []
 node.browser_origins = []
 node.canonical_origin = \"\"
 node.name = \"stratum\"
+node.session_browser_origins = []
 runner.max_concurrent_jobs = 4
 runner.max_concurrent_jobs_per_tenant = 2
 storage.backup_dir = \"/var/lib/stratum/backups\"
@@ -102,7 +103,7 @@ fn public_hash_of_the_defaults_is_pinned() {
 }
 
 const PINNED_DEFAULT_HASH: &str =
-    "f387686230592ad0d3f8055111654b71f9bfdd8066739426410de2b3dc27a5c1";
+    "d4d604982a593c03afc1ae2c515504c34c1df7288b02066cda4c8631e844947c";
 
 #[test]
 fn secret_reference_is_excluded_from_view_and_hash() {
@@ -179,6 +180,10 @@ fn changing_any_public_field_changes_the_hash() {
         ),
         Change::new(
             "node.browser_origins",
+            Value::from(vec!["https://forum.example".to_owned()]),
+        ),
+        Change::new(
+            "node.session_browser_origins",
             Value::from(vec!["https://forum.example".to_owned()]),
         ),
     ];
