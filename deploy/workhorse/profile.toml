@@ -49,19 +49,25 @@ requires = ["hub:consultant-antigravity"]
 type = "http"
 url = "http://stratum-hub:9720/consultant-antigravity/mcp"
 
-# The member's own memory. The registry (mcp.json) always carries the
-# `stratum-memory` server, a bridge to /run/memory/memory.sock; this feature
-# is what makes agents use it: the instruction that names its tools, and the
+# The member's own memory: the `stratum-memory` server (a bridge to
+# /run/memory/memory.sock), the instruction that names its tools, and the
 # recall hooks (stratum-recall), which bring relevant entries into each
-# session and prompt and record where each session ended. Essential: when the
-# socket does not answer, the projection report carries a warning and agents
-# are told memory is missing, instead of reaching for tools that are not
-# there. The governed corpus requires a separate, single-owner deployment;
+# session and prompt and record where each session ended. The server lives
+# here, not in the registry (mcp.json), so that it is projected only while
+# its socket answers and goes with the feature when another replaces it (a
+# single-pool node, deploy/examples/owner-single-pool.profile.inc.toml).
+# Essential: when the socket does not answer, the projection report carries a
+# warning and agents are told memory is missing, instead of reaching for
+# tools that are not there. The governed corpus requires a separate, single-owner deployment;
 # see deploy/examples/owner-memory.profile.inc.toml.
 [[feature]]
 name = "member-memory"
 essential = true
 requires = ["socket:/run/memory/memory.sock"]
+
+[feature.mcp.stratum-memory]
+command = "/usr/local/bin/stratum-ws-bridge"
+args = ["stdio", "--socket", "/run/memory/memory.sock"]
 
 [[feature.instruction]]
 text = """## Memory

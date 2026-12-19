@@ -2555,10 +2555,13 @@ fn removing_the_owner_profile_with_a_live_socket_preserves_private_memory() {
     let owner = format!("{base}\n{addon}");
     let registry = include_str!("../../../../deploy/workhorse/mcp.json");
     fs::write(fx.dir.path().join("registry.json"), registry).unwrap();
-    let up = ["socket:/run/sidecars/shared-memory.sock"];
+    // The member's store answers throughout; its server now comes from the
+    // profile's member-memory feature, so it follows that socket.
+    let member = "socket:/run/memory/memory.sock";
+    let up = [member, "socket:/run/sidecars/shared-memory.sock"];
     for (profile, sockets, shared) in [
         (base, up.as_slice(), false),
-        (owner.as_str(), &[][..], false),
+        (owner.as_str(), &[member][..], false),
         (owner.as_str(), up.as_slice(), true),
         (base, up.as_slice(), false),
     ] {
@@ -3041,4 +3044,63 @@ fn a_replacement_that_cannot_be_followed_is_refused_at_parse() {
         "the replaced feature is gone from what is projected"
     );
     assert_eq!(ok.replaced.get("base").map(String::as_str), Some("pool"));
+}
+
+/// The member's store server is the profile's, not the registry's: it is
+/// projected only while its socket answers, into every harness, and goes
+/// when a single-pool include replaces member-memory.
+#[test]
+fn the_member_store_server_lives_in_member_memory_not_the_registry() {
+    const SHIPPED: &str = include_str!("../../../../deploy/workhorse/profile.toml");
+    const REGISTRY: &str = include_str!("../../../../deploy/workhorse/mcp.json");
+    const MEMORY: &str = "socket:/run/memory/memory.sock";
+    const HARNESS_FILES: [&str; 5] = [
+        ".claude.json",
+        ".mcp.json",
+        ".codex/config.toml",
+        ".gemini/config/mcp_config.json",
+        ".config/opencode/opencode.json",
+    ];
+    let registry: Value = serde_json::from_str(REGISTRY).expect("registry");
+    assert!(
+        registry["mcpServers"].get("stratum-memory").is_none(),
+        "the registry has no requirements, so it must not carry the member store"
+    );
+    let profile = Profile::parse(SHIPPED).expect("profile");
+    let owner: Vec<&str> = profile
+        .features
+        .iter()
+        .filter(|f| f.mcp.contains_key("stratum-memory"))
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(owner, ["member-memory"], "declared by member-memory alone");
+
+    let fx = Fx::seeded();
+    fs::write(fx.dir.path().join("registry.json"), REGISTRY).expect("registry");
+    fx.run(Some(SHIPPED), &[MEMORY]);
+    for file in HARNESS_FILES {
+        assert!(
+            fx.read(file).contains("/run/memory/memory.sock"),
+            "{file} reaches the member store while it answers"
+        );
+    }
+    fx.run(Some(SHIPPED), &[]);
+    for file in HARNESS_FILES {
+        assert!(
+            !fx.read(file).contains("/run/memory/memory.sock"),
+            "{file} has no dead member-store server"
+        );
+    }
+    fx.run(Some(&single_pool_profile()), &[MEMORY, POOL]);
+    for file in HARNESS_FILES {
+        let text = fx.read(file);
+        assert!(
+            !text.contains("/run/memory/memory.sock"),
+            "{file}: replaced with member-memory, even with its socket up"
+        );
+        assert!(
+            text.contains("/run/sidecars/shared-memory.sock"),
+            "{file}: the pool"
+        );
+    }
 }

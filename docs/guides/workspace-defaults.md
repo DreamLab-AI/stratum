@@ -292,9 +292,12 @@ and per-tenant MCP bridges:
   (e.g. local Xinference `bge-small-en-v1.5`) to enable live HNSW cosine search
   while keeping the workspace container `network_mode: none`. The governed
   memory service retains responsibility for shared writes.
-- **What makes agents use it (workhorse image).** The registry entry only
-  makes the tools available. The workhorse profile's `member-memory`
-  feature adds the instruction that names them (namespaces `project-state`
+- **What makes agents use it (workhorse image).** On a workhorse image the
+  attach script's own wiring above is off, and the workhorse profile's
+  `member-memory` feature projects the `stratum-memory` server into every
+  harness, only while `/run/memory/memory.sock` answers. The image refuses
+  to build without that profile. The feature also adds the instruction
+  that names the tools (namespaces `project-state`
   and `personal-context`; no file-based auto-memory) and three Claude Code
   hooks run by [`stratum-recall`](../crates/stratum-recall.md). Those hooks
   bring relevant entries into each session and prompt, save

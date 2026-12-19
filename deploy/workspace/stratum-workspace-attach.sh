@@ -219,7 +219,8 @@ if [ "$WORKHORSE" = 1 ]; then
 fi
 
 # 3. Auto-wire per-tenant external memory MCP sidecar into all 4 harnesses
-# (slim image only: on a workhorse image the registry carries it).
+# (slim image only: on a workhorse image the profile's member-memory feature
+# carries it, projected only while the socket answers).
 if [ "$WORKHORSE" = 0 ] && [ -S "$MEMORY_SOCK" ] && [ -x "$BRIDGE_BIN" ]; then
   # Claude Code user-scoped MCP config (~/.claude.json -> $AUTH_ROOT/claude/claude.json)
   if command -v jq >/dev/null 2>&1; then

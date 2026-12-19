@@ -17,7 +17,7 @@ Agents then have to choose where to write. A fact can be saved to one memory and
 On a single-owner node the governed server may be the workspace's only memory:
 
 - **Not started.** The member's `stratum-memory` server is not started for that member.
-- **No registry entry.** The `stratum-memory` entry is taken out of the private copy of the registry, so agents are not offered a server that is not there.
+- **No server offered.** The workhorse profile's `member-memory` feature declares the `stratum-memory` MCP server; the registry, which has no requirements and is projected on every attach, does not list it. Replacing `member-memory` therefore takes the server away from every harness, with no edit to the registry baked into the image.
 - **No history store.** No separate history socket is mounted. Anything carried over is in the pool.
 - **The include.** The private profile appends [`owner-single-pool.profile.inc.toml`](../../deploy/examples/owner-single-pool.profile.inc.toml), not `owner-memory.profile.inc.toml`. Appending both is refused, because both declare `shared-memory`.
 - **What the include projects.**
@@ -35,7 +35,7 @@ This repository ships no orchestration package and no script to pin one.
 
 ### What the projector does
 
-- **Replaced features.** `member-memory` and `floor-recorder` are reported as `omitted`, with the reason "replaced by `shared-memory`" or "replaced by `pool-floor-recorder`". Neither is written. A replaced feature never raises the essential-feature warning, so the absent member store does not warn on every attach.
+- **Replaced features.** `member-memory` (with its `stratum-memory` server) and `floor-recorder` are reported as `omitted`, with the reason "replaced by `shared-memory`" or "replaced by `pool-floor-recorder`". Neither is written. A replaced feature never raises the essential-feature warning, so the absent member store does not warn on every attach.
 - **Pool down.** If the pool's socket does not answer at attach, `shared-memory` is omitted and warned about, and agents are told memory is missing ([essential features](../crates/stratum-skills.md#essential-features-and-missing-tools)). The floor recorder is still projected and keeps declines in its spool.
 - **Loud failures.** A replacement that names a feature the profile does not declare is refused when the profile is read, as is a feature that two others both replace.
 

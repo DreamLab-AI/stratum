@@ -1,14 +1,6 @@
 {
-  "_comment": "The default workhorse registry contains local tools and workspace bridges. Optional services come from the profile and private member application bindings.",
+  "_comment": "The default workhorse registry contains the local tools every workspace has, with no requirements. Servers that depend on a socket or service, the member's own memory (stratum-memory, in the profile's member-memory feature) included, come from the profile, and optional services from private member application bindings.",
   "mcpServers": {
-    "stratum-memory": {
-      "command": "/usr/local/bin/stratum-ws-bridge",
-      "args": [
-        "stdio",
-        "--socket",
-        "/run/memory/memory.sock"
-      ]
-    },
     "stratum-skills": {
       "command": "/usr/local/bin/stratum-skills",
       "args": [

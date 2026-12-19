@@ -131,7 +131,7 @@ requires = ["command:stratum-imagemagick", "command:magick"]
 command = "stratum-imagemagick"
 ```
 
-For local stdio features gated by their own bare command and only command or socket requirements, with no required environment variables, `check` and `serve` verify those prerequisites without launching the command. Use the same profile for projection and discovery. Regenerate older bound profiles when changing features. The executable runs with the member’s authority.
+For local stdio features with only command or socket requirements and no required environment variables, `check` and `serve` verify those prerequisites without launching the command when the server is gated by its own bare command, or by a socket its own arguments name (a bridge such as `stratum-ws-bridge --socket <path>` in a feature requiring `socket:<path>`). The member's memory server is declared that way, in the workhorse profile's `member-memory` feature, so a skill that needs `stratum-memory` is reported ready exactly while the member's store answers. Use the same profile for projection and discovery. Regenerate older bound profiles when changing features. The executable runs with the member’s authority.
 
 The web-summary feature also requires both the egress and gateway sockets. Gemini URL context requires the egress socket. A successful prerequisite check says nothing about remote model grants, account configuration or charges. The base catalogue reserves these workflows, browser automation, Spark, WebXR, Blender, private rendering and mail for reviewed project overlays. The default registry supplies no shared credentials for them.
 

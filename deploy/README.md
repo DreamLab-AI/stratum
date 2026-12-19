@@ -1323,6 +1323,8 @@ For routine workspace builds set `TOOLCHAIN_IMAGE` to a trusted, architecture-ma
   --etc deploy/workspace/stratum-workspace-attach.sh
 ```
 
+The bundle must include both `deploy/workhorse/mcp.json` and `deploy/workhorse/profile.toml`; the image build fails without either. The member's memory server, `stratum-memory`, is declared by the profile's `member-memory` feature, not by the registry, so it is offered to harnesses only while `/run/memory/memory.sock` answers, and a single-pool include can replace it. A private registry copy made from an older release still lists `stratum-memory`: delete that entry, or every attach reports the server as a clash between the registry and `member-memory` and writes it nowhere.
+
 The generated Dockerfile imports only `/nix/store`, `/opt/stratum/bin` and `/etc/stratum/toolchain.env`. The worker supplies its own runtime user, attach script, permissions, profile and registry. Additional workspace binaries supplied with `--binary` must be self-contained or have their dependencies in the selected image. The bundler records the reference in `bundle-report.txt`. It makes no registry requests. The Docker build resolves the digest and checks the worker commands as UID 65532.
 
 The workhorse image installs the PostgreSQL client (`psql`) and ShellCheck from Debian alongside Git and tmux. Both must start as the runtime user for the build to pass. They need no Nix inputs on the build host. Installing the client does not configure a database connection or give the workspace network access.

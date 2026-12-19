@@ -130,10 +130,13 @@ COPY --from=meta /out/share/ /usr/local/share/
 RUN test "${WITH_META}" = 0 \
  || { test -x /usr/local/bin/meta-mcp && test -f /etc/stratum/meta-tools.toml; } \
  || { echo "WITH_META=1 needs --etc deploy/workhorse/meta-tools.toml in the bundle" >&2; exit 1; }
+# The profile is required, like the registry: it carries the member's memory
+# server (feature member-memory), which the registry no longer lists, so a
+# workhorse image without it would have no memory. chmod fails on a missing file.
 RUN mv /etc/stratum/stratum-workspace-attach.sh /usr/local/bin/stratum-workspace-attach \
  && chmod 0755 /usr/local/bin/stratum-workspace-attach /usr/local/bin/stratum-ws-bridge /usr/local/bin/stratum-skills \
       /usr/local/bin/stratum-floor /usr/local/bin/stratum-recall /usr/local/bin/stratum-sessions \
- && chmod 0644 /etc/stratum/tmux.conf /etc/stratum/sessions.toml /etc/stratum/mcp.json /etc/stratum/toolchain.env
+ && chmod 0644 /etc/stratum/tmux.conf /etc/stratum/sessions.toml /etc/stratum/mcp.json /etc/stratum/profile.toml /etc/stratum/toolchain.env
 
 ENV PATH=/opt/stratum/bin:/usr/local/bin:/usr/bin:/bin \
     LANG=C.UTF-8 \

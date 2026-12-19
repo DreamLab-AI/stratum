@@ -276,7 +276,9 @@ impl Discovery {
         for feature in profile.features {
             result.declare(feature.mcp.keys());
             // Only infer readiness for stdio tools explicitly gated by their own
-            // command. Never execute a profile command or probe arbitrary HTTP URLs.
+            // command, or by the socket their own arguments name (a bridge such
+            // as stratum-ws-bridge to that socket). Never execute a profile
+            // command or probe arbitrary HTTP URLs.
             if !feature.env.is_empty()
                 || !feature
                     .requires
@@ -286,10 +288,17 @@ impl Discovery {
                 continue;
             }
             for (name, server) in feature.mcp {
-                if let Some(command) = server.command {
-                    if feature.requires.contains(&Requirement::Command(command)) {
-                        result.local.insert(name, feature.requires.clone());
+                let Some(command) = server.command else {
+                    continue;
+                };
+                let own_socket = feature.requires.iter().any(|r| match r {
+                    Requirement::Socket(path) => {
+                        server.args.iter().any(|a| Path::new(a) == path.as_path())
                     }
+                    _ => false,
+                });
+                if own_socket || feature.requires.contains(&Requirement::Command(command)) {
+                    result.local.insert(name, feature.requires.clone());
                 }
             }
         }
@@ -1228,6 +1237,41 @@ impl Feature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_gated_by_its_own_socket_is_checked_by_that_socket() {
+        let dir = tempfile::tempdir().expect("dir");
+        let socket = dir.path().join("member.sock");
+        let profile = dir.path().join("profile.toml");
+        let text = format!(
+            "schema = \"stratum-profile/1\"\n\
+             [[feature]]\nname = \"member-memory\"\nrequires = [\"socket:{s}\"]\n\
+             [feature.mcp.stratum-memory]\ncommand = \"/usr/local/bin/stratum-ws-bridge\"\n\
+             args = [\"stdio\", \"--socket\", \"{s}\"]\n\
+             [[feature]]\nname = \"elsewhere\"\nrequires = [\"socket:{s}\"]\n\
+             [feature.mcp.unrelated]\ncommand = \"/usr/local/bin/other\"\nargs = [\"--x\"]\n",
+            s = socket.display()
+        );
+        fs::write(&profile, text).expect("profile");
+        let discovery = Discovery::load(dir.path(), Some(&profile)).expect("load");
+        assert!(
+            matches!(
+                discovery.workspace("stratum-memory", dir.path()),
+                Some(Err(_))
+            ),
+            "known locally, and down while nothing listens"
+        );
+        assert!(
+            discovery.workspace("unrelated", dir.path()).is_none(),
+            "a socket the server does not name says nothing about it"
+        );
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        assert_eq!(
+            discovery.workspace("stratum-memory", dir.path()),
+            Some(Ok(())),
+            "ready once its socket answers"
+        );
+    }
 
     const GOOD: &str = r#"
 schema = "stratum-profile/1"
