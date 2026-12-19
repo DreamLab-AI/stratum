@@ -9,7 +9,7 @@
 #
 # Build context is staged by `deploy/workspace-bundle.sh`:
 #   deploy/workspace-bundle.sh /tmp/ws-ctx - -
-#   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:0.1.0-alpha.29 /tmp/ws-ctx
+#   docker build -f deploy/Dockerfile.workspace.harnesses -t stratum-workspace:0.1.0-alpha.30 /tmp/ws-ctx
 #
 # `stratum-ws-bridge` and `stratum-sessions` are built here, in the `bridge`
 # stage, from the source the bundle staged under src/ (`-` as the second and

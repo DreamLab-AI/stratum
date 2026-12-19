@@ -324,6 +324,17 @@ docker inspect --format '{{json .Mounts}}' "$WORKER" |
 
 Any `true` here means that mount will change. After replacement, expect `false` for each configured directory. A missing directory means the worker has no such mount. Mount protection still permits connections, so remove obsolete routes separately. To test the Linux behaviour without touching workers, run `bash deploy/host/tests/workspace-socket-mounts.sh` on a Linux host with Python 3, util-linux and permission to create a private mount namespace. It uses disposable listeners and checks reconnection after each socket is replaced.
 
+## Upgrading from `0.1.0-alpha.29`
+
+`0.1.0-alpha.30` adds opt-in `node.session_browser_origins` and browser WebSocket attach tickets via `Sec-WebSocket-Protocol` (D28) without changing `DB_SCHEMA_VERSION` (stays at 11) and without altering `node.browser_origins` / FT78 when `node.session_browser_origins` is left empty. **Nothing new in alpha.30 has been run on a host yet.**
+
+**What you must do.**
+
+1. Take `stratum backup` first, as at every release.
+2. Rebuild the images at `0.1.0-alpha.30` and recreate the runner before the node project, then update the client with `cargo install stratum-node-cli --version 0.1.0-alpha.30 --locked`.
+3. Rebuild and reinstall host binaries checked against `deploy/host/RELEASE_VERSION` (such as `stratum-relay`).
+4. To enable a federated forum PWA origin (such as `https://dreamlab-ai.com`) to attach to interactive member sessions, apply `node.session_browser_origins = ["https://dreamlab-ai.com"]` via `stratum config apply` (apply class `Live`, no restart required).
+
 ## Upgrading from `0.1.0-alpha.28`
 
 `0.1.0-alpha.29` follows the alpha.28 host runs ([record](../docs/evidence/step-5/alpha28-host-run.md)). **There is no store schema change**: `DB_SCHEMA_VERSION` is still 11 and the release adds no migration, so the controller starts on an alpha.28 store without a `store.migrated` record, and the backup you take is a precaution, not the only way back. One change can still make a rollback unsafe: a stored one-occurrence calendar schedule (below) is text that an alpha.28 controller cannot parse. **Nothing in alpha.29 has been run on a host.** The tests cover it against fakes and stand-ins only.
