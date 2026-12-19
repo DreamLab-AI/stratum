@@ -223,8 +223,29 @@ flows exclusively through `stratum-egress-proxy`:
 - **Code & Package Registries:** `github.com`, `api.github.com`, `raw.githubusercontent.com`, `objects.githubusercontent.com`, `crates.io`, `static.crates.io`, `index.crates.io`, `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`
 
 Operators can extend or restrict this list with `--allow <domain>` or
-`--allowlist-file <path>`. Any disallowed host or private/LAN IP is refused
+`--allowlist-file <path>` (repeatable). Any disallowed host or private/LAN IP is refused
 with `HTTP/1.1 403 Forbidden` and logged by the proxy.
+
+### Open egress for a single-operator node
+
+The allowlist suits a node that hosts other members. A node whose only member
+is its operator, used as a daily workstation, usually needs agents to read any
+page they find: with the allowlist, `WebSearch` works (the vendor runs the
+search) but `WebFetch` and `curl` of a result page are refused. Start the proxy
+with `--allow-any-public-host` instead:
+
+- any host name passes the name check;
+- IP literals (`https://192.0.2.1/`) are still refused;
+- the port list still applies (443 unless `--allow-port` names others);
+- DNS answers that are not public are still dropped, so a name pointing at the
+  LAN, loopback or a metadata address is refused (`403`, "non-public IP
+  addresses");
+- plain `http://` is still answered `405`; the proxy tunnels HTTPS only.
+
+This opens egress for every workspace the proxy serves, so do not use it on a
+node with other members. The decision is recorded as the ADR amendment of
+19 December 2026. With the template unit, set it in the instance env file
+([host README](../../deploy/host/README.md#the-egress-proxys-unit)).
 
 ---
 

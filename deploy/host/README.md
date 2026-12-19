@@ -663,7 +663,16 @@ STRATUM_EGRESS_PROXY_ARGS=--allowlist-file /etc/stratum/egress-<instance>.allow
 ```
 
 then `systemctl restart stratum-egress-proxy@<instance>`. The allowlist file is
-named only through that variable because a missing file stops the proxy. After
+named only through that variable because a missing file stops the proxy.
+`--allowlist-file` is repeatable, so a skills list and an operator list can be
+named together. A single-operator node that needs open web access sets this
+instead (see [workspace defaults](../../docs/guides/workspace-defaults.md#open-egress-for-a-single-operator-node)):
+
+```sh
+STRATUM_EGRESS_PROXY_ARGS=--allow-any-public-host
+```
+
+The journal then shows `egress mode: any public host` at each start. After
 `install`, recreate the tenant runner so it mounts the socket.
 
 ### One instance per socket: lock files and exit status 75

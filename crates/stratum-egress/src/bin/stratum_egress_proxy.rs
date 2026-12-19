@@ -1,5 +1,11 @@
 //! `stratum-egress-proxy`: host-side allowlisting HTTP `CONNECT` proxy over a
 //! Unix domain socket for `network_mode: none` workspace containers.
+//!
+//! By default a destination must be on the allowlist (built-in harness and
+//! registry domains, `--allow` and every `--allowlist-file`). With
+//! `--allow-any-public-host` any host name passes instead, for a
+//! single-operator node that needs unhindered web access; IP literals, the
+//! port list and the public-address check after DNS still apply.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,10 +30,10 @@ struct Args {
     /// Extra allowed domain patterns (exact host or `*.suffix`), repeatable.
     #[arg(long = "allow")]
     allow: Vec<String>,
-    /// Optional newline-delimited allowlist file (lines starting with `#` are
-    /// ignored). Added on top of defaults unless `--no-defaults` is passed.
-    #[arg(long)]
-    allowlist_file: Option<PathBuf>,
+    /// Newline-delimited allowlist file, repeatable. Text from a `#` onwards
+    /// is a comment. Added on top of defaults unless `--no-defaults` is passed.
+    #[arg(long = "allowlist-file")]
+    allowlist_files: Vec<PathBuf>,
     /// Start from an empty allowlist instead of the built-in harness/registry
     /// defaults.
     #[arg(long)]
@@ -35,6 +41,15 @@ struct Args {
     /// Allowed destination TCP ports (default 443).
     #[arg(long = "allow-port", default_values_t = [443u16])]
     allow_ports: Vec<u16>,
+    /// Accept any host name instead of matching the allowlist: open web
+    /// access for a single-operator node. IP literals stay refused, the port
+    /// list still applies, and only public addresses are dialled after DNS.
+    /// Cannot be combined with the allowlist flags, which it would ignore.
+    #[arg(
+        long,
+        conflicts_with_all = ["allow", "allowlist_files", "no_defaults"]
+    )]
+    allow_any_public_host: bool,
 }
 
 /// Builds the runtime `#[tokio::main]` would, with the blocking pool pinned
@@ -55,15 +70,34 @@ async fn run() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let mode = u32::from_str_radix(args.mode.trim_start_matches("0o"), 8)?;
-    let mut patterns = if args.no_defaults {
-        Vec::new()
+    let allowlist = if args.allow_any_public_host {
+        Allowlist::any_public_host(args.allow_ports.clone())
     } else {
-        default_allowlist()
+        let mut patterns = if args.no_defaults {
+            Vec::new()
+        } else {
+            default_allowlist()
+        };
+        patterns.extend(args.allow);
+        for path in &args.allowlist_files {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("reading allowlist file {}: {e}", path.display()))?;
+            patterns.extend(text.lines().map(str::to_owned));
+        }
+        Allowlist::new(patterns, args.allow_ports.clone())
     };
-    patterns.extend(args.allow);
-    if let Some(path) = args.allowlist_file {
-        let text = std::fs::read_to_string(&path)?;
-        patterns.extend(text.lines().map(str::to_owned));
+    if allowlist.is_any_public_host() {
+        tracing::warn!(
+            ports = ?args.allow_ports,
+            "egress mode: any public host (no host allowlist; IP literals refused, only public addresses dialled)"
+        );
+    } else {
+        tracing::info!(
+            patterns = allowlist.pattern_count(),
+            files = args.allowlist_files.len(),
+            ports = ?args.allow_ports,
+            "egress mode: allowlist"
+        );
     }
 
     // A unit made by hand with the default soft limit of 1024 runs out of
@@ -82,7 +116,7 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
-    let allowlist = Arc::new(Allowlist::new(patterns, args.allow_ports));
+    let allowlist = Arc::new(allowlist);
     if let Err(error) = serve_unix(&args.socket, mode, allowlist).await {
         // Another instance serves this socket: nothing was touched.
         if let Some(lock @ stratum_instance_lock::LockError::AlreadyServed(_)) =

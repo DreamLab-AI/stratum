@@ -432,10 +432,26 @@ mod tests {
         oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
+        serve_with(
+            dir,
+            limits,
+            Allowlist::new(vec!["example.org".to_owned()], vec![443]),
+        )
+    }
+
+    fn serve_with(
+        dir: &tempfile::TempDir,
+        limits: Limits,
+        allowlist: Allowlist,
+    ) -> (
+        std::path::PathBuf,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let path = dir.path().join("egress.sock");
         let listener = UnixListener::bind(&path).expect("bind");
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let allowlist = Arc::new(Allowlist::new(vec!["example.org".to_owned()], vec![443]));
+        let allowlist = Arc::new(allowlist);
         let task = tokio::spawn(async move {
             serve_listener(listener, allowlist, limits, async {
                 let _ = stop_rx.await;
@@ -510,5 +526,57 @@ mod tests {
         let mut rest = Vec::new();
         client_side.read_to_end(&mut rest).await.expect("closed");
         assert_eq!(rest, Vec::<u8>::new());
+    }
+
+    async fn connect_answer(path: &std::path::Path, target: &str) -> String {
+        let mut c = UnixStream::connect(path).await.expect("connect");
+        c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .expect("write");
+        let mut got = String::new();
+        c.read_to_string(&mut got).await.expect("read");
+        got
+    }
+
+    /// Any-host mode lets an unlisted name through the name check, but the
+    /// public-IP guard still refuses a name that resolves only to loopback,
+    /// and IP literals and unlisted ports are still refused before any lookup.
+    #[tokio::test]
+    async fn any_public_host_mode_keeps_the_ip_literal_port_and_public_address_guards() {
+        let limits = Limits {
+            max_connections: 8,
+            idle: Duration::from_secs(60),
+        };
+
+        let listed_dir = tempfile::tempdir().expect("dir");
+        let (listed, stop_listed, task_listed) = serve(&listed_dir, limits);
+        let got = connect_answer(&listed, "localhost:443").await;
+        assert!(got.starts_with("HTTP/1.1 403"), "got {got:?}");
+        assert!(
+            got.contains("not in the Stratum egress allowlist"),
+            "got {got:?}"
+        );
+
+        let open_dir = tempfile::tempdir().expect("dir");
+        let (open, stop_open, task_open) =
+            serve_with(&open_dir, limits, Allowlist::any_public_host(vec![443]));
+        let got = connect_answer(&open, "localhost:443").await;
+        assert!(got.starts_with("HTTP/1.1 403"), "got {got:?}");
+        assert!(
+            got.contains("non-public IP addresses"),
+            "the name passes, the loopback answer does not: {got:?}"
+        );
+        for refused in ["127.0.0.1:443", "localhost:22"] {
+            let got = connect_answer(&open, refused).await;
+            assert!(
+                got.contains("not in the Stratum egress allowlist"),
+                "{refused}: {got:?}"
+            );
+        }
+
+        let _ = stop_listed.send(());
+        let _ = stop_open.send(());
+        task_listed.await.expect("serve ends");
+        task_open.await.expect("serve ends");
     }
 }

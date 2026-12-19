@@ -14,6 +14,8 @@ Stratum is a general node for member-owned pods and independently installed appl
 
 **Amendment of 16 December 2026.** D20 and D21 apply to general Stratum. D22 and D23 apply only to the Agentbox deployment. D07 now uses two Stratum nodes for acceptance. Earlier inventories, host reports and handoffs describe their recorded revisions.
 
+**Amendment of 19 December 2026 (D09, workspace egress).** The host allowlist stays the default for every deployment. A single-operator node whose own workspaces need unhindered web access may run `stratum-egress-proxy --allow-any-public-host`: any host name passes the name check, while IP literals stay refused, the port list still applies and only public addresses are dialled after resolution, so the LAN, loopback and metadata addresses stay out of reach. On such a node the direct subscription routes are no longer confined to their vendors' hosts. They remain unmetered and are still refused by a local-only profile. The choice belongs to the node operator, in the proxy unit, and is wrong for a node that hosts other members, because it opens every member's workspace. See [the crate page](../crates/stratum-egress.md) and [workspace defaults](../guides/workspace-defaults.md#4-allowlist-egress-proxy-over-unix-socket-stratum-egress-proxy).
+
 ## Node decisions
 
 | Decision | Choice and reason | Alternative considered, consequence and review trigger |

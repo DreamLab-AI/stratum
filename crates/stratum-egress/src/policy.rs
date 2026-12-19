@@ -48,25 +48,81 @@ pub fn default_allowlist() -> Vec<String> {
 }
 
 /// Domain and port allowlist enforced on every HTTP `CONNECT` request.
+///
+/// Two modes:
+///
+/// - **Listed** ([`Allowlist::new`]): a host must match an exact entry or a
+///   `*.suffix` entry.
+/// - **Any public host** ([`Allowlist::any_public_host`]): every host name
+///   passes the name check. This is for a single-operator node whose
+///   workspaces need unhindered web access. The other guards are unchanged:
+///   IP literals are still refused, the port list still applies, and the
+///   proxy still drops every DNS answer that is not a public address
+///   ([`is_public_ip`]), so the LAN, loopback and cloud metadata stay out of
+///   reach.
+///
+/// ```
+/// use stratum_egress::Allowlist;
+///
+/// let listed = Allowlist::new(vec!["example.org".to_owned()], vec![443]);
+/// assert!(listed.allows_host("example.org"));
+/// assert!(!listed.allows_host("rust-lang.org"));
+///
+/// let open = Allowlist::any_public_host(vec![443]);
+/// assert!(open.allows_host("rust-lang.org"));
+/// assert!(!open.allows_host("192.0.2.1"), "IP literals stay refused");
+/// assert!(!open.allows_port(22), "ports still apply");
+/// ```
 #[derive(Debug, Clone)]
 pub struct Allowlist {
     patterns: Vec<String>,
     allowed_ports: Vec<u16>,
+    any_host: bool,
 }
 
 impl Allowlist {
     /// Builds an allowlist from domain patterns (exact host or `*.suffix`) and
     /// allowed destination TCP ports.
+    ///
+    /// Each pattern is trimmed and lower-cased. Text from a `#` onwards is a
+    /// comment, whether the line starts with it or it follows an entry
+    /// (`example.org  # why`), and blank results are dropped.
     pub fn new(patterns: impl IntoIterator<Item = String>, allowed_ports: Vec<u16>) -> Self {
         let patterns = patterns
             .into_iter()
-            .map(|p| p.trim().to_ascii_lowercase())
-            .filter(|p| !p.is_empty() && !p.starts_with('#'))
+            .filter_map(|p| {
+                let entry = p.split('#').next().unwrap_or("").trim();
+                (!entry.is_empty()).then(|| entry.to_ascii_lowercase())
+            })
             .collect();
         Self {
             patterns,
             allowed_ports,
+            any_host: false,
         }
+    }
+
+    /// Builds an allowlist that accepts any host name on the given ports.
+    ///
+    /// IP literals are still refused, and the proxy still dials only public
+    /// addresses after resolution; see the type-level documentation.
+    pub fn any_public_host(allowed_ports: Vec<u16>) -> Self {
+        Self {
+            patterns: Vec::new(),
+            allowed_ports,
+            any_host: true,
+        }
+    }
+
+    /// Returns `true` when this list accepts any host name
+    /// ([`Allowlist::any_public_host`]).
+    pub fn is_any_public_host(&self) -> bool {
+        self.any_host
+    }
+
+    /// Returns the number of domain patterns held (zero in any-host mode).
+    pub fn pattern_count(&self) -> usize {
+        self.patterns.len()
     }
 
     /// Returns `true` when `port` is permitted.
@@ -74,12 +130,16 @@ impl Allowlist {
         self.allowed_ports.contains(&port)
     }
 
-    /// Returns `true` when `host` matches an exact entry or `*.suffix` entry.
-    /// Raw IP literals are never permitted by domain patterns.
+    /// Returns `true` when `host` matches an exact entry or `*.suffix` entry,
+    /// or, in any-host mode, when it is a non-empty host name.
+    /// Raw IP literals are never permitted, in either mode.
     pub fn allows_host(&self, host: &str) -> bool {
         let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if host.is_empty() || host.parse::<IpAddr>().is_ok() {
             return false;
+        }
+        if self.any_host {
+            return true;
         }
         for pat in &self.patterns {
             if let Some(suffix) = pat.strip_prefix("*.") {
@@ -193,6 +253,48 @@ mod tests {
         assert!(!list.allows_host("192.0.2.1"), "ip literal blocked");
         assert!(list.allows_port(443), "443 allowed");
         assert!(!list.allows_port(80), "80 blocked");
+        assert!(!list.is_any_public_host(), "listed mode by default");
+    }
+
+    #[test]
+    fn inline_comments_and_blank_lines_are_not_patterns() {
+        let list = Allowlist::new(
+            [
+                "# a heading",
+                "example.org   # why it is here",
+                "*.example.net#tight",
+                "",
+                "   ",
+                "  # indented comment",
+            ]
+            .map(str::to_owned),
+            vec![443],
+        );
+        assert_eq!(list.pattern_count(), 2);
+        assert!(list.allows_host("example.org"), "entry before a comment");
+        assert!(list.allows_host("a.example.net"), "comment with no space");
+        assert!(!list.allows_host("#"), "a comment is not a host");
+    }
+
+    #[test]
+    fn any_public_host_accepts_names_and_keeps_the_other_guards() {
+        let list = Allowlist::any_public_host(vec![443]);
+        assert!(list.is_any_public_host());
+        assert_eq!(list.pattern_count(), 0);
+        for host in [
+            "rust-lang.org",
+            "en.wikipedia.org",
+            "posccaesar.org",
+            "WWW.EXAMPLE.CO.UK",
+            "example.org.",
+        ] {
+            assert!(list.allows_host(host), "{host} should pass");
+        }
+        for refused in ["", "  ", ".", "192.0.2.1", "10.0.0.1", "::1", "2001:db8::1"] {
+            assert!(!list.allows_host(refused), "{refused:?} should be refused");
+        }
+        assert!(list.allows_port(443));
+        assert!(!list.allows_port(22), "the port list still applies");
     }
 
     #[test]

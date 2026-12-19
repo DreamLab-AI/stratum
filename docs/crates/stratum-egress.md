@@ -28,9 +28,12 @@ The host-side network daemons of a Stratum node: the job egress service, the wor
 | `--socket PATH` | required | The Unix socket to bind. |
 | `--mode` | `666` | Octal mode of that socket; reach is gated by directory permissions and bind mounts. |
 | `--allow PATTERN` | none | An extra allowed domain, exact or `*.suffix`; repeatable. |
-| `--allowlist-file PATH` | none | A newline-delimited list added on top; lines starting `#` are ignored. |
+| `--allowlist-file PATH` | none | A newline-delimited list added on top; repeatable. Text from a `#` onwards is a comment, at the start of a line or after an entry. A missing or unreadable file stops the proxy at start. |
 | `--no-defaults` | off | Start from an empty list instead of the built-in harness and registry domains. |
 | `--allow-port PORT` | `443` | Allowed destination ports; repeatable. Naming any port replaces the default, so name 443 again if it should stay. |
+| `--allow-any-public-host` | off | Skip host-name matching: any host name passes. IP literals are still refused, `--allow-port` still applies and only public addresses are dialled. Refused together with `--allow`, `--allowlist-file` and `--no-defaults`. For a single-operator node only (ADR amendment of 19 December 2026). At start the proxy logs `egress mode: any public host` at warn level; in allowlist mode it logs the pattern count at info. |
+
+The proxy answers only `CONNECT`. A plain `http://` request sent through it as an absolute-URI `GET` is answered `405`, in either mode, so open egress reaches HTTPS sites only. The allowlist is read once at start: restart the unit after changing a file.
 
 One proxy per socket: before it touches the socket path it takes an exclusive lock on `<socket>.lock` (mode 0600, left in place). A second `stratum-egress-proxy` on a served socket prints `refusing to start` and exits **75**, having removed nothing; the first keeps its socket and keeps answering. The socket is removed only on the owner's clean stop, with the lock still held. See [stratum-instance-lock](stratum-instance-lock.md).
 
