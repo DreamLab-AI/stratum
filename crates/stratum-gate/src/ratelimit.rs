@@ -431,6 +431,9 @@ pub(crate) struct AdmissionLimiter {
     /// unchecked, which bounds the Schnorr verifications forced for such
     /// keys.
     steward_strangers: RateLimiter,
+    /// Browser WebSocket session-ticket upgrades (D28), counted per minute
+    /// across the gate before forwarding to `tenant.sock`.
+    browser_sessions: RateLimiter,
 }
 
 /// One steward's window, and the events it has counted that are still
@@ -521,6 +524,12 @@ impl AdmissionLimiter {
     /// checking it, and still checks a steward's.
     pub(crate) fn check_steward_stranger(&self, now: UnixTime, per_minute: u32) -> Result<(), u64> {
         self.steward_strangers.check(now, per_minute)
+    }
+
+    /// Counts one browser WebSocket ticket upgrade on `/api/v1/sessions/stream`
+    /// against `per_minute` for the gate at `now`.
+    pub(crate) fn check_browser_session(&self, now: UnixTime, per_minute: u32) -> Result<(), u64> {
+        self.browser_sessions.check(now, per_minute)
     }
 }
 

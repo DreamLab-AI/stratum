@@ -92,6 +92,10 @@ const RESERVED: &[(&str, &str)] = &[
         "it decides which other sites' pages may act in the browser with members' keys",
     ),
     (
+        "node.session_browser_origins",
+        "it decides which other sites' pages may attach to interactive member workspace sessions",
+    ),
+    (
         "listen.address",
         "it decides where the administrative API listens",
     ),

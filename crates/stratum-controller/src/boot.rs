@@ -168,6 +168,22 @@ impl Runtime {
             .collect()
     }
 
+    /// `node.session_browser_origins` as the gate is to apply it now: the
+    /// running entries less any that a held revision no longer lists (FT74).
+    pub(crate) fn session_browser_origins(&self) -> Vec<String> {
+        let held = self
+            .held
+            .as_ref()
+            .map(|doc| doc.config().session_browser_origins());
+        self.running
+            .config()
+            .session_browser_origins()
+            .iter()
+            .filter(|origin| held.is_none_or(|list| list.contains(origin)))
+            .cloned()
+            .collect()
+    }
+
     /// `membership.stewards` in force now, as the directory publishes them
     /// to the gate: the running keys less any that a held revision no
     /// longer lists, as [`Runtime::is_steward`] decides.

@@ -20,16 +20,17 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderName};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use stratum_node_core::{
-    clamp_term_size, is_valid_session_name, ws, AttachControl, AttachRequest, AttachTicketResponse,
-    DidNostr, ErrorCode, EventId, MemberState, RequestPolicy, UnixTime, ASK_THE_OPERATOR,
-    ATTACH_TICKET_HEADER, MAX_WS_PAYLOAD_BYTES,
+    clamp_term_size, is_valid_session_name, parse_browser_ws_ticket, ws, AttachControl,
+    AttachRequest, AttachTicketResponse, DidNostr, ErrorCode, EventId, MemberState, RequestPolicy,
+    UnixTime, ASK_THE_OPERATOR, ATTACH_TICKET_HEADER, ATTACH_WS_SUBPROTOCOL,
+    BROWSER_SESSION_ORIGIN_HEADER, MAX_WS_PAYLOAD_BYTES,
 };
 use stratum_store::{SlotError, SlotState};
 use stratum_work_wire::runner::{
@@ -98,6 +99,11 @@ pub(crate) struct AttachTicket {
     cols: u16,
     rows: u16,
     expires_at: UnixTime,
+    /// When the ticket was minted by a browser origin (attested by
+    /// `stratum-gate` via [`BROWSER_SESSION_ORIGIN_HEADER`]), the exact origin
+    /// permitted to redeem it via the browser WebSocket subprotocol form.
+    /// CLI-minted tickets carry `None` and cannot be redeemed without NIP-98.
+    browser_origin: Option<String>,
     /// Position in issue order, set by [`TicketStore::insert`]; the clock
     /// does not order tickets issued in the same second.
     serial: u64,
@@ -417,6 +423,25 @@ impl TicketStore {
         }
     }
 
+    /// Atomically validates and consumes `token` for a browser WebSocket
+    /// upgrade whose gate-verified origin equals `origin`.
+    /// A CLI-minted ticket (`browser_origin == None`) or a ticket minted for a
+    /// different origin is left untouched and refused as [`TakeTicket::WrongOwner`].
+    fn take_browser(&self, token: &str, origin: &str, now: UnixTime) -> TakeTicket {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let map = &mut guard.map;
+        map.retain(|_, entry| entry.expires_at > now);
+        match map.get(token) {
+            None => TakeTicket::MissingOrExpired,
+            Some(entry) if entry.browser_origin.as_deref() != Some(origin) => {
+                TakeTicket::WrongOwner
+            }
+            Some(_) => map
+                .remove(token)
+                .map_or(TakeTicket::MissingOrExpired, TakeTicket::Valid),
+        }
+    }
+
     /// Invalidates all pending attach tickets belonging to `owner`.
     pub(crate) fn revoke_owner(&self, owner: DidNostr) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -431,8 +456,13 @@ pub(crate) fn router() -> Router<App> {
         .route("/api/v1/sessions/stream", get(stream_route))
 }
 
-async fn attach_route(State(app): State<App>, Extension(ctx): Ctx) -> Response {
-    blocking(app, move |app, now| attach(app, &ctx, now)).await
+async fn attach_route(State(app): State<App>, Extension(ctx): Ctx, headers: HeaderMap) -> Response {
+    let origin_header = HeaderName::from_static(BROWSER_SESSION_ORIGIN_HEADER);
+    let browser_origin = match single_header_str(&headers, &origin_header) {
+        Ok(val) => val.filter(|s| !s.is_empty()),
+        Err(err) => return err.into_response(),
+    };
+    blocking(app, move |app, now| attach(app, &ctx, now, browser_origin)).await
 }
 
 fn workspace_unavailable(message: impl Into<std::borrow::Cow<'static, str>>) -> ApiError {
@@ -568,7 +598,12 @@ fn ensure_assigned_slot(
 /// `POST /api/v1/sessions/attach`: authenticates an active member, ensures
 /// their workspace slot and `workspace/1` worker container are ready, and
 /// returns a single-use attach ticket.
-fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiError> {
+fn attach(
+    app: &App,
+    ctx: &RequestCtx,
+    now: UnixTime,
+    browser_origin: Option<String>,
+) -> Result<Response, ApiError> {
     let verified = ctx.authenticate(now)?;
     app.attach_replays
         .require_fresh(verified.event_id(), verified.created_at(), now)?;
@@ -631,6 +666,7 @@ fn attach(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Response, ApiErr
         cols,
         rows,
         expires_at,
+        browser_origin,
         serial: 0,
     };
     if !app.attach_tickets.insert(token.clone(), ticket, now) {
@@ -720,12 +756,53 @@ fn single_header_str(
         .transpose()
 }
 
-async fn stream_handshake(
+async fn authenticate_stream_ticket(
     app: &App,
     ctx: &RequestCtx,
-    request: &mut Request,
-) -> Result<Response, ApiError> {
-    let now = app.clock.now();
+    headers: &HeaderMap,
+    now: UnixTime,
+) -> Result<(DidNostr, AttachTicket, Option<&'static str>), ApiError> {
+    let origin_header = HeaderName::from_static(BROWSER_SESSION_ORIGIN_HEADER);
+    let browser_origin = single_header_str(headers, &origin_header)?.filter(|s| !s.is_empty());
+    if ctx.authorization.is_none() {
+        if let Some(origin) = browser_origin.as_deref() {
+            {
+                let core = app.core();
+                let canonical = core.runtime.running.config().canonical_origin();
+                let allowed = canonical == Some(origin)
+                    || core
+                        .runtime
+                        .session_browser_origins()
+                        .iter()
+                        .any(|listed| listed == origin);
+                if !allowed {
+                    return Err(ApiError::forbidden(
+                        "origin is not authorised for browser workspace sessions",
+                    ));
+                }
+            }
+            let ws_proto = single_header_str(headers, &header::SEC_WEBSOCKET_PROTOCOL)?
+                .ok_or_else(|| ApiError::unauthorized("attach ticket is required"))?;
+            let ticket_token = parse_browser_ws_ticket(&ws_proto).ok_or_else(|| {
+                ApiError::unauthorized("valid browser attach subprotocol is required")
+            })?;
+            let ticket = match app.attach_tickets.take_browser(ticket_token, origin, now) {
+                TakeTicket::Valid(ticket) => ticket,
+                TakeTicket::WrongOwner => {
+                    return Err(ApiError::forbidden(
+                        "attach ticket belongs to another origin or caller",
+                    ));
+                }
+                TakeTicket::MissingOrExpired => {
+                    return Err(ApiError::unauthorized(
+                        "attach ticket is missing, expired, or already used",
+                    ));
+                }
+            };
+            return Ok((ticket.owner, ticket, Some(ATTACH_WS_SUBPROTOCOL)));
+        }
+    }
+
     let verified = ctx.authenticate(now)?;
     app.attach_replays
         .require_fresh(verified.event_id(), verified.created_at(), now)?;
@@ -736,22 +813,10 @@ async fn stream_handshake(
         .map_err(|err| ApiError::internal(&err))??;
     let signer = verified.signer();
 
-    let upgrade = single_header_str(request.headers(), &header::UPGRADE)?.unwrap_or_default();
-    if !upgrade.trim().eq_ignore_ascii_case("websocket") {
-        return Err(ApiError::bad_request("Upgrade: websocket is required"));
-    }
-    let ws_key = single_header_str(request.headers(), &header::SEC_WEBSOCKET_KEY)?
-        .filter(|key| ws::is_valid_client_key(key))
-        .ok_or_else(|| ApiError::bad_request("valid Sec-WebSocket-Key is required"))?;
     let ticket_header = HeaderName::from_static(ATTACH_TICKET_HEADER);
-    let ticket_token = single_header_str(request.headers(), &ticket_header)?
+    let ticket_token = single_header_str(headers, &ticket_header)?
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::unauthorized("attach ticket is required"))?;
-
-    // Subscribe BEFORE validating/consuming the ticket so a concurrent
-    // suspension cannot slip between the state check and the bridge loop.
-    let revocations = app.session_revocations.subscribe();
-    let shutdown = app.shutdown.subscribe();
 
     let ticket = match app.attach_tickets.take(&ticket_token, signer, now) {
         TakeTicket::Valid(ticket) => ticket,
@@ -766,6 +831,31 @@ async fn stream_handshake(
             ));
         }
     };
+    Ok((signer, ticket, None))
+}
+
+async fn stream_handshake(
+    app: &App,
+    ctx: &RequestCtx,
+    request: &mut Request,
+) -> Result<Response, ApiError> {
+    let now = app.clock.now();
+
+    let upgrade = single_header_str(request.headers(), &header::UPGRADE)?.unwrap_or_default();
+    if !upgrade.trim().eq_ignore_ascii_case("websocket") {
+        return Err(ApiError::bad_request("Upgrade: websocket is required"));
+    }
+    let ws_key = single_header_str(request.headers(), &header::SEC_WEBSOCKET_KEY)?
+        .filter(|key| ws::is_valid_client_key(key))
+        .ok_or_else(|| ApiError::bad_request("valid Sec-WebSocket-Key is required"))?;
+
+    // Subscribe BEFORE validating/consuming the ticket so a concurrent
+    // suspension cannot slip between the state check and the bridge loop.
+    let revocations = app.session_revocations.subscribe();
+    let shutdown = app.shutdown.subscribe();
+
+    let (signer, ticket, negotiated_subprotocol) =
+        authenticate_stream_ticket(app, ctx, request.headers(), now).await?;
 
     // Re-check member and slot state after subscribing to revocations.
     {
@@ -816,11 +906,15 @@ async fn stream_handshake(
 
     let accept = ws::accept_key(&ws_key);
     let accept_value = HeaderValue::from_str(&accept).map_err(|e| ApiError::internal(&e))?;
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, "websocket")
-        .header(header::SEC_WEBSOCKET_ACCEPT, accept_value)
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept_value);
+    if let Some(proto) = negotiated_subprotocol {
+        builder = builder.header(header::SEC_WEBSOCKET_PROTOCOL, proto);
+    }
+    builder
         .body(Body::empty())
         .map_err(|e| ApiError::internal(&e))
 }
@@ -1415,8 +1509,46 @@ mod tests {
             cols: 80,
             rows: 24,
             expires_at: UnixTime::from_secs(expires_at),
+            browser_origin: None,
             serial: 0,
         }
+    }
+
+    #[test]
+    fn browser_ticket_binds_exact_origin_and_refuses_cli_tickets() {
+        let store = TicketStore::default();
+        let owner =
+            DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+                .expect("valid key");
+        let now = UnixTime::from_secs(1_800_000_000);
+
+        // CLI-minted ticket cannot be redeemed as a browser ticket.
+        assert!(store.insert(
+            "cli".to_owned(),
+            make_ticket(owner, now.as_secs() + 30),
+            now
+        ));
+        assert!(matches!(
+            store.take_browser("cli", "https://dreamlab-ai.com", now),
+            TakeTicket::WrongOwner
+        ));
+
+        // Browser-minted ticket binds to its exact origin and is single-use.
+        let mut bt = make_ticket(owner, now.as_secs() + 30);
+        bt.browser_origin = Some("https://dreamlab-ai.com".to_owned());
+        assert!(store.insert("browser".to_owned(), bt, now));
+        assert!(matches!(
+            store.take_browser("browser", "https://other.example", now),
+            TakeTicket::WrongOwner
+        ));
+        assert!(matches!(
+            store.take_browser("browser", "https://dreamlab-ai.com", now),
+            TakeTicket::Valid(_)
+        ));
+        assert!(matches!(
+            store.take_browser("browser", "https://dreamlab-ai.com", now),
+            TakeTicket::MissingOrExpired
+        ));
     }
 
     #[test]

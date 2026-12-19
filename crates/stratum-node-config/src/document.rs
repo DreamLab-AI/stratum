@@ -322,6 +322,18 @@ fn check_cross_field(values: &[Option<Value>], errors: &[ValidationError]) -> Ve
             ));
         }
     }
+    if let (Some(canonical), Some(origins)) = (
+        text("node.canonical_origin"),
+        clean("node.session_browser_origins").and_then(Value::as_string_list),
+    ) {
+        if let Err(msg) = rules::browser_origins_beside(canonical, origins) {
+            found.push(ValidationError::at(
+                ValidationErrorKind::Conflict,
+                "node.session_browser_origins",
+                msg,
+            ));
+        }
+    }
     found
 }
 

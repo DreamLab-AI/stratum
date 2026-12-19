@@ -29,7 +29,9 @@ use crate::stream_pump::{pump_session_stream, SESSION_STREAM_STALL};
 use crate::upstream::{exchange, read_limited, relay_with, Outgoing, Target, UpstreamError};
 use crate::web::{self, WebSurface, WebTarget};
 use crate::{len_u64, Shared, WEB_RESPONSE_DEADLINE};
-use stratum_node_core::{DirectoryMemberState, MemberState};
+use stratum_node_core::{
+    parse_browser_ws_ticket, DirectoryMemberState, MemberState, BROWSER_SESSION_ORIGIN_HEADER,
+};
 
 /// Largest request body on an admission route: 64 KiB.
 pub const MAX_ADMISSION_BODY_BYTES: u64 = 64 * 1024;
@@ -109,6 +111,9 @@ enum CorsRoute {
     Admission,
     /// The steward route.
     Steward,
+    /// Interactive session attach (`POST /api/v1/sessions/attach`), gated by
+    /// `node.session_browser_origins` rather than `node.browser_origins`.
+    SessionAttach,
 }
 
 impl CorsRoute {
@@ -118,7 +123,7 @@ impl CorsRoute {
         match self {
             Self::Pod => (&["GET", "HEAD", "PUT", "DELETE"], "GET, HEAD, PUT, DELETE"),
             Self::Admission => (&["GET", "HEAD", "POST"], "GET, HEAD, POST"),
-            Self::Steward => (&["POST"], "POST"),
+            Self::Steward | Self::SessionAttach => (&["POST"], "POST"),
         }
     }
 
@@ -127,7 +132,7 @@ impl CorsRoute {
     fn request_fields(self) -> (&'static [&'static str], &'static str) {
         match self {
             Self::Pod => (&POD_REQUEST_FIELDS, POD_ALLOWED_HEADERS),
-            Self::Admission | Self::Steward => {
+            Self::Admission | Self::Steward | Self::SessionAttach => {
                 (&CONTROLLER_REQUEST_FIELDS, CONTROLLER_ALLOWED_HEADERS)
             }
         }
@@ -155,18 +160,37 @@ impl Cors {
         listener: ListenerKind,
         route: Option<CorsRoute>,
     ) -> Self {
-        if listener != ListenerKind::Member
-            || route.is_none()
-            || directory.browser_origins.is_empty()
-        {
+        if listener != ListenerKind::Member {
             return Self::default();
         }
-        Self {
-            vary: true,
-            allowed: head
-                .get("origin")
-                .filter(|origin| directory.lists_browser_origin(origin))
-                .map(str::to_owned),
+        let Some(route) = route else {
+            return Self::default();
+        };
+        match route {
+            CorsRoute::SessionAttach => {
+                if directory.session_browser_origins.is_empty() {
+                    return Self::default();
+                }
+                Self {
+                    vary: true,
+                    allowed: head
+                        .get("origin")
+                        .filter(|origin| directory.lists_session_browser_origin(origin))
+                        .map(str::to_owned),
+                }
+            }
+            CorsRoute::Pod | CorsRoute::Admission | CorsRoute::Steward => {
+                if directory.browser_origins.is_empty() {
+                    return Self::default();
+                }
+                Self {
+                    vary: true,
+                    allowed: head
+                        .get("origin")
+                        .filter(|origin| directory.lists_browser_origin(origin))
+                        .map(str::to_owned),
+                }
+            }
         }
     }
 
@@ -811,22 +835,25 @@ fn classify(
 }
 
 /// The CORS route `route` is, if any.
-fn cors_route(route: &Route) -> Option<CorsRoute> {
+fn cors_route(route: &Route, target: &str) -> Option<CorsRoute> {
     match route {
         Route::Pod(_) => Some(CorsRoute::Pod),
         Route::Admission(_) => Some(CorsRoute::Admission),
         Route::Steward => Some(CorsRoute::Steward),
+        Route::Tenant if target == SESSION_ATTACH_TARGET => Some(CorsRoute::SessionAttach),
         Route::Tenant | Route::Web(_) => None,
     }
 }
 
 /// Decision 2: `Host` must name the canonical authority and `Origin`, when
 /// present, the canonical origin, or a listed browser origin where `cors`
-/// allows it (a CORS route on the member listener).
+/// allows it (a CORS route on the member listener), or a listed session
+/// browser origin on `/api/v1/sessions/stream`.
 fn check_host_origin(
     head: &RequestHead,
     directory: &Directory,
     cors: &Cors,
+    listener: ListenerKind,
 ) -> Result<(), Refusal> {
     let host_ok = head
         .get("host")
@@ -839,10 +866,16 @@ fn check_host_origin(
             "misdirected",
         ));
     }
-    if head
-        .get("origin")
-        .is_some_and(|o| o != directory.origin.origin && cors.allowed.as_deref() != Some(o))
-    {
+    let session_stream_origin_ok = |o: &str| {
+        listener == ListenerKind::Member
+            && head.target == SESSION_STREAM_TARGET
+            && directory.lists_session_browser_origin(o)
+    };
+    if head.get("origin").is_some_and(|o| {
+        o != directory.origin.origin
+            && cors.allowed.as_deref() != Some(o)
+            && !session_stream_origin_ok(o)
+    }) {
         return Err(Refusal::new(
             403,
             "forbidden",
@@ -864,7 +897,10 @@ async fn handle(
     if let Some(directory) = &current {
         entry.origin = head
             .get("origin")
-            .filter(|origin| directory.lists_browser_origin(origin))
+            .filter(|origin| {
+                directory.lists_browser_origin(origin)
+                    || directory.lists_session_browser_origin(origin)
+            })
             .map(str::to_owned);
     }
     let route = match classify(head.path(), &head.target, &shared.web, entry) {
@@ -883,9 +919,10 @@ async fn handle(
     // cannot be taken and the request is refused as decision 3 would.
     let directory =
         current.ok_or_else(|| Refusal::unavailable("no member directory", "no_directory"))?;
-    let cors_route = cors_route(&route);
+    let cors_route = cors_route(&route, &head.target);
     let cors = Cors::judge(head, &directory, listener, cors_route);
-    check_host_origin(head, &directory, &cors).map_err(|refusal| refusal.with_cors(&cors))?;
+    check_host_origin(head, &directory, &cors, listener)
+        .map_err(|refusal| refusal.with_cors(&cors))?;
     // 2a. A listed origin's preflight, answered here: before the lease,
     // the method and any membership decision, so it reveals nothing.
     if let (Some(route), true) = (cors_route, cors.allowed.is_some()) {
@@ -905,7 +942,7 @@ async fn handle(
             admission(shared, conn, head, entry, &directory, route, &cors).await
         }
         Route::Steward => steward(shared, conn, head, entry, &directory, listener, &cors).await,
-        Route::Tenant => tenant(shared, conn, head, entry, &directory, listener).await,
+        Route::Tenant => tenant(shared, conn, head, entry, &directory, listener, &cors).await,
         Route::Web(target) => {
             web_surface(shared, conn, head, entry, &directory, target, listener).await
         }
@@ -1122,6 +1159,7 @@ async fn tenant(
     entry: &mut Entry,
     directory: &Directory,
     listener: ListenerKind,
+    cors: &Cors,
 ) -> Result<ConnectionEnd, Stop> {
     if listener == ListenerKind::Proxy {
         return Err(Stop::Refuse(Refusal::app_forbidden(
@@ -1147,6 +1185,15 @@ async fn tenant(
     }
     if !shared.state.lease_current(&*shared.clock) {
         return Err(Stop::Refuse(Refusal::lease_expired()));
+    }
+    // Browser WebSocket upgrade on `/api/v1/sessions/stream` (D28): the browser
+    // `WebSocket` API cannot set `Authorization` or `X-Stratum-Attach-Ticket`,
+    // so when `Origin` is the canonical origin or listed in
+    // `node.session_browser_origins` and no `Authorization` header is present,
+    // allow the single-use ticket carried in `Sec-WebSocket-Protocol` under a
+    // gate-wide rate limit.
+    if let Some(origin) = browser_stream_origin(head, directory) {
+        return browser_session_stream(shared, conn, head, entry, directory, origin).await;
     }
     let (Some(unverified), Some(author)) = (unverified, author) else {
         return Err(Stop::Refuse(Refusal::not_member()));
@@ -1189,9 +1236,52 @@ async fn tenant(
         )));
     }
     if head.target == SESSION_STREAM_TARGET {
-        return relay_session_stream(shared, conn, head, entry, directory).await;
+        return relay_session_stream(shared, conn, head, entry, directory, None).await;
     }
-    send_to_controller(shared, conn, head, entry, directory, body, &Cors::default()).await
+    send_to_controller(shared, conn, head, entry, directory, body, cors).await
+}
+
+fn browser_stream_origin<'a>(head: &'a RequestHead, directory: &Directory) -> Option<&'a str> {
+    if head.target != SESSION_STREAM_TARGET || head.get("authorization").is_some() {
+        return None;
+    }
+    head.get("origin")
+        .filter(|o| *o == directory.origin.origin || directory.lists_session_browser_origin(o))
+}
+
+async fn browser_session_stream(
+    shared: &Arc<Shared>,
+    conn: &mut Conn<TcpStream>,
+    head: &RequestHead,
+    entry: &mut Entry,
+    directory: &Directory,
+    origin: &str,
+) -> Result<ConnectionEnd, Stop> {
+    let valid_proto = head
+        .get("sec-websocket-protocol")
+        .and_then(parse_browser_ws_ticket)
+        .is_some();
+    if !valid_proto {
+        return Err(Stop::Refuse(Refusal::unauthorized(
+            "valid browser attach subprotocol is required",
+            "missing_browser_ticket",
+        )));
+    }
+    if let Err(retry_after) = shared
+        .admission_limiter
+        .check_browser_session(shared.clock.now(), directory.admission_requests_per_minute)
+    {
+        return Err(Stop::Refuse(
+            Refusal::new(
+                429,
+                "rate_limited",
+                "too many browser session attempts",
+                "browser_session_rate_limited",
+            )
+            .with_header("Retry-After", retry_after.to_string()),
+        ));
+    }
+    relay_session_stream(shared, conn, head, entry, directory, Some(origin)).await
 }
 
 /// Forwards an authenticated WebSocket upgrade for `/api/v1/sessions/stream`
@@ -1203,6 +1293,7 @@ async fn relay_session_stream(
     head: &RequestHead,
     entry: &mut Entry,
     directory: &Directory,
+    browser_origin: Option<&str>,
 ) -> Result<ConnectionEnd, Stop> {
     let mut raw = format!(
         "GET {SESSION_STREAM_TARGET} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
@@ -1213,11 +1304,15 @@ async fn relay_session_stream(
         ("authorization", "Authorization"),
         ("sec-websocket-key", "Sec-WebSocket-Key"),
         ("sec-websocket-version", "Sec-WebSocket-Version"),
+        ("sec-websocket-protocol", "Sec-WebSocket-Protocol"),
         (ATTACH_TICKET_HEADER, "X-Stratum-Attach-Ticket"),
     ] {
         if let Some(value) = head.get(src) {
             raw.extend_from_slice(format!("{dst}: {value}\r\n").as_bytes());
         }
+    }
+    if let Some(origin) = browser_origin {
+        raw.extend_from_slice(format!("{BROWSER_SESSION_ORIGIN_HEADER}: {origin}\r\n").as_bytes());
     }
     raw.extend_from_slice(b"\r\n");
 
@@ -2010,6 +2105,11 @@ async fn send_to_controller(
     }
     if let Some(n) = head.content_length {
         headers.push(("Content-Length", n.to_string()));
+    }
+    if head.target == SESSION_ATTACH_TARGET {
+        if let Some(origin) = head.get("origin") {
+            headers.push((BROWSER_SESSION_ORIGIN_HEADER, origin.to_owned()));
+        }
     }
     let request = Outgoing {
         method: head.method.clone(),

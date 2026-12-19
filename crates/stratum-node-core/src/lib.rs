@@ -262,8 +262,10 @@ pub use schedule::{
 };
 pub use secret::{NostrSecretKey, ParseKeyError, SignError};
 pub use sessions::{
-    clamp_term_size, is_valid_session_name, ws, AttachControl, AttachRequest, AttachTicketResponse,
-    ATTACH_TICKET_HEADER, DEFAULT_SESSION_NAME, DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS,
+    clamp_term_size, format_browser_ws_protocols, is_valid_attach_ticket, is_valid_session_name,
+    parse_browser_ws_ticket, ws, AttachControl, AttachRequest, AttachTicketResponse,
+    ATTACH_TICKET_HEADER, ATTACH_WS_SUBPROTOCOL, ATTACH_WS_TICKET_PREFIX,
+    BROWSER_SESSION_ORIGIN_HEADER, DEFAULT_SESSION_NAME, DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS,
     MAX_SESSION_NAME_LEN, MAX_TERM_DIM, MAX_WS_PAYLOAD_BYTES,
 };
 pub use workspace::{

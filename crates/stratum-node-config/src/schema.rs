@@ -487,6 +487,19 @@ static FIELDS: &[FieldDescriptor] = &[
         rule: Some(rules::browser_origins),
     },
     FieldDescriptor {
+        path: "node.session_browser_origins",
+        value_type: ValueType::StringList,
+        default: StaticDefault::List(&[]),
+        description: "Browser origins, other than the node's own, whose pages may attach to \
+            interactive member workspace sessions (/api/v1/sessions/attach and \
+            /api/v1/sessions/stream via a single-use browser WebSocket ticket). Kept \
+            separate from node.browser_origins so pod access never implicitly grants shell \
+            access. Same validation rules as node.browser_origins; empty, the default, \
+            turns the feature off.",
+        apply_class: ApplyClass::Live,
+        rule: Some(rules::browser_origins),
+    },
+    FieldDescriptor {
         path: "listen.address",
         value_type: ValueType::String,
         default: StaticDefault::Str("127.0.0.1:7460"),

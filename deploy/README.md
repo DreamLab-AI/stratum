@@ -9,7 +9,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach the node's own listeners: the gate's member port and the administrative API are published on the host's loopback address, and each listener is bound on one network of its container, not on every network (the administrator listener on `node-edge`, so the pod server on `node-pod` cannot reach it). The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.29 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.30 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -323,6 +323,17 @@ docker inspect --format '{{json .Mounts}}' "$WORKER" |
 ```
 
 Any `true` here means that mount will change. After replacement, expect `false` for each configured directory. A missing directory means the worker has no such mount. Mount protection still permits connections, so remove obsolete routes separately. To test the Linux behaviour without touching workers, run `bash deploy/host/tests/workspace-socket-mounts.sh` on a Linux host with Python 3, util-linux and permission to create a private mount namespace. It uses disposable listeners and checks reconnection after each socket is replaced.
+
+## Upgrading from `0.1.0-alpha.29`
+
+`0.1.0-alpha.30` adds opt-in `node.session_browser_origins` and browser WebSocket attach tickets via `Sec-WebSocket-Protocol` (D28) without changing `DB_SCHEMA_VERSION` (stays at 11) and without altering `node.browser_origins` / FT78 when `node.session_browser_origins` is left empty. **Nothing new in alpha.30 has been run on a host yet.**
+
+**What you must do.**
+
+1. Take `stratum backup` first, as at every release.
+2. Rebuild the images at `0.1.0-alpha.30` and recreate the runner before the node project, then update the client with `cargo install stratum-node-cli --version 0.1.0-alpha.30 --locked`.
+3. Rebuild and reinstall host binaries checked against `deploy/host/RELEASE_VERSION` (such as `stratum-relay`).
+4. To enable a federated forum PWA origin (such as `https://dreamlab-ai.com`) to attach to interactive member sessions, apply `node.session_browser_origins = ["https://dreamlab-ai.com"]` via `stratum config apply` (apply class `Live`, no restart required).
 
 ## Upgrading from `0.1.0-alpha.28`
 

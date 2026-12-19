@@ -152,6 +152,10 @@ struct DirectoryResponse {
     /// empty when the feature is off; a gate that predates the field
     /// ignores it.
     browser_origins: Vec<String>,
+    /// `node.session_browser_origins` (D28): the browser origins whose pages
+    /// the gate lets attach to interactive workspace sessions. Kept separate
+    /// from `browser_origins` so pod access never implies shell access.
+    session_browser_origins: Vec<String>,
     /// `membership.stewards` in force (forum tier): the keys the gate lets
     /// spend the steward route's window once their signature verifies.
     /// Always sent, empty when no steward is listed. Like
@@ -207,6 +211,7 @@ fn answer(app: &App, epoch: &str, state: DirectoryState) -> Result<Response, Api
             lease_secs: DIRECTORY_LEASE_SECS,
             canonical_origin: config.canonical_origin().unwrap_or_default().to_owned(),
             browser_origins: core.runtime.browser_origins(),
+            session_browser_origins: core.runtime.session_browser_origins(),
             stewards: core.runtime.stewards(),
             pod_writes: state.pod_writes(),
             members,
