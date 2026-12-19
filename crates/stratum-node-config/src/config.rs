@@ -66,6 +66,7 @@ pub struct Config {
     node_name: String,
     canonical_origin: Option<String>,
     browser_origins: Vec<String>,
+    session_browser_origins: Vec<String>,
     listen_address: SocketAddr,
     state_dir: PathBuf,
     backup_dir: PathBuf,
@@ -117,6 +118,7 @@ impl Config {
             node_name: v.str("node.name")?.to_owned(),
             canonical_origin: non_empty(v.str("node.canonical_origin")?),
             browser_origins: v.list("node.browser_origins")?.to_vec(),
+            session_browser_origins: v.list("node.session_browser_origins")?.to_vec(),
             listen_address: rules::parse_loopback(listen).map_err(|msg| {
                 ValidationError::at(ValidationErrorKind::InvalidValue, "listen.address", msg)
             })?,
@@ -180,6 +182,13 @@ impl Config {
     /// routes. Empty when the feature is off.
     pub fn browser_origins(&self) -> &[String] {
         &self.browser_origins
+    }
+
+    /// Returns `node.session_browser_origins`: the browser origins, besides
+    /// the canonical one, whose pages may attach to interactive member
+    /// workspace sessions. Empty when the feature is off.
+    pub fn session_browser_origins(&self) -> &[String] {
+        &self.session_browser_origins
     }
 
     /// Returns `listen.address`, which is always a loopback address.

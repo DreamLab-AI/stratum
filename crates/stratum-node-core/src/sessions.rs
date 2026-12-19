@@ -23,6 +23,77 @@ use crate::UnixTime;
 /// `GET /api/v1/sessions/stream`.
 pub const ATTACH_TICKET_HEADER: &str = "x-stratum-attach-ticket";
 
+/// WebSocket subprotocol negotiated for browser-origin interactive workspace
+/// attaches (`Sec-WebSocket-Protocol`), paired with
+/// `stratum.ticket.<64 lower-case hex>`.
+pub const ATTACH_WS_SUBPROTOCOL: &str = "stratum.attach.v1";
+
+/// Prefix of the second `Sec-WebSocket-Protocol` token carrying the single-use
+/// attach ticket for browser WebSocket upgrades.
+pub const ATTACH_WS_TICKET_PREFIX: &str = "stratum.ticket.";
+
+/// Internal header written by `stratum-gate` on `tenant.sock` carrying the
+/// verified browser `Origin` of a session attach or browser WebSocket upgrade.
+/// Never accepted from an external caller; the gate builds upstream headers
+/// from an explicit allowlist.
+pub const BROWSER_SESSION_ORIGIN_HEADER: &str = "x-stratum-browser-session-origin";
+
+/// Returns `true` when `ticket` is exactly 64 lower-case hexadecimal digits.
+#[must_use]
+pub fn is_valid_attach_ticket(ticket: &str) -> bool {
+    ticket.len() == 64
+        && ticket
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Formats the `Sec-WebSocket-Protocol` protocol list for a browser attach
+/// upgrade, returning `None` if `ticket` is not 64 lower-case hex digits.
+#[must_use]
+pub fn format_browser_ws_protocols(ticket: &str) -> Option<[String; 2]> {
+    if !is_valid_attach_ticket(ticket) {
+        return None;
+    }
+    Some([
+        ATTACH_WS_SUBPROTOCOL.to_owned(),
+        format!("{ATTACH_WS_TICKET_PREFIX}{ticket}"),
+    ])
+}
+
+/// Parses a `Sec-WebSocket-Protocol` header from a browser attach upgrade and
+/// returns the 64-char lower-case hex attach ticket.
+///
+/// Requires [`ATTACH_WS_SUBPROTOCOL`] and one valid `stratum.ticket.<64-hex>`
+/// token in any order, with no duplicate or unexpected tokens.
+#[must_use]
+pub fn parse_browser_ws_ticket(header: &str) -> Option<&str> {
+    let mut saw_proto = false;
+    let mut ticket: Option<&str> = None;
+    for raw in header.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return None;
+        }
+        if token == ATTACH_WS_SUBPROTOCOL {
+            if saw_proto {
+                return None;
+            }
+            saw_proto = true;
+        } else {
+            let candidate = token.strip_prefix(ATTACH_WS_TICKET_PREFIX)?;
+            if ticket.is_some() || !is_valid_attach_ticket(candidate) {
+                return None;
+            }
+            ticket = Some(candidate);
+        }
+    }
+    if saw_proto {
+        ticket
+    } else {
+        None
+    }
+}
+
 /// Default interactive tmux session name when the caller omits `session`.
 pub const DEFAULT_SESSION_NAME: &str = "main";
 
@@ -406,7 +477,9 @@ mod tests {
         accept_key, decode_frame, encode_frame, is_valid_client_key, FrameError, Opcode, Role,
     };
     use super::{
-        clamp_term_size, is_valid_session_name, AttachControl, AttachRequest, AttachTicketResponse,
+        clamp_term_size, format_browser_ws_protocols, is_valid_session_name,
+        parse_browser_ws_ticket, AttachControl, AttachRequest, AttachTicketResponse,
+        ATTACH_WS_SUBPROTOCOL, ATTACH_WS_TICKET_PREFIX,
     };
 
     const TICKET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -507,5 +580,37 @@ mod tests {
         assert_eq!(clamp_term_size(5000, 99), (1000, 99), "oversize clamped");
         let req = AttachRequest::default();
         assert_eq!(req.session, "main", "default session name");
+    }
+
+    #[test]
+    fn browser_ws_ticket_roundtrip_and_refusals() {
+        let ticket = "0123456789abcdef".repeat(4);
+        let protocols = format_browser_ws_protocols(&ticket).expect("valid ticket");
+        assert_eq!(protocols[0], ATTACH_WS_SUBPROTOCOL);
+        assert_eq!(protocols[1], format!("{ATTACH_WS_TICKET_PREFIX}{ticket}"));
+        let header = protocols.join(", ");
+        assert_eq!(parse_browser_ws_ticket(&header), Some(ticket.as_str()));
+        let reversed = format!("{}, {}", protocols[1], protocols[0]);
+        assert_eq!(parse_browser_ws_ticket(&reversed), Some(ticket.as_str()));
+
+        // Refusals: missing protocol, wrong case, short ticket, duplicate, extra token, empty.
+        assert_eq!(parse_browser_ws_ticket(&protocols[1]), None);
+        assert_eq!(parse_browser_ws_ticket(ATTACH_WS_SUBPROTOCOL), None);
+        assert_eq!(
+            parse_browser_ws_ticket(&format!(
+                "{ATTACH_WS_SUBPROTOCOL}, {ATTACH_WS_TICKET_PREFIX}{}",
+                ticket.to_uppercase()
+            )),
+            None
+        );
+        assert_eq!(
+            parse_browser_ws_ticket(&format!("{header}, extra.proto")),
+            None
+        );
+        assert_eq!(
+            parse_browser_ws_ticket(&format!("{header}, {ATTACH_WS_SUBPROTOCOL}")),
+            None
+        );
+        assert_eq!(format_browser_ws_protocols("short"), None);
     }
 }

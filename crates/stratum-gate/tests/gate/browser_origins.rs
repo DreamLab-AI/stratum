@@ -1603,3 +1603,113 @@ async fn ft78_the_websocket_route_gets_no_cors_and_refuses_a_listed_origin() {
         "nothing reached the controller"
     );
 }
+
+/// D28: `node.session_browser_origins` is opt-in and separate from
+/// `node.browser_origins`. When listed, `POST /api/v1/sessions/attach` gets
+/// preflight + CORS and forwards `x-stratum-browser-session-origin`, while
+/// `GET /api/v1/sessions/stream` accepts a browser WebSocket ticket carried in
+/// `Sec-WebSocket-Protocol` without an `Authorization` header. An origin in
+/// `browser_origins` alone still cannot attach or stream.
+#[tokio::test]
+async fn d28_session_browser_origins_allows_attach_cors_and_browser_ws_ticket() {
+    let h = Harness::start_with(
+        |o| o,
+        |d| {
+            d.browser_origins = Some(vec![OTHER.to_owned()]);
+            d.session_browser_origins = Some(vec![FORUM.to_owned()]);
+        },
+    )
+    .await;
+
+    // 1. Preflight on /api/v1/sessions/attach succeeds for session_browser_origins.
+    let pre = format!(
+        "OPTIONS /api/v1/sessions/attach HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nOrigin: {FORUM}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\n\r\n"
+    );
+    let r = send(h.addr, pre.as_bytes()).await;
+    assert_eq!(r.status, 204, "preflight accepted for session origin");
+    assert_eq!(r.header("access-control-allow-origin"), Some(FORUM));
+    assert_eq!(r.header("access-control-allow-methods"), Some("POST"));
+
+    // 2. Pod-only origin (OTHER) is still refused on /api/v1/sessions/attach.
+    let body = br#"{"cols":80,"rows":24,"session":"main"}"#;
+    let auth_pod_only = sign(&h.a, "POST", "/api/v1/sessions/attach", Some(body), h.now());
+    let req_pod_only = format!(
+        "POST /api/v1/sessions/attach HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nOrigin: {OTHER}\r\nAuthorization: {auth_pod_only}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    );
+    let r = send(h.addr, req_pod_only.as_bytes()).await;
+    assert_eq!(r.status, 403, "pod-only origin refused on session attach");
+    assert_eq!(r.header("access-control-allow-origin"), None);
+
+    // 3. Session origin POST /api/v1/sessions/attach succeeds with CORS and forwards origin header.
+    let auth_ok = sign(&h.a, "POST", "/api/v1/sessions/attach", Some(body), h.now());
+    let req_ok = format!(
+        "POST /api/v1/sessions/attach HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nOrigin: {FORUM}\r\nAuthorization: {auth_ok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    );
+    let r = send(h.addr, req_ok.as_bytes()).await;
+    assert_eq!(r.status, 200, "session origin attach forwarded");
+    assert_eq!(r.header("access-control-allow-origin"), Some(FORUM));
+    let forwarded = h.controller.tenant_requests();
+    assert_eq!(forwarded.len(), 1);
+    assert!(
+        forwarded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-stratum-browser-session-origin") && v == FORUM),
+        "gate attested browser origin on attach: {:?}",
+        forwarded[0].headers
+    );
+
+    // 4. Browser WS stream with malformed Sec-WebSocket-Protocol is 401 before controller.
+    let bad_ws = format!(
+        "GET /api/v1/sessions/stream HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {FORUM}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: stratum.attach.v1\r\n\r\n"
+    );
+    let r = send(h.addr, bad_ws.as_bytes()).await;
+    assert_eq!(r.status, 401, "missing ticket token refused at gate");
+    assert_eq!(
+        h.controller.tenant_requests().len(),
+        1,
+        "malformed browser WS did not reach controller"
+    );
+
+    // 5. Browser WS stream with valid Sec-WebSocket-Protocol reaches controller with attested origin.
+    let ticket = "0123456789abcdef".repeat(4);
+    let good_ws = format!(
+        "GET /api/v1/sessions/stream HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {FORUM}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: stratum.attach.v1, stratum.ticket.{ticket}\r\n\r\n"
+    );
+    {
+        let mut s = TcpStream::connect(h.addr).await.expect("connect gate");
+        s.write_all(good_ws.as_bytes()).await.expect("write ws");
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+            .await
+            .expect("response arrives promptly")
+            .expect("read");
+        assert!(n > 0, "controller answer relayed");
+    }
+    let forwarded = h.controller.tenant_requests();
+    assert_eq!(
+        forwarded.len(),
+        2,
+        "valid browser WS forwarded to controller"
+    );
+    assert!(
+        forwarded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("sec-websocket-protocol") && v.contains(&ticket)),
+        "Sec-WebSocket-Protocol forwarded: {:?}",
+        forwarded[1].headers
+    );
+    assert!(
+        forwarded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-stratum-browser-session-origin") && v == FORUM),
+        "gate attested browser origin on stream: {:?}",
+        forwarded[1].headers
+    );
+}

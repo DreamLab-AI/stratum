@@ -58,6 +58,9 @@ struct Answer {
     /// `node.browser_origins`; absent (an alpha.13 controller) means none.
     #[serde(default)]
     browser_origins: Vec<String>,
+    /// `node.session_browser_origins` (D28); absent means none.
+    #[serde(default)]
+    session_browser_origins: Vec<String>,
     /// `membership.stewards` in force; absent (an alpha.13 controller)
     /// means none.
     #[serde(default)]
@@ -214,6 +217,10 @@ pub(crate) struct Directory {
     /// The listed browser origins (forum tier); empty when the feature is
     /// off, and then the gate answers as alpha.13.
     pub(crate) browser_origins: Vec<String>,
+    /// The listed browser origins authorised to attach to interactive
+    /// workspace sessions (D28); kept separate from `browser_origins` so
+    /// pod access never implicitly grants shell access.
+    pub(crate) session_browser_origins: Vec<String>,
     /// The stewards in force (forum tier): the only keys whose verified
     /// requests the steward route forwards and counts. Empty while none
     /// is listed.
@@ -239,6 +246,11 @@ impl Directory {
         // entry the controller would refuse refuses the answer whole.
         check_browser_origins(Some(&answer.canonical_origin), &answer.browser_origins)
             .map_err(|_| AnswerError::BrowserOrigin)?;
+        check_browser_origins(
+            Some(&answer.canonical_origin),
+            &answer.session_browser_origins,
+        )
+        .map_err(|_| AnswerError::BrowserOrigin)?;
         if answer.stewards.len() > MAX_STEWARDS {
             return Err(AnswerError::Steward);
         }
@@ -309,6 +321,7 @@ impl Directory {
             max_pod_body_bytes: answer.limits.max_pod_body_bytes,
             admission_requests_per_minute: answer.limits.admission_requests_per_minute,
             browser_origins: answer.browser_origins,
+            session_browser_origins: answer.session_browser_origins,
             stewards,
             lease_secs: answer.lease_secs.min(MAX_LEASE_SECS),
         })
@@ -347,6 +360,12 @@ impl Directory {
     /// origins. Never true while none is listed.
     pub(crate) fn lists_browser_origin(&self, origin: &str) -> bool {
         self.browser_origins.iter().any(|o| o == origin)
+    }
+
+    /// Whether `origin` is, byte for byte, one of the listed browser session
+    /// origins. Never true while none is listed.
+    pub(crate) fn lists_session_browser_origin(&self, origin: &str) -> bool {
+        self.session_browser_origins.iter().any(|o| o == origin)
     }
 
     /// Whether `pk` is a steward in force.
