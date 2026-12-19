@@ -58,9 +58,14 @@ struct Cli {
 
 #[derive(Debug, clap::Args)]
 struct BuildArgs {
-    /// Directory holding one subdirectory per skill.
-    #[arg(long)]
-    source: PathBuf,
+    /// Directory holding one subdirectory per skill. Needed with
+    /// `--catalogue`; a store made only from modules has neither.
+    #[arg(long, required_unless_present = "module", requires = "catalogue")]
+    source: Option<PathBuf>,
+    /// A skill module to add: a directory with its own catalogue.toml and
+    /// one complete directory per skill. Repeat it for several modules.
+    #[arg(long, value_name = "DIR")]
+    module: Vec<PathBuf>,
     /// Reviewed replacements with their own catalogue.toml and complete skill directories.
     #[arg(long)]
     overlay: Option<PathBuf>,
@@ -70,9 +75,9 @@ struct BuildArgs {
     /// Existing profile to combine with the bound applications in OUT/profile.toml.
     #[arg(long, requires = "bindings")]
     base_profile: Option<PathBuf>,
-    /// The reviewed catalogue (TOML).
-    #[arg(long)]
-    catalogue: PathBuf,
+    /// The reviewed catalogue (TOML). Needed with `--source`.
+    #[arg(long, required_unless_present = "module", requires = "source")]
+    catalogue: Option<PathBuf>,
     /// The store directory to write (created if absent).
     #[arg(long)]
     out: PathBuf,
@@ -534,17 +539,21 @@ fn run_closure(roots: &[PathBuf], view: ClosureView) -> Result<()> {
 /// each one is named on standard error and counted in the summary line.
 /// `--strict` turns the first of them into a failure.
 fn run_build(args: &BuildArgs) -> Result<()> {
-    let source = &args.source;
+    // With modules alone there is no base catalogue, so nothing is read
+    // from the source directory and its path is never used.
+    let source = args.source.as_deref().unwrap_or_else(|| Path::new(""));
     let overlay = args.overlay.as_deref();
     let bound = args.bindings.as_deref().zip(args.base_profile.as_deref());
-    let catalogue = &args.catalogue;
     let out = &args.out;
     let broken = if args.strict {
         build::Broken::Stop
     } else {
         build::Broken::Skip
     };
-    let entries = catalogue::load(catalogue)?;
+    let entries = match &args.catalogue {
+        Some(catalogue) => catalogue::load(catalogue)?,
+        None => Vec::new(),
+    };
     let bindings = bound
         .map(|(dir, base)| bindings::Bindings::load(dir, base, &entries))
         .transpose()?;
@@ -552,7 +561,11 @@ fn run_build(args: &BuildArgs) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(out)?;
     }
-    let report = build::build(source, &entries, out, broken, overlay, bindings.as_ref())?;
+    let layers = build::Layers {
+        overlay,
+        modules: &args.module,
+    };
+    let report = build::build_layers(source, &entries, out, broken, layers, bindings.as_ref())?;
     if let Some(b) = bindings {
         fs::write(out.join("profile.toml"), b.profile)?;
     }

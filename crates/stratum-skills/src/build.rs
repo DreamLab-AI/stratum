@@ -105,13 +105,23 @@ impl Staged {
     }
 }
 
-/// Builds the store at `out` from `source` and `entries`.
+/// What a build adds to the base catalogue and its source.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Layers<'a> {
+    /// A project's reviewed replacements (`--overlay`).
+    pub(crate) overlay: Option<&'a Path>,
+    /// Skill modules (`--module`), each a directory with its own
+    /// catalogue.toml and one complete directory per skill.
+    pub(crate) modules: &'a [PathBuf],
+}
+
+/// Builds the store at `out` from `source` and `entries`, with an optional
+/// project overlay and no modules.
 ///
 /// # Errors
 ///
-/// When the store cannot be written; and, under [`Broken::Stop`], when a
-/// carried skill is missing from `source` or cannot be read. Under
-/// [`Broken::Skip`] such a skill is listed in [`Report::failed`] instead.
+/// As [`build_layers`].
+#[cfg(test)]
 pub(crate) fn build(
     source: &Path,
     entries: &[Entry],
@@ -120,31 +130,121 @@ pub(crate) fn build(
     overlay: Option<&Path>,
     bindings: Option<&crate::bindings::Bindings>,
 ) -> Result<Report> {
-    let mut replacements = BTreeMap::new();
-    if let Some(dir) = overlay {
+    let layers = Layers {
+        overlay,
+        modules: &[],
+    };
+    build_layers(source, entries, out, broken, layers, bindings)
+}
+
+/// A skill a module or the overlay supplies: the directory it is read
+/// from, and its entry.
+type Supplied<'a> = BTreeMap<String, (&'a Path, Entry)>;
+
+/// Reads the modules and the overlay in `layers` against the base
+/// catalogue: the skills they supply, and an `overlay` slot for each name
+/// only a module has.
+fn resolve_layers<'a>(
+    entries: &[Entry],
+    layers: Layers<'a>,
+    bindings: Option<&crate::bindings::Bindings>,
+) -> Result<(Supplied<'a>, Vec<Entry>)> {
+    let reuses_binding = |e: &Entry| {
+        bindings.is_some_and(|b| {
+            b.entries
+                .iter()
+                .any(|app| e.mcp.iter().any(|server| app.mcp.contains(server)))
+        })
+    };
+    let mut replacements: Supplied<'a> = BTreeMap::new();
+    // Names only a module supplies: slots the base catalogue does not have.
+    let mut slots: Vec<Entry> = Vec::new();
+    for dir in layers.modules {
+        for e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
+            if e.action != Action::Keep {
+                bail!(
+                    "{}: a module entry must use action = \"keep\" ({})",
+                    e.name,
+                    dir.display()
+                );
+            }
+            match entries.iter().find(|base| base.name == e.name) {
+                None => slots.push(Entry {
+                    action: Action::Overlay,
+                    ..e.clone()
+                }),
+                Some(base) if base.action.carried() || base.action == Action::Overlay => {}
+                Some(_) => bail!(
+                    "{}: module {} offers a skill the catalogue merges or drops",
+                    e.name,
+                    dir.display()
+                ),
+            }
+            if reuses_binding(&e) {
+                bail!("{}: module skill reuses a bound installation", e.name);
+            }
+            if let Some((other, _)) = replacements.get(&e.name) {
+                bail!(
+                    "{}: offered by two modules, {} and {}",
+                    e.name,
+                    other.display(),
+                    dir.display()
+                );
+            }
+            replacements.insert(e.name.clone(), (dir.as_path(), e));
+        }
+    }
+    if let Some(dir) = layers.overlay {
         for e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
             if e.action != Action::Keep
-                || !entries.iter().any(|base| {
-                    base.name == e.name && (base.action.carried() || base.action == Action::Overlay)
-                })
+                || !(replacements.contains_key(&e.name)
+                    || entries.iter().any(|base| {
+                        base.name == e.name
+                            && (base.action.carried() || base.action == Action::Overlay)
+                    }))
             {
                 bail!(
                     "{}: replacements must keep an existing carried skill or declared overlay slot",
                     e.name
                 );
             }
-            if bindings.is_some_and(|b| {
-                b.entries
-                    .iter()
-                    .any(|app| e.mcp.iter().any(|server| app.mcp.contains(server)))
-            }) {
+            if reuses_binding(&e) {
                 bail!("{}: replacement reuses a bound installation", e.name);
             }
             replacements.insert(e.name.clone(), (dir, e));
         }
     }
+    Ok((replacements, slots))
+}
+
+/// Builds the store at `out` from `source` and `entries`, then the modules
+/// and the overlay in `layers`.
+///
+/// A module supplies whole skills: a name the base catalogue does not
+/// mention, one it marks `overlay`, or one it carries, which the module
+/// then replaces as an overlay would. It may not offer a name the base
+/// catalogue merges or drops, nor one another module offers. The overlay
+/// may replace a carried skill, fill an `overlay` slot or replace a
+/// module's skill, and wins over the module.
+///
+/// # Errors
+///
+/// When the store cannot be written, when a module or the overlay breaks
+/// one of the rules above or holds a skill that cannot be read; and, under
+/// [`Broken::Stop`], when a carried skill is missing from `source` or
+/// cannot be read. Under [`Broken::Skip`] such a base skill is listed in
+/// [`Report::failed`] instead.
+pub(crate) fn build_layers(
+    source: &Path,
+    entries: &[Entry],
+    out: &Path,
+    broken: Broken,
+    layers: Layers<'_>,
+    bindings: Option<&crate::bindings::Bindings>,
+) -> Result<Report> {
+    let (replacements, slots) = resolve_layers(entries, layers, bindings)?;
     let bound = bindings.map_or(&[][..], |b| b.entries.as_slice());
-    let all = entries.iter().chain(bound);
+    let all = entries.iter().chain(&slots).chain(bound);
     fs::create_dir_all(out.join("sha256")).with_context(|| format!("create {}", out.display()))?;
     let carried_names: Vec<&str> = all
         .clone()

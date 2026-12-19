@@ -9,12 +9,14 @@ Stratum is a general node for member-owned pods and independently installed appl
 | Question | Decisions |
 |---|---|
 | What must every node enforce? | D01–D04 deployment and authority, D06–D08 recovery and federation ([D25 host services for a member](host-reconciler.md) and [D26 their retirement](member-retirement.md), both drafts), D10–D12 identity and trust, D14 cryptography, [D27 the gateway's tool routes](gateway-tools.md) (agreed, built, not run on a host) |
-| How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D28 the browser client and voice](browser-client.md) (draft), [D20 extension boundaries and D21 builds](extensions.md) |
+| How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D28 the browser client and voice](browser-client.md) (draft), [D20 extension boundaries and D21 builds](extensions.md), [D29 published skill modules](skill-modules.md) (built, unreleased) |
 | How does the existing estate move? | D13 capability choices, [D22 transfer and D23 fleet retirement](agentbox-retirement.md) |
 
 **Amendment of 16 December 2026.** D20 and D21 apply to general Stratum. D22 and D23 apply only to the Agentbox deployment. D07 now uses two Stratum nodes for acceptance. Earlier inventories, host reports and handoffs describe their recorded revisions.
 
 **Amendment of 19 December 2026 (D09, workspace egress).** The host allowlist stays the default for every deployment. A single-operator node whose own workspaces need unhindered web access may run `stratum-egress-proxy --allow-any-public-host`: any host name passes the name check, while IP literals stay refused, the port list still applies and only public addresses are dialled after resolution, so the LAN, loopback and metadata addresses stay out of reach. On such a node the direct subscription routes are no longer confined to their vendors' hosts. They remain unmetered and are still refused by a local-only profile. The choice belongs to the node operator, in the proxy unit, and is wrong for a node that hosts other members, because it opens every member's workspace. See [the crate page](../crates/stratum-egress.md) and [workspace defaults](../guides/workspace-defaults.md#4-allowlist-egress-proxy-over-unix-socket-stratum-egress-proxy).
+
+**Amendment of 19 December 2026 (D29, skill modules).** This repository now publishes skills, in optional [modules](skill-modules.md) that a node administrator selects when building a store. A skill is published only when it is standalone, of recorded provenance, clean, general and whole; the register on that page gives every considered skill a disposition. No module is installed by default and the workhorse store is unchanged.
 
 ## Node decisions
 

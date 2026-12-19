@@ -1,0 +1,29 @@
+# Skill modules
+
+Optional skills for a Stratum workspace, grouped into modules. Nothing here is installed by default. A node administrator chooses modules when building the skill store, and members then find the skills through `skills_search` or, for a pinned skill, in their coding assistant directly.
+
+| Module | Skills | Needs |
+|---|---|---|
+| [github](github/README.md) | Pull request review, several repositories, projects, releases, Actions | `gh`, `git`, the member's `GH_TOKEN`, `api.github.com` |
+| [engineering](engineering/README.md) | Documentation checks, skill authoring, structural code search, planning from requirements, Jujutsu | `git`; per skill: `jj`, `stratum-skills`, the codebase-memory MCP server |
+| [evidence](evidence/README.md) | Citation audit, PDF signing | Node, `pandoc`, Poppler; Python with pyHanko |
+
+## Build a store with modules
+
+```sh
+stratum-skills build --strict \
+  --module skills/github --module skills/engineering \
+  --out "$NEW_STORE"
+```
+
+Use a new output directory outside the checkout. Add `--source` and `--catalogue` to combine modules with a catalogue of your own, and `--overlay` for a project's replacements, which win over a module's skill of the same name. The [builder page](../docs/crates/stratum-skills.md#skill-modules) has the rules.
+
+Read `egress-allowlist.txt` in the new store before mounting it: it lists the public hosts the chosen skills need. Then mount the store read-only in a test workspace and run `stratum-skills check` there. A skill in the store is not a tool on the `PATH`: the report says which commands, servers and credentials are missing. A skill teaches a procedure and grants nothing.
+
+## What is published, and what is not
+
+[The decision](../docs/design/skill-modules.md) has the five tests a skill passes before it is published here and the register of every skill that was considered. The checks that run on these directories are cases SM9 to SM12 of [the contract](../docs/expectations/skill-modules.md).
+
+## Licence
+
+Skill text written for Stratum is published under the repository's licence, `AGPL-3.0-only`. A skill that adapts other work keeps that work's licence in its own directory; each module's README names them.
