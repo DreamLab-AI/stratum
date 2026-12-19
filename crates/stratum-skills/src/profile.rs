@@ -50,6 +50,12 @@ pub(crate) const SCHEMA: &str = "stratum-profile/1";
 /// The name of the implicit feature the MCP registry is projected as.
 pub(crate) const REGISTRY_FEATURE: &str = "registry";
 
+/// The name of the projector's own instruction block, which tells agents
+/// what is missing in this workspace (an essential feature left out, a tool
+/// named in the member's instructions that no server provides). Reserved:
+/// no profile feature may take it.
+pub(crate) const NOTICES_FEATURE: &str = "projector-notices";
+
 /// Claude Code hook events a profile may name. A closed list on purpose: a
 /// misspelt event never fires, which for a security hook is silent failure.
 /// Names seen in a working Claude Code settings file; not checked against
@@ -471,6 +477,10 @@ pub(crate) struct Feature {
     pub(crate) hooks: Vec<Hook>,
     /// Harness settings.
     pub(crate) settings: Vec<Setting>,
+    /// Whether leaving the feature out is a warning, not only a note: the
+    /// report lists it under `warnings`, and the projector tells agents in
+    /// the workspace that it is missing instead of letting them assume it.
+    pub(crate) essential: bool,
 }
 
 impl Feature {
@@ -620,6 +630,8 @@ struct RawSkills {
 #[serde(deny_unknown_fields)]
 struct RawFeature {
     name: String,
+    #[serde(default)]
+    essential: bool,
     #[serde(default)]
     requires: Vec<String>,
     #[serde(default)]
@@ -1038,17 +1050,27 @@ impl Setting {
     }
 }
 
+/// Refuses a feature name that is malformed or reserved.
+fn check_feature_name(name: &str) -> Result<()> {
+    ensure!(
+        valid_feature_name(name),
+        "feature name `{name}` is not [a-z0-9][a-z0-9-]{{0,62}}"
+    );
+    ensure!(
+        name != REGISTRY_FEATURE,
+        "feature name `{REGISTRY_FEATURE}` is reserved for the MCP registry"
+    );
+    ensure!(
+        name != NOTICES_FEATURE,
+        "feature name `{NOTICES_FEATURE}` is reserved for the projector's notices"
+    );
+    Ok(())
+}
+
 impl Feature {
     fn from_raw(raw: RawFeature) -> Result<Self> {
         let name = raw.name;
-        ensure!(
-            valid_feature_name(&name),
-            "feature name `{name}` is not [a-z0-9][a-z0-9-]{{0,62}}"
-        );
-        ensure!(
-            name != REGISTRY_FEATURE,
-            "feature name `{REGISTRY_FEATURE}` is reserved for the MCP registry"
-        );
+        check_feature_name(&name)?;
         let ctx = |what: &str| format!("feature `{name}`: {what}");
         let mut requires = raw
             .requires
@@ -1138,6 +1160,7 @@ impl Feature {
             instructions,
             hooks,
             settings,
+            essential: raw.essential,
         })
     }
 }

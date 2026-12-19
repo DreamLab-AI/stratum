@@ -82,7 +82,8 @@ use crate::ledger::{Entries, Ledger, Target};
 use crate::lock::FileLock;
 use crate::member;
 use crate::profile::{
-    Clash, Harness, MemberSkills, Profile, Requirement, Slot, Verdict, REGISTRY_FEATURE,
+    Clash, Harness, MemberSkills, Profile, Requirement, Slot, Verdict, NOTICES_FEATURE,
+    REGISTRY_FEATURE,
 };
 
 /// Schema string of the report file.
@@ -174,6 +175,25 @@ pub(crate) struct Report {
     /// store ([`member::present`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) member_skills: Option<MemberSkillsReport>,
+    /// Essential features left out, each with why. Agents in the workspace
+    /// are told too, in the notices block.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) warnings: Vec<String>,
+    /// MCP tools named in the member's own instruction files whose server
+    /// nothing on this node provides.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) stale_tools: Vec<StaleTools>,
+}
+
+/// Tools of one absent MCP server, named in one instruction file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct StaleTools {
+    /// The file, relative to the harness home.
+    pub(crate) file: String,
+    /// The server name as written (`claude-flow` in `mcp__claude-flow__x`).
+    pub(crate) server: String,
+    /// The tool names written after it, sorted, without duplicates.
+    pub(crate) tools: Vec<String>,
 }
 
 /// The member store's skills in one run. Every name here is a skill made on
@@ -207,7 +227,20 @@ impl Outcome {
     /// One line per thing an operator should see: omitted features, unset
     /// environment names, refusals and notes.
     pub(crate) fn advisories(&self) -> Vec<String> {
-        let mut lines = Vec::new();
+        let mut lines: Vec<String> = self
+            .report
+            .warnings
+            .iter()
+            .map(|w| format!("warning: {w}"))
+            .collect();
+        for t in &self.report.stale_tools {
+            lines.push(format!(
+                "warning: {} names tools of MCP server `{}`, which nothing on this node provides: {}",
+                t.file,
+                t.server,
+                t.tools.join(", ")
+            ));
+        }
         for f in &self.report.features {
             if f.status == Status::Omitted {
                 lines.push(format!(
@@ -238,6 +271,8 @@ impl Outcome {
 /// What the plan wants everywhere, before any file is touched.
 struct Plan {
     report: Report,
+    /// Essential features left out, with why, for the notices block.
+    missing: Vec<(String, String)>,
     servers: BTreeSet<String>,
     desired: BTreeMap<Target, Desired>,
 }
@@ -265,6 +300,7 @@ fn judge_features(
     profile: Option<&Profile>,
     reach: Reach<'_>,
     out: &mut Vec<FeatureReport>,
+    missing: &mut Vec<(String, String)>,
 ) -> BTreeSet<String> {
     let mut applied = BTreeSet::from([REGISTRY_FEATURE.to_owned()]);
     for f in profile.map(|p| p.features.as_slice()).unwrap_or_default() {
@@ -283,6 +319,9 @@ fn judge_features(
             applied.insert(f.name.clone());
             Status::Applied
         } else {
+            if f.essential {
+                missing.push((f.name.clone(), reasons.join("; ")));
+            }
             Status::Omitted
         };
         out.push(FeatureReport {
@@ -366,8 +405,15 @@ fn plan(
         refused: Vec::new(),
         notes: Vec::new(),
         member_skills: None,
+        warnings: Vec::new(),
+        stale_tools: Vec::new(),
     };
-    let applied = judge_features(profile, reach, &mut report.features);
+    let mut missing = Vec::new();
+    let applied = judge_features(profile, reach, &mut report.features, &mut missing);
+    report.warnings = missing
+        .iter()
+        .map(|(name, why)| format!("essential feature `{name}` omitted: {why}"))
+        .collect();
     let registry_names: BTreeSet<String> = registry.keys().cloned().collect();
     let analysis = profile.map(|p| p.analyse(&registry_names));
     let contested = analysis
@@ -436,11 +482,12 @@ fn plan(
             }
         }
     }
-    finish_plan(report, &servers, desired)
+    finish_plan(report, missing, &servers, desired)
 }
 
 fn finish_plan(
     report: Report,
+    missing: Vec<(String, String)>,
     servers: &BTreeMap<String, (String, Server)>,
     mut desired: BTreeMap<Target, Desired>,
 ) -> Plan {
@@ -451,6 +498,7 @@ fn finish_plan(
     }
     Plan {
         report,
+        missing,
         servers: servers.keys().cloned().collect(),
         desired,
     }
@@ -530,6 +578,18 @@ pub(crate) fn project(inputs: &Inputs<'_>) -> Result<Outcome> {
         )?);
     }
 
+    // The harness configs now hold this run's servers and the owner's, so a
+    // tool named in an instruction file can be checked against both.
+    let known = known_servers(inputs.paths.home, &plan.servers);
+    out.report.stale_tools = stale_tools(inputs.paths.home, &known);
+    if let Some(block) = notices_block(&plan.missing, &out.report.stale_tools) {
+        for target in [Target::ClaudeMd, Target::CodexMd] {
+            if let Some(d) = plan.desired.get_mut(&target) {
+                d.blocks.insert(NOTICES_FEATURE.to_owned(), block.clone());
+            }
+        }
+    }
+
     link_skills(inputs, &layered, mode, &plan, &mut out)?;
     out.report.notes.extend(
         layered
@@ -603,6 +663,180 @@ fn skills_block(layered: &Layered, out: &Outcome) -> String {
     }
     let _ = writeln!(block, "{SKILLS_END}");
     block
+}
+
+/// The instruction files a member may write that agents read, relative to
+/// the harness home.
+const INSTRUCTION_FILES: [&str; 3] = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"];
+
+/// Server names a harness provides itself, never from a config file:
+/// Claude Code's IDE bridge.
+const HARNESS_SERVERS: [&str; 1] = ["ide"];
+
+/// Prefixes of server names a harness provides itself: claude.ai
+/// connectors and plugin servers.
+const HARNESS_SERVER_PREFIXES: [&str; 2] = ["claude_ai_", "plugin_"];
+
+/// A server name as Claude Code writes it in a tool name, for comparison:
+/// lower case, with `-` and `_` the same.
+fn server_key(name: &str) -> String {
+    name.to_ascii_lowercase().replace('-', "_")
+}
+
+/// Every MCP server some harness here can reach: this run's, and any the
+/// owner configured in a harness's own file.
+fn known_servers(home: &Path, projected: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut known: BTreeSet<String> = projected.iter().map(|n| server_key(n)).collect();
+    let json_tables = [
+        (".claude.json", "mcpServers"),
+        (".mcp.json", "mcpServers"),
+        (".gemini/config/mcp_config.json", "mcpServers"),
+        (".gemini/settings.json", "mcpServers"),
+        (".config/opencode/opencode.json", "mcp"),
+    ];
+    for (rel, table) in json_tables {
+        if let Some(Value::Object(map)) = fs::read_to_string(home.join(rel))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.get(table).cloned())
+        {
+            known.extend(map.keys().map(|n| server_key(n)));
+        }
+    }
+    if let Some(toml::Value::Table(map)) = fs::read_to_string(home.join(".codex/config.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .and_then(|t| t.get("mcp_servers").cloned())
+    {
+        known.extend(map.keys().map(|n| server_key(n)));
+    }
+    known
+}
+
+/// The text of an instruction file with every block the projector manages
+/// taken out, so its own notices are never read back as the owner's text.
+fn without_managed_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!-- stratum:") {
+        let Some(begin_end) = rest[start..].find("-->").map(|i| start + i + 3) else {
+            break;
+        };
+        let marker = &rest[start..begin_end];
+        out.push_str(&rest[..start]);
+        if let Some(name) = marker
+            .strip_suffix(":begin -->")
+            .and_then(|m| m.strip_prefix("<!-- "))
+        {
+            let end_marker = format!("<!-- {name}:end -->");
+            // An unclosed begin marker is no block (blocks::find does not
+            // match it either): only the marker is dropped, so the owner's
+            // text after it is still checked.
+            rest = match rest[begin_end..].find(&end_marker) {
+                Some(i) => &rest[begin_end + i + end_marker.len()..],
+                None => &rest[begin_end..],
+            };
+        } else {
+            rest = &rest[begin_end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every `mcp__<server>__<tool>` in `text`, as (server, tool). A tool part
+/// may be empty or `*` (`mcp__claude-flow__*`).
+fn tool_references(text: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("mcp__") {
+        let after = &rest[at + "mcp__".len()..];
+        let run: &str = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '*'))
+            .map_or(after, |end| &after[..end]);
+        if let Some((server, tool)) = run.split_once("__") {
+            if !server.is_empty() && !server.contains('*') {
+                found.push((server.to_owned(), tool.to_owned()));
+            }
+        }
+        let step = if run.is_empty() {
+            after.chars().next().map_or(0, char::len_utf8)
+        } else {
+            run.len()
+        };
+        rest = &after[step..];
+    }
+    found
+}
+
+/// Tools named in the member's instruction files whose server is not
+/// `known` and is not one a harness provides itself.
+fn stale_tools(home: &Path, known: &BTreeSet<String>) -> Vec<StaleTools> {
+    let mut stale = Vec::new();
+    for rel in INSTRUCTION_FILES {
+        let Ok(text) = fs::read_to_string(home.join(rel)) else {
+            continue;
+        };
+        let mut by_server: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (server, tool) in tool_references(&without_managed_blocks(&text)) {
+            let key = server_key(&server);
+            if known.contains(&key)
+                || HARNESS_SERVERS.contains(&key.as_str())
+                || HARNESS_SERVER_PREFIXES.iter().any(|p| key.starts_with(p))
+            {
+                continue;
+            }
+            let tools = by_server.entry(server).or_default();
+            if !tool.is_empty() {
+                tools.insert(tool);
+            }
+        }
+        for (server, tools) in by_server {
+            stale.push(StaleTools {
+                file: format!("~/{rel}"),
+                server,
+                tools: tools.into_iter().collect(),
+            });
+        }
+    }
+    stale.sort();
+    stale
+}
+
+/// The block that tells agents what this workspace lacks, or `None` when
+/// it lacks nothing the projector knows of.
+fn notices_block(missing: &[(String, String)], stale: &[StaleTools]) -> Option<String> {
+    if missing.is_empty() && stale.is_empty() {
+        return None;
+    }
+    let mut texts = vec!["## Missing in this workspace
+
+Written by the projector at attach; it changes when the          workspace does."
+        .to_owned()];
+    for (name, why) in missing {
+        texts.push(format!(
+            "- `{name}` is not available in this session ({why}). Its tools, hooks and              instructions are absent: say so when a task needs it, and do not work around it."
+        ));
+    }
+    for t in stale {
+        texts.push(format!(
+            "- {} names tools of an MCP server `{}` that does not exist on this node{}. Do not              try to call them; use the tools this workspace lists.",
+            t.file,
+            t.server,
+            if t.tools.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<String> = t
+                    .tools
+                    .iter()
+                    .map(|tool| format!("`mcp__{}__{tool}`", t.server))
+                    .collect();
+                format!(" ({})", names.join(", "))
+            }
+        ));
+    }
+    let parts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    Some(feature_block(NOTICES_FEATURE, &parts))
 }
 
 /// Takes the run lock: an exclusive `flock` on `<ledger>.lock`, beside the

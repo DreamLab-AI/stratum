@@ -2635,3 +2635,184 @@ fn paid_hub_compatibility_routes_are_independent_and_removed_on_reattach() {
         }
     }
 }
+
+// ---- essential features and stale tool names ----------------------------------
+
+const MEMORY_PROFILE: &str = r#"
+schema = "stratum-profile/1"
+
+[[feature]]
+name = "member-memory"
+essential = true
+requires = ["socket:/run/memory/memory.sock"]
+
+[[feature.instruction]]
+text = "Durable facts go through mcp__member-memory__memory_store."
+"#;
+
+#[test]
+fn an_essential_feature_left_out_is_a_warning_and_a_notice() {
+    let fx = Fx::seeded();
+    let out = fx.run(Some(MEMORY_PROFILE), &[]);
+    assert_eq!(
+        out.report.warnings,
+        vec![
+            "essential feature `member-memory` omitted: socket:/run/memory/memory.sock: no answer"
+        ],
+        "in the report"
+    );
+    assert!(
+        out.advisories()
+            .iter()
+            .any(|l| l.starts_with("warning: essential feature `member-memory`")),
+        "on the projector's output"
+    );
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("<!-- stratum:feature:projector-notices:begin -->")
+            && md.contains("`member-memory` is not available in this session"),
+        "agents are told: {md}"
+    );
+    assert!(
+        fx.read(".codex/AGENTS.md")
+            .contains("`member-memory` is not available"),
+        "Codex too"
+    );
+    assert_eq!(
+        fx.report()["warnings"][0]
+            .as_str()
+            .map(|s| s.contains("member-memory")),
+        Some(true)
+    );
+}
+
+#[test]
+fn the_notice_goes_when_the_feature_comes_back() {
+    let fx = Fx::seeded();
+    fx.run(Some(MEMORY_PROFILE), &[]);
+    let out = fx.run(Some(MEMORY_PROFILE), &["socket:/run/memory/memory.sock"]);
+    assert!(out.report.warnings.is_empty(), "no warning once applied");
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(!md.contains("projector-notices"), "notice removed: {md}");
+    assert!(
+        md.contains("mcp__member-memory__memory_store"),
+        "instruction applied"
+    );
+    assert!(md.starts_with("# Mine\n\nMy own notes."), "owner text kept");
+}
+
+#[test]
+fn a_feature_that_is_not_essential_is_left_out_quietly_as_before() {
+    let fx = Fx::seeded();
+    let out = fx.run(Some(TWO_FEATURES), &[]);
+    assert!(out.report.warnings.is_empty(), "alpha is not essential");
+    assert!(!fx.read(".claude/CLAUDE.md").contains("projector-notices"));
+}
+
+#[test]
+fn tools_of_an_absent_server_in_the_owners_instructions_are_reported() {
+    let fx = Fx::seeded();
+    fx.put(
+        ".claude/CLAUDE.md",
+        "# Mine\n\nUse `mcp__claude-flow__memory_store` and mcp__claude-flow__memory_search.\n\
+         Also mcp__mine__x, mcp__skills__skills_search, mcp__ide__getDiagnostics and \
+         mcp__claude_ai_Gmail__search.\n",
+    );
+    fx.put(".gemini/GEMINI.md", "Call mcp__agentbox-memory__*.\n");
+    let out = fx.run(None, &[]);
+    assert_eq!(
+        out.report.stale_tools,
+        vec![
+            StaleTools {
+                file: "~/.claude/CLAUDE.md".into(),
+                server: "claude-flow".into(),
+                tools: vec!["memory_search".into(), "memory_store".into()],
+            },
+            StaleTools {
+                file: "~/.gemini/GEMINI.md".into(),
+                server: "agentbox-memory".into(),
+                tools: vec!["*".into()],
+            },
+        ],
+        "projected (skills), owner-configured (mine) and harness-provided (ide, claude_ai_*) \
+         servers are not stale"
+    );
+    let md = fx.read(".claude/CLAUDE.md");
+    assert!(
+        md.contains("names tools of an MCP server `claude-flow` that does not exist on this node")
+            && md.contains("`mcp__claude-flow__memory_store`"),
+        "{md}"
+    );
+    assert!(
+        out.advisories()
+            .iter()
+            .any(|l| l.contains("server `claude-flow`")),
+        "advisory"
+    );
+}
+
+#[test]
+fn the_projectors_own_notice_is_not_read_back_as_a_stale_reference() {
+    let fx = Fx::seeded();
+    fx.put(
+        ".claude/CLAUDE.md",
+        "# Mine\n\nmcp__claude-flow__memory_store\n",
+    );
+    fx.run(None, &[]);
+    // The owner fixes their file; the notice (which itself names the tool)
+    // must not keep the warning alive.
+    let md = fx
+        .read(".claude/CLAUDE.md")
+        .replace("\nmcp__claude-flow__memory_store\n", "\n");
+    fx.put(".claude/CLAUDE.md", &md);
+    let out = fx.run(None, &[]);
+    assert!(
+        out.report.stale_tools.is_empty(),
+        "{:?}",
+        out.report.stale_tools
+    );
+    assert!(!fx.read(".claude/CLAUDE.md").contains("projector-notices"));
+}
+
+#[test]
+fn a_projection_with_notices_is_stable() {
+    let fx = Fx::seeded();
+    fx.put(
+        ".claude/CLAUDE.md",
+        "# Mine\n\nmcp__claude-flow__memory_store\n",
+    );
+    fx.run(Some(MEMORY_PROFILE), &[]);
+    let first = fx.snapshot();
+    fx.run(Some(MEMORY_PROFILE), &[]);
+    assert_eq!(fx.snapshot(), first, "byte-identical on a second run");
+}
+
+#[test]
+fn tool_references_are_found_in_any_text() {
+    assert_eq!(
+        tool_references("x mcp__a-b__c_d, mcp__no_tool mcp__é mcp__s__* mcp____"),
+        vec![
+            ("a-b".to_owned(), "c_d".to_owned()),
+            ("s".to_owned(), "*".to_owned())
+        ],
+        "a name without a second `__` is no tool name"
+    );
+    assert_eq!(
+        without_managed_blocks("a<!-- stratum:x:begin -->mcp__q__r<!-- stratum:x:end -->b"),
+        "ab"
+    );
+    assert_eq!(
+        without_managed_blocks("a<!-- stratum:x:begin -->mcp__q__r"),
+        "amcp__q__r",
+        "an unclosed marker hides nothing"
+    );
+}
+
+#[test]
+fn the_notices_name_is_reserved() {
+    let err = Profile::parse(
+        "schema = \"stratum-profile/1\"\n[[feature]]\nname = \"projector-notices\"\n",
+    )
+    .expect_err("reserved");
+    assert!(err.to_string().contains("reserved") || format!("{err:#}").contains("reserved"));
+}
