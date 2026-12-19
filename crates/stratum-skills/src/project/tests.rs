@@ -1049,8 +1049,8 @@ fn d14_the_shipped_profile_projects_the_decline_recorder_and_can_take_it_away() 
     }
     assert_eq!(
         ledger.matches(r#""feature":"floor-recorder""#).count(),
-        3,
-        "three entries and no more"
+        6,
+        "three entries for Claude Code, three for Codex, and no more"
     );
 
     // Without the feature, the workspace holds what it would had the
@@ -2841,6 +2841,32 @@ fn the_shipped_profile_makes_member_memory_essential_with_recall_hooks() {
             "{event}: {settings}"
         );
     }
+    let codex = fx.read(".codex/hooks.json");
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        assert!(
+            codex.contains(&format!("/usr/local/bin/stratum-recall hook {event}")),
+            "Codex {event}: {codex}"
+        );
+    }
+    for event in ["Stop", "SubagentStop", "UserPromptSubmit"] {
+        assert!(
+            codex.contains(&format!("/usr/local/bin/stratum-floor hook {event}")),
+            "Codex floor {event}"
+        );
+    }
+    let agy = fx.json(".gemini/config/hooks.json");
+    let group = &agy["stratum-feature-member-memory"];
+    for event in ["PreInvocation", "Stop"] {
+        assert_eq!(
+            group[event][0]["command"],
+            format!("/usr/local/bin/stratum-recall hook {event}"),
+            "Antigravity {event}: {agy}"
+        );
+    }
+    assert!(
+        !agy.to_string().contains("stratum-floor"),
+        "no recorder for Antigravity"
+    );
     let md = fx.read(".claude/CLAUDE.md");
     assert!(
         md.contains("mcp__stratum-memory__memory_store") && md.contains("auto-memory"),
@@ -2938,6 +2964,27 @@ fn a_replaced_feature_is_reported_as_replaced_and_never_warns() {
     assert!(
         !settings.contains("stratum-recall hook") && !settings.contains("stratum-floor hook"),
         "the replaced hooks are not projected: {settings}"
+    );
+    let pool_args = "--memory-socket /run/sidecars/shared-memory.sock --legacy-socket= --memory-server shared-memory";
+    let codex = fx.read(".codex/hooks.json");
+    assert!(
+        codex.contains(&format!("stratum-recall {pool_args} hook UserPromptSubmit"))
+            && codex.contains("stratum-floor --socket /run/sidecars/shared-memory.sock hook Stop"),
+        "Codex points at the pool: {codex}"
+    );
+    assert!(
+        !codex.contains("stratum-recall hook") && !codex.contains("stratum-floor hook"),
+        "no replaced Codex hook"
+    );
+    let agy = fx.json(".gemini/config/hooks.json");
+    assert!(
+        agy.get("stratum-feature-member-memory").is_none(),
+        "replaced"
+    );
+    assert_eq!(
+        agy["stratum-feature-shared-memory"]["PreInvocation"][0]["command"],
+        format!("/usr/local/bin/stratum-recall {pool_args} hook PreInvocation"),
+        "Antigravity points at the pool"
     );
     let md = fx.read(".claude/CLAUDE.md");
     assert!(

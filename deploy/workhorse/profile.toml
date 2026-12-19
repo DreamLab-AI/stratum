@@ -94,6 +94,42 @@ event = "Stop"
 command = "/usr/local/bin/stratum-recall hook Stop"
 timeout = 10
 
+# The same hooks for Codex (~/.codex/hooks.json; its hook input and answer
+# are Claude Code's) and Antigravity (~/.gemini/config/hooks.json; its
+# first PreInvocation of a turn is the session start and the prompt).
+# Codex runs a new or changed hook only after the member has reviewed it
+# once in Codex.
+
+[[feature.hook]]
+harness = "codex"
+event = "SessionStart"
+command = "/usr/local/bin/stratum-recall hook SessionStart"
+timeout = 10
+
+[[feature.hook]]
+harness = "codex"
+event = "UserPromptSubmit"
+command = "/usr/local/bin/stratum-recall hook UserPromptSubmit"
+timeout = 10
+
+[[feature.hook]]
+harness = "codex"
+event = "Stop"
+command = "/usr/local/bin/stratum-recall hook Stop"
+timeout = 10
+
+[[feature.hook]]
+harness = "antigravity"
+event = "PreInvocation"
+command = "/usr/local/bin/stratum-recall hook PreInvocation"
+timeout = 10
+
+[[feature.hook]]
+harness = "antigravity"
+event = "Stop"
+command = "/usr/local/bin/stratum-recall hook Stop"
+timeout = 10
+
 # Memory carried across from an earlier deployment (on the original node, the
 # Agentbox store, served read-only by stratum-memory-agentbox on the host).
 # Present only where an operator mounted /run/memory/legacy.sock, so not
@@ -114,8 +150,8 @@ text = "The `legacy-memory` tools (`mcp__legacy-memory__memory_search`, `memory_
 # docs/expectations/step-4b-profile.md). The floor file tells every agent
 # that a report beginning `DECLINED:` or `FLOOR:` is recorded verbatim and
 # shown to the member at their next turn; these three hooks are what make
-# that true. Claude Code only: the projector writes hooks for no other
-# harness, so a decline made in another harness is not recorded.
+# that true, for Claude Code and Codex. Antigravity's payloads are not ones
+# the recorder reads, so a decline made there is not recorded.
 #
 # No `requires`: the recorder keeps the words in a private spool
 # (/workspace/.stratum-auth/floor) before it tries the member's own memory
@@ -139,6 +175,28 @@ timeout = 30
 
 [[feature.hook]]
 harness = "claude"
+event = "UserPromptSubmit"
+command = "/usr/local/bin/stratum-floor hook UserPromptSubmit"
+timeout = 10
+
+# The recorder for Codex too: Codex sends the same fields (last_assistant_message,
+# agent_id) and reads the same answer. Not for Antigravity, whose payloads
+# the recorder does not read.
+
+[[feature.hook]]
+harness = "codex"
+event = "Stop"
+command = "/usr/local/bin/stratum-floor hook Stop"
+timeout = 30
+
+[[feature.hook]]
+harness = "codex"
+event = "SubagentStop"
+command = "/usr/local/bin/stratum-floor hook SubagentStop"
+timeout = 30
+
+[[feature.hook]]
+harness = "codex"
 event = "UserPromptSubmit"
 command = "/usr/local/bin/stratum-floor hook UserPromptSubmit"
 timeout = 10
