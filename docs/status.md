@@ -4,7 +4,7 @@ This is the full record of how far each part of Stratum has been run on a real h
 
 ## Where it stands
 
-The latest published pre-release is `0.1.0-alpha.29` on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.29), published on 18 December 2026. Its three crates (`stratum-node-core`, `stratum-node-config` and `stratum-node-cli`) are on crates.io at the same version. The deployment lock and client checksum match those archives. `stratum-hub` remains at `0.1.0-alpha.23`. It adds no store schema change (the schema stays at 11). **Nothing new in alpha.29 has been run on a host.** See the [upgrade notes](../deploy/README.md#upgrading-from-010-alpha28).
+The latest published pre-release is `0.1.0-alpha.30` on [GitHub](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.30), published on 19 December 2026. Its four crates (`stratum-animation`, `stratum-node-core`, `stratum-node-config` and `stratum-node-cli`) are on crates.io at the same version. The deployment lock and client checksum match those archives. `stratum-hub` remains at `0.1.0-alpha.23`. It adds no store schema change (the schema stays at 11). **Nothing new in alpha.30 has been run on a host.** See the [upgrade notes](../deploy/README.md#upgrading-from-010-alpha29).
 
 **Coming from alpha.27 or older? Back up before upgrading.** The schema 11 migration made at alpha.28 is one way. See the [alpha.27 upgrade notes](../deploy/README.md#upgrading-from-010-alpha27) and the [host record](#release-by-release) for the checks completed through alpha.28.
 
@@ -15,6 +15,10 @@ The latest published pre-release is `0.1.0-alpha.29` on [GitHub](https://github.
 **Roadmap.** The [roadmap](design/roadmap.md) marks these items complete: preflight, fresh install, membership and pods, the public origin, suspension and departure, isolated work and revocation (keys behind the signer, isolated jobs, workspace slots), federation transport, memory access from a federated node, project mounts and the JSON-LD profile card. These are built and have been run on a host in part, so their boxes stay open: sessions and the workspace profile (4b), memory and model routing (4c), scheduled jobs with egress and secrets (4f), the forum tier, the RVF export sidecar, guided setup, multi-repo workspaces, skills added at run time (first slice released) and the restore half of step 5. Not built, or deferred: service nodes and governed corpus packages, optional sidecars (4d) and the rest of step 5 (Obsidian sync, per-member VisionClaw isolation, forum-governed ontology changes). [D23](design/agentbox-retirement.md) supersedes the planned Agentbox exchange. The new [extension](expectations/extensions.md) and [retirement](expectations/agentbox-retirement.md) checks have no recorded host results here. The [Maturity](#maturity) table gives the host evidence for each.
 
 ### Release by release
+
+#### `0.1.0-alpha.30`
+
+**Not yet.** Nothing in `0.1.0-alpha.30` has been run on a host. It is published on GitHub and crates.io (`stratum-animation`, `stratum-node-core`, `stratum-node-config`, `stratum-node-cli`). It adds no store schema change (schema stays at 11). It adds `node.session_browser_origins` (live-applied, default empty) and origin-bound single-use browser WebSocket attach tickets via `Sec-WebSocket-Protocol` (`stratum.attach.v1`, `stratum.ticket.<64-hex>`) for D28 browser terminal/voice/telemetry sessions, alongside gateway tool routes (D27) and Codex/Antigravity recall hooks from `main`. All new browser-session paths are tested against in-process controller/gate harnesses only. See [Upgrading from `0.1.0-alpha.29`](../deploy/README.md#upgrading-from-010-alpha29).
 
 #### `0.1.0-alpha.29`
 

@@ -24,7 +24,7 @@ Run the animation with Cargo in a UTF-8 terminal. No account or running node is 
 
 Press **1** for federation, **2** for the capybara, **V** for the next pose, **3** for terrain, **Space** to pause and **Q** to quit. [Install it in a workspace](docs/guides/workspace-defaults.md#terminal-animations) to see available peers. [View a static workspace diagram](assets/tour/workspace.svg).
 
-**Rust** · **AGPL-3.0-only** · [Alpha.29 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.29) · [Host results](#maturity)
+**Rust** · **AGPL-3.0-only** · [Alpha.30 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.30) · [Host results](#maturity)
 
 ## At a glance
 
@@ -215,7 +215,7 @@ Stewards can invite people. Operators can also suspend access and free a departe
 
 Stratum is **alpha software**. Three nodes [migrated to alpha.28](docs/evidence/step-5/alpha28-host-run.md), including one with two active calendar schedules. The [host ledger](docs/status.md#maturity) separates automated coverage from real deployments. The vault trial covered a handful of notes on one machine. The time-zone trial awaits the 2027 clock changes. See the [external source review](docs/reviews/2026-12-external-review.md) for findings and their disposition.
 
-**Nothing new in alpha.29 has been run on a host.** `0.1.0-alpha.29` is the latest pre-release, on GitHub and crates.io; it adds no store schema change ([upgrade notes](deploy/README.md#upgrading-from-010-alpha28)).
+**Nothing new in alpha.30 has been run on a host.** `0.1.0-alpha.30` is the latest pre-release, on GitHub and crates.io; it adds no store schema change ([upgrade notes](deploy/README.md#upgrading-from-010-alpha29)).
 
 **Upgrading from alpha.27? Back up first.** Alpha.28 moves the store from schema 10 to 11. The change is one way. Rollback requires restoring the backup. Upgrade `stratum` and `stratum-deploy` together if you use both. Read the [upgrade guide](deploy/README.md) and [outstanding host checks](deploy/README.md#what-has-not-been-run-on-a-host-alpha28).
 
