@@ -13,7 +13,7 @@ sources:
   - crates/stratum-work-wire/src/http.rs
   - crates/stratum-work-wire/src/ids.rs
   - docs/crates/stratum-work-wire.md
-verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
