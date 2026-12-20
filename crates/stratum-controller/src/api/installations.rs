@@ -83,6 +83,7 @@ use crate::work::slots::{self, Finished};
 use crate::work::wake::WakeCause;
 
 mod sidecar;
+pub(super) use sidecar::voice_available;
 // ------------------------------------------------------------------ refusals
 
 /// A refusal of one of these routes: an [`ApiError`], or an error envelope
@@ -1573,6 +1574,7 @@ pub(super) fn router() -> Router<App> {
         .route("/api/v1/installations", get(list_route).post(create_route))
         .route("/api/v1/installations/capabilities", get(sidecar::discover))
         .route("/api/v1/installations/{id}/service", post(sidecar::change))
+        .route("/api/v1/sessions/voice", post(sidecar::session_voice))
         .route("/api/v1/installations/{id}/invoke", post(sidecar::invoke))
         .route("/api/v1/installations/{id}", get(show_route))
         .route("/api/v1/installations/{id}/jobs", get(jobs_route))
