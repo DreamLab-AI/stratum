@@ -9,7 +9,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach the node's own listeners: the gate's member port and the administrative API are published on the host's loopback address, and each listener is bound on one network of its container, not on every network (the administrator listener on `node-edge`, so the pod server on `node-pod` cannot reach it). The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.30 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.31 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -323,6 +323,15 @@ docker inspect --format '{{json .Mounts}}' "$WORKER" |
 ```
 
 Any `true` here means that mount will change. After replacement, expect `false` for each configured directory. A missing directory means the worker has no such mount. Mount protection still permits connections, so remove obsolete routes separately. To test the Linux behaviour without touching workers, run `bash deploy/host/tests/workspace-socket-mounts.sh` on a Linux host with Python 3, util-linux and permission to create a private mount namespace. It uses disposable listeners and checks reconnection after each socket is replaced.
+
+## Upgrading from `0.1.0-alpha.30`
+
+Alpha.31 adds [private window views](../docs/design/window-views.md) to authenticated sessions. The store remains at schema 11. The existing origin allowlist, ticket and membership checks still apply. The window picker requires a compatible panel. Older clients retain the ordinary terminal.
+
+1. Schedule a quiet window. Take and verify a fresh `stratum backup` and retain the current image IDs, Compose inputs and configuration. Record the public configuration hash, audit head and membership counts. Stop if the backup fails or active clients would be interrupted.
+2. Confirm that the workspace provides Bash 5.1 or newer, `mkfifo`, writable private `/run/tmux` and tmux with `ignore-size` and `active-pane` client flags. The [Docker test](../docs/evidence/d30-docker.md) used tmux 3.3a. The supervisor is used for all attached PTYs, even if the client never requests a list.
+3. Build the tagged release with its registry lock. Recreate the runner before the node project. Keep the existing workspace image and slot mounts stable. Rebuild host helpers checked against `deploy/host/RELEASE_VERSION` and install the matching CLI with `cargo install stratum-node-cli --version 0.1.0-alpha.31 --locked`.
+4. Recheck health, node identity, configuration, membership and audit continuity. Use only a disposable account and workspace for switch testing. If the checks fail, disable the picker, restore the prior Compose inputs and recreate the previous controller and runner from the retained images. Preserve the current store and investigate discrepancies before considering a restore.
 
 ## Upgrading from `0.1.0-alpha.29`
 
