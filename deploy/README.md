@@ -28,7 +28,7 @@ All commands run from the repository root. `stratum` is the client: install it w
 
 The pod container's entrypoint, `stratum-pod-launch`, waits until the node has written the canonical origin and the pod admin key into the control directory. It then replaces itself with the pod server, under eight fixed environment variables and no arguments. The pod service therefore has no `environment:`, and anything put there would be discarded.
 
-Every node-project service runs as UID and GID 65532, with a read-only root filesystem, every capability dropped and `no-new-privileges`. `/tmp` is a tmpfs. The runner is hardened the same way, but runs as container UID 0 (the tenant daemon's socket admits no other identity) and has no tmpfs. All images pin their base by digest.
+Every node-project service runs as UID and GID 65532, with a read-only root filesystem, every capability dropped and `no-new-privileges`. `/tmp` is a tmpfs. The runner is hardened the same way, but runs as container UID 0 (the tenant daemon's socket admits no other identity) and has no tmpfs. All images pin their base by digest. Every stage that installs Debian packages reads them from `snapshot.debian.org` at the one timestamp `DEBIAN_SNAPSHOT` set at the top of each Dockerfile, never from the live mirrors, so a build host needs to reach `snapshot.debian.org` (or a mirror of it); move the timestamp together with the base images, to a time no earlier than theirs.
 
 ### Volumes
 

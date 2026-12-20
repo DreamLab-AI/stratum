@@ -49,16 +49,26 @@
 ARG STRATUM_VERSION=0.1.0-alpha.30
 ARG SOLID_POD_RS_SERVER_VERSION=0.5.0-alpha.28
 ARG CARGO_AUDITABLE_VERSION=0.7.8
+# Debian packages come from snapshot.debian.org at this timestamp, never from
+# the live mirrors (D01, "zero floating apt-get"), so an image is rebuilt from
+# its digest-pinned base and this value alone. Move it with the base images, to
+# a time no earlier than theirs. Every Dockerfile in deploy/ that installs
+# Debian packages carries the same value (checked by
+# crates/stratum-e2e/tests/e2e/compose.rs, d01_apt_get_reads_a_pinned_debian_snapshot).
+ARG DEBIAN_SNAPSHOT=20261208T000000Z
 
 
 # --- Shared builder: toolchain, binutils for the section check, and
 # cargo-auditable from crates.io, archive checked against its pin.
 FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS tools
 ARG CARGO_AUDITABLE_VERSION
+ARG DEBIAN_SNAPSHOT
 
 # The C compiler (gcc, libc6-dev) ships with the image; ring, secp256k1-sys
 # and rusqlite's bundled SQLite need nothing else. binutils provides readelf.
-RUN apt-get update \
+RUN sed -i -e "s|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT:?}|" -e "s|http://deb.debian.org/debian|http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT:?}|" /etc/apt/sources.list.d/debian.sources \
+ && test -z "$(grep -rs deb.debian.org /etc/apt/sources.list /etc/apt/sources.list.d)" \
+ && apt-get -o Acquire::Check-Valid-Until=false update \
  && apt-get install -y --no-install-recommends binutils \
  && rm -rf /var/lib/apt/lists/* \
  && command -v readelf >/dev/null
