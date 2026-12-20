@@ -206,10 +206,11 @@ mod tests {
 
     #[test]
     fn parse_ignores_empty_entries_and_keeps_order() {
-        assert!(parse_cdi_devices(&[]).expect("none").is_empty());
-        assert!(parse_cdi_devices(&strings(&["", "  "]))
-            .expect("empty")
-            .is_empty());
+        assert_eq!(parse_cdi_devices(&[]).expect("none"), Vec::<String>::new());
+        assert_eq!(
+            parse_cdi_devices(&strings(&["", "  "])).expect("empty"),
+            Vec::<String>::new()
+        );
         assert_eq!(
             parse_cdi_devices(&strings(&["nvidia.com/gpu=2", "", "nvidia.com/gpu=0"]))
                 .expect("two"),

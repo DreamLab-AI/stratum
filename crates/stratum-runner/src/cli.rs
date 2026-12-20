@@ -1537,18 +1537,16 @@ mod tests {
     #[test]
     fn workspace_gpu_is_off_by_default_and_reads_cdi_names() {
         let off = parse(&[]).expect("no flags");
-        assert!(off
-            .workspace_extras()
-            .expect("valid")
-            .cdi_devices
-            .is_empty());
+        assert_eq!(
+            off.workspace_extras().expect("valid").cdi_devices,
+            Vec::<String>::new()
+        );
         // Compose passes an empty value when STRATUM_WORKSPACE_GPUS is unset.
         let empty = parse(&["--workspace-gpu="]).expect("empty value");
-        assert!(empty
-            .workspace_extras()
-            .expect("valid")
-            .cdi_devices
-            .is_empty());
+        assert_eq!(
+            empty.workspace_extras().expect("valid").cdi_devices,
+            Vec::<String>::new()
+        );
         let one = parse(&["--workspace-gpu=nvidia.com/gpu=2"]).expect("one");
         assert_eq!(
             one.workspace_extras().expect("valid").cdi_devices,

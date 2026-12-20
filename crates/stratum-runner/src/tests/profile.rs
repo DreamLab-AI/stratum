@@ -1329,7 +1329,7 @@ fn device_requests_differ(
 #[test]
 fn a_workspace_without_a_gpu_sends_no_device_requests() {
     let worker = workspace_spec_with_gpus(&[]);
-    assert!(worker.cdi_devices.is_empty());
+    assert_eq!(worker.cdi_devices, Vec::<String>::new());
     let body = serde_json::to_value(crate::docker::create_body(&worker)).expect("serialises");
     assert!(
         body["HostConfig"].get("DeviceRequests").is_none(),
@@ -1337,8 +1337,11 @@ fn a_workspace_without_a_gpu_sends_no_device_requests() {
         body["HostConfig"]
     );
     let wanted = expected(&worker);
-    assert!(wanted.device_requests.is_empty());
-    assert!(wanted.devices.is_empty());
+    assert_eq!(
+        wanted.device_requests,
+        Vec::<crate::profile::ProfileDeviceRequest>::new()
+    );
+    assert_eq!(wanted.devices, Vec::<String>::new());
     let found = normalise(&inspect_as_docker_returns_it(&worker, &[])).expect("normalises");
     assert!(!device_requests_differ(&found, &worker));
     // A job never has one either.
