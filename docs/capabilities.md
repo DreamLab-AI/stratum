@@ -24,12 +24,12 @@ The complete list of what a Stratum node offers, as the repository [README](../R
 - **A private, persistent workspace.** `stratum attach` opens your own `tmux` session in your own container: read-only root, no network interface, your files on a fixed-size slot.
 - **Four harnesses, ready to use.** `claude`, `codex`, `agy` and `opencode` in a default tab layout, with logins that persist. [Workspace defaults](guides/workspace-defaults.md)
 - **One profile, every harness.** A single TOML document declares the MCP servers, hooks, settings and instructions a workspace gets, and is written into each harness on attach.
-- **Tools without the secrets.** The MCP hub runs servers on the host and serves them over Unix sockets, so credentials never enter a workspace. No shipped registry entry names a host outside the node.
+- **Tools without the secrets.** The MCP hub runs servers on the host and serves them over Unix sockets, so a hub server's credentials never enter a workspace. A member's own credentials can: the operator may give a workspace an `env` file that every process in it can read ([what a workspace can reach](../deploy/README.md#what-a-workspace-can-reach-and-how-to-narrow-it)). No shipped registry entry names a host outside the node.
 - **Models on a budget.** The model gateway keeps API keys on the host, gives each member their own routes, asks consent for remote ones and meters tokens or cost per member.
 - **Slots you can release.** The administrator can free a departed member's workspace slot at once with `stratum member release-workspace`, instead of waiting for the grace period to end. The slot's files are wiped, one audit record is written, and the member's pod data is left alone. Added in `0.1.0-alpha.21`.
 - **Your projects, mounted.** The operator can mount named host directories into one member's workspace, read-only or read-write, and a mount that is withdrawn is gone at the next start. [Guide](guides/project-mounts.md)
 - **Memory of your own.** A per-member memory server with its own database, plus governed access to an operator's shared memory.
-- **Named hosts only.** Outbound traffic goes through an allowlisting HTTPS proxy that refuses private and loopback addresses.
+- **Named hosts only.** Outbound traffic goes through an allowlisting HTTPS proxy that refuses private and loopback addresses. A single-operator node may instead run it with `--allow-any-public-host`, which lets any public host through and still refuses private, loopback and metadata addresses; it is wrong for a node with other members ([workspace defaults](guides/workspace-defaults.md#open-egress-for-a-single-operator-node)).
 - **A floor the operator sets.** One read-only instruction file reaches every workspace, and a session that declines a task has its words kept verbatim for the member.
 
 ## Nodes that talk to each other
