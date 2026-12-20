@@ -188,6 +188,11 @@ pub struct ContainerSpec {
     /// `HostConfig.Ulimits` `nofile` (soft and hard); `None` sends none and
     /// the daemon's default applies.
     pub nofile: Option<i64>,
+    /// Container Device Interface names (`vendor.tld/class=name`), sent as
+    /// one `HostConfig.DeviceRequests` entry with driver `cdi`; empty sends
+    /// none. Only a workspace worker on a node whose operator set
+    /// `--workspace-gpu` has any ([`crate::cdi`]); a job never does.
+    pub cdi_devices: Vec<String>,
 }
 
 /// What a create answers: the daemon's full ID for the new container.

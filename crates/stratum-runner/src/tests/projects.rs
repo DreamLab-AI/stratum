@@ -493,6 +493,7 @@ fn pm8_every_fixed_mount_target_is_reserved() {
         auth_source: Some("/h/auth/slot0".to_owned()),
         member_skills_source: Some("/h/member-skills/slot0".to_owned()),
         extra_hosts: Vec::new(),
+        cdi_devices: Vec::new(),
         project_mounts: Vec::new(),
     };
     let workspace = workspace_spec(

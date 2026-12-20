@@ -425,6 +425,24 @@ The workspace worker's ceilings are set on the runner, by flag or, under the shi
 | `STRATUM_WORKSPACE_HOME_BYTES` | `--workspace-home-bytes` | 134217728 (128 MiB) | Size of the `/home/stratum` tmpfs. |
 | `STRATUM_WORKSPACE_NOFILE` | `--workspace-nofile` | 0 | Open-file limit; 0 keeps the tenant daemon's. |
 | `STRATUM_WORKSPACE_EXTRA_HOSTS` | `--workspace-extra-host` | none | `name:ip` entries for the worker's `/etc/hosts`, comma-separated; the address must be in `127.0.0.0/8` and each name a single DNS label. The sidecar relay's names go here. |
+| `STRATUM_WORKSPACE_GPUS` | `--workspace-gpu` | none | Opt-in GPU: fully qualified CDI device names, comma-separated, given to every workspace worker. See [A GPU in the workspace](#a-gpu-in-the-workspace). |
+
+### A GPU in the workspace
+
+A workspace worker has no GPU unless the operator gives it one. To give one, the tenant daemon must already list the device as a Container Device Interface (CDI) device (`docker info` shows it under `Discovered Devices`; for NVIDIA, generate the specification with the NVIDIA Container Toolkit). Then add the names to the runner's env file and recreate the runner:
+
+```sh
+STRATUM_WORKSPACE_GPUS=nvidia.com/gpu=0              # one GPU
+# STRATUM_WORKSPACE_GPUS=nvidia.com/gpu=0,nvidia.com/gpu=1
+```
+
+Each entry must be a fully qualified CDI name, `vendor.tld/class=name`, in a conservative character set; anything else, a repeated name or more than 16 stops the runner at start. `nvidia.com/gpu=all` is accepted, because it is explicit, but it gives every GPU the daemon knows, including any added later, and cannot be combined with another `nvidia.com/gpu` name. Prefer naming the devices.
+
+The runner sends the names as one `HostConfig.DeviceRequests` entry with driver `cdi`, as `docker run --device nvidia.com/gpu=0` does. Nothing else changes: not privileged, no `Devices` path, every capability still dropped, network `none`, read-only root. The profile the runner compares records the device requests, so a worker holding any device other than the configured ones (or any at all when the variable is unset) differs and is recreated at the next ensure. Jobs never get a device, and a job container holding one fails its identity check. Every workspace worker on the node gets the same devices; there is no per-member choice.
+
+The workhorse image is built without torch, triton and the CUDA Python packages. For a GPU node, build its toolchain or image with `stratum-skills bundle --tools deploy/workhorse/tools.toml --keep-gpu-packages ...`; the shipped tools files and the default build are unchanged.
+
+The trade-off: a GPU device gives workspace code a path to the host's GPU kernel driver, a large attack surface that the rest of the profile does not narrow, and the GPU is shared with anything else on the host that uses it. Use it on single-owner nodes, or where every member with a workspace is trusted with the host. This has not yet had a host run.
 
 `STRATUM_WORKSPACE_PROFILE` is set to `workhorse` in the workhorse image's environment (`deploy/Dockerfile.workspace.workhorse`). Nothing in this repository reads it; it labels the image's profile for tools inside the workspace.
 

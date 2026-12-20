@@ -1291,3 +1291,184 @@ fn pm25_binds_the_file_no_longer_grants_are_revoked() {
     assert_eq!(both.added, [tools], "{both:?}");
     assert!(!both.is_empty());
 }
+
+/// A workspace spec made as the runner makes it, with the given CDI devices.
+fn workspace_spec_with_gpus(gpus: &[&str]) -> crate::backend::ContainerSpec {
+    use crate::profile::{workspace_spec, WorkspaceSizing, WorkspaceSockets};
+    use crate::validate::Ceilings;
+    workspace_spec(
+        &node(),
+        &super::did(2),
+        1,
+        "slot0",
+        "/srv/ws/slot0",
+        &super::image(0xcd),
+        &Ceilings::DEFAULT,
+        &WorkspaceSockets {
+            cdi_devices: gpus.iter().map(|g| (*g).to_owned()).collect(),
+            ..WorkspaceSockets::default()
+        },
+        &WorkspaceSizing::default(),
+    )
+}
+
+/// Whether the full profile comparison names `device_requests`. The
+/// inspect documents [`inspect_as_docker_returns_it`] builds carry only
+/// `HostConfig`, so other members differ there by construction.
+fn device_requests_differ(
+    found: &crate::profile::NormalisedProfile,
+    spec: &crate::backend::ContainerSpec,
+) -> bool {
+    found
+        .differences(&expected(spec))
+        .contains(&"device_requests")
+}
+
+/// Unset, a workspace worker's create body has no `DeviceRequests` and its
+/// expected profile none; nothing else about the profile moves with a GPU.
+#[test]
+fn a_workspace_without_a_gpu_sends_no_device_requests() {
+    let worker = workspace_spec_with_gpus(&[]);
+    assert!(worker.cdi_devices.is_empty());
+    let body = serde_json::to_value(crate::docker::create_body(&worker)).expect("serialises");
+    assert!(
+        body["HostConfig"].get("DeviceRequests").is_none(),
+        "{}",
+        body["HostConfig"]
+    );
+    let wanted = expected(&worker);
+    assert!(wanted.device_requests.is_empty());
+    assert!(wanted.devices.is_empty());
+    let found = normalise(&inspect_as_docker_returns_it(&worker, &[])).expect("normalises");
+    assert!(!device_requests_differ(&found, &worker));
+    // A job never has one either.
+    let job = serde_json::to_value(crate::docker::create_body(&super::profile::spec()))
+        .expect("serialises");
+    assert!(job["HostConfig"].get("DeviceRequests").is_none());
+}
+
+/// Set, the body carries exactly one `cdi` request and nothing else that
+/// widens the profile; the daemon's echo matches the expected profile.
+#[test]
+fn a_workspace_with_a_gpu_sends_one_cdi_request_and_nothing_else() {
+    let plain = workspace_spec_with_gpus(&[]);
+    let spec = workspace_spec_with_gpus(&["nvidia.com/gpu=2"]);
+    let body = serde_json::to_value(crate::docker::create_body(&spec)).expect("serialises");
+    let host = &body["HostConfig"];
+    assert_eq!(
+        host["DeviceRequests"],
+        json!([{"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=2"]}])
+    );
+    assert_eq!(host["Privileged"], false);
+    assert!(host.get("Devices").is_none(), "no device path");
+    assert!(host.get("CapAdd").is_none(), "no capability");
+    assert_eq!(host["CapDrop"], json!(["ALL"]));
+    assert_eq!(host["NetworkMode"], "none");
+    // Apart from the request, the body is the plain worker's.
+    let mut without = body.clone();
+    without["HostConfig"]
+        .as_object_mut()
+        .expect("object")
+        .remove("DeviceRequests");
+    assert_eq!(
+        without,
+        serde_json::to_value(crate::docker::create_body(&plain)).expect("serialises")
+    );
+
+    // Docker echoes `Count: 0` and null lists, as `docker inspect` shows.
+    let mut inspect = inspect_as_docker_returns_it(&spec, &[]);
+    inspect["HostConfig"]["DeviceRequests"] = json!([{
+        "Driver": "cdi", "Count": 0, "DeviceIDs": ["nvidia.com/gpu=2"],
+        "Capabilities": null, "Options": null
+    }]);
+    let found = normalise(&inspect).expect("normalises");
+    assert!(!device_requests_differ(&found, &spec));
+    assert_eq!(
+        crate::workspaces::config_differences(&found, &spec),
+        Vec::<&str>::new(),
+        "an unchanged GPU worker is kept"
+    );
+}
+
+/// A worker holding any device request other than the configured one fails
+/// the profile comparison, and a GPU added, removed or changed recreates it.
+#[test]
+fn an_unexpected_device_request_fails_the_profile() {
+    use crate::workspaces::config_differences;
+    let configured = workspace_spec_with_gpus(&["nvidia.com/gpu=2"]);
+    let unset = workspace_spec_with_gpus(&[]);
+    for (what, requests, spec) in [
+        (
+            "a GPU on a worker made with none",
+            json!([{"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=2"]}]),
+            &unset,
+        ),
+        (
+            "another GPU",
+            json!([{"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=0"]}]),
+            &configured,
+        ),
+        (
+            "one more GPU",
+            json!([{"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=2", "nvidia.com/gpu=0"]}]),
+            &configured,
+        ),
+        (
+            "every GPU",
+            json!([{"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=all"]}]),
+            &configured,
+        ),
+        (
+            "--gpus all through the nvidia driver",
+            json!([{"Driver": "", "Count": -1, "Capabilities": [["gpu"]]}]),
+            &unset,
+        ),
+        (
+            "a second request",
+            json!([
+                {"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=2"]},
+                {"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=1"]}
+            ]),
+            &configured,
+        ),
+        (
+            "options",
+            json!([{"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=2"], "Options": {"x": "y"}}]),
+            &configured,
+        ),
+        (
+            "no GPU on a worker that should have one",
+            json!(null),
+            &configured,
+        ),
+    ] {
+        let mut inspect = inspect_as_docker_returns_it(spec, &[]);
+        inspect["HostConfig"]["DeviceRequests"] = requests;
+        let found = normalise(&inspect).expect("normalises");
+        assert!(device_requests_differ(&found, spec), "{what}");
+        assert_eq!(
+            config_differences(&found, spec),
+            vec!["device_requests"],
+            "{what}"
+        );
+    }
+
+    // A job with any device request is a job of another profile.
+    let mut job = docker_inspect();
+    job[0]["HostConfig"]["DeviceRequests"] =
+        json!([{"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=2"]}]);
+    let found = normalise(&job).expect("normalises");
+    assert_eq!(
+        found.differences(&expected(&spec())),
+        vec!["device_requests"]
+    );
+
+    // `devices` stays required empty, GPU or not.
+    let mut paths = inspect_as_docker_returns_it(&configured, &[]);
+    paths["HostConfig"]["Devices"] =
+        json!([{"PathOnHost": "/dev/nvidia0", "PathInContainer": "/dev/nvidia0"}]);
+    let found = normalise(&paths).expect("normalises");
+    let differences = found.differences(&expected(&configured));
+    assert!(differences.contains(&"devices"), "{differences:?}");
+    assert!(!differences.contains(&"device_requests"), "{differences:?}");
+}
