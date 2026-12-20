@@ -15,7 +15,7 @@ sources:
   - crates/stratum-gate/src/web.rs
   - scripts/build-web.sh
   - .github/workflows/ci.yml
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
