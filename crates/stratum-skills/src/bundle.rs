@@ -17,6 +17,9 @@
 //!
 //! A Python environment named in `prune_env` is copied without the packages
 //! that match (torch and the CUDA libraries), so they leave the closure too.
+//! `--keep-gpu-packages` ignores every `prune_env`, for an image meant for a
+//! node whose runner gives workspaces a GPU (`stratum-runner
+//! --workspace-gpu`); the default image stays pruned.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -78,6 +81,9 @@ pub(crate) struct Inputs<'a> {
     /// store paths into `out` (which then holds only the small generated
     /// parts), so a context of many gigabytes never touches the disk here.
     pub(crate) tar_stdout: bool,
+    /// Ignore every layer's `prune_env`: copy the Python environment whole,
+    /// torch and CUDA libraries included, for a GPU node's image.
+    pub(crate) keep_gpu_packages: bool,
 }
 
 /// A store path to place in a layer of the context.
@@ -90,23 +96,21 @@ type Placement = (String, String);
 /// When the tools file cannot be read, a tool resolves outside the store, or
 /// the context cannot be written.
 pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
-    let tools = match (inp.tools, inp.toolchain_image) {
+    // The report starts with what `--keep-gpu-packages` changed, if anything.
+    let (tools, mut report) = match (inp.tools, inp.toolchain_image) {
         (Some(path), None) => {
-            let text =
-                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-            let tools: Tools =
-                toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-            if tools.portable && !tools.extra.files.is_empty() {
-                bail!("portable toolchains cannot depend on host files outside the store");
-            }
-            Some(tools)
+            let (tools, note) = read_tools(path, inp)?;
+            (Some(tools), note)
         }
         (None, Some(image)) => {
             check_image(image)?;
             if inp.etc.iter().any(|p| p.ends_with("toolchain.env")) {
                 bail!("toolchain.env belongs to the pinned toolchain");
             }
-            None
+            if inp.keep_gpu_packages {
+                bail!("--keep-gpu-packages applies to --tools only");
+            }
+            (None, String::new())
         }
         _ => bail!("choose either --tools or --toolchain-image"),
     };
@@ -119,7 +123,6 @@ pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
     fs::create_dir_all(inp.out.join("etc/stratum"))?;
     fs::create_dir_all(inp.out.join("extra"))?;
 
-    let mut report = String::new();
     let mut assigned: BTreeSet<String> = BTreeSet::new();
     let mut layer_dirs = Vec::new();
     let mut placements: Vec<Placement> = Vec::new();
@@ -225,6 +228,38 @@ fn append<W: std::io::Write>(b: &mut tar::Builder<W>, name: &Path, src: &Path) -
         b.append_path_with_name(src, name)
     }
     .with_context(|| format!("add {} to the tar", src.display()))
+}
+
+/// Reads and checks the tools file; with `--keep-gpu-packages`, clears every
+/// `prune_env` ([`keep_gpu_packages`]). Returns the tools and the report
+/// lines that change wrote.
+fn read_tools(path: &Path, inp: &Inputs<'_>) -> Result<(Tools, String)> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut tools: Tools =
+        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    if tools.portable && !tools.extra.files.is_empty() {
+        bail!("portable toolchains cannot depend on host files outside the store");
+    }
+    let mut note = String::new();
+    if inp.keep_gpu_packages {
+        keep_gpu_packages(&mut tools, &mut note);
+    }
+    Ok((tools, note))
+}
+
+/// Clears every layer's `prune_env` (`--keep-gpu-packages`) and says so in
+/// the report, one line per layer it changed.
+fn keep_gpu_packages(tools: &mut Tools, report: &mut String) {
+    for layer in &mut tools.layer {
+        if !layer.prune_env.is_empty() {
+            layer.prune_env.clear();
+            let _ = writeln!(
+                report,
+                "layer {}: prune_env ignored (--keep-gpu-packages): torch and CUDA packages kept",
+                layer.name
+            );
+        }
+    }
 }
 
 /// Resolves one layer's tools, links them, and copies the store paths of
@@ -596,6 +631,52 @@ fn make_writable(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_gpu_packages_clears_every_prune_list_and_reports_it() {
+        let mut tools: Tools = toml::from_str(
+            r#"
+[[layer]]
+name = "rust"
+tools = ["cargo"]
+
+[[layer]]
+name = "python"
+tools = ["python3"]
+prune_env = ["torch", "nvidia"]
+"#,
+        )
+        .expect("parses");
+        let mut report = String::new();
+        keep_gpu_packages(&mut tools, &mut report);
+        assert!(tools.layer.iter().all(|l| l.prune_env.is_empty()));
+        assert_eq!(
+            report,
+            "layer python: prune_env ignored (--keep-gpu-packages): torch and CUDA packages kept\n"
+        );
+    }
+
+    #[test]
+    fn the_shipped_tools_files_prune_by_default() {
+        for file in ["tools.toml", "tools-compat.toml"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/workhorse")
+                .join(file);
+            let text = fs::read_to_string(&path).expect("read");
+            let tools: Tools = toml::from_str(&text).expect("parses");
+            let python = tools
+                .layer
+                .iter()
+                .find(|l| l.name == "python")
+                .expect("python layer");
+            for package in ["torch", "triton", "nvidia", "cuda"] {
+                assert!(
+                    python.prune_env.iter().any(|p| p == package),
+                    "{file} prunes {package}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn legacy_scan_covers_symlinks_large_files_and_read_boundaries() {

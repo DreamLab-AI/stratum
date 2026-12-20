@@ -23,6 +23,10 @@
 #     --etc deploy/workspace/stratum-workspace-attach.sh
 #   docker build -t stratum-workspace-workhorse:<version> <ctx>
 #
+# The Python layer is pruned of torch and CUDA by default. For a node whose
+# runner gives workspaces a GPU (STRATUM_WORKSPACE_GPUS), add
+# `--keep-gpu-packages` to a `--tools` bundle.
+#
 # Multi-repo workspaces are opt-in: add `--build-arg WITH_META=1` to build
 # meta (https://github.com/gitkb/meta, MIT) into the image from the commit
 # pinned below. Without it no meta source is fetched, the image carries no

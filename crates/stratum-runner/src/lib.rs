@@ -34,6 +34,8 @@
 //!   [`profile::expected`] and [`profile::normalise`] (E3b.13).
 //! - [`projects`]: host project directories bound into one member's
 //!   workspace worker, from the operator's project mounts file (D17).
+//! - [`cdi`]: the opt-in workspace GPU setting: Container Device
+//!   Interface names, checked before they reach a create.
 //! - [`cgroup`]: [`cgroup::CgroupReader`], [`cgroup::FsCgroupReader`] and
 //!   the comparison of the four limit files (E3b.15).
 //! - [`validate`]: parsing and validating a create (E3b.14).
@@ -63,6 +65,7 @@
 //! nowhere.
 
 pub mod backend;
+pub mod cdi;
 pub mod cgroup;
 pub mod cli;
 pub mod docker;

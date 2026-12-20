@@ -122,6 +122,7 @@ pub fn build_spec(node: &DidNostr, lease_bridge: &str, request: &CreateRequest) 
         restart_policy: "no".to_owned(),
         extra_hosts: Vec::new(),
         nofile: None,
+        cdi_devices: Vec::new(),
     }
 }
 
@@ -324,6 +325,7 @@ pub fn oneoff_spec(
         restart_policy: "no".to_owned(),
         extra_hosts: Vec::new(),
         nofile: None,
+        cdi_devices: Vec::new(),
     }
 }
 
@@ -475,6 +477,10 @@ pub struct WorkspaceSockets {
     /// name on its own loopback address, where the in-container bridge
     /// listens.
     pub extra_hosts: Vec<String>,
+    /// CDI device names ([`crate::cdi`]) every workspace worker is given;
+    /// empty, the default, gives none. Set only by the operator's
+    /// `--workspace-gpu`.
+    pub cdi_devices: Vec<String>,
     /// This owner's project mounts from the operator's file
     /// ([`crate::projects::ProjectMounts::bind_mounts`]), appended after
     /// every other mount. Empty for an owner with none.
@@ -568,6 +574,7 @@ pub fn workspace_spec(
         restart_policy: "no".to_owned(),
         extra_hosts: sockets.extra_hosts.clone(),
         nofile: sizing.nofile.map(signed),
+        cdi_devices: sockets.cdi_devices.clone(),
     }
 }
 
@@ -723,6 +730,58 @@ pub struct ProfileMount {
     pub non_recursive: bool,
 }
 
+/// One `HostConfig.DeviceRequests` entry, as compared. The device IDs and
+/// each capability list are sorted; a missing list or map reads empty and a
+/// missing count reads 0.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProfileDeviceRequest {
+    /// `Driver`; `cdi` for the only request the runner ever sends.
+    pub driver: String,
+    /// `Count`.
+    pub count: i64,
+    /// `DeviceIDs`, sorted.
+    pub device_ids: Vec<String>,
+    /// `Capabilities`, each inner list sorted.
+    pub capabilities: Vec<Vec<String>>,
+    /// `Options`.
+    pub options: BTreeMap<String, String>,
+}
+
+/// The device requests a correct daemon reports for a container made from
+/// `spec`: none, or one `cdi` request naming exactly its CDI devices.
+pub fn expected_device_requests(spec: &ContainerSpec) -> Vec<ProfileDeviceRequest> {
+    if spec.cdi_devices.is_empty() {
+        return Vec::new();
+    }
+    vec![ProfileDeviceRequest {
+        driver: crate::cdi::CDI_DRIVER.to_owned(),
+        count: 0,
+        device_ids: sorted(spec.cdi_devices.clone()),
+        capabilities: Vec::new(),
+        options: BTreeMap::new(),
+    }]
+}
+
+/// `HostConfig.DeviceRequests` as compared ([`ProfileDeviceRequest`]),
+/// sorted.
+fn device_requests_of(value: &Value) -> Vec<ProfileDeviceRequest> {
+    sorted(
+        array(value)
+            .iter()
+            .map(|request| ProfileDeviceRequest {
+                driver: text(&request["Driver"]),
+                count: number(&request["Count"]),
+                device_ids: sorted(strings(&request["DeviceIDs"])),
+                capabilities: array(&request["Capabilities"])
+                    .iter()
+                    .map(|set| sorted(strings(set)))
+                    .collect(),
+                options: string_map(&request["Options"]),
+            })
+            .collect(),
+    )
+}
+
 /// For `skip_serializing_if`: a member that is `false` is left out, so a
 /// profile without project mounts serialises as it always has.
 #[expect(
@@ -768,8 +827,14 @@ pub struct NormalisedProfile {
     pub security_opt: Vec<String>,
     /// `HostConfig.Privileged`.
     pub privileged: bool,
-    /// `HostConfig.Devices`, as `host:container`.
+    /// `HostConfig.Devices`, as `host:container`; always empty.
     pub devices: Vec<String>,
+    /// `HostConfig.DeviceRequests`: empty, or for a workspace worker on a
+    /// runner given `--workspace-gpu`, one `cdi` request naming exactly
+    /// those devices. A container holding any other request (another
+    /// driver, a count, capabilities, a device not configured) differs.
+    #[serde(default)]
+    pub device_requests: Vec<ProfileDeviceRequest>,
     /// `HostConfig.NetworkMode`.
     pub network_mode: String,
     /// `HostConfig.PidMode`; an empty value reads `private`.
@@ -850,6 +915,10 @@ impl NormalisedProfile {
         check("security_opt", self.security_opt == other.security_opt);
         check("privileged", self.privileged == other.privileged);
         check("devices", self.devices == other.devices);
+        check(
+            "device_requests",
+            self.device_requests == other.device_requests,
+        );
         check("network_mode", self.network_mode == other.network_mode);
         check("pid_mode", self.pid_mode == other.pid_mode);
         check("ipc_mode", self.ipc_mode == other.ipc_mode);
@@ -989,6 +1058,7 @@ pub fn expected(spec: &ContainerSpec) -> NormalisedProfile {
         ),
         privileged: false,
         devices: Vec::new(),
+        device_requests: expected_device_requests(spec),
         network_mode: spec.network_mode.clone(),
         pid_mode: namespace_mode(&spec.pid_mode),
         ipc_mode: spec.ipc_mode.clone(),
@@ -1199,6 +1269,7 @@ pub fn normalise(inspect: &Value) -> Result<NormalisedProfile, NormaliseError> {
                 )
             })
             .collect(),
+        device_requests: device_requests_of(&host["DeviceRequests"]),
         network_mode: text(&host["NetworkMode"]),
         pid_mode: namespace_mode(&text(&host["PidMode"])),
         ipc_mode: text(&host["IpcMode"]),
