@@ -17,7 +17,7 @@ sources:
   - crates/stratum-controller/src/clock.rs
   - crates/stratum-controller/src/fsutil.rs
   - crates/stratum-controller/src/token.rs
-verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers
@@ -42,7 +42,7 @@ flowchart TB
     subgraph CORE["Composition"]
         LIB["lib.rs: module list<br/>lib.rs:343"]
         SRV["server.rs: start and App<br/>server.rs:1079"]
-        BOOT["boot.rs: boot<br/>boot.rs:301"]
+        BOOT["boot.rs: boot<br/>boot.rs:317"]
     end
     subgraph EDGE["Edge of the process"]
         LST["listener.rs: Limited<br/>listener.rs:108"]
@@ -80,21 +80,21 @@ sequenceDiagram
     participant CLI as run<br/>main.rs:656
     participant ST as start<br/>server.rs:1079
     participant LK as acquire<br/>statelock.rs:107
-    participant BT as boot<br/>boot.rs:301
+    participant BT as boot<br/>boot.rs:317
     participant TK as ensure<br/>token.rs:109
     CLI->>ST: ServeOptions (main.rs:445)
     ST->>LK: lock_state_dir on a blocking thread (server.rs:1242)
     Note over LK: INVARIANT: non-blocking exclusive flock,<br/>a second holder is refused, statelock.rs:116
     LK-->>ST: StateLock
     ST->>BT: boot on the same thread (server.rs:1087)
-    Note over BT: refuse any v1 key material<br/>in the state directory, boot.rs:317
-    BT->>BT: open store, settle node key (boot.rs:339)
-    Note over BT: signer unreachable but the store names the node:<br/>start with signer degraded, boot.rs:344
-    BT->>BT: verify audit chain, degraded audit (boot.rs:362)
-    BT->>TK: bootstrap token (boot.rs:366)
-    BT->>BT: reconcile stratum.toml (boot.rs:367)
-    BT->>BT: head revision becomes active (boot.rs:376)
-    BT->>BT: clean backup staging (boot.rs:398)
+    Note over BT: refuse any v1 key material<br/>in the state directory, boot.rs:333
+    BT->>BT: open store, settle node key (boot.rs:355)
+    Note over BT: signer unreachable but the store names the node:<br/>start with signer degraded, boot.rs:360
+    BT->>BT: verify audit chain, degraded audit (boot.rs:378)
+    BT->>TK: bootstrap token (boot.rs:382)
+    BT->>BT: reconcile stratum.toml (boot.rs:383)
+    BT->>BT: head revision becomes active (boot.rs:392)
+    BT->>BT: clean backup staging (boot.rs:414)
     BT-->>ST: Booted
     ST->>ST: setup_pods, bind TCP, build App (server.rs:1096)
     ST->>ST: spawn router and background tasks (server.rs:1194)
@@ -102,7 +102,7 @@ sequenceDiagram
 
 **What it shows.** The order of the start, from the lock to the first listening socket. Everything before the TCP bind can fail the start; after the bind, only background tasks remain.
 
-**Why it is this way.** The lock is taken before boot so that a controller still draining under the old lock cannot overlap the new one (comment at `crates/stratum-controller/src/server.rs:1092`). The signer is settled before the audit check so that the node DID the store records is checked against the signer's key before anything is served (`crates/stratum-controller/src/boot.rs:339`). D06 owns the store; the order here is recorded in the `lib.rs` crate documentation, steps 1 to 8 (`crates/stratum-controller/src/lib.rs:160`).
+**Why it is this way.** The lock is taken before boot so that a controller still draining under the old lock cannot overlap the new one (comment at `crates/stratum-controller/src/server.rs:1092`). The signer is settled before the audit check so that the node DID the store records is checked against the signer's key before anything is served (`crates/stratum-controller/src/boot.rs:355`). D06 owns the store; the order here is recorded in the `lib.rs` crate documentation, steps 1 to 8 (`crates/stratum-controller/src/lib.rs:160`).
 
 **Drift:** the boot order in the crate documentation (`crates/stratum-controller/src/lib.rs:155`) lists eight steps and none of them is the state directory lock, which is described separately (`crates/stratum-controller/src/lib.rs:143`) and taken in `start` before `boot` runs (`crates/stratum-controller/src/server.rs:1086`); a reader of `boot` alone does not see it. Step 1 of that list, the non-loopback `--listen` refusal, likewise runs in `lock_state_dir` before the lock is taken (`crates/stratum-controller/src/server.rs:1247`), not in `boot`.
 
@@ -192,7 +192,7 @@ flowchart TB
 
 **What it shows.** How the work services change the readiness answer. Without a runner the answer is the base status. With one, an unreachable runner, a runner that belongs to another node, or an unreachable proxy turns a configured node's answer into `degraded` with HTTP 503. The runner and proxy facts are added to the body either way.
 
-**Why it is this way.** An unconfigured node is never degraded by the work services: setup claims only a node that reports `unconfigured`, and neither service can be expected before the claim (found in a host trial, recorded at `crates/stratum-controller/src/readiness_work.rs:174`). `boot` contributes `signer`, `audit` and `projection` to the degraded set (`crates/stratum-controller/src/boot.rs:360`, `crates/stratum-controller/src/boot.rs:364`, `crates/stratum-controller/src/boot.rs:369`).
+**Why it is this way.** An unconfigured node is never degraded by the work services: setup claims only a node that reports `unconfigured`, and neither service can be expected before the claim (found in a host trial, recorded at `crates/stratum-controller/src/readiness_work.rs:174`). `boot` contributes `signer`, `audit` and `projection` to the degraded set (`crates/stratum-controller/src/boot.rs:376`, `crates/stratum-controller/src/boot.rs:380`, `crates/stratum-controller/src/boot.rs:385`).
 
 **Invariant:** a runner that answers for a different node is treated as unusable (`node_matches` must be `Some(true)`, `crates/stratum-controller/src/readiness_work.rs:64`).
 
