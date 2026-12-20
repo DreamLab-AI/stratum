@@ -68,7 +68,21 @@ fn setup(path: std::path::PathBuf) -> (WorkNode, [String; 2]) {
     )
 }
 
-fn invoke(work: &WorkNode, app: &str, tool: &str, body: &Value, listener: &UnixListener) -> Value {
+#[derive(Clone, Copy, PartialEq)]
+enum Pause {
+    Worker,
+    Broker,
+    After,
+}
+
+fn invoke(
+    pause: Pause,
+    work: &WorkNode,
+    app: &str,
+    tool: &str,
+    body: &Value,
+    listener: &UnixListener,
+) -> Value {
     let node = &work.node;
     let request = node.tenant_req(&tenant_a(), "POST", PATH, Some(body.to_string().as_bytes()));
     let mut proxy = work.scripted_proxy(1);
@@ -109,15 +123,19 @@ fn invoke(work: &WorkNode, app: &str, tool: &str, body: &Value, listener: &UnixL
             !call.is_null()
         });
         assert_eq!(call["tool"], tool, "fixed tool");
-        let q = &call["arguments"]["stratum_provider"];
-        assert_eq!(q["data_class"], "private", "private data only");
-        if tool == "shared_speech" {
-            assert_eq!(q["voice"], "jarvis", "explicit Jarvis alias");
-        } else {
-            assert!(q.get("voice").is_none(), "no transcription selector");
+        check_arguments(&call, tool);
+        if pause == Pause::Worker {
+            check_paused(work, &created.id, body);
         }
         let reply = json!({"id":call["id"],"failed":false,"output":{"dispatch":true}});
-        assert_eq!(exchange(reply).status, 200, "veto cleared");
+        let status = exchange(reply).status;
+        if pause == Pause::Worker {
+            let refused = result.join().expect("request");
+            assert_eq!(refused.status, 409, "paused before dispatch");
+            assert!(listener.accept().is_err(), "no broker dispatch after pause");
+            return Value::Null;
+        }
+        assert_eq!(status, 200, "veto cleared");
         let mut peer = None;
         wait_for("broker connection", || {
             peer = listener.accept().ok();
@@ -127,24 +145,27 @@ fn invoke(work: &WorkNode, app: &str, tool: &str, body: &Value, listener: &UnixL
         let mut input = Vec::new();
         socket.read_to_end(&mut input).expect("read");
         let frame: Value = serde_json::from_slice(&input).expect("broker request");
-        assert_eq!(
-            frame["request"], call["arguments"],
-            "signed arguments preserved"
-        );
-        assert_eq!(frame["application"], app, "pinned application");
-        assert_eq!(frame["installation"], created.id, "current installation");
-        assert_eq!(
-            frame["owner"],
-            tenant_a().public().to_hex(),
-            "owner from signature"
-        );
+        check_frame(&frame, &call, app, &created.id);
         let output = broker(&frame);
+        if pause == Pause::Broker {
+            check_paused(work, &created.id, body);
+        }
         let response = json!({"dispatch":frame["dispatch"],"output":output});
         socket
             .write_all(response.to_string().as_bytes())
             .expect("response");
         drop(socket);
         let answer = result.join().expect("request");
+        if pause == Pause::Broker {
+            assert_eq!(answer.status, 409, "paused during dispatch");
+            assert!(
+                !answer
+                    .text()
+                    .contains(output["data"].as_str().expect("audio")),
+                "no released audio"
+            );
+            return Value::Null;
+        }
         assert_eq!(answer.status, 200, "accepted voice response");
         assert_eq!(
             answer.header("cache-control"),
@@ -155,8 +176,20 @@ fn invoke(work: &WorkNode, app: &str, tool: &str, body: &Value, listener: &UnixL
         output
     });
     assert_eq!(node.tenant(&request).status, 409, "refuse replay");
-    check_paused(work, &created.id, body);
+    if pause == Pause::After {
+        check_paused(work, &created.id, body);
+    }
     output
+}
+
+fn check_arguments(call: &Value, tool: &str) {
+    let q = &call["arguments"]["stratum_provider"];
+    assert_eq!(q["data_class"], "private", "private data only");
+    if tool == "shared_speech" {
+        assert_eq!(q["voice"], "jarvis", "explicit Jarvis alias");
+    } else {
+        assert!(q.get("voice").is_none(), "no transcription selector");
+    }
 }
 
 fn check_paused(work: &WorkNode, id: &str, body: &Value) {
@@ -223,9 +256,23 @@ fn signed_voice_requires_workspace_live_consent_and_fresh_signature() {
         400,
         "arbitrary URL rejected"
     );
-    let audio = invoke(&work, &speech, "shared_speech", &tts, &listener);
+    let audio = invoke(
+        Pause::After,
+        &work,
+        &speech,
+        "shared_speech",
+        &tts,
+        &listener,
+    );
     let stt = json!({"op":"transcribe","data":clip(&audio)});
-    let transcript = invoke(&work, &asr, "shared_transcribe", &stt, &listener);
+    let transcript = invoke(
+        Pause::After,
+        &work,
+        &asr,
+        "shared_transcribe",
+        &stt,
+        &listener,
+    );
     assert!(transcript["text"].is_string(), "editable text only");
     assert!(listener.accept().is_err(), "no extra dispatch");
     for name in ["stratum.db", "stratum.db-wal"] {
@@ -318,4 +365,32 @@ fn attach_advertises_voice_only_to_a_member_with_both_ready_tools() {
         "pause"
     );
     assert_eq!(advertised(), None, "withdraw readiness on pause");
+}
+
+fn check_frame(frame: &Value, call: &Value, app: &str, id: &str) {
+    assert_eq!(
+        frame["request"], call["arguments"],
+        "signed arguments preserved"
+    );
+    assert_eq!(frame["application"], app, "pinned application");
+    assert_eq!(frame["installation"], id, "current installation");
+    assert_eq!(
+        frame["owner"],
+        tenant_a().public().to_hex(),
+        "owner from signature"
+    );
+}
+
+#[test]
+fn pause_blocks_pending_dispatch_and_pending_audio() {
+    for pause in [Pause::Worker, Pause::Broker] {
+        let tmp = tempfile::tempdir_in("/tmp").expect("private test");
+        let path = tmp.path().join("test.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let (work, [speech, _]) = setup(path);
+        let tts = json!({"op":"speak","voice":"jarvis","text":"Ready."});
+        let output = invoke(pause, &work, &speech, "shared_speech", &tts, &listener);
+        assert!(output.is_null(), "paused call returned output");
+    }
 }

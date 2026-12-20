@@ -685,7 +685,7 @@ fn attach(
         ));
     }
     tracing::info!(member = %signer, slot = %slot, session = %request.session, "issued workspace attach ticket");
-    let voice = super::installations::voice_available(app, signer, generation, now)
+    let voice = super::installations::voice_available(app, signer, generation, app.clock.now())
         .unwrap_or(false)
         .then_some(true);
     Ok(json(
