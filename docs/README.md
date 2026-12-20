@@ -35,6 +35,7 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 - [Agentbox retirement](design/agentbox-retirement.md): the plan for replacing the running fleet.
 - [Host services for a member](design/host-reconciler.md): a draft decision for one host command per member.
 - [A departed member's host services](design/member-retirement.md): a draft decision for retiring them after a purge.
+- [A browser for each member](design/member-browser.md): a draft proposal for one runner-owned browser container per member.
 - [Agent runtime](design/agent-runtime.md): tenants, agents, harnesses and model providers.
 - [Knowledge and history](design/knowledge-and-history.md): DID ownership, pod history and the governed graph.
 - [Design archive](design/archive/): superseded notes, kept for history.
