@@ -133,6 +133,11 @@ To remove an entry or narrow it to `ro`, change it, check the file and recreate 
   - A linked worktree's `.git` is a file naming `<repository>/.git/worktrees/<name>` by its host path, and the repository records the worktree's host path in turn.
   - Mount both the repository and each worktree, at their own paths (the default destination), read-write. Otherwise `git status` in the worktree fails.
   - The two are siblings (`/srv/projects/example` and `/srv/projects/example-feature`), never one inside the other, because nested sources are refused.
+- **Never run `git worktree prune` in a workspace on a mounted repository.**
+  - The workspace sees only its mounts. Every worktree of a mounted repository whose directory is not mounted (a host worktree elsewhere, another workspace's `/tmp`) has a record whose directory does not exist from inside, so `git worktree list` marks it `prunable` and `git worktree prune` deletes the record, though the worktree is alive on the host. Its branch, commits and files stay, but the worktree is cut off from the repository, and `git worktree repair` cannot restore a deleted record. To recover on the host, move the directory aside, run `git worktree add <path> <branch>` from the repository, and copy the old directory's uncommitted files back without its `.git` file (`rsync -a --exclude=.git <path>.old/ <path>/`).
+  - Prune on the host, where the directories can be judged, and read `git worktree prune -n -v` first.
+  - `git gc`, which also runs automatically, prunes such records too once their metadata is three months old (`gc.worktreePruneExpire`, default `3.months.ago`). Setting it to `never` stops that, but not an explicit `git worktree prune`, which ignores it (observed with git 2.39, 20 December 2026).
+  - A worktree that must survive any prune can be locked on the host: `git worktree lock --reason "<why>" <path>`. A locked record is kept by both, and shows as `locked`, not `prunable`, in the workspace.
 - **"Dubious ownership".**
   - Files owned on the host by the operator's uid show in the workspace as an unmapped uid (`nobody`), so git refuses to work in the repository.
   - Run `git config --global --add safe.directory /srv/projects/example` in the workspace.

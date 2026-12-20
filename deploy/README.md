@@ -1595,6 +1595,10 @@ On a workhorse image the attach script points `TMPDIR` at `/cache/tmp`, and noth
 
 **Still open, and the owner's to decide:** whether the answer to an unbounded `/cache/tmp` is a size quota on the cache volume or this expiry (or both). This change makes no such choice; it only offers the expiry, off by default. An expiry frees space only after the period, so it does not stop a single busy week from filling a full filesystem; a quota does, at the cost of failed builds when it is reached.
 
+### Git worktrees on mounted repositories
+
+In a workspace, `git worktree list` on a [project-mounted](../docs/guides/project-mounts.md#git-in-the-workspace) repository marks as `prunable` every worktree whose directory is not mounted there, so `git worktree prune` in the workspace deletes the records of worktrees that are alive on the host. Prune on the host only, and lock long-lived host worktrees (`git worktree lock --reason "<why>" <path>`): a locked record survives both `git worktree prune` and `git gc`. The image sets no `gc.worktreePruneExpire`; setting it to `never` would stop `git gc` from pruning but not an explicit prune, so it is not shipped.
+
 ## Check what the host can reach
 
 The pod server must not be reachable from the host:
