@@ -782,13 +782,14 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
                 args.session.clone(),
             ],
         };
-        let pty = self.backend.exec_pty(&existing.id, &spec).await?;
         let (cols, rows) = clamp_term_size(args.cols, args.rows);
+        let mut windows = Windows::new(existing.id.clone(), args.session.clone(), (cols, rows));
+        let spec = windows
+            .supervise(spec)
+            .ok_or_else(|| workspace_unavailable("container", "workspace client unavailable"))?;
+        let pty = self.backend.exec_pty(&existing.id, &spec).await?;
         let _ = self.backend.resize_exec(&pty.exec_id, cols, rows).await;
-        Ok((
-            pty,
-            Windows::new(existing.id, args.session.clone(), (cols, rows)),
-        ))
+        Ok((pty, windows))
     }
 
     /// Relays framed `stratum-pty` messages over `stream` to and from `pty`
@@ -884,7 +885,7 @@ async fn relay_frames<B, S>(
     stream: S,
     pty: PtySession,
     limit: Duration,
-    windows: Option<Windows>,
+    mut windows: Option<Windows>,
 ) -> RelayEnd
 where
     B: RuntimeBackend,
@@ -906,7 +907,7 @@ where
             &mut sock_read,
             &mut input,
             limit,
-            windows,
+            windows.as_mut(),
             tx,
         );
         tokio::pin!(out, inp);
@@ -931,6 +932,9 @@ where
         .await;
     }
     let _ = tokio::time::timeout(limit, sock_write.shutdown()).await;
+    if let Some(view) = windows.as_mut() {
+        view.release(backend, 0).await;
+    }
     reason
 }
 
@@ -995,7 +999,7 @@ async fn pump_input<B, R>(
     sock_read: &mut R,
     input: &mut std::pin::Pin<Box<dyn AsyncWrite + Send>>,
     limit: Duration,
-    mut windows: Option<Windows>,
+    mut windows: Option<&mut Windows>,
     events: mpsc::Sender<ViewEvent>,
 ) -> RelayEnd
 where
@@ -1042,10 +1046,16 @@ where
                         p.output
                     });
                     permit.send((reply, next));
+                    view.release(backend, 1).await;
                 }
             }
-            pty_frame::DATA if windows.as_ref().is_some_and(Windows::paused) => {}
+            pty_frame::DATA if windows.as_deref().is_some_and(Windows::paused) => {}
             pty_frame::DATA => {
+                if let Some(view) = windows.as_deref() {
+                    if !view.accepts_input(backend).await {
+                        return RelayEnd::ProtocolError;
+                    }
+                }
                 let write = async {
                     input.write_all(&payload).await?;
                     let _ = input.flush().await;

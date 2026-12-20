@@ -27,3 +27,11 @@ Processes and their screen contents are still shared with anyone viewing that sa
 ## Verification
 
 Run `cargo test --locked -p stratum-controller -p stratum-runner -p stratum-work-wire --lib`. With Python 3 and tmux, run `cargo test --locked -p stratum-runner --lib real_private_view -- --ignored`. The latter uses two disposable local PTYs and a temporary socket. Before rollout exercise the deployed worker image through the gate, including a second attached client, target closure, resize, account revocation and disconnect cleanup.
+
+### Docker lifecycle and review
+
+Docker can retain a tmux client after both halves of its PTY socket close. Each attached exec therefore runs under a small Bash supervisor with a random, mode-0600 FIFO in the worker's private `/run/tmux`. The runner signals that channel through a separate bounded exec on retirement, failed upgrade, failed switch and normal stream teardown. Only the child of that supervisor receives the hangup. There is no lookup by mutable tty number. The workspace needs Bash 5.1 or newer and `mkfifo`. A daemon outage or a killed runner can still prevent cleanup. Do not treat loss of a transport as proof that a process exited.
+
+A review found that a native tmux command could change the private session while the source still listed the original window. The runner now checks both session identities, source membership, attachment and the sole linked window on resume, refresh, switch and before forwarding each private-view input frame. This costs two concurrent metadata execs per private input frame. Prefer framed submissions and measure latency before enabling high-rate input. As with an ordinary terminal, external actions can race the interval between the last snapshot and a PTY write. This is not an exclusive lock on an application.
+
+Run the [disposable Docker test](../../crates/stratum-runner/src/workspaces/windows/live.rs) on a test machine with a trusted local workspace image, using `D30_IMAGE=<local-tag> cargo test --locked -p stratum-runner --lib live_views -- --ignored --nocapture`. The fixture creates its own container with no network, host bind mounts or member keys. It uses tmux metadata and synthetic tee sinks. See the [December host evidence](../evidence/d30-docker.md).

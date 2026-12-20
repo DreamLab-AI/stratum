@@ -311,7 +311,7 @@ async fn attach_workspace<B: RuntimeBackend, C: CgroupReader>(
         Ok(args) => args,
         Err(refusal) => return refusal.into_response(),
     };
-    let (pty, windows) = match runner.open_workspace_pty(&args).await {
+    let (pty, mut windows) = match runner.open_workspace_pty(&args).await {
         Ok(pty) => pty,
         Err(refusal) => {
             tracing::info!(
@@ -328,6 +328,8 @@ async fn attach_workspace<B: RuntimeBackend, C: CgroupReader>(
         if let Ok(upgraded) = on_upgrade.await {
             let io = TokioIo::new(upgraded);
             runner_for_task.relay_pty(io, pty, windows).await;
+        } else {
+            windows.release(&runner_for_task.backend, 0).await;
         }
     });
     match Response::builder()
