@@ -306,7 +306,8 @@ jobs:
           { grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' deploy scripts; grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' crates --include='*.sh'; } | sort | xargs shellcheck -S warning
       - run: docker compose version
       - run: STRATUM_INSTANCE_TEST_COMPOSE=1 deploy/host/tests/stratum-instance-test.sh
-      - run: deploy/host/tests/stratum-host-test.sh
+      # `cargo test` above built stratum-hub: item 11 also runs against it.
+      - run: HOST_TEST_HUB_BIN="$PWD/target/debug/stratum-hub" deploy/host/tests/stratum-host-test.sh
       - run: deploy/host/tests/stratum-node-daemon-test.sh
       - run: deploy/host/tests/stratum-memory-provision-test.sh
       - run: deploy/host/tests/stratum-memory-backup-test.sh

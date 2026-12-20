@@ -198,3 +198,63 @@ fn reviewed_routes_are_checked_before_binding_in_both_modes() {
     assert!(empty.status.success(), "{:?}", empty.stderr);
     assert_eq!(empty.stdout, b"none\n");
 }
+
+/// D22: `--check --max-tenants N` refuses a node-shared server holding a
+/// credential file when N is above 1, and names a missing scope.
+#[test]
+fn check_applies_d22_with_max_tenants() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("consultant.env");
+    std::fs::write(&env_file, "API_KEY=never-printed\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let file = dir.path().join("hub.toml");
+    let write = |scope: &str| {
+        std::fs::write(
+            &file,
+            format!(
+                "socket_dir = {:?}\n[[server]]\nname = \"consultant\"\nkind = \"resident\"\n\
+                 command = \"/bin/true\"\n{scope}env_file = {:?}\n",
+                dir.path().join("sockets").display().to_string(),
+                env_file.display().to_string()
+            ),
+        )
+        .unwrap();
+    };
+    let check = |max_tenants: &str| {
+        Command::new(env!("CARGO_BIN_EXE_stratum-hub"))
+            .arg("--config")
+            .arg(&file)
+            .args(["--check", "--max-tenants", max_tenants])
+            .output()
+            .unwrap()
+    };
+
+    write("");
+    let one = check("1");
+    assert!(one.status.success(), "{:?}", one.stderr);
+    let warning = String::from_utf8(one.stderr).unwrap();
+    assert!(
+        warning.contains("consultant") && warning.contains("declares no scope"),
+        "{warning}"
+    );
+    let two = check("2");
+    assert!(!two.status.success() && two.stdout.is_empty());
+    let error = String::from_utf8(two.stderr).unwrap();
+    assert!(
+        error.contains("D22")
+            && error.contains("membership.max_tenants")
+            && error.contains("consultant"),
+        "{error}"
+    );
+    assert!(!error.contains("never-printed"), "{error}");
+
+    write("scope = \"member\"\n");
+    let member = check("2");
+    assert!(member.status.success(), "{:?}", member.stderr);
+    assert!(member.stderr.is_empty(), "declared: no warning");
+
+    let zero = check("0");
+    assert!(!zero.status.success(), "max_tenants is at least 1");
+}

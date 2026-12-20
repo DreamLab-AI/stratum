@@ -26,6 +26,10 @@ struct Args {
     /// Require exactly this comma-separated set of kind:name entries, or "none".
     #[arg(long, value_name = "SET")]
     expect_servers: Option<String>,
+    /// The node's `membership.max_tenants` from `stratum.toml`. Above 1, refuse
+    /// any node-shared server that holds an `env_file` (decision D22).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    max_tenants: Option<u32>,
 }
 
 #[tokio::main]
@@ -35,6 +39,9 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     let config = Config::load(&args.config).context("configuration")?;
+    if let Some(max_tenants) = args.max_tenants {
+        config.check_tenancy(max_tenants).context("configuration")?;
+    }
     if args.list_servers || args.expect_servers.is_some() {
         let mut routes = Vec::new();
         for server in config.servers() {
@@ -68,7 +75,13 @@ async fn main() -> Result<()> {
             return Ok(());
         }
     }
+    // On standard error, so the socket list on standard output is unchanged.
+    let warnings = config.scope_warnings();
     if args.check {
+        let mut err = std::io::stderr().lock();
+        for warning in &warnings {
+            writeln!(err, "warning: {warning}")?;
+        }
         let mut out = std::io::stdout().lock();
         for path in config.socket_paths() {
             writeln!(out, "{}", path.display())?;
@@ -78,6 +91,9 @@ async fn main() -> Result<()> {
     // Before the sockets are bound: a stop at any later time is held until
     // `wait`, so it reaches the graceful shutdown.
     let mut stop = StopSignals::install()?;
+    for warning in &warnings {
+        tracing::warn!("{warning}");
+    }
     let hub = Hub::start(&config).context("start")?;
     stop.wait().await;
     tracing::info!("shutting down");

@@ -46,6 +46,11 @@ pub enum ConfigError {
     /// A setting is present but refused.
     #[error("invalid configuration: {0}")]
     Invalid(String),
+    /// A node-shared server holds a credential file on a node that may admit
+    /// more than one tenant, which decision D22 forbids. Returned only by
+    /// [`Config::check_tenancy`].
+    #[error("refused by D22: {0}")]
+    SharedCredentials(String),
 }
 
 fn widen(n: usize) -> u64 {
@@ -194,6 +199,37 @@ pub(crate) enum StderrMode {
     Journal,
 }
 
+/// Whom a server's tools and credentials serve: the `scope` key of a
+/// `[[server]]` table (decision D22, ruled on 20 December 2026).
+///
+/// The hub cannot see which workspaces mount its socket directory, so the
+/// scope is the operator's declaration, and [`Config::check_tenancy`] holds
+/// the node to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Scope {
+    /// `scope = "node"`: shared by every member whose workspace mounts the
+    /// hub's socket directory. This is also how a server with no `scope` key
+    /// is read, because it is the reading that refuses more.
+    Node,
+    /// `scope = "member"`: the hub's socket directory is mounted into one
+    /// member's workspace only, so its servers and credentials serve that
+    /// member alone (a private hub, as in the pod applications guide).
+    Member,
+}
+
+impl Scope {
+    /// The value as written in `hub.toml`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Member => "member",
+        }
+    }
+}
+
 /// One validated server entry.
 ///
 /// `Debug` shows environment values as `***`, so a server can be logged
@@ -211,6 +247,8 @@ pub struct Server {
     pub(crate) group: Option<IdSpec>,
     pub(crate) stderr: StderrMode,
     pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) scope: Scope,
+    pub(crate) scope_declared: bool,
 }
 
 impl std::fmt::Debug for Server {
@@ -228,6 +266,8 @@ impl std::fmt::Debug for Server {
             .field("group", &self.group)
             .field("stderr", &self.stderr)
             .field("idle_timeout", &self.idle_timeout)
+            .field("scope", &self.scope)
+            .field("scope_declared", &self.scope_declared)
             .finish()
     }
 }
@@ -243,6 +283,28 @@ impl Server {
     #[must_use]
     pub fn kind(&self) -> ServerKind {
         self.kind
+    }
+
+    /// Whom the server serves: the declared `scope`, or [`Scope::Node`] when
+    /// the entry declares none.
+    #[must_use]
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// Whether the entry has a `scope` key. When it has none,
+    /// [`scope`](Self::scope) is [`Scope::Node`] by default.
+    #[must_use]
+    pub fn scope_declared(&self) -> bool {
+        self.scope_declared
+    }
+
+    /// Whether the server is given a credential file (`env_file`). The hub
+    /// treats every `env_file` as holding credentials; `env` values are
+    /// documented as not secret.
+    #[must_use]
+    pub fn holds_credential_file(&self) -> bool {
+        self.env_file.is_some()
     }
 }
 
@@ -318,6 +380,7 @@ struct RawServer {
     #[serde(default = "default_stderr")]
     stderr: StderrMode,
     idle_timeout_secs: Option<u64>,
+    scope: Option<Scope>,
 }
 
 fn default_stderr() -> StderrMode {
@@ -404,6 +467,70 @@ impl Config {
     #[must_use]
     pub fn servers(&self) -> &[Server] {
         &self.servers
+    }
+
+    /// Applies D22 for a node whose `membership.max_tenants` (in
+    /// `stratum.toml`) is `max_tenants`: while the node may admit more than
+    /// one tenant, no server of [`Scope::Node`] may hold a credential file.
+    ///
+    /// A server with no `scope` key counts as [`Scope::Node`]. The hub has no
+    /// access to the node configuration, so the caller supplies the value;
+    /// `stratum-host.sh check` passes it as `--max-tenants`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::SharedCredentials`], naming every such server, the
+    /// setting and the ways out. The message never includes a credential.
+    pub fn check_tenancy(&self, max_tenants: u32) -> Result<(), ConfigError> {
+        if max_tenants <= 1 {
+            return Ok(());
+        }
+        let shared: Vec<String> = self
+            .servers
+            .iter()
+            .filter(|s| s.scope == Scope::Node && s.holds_credential_file())
+            .map(|s| {
+                if s.scope_declared {
+                    format!("{} (scope = \"node\")", s.name)
+                } else {
+                    format!(
+                        "{} (declares no scope, so it is read as scope = \"node\")",
+                        s.name
+                    )
+                }
+            })
+            .collect();
+        if shared.is_empty() {
+            return Ok(());
+        }
+        Err(ConfigError::SharedCredentials(format!(
+            "node-shared hub server {} holds a credential file (env_file), and a node may not \
+             admit a second member while one does, but membership.max_tenants in stratum.toml \
+             is {max_tenants}. Set membership.max_tenants = 1; or move the credential into a \
+             per-installation application (stratum app secret set) and remove the env_file; or, \
+             only if this hub's socket directory is mounted into one member's workspace, \
+             declare scope = \"member\" for the server",
+            shared.join(", ")
+        )))
+    }
+
+    /// One line for each server that holds a credential file and declares no
+    /// `scope`, telling the operator it is read as `scope = "node"` and to
+    /// declare it. `stratum-hub --check` prints these to standard error.
+    #[must_use]
+    pub fn scope_warnings(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .filter(|s| !s.scope_declared && s.holds_credential_file())
+            .map(|s| {
+                format!(
+                    "server {} holds a credential file (env_file) and declares no scope; it is \
+                     read as scope = \"node\" (D22). Declare scope = \"node\" or \
+                     scope = \"member\" in its [[server]] table",
+                    s.name
+                )
+            })
+            .collect()
     }
 
     /// The resident listener's socket, `<socket_dir>/stratum-hub-<port>.sock`.
@@ -568,6 +695,7 @@ fn validate_server(raw: RawServer) -> Result<Server, ConfigError> {
         )));
     }
     let idle_timeout = idle_timeout(&name, raw.idle_timeout_secs, kind)?;
+    let scope_declared = raw.scope.is_some();
     Ok(Server {
         name,
         kind,
@@ -580,6 +708,8 @@ fn validate_server(raw: RawServer) -> Result<Server, ConfigError> {
         group,
         stderr: raw.stderr,
         idle_timeout,
+        scope: raw.scope.unwrap_or(Scope::Node),
+        scope_declared,
     })
 }
 

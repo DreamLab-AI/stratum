@@ -69,6 +69,7 @@ env_file = "/etc/stratum/hub/web-researcher.env"   # root-owned, 0600, KEY=value
 env = { LOG_LEVEL = "warn" }
 user = "stratum-mcp"          # an unprivileged user; a server left as root can read the host
 working_dir = "/var/lib/stratum-hub/web-researcher"
+scope = "node"                # or "member" for a hub mounted into one member's workspace; unset reads as "node"
 
 [[server]]
 name = "catalogue-session"

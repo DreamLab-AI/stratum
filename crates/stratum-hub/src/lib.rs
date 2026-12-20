@@ -116,6 +116,6 @@ mod resident;
 mod rpc;
 mod socket;
 
-pub use config::{Config, ConfigError, Limits, Server, ServerKind, DEFAULT_PORT};
+pub use config::{Config, ConfigError, Limits, Scope, Server, ServerKind, DEFAULT_PORT};
 pub use hub::{Hub, HubHandle};
 pub use socket::StartError;

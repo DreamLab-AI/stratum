@@ -64,6 +64,15 @@ working_dir = "/var/lib/stratum-hub/web-researcher"
 # the user first:  useradd --system --no-create-home --shell /usr/sbin/nologin stratum-mcp
 # working_dir must be one that user may write to; the hub does not chown it.
 user = "stratum-mcp"
+# Whom the server serves (decision D22). "node": every workspace that mounts
+# socket_dir reaches it. "member": this hub's socket_dir is mounted into one
+# member's workspace only (a private hub, docs/guides/pod-applications.md).
+# Any other value is refused. A server with no scope is read as "node", and
+# `stratum-hub --check` names it if it holds an env_file. A node-scoped server
+# with an env_file is allowed only while the node admits one tenant: check with
+#   stratum-hub --check --config /etc/stratum/hub.toml --max-tenants <membership.max_tenants>
+# or `stratum-host.sh check ... --hub-config /etc/stratum/hub.toml --max-tenants N`.
+scope = "node"
 # What the hub does with the child's standard error. "count" (the default)
 # reads and discards it and logs only how many lines and bytes there were,
 # because a server's stderr often holds tool arguments or credentials and the
