@@ -21,7 +21,7 @@ sources:
   - crates/stratum-deploy/src/state.rs
   - crates/stratum-deploy/src/ui.rs
   - crates/stratum-deploy/src/sanitize.rs
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers
