@@ -303,6 +303,20 @@ JSON
   fi
 fi
 
+# Reconnect only an opted-in member, after projecting the environment and
+# before any tab can run codex resume. Codex owns locking and stale sockets.
+start_codex_daemon() {
+  local settings="${CODEX_HOME:-$HOME/.codex}/app-server-daemon/settings.json"
+  [ "$WORKHORSE" = 1 ] && [ -f "$settings" ] || return 0
+  command -v codex >/dev/null && command -v jq >/dev/null || return 0
+  jq -es 'length == 1 and .[0].remoteControlEnabled == true' "$settings" >/dev/null 2>&1 || return 0
+  # Never take over the attach terminal or require a running daemon to log in.
+  if ! timeout -k 2s 15s codex app-server daemon start </dev/null >/dev/null 2>&1; then
+    echo "Codex daemon start failed. Check codex app-server daemon version." >&2
+  fi
+}
+start_codex_daemon
+
 # Helper: choose default interactive shell (fish if installed, else bash)
 SHELL_BIN="/bin/bash"
 if [ -x /usr/bin/fish ]; then
