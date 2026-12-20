@@ -135,6 +135,16 @@ struct ServeArgs {
     /// Private operator broker for signed shared tools. Disabled by default.
     #[arg(long, env = "STRATUM_PROVIDER_SOCKET", requires_all = ["runner_socket", "proxy_socket_dir"])]
     provider_socket: Option<PathBuf>,
+    /// Owner-only file holding a secret key (64 hex digits or nsec) with
+    /// which every provider dispatch is signed, so a team memory store can
+    /// verify the member, generation and operation (`--team-controller`).
+    /// Without it the frame sent to the broker is unchanged.
+    #[arg(
+        long,
+        env = "STRATUM_PROVIDER_ATTESTATION_KEY",
+        requires = "provider_socket"
+    )]
+    provider_attestation_key: Option<PathBuf>,
     /// PEM CA bundle trusted for TLS 1.3 LAN federation relays (Step 4a).
     #[arg(long)]
     federation_ca_file: Option<PathBuf>,
@@ -450,6 +460,13 @@ fn serve(args: ServeArgs) -> Result<()> {
             "provider socket requires an absolute path"
         );
         options = options.with_provider_socket(path);
+    }
+    if let Some(path) = args.provider_attestation_key {
+        anyhow::ensure!(
+            path.is_absolute(),
+            "provider attestation key requires an absolute path"
+        );
+        options = options.with_provider_attestation_key(path);
     }
     #[cfg(debug_assertions)]
     if let Some(path) = args.test_clock_file {
@@ -779,6 +796,23 @@ mod tests {
             "state",
             "--provider-socket",
             "/run/provider/broker.sock"
+        ])
+        .is_err());
+        // The attestation key is opt-in and only means something with a broker.
+        let attestation = command
+            .find_subcommand("serve")
+            .expect("serve")
+            .get_arguments()
+            .find(|arg| arg.get_id() == "provider_attestation_key")
+            .expect("attestation key");
+        assert_eq!(attestation.get_default_values(), none);
+        assert!(Cli::try_parse_from([
+            "stratumd",
+            "serve",
+            "--state-dir",
+            "state",
+            "--provider-attestation-key",
+            "/run/provider/attest.key"
         ])
         .is_err());
     }

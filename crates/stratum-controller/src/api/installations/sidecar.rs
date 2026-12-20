@@ -6,8 +6,9 @@ use super::{
     Deserialize, Extension, IntoResponse, Posted, Refusal, RequestCtx, Response, State, StatusCode,
     Store, UnixTime, WakeCause,
 };
-use stratum_node_core::{ManifestProfile, OperationId};
+use stratum_node_core::{ManifestProfile, NostrSecretKey, OperationId};
 use stratum_store::SidecarOperation;
+use stratum_work_wire::attest;
 use stratum_work_wire::proxy::{Invocation, ToolReply};
 use tokio::sync::oneshot;
 
@@ -124,6 +125,34 @@ pub(super) async fn change(State(app): State<App>, Extension(ctx): Ctx) -> Respo
 
 mod provider;
 
+/// Adds the controller's signed attestation of the frame's owner,
+/// generation, dispatch, tool and operation (`attest`), so a service behind
+/// the operator broker can check them against this key rather than believe
+/// the broker. Returns `None`, and the frame is not sent, if a field is
+/// missing or no randomness is available.
+fn attested(frame: &mut serde_json::Value, key: &NostrSecretKey, now: UnixTime) -> Option<()> {
+    let mut aux = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(aux.as_mut_slice()).ok()?;
+    let op = frame["request"]["stratum_provider"]["input_type"]
+        .as_str()
+        .map(str::to_owned);
+    let json = attest::sign(
+        key,
+        &attest::Dispatch {
+            actor: frame["owner"].as_str()?,
+            generation: frame["generation"].as_u64()?,
+            dispatch: frame["dispatch"].as_str()?,
+            tool: frame["tool"].as_str()?,
+            op: op.as_deref(),
+        },
+        now,
+        &aux,
+    )
+    .ok()?;
+    frame["attestation"] = json.into();
+    Some(())
+}
+
 struct Wait {
     shared: Option<serde_json::Value>,
     lease: String,
@@ -217,7 +246,7 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
     let Ok(Ok(mut reply)) = tokio::time::timeout(crate::broker::TIMEOUT, wait.answer).await else {
         return ApiError::conflict("no answer, the operation may have run").into_response();
     };
-    if let Some(shared) = wait.shared.filter(|_| !reply.failed) {
+    if let Some(mut shared) = wait.shared.filter(|_| !reply.failed) {
         if reply.output != serde_json::json!({"dispatch":true}) {
             return ApiError::conflict("provider dispatch refused").into_response();
         }
@@ -239,6 +268,11 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
         ) {
             return ApiError::conflict("lease ended").into_response();
         }
+        if let Some(key) = &app.provider_attestation {
+            if attested(&mut shared, key, app.clock.now()).is_none() {
+                return ApiError::conflict("provider unavailable").into_response();
+            }
+        }
         let Some(output) = provider::request(path, &shared).await else {
             return ApiError::conflict("provider refused or unavailable").into_response();
         };
@@ -256,4 +290,55 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
         Ok(json(StatusCode::OK, &reply))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attest, attested, NostrSecretKey, UnixTime};
+
+    /// The attestation added to a provider frame names exactly the frame's
+    /// owner, generation, dispatch, tool and operation, signed by the
+    /// controller's key; the rest of the frame is untouched.
+    #[test]
+    fn a_provider_frame_carries_the_controllers_attestation_of_its_identity() {
+        let key = NostrSecretKey::from_hex(&"05".repeat(32)).expect("key");
+        let owner = "ab".repeat(32);
+        let dispatch = "cd".repeat(16);
+        let mut frame = serde_json::json!({
+            "owner":owner, "generation":6, "application":"app", "installation":"inst",
+            "lease":"l", "dispatch":dispatch, "tool":"shared_memory",
+            "request":{"stratum_provider":{"input_type":"put","input":"{}"}},
+        });
+        let before = frame.clone();
+        let now = UnixTime::from_secs(1_800_000_000);
+        attested(&mut frame, &key, now).expect("attested");
+        let json = frame["attestation"]
+            .as_str()
+            .expect("attestation")
+            .to_owned();
+        frame.as_object_mut().expect("object").remove("attestation");
+        assert_eq!(frame, before, "nothing else changes");
+        let seen = attest::verify(&json, &key.public(), now).expect("verifies");
+        assert_eq!(
+            (
+                seen.actor,
+                seen.generation,
+                seen.dispatch,
+                seen.tool,
+                seen.op
+            ),
+            (
+                owner,
+                6,
+                dispatch,
+                "shared_memory".to_owned(),
+                Some("put".to_owned())
+            )
+        );
+        let mut broken = serde_json::json!({"owner":"x","generation":"six"});
+        assert!(
+            attested(&mut broken, &key, now).is_none(),
+            "a malformed frame is not signed"
+        );
+    }
 }

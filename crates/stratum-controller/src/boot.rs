@@ -100,6 +100,10 @@ pub enum BootError {
     /// The federation TLS CA certificate bundle could not be loaded.
     #[error("federation TLS CA bundle could not be loaded: {0}")]
     FederationTls(String),
+    /// `--provider-attestation-key` could not be read as an owner-only file
+    /// holding one secret key (64 hex digits or nsec).
+    #[error("provider attestation key could not be loaded: {0}")]
+    ProviderAttestationKey(String),
     /// `--memory-grant-dir` is too long for a member's grant socket path,
     /// `<dir>/<64 hex digits>/memory-grant.sock`, to fit a Unix socket
     /// address (Step 4e).

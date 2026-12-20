@@ -1,26 +1,39 @@
 //! Dedicated team database. The broker alone holds the socket capability.
 //! Member sockets and the Agentbox corpus never participate in this path.
 //!
-//! What is trusted, and by whom it can be reached: the store believes the
-//! `actor`, `generation`, `dispatch`, `role`, `space` and `expires_at` of
-//! every call, and checks only their form. It cannot verify any of them:
-//! the member's NIP-98 signature is checked by the gate and the controller,
-//! which pass the owner, generation and dispatch unsigned to an operator
-//! broker over `--provider-socket`, and the broker adds the role, space and
-//! expiry from its own policy. No such broker ships in this repository.
-//! What the store does verify is its peer: [`admit`] refuses a connection
-//! from any account other than the one that owns the socket, which is the
-//! store's own and must be the broker's, so loosening the socket's mode
-//! after start does not let a member assert a role.
+//! What is trusted, and by whom it can be reached. The store verifies its
+//! peer: [`admit`] refuses a connection from any account other than the one
+//! that owns the socket, which is the store's own and must be the broker's,
+//! so loosening the socket's mode after start does not let a member in.
+//!
+//! Without `--team-controller` and `--team-grants` the store believes the
+//! `actor`, `generation`, `dispatch`, `role` and `expires_at` of every call
+//! and checks only their form: the member's NIP-98 signature is checked by
+//! the gate and the controller, which pass the owner, generation and
+//! dispatch to an operator broker over `--provider-socket`, and the broker
+//! adds the role and expiry from its own policy. No broker ships here.
+//!
+//! With both set, [`Verifier`] takes the identity from what the host side
+//! verifies instead: the `actor`, `generation`, `dispatch` and `op` must be
+//! the ones the controller signed in the call's `attestation`
+//! ([`stratum_work_wire::attest`]), fresh and not seen before, and the role
+//! and expiry are narrowed to the member's grant in an operator file the
+//! store's own account cannot write. The broker's `role` and `expires_at`
+//! become upper bounds; they can lower what a member may do, never raise it.
 use super::{fetch_embedding_with, parse_mode, Args, EmbedLimits, MemoryState, SchemaArg};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
+    io::Read as _,
     os::unix::fs::{MetadataExt as _, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+use stratum_node_core::{DidNostr, UnixTime};
+use stratum_work_wire::attest;
 use tokio::net::UnixStream;
 use tokio_postgres::{Row, Transaction};
 
@@ -45,6 +58,158 @@ pub(super) fn admit(stream: &UnixStream, owner: u32) -> Result<()> {
         "uid {peer} is not the team store's account ({owner}); only the broker running as that account may call it"
     );
     Ok(())
+}
+
+/// The largest grants file read, in bytes.
+const MAX_GRANTS_BYTES: u64 = 1024 * 1024;
+
+/// One member's grant in the operator's grants file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    actor: String,
+    generation: u64,
+    role: String,
+    expires_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grants {
+    grants: Vec<Grant>,
+}
+
+fn rank(role: &str) -> Option<u8> {
+    match role {
+        "reader" => Some(0),
+        "contributor" => Some(1),
+        "curator" => Some(2),
+        _ => None,
+    }
+}
+
+/// Checks a team call's identity against the controller's attestation and
+/// the operator's grants (`--team-controller`, `--team-grants`).
+pub(super) struct Verifier {
+    controller: DidNostr,
+    grants: PathBuf,
+    store_uid: u32,
+    /// Dispatches accepted within the attestation window, with their time.
+    seen: Mutex<HashMap<String, u64>>,
+}
+
+impl Verifier {
+    /// Takes the controller's key (hex or npub) and the grants file, which
+    /// must be readable now and not writable by `store_uid`, the store's
+    /// own account (and so the broker's).
+    pub(super) fn new(controller: &str, grants: PathBuf, store_uid: u32) -> Result<Self> {
+        let controller = DidNostr::from_hex(controller)
+            .or_else(|_| DidNostr::from_npub(controller))
+            .map_err(|_| anyhow::anyhow!("--team-controller is not a public key"))?;
+        let v = Self {
+            controller,
+            grants,
+            store_uid,
+            seen: Mutex::new(HashMap::new()),
+        };
+        v.load()?;
+        Ok(v)
+    }
+
+    /// Reads the grants file, refusing one the store's account could have
+    /// written: owned by it, writable by group or others, or in a directory
+    /// that is. A symbolic link is refused, and the file opened is the one
+    /// checked.
+    fn load(&self) -> Result<Vec<Grant>> {
+        let path = &self.grants;
+        let safe = |m: &std::fs::Metadata| m.uid() != self.store_uid && m.mode() & 0o022 == 0;
+        let dir = path.parent().context("grants file has no directory")?;
+        ensure!(
+            path.is_absolute() && safe(&std::fs::metadata(dir).context("grants directory")?),
+            "team grants directory must be absolute and not writable by the store's account"
+        );
+        let link = std::fs::symlink_metadata(path).context("team grants file")?;
+        ensure!(
+            link.file_type().is_file() && safe(&link),
+            "team grants file must be a regular file the store's account cannot write"
+        );
+        let file = std::fs::File::open(path).context("team grants file")?;
+        let open = file.metadata()?;
+        ensure!(
+            (open.dev(), open.ino()) == (link.dev(), link.ino()),
+            "team grants file changed while it was opened"
+        );
+        let mut bytes = Vec::new();
+        file.take(MAX_GRANTS_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            u64::try_from(bytes.len())? <= MAX_GRANTS_BYTES,
+            "team grants file too large"
+        );
+        let grants: Grants = serde_json::from_slice(&bytes).context("team grants file")?;
+        for g in &grants.grants {
+            ensure!(
+                hex(&g.actor, 64) && rank(&g.role).is_some(),
+                "invalid grant in the team grants file"
+            );
+        }
+        Ok(grants.grants)
+    }
+
+    /// Accepts `r` only if the controller attested its actor, generation,
+    /// dispatch and operation within the window and the dispatch is new,
+    /// and narrows its role and expiry to the member's grant for that
+    /// generation. The grants file is read on every call, so a removed
+    /// grant takes effect at once.
+    fn authorise(&self, r: &mut Request, now: UnixTime) -> Result<()> {
+        let json = r
+            .attestation
+            .as_deref()
+            .context("no controller attestation on the call")?;
+        let a = attest::verify(json, &self.controller, now)?;
+        ensure!(a.tool == "shared_memory", "attestation is for another tool");
+        ensure!(
+            a.actor == r.actor,
+            "actor is not the one the controller attested"
+        );
+        ensure!(
+            u64::try_from(r.generation).ok() == Some(a.generation),
+            "generation is not the one the controller attested"
+        );
+        ensure!(a.dispatch == r.dispatch, "dispatch is not the attested one");
+        ensure!(
+            a.op.as_deref() == Some(r.op.as_str()),
+            "operation is not the attested one"
+        );
+        let grants = self.load()?;
+        let grant = grants
+            .iter()
+            .find(|g| g.actor == r.actor)
+            .context("no team grant for this member")?;
+        ensure!(
+            grant.generation == a.generation,
+            "stale generation: the member's grant is for another generation"
+        );
+        let held = rank(&grant.role).context("invalid grant")?;
+        let asserted = rank(&r.role).context("invalid role")?;
+        if held < asserted {
+            r.role.clone_from(&grant.role);
+        }
+        r.expires_at = r.expires_at.min(grant.expires_at);
+        r.active_at(now)?;
+        let mut seen = self
+            .seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("dispatch record poisoned"))?;
+        let horizon = now
+            .as_secs()
+            .saturating_sub(attest::MAX_AGE_SECS + attest::MAX_SKEW_SECS);
+        seen.retain(|_, at| *at >= horizon);
+        ensure!(
+            seen.insert(a.dispatch, a.created_at.as_secs()).is_none(),
+            "dispatch already used"
+        );
+        Ok(())
+    }
 }
 
 pub(super) fn validate(args: &Args, space: &str) -> Result<()> {
@@ -121,7 +286,7 @@ pub(super) fn tools() -> Value {
     json!([{"name":"team_memory","description":"Private authenticated broker calls only","inputSchema":{"type":"object","required":["space","actor","generation","role","expires_at","dispatch","op","input"]}}])
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     space: String,
@@ -132,6 +297,10 @@ struct Request {
     dispatch: String,
     op: String,
     input: Value,
+    /// The controller's signed attestation, forwarded by the broker.
+    /// Required, and checked, only when the store runs with a [`Verifier`].
+    #[serde(default)]
+    attestation: Option<String>,
 }
 
 fn hex(s: &str, n: usize) -> bool {
@@ -146,9 +315,13 @@ fn entry(row: &Row) -> Value {
 
 impl Request {
     fn active(&self) -> Result<()> {
+        self.active_at(UnixTime::from_secs(
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        ))
+    }
+    fn active_at(&self, now: UnixTime) -> Result<()> {
         ensure!(
-            i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?
-                < self.expires_at,
+            i64::try_from(now.as_secs())? < self.expires_at,
             "expired grant"
         );
         Ok(())
@@ -196,7 +369,7 @@ impl Request {
 }
 
 pub(super) async fn call(s: &MemoryState, name: &str, args: Value) -> Result<Value> {
-    let r: Request = serde_json::from_value(args)?;
+    let mut r: Request = serde_json::from_value(args)?;
     ensure!(
         name == "team_memory"
             && Some(&r.space) == s.team_space.as_ref()
@@ -206,6 +379,12 @@ pub(super) async fn call(s: &MemoryState, name: &str, args: Value) -> Result<Val
             && matches!(r.role.as_str(), "reader" | "contributor" | "curator"),
         "invalid broker call"
     );
+    if let Some(v) = &s.team_verifier {
+        v.authorise(
+            &mut r,
+            UnixTime::from_secs(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
+        )?;
+    }
     r.active()?;
     let fields: &[&str] = match r.op.as_str() {
         "access" => &[],
@@ -359,8 +538,225 @@ async fn put(s: &MemoryState, r: &Request) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{admit, socket_owner};
+    use super::{admit, socket_owner, Request, Verifier};
+    use serde_json::json;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use stratum_node_core::{NostrSecretKey, UnixTime};
+    use stratum_work_wire::attest;
     use tokio::net::{UnixListener, UnixStream};
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn key(n: u8) -> NostrSecretKey {
+        NostrSecretKey::from_hex(&format!("{n:02x}").repeat(32)).expect("test key")
+    }
+
+    /// The controller's attestation of `actor`, `generation` and `op` on
+    /// `dispatch`, signed by `signer` at `at`.
+    fn attestation(
+        signer: u8,
+        actor: &str,
+        generation: u64,
+        dispatch: &str,
+        op: &str,
+        at: u64,
+    ) -> String {
+        attest::sign(
+            &key(signer),
+            &attest::Dispatch {
+                actor,
+                generation,
+                dispatch,
+                tool: "shared_memory",
+                op: Some(op),
+            },
+            UnixTime::from_secs(at),
+            &[3; 32],
+        )
+        .expect("sign")
+    }
+
+    const ALICE: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    const MALLORY: &str = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
+
+    /// What the broker asserts: actor, generation, role and operation.
+    struct Asserted<'a>(&'a str, i64, &'a str, &'a str);
+
+    /// One call through the verifier: the broker's assertion on dispatch
+    /// `n`, with `att` as the forwarded attestation. Returns the call with
+    /// its narrowed role and expiry.
+    fn call(v: &Verifier, a: &Asserted<'_>, n: u8, att: Option<&str>) -> anyhow::Result<Request> {
+        let mut r: Request = serde_json::from_value(json!({
+            "space":"team-alpha","actor":a.0,"generation":a.1,"role":a.2,
+            "expires_at": NOW + 3600,"dispatch":dispatch(n),"op":a.3,"input":{},
+            "attestation": att,
+        }))
+        .expect("request");
+        v.authorise(&mut r, UnixTime::from_secs(NOW)).map(|()| r)
+    }
+
+    fn dispatch(n: u8) -> String {
+        format!("{n:02x}").repeat(16)
+    }
+
+    /// A grants file the store's account cannot write: the test runs as
+    /// one account, so the store is told it runs as another.
+    fn verifier(dir: &std::path::Path, grants: &serde_json::Value) -> Verifier {
+        let path = dir.join("grants.json");
+        std::fs::write(&path, grants.to_string()).expect("grants");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let other = std::fs::metadata(dir).expect("dir").uid().wrapping_add(1);
+        Verifier::new(&key(1).public().to_hex(), path, other).expect("verifier")
+    }
+
+    /// Alice holds reader at generation 4; Mallory curator at generation 2.
+    fn grants(dir: &std::path::Path) -> Verifier {
+        verifier(
+            dir,
+            &json!({"grants":[
+                {"actor":ALICE,"generation":4,"role":"reader","expires_at":NOW + 600},
+                {"actor":MALLORY,"generation":2,"role":"curator","expires_at":NOW + 600},
+            ]}),
+        )
+    }
+
+    /// The legitimate path: the attested actor, generation and operation
+    /// with the held role pass, with the grant's expiry; the same dispatch
+    /// a second time does not.
+    #[test]
+    fn the_attested_and_granted_call_passes_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let v = grants(dir.path());
+        let att = attestation(1, ALICE, 4, &dispatch(1), "search", NOW);
+        let ok = call(&v, &Asserted(ALICE, 4, "reader", "search"), 1, Some(&att))
+            .expect("the legitimate call passes");
+        assert_eq!(
+            (ok.role.as_str(), ok.expires_at),
+            ("reader", i64::try_from(NOW).expect("time") + 600)
+        );
+        let err =
+            call(&v, &Asserted(ALICE, 4, "reader", "search"), 1, Some(&att)).expect_err("replay");
+        assert!(err.to_string().contains("dispatch"), "{err}");
+    }
+
+    /// Another member's actor: under someone else's attestation, under a
+    /// key that is not the controller's, or with none (today's broker).
+    #[test]
+    fn a_caller_asserting_another_members_actor_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let v = grants(dir.path());
+        let alices = attestation(1, ALICE, 4, &dispatch(2), "search", NOW);
+        let err = call(
+            &v,
+            &Asserted(MALLORY, 2, "reader", "search"),
+            2,
+            Some(&alices),
+        )
+        .expect_err("another member's actor");
+        assert!(err.to_string().contains("actor"), "{err}");
+        let forged = attestation(9, ALICE, 4, &dispatch(3), "search", NOW);
+        let err = call(
+            &v,
+            &Asserted(ALICE, 4, "reader", "search"),
+            3,
+            Some(&forged),
+        )
+        .expect_err("not the controller's key");
+        assert!(err.to_string().contains("controller"), "{err}");
+        assert!(
+            call(&v, &Asserted(ALICE, 4, "reader", "search"), 4, None).is_err(),
+            "an unattested call"
+        );
+        let bob = "b0".repeat(32);
+        let bobs = attestation(1, &bob, 1, &dispatch(5), "access", NOW);
+        let err =
+            call(&v, &Asserted(&bob, 1, "reader", "access"), 5, Some(&bobs)).expect_err("no grant");
+        assert!(err.to_string().contains("grant"), "{err}");
+    }
+
+    /// A stale generation: asserted against the attested one, attested but
+    /// superseded in the grants, or in an attestation an hour old.
+    #[test]
+    fn a_stale_generation_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let v = grants(dir.path());
+        let current = attestation(1, ALICE, 4, &dispatch(6), "search", NOW);
+        let err = call(
+            &v,
+            &Asserted(ALICE, 3, "reader", "search"),
+            6,
+            Some(&current),
+        )
+        .expect_err("asserted generation");
+        assert!(err.to_string().contains("generation"), "{err}");
+        let superseded = attestation(1, ALICE, 3, &dispatch(7), "search", NOW);
+        let err = call(
+            &v,
+            &Asserted(ALICE, 3, "reader", "search"),
+            7,
+            Some(&superseded),
+        )
+        .expect_err("superseded generation");
+        assert!(err.to_string().contains("stale generation"), "{err}");
+        let old = attestation(1, ALICE, 4, &dispatch(8), "search", NOW - 3600);
+        let err = call(&v, &Asserted(ALICE, 4, "reader", "search"), 8, Some(&old))
+            .expect_err("an hour-old attestation");
+        assert!(err.to_string().contains("stale"), "{err}");
+    }
+
+    /// A role the member does not hold is narrowed to the held one (so a
+    /// write is then refused by the role rule in `call`), and an operation
+    /// other than the attested one is refused.
+    #[test]
+    fn a_role_not_held_is_narrowed_and_the_operation_is_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let v = grants(dir.path());
+        let put = attestation(1, ALICE, 4, &dispatch(9), "put", NOW);
+        let narrowed = call(&v, &Asserted(ALICE, 4, "curator", "put"), 9, Some(&put))
+            .expect("narrowed, not refused");
+        assert_eq!(narrowed.role, "reader");
+        // A broker may still narrow below the grant.
+        let lower = attestation(1, MALLORY, 2, &dispatch(10), "get", NOW);
+        let kept = call(&v, &Asserted(MALLORY, 2, "reader", "get"), 10, Some(&lower))
+            .expect("narrower than held");
+        assert_eq!(kept.role, "reader");
+        let search = attestation(1, ALICE, 4, &dispatch(11), "search", NOW);
+        let err = call(
+            &v,
+            &Asserted(ALICE, 4, "reader", "delete"),
+            11,
+            Some(&search),
+        )
+        .expect_err("unattested operation");
+        assert!(err.to_string().contains("operation"), "{err}");
+    }
+
+    /// The store refuses a grants file its own account could rewrite.
+    #[test]
+    fn a_grants_file_the_store_can_write_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("grants.json");
+        std::fs::write(&path, r#"{"grants":[]}"#).expect("grants");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let me = std::fs::metadata(&path).expect("meta").uid();
+        let controller = key(1).public().to_hex();
+        assert!(
+            Verifier::new(&controller, path.clone(), me).is_err(),
+            "owned by the store"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).expect("mode");
+        assert!(
+            Verifier::new(&controller, path.clone(), me.wrapping_add(1)).is_err(),
+            "world-writable"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        assert!(
+            Verifier::new(&controller, path, me.wrapping_add(1)).is_ok(),
+            "control"
+        );
+    }
 
     /// The socket's owner, the store's own account, is admitted; any other
     /// account is refused, whatever the socket's mode now allows.

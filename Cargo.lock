@@ -3371,6 +3371,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "stratum-instance-lock",
+ "stratum-node-core",
+ "stratum-work-wire",
  "tempfile",
  "tokio",
  "tokio-postgres",
