@@ -26,6 +26,11 @@
 #    tabs, alpha, beta, gamma, delta) without disturbing existing sessions
 #    or ad-hoc user tabs on reconnect. An image without `stratum-sessions`
 #    seeds the same eight tabs imperatively, as before.
+#
+# On a worker given a GPU (the runner's opt-in --workspace-gpu), the NVIDIA
+# driver libraries CDI injected are linked into ~/.stratum-gpu-libs and that
+# directory is prepended to LD_LIBRARY_PATH; without /dev/nvidiactl nothing
+# changes.
 
 set -euo pipefail
 
@@ -133,6 +138,78 @@ if [ "$WORKHORSE" = 1 ]; then
   # shellcheck disable=SC2174
   mkdir -p -m 0700 "$HOME/.cbm-run"
   mkdir -p /workspace/.stratum
+fi
+
+# GPU (opt-in, the runner's --workspace-gpu): CDI bind-mounts the host's
+# NVIDIA driver libraries into the image's library directory (/usr/lib or its
+# multiarch directory), but the Nix-built programs' glibc reads neither
+# /etc/ld.so.cache nor /usr/lib. That directory also holds the image's own
+# Debian libraries, so it cannot go on LD_LIBRARY_PATH whole. Link only the
+# injected libraries into a directory of the worker's own tmpfs home and
+# prepend that. Without /dev/nvidiactl nothing changes.
+# BEGIN gpu-libs (deploy/host/tests/workspace-attach-gpu-test.sh sources this)
+#
+# gpu_lib_links MOUNTINFO FALLBACK_DIRS LINK_DIR [ROOT]
+# The driver libraries are the files bind-mounted under /usr/lib* or /lib*
+# whose name starts lib and contains .so (read from MOUNTINFO's mount
+# points), with the symlinks beside each that the CDI hooks made
+# (libcuda.so.1 -> libcuda.so.<driver version>). When MOUNTINFO names none,
+# the files and links in FALLBACK_DIRS (space-separated) matching libcuda*,
+# libnvidia*, libnvoptix* and libnvcuvid* are taken. Links each, by its own
+# name, into LINK_DIR (the first of a name wins; 32-bit directories are
+# skipped). ROOT (empty here; a test directory in the test) is prefixed to
+# every mount point. Returns 1 when there was nothing to link.
+gpu_lib_links() {
+  local mountinfo="$1" fallback="$2" link_dir="$3" root="${4:-}"
+  local -a found=()
+  local point dir base stem cand dirs
+  if [ -r "$mountinfo" ]; then
+    while read -r _ _ _ _ point _; do
+      case "$point" in *\\* | *..*) continue ;; esac
+      case "$point" in /usr/lib*/lib*.so* | /lib*/lib*.so*) ;; *) continue ;; esac
+      # 32-bit copies share the 64-bit names; they must not replace them.
+      case "$point" in /usr/lib32/* | /lib32/* | */i386-linux-gnu/*) continue ;; esac
+      point="$root$point"
+      [ -f "$point" ] || continue
+      found+=("$point")
+      dir=${point%/*}
+      base=${point##*/}
+      stem=${base%%.so*}.so
+      for cand in "$dir/$stem"*; do
+        if [ -L "$cand" ] && [ "$(readlink -f -- "$cand")" = "$(readlink -f -- "$point")" ]; then
+          found+=("$cand")
+        fi
+      done
+    done <"$mountinfo"
+  fi
+  if [ "${#found[@]}" -eq 0 ]; then
+    read -r -a dirs <<<"$fallback"
+    for dir in "${dirs[@]}"; do
+      for cand in "$dir"/libcuda*.so* "$dir"/libnvidia*.so* "$dir"/libnvoptix*.so* "$dir"/libnvcuvid*.so*; do
+        [ -e "$cand" ] && found+=("$cand")
+      done
+    done
+  fi
+  [ "${#found[@]}" -gt 0 ] || return 1
+  # $link_dir's parent exists, so -m covers the one directory made.
+  # shellcheck disable=SC2174
+  mkdir -p -m 0700 "$link_dir"
+  local seen=" "
+  for cand in "${found[@]}"; do
+    base=${cand##*/}
+    case "$seen" in *" $base "*) continue ;; esac
+    seen="$seen$base "
+    ln -sfn -- "$cand" "$link_dir/$base"
+  done
+}
+# END gpu-libs
+GPU_LIB_DIR="$HOME/.stratum-gpu-libs"
+if [ -e /dev/nvidiactl ] \
+  && gpu_lib_links /proc/self/mountinfo "/usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu" "$GPU_LIB_DIR"; then
+  case ":${LD_LIBRARY_PATH:-}:" in
+    *":$GPU_LIB_DIR:"*) ;;
+    *) export LD_LIBRARY_PATH="$GPU_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+  esac
 fi
 
 # Sidecars are reached by name through the in-container bridge, never through
@@ -339,6 +416,9 @@ push_tmux_environment() {
     tmux -S "$TMUX_SOCK" set-environment -g STRATUM_SKILLS_MEMBER_STORE "$STRATUM_SKILLS_MEMBER_STORE"
   fi
   tmux -S "$TMUX_SOCK" set-environment -g PATH "$PATH"
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    tmux -S "$TMUX_SOCK" set-environment -g LD_LIBRARY_PATH "$LD_LIBRARY_PATH"
+  fi
   # The projected harness configs name secrets as ${VAR}, which each harness
   # expands from its own environment: push every name in the secrets file
   # into the server, so panes see a value changed since the server started.
