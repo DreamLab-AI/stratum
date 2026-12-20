@@ -6,6 +6,8 @@
 
 **Agreed by the operator on 18 December 2026 and built. Not run on a host.** The build is merged after `0.1.0-alpha.29` and is unreleased. Extends D09 (gateway routes) and D15 (workspace profile, tier 3); constrained by D11 (governed corpus) and D12 (operator trust).
 
+**Status re-verified 20 December 2026.** Released in `0.1.0-alpha.30` (`crates/stratum-gateway/src/server/mcp.rs` is in the tag); still not run on a host. The sentence above about being unreleased describes the record's date.
+
 Members' agents on a full node need the Ontology Loom's corpus tools for the knowledge-graph work the `Notes` pane is designed for, and the Loom's credential and the record of its use belong with the node, not the workspace. The gateway already holds upstream keys, grants routes per member, meters and refuses. It gains a third wire format, `api = "mcp"`: a route whose `base_url` is an MCP streamable-HTTP endpoint and whose `tools` list names what may be called. A member's socket gains `POST /mcp/<route>`. One JSON-RPC request per HTTP request, of `initialize`, `ping`, `tools/list` and `tools/call`; two notifications answered by the gateway; no batch, no stream, no session. Each `tools/call` is one request in the usage ledger under its tool name, and a budget may cap requests. The route's key goes upstream; nothing of the member's but the checked body does. Results are passed on unchanged: the gateway does not defend an agent against what the corpus says.
 
 *Alternatives considered.* The MCP hub (D15 tier 3) serves stdio servers node-wide, has no per-member grant, budget or ledger, and the Loom ships no stdio binary; it would have needed all three. A tools flag on the chat route would give one route two wire formats and tie a tools grant to a model grant.

@@ -2,6 +2,8 @@
 
 Proposed 20 December 2026. Extends [D09](ADR.md) and the [D28 attach handshake](browser-client.md). Implementation for review after alpha.30.
 
+**Status re-verified 20 December 2026.** Built on `main` after `0.1.0-alpha.30` (`2dd7e17`, `a1c106e`; `crates/stratum-runner/src/workspaces/windows.rs`; [Docker evidence](../evidence/d30-docker.md)) and unreleased. The decision is still proposed: the owner has to accept it or have it reverted.
+
 ## Decision
 
 Use opt-in WebSocket text controls on the existing authenticated stream. Keep the gate, signed request, origin binding, single-use ticket, owner and slot checks, revocation and shutdown paths unchanged. There is no new HTTP route. The client cannot supply a session, worker, index, pane, tmux format or command.
