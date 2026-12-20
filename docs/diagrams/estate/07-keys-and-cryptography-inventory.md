@@ -19,11 +19,11 @@ sources:
   - crates/stratum-signer/src/backup.rs
   - crates/stratum-federation/src/tls.rs
   - crates/stratum-work-wire/src/lease.rs
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
-This topic lists every key and cryptographic primitive the node uses, where each key lives, who may use it, and how the code lines up with the posture decision D14 (`docs/design/ADR.md:53`). The identity decision D10 fixes the principal as the estate's `did:nostr` (`docs/design/ADR.md:34`). The code builds no primitive of its own: signatures are `k256` BIP-340 behind a small adapter (`crates/stratum-node-core/src/schnorr.rs:1-5`), archives are `age`, transport is `rustls` with `aws-lc-rs`, and hashes are `sha2` and `subtle`.
+This topic lists every key and cryptographic primitive the node uses, where each key lives, who may use it, and how the code lines up with the posture decision D14 (`docs/design/ADR.md:57`). The identity decision D10 fixes the principal as the estate's `did:nostr` (`docs/design/ADR.md:38`). The code builds no primitive of its own: signatures are `k256` BIP-340 behind a small adapter (`crates/stratum-node-core/src/schnorr.rs:1-5`), archives are `age`, transport is `rustls` with `aws-lc-rs`, and hashes are `sha2` and `subtle`.
 
 It covers the files named in its sources. It does not cover the pod server's own cryptography, the `stratum-rvf` sidecar's `ed25519` and witness chain, or the TLS that the public origin's terminator applies.
 
@@ -50,7 +50,7 @@ flowchart TB
         NSK["NostrSecretKey: no Clone, Serialize or Display<br/>crates/stratum-node-core/src/secret.rs:22"]
     end
     LS["lease secret, 32 random bytes, hash stored<br/>crates/stratum-work-wire/src/lease.rs:79"]
-    TEN["tenant sovereign keys, never on the node<br/>docs/design/ADR.md:24"]
+    TEN["tenant sovereign keys, never on the node<br/>docs/design/ADR.md:28"]
     TLSK["federation TLS server certificate and key, from PEM files<br/>crates/stratum-federation/src/tls.rs:113"]
     NK --> FMT
     AK --> FMT
@@ -61,7 +61,7 @@ flowchart TB
     REC --> ID
 ```
 
-**What it shows.** Two classes of key sit in the signer's keys directory: the node key and the application keys, each in its own file named by public key. They are held at rest as a text record with the secret as hex, protected by file mode 0600 and by being on a volume only the signer mounts (`crates/stratum-signer/src/keys.rs:13-22`, `deploy/compose.yml:159`). In memory the secret is held in buffers that are cleared on drop, and the key type has no way to print or copy the secret (`crates/stratum-node-core/src/secret.rs:22-26`). Tenant keys do not appear at all (`docs/design/ADR.md:24`).
+**What it shows.** Two classes of key sit in the signer's keys directory: the node key and the application keys, each in its own file named by public key. They are held at rest as a text record with the secret as hex, protected by file mode 0600 and by being on a volume only the signer mounts (`crates/stratum-signer/src/keys.rs:13-22`, `deploy/compose.yml:159`). In memory the secret is held in buffers that are cleared on drop, and the key type has no way to print or copy the secret (`crates/stratum-node-core/src/secret.rs:22-26`). Tenant keys do not appear at all (`docs/design/ADR.md:28`).
 
 **Why it is this way.** Every write is a whole-file replacement through an open directory handle, created exclusively with mode 0600, synced, renamed over the final name, and the directory is synced, so a crash leaves the old record or the new one (`crates/stratum-signer/src/keys.rs:24-29`).
 
@@ -129,7 +129,7 @@ sequenceDiagram
 
 **What it shows.** The only way to build a recipient list is to parse recipient strings into a type that refuses classical X25519, tagged, SSH and plugin recipients (`crates/stratum-signer/src/backup.rs:44-48`). The writer refuses an empty list or more than 32 recipients and streams ciphertext without holding a multi-gigabyte pod archive in memory (`crates/stratum-signer/src/archive.rs:5-8`). Dropping the writer without finishing leaves a truncated file that fails to decrypt (`crates/stratum-signer/src/archive.rs:26-28`).
 
-**Why it is this way.** D14 requires post-quantum hybrid `age` recipients only and says never to fall back to a classical recipient or implement the recipient type in this repository (`docs/design/ADR.md:60`).
+**Why it is this way.** D14 requires post-quantum hybrid `age` recipients only and says never to fall back to a classical recipient or implement the recipient type in this repository (`docs/design/ADR.md:64`).
 
 **Invariant:** the header of an archive being read may hold at most one stanza per recipient plus age's one grease stanza (`crates/stratum-signer/src/archive.rs:24`, `crates/stratum-signer/src/archive.rs:188`).
 
@@ -158,9 +158,9 @@ flowchart TB
 
 **What it shows.** Two layers. The transport is TLS 1.3 with the hybrid ML-KEM group placed first. The payload inside it is a NIP-44 version 2 message built from `k256` ECDH, HKDF-SHA256, ChaCha20 and HMAC-SHA256, with padding and a constant-time MAC check before decryption (`crates/stratum-signer/src/nip44.rs:1-3`, `crates/stratum-signer/src/nip44.rs:166`).
 
-**Why it is this way.** D14 says a recorded wrap becomes readable if the curve falls and that Nostr offers no alternative, so payloads carry no secrets and the relay link runs over hybrid-key-exchange TLS (`docs/design/ADR.md:61`).
+**Why it is this way.** D14 says a recorded wrap becomes readable if the curve falls and that Nostr offers no alternative, so payloads carry no secrets and the relay link runs over hybrid-key-exchange TLS (`docs/design/ADR.md:65`).
 
-**Tension:** D14 says the relay link between nodes runs over hybrid-key-exchange TLS (`docs/design/ADR.md:61`), while the code only prefers the hybrid group and keeps every other group after it (`crates/stratum-federation/src/tls.rs:69-73`), so a peer without ML-KEM negotiates a classical group and the handshake still succeeds. The negotiated group is recorded in `HandshakeInfo` and the cited file does not refuse a classical one (`crates/stratum-federation/src/tls.rs:29-35`).
+**Tension:** D14 says the relay link between nodes runs over hybrid-key-exchange TLS (`docs/design/ADR.md:65`), while the code only prefers the hybrid group and keeps every other group after it (`crates/stratum-federation/src/tls.rs:69-73`), so a peer without ML-KEM negotiates a classical group and the handshake still succeeds. The negotiated group is recorded in `HandshakeInfo` and the cited file does not refuse a classical one (`crates/stratum-federation/src/tls.rs:29-35`).
 
 **Open:** the NIP-44 composition is written in this repository from `hkdf`, `chacha20` and `hmac` and checked against the published vectors (`crates/stratum-signer/src/nip44.rs:7-9`, `crates/stratum-signer/src/nip44.rs:199`), and the cited files name no maintained NIP-44 crate it could use instead.
 
@@ -193,16 +193,16 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    R1["archive: post-quantum age recipients only<br/>docs/design/ADR.md:60"]
+    R1["archive: post-quantum age recipients only<br/>docs/design/ADR.md:64"]
     C1["PqRecipient parse refuses classical<br/>crates/stratum-signer/src/backup.rs:47"]
-    R2["TLS we open prefers X25519MLKEM768<br/>docs/design/ADR.md:58"]
+    R2["TLS we open prefers X25519MLKEM768<br/>docs/design/ADR.md:62"]
     C2["group first in list, classical groups kept<br/>crates/stratum-federation/src/tls.rs:68"]
-    R3["identity stays secp256k1 Schnorr<br/>docs/design/ADR.md:62"]
+    R3["identity stays secp256k1 Schnorr<br/>docs/design/ADR.md:66"]
     C3["k256 BIP-340 only, aux randomness checked<br/>crates/stratum-node-core/src/schnorr.rs:47"]
-    R4["capability tokens EdDSA JWS from an allowlist<br/>docs/design/ADR.md:63"]
+    R4["capability tokens EdDSA JWS from an allowlist<br/>docs/design/ADR.md:67"]
     C4["no source file under crates names EdDSA or JWS"]
-    R5["no AES-128, SHA-1 or MD5 anywhere<br/>docs/design/ADR.md:64"]
-    C5["SHA-1 for the WebSocket accept key<br/>crates/stratum-node-core/src/sessions.rs:254"]
+    R5["no AES-128, SHA-1 or MD5 anywhere<br/>docs/design/ADR.md:68"]
+    C5["SHA-1 for the WebSocket accept key<br/>crates/stratum-node-core/src/sessions.rs:325"]
     R1 --> C1
     R2 --> C2
     R3 --> C3
@@ -212,12 +212,12 @@ flowchart TB
 
 **What it shows.** Two of five rows match the code outright: the archive and the identity scheme. The TLS row matches in wording only, one row has no counterpart in the cited code, and one row has a stated exception. The BIP-340 adapter refuses to return a signature unless `k256` drew its auxiliary randomness exactly once as one 32-byte request, so a dependency change cannot silently sign with other data (`crates/stratum-node-core/src/schnorr.rs:47-52`).
 
-**Why it is this way.** D14 keeps secp256k1 identity because it has no post-quantum form and a forgery needs the break to exist at the time of use (`docs/design/ADR.md:62`). The capability-token row states the intended algorithm choice (`docs/design/ADR.md:63`).
+**Why it is this way.** D14 keeps secp256k1 identity because it has no post-quantum form and a forgery needs the break to exist at the time of use (`docs/design/ADR.md:66`). The capability-token row states the intended algorithm choice (`docs/design/ADR.md:67`).
 
-**Drift:** D14 says there is no SHA-1 anywhere (`docs/design/ADR.md:64`), while the sessions module computes the RFC 6455 WebSocket accept value with SHA-1 (`crates/stratum-node-core/src/sessions.rs:254`), and the node-core manifest declares the crate (`crates/stratum-node-core/Cargo.toml:33`).
+**Drift:** D14 says there is no SHA-1 anywhere (`docs/design/ADR.md:68`), while the sessions module computes the RFC 6455 WebSocket accept value with SHA-1 (`crates/stratum-node-core/src/sessions.rs:325`), and the node-core manifest declares the crate (`crates/stratum-node-core/Cargo.toml:33`).
 
-**Tension:** D14's symmetric row names ChaCha20-Poly1305 (`docs/design/ADR.md:64`), while its federation row names NIP-44 (`docs/design/ADR.md:61`), whose cipher is ChaCha20 with HMAC-SHA256 (`crates/stratum-signer/src/nip44.rs:1-2`).
+**Tension:** D14's symmetric row names ChaCha20-Poly1305 (`docs/design/ADR.md:68`), while its federation row names NIP-44 (`docs/design/ADR.md:65`), whose cipher is ChaCha20 with HMAC-SHA256 (`crates/stratum-signer/src/nip44.rs:1-2`).
 
-**Open:** the table row for capability tokens names an algorithm allowlist and a move to ML-DSA-65 (`docs/design/ADR.md:63`), and a search of the crates at this commit finds no code that issues or checks a JWS, so the row has no implementation to compare.
+**Open:** the table row for capability tokens names an algorithm allowlist and a move to ML-DSA-65 (`docs/design/ADR.md:67`), and a search of the crates at this commit finds no code that issues or checks a JWS, so the row has no implementation to compare.
 
-**Debt:** D14's residual risk, that a break of secp256k1 lets an attacker who can reach the origin forge a request as any tenant, is stated in the record and compensated by network reach and not removed (`docs/design/ADR.md:67`).
+**Debt:** D14's residual risk, that a break of secp256k1 lets an attacker who can reach the origin forge a request as any tenant, is stated in the record and compensated by network reach and not removed (`docs/design/ADR.md:71`).

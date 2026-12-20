@@ -17,13 +17,13 @@ sources:
   - docs/design/archive/diagram-review.md
   - docs/expectations/step-1-design-review.md
   - docs/reviews/2026-12-05-triage.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
 The repository keeps its reasoning in files beside the code, and each kind of file has one job. Requirements are in the PRD, decisions in the ADR, the domain model in the DDD, delivery order in the roadmap, per-step contracts under `docs/expectations/`, research and run records under `docs/evidence/`, review records under `docs/reviews/` and `docs/reviews/`, and a ledger of what has run on a real host in `docs/status.md`. This topic maps how they relate and how a claim moves from proposed to accepted. It reads these files as a system and does not treat them as evidence of how the code behaves; the other topics do that against the code.
 
-D13 records which Agentbox capabilities Stratum takes or leaves (`docs/design/ADR.md:40`), and D22 and D23 plan the transfer and retirement of that fleet (`docs/design/agentbox-retirement.md:7`, `docs/design/agentbox-retirement.md:49`). It did not read the evidence directories beyond the files named in its sources.
+D13 records which Agentbox capabilities Stratum takes or leaves (`docs/design/ADR.md:44`), and D22 and D23 plan the transfer and retirement of that fleet (`docs/design/agentbox-retirement.md:7`, `docs/design/agentbox-retirement.md:59`). It did not read the evidence directories beyond the files named in its sources.
 
 ## For the business
 
@@ -34,13 +34,13 @@ The project writes down what it intends, what it decided and why, what it built,
 ```mermaid
 flowchart TB
     PRD["PRD: people, journeys, release requirements R01 onward<br/>docs/design/PRD.md:23"]
-    ADR["ADR: one decision per row, D01 onward<br/>docs/design/ADR.md:19"]
+    ADR["ADR: one decision per row, D01 onward<br/>docs/design/ADR.md:23"]
     DDD["DDD: contexts, aggregates, lifecycles<br/>docs/design/DDD.md:7"]
     ROAD["roadmap: steps ticked only after a host run<br/>docs/design/roadmap.md:3"]
     EXP["expectations: one contract per step<br/>docs/expectations/step-1.md:3"]
     EVI["evidence: research, build notes, host runs<br/>docs/evidence/step-3/design-facts.md:1"]
     REV["reviews: design and code, cross-vendor<br/>docs/expectations/step-1-design-review.md:3"]
-    STAT["status ledger: release by release<br/>docs/status.md:15"]
+    STAT["status ledger: release by release<br/>docs/status.md:17"]
     EXT["extensions and Agentbox retirement: D20 to D23<br/>docs/design/agentbox-retirement.md:7"]
     PRD --> ADR
     ADR --> DDD
@@ -58,7 +58,7 @@ flowchart TB
 
 **Why it is this way.** The ADR header says each decision records the intended behaviour and that host evidence determines which parts are accepted (`docs/design/ADR.md:3`). The ledger was moved out of the README on 14 December 2026 so that the README became a short tour (`docs/status.md:3`).
 
-**Tension:** the PRD still says its implementation choices are proposed (`docs/design/PRD.md:5`), while the ledger lists release 0.1.0-alpha.28 as the latest published pre-release (`docs/status.md:7`).
+**Tension:** the PRD still says its implementation choices are proposed (`docs/design/PRD.md:5`), while the ledger lists release 0.1.0-alpha.30 as the latest published pre-release (`docs/status.md:7`).
 
 ## ES-06.2 The life of a decision, proposed to accepted on host
 
@@ -73,7 +73,7 @@ stateDiagram-v2
     Amended --> Built: tests moved
     note right of Proposed
         Dated and marked proposed in the ADR row
-        docs/design/ADR.md:71
+        docs/design/ADR.md:75
     end note
     note right of Built
         Rows marked tests or e2e or host
@@ -85,13 +85,13 @@ stateDiagram-v2
     end note
     note right of Partly
         Ledger entry marked Partly with a Not yet list
-        docs/status.md:29
+        docs/status.md:39
     end note
 ```
 
-**What it shows.** A decision is proposed on a date, built in a named release, and accepted only on a host run. The Step 5 contract marks each case as a unit test, an end-to-end test against the stand-in container engine, or a host case that needs a real host run, and records that its host rows were run once on a throwaway pair of nodes (`docs/expectations/step-5.md:13`). The ledger marks partial runs and lists what was not run (`docs/status.md:29`).
+**What it shows.** A decision is proposed on a date, built in a named release, and accepted only on a host run. The Step 5 contract marks each case as a unit test, an end-to-end test against the stand-in container engine, or a host case that needs a real host run, and records that its host rows were run once on a throwaway pair of nodes (`docs/expectations/step-5.md:13`). The ledger marks partial runs and lists what was not run (`docs/status.md:39`).
 
-**Why it is this way.** The roadmap states the rule once: each step ends with an acceptance run on the target host and is ticked only after it (`docs/design/roadmap.md:3`). D15 and D17 repeat it in their own wording (`docs/design/ADR.md:71`, `docs/design/ADR.md:115`).
+**Why it is this way.** The roadmap states the rule once: each step ends with an acceptance run on the target host and is ticked only after it (`docs/design/roadmap.md:3`). D15 and D17 repeat it in their own wording (`docs/design/ADR.md:75`, `docs/design/ADR.md:119`).
 
 **Open:** Steps 4b and 4c are unticked while slices of each are released and host-run; the roadmap records per slice what was run and what is still open (`docs/design/roadmap.md:24`, `docs/design/roadmap.md:25`), but ticks only whole steps (`docs/design/roadmap.md:3`), so no slice carries an accepted mark of its own.
 
@@ -183,9 +183,9 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    D13["D13: capability disposition, no parity commitment<br/>docs/design/ADR.md:40"]
+    D13["D13: capability disposition, no parity commitment<br/>docs/design/ADR.md:44"]
     D22["D22: transfer each capability to one owner<br/>docs/design/agentbox-retirement.md:7"]
-    D23["D23: retire each host when its essential work is safe<br/>docs/design/agentbox-retirement.md:49"]
+    D23["D23: retire each host when its essential work is safe<br/>docs/design/agentbox-retirement.md:59"]
     AMD["amendment: D22 and D23 apply only to the Agentbox deployment<br/>docs/design/ADR.md:15"]
     R20["roadmap item R20, Agentbox estate only, unticked<br/>docs/design/roadmap.md:8"]
     PLAN["deployment plan, sequence awaits host trials<br/>docs/design/agentbox-retirement.md:5"]
