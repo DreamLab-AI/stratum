@@ -25,6 +25,7 @@ Diagrams and the register of known limits: [PUB-02](https://github.com/DreamLab-
 | `node.name` | `stratum` | live |
 | `node.canonical_origin` | empty | redeploy |
 | `node.browser_origins` | empty (feature off) | live |
+| `node.session_browser_origins` | empty (feature off) | live |
 | `listen.address` | loopback, port 7460 | restart |
 | `storage.state_dir` | `/var/lib/stratum/state` | restart |
 | `storage.backup_dir` | `/var/lib/stratum/backups` | restart |
@@ -109,6 +110,16 @@ One setting, `live` and public, so it changes the public configuration hash (the
 | `node.browser_origins` | at most `MAX_BROWSER_ORIGINS` (8) entries; each passes the `node.canonical_origin` rule (`https://` only, lower-case host, optional non-default port, no path, query, fragment or trailing slash), none twice, none equal to `node.canonical_origin` | empty | Pages on these origins may call the node's pod and admission routes; the gate answers their preflights |
 
 Accessor: `Config::browser_origins`. The rule refuses `null`, `*`, wildcards, the empty string and plain `http://`, each naming the entry's position. Since review FT-1 (L3) the origin and list rules are `stratum_node_core::check_https_origin` and `check_browser_origins`, the functions the gate decides a directory's list by; the crate now depends on `stratum-node-core` for them, and its messages are unchanged. Cross-field rules are now judged one by one, so the storage-directory conflict and the browser-origin conflict are both reported when both occur; before, only the storage rule existed.
+
+## D28 addition: session browser origins
+
+One setting, added in alpha.30, `live` and public, so it changes the public configuration hash.
+
+| Setting | Rule | Default | What it allows |
+|---|---|---|---|
+| `node.session_browser_origins` | the same rule as `node.browser_origins` (`rules::browser_origins`: at most 8 `https://` origins, none twice), and the same cross-field rule that no entry may equal `node.canonical_origin` | empty | Pages on these origins may attach to a member's interactive workspace session: `POST /api/v1/sessions/attach`, and `/api/v1/sessions/stream` through a single-use browser WebSocket ticket |
+
+Accessor: `Config::session_browser_origins`. The list is kept apart from `node.browser_origins` so that listing an origin for pod access never grants shell access.
 
 ## Forum tier additions (S2: steward invitations)
 
