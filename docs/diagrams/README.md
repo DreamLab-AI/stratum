@@ -39,7 +39,7 @@ The corpus describes what the repository does at the stamped commit. It does not
 ## Diagram index
 
 <!-- BEGIN GENERATED DIAGRAM INDEX -->
-_48 topic files, 280 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
+_49 topic files, 285 diagrams. Regenerate with_ `node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams`.
 
 ### estate
 
@@ -102,6 +102,7 @@ _48 topic files, 280 diagrams. Regenerate with_ `node docs/diagrams/tools/diagra
 | WS-07 | [The model gateway](workspace/07-the-model-gateway.md) | 7 | flowchart, sequenceDiagram, stateDiagram-v2 | [agent-runtime.md](../../docs/design/agent-runtime.md), [ADR.md](../../docs/design/ADR.md), [gateway-tools.md](../../docs/design/gateway-tools.md) | D13, D27 |
 | WS-08 | [The floor and the decline recorder](workspace/08-the-floor-and-the-decline-recorder.md) | 5 | sequenceDiagram, flowchart, stateDiagram-v2 | [step-4b-profile.md](../../docs/expectations/step-4b-profile.md), [ADR.md](../../docs/design/ADR.md) | D13 |
 | WS-09 | [Host project directories](workspace/09-host-project-directories.md) | 6 | flowchart, sequenceDiagram | [project-mounts.md](../../docs/guides/project-mounts.md), [multi-repo-workspaces.md](../../docs/guides/multi-repo-workspaces.md), [project-mounts.md](../../docs/expectations/project-mounts.md), [ADR.md](../../docs/design/ADR.md) | D17 |
+| WS-10 | [The recall hook](workspace/10-the-recall-hook.md) | 5 | flowchart, sequenceDiagram | [stratum-recall.md](../../docs/crates/stratum-recall.md), [single-owner-memory-pool.md](../../docs/design/single-owner-memory-pool.md), [ADR.md](../../docs/design/ADR.md) | D15, D16 |
 
 ### federation
 
