@@ -60,6 +60,10 @@ Stratum is a general node for member-owned pods and independently installed appl
 
 **D12 · Operator trust.** The administrator has root on the HP and holds backups containing every pod. Tenant ownership is enforced by policy, key custody and a tamper-evident audit trail; it is not confidentiality against the operator. State this at invitation. Review if client-side encryption of pod content becomes a requirement. Cloudflare, as TLS terminator for the public origin (D14), is a second party able to read pod traffic in transit.
 
+**Awaiting the owner (20 December 2026).** One decision is built and not ruled on. No one but the owner should change its status.
+- **D30, private window views** ([page](window-views.md)). Proposed 20 December 2026; built on `main` after `0.1.0-alpha.30` (`2dd7e17`, `a1c106e`) and unreleased; checked with Docker, not on a host. The options are: **accept it**, so it ships in the next release and its status becomes accepted, with the host cases in its evidence still to run; or **reject it**, so `2dd7e17` and `a1c106e` are reverted before the next release and the page is marked rejected. Until the owner rules, a release cut from `main` would carry an unaccepted decision.
+- D22's second-member rule, which was awaiting the choice between a declared hub `scope` and a documented operator rule, was ruled on 20 December 2026 (above).
+
 **D13 · Agentbox capability disposition.** [D22](agentbox-retirement.md) applies these choices to the running estate. Stratum makes no parity commitment, so each capability Agentbox has and Stratum would otherwise drop silently gets a recorded answer.
 
 | Agentbox capability | Disposition |
