@@ -1,6 +1,6 @@
 # stratum-e2e
 
-The end-to-end test crate for Steps 2, 3a and 3b-1. Unpublished (`publish = false`) and holding no library code: its one test target, `e2e`, runs the real programs together.
+The end-to-end test crate for Steps 2, 3a, 3b-1, 3b-2 and 3b-3, with later scenarios for Step 4f (secrets and egress), Step 5b (vault sync) and the administrator listener's bind (E1.1). Unpublished (`publish = false`) and holding no library code: its one test target, `e2e`, runs the real programs together.
 
 Diagrams: none of its own; see [Step 3b-2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md), [the Step 2 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-03-step2-system.md) and [the Step 3 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-06-step3-system.md), and, for what the compose-file scenario checks, [the container deployment](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/deploy-01-container-deployment.md).
 
@@ -94,3 +94,14 @@ Step 3b-2 end-to-end scenarios run against the real `stratumd`, `stratum-signer`
 | `compose` | Checks `deploy/compose.yml` and `deploy/tenant-compose.yml` against the contract (E3b.33), verifies every Dockerfile stage builds an existing binary, and confirms loopback binding for the member listener |
 
 - **The work stack** (`tests/e2e/support/work.rs`): the node stack plus `stratum-pod-proxy`, `stratum-runner` and `stratum-fake-docker`, with `stratum-report` and `stratum-probe` as job images the fake engine runs as host processes. Every process can be started, killed and restarted by name, optionally once a named point in a job's life is reached, and every log any of them wrote, killed instances included, can be read back for the secret searches. It proves routing, authorisation, recovery and enforcement with real binaries; it does not prove isolation, because jobs run as host processes of the test user.
+
+## Later scenarios
+
+Four more modules are compiled into the `e2e` target (`tests/e2e/main.rs`):
+
+| Test module | Area |
+|---|---|
+| `secrets` | Step 4f, slice 2: secrets held by the signer and released per lease, with the real binaries on the fake engine and the real client (`stratum app secret …`); the job is `stratum-probe` in plan mode with its `secret` step |
+| `egress` | Step 4f, slice 3: approved egress for jobs, adding `stratum-egress-jobs` to the work stack; the job is `stratum-probe` in plan mode with its `egress` step |
+| `vault` | Step 5b, vault sync, against the real gate and pod server: rows VS1 to VS23 of `docs/expectations/step-5.md` |
+| `listen_bind` | E1.1 (issue 123): the administrator listener is bound to one address, not every interface; two loopback addresses stand in for two container networks, and a connection to the one not bound must be refused at the TCP level |

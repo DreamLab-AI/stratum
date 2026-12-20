@@ -19,12 +19,12 @@ The runner and the controller's work engine have to be tested against a daemon w
 ## What it serves
 
 - **Docker subset:** `GET /info`, `GET /images/json`, `GET /images/{id}/json`, `POST /containers/create`, `GET /containers/json`, `GET /containers/{id}/json`, `POST /containers/{id}/start`, `/stop`, `/kill`, and `DELETE /containers/{id}`. A version prefix is stripped; any other call is 501 naming it. Errors are `{"message": ...}`.
-- **Control routes** on the same socket under `/_fake/v1/`: `requests` (read or clear the record), `behaviour` (read or replace: create and start delays, hold points, limits mode, daemon facts), `containers`, `held`, `release` (continue or abort a held call, which then answers 503), `daemon-restart` (aborts held calls and kills running containers, left exited 137).
+- **Control routes** on the same socket under `/_fake/v1/`: `requests` (read or clear the record), `behaviour` (read or replace: create and start delays, hold points, limits mode, daemon facts), `containers`, `held`, `release` (continue or abort a held call, which then answers 503), `daemon-restart` (aborts held calls and kills running containers, left exited 137), `inject-env` (`POST {name_contains, env}`: adds the entries, once, to the environment of the next create whose name contains `name_contains`; they win over the create's own entry of the same name and are not shown by `inspect`; 400 for an empty `name_contains` or `env`, or an entry without a name).
 
 ## Invariants it holds
 
 - **It refuses what a rootless daemon would get wrong silently:** `HostConfig.Binds` outright, `MemorySwap` below `Memory`, a relative mount target, a bind source that does not exist, an invalid container name, a duplicate name (409).
-- **A container is a real process.** Start runs the image's binary in its own process group with exactly the create's environment, adding `--lease-dir <source>` when a bind targets `/run/stratum`; the first process to exit ends the group.
+- **A container is a real process.** Start runs the image's binary in its own process group with exactly the create's environment plus any entries queued for it with `inject-env`, adding, for each bind mount the process must find, `--lease-dir <source>` (target `/run/stratum`), `--workspace-dir` (`/workspace`), `--egress-dir` (`/run/stratum-egress`), `--report` (`/run/stratum-wipe/report.json`), and `--auth-dir`, `--cache-dir` or `--member-skills-dir` (the member directories under `/run/stratum-wipe/member/`); the first process to exit ends the group.
 - **Its cgroup files follow the create**, unless a test asks for limits to be withheld or unlimited.
 - **Secrets are redacted in the record:** any environment value whose name contains `SECRET`.
 
