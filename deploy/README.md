@@ -1556,6 +1556,35 @@ none of them: `stratum-instance forum node ps`, `… node restart node`.
 - Route the node's public hostname to `http://127.0.0.1:7471`, and set its
   `node.canonical_origin` to that hostname.
 
+## What a workspace can reach, and how to narrow it
+
+A workspace worker starts with very little, and every extra thing it reaches is a runner flag (or the Compose variable beside it in `tenant-compose.defaults.yml`) that the operator set. The list below is read from the code at the commit of this text: `workspace_mounts` in `crates/stratum-runner/src/profile.rs:588` builds every mount, and the worker's isolation is set at `profile.rs:553-557`. To see what one live workspace actually has, run `findmnt`, `ls -la /run/*/` and `env | cut -d= -f1` inside it.
+
+**Always.** The member's slot at `/workspace` (read-write); private `tmpfs` at `/tmp`, `/run/tmux` and `/home/stratum`; a read-only root; every capability dropped; `no-new-privileges`; and `network_mode: none`, so the worker has only a loopback interface and reaches anything else only through a mounted Unix socket.
+
+**Only when set** (all mounted read-only unless the row says otherwise):
+
+| Flag (variable) | In the workspace | What is reachable, and how to narrow it |
+|---|---|---|
+| `--workspace-egress-socket` (`STRATUM_WORKSPACE_EGRESS_SOCKET`) | `/run/egress` | The **whole parent directory** of the socket you name is mounted (`profile.rs:598-616`, `socket_dir_mount`), so every socket in it is reachable. Keep `egress.sock` alone in its directory. Through it, the hosts the proxy allows: the built-in allowlist by default, or any public host if the proxy runs with `--allow-any-public-host` (`crates/stratum-egress/src/bin/stratum_egress_proxy.rs:52`), which is wrong for a node with more than one member (D09 amendment of 19 December 2026). |
+| `--workspace-memory-dir` (`STRATUM_WORKSPACE_MEMORY_DIR`) | `/run/memory` | The directory `<dir>/<member hex>` is mounted whole (`crates/stratum-runner/src/workspaces.rs:656`, then `socket_dir_mount`). **Any other socket placed in that directory is bridged into that member's workspace with the memory socket**, whatever it serves (a browser, a host shell bridge). Put only `memory.sock` there, and list the directory on the host before attaching a member. |
+| `--workspace-gateway-dir` (`STRATUM_WORKSPACE_GATEWAY_DIR`) | `/run/gateway` | The same rule, for `<dir>/<member hex>/gateway.sock` (`workspaces.rs:660`). |
+| `--workspace-sidecar-dir` (`STRATUM_WORKSPACE_SIDECAR_DIR`) | `/run/sidecars` | The directory, mounted whole (`profile.rs:625-639`): every relay and `stratum-hub` socket in it, in **every** member's workspace. The hub's servers run with the hub's credentials, so each member can use them. A hub server with an `env_file` is allowed by D22 only while the node admits one tenant, unless its hub is mounted for one member and declares `scope = "member"`; check with `stratum-host.sh check --hub-config /etc/stratum/hub.toml --max-tenants N` (item 11, [host README](host/README.md#what-each-item-does)). Review the server set with `stratum-hub --list-servers`. |
+| `--workspace-bindings-root` (`STRATUM_WORKSPACE_BINDINGS_ROOT`) | `/run/skills`, `/run/member-apps` | One member's own store and pod sockets ([pod applications](../docs/guides/pod-applications.md#per-member-workhorse-stores)). |
+| `--workspace-skills-dir`, `--workspace-telemetry-dir`, `--workspace-floor-file` | `/run/skills`, `/run/telemetry`, the floor paths | The node's skill store, the federated telemetry directory and the floor file: data, no sockets of their own unless you put one there. |
+| `--workspace-cache-root`, `--workspace-member-skills-root` (`STRATUM_WORKSPACE_CACHE_ROOT`, `..._MEMBER_SKILLS_ROOT`) | `/cache`, the member skill store | `<root>/<slot>`, **read-write**. |
+| `--workspace-auth-root` (`STRATUM_WORKSPACE_AUTH_ROOT`) | `/workspace/.stratum-auth` | `<root>/<slot>`, **read-write** (`profile.rs:659`): harness logins and the member's `env` file. See credentials below. |
+| `--project-mounts-file` | the host path of each checkout | Named host checkouts for one member, **read-only unless an entry says `rw`**, bound private and non-recursive (`crates/stratum-runner/src/projects.rs:159`), added last (`profile.rs:677`). The runner adds no `nosuid` or `nodev` to these binds. A read-write checkout lets workspace code run on the host as whoever next uses it there (git hooks, build scripts; D17 amendment). Grant `rw` only where the member must write, and prefer a separate clone for the host's own use ([project mounts](../docs/guides/project-mounts.md)). |
+
+**Credentials.** There are four places, from the one that keeps a key furthest from a workspace to the nearest:
+
+1. **The model gateway** (`--workspace-gateway-dir`): API keys stay on the host; the workspace holds only its own socket, and each request is metered per member.
+2. **A hub server's `env_file`** (`/etc/stratum/hub.toml`): root-owned, `0600`, read by the hub and never by a workspace; but every workspace that mounts the hub's directory can use the server, so D22 applies (above).
+3. **`stratum app secret set`**: the signer releases a secret to one installation's jobs while they run; a workspace never sees it.
+4. **The member's `env` file**, `<auth-root>/<slot>/env` (the worker's `/workspace/.stratum-auth/env`): the attach script sources it into the session's environment and copies each name into the tmux server (`deploy/workspace/stratum-workspace-attach.sh:115-122`, `:342-351`). **Every process in that workspace, every agent included, can read these values and send them out through any egress the workspace has.** Put a value here only if you accept that, and only for that member's own credentials. A credential for a service you run (a mail gateway token, for example) belongs on the operator's side, behind the hub or a private application binding, not here; if one was put here before, remove it, rotate it, and check harness settings in the auth directory for copies.
+
+`docs/capabilities.md` says "credentials never enter a workspace" of the hub: that holds for (1) to (3) and not for (4), which the operator controls.
+
 ## Check what the host can reach
 
 The pod server must not be reachable from the host:
