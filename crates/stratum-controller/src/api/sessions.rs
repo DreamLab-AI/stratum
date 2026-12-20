@@ -34,7 +34,8 @@ use stratum_node_core::{
 };
 use stratum_store::{SlotError, SlotState};
 use stratum_work_wire::runner::{
-    attach_headers, pty_frame, ClientError, WorkspaceEnsureRequest, RUNNER_PTY_UPGRADE,
+    attach_headers, pty_frame, ClientError, WindowControl, WorkspaceEnsureRequest,
+    RUNNER_PTY_UPGRADE,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixStream;
@@ -883,7 +884,7 @@ async fn stream_handshake(
     let Some(runner) = app.runner() else {
         return Err(runner_unavailable("this node does not run workspace work"));
     };
-    let (runner_stream, runner_buf) = connect_runner_pty(runner.socket(), &ticket).await?;
+    let (runner_stream, runner_buf, windows) = connect_runner_pty(runner.socket(), &ticket).await?;
 
     let on_upgrade = hyper::upgrade::on(request);
     let owner = ticket.owner;
@@ -895,6 +896,7 @@ async fn stream_handshake(
             runner_stream,
             runner_buf,
             Ends {
+                windows,
                 owner,
                 revocations,
                 shutdown,
@@ -925,7 +927,7 @@ async fn stream_handshake(
 async fn connect_runner_pty(
     socket: &std::path::Path,
     ticket: &AttachTicket,
-) -> Result<(UnixStream, Vec<u8>), ApiError> {
+) -> Result<(UnixStream, Vec<u8>, bool), ApiError> {
     let mut stream = tokio::time::timeout(RUNNER_CONNECT_TIMEOUT, UnixStream::connect(socket))
         .await
         .map_err(|_| runner_unavailable("runner connection timed out"))?
@@ -995,7 +997,19 @@ async fn connect_runner_pty(
     }
 
     let trailing = buf.split_off(head_end + 4);
-    Ok((stream, trailing))
+    // Old runners close on unknown frame tags. Never probe them with one.
+    let windows = advertises_windows(&buf[..head_end]);
+    Ok((stream, trailing, windows))
+}
+
+fn advertises_windows(headers: &[u8]) -> bool {
+    std::str::from_utf8(headers).is_ok_and(|head| {
+        head.lines().any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case(attach_headers::WINDOWS) && value.trim() == "1"
+            })
+        })
+    })
 }
 
 async fn write_pty_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -1066,6 +1080,7 @@ impl EndReason {
 /// What ends a bridge from outside: the owner's revocation or the server's
 /// shutdown.
 struct Ends {
+    windows: bool,
     owner: DidNostr,
     revocations: broadcast::Receiver<DidNostr>,
     shutdown: watch::Receiver<bool>,
@@ -1325,7 +1340,16 @@ async fn drain_client_frames<C: ClientIo>(
                         }
                     }
                     ws::Opcode::Text => {
-                        if let Ok(AttachControl::Resize { cols, rows }) =
+                        if ends.windows
+                            && frame.payload.len() <= 256
+                            && serde_json::from_slice::<WindowControl>(&frame.payload).is_ok()
+                        {
+                            if let Err(reason) =
+                                write_runner(runner, pty_frame::WINDOW, &frame.payload, ends).await
+                            {
+                                return Flow::Abandon(reason);
+                            }
+                        } else if let Ok(AttachControl::Resize { cols, rows }) =
                             serde_json::from_slice::<AttachControl>(&frame.payload)
                         {
                             let (cols, rows) = clamp_term_size(cols, rows);
@@ -1390,8 +1414,13 @@ async fn drain_runner_frames<C: ClientIo>(
         let payload = runner_buf[5..5 + len].to_vec();
         runner_buf.drain(..5 + len);
         match tag {
-            pty_frame::DATA => {
-                let frame = ws::encode_frame(ws::Opcode::Binary, &payload, None);
+            pty_frame::DATA | pty_frame::WINDOW if tag == pty_frame::DATA || ends.windows => {
+                let opcode = if tag == pty_frame::WINDOW {
+                    ws::Opcode::Text
+                } else {
+                    ws::Opcode::Binary
+                };
+                let frame = ws::encode_frame(opcode, &payload, None);
                 if let Err(reason) = write_client(client, &frame, ends).await {
                     return Flow::Close(reason);
                 }
@@ -1943,12 +1972,18 @@ mod tests {
         }
 
         fn rig(client_buffer: usize) -> Rig {
+            rig_with_headers(client_buffer, b"")
+        }
+
+        fn rig_with_headers(client_buffer: usize, headers: &[u8]) -> Rig {
+            let windows = super::super::advertises_windows(headers);
             let (client_ours, client_theirs) = duplex(client_buffer);
             let (runner_ours, runner_theirs) = UnixStream::pair().expect("socket pair");
             let (revoke, revocations) = broadcast::channel(8);
             let (shutdown, shutdown_rx) = watch::channel(false);
             let owner = super::test_did(7);
             let ends = Ends {
+                windows,
                 owner,
                 revocations,
                 shutdown: shutdown_rx,
@@ -1981,6 +2016,56 @@ mod tests {
             out.extend_from_slice(&u32::try_from(payload.len()).expect("small").to_be_bytes());
             out.extend_from_slice(payload);
             out
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn only_a_capable_runner_receives_window_frames() {
+            for (headers, capable) in [
+                (b"HTTP/1.1 101 Switching Protocols".as_slice(), false),
+                (b"x-stratum-windows: 0", false),
+                (
+                    b"HTTP/1.1 101 Switching Protocols\r\nX-Stratum-Windows: 1",
+                    true,
+                ),
+            ] {
+                let mut rig = rig_with_headers(8192, headers);
+                let list = br#"{"type":"window_list"}"#;
+                for text in [
+                    br#"{"type":"window_list","session":"other"}"#.as_slice(),
+                    list,
+                ] {
+                    rig.client
+                        .write_all(&ws::encode_frame(ws::Opcode::Text, text, Some([1; 4])))
+                        .await
+                        .expect("request");
+                }
+                rig.client
+                    .write_all(&ws::encode_frame(ws::Opcode::Binary, b"x", Some([2; 4])))
+                    .await
+                    .expect("binary");
+                let mut expected = if capable {
+                    frame(pty_frame::WINDOW, list)
+                } else {
+                    vec![]
+                };
+                expected.extend(frame(pty_frame::DATA, b"x"));
+                let mut got = vec![0; expected.len()];
+                rig.runner.read_exact(&mut got).await.expect("frames");
+                assert_eq!(got, expected);
+                if capable {
+                    let reply = br#"{"type":"window_list","windows":[]}"#;
+                    rig.runner
+                        .write_all(&frame(pty_frame::WINDOW, reply))
+                        .await
+                        .expect("reply");
+                    let expected = ws::encode_frame(ws::Opcode::Text, reply, None);
+                    let mut got = vec![0; expected.len()];
+                    rig.client.read_exact(&mut got).await.expect("text");
+                    assert_eq!(got, expected);
+                }
+                rig.client.shutdown().await.expect("closed");
+                assert_eq!(reason(rig).await, EndReason::ClientClosed);
+            }
         }
 
         #[tokio::test(start_paused = true)]

@@ -1421,6 +1421,8 @@ pub struct WorkspaceEnsured {
 /// Header names carried on `GET /v1/workspaces/attach` (`Upgrade: stratum-pty`)
 /// over `runner.sock`.
 pub mod attach_headers {
+    /// Runner upgrade response capability for attached, private window views.
+    pub const WINDOWS: &str = "x-stratum-windows";
     /// Owner's 64-char hex pubkey.
     pub const OWNER: &str = "x-stratum-owner";
     /// Owner's membership generation (decimal `u64`).
@@ -1435,10 +1437,34 @@ pub mod attach_headers {
     pub const ROWS: &str = "x-stratum-rows";
 }
 
+/// Opt-in text controls on an already authenticated attachment.
+/// Neither a session name nor a command can be supplied.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum WindowControl {
+    /// Discover the windows in the attached session.
+    WindowList {},
+    /// Open a private view of one previously listed window.
+    WindowSwitch {
+        /// Stable tmux window ID.
+        id: String,
+        /// Explicit client confirmation required.
+        confirm: bool,
+    },
+    /// Resume input only after processing the switch boundary.
+    WindowResume {
+        /// One-use challenge returned with the new view.
+        nonce: String,
+    },
+}
+
 /// Binary frame tags on the upgraded `stratum-pty` stream over `runner.sock`.
 ///
 /// Each frame is `[tag: u8][len: u32 BE][payload: len bytes]`.
 pub mod pty_frame {
+    /// One JSON window control (in) or metadata reply (out), never PTY bytes.
+    pub const WINDOW: u8 = 0x04;
     /// Raw PTY stdin/stdout bytes (`len <= 65536`).
     pub const DATA: u8 = 0x01;
     /// Terminal resize (`len == 4`, `[cols: u16 BE][rows: u16 BE]`).
