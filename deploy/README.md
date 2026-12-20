@@ -1585,6 +1585,16 @@ A workspace worker starts with very little, and every extra thing it reaches is 
 
 `docs/capabilities.md` says "credentials never enter a workspace" of the hub: that holds for (1) to (3) and not for (4), which the operator controls.
 
+### Old build output in `/cache/tmp`, an opt-in expiry
+
+On a workhorse image the attach script points `TMPDIR` at `/cache/tmp`, and nothing there expires. On 20 December 2026 one workspace's `/cache/tmp` held 41 GB of build output from several sessions on a filesystem that was 99% full. To see what is using the space, run inside the workspace: `du -xsh /cache/tmp/* 2>/dev/null | sort -h | tail -20`.
+
+**The setting.** `STRATUM_CACHE_TMP_EXPIRE_DAYS=<days>` (a positive whole number, at most 99999) in the member's `env` file (`/workspace/.stratum-auth/env`, above), or in the container's environment. **Unset or empty is today's behaviour exactly:** nothing runs and nothing is logged. A value that is not a positive whole number is logged once and nothing is removed.
+
+**What it does.** At each attach (a workspace has no periodic job to run it from), in the background, one pass at a time and for at most 30 minutes, it removes the direct children of `/cache/tmp` that nothing has touched for that many days: no file inside was modified, and no file other than a directory was read, within the period. A directory is judged by everything inside it, so one fresh file keeps the whole entry. It never follows a symbolic link (a link directly under `/cache/tmp` is skipped, not removed), never leaves the filesystem, and keeps any entry a running process has open or uses as its working directory. It does not see a file that a process has mapped but closed, or a process of another user. Each removal and the total freed are logged to `/workspace/.stratum/cache-tmp-expire.log`. The code is `expire_cache_tmp` in `deploy/workspace/stratum-workspace-attach.sh`, and `deploy/host/tests/cache-tmp-expire-test.sh` tests it.
+
+**Still open, and the owner's to decide:** whether the answer to an unbounded `/cache/tmp` is a size quota on the cache volume or this expiry (or both). This change makes no such choice; it only offers the expiry, off by default. An expiry frees space only after the period, so it does not stop a single busy week from filling a full filesystem; a quota does, at the cost of failed builds when it is reached.
+
 ## Check what the host can reach
 
 The pod server must not be reachable from the host:

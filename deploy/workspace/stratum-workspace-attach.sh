@@ -29,7 +29,113 @@
 
 set -euo pipefail
 
+# Opt-in expiry for /cache/tmp (register row STRATUM-WORKSPACE-TMPDIR-UNBOUNDED).
+# Off unless STRATUM_CACHE_TMP_EXPIRE_DAYS (a positive whole number of days) is
+# set, in the member's $AUTH_ROOT/env file or the container environment. Unset
+# or empty: nothing runs and nothing is logged. A value that is not a positive
+# integer of at most five digits: one line is logged and nothing is removed.
+#
+# Only direct children of the directory are candidates, and a child is removed
+# only when nothing inside it (itself included) was modified within the period
+# and no file inside it, other than a directory, was read within the period.
+# Directory access times are ignored on purpose: listing a directory (this scan
+# does) can refresh them under relatime, which would let the scan keep its own
+# entries alive. A child that is a symbolic link is skipped, never followed and
+# never removed; so is a child on another filesystem. The walk never crosses
+# filesystems (find -xdev, rm --one-file-system). A child that any process
+# holds open, or uses as its working directory, is kept (read from
+# /proc/<pid>/fd and /proc/<pid>/cwd; processes of another user cannot be
+# read, and a file mapped but no longer open is not seen). The whole pass has a
+# time budget (STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS, default 600): what is not
+# reached is left for the next attach.
+# The directory is STRATUM_CACHE_TMP_DIR (default /cache/tmp); the test sets it.
+expire_cache_tmp() {
+  local days="${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}"
+  [ -n "$days" ] || return 0
+  stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+  case "$days" in
+    *[!0-9]* | 0* | ??????*)
+      echo "$(stamp) cache-tmp-expire: ignoring STRATUM_CACHE_TMP_EXPIRE_DAYS='${days:0:20}' (want a positive whole number of days, at most 99999); nothing removed"
+      return 0
+      ;;
+  esac
+  local dir="${STRATUM_CACHE_TMP_DIR:-/cache/tmp}" base
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    echo "$(stamp) cache-tmp-expire: $dir is not a directory; nothing removed"
+    return 0
+  fi
+  base="$(readlink -f -- "$dir")"
+  local budget="${STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS:-600}"
+  case "$budget" in '' | *[!0-9]* | 0*) budget=600 ;; esac
+  local mins=$((days * 1440)) deadline=$((SECONDS + budget))
+  local root_dev entry dev left kib fresh total=0 count=0 kept=0
+  root_dev="$(stat -c %d -- "$base")"
+
+  # Succeeds when a process has $1 (or anything under it) open or as its cwd.
+  entry_in_use() {
+    local target="$1" l
+    while IFS= read -r l; do
+      case "$l" in "$target" | "$target"/*) return 0 ;; esac
+    done < <(readlink -- /proc/[0-9]*/cwd /proc/[0-9]*/fd/* 2>/dev/null || true)
+    return 1
+  }
+
+  while IFS= read -r -d '' entry; do
+    left=$((deadline - SECONDS))
+    if [ "$left" -le 0 ]; then
+      echo "$(stamp) cache-tmp-expire: time budget of ${budget}s used; the rest is left for the next attach"
+      break
+    fi
+    [ -L "$entry" ] && continue
+    dev="$(stat -c %d -- "$entry" 2>/dev/null)" || continue
+    [ "$dev" = "$root_dev" ] || continue
+    # Any fresh file, or fresh modification anywhere inside, keeps the entry.
+    # A walk cut short by the budget counts as fresh.
+    if ! fresh="$(timeout "$left" find "$entry" -xdev \
+        \( -mmin "-$mins" -o \( ! -type d -a -amin "-$mins" \) \) -print -quit 2>/dev/null)"; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [ -n "$fresh" ]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if entry_in_use "$entry"; then
+      kept=$((kept + 1))
+      echo "$(stamp) cache-tmp-expire: kept $entry (in use by a running process)"
+      continue
+    fi
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || continue
+    kib="$(timeout "$left" du -skx -- "$entry" 2>/dev/null | cut -f1)" || kib=0
+    kib="${kib:-0}"
+    # Look again just before removing: a process may have started with it.
+    if entry_in_use "$entry"; then
+      kept=$((kept + 1))
+      echo "$(stamp) cache-tmp-expire: kept $entry (in use by a running process)"
+      continue
+    fi
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || continue
+    if timeout "$left" rm -rf --one-file-system -- "$entry" 2>/dev/null && [ ! -e "$entry" ]; then
+      echo "$(stamp) cache-tmp-expire: removed $entry (${kib} KiB)"
+      total=$((total + kib))
+      count=$((count + 1))
+    else
+      echo "$(stamp) cache-tmp-expire: could not remove all of $entry"
+    fi
+  done < <(find "$base" -mindepth 1 -maxdepth 1 -print0)
+  echo "$(stamp) cache-tmp-expire: removed $count entries, freed ${total} KiB, kept $kept (older than $days days: $base)"
+}
+
 SESSION="${1:-main}"
+
+# `stratum-workspace-attach --expire-cache-tmp` runs only the expiry above (the
+# attach below starts it this way, in the background) and exits.
+if [ "$SESSION" = "--expire-cache-tmp" ]; then
+  expire_cache_tmp
+  exit 0
+fi
 TMUX_SOCK="/run/tmux/stratum.sock"
 TMUX_CONF="/etc/stratum/tmux.conf"
 AUTH_ROOT="/workspace/.stratum-auth"
@@ -125,6 +231,20 @@ if [ "$WORKHORSE" = 1 ]; then
     mkdir -p /cache/cargo /cache/npm /cache/npm-global /cache/uv /cache/uv-tools /cache/pip \
       /cache/xdg /cache/tmp /cache/codebase-memory
     export TMPDIR=/cache/tmp
+    # Opt-in expiry of old entries in /cache/tmp. Nothing runs unless the
+    # member or operator sets STRATUM_CACHE_TMP_EXPIRE_DAYS. In the background
+    # and time-bounded, so attach is not delayed; there is no periodic job in
+    # a workspace, so it runs at each attach.
+    if [ -n "${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}" ]; then
+      mkdir -p /workspace/.stratum
+      # One pass at a time: a second attach while a pass runs starts none.
+      expire_lock=()
+      if command -v flock >/dev/null 2>&1; then
+        expire_lock=(flock -n /workspace/.stratum/cache-tmp-expire.lock)
+      fi
+      nohup timeout 1800 "${expire_lock[@]}" bash "$0" --expire-cache-tmp \
+        >>/workspace/.stratum/cache-tmp-expire.log 2>&1 </dev/null &
+    fi
   fi
   # codebase-memory's daemon socket wants a directory it owns under a parent
   # that is not world-writable (so not /tmp); the tmpfs home is that, and
