@@ -275,6 +275,64 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    /// Crates the non-test code of this module may import: `RustCrypto`
+    /// primitives, `subtle`, and plain encoding and memory hygiene.
+    const ALLOWED_IMPORT_ROOTS: [&str; 9] = [
+        "base64", "chacha20", "hkdf", "hmac", "k256", "sha2", "subtle", "zeroize", "super",
+    ];
+
+    /// Dependency names that would mean a NIP-44 library or a non-RustCrypto
+    /// primitive has been swapped in (D07 amendment of 20 December 2026).
+    const FORBIDDEN_DEPENDENCIES: [&str; 8] = [
+        "nostr",
+        "nostr-sdk",
+        "nip44",
+        "secp256k1",
+        "libsecp256k1",
+        "ring",
+        "openssl",
+        "aes-gcm",
+    ];
+
+    /// The owner's acceptance of the composition holds only while every
+    /// primitive comes from `RustCrypto`: this module imports nothing outside
+    /// the allowed crates and the crate declares no NIP-44 library.
+    #[test]
+    fn nip44_primitives_come_only_from_rustcrypto_crates() {
+        let source = include_str!("nip44.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the module has production code");
+        let mut imports = 0;
+        for line in production.lines() {
+            let Some(rest) = line.strip_prefix("use ") else {
+                continue;
+            };
+            imports += 1;
+            let root = rest.split("::").next().expect("a path");
+            assert!(
+                ALLOWED_IMPORT_ROOTS.contains(&root),
+                "nip44.rs imports `{root}`, which is not an allowed RustCrypto crate"
+            );
+        }
+        assert!(imports >= 8, "the import scan found only {imports} imports");
+
+        let manifest = include_str!("../Cargo.toml");
+        let dependencies = manifest
+            .split("[dependencies]")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .expect("a [dependencies] table");
+        for line in dependencies.lines() {
+            let name = line.split(['.', ' ', '=']).next().unwrap_or("");
+            assert!(
+                !FORBIDDEN_DEPENDENCIES.contains(&name),
+                "stratum-signer must not depend on `{name}`"
+            );
+        }
+    }
+
     fn text<'a>(case: &'a Value, field: &str) -> &'a str {
         case[field]
             .as_str()
