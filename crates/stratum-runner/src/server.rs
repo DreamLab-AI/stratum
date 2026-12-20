@@ -311,7 +311,7 @@ async fn attach_workspace<B: RuntimeBackend, C: CgroupReader>(
         Ok(args) => args,
         Err(refusal) => return refusal.into_response(),
     };
-    let pty = match runner.open_workspace_pty(&args).await {
+    let (pty, windows) = match runner.open_workspace_pty(&args).await {
         Ok(pty) => pty,
         Err(refusal) => {
             tracing::info!(
@@ -327,13 +327,14 @@ async fn attach_workspace<B: RuntimeBackend, C: CgroupReader>(
     tokio::spawn(async move {
         if let Ok(upgraded) = on_upgrade.await {
             let io = TokioIo::new(upgraded);
-            runner_for_task.relay_pty(io, pty).await;
+            runner_for_task.relay_pty(io, pty, windows).await;
         }
     });
     match Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, RUNNER_PTY_UPGRADE)
+        .header(attach_headers::WINDOWS, "1")
         .body(Body::empty())
     {
         Ok(resp) => resp,

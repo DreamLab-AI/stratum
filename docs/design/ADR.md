@@ -9,7 +9,7 @@ Stratum is a general node for member-owned pods and independently installed appl
 | Question | Decisions |
 |---|---|
 | What must every node enforce? | D01–D04 deployment and authority, D06–D08 recovery and federation ([D25 host services for a member](host-reconciler.md) and [D26 their retirement](member-retirement.md), both drafts), D10–D12 identity and trust, D14 cryptography, [D27 the gateway's tool routes](gateway-tools.md) (agreed, built, not run on a host) |
-| How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D28 the browser client and voice](browser-client.md) (draft), [D20 extension boundaries and D21 builds](extensions.md), [D29 published skill modules](skill-modules.md) (built, unreleased) |
+| How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D28 the browser client and voice](browser-client.md) (draft), [D20 extension boundaries and D21 builds](extensions.md), [D29 published skill modules](skill-modules.md) (built, unreleased), [D30 private window views](window-views.md) (proposed) |
 | How does the existing estate move? | D13 capability choices, [D22 transfer and D23 fleet retirement](agentbox-retirement.md) |
 
 **Amendment of 16 December 2026.** D20 and D21 apply to general Stratum. D22 and D23 apply only to the Agentbox deployment. D07 now uses two Stratum nodes for acceptance. Earlier inventories, host reports and handoffs describe their recorded revisions.

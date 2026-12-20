@@ -10,9 +10,12 @@
 //! `docker exec` running a private `tmux` server on `/run/tmux/stratum.sock`
 //! inside that container and relays framed PTY I/O + terminal resize messages.
 
+mod windows;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
+use tokio::sync::mpsc;
+use windows::Windows;
 
 use futures_util::StreamExt as _;
 use stratum_node_core::{clamp_term_size, is_valid_session_name, DidNostr, ErrorCode, ImageId};
@@ -703,7 +706,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     pub async fn open_workspace_pty(
         self: &Arc<Self>,
         args: &WorkspaceAttachArgs,
-    ) -> Result<PtySession, Refusal> {
+    ) -> Result<(PtySession, Windows), Refusal> {
         if !is_valid_session_name(&args.session) {
             return Err(Refusal::bad_request("session", "session name is malformed"));
         }
@@ -782,7 +785,10 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
         let pty = self.backend.exec_pty(&existing.id, &spec).await?;
         let (cols, rows) = clamp_term_size(args.cols, args.rows);
         let _ = self.backend.resize_exec(&pty.exec_id, cols, rows).await;
-        Ok(pty)
+        Ok((
+            pty,
+            Windows::new(existing.id, args.session.clone(), (cols, rows)),
+        ))
     }
 
     /// Relays framed `stratum-pty` messages over `stream` to and from `pty`
@@ -794,11 +800,12 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
     /// write is bounded by `PTY_WRITE_TIMEOUT` (10 seconds): a direction that is still
     /// blocked then ends the relay, which detaches the exec and leaves the
     /// member's tmux session running.
-    pub async fn relay_pty<S>(&self, stream: S, pty: PtySession)
+    pub async fn relay_pty<S>(&self, stream: S, pty: PtySession, windows: Windows)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let reason = relay_frames(&self.backend, stream, pty, PTY_WRITE_TIMEOUT).await;
+        let reason =
+            relay_frames(&self.backend, stream, pty, PTY_WRITE_TIMEOUT, Some(windows)).await;
         tracing::info!(reason = reason.as_str(), "workspace session relay closed");
     }
 }
@@ -872,21 +879,36 @@ where
 /// The relay itself: two pumps under one `select!`, each a long-lived loop
 /// that is cancelled only when the relay is over, so no read is ever
 /// abandoned half-way (a frame header split across reads stays whole).
-async fn relay_frames<B, S>(backend: &B, stream: S, pty: PtySession, limit: Duration) -> RelayEnd
+async fn relay_frames<B, S>(
+    backend: &B,
+    stream: S,
+    pty: PtySession,
+    limit: Duration,
+    windows: Option<Windows>,
+) -> RelayEnd
 where
     B: RuntimeBackend,
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (mut sock_read, mut sock_write) = tokio::io::split(stream);
     let PtySession {
-        exec_id,
+        mut exec_id,
         mut output,
         mut input,
     } = pty;
     let mid_frame = AtomicBool::new(false);
     let reason = {
-        let out = pump_output(&mut output, &mut sock_write, limit, &mid_frame);
-        let inp = pump_input(backend, &exec_id, &mut sock_read, &mut input, limit);
+        let (tx, rx) = mpsc::channel(1);
+        let out = pump_output(&mut output, &mut sock_write, limit, &mid_frame, rx);
+        let inp = pump_input(
+            backend,
+            &mut exec_id,
+            &mut sock_read,
+            &mut input,
+            limit,
+            windows,
+            tx,
+        );
         tokio::pin!(out, inp);
         tokio::select! {
             reason = &mut out => reason,
@@ -912,24 +934,38 @@ where
     reason
 }
 
+type OutputStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, BackendError>> + Send>>;
+type ViewEvent = (Vec<u8>, Option<OutputStream>);
+
 /// PTY output to `DATA` frames; ends with an `EOF` frame when the PTY does.
-async fn pump_output<O, W>(
-    output: &mut O,
+async fn pump_output<W>(
+    output: &mut OutputStream,
     sock_write: &mut W,
     limit: Duration,
     mid_frame: &AtomicBool,
+    mut events: mpsc::Receiver<ViewEvent>,
 ) -> RelayEnd
 where
-    O: futures_util::Stream<Item = Result<Vec<u8>, BackendError>> + Unpin,
     W: AsyncWrite + Unpin,
 {
     loop {
-        match output.next().await {
+        // Only this pump writes frames. Finish any in-flight old frame,
+        // swap streams, then send the marker before any new PTY output.
+        let (tag, chunk) = tokio::select! {
+            biased;
+            Some((reply, next)) = events.recv() => {
+                if let Some(next) = next { *output = next; }
+                (pty_frame::WINDOW, Some(Ok(reply)))
+            }
+            bytes = output.next() => (pty_frame::DATA, bytes),
+        };
+        match chunk {
             Some(Ok(bytes)) if !bytes.is_empty() => {
                 mid_frame.store(true, Ordering::SeqCst);
                 if let Err(reason) = within_or(
                     limit,
-                    write_pty_frame(sock_write, pty_frame::DATA, &bytes),
+                    write_pty_frame(sock_write, tag, &bytes),
                     RelayEnd::ControllerWriteTimeout,
                     RelayEnd::ControllerWriteFailed,
                 )
@@ -955,10 +991,12 @@ where
 /// Frames from the controller to PTY input and resizes.
 async fn pump_input<B, R>(
     backend: &B,
-    exec_id: &str,
+    exec_id: &mut String,
     sock_read: &mut R,
     input: &mut std::pin::Pin<Box<dyn AsyncWrite + Send>>,
     limit: Duration,
+    mut windows: Option<Windows>,
+    events: mpsc::Sender<ViewEvent>,
 ) -> RelayEnd
 where
     B: RuntimeBackend,
@@ -982,6 +1020,31 @@ where
             return RelayEnd::ControllerClosed;
         }
         match tag {
+            pty_frame::WINDOW if len <= 256 => {
+                let Some(view) = windows.as_mut() else {
+                    return RelayEnd::ProtocolError;
+                };
+                let Ok(Some((reply, pty))) =
+                    tokio::time::timeout(Duration::from_secs(3), view.control(backend, &payload))
+                        .await
+                else {
+                    return RelayEnd::ProtocolError;
+                };
+                if !reply.is_empty() {
+                    // Reserve before dropping the old input. A full queue
+                    // must never let its resulting EOF overtake the switch.
+                    let Ok(Ok(permit)) = tokio::time::timeout(limit, events.reserve()).await else {
+                        return RelayEnd::ControllerWriteFailed;
+                    };
+                    let next = pty.map(|p| {
+                        *exec_id = p.exec_id;
+                        *input = p.input;
+                        p.output
+                    });
+                    permit.send((reply, next));
+                }
+            }
+            pty_frame::DATA if windows.as_ref().is_some_and(Windows::paused) => {}
             pty_frame::DATA => {
                 let write = async {
                     input.write_all(&payload).await?;
@@ -1003,6 +1066,9 @@ where
                 let cols = u16::from_be_bytes([payload[0], payload[1]]);
                 let rows = u16::from_be_bytes([payload[2], payload[3]]);
                 let (cols, rows) = clamp_term_size(cols, rows);
+                if let Some(view) = &mut windows {
+                    view.resize(cols, rows);
+                }
                 let _ = tokio::time::timeout(limit, backend.resize_exec(exec_id, cols, rows)).await;
             }
             // EOF closes the relay; any other tag is a protocol error.
@@ -1082,7 +1148,14 @@ mod tests {
             input: Box::pin(pty_in_write),
         };
         let relay = tokio::spawn(async move {
-            relay_frames(&FakeBackend::new(), relay_side, pty, Duration::from_secs(5)).await;
+            relay_frames(
+                &FakeBackend::new(),
+                relay_side,
+                pty,
+                Duration::from_secs(5),
+                None,
+            )
+            .await;
         });
 
         // Three of the five header bytes, then output becomes ready.
@@ -1134,6 +1207,7 @@ mod tests {
                 relay_side,
                 pty,
                 Duration::from_millis(600),
+                None,
             )
             .await;
         });
@@ -1196,7 +1270,7 @@ mod tests {
         ) -> RelayEnd {
             tokio::time::timeout(
                 Duration::from_secs(10),
-                relay_frames(&FakeBackend::new(), relay_side, pty, limit),
+                relay_frames(&FakeBackend::new(), relay_side, pty, limit, None),
             )
             .await
             .expect("the relay ended")
@@ -1444,7 +1518,13 @@ mod tests {
             let relay = tokio::spawn(async move {
                 tokio::time::timeout(
                     Duration::from_secs(10),
-                    relay_frames(&FakeBackend::new(), stalled, pty, Duration::from_secs(5)),
+                    relay_frames(
+                        &FakeBackend::new(),
+                        stalled,
+                        pty,
+                        Duration::from_secs(5),
+                        None,
+                    ),
                 )
                 .await
                 .expect("the relay ended")
