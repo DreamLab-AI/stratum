@@ -18,6 +18,8 @@ Stratum is a general node for member-owned pods and independently installed appl
 
 **Amendment of 19 December 2026 (D29, skill modules).** This repository now publishes skills, in optional [modules](skill-modules.md) that a node administrator selects when building a store. A skill is published only when it is standalone, of recorded provenance, clean, general and whole; the register on that page gives every considered skill a disposition. No module is installed by default and the workhorse store is unchanged.
 
+**Amendment of 20 December 2026 (D07, NIP-44).** "Cryptographic primitives come from maintained libraries" holds: `stratum-signer` composes NIP-44 v2 from RustCrypto crates (`k256`, `hkdf`, `chacha20`, `hmac`, `sha2`, `subtle`) in [`nip44.rs`](../../crates/stratum-signer/src/nip44.rs), and its tests run every section of the official `nip44.vectors.json`, whose digest they pin. A maintained NIP-44 crate was tried in its place and not adopted: `nostr` 0.44.8 refuses plaintexts over 65,408 bytes and so fails the three official long-message vectors, compares the MAC in variable time and would add the C `libsecp256k1`; `nip44` 0.3.2 exposes no fixed-nonce encryption, so the official encryption vectors cannot be run against it. Review when a maintained crate passes the whole file through its public interface.
+
 ## Node decisions
 
 | Decision | Choice and reason | Alternative considered, consequence and review trigger |
