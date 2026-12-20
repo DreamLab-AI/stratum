@@ -1,14 +1,51 @@
 //! Dedicated team database. The broker alone holds the socket capability.
 //! Member sockets and the Agentbox corpus never participate in this path.
+//!
+//! What is trusted, and by whom it can be reached: the store believes the
+//! `actor`, `generation`, `dispatch`, `role`, `space` and `expires_at` of
+//! every call, and checks only their form. It cannot verify any of them:
+//! the member's NIP-98 signature is checked by the gate and the controller,
+//! which pass the owner, generation and dispatch unsigned to an operator
+//! broker over `--provider-socket`, and the broker adds the role, space and
+//! expiry from its own policy. No such broker ships in this repository.
+//! What the store does verify is its peer: [`admit`] refuses a connection
+//! from any account other than the one that owns the socket, which is the
+//! store's own and must be the broker's, so loosening the socket's mode
+//! after start does not let a member assert a role.
 use super::{fetch_embedding_with, parse_mode, Args, EmbedLimits, MemoryState, SchemaArg};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt as _, PermissionsExt},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::net::UnixStream;
 use tokio_postgres::{Row, Transaction};
+
+/// The account that owns the store's socket: the store's own, since it
+/// made the socket. Read once, right after binding.
+pub(super) fn socket_owner(path: &Path) -> Result<u32> {
+    Ok(std::fs::symlink_metadata(path)
+        .context("team store socket")?
+        .uid())
+}
+
+/// Admits a connection only from `owner`'s account, by the peer
+/// credentials the kernel recorded at connect time. Root is refused too
+/// unless the store itself runs as root.
+pub(super) fn admit(stream: &UnixStream, owner: u32) -> Result<()> {
+    let peer = stream
+        .peer_cred()
+        .context("no peer credentials on the team store socket")?
+        .uid();
+    ensure!(
+        peer == owner,
+        "uid {peer} is not the team store's account ({owner}); only the broker running as that account may call it"
+    );
+    Ok(())
+}
 
 pub(super) fn validate(args: &Args, space: &str) -> Result<()> {
     let dir = args.socket.parent().context("missing broker directory")?;
@@ -318,4 +355,29 @@ async fn put(s: &MemoryState, r: &Request) -> Result<Value> {
     };
     ensure!(n == 1, "entry unavailable");
     Ok(json!({"id":id,"version":r.dispatch}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{admit, socket_owner};
+    use tokio::net::{UnixListener, UnixStream};
+
+    /// The socket's owner, the store's own account, is admitted; any other
+    /// account is refused, whatever the socket's mode now allows.
+    #[tokio::test]
+    async fn only_the_socket_owners_account_may_call_the_team_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let owner = socket_owner(&path).expect("owner");
+        let _client = UnixStream::connect(&path).await.expect("connect");
+        let (stream, _) = listener.accept().await.expect("accept");
+
+        admit(&stream, owner).expect("the store's own account is the broker's");
+        let refused = admit(&stream, owner.wrapping_add(1)).expect_err("another account");
+        assert!(
+            refused.to_string().contains("not the team store's account"),
+            "{refused}"
+        );
+    }
 }

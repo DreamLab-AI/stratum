@@ -386,6 +386,10 @@ async fn main() -> anyhow::Result<()> {
     // keeps the default action: a stop there ends the process at once.
     let mut stop = StopSignals::install()?;
     let listener = bind_socket(&args.socket, mode)?;
+    let team_owner = match state.team_space {
+        Some(_) => Some(team::socket_owner(&args.socket)?),
+        None => None,
+    };
     let grant_listener = args
         .grant_socket
         .as_deref()
@@ -419,6 +423,12 @@ async fn main() -> anyhow::Result<()> {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        if let Some(owner) = team_owner {
+                            if let Err(err) = team::admit(&stream, owner) {
+                                tracing::warn!(error = %err, "team store connection refused");
+                                continue;
+                            }
+                        }
                         spawn_connection(stream, &state, Surface::Member, &member_slots);
                     }
                     Err(err) => {

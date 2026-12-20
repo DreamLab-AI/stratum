@@ -4,6 +4,10 @@ Use this mode for a small, shared project notebook behind a trusted application 
 
 Run the broker and store under the same dedicated service account. Keep user shells and member workloads out of this account. Never mount either socket into a workspace. A process with access to the private store socket can assert any role. The broker must authenticate requests through the controller and enforce operator grants before forwarding anything.
 
+**What the store trusts, and what it checks.** The store takes the `actor`, `generation`, `dispatch`, `role`, `space` and `expires_at` of every call as given; it checks their form, the space against its own and the expiry against its clock, and nothing else. The only identity it verifies is the connecting process's account: a connection from any account other than the one that owns the store socket, which is the store's own, is closed and logged as `team store connection refused`, root included unless the store runs as root. So the broker must run as the store's account, and loosening the socket's mode after start does not let anyone else in.
+
+**No broker ships with Stratum.** The chain that gives the actor its meaning is: the gate and the controller verify the member's NIP-98 signature on the sidecar invocation; the controller passes the owner, generation and dispatch to an operator broker over `--provider-socket` (see [pod applications](pod-applications.md)), **unsigned**, so anyone who can connect to that socket can assert a member; the broker adds the role, space and expiry from its own policy and calls this store. That broker is not in this repository, and no signature binds a store call to the member who made it. [D24](../design/ADR.md) assumes a broker-signed actor; until one exists, the store's guarantees are exactly those of the two private sockets and the accounts that can reach them.
+
 ```sh
 install -d -m 700 /run/stratum-team/alpha
 stratum-memory --team-space team-alpha --mode 600 \

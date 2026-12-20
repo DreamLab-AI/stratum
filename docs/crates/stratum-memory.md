@@ -13,7 +13,7 @@ An agent in a pod reads and writes durable notes through six tools: `memory_stor
 - **`stratum`**: this server's own table `memory_entries(namespace, key, value text, tags text[], created_at, updated_at, tsv, expires_at)`, created at start if absent. Search is full text plus `ILIKE`. Reads and writes are allowed. Semantic recall is optional.
 - **`agentbox`**: a table **shared** with an older, governed memory server (`id`, `value jsonb`, `metadata jsonb`, `embedding ruvector(384)`). The governed server enforces many rules this one does not, so under decision D16 this mode is **read-only** here until a conformance suite passes.
 
-The [team memory service](../guides/team-memory.md) uses a separate database and broker-only socket. It cannot be combined with either tenant vectors or a grant socket.
+The [team memory service](../guides/team-memory.md) uses a separate database and broker-only socket. It cannot be combined with either tenant vectors or a grant socket. The service believes the actor, generation, dispatch, role, space and expiry in each call and checks only their form; it refuses any connection from an account other than the one that owns its socket (its own, which the broker must share). **No broker ships in this repository**: the controller passes a verified member's identity to an operator broker over `--provider-socket` unsigned, and the broker that adds roles and forwards calls is a separate deployment's.
 
 ## Optional tenant semantic search
 
