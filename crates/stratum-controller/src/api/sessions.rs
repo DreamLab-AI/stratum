@@ -596,6 +596,14 @@ fn ensure_assigned_slot(
     }
 }
 
+#[derive(serde::Serialize)]
+struct SessionReply {
+    #[serde(flatten)]
+    ticket: AttachTicketResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voice: Option<bool>,
+}
+
 /// `POST /api/v1/sessions/attach`: authenticates an active member, ensures
 /// their workspace slot and `workspace/1` worker container are ready, and
 /// returns a single-use attach ticket.
@@ -677,14 +685,20 @@ fn attach(
         ));
     }
     tracing::info!(member = %signer, slot = %slot, session = %request.session, "issued workspace attach ticket");
+    let voice = super::installations::voice_available(app, signer, generation, app.clock.now())
+        .unwrap_or(false)
+        .then_some(true);
     Ok(json(
         StatusCode::OK,
-        &AttachTicketResponse {
-            ticket: token,
-            slot,
-            session: request.session,
-            expires_at,
-            reused: Some(ensured.reused),
+        &SessionReply {
+            ticket: AttachTicketResponse {
+                ticket: token,
+                slot,
+                session: request.session,
+                expires_at,
+                reused: Some(ensured.reused),
+            },
+            voice,
         },
     ))
 }
