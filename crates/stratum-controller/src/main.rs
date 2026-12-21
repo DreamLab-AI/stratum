@@ -145,6 +145,9 @@ struct ServeArgs {
         requires = "provider_socket"
     )]
     provider_attestation_key: Option<PathBuf>,
+    /// Allow private session voice for `REVISION:SPEECH_APP:TRANSCRIPTION_APP`.
+    #[arg(long, env = "STRATUM_SESSION_VOICE", requires = "provider_socket")]
+    session_voice: Option<stratum_controller::SessionVoice>,
     /// PEM CA bundle trusted for TLS 1.3 LAN federation relays (Step 4a).
     #[arg(long)]
     federation_ca_file: Option<PathBuf>,
@@ -460,6 +463,9 @@ fn serve(args: ServeArgs) -> Result<()> {
             "provider socket requires an absolute path"
         );
         options = options.with_provider_socket(path);
+        if let Some(voice) = args.session_voice {
+            options = options.with_session_voice(voice);
+        }
     }
     if let Some(path) = args.provider_attestation_key {
         anyhow::ensure!(

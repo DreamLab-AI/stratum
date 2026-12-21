@@ -1350,6 +1350,8 @@ On a trusted Linux build host, provision the tools listed in [tools.toml](workho
 cat "$TOOLS_CTX/bundle-report.txt"
 ```
 
+The default toolchain drops torch, triton and the CUDA Python packages (`prune_env` in the tools file), because a workspace has no GPU unless the runner is given one (`STRATUM_WORKSPACE_GPUS`; see [the guide](../docs/guides/workspace-defaults.md#a-gpu-in-the-workspace)). For a GPU node add `--keep-gpu-packages` to this command; the report then says which layers kept them. Build and pin that toolchain separately from the default one.
+
 Review the report, licence terms, tool versions and generated environment before building and releasing this scratch image in your registry. Record its immutable manifest digest for the worker builds above. This image contains executable dependencies. Keep it separate from member data. To build a single workspace directly on the Nix host, replace `--toolchain-image "$TOOLCHAIN_IMAGE"` with `--tools deploy/workhorse/tools.toml` in the worker command.
 
 [The compatibility manifest](workhorse/tools-compat.toml) preserves the previous host-specific tool list for direct comparison only. Its Mermaid wrappers require the legacy checkout. The portable list omits those wrappers and the old prose, paper, statistics, video, drafting, vault and CAD tools. Keep workflows that rely on them on the compatibility build until their replacements pass their own checks.
@@ -1372,6 +1374,7 @@ Build the workspace image in the tenant daemon from a copy of `$CTX` it can read
    STRATUM_WORKSPACE_CACHE_ROOT=/var/lib/stratum-cache
    STRATUM_WORKSPACE_AUTH_ROOT=/var/lib/stratum-auth                          # harness logins and secrets, outside the slot
    # STRATUM_WORKSPACE_EXTRA_HOSTS=shared-docs:127.0.10.1      # only with the matching route
+   # STRATUM_WORKSPACE_GPUS=nvidia.com/gpu=0                   # opt-in GPU, CDI names; single-owner nodes
    STRATUM_WORKSPACE_CPUS=32  STRATUM_RUNNER_MAX_CPUS=32                      # and the memory, pids and tmp pairs
    ```
 

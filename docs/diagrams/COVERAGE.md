@@ -923,7 +923,7 @@ Revision labels are author declarations. This index checks structure and referen
 
 ## Uncovered sources
 
-468/897 non-test source files under `crates`, `deploy`, `sidecars/stratum-rvf/src` are cited by at least one topic. Files no topic cites:
+468/903 non-test source files under `crates`, `deploy`, `sidecars/stratum-rvf/src` are cited by at least one topic. Files no topic cites:
 
 - `crates/stratum-animate/examples/tour.rs`
 - `crates/stratum-animate/tests/cast.rs`
@@ -931,6 +931,7 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-controller/clippy.toml`
 - `crates/stratum-controller/src/api/backups.rs`
 - `crates/stratum-controller/src/api/installations/sidecar/provider.rs`
+- `crates/stratum-controller/src/api/installations/sidecar/voice.rs`
 - `crates/stratum-controller/src/api/lifecycle.rs`
 - `crates/stratum-controller/src/broker.rs`
 - `crates/stratum-controller/src/projection.rs`
@@ -988,6 +989,7 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-controller/tests/step3b3/review.rs`
 - `crates/stratum-controller/tests/step3b3/sessions.rs`
 - `crates/stratum-controller/tests/step3b3/slots.rs`
+- `crates/stratum-controller/tests/step3b3/voice.rs`
 - `crates/stratum-controller/tests/step4e/admin_message.rs`
 - `crates/stratum-controller/tests/step4e/answer.rs`
 - `crates/stratum-controller/tests/step4e/grants.rs`
@@ -1242,6 +1244,7 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-report/tests/report.rs`
 - `crates/stratum-report/tests/workspace.rs`
 - `crates/stratum-runner/src/bin/fake_slots.rs`
+- `crates/stratum-runner/src/cdi.rs`
 - `crates/stratum-runner/src/fake.rs`
 - `crates/stratum-runner/src/tests/mod.rs`
 - `crates/stratum-runner/src/tests/profile.rs`
@@ -1332,6 +1335,7 @@ Revision labels are author declarations. This index checks structure and referen
 - `crates/stratum-web/src/num.rs`
 - `crates/stratum-web/static/boot.js`
 - `crates/stratum-web/tests/dist.rs`
+- `crates/stratum-work-wire/src/attest.rs`
 - `crates/stratum-work-wire/src/testing.rs`
 - `crates/stratum-work-wire/tests/boundary.rs`
 - `crates/stratum-work-wire/tests/lease.rs`
@@ -1346,10 +1350,12 @@ Revision labels are author declarations. This index checks structure and referen
 - `deploy/examples/perplexity.profile.inc.toml`
 - `deploy/examples/profile.gateway.example.toml`
 - `deploy/examples/sidecars.example.toml`
+- `deploy/host/tests/cache-tmp-expire-test.sh`
 - `deploy/host/tests/stratum-instance-test.sh`
 - `deploy/host/tests/stratum-memory-backup-test.sh`
 - `deploy/host/tests/stratum-memory-provision-test.sh`
 - `deploy/host/tests/stratum-node-daemon-test.sh`
+- `deploy/host/tests/workspace-attach-gpu-test.sh`
 - `deploy/host/tests/workspace-bundle-test.sh`
 - `deploy/host/tests/workspace-socket-mounts.sh`
 - `deploy/workhorse/meta-tools.toml`

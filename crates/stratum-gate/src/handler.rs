@@ -111,9 +111,9 @@ enum CorsRoute {
     Admission,
     /// The steward route.
     Steward,
-    /// Interactive session attach (`POST /api/v1/sessions/attach`), gated by
+    /// Session attach and optional voice requests, gated by
     /// `node.session_browser_origins` rather than `node.browser_origins`.
-    SessionAttach,
+    SessionPost,
 }
 
 impl CorsRoute {
@@ -123,7 +123,7 @@ impl CorsRoute {
         match self {
             Self::Pod => (&["GET", "HEAD", "PUT", "DELETE"], "GET, HEAD, PUT, DELETE"),
             Self::Admission => (&["GET", "HEAD", "POST"], "GET, HEAD, POST"),
-            Self::Steward | Self::SessionAttach => (&["POST"], "POST"),
+            Self::Steward | Self::SessionPost => (&["POST"], "POST"),
         }
     }
 
@@ -132,7 +132,7 @@ impl CorsRoute {
     fn request_fields(self) -> (&'static [&'static str], &'static str) {
         match self {
             Self::Pod => (&POD_REQUEST_FIELDS, POD_ALLOWED_HEADERS),
-            Self::Admission | Self::Steward | Self::SessionAttach => {
+            Self::Admission | Self::Steward | Self::SessionPost => {
                 (&CONTROLLER_REQUEST_FIELDS, CONTROLLER_ALLOWED_HEADERS)
             }
         }
@@ -167,7 +167,7 @@ impl Cors {
             return Self::default();
         };
         match route {
-            CorsRoute::SessionAttach => {
+            CorsRoute::SessionPost => {
                 if directory.session_browser_origins.is_empty() {
                     return Self::default();
                 }
@@ -274,6 +274,7 @@ impl Cors {
 const INSTALLATIONS_PREFIX: &str = "/api/v1/installations/";
 
 /// The interactive session attach route (Step 4b).
+const SESSION_VOICE_TARGET: &str = "/api/v1/sessions/voice";
 const SESSION_ATTACH_TARGET: &str = "/api/v1/sessions/attach";
 
 /// The memory grant collection: `GET` lists the signer's grants, `POST`
@@ -340,7 +341,7 @@ fn memory_route(target: &str) -> Option<MemoryRoute> {
 fn is_tenant_route(target: &str) -> bool {
     if target == "/api/v1/catalogue"
         || target == "/api/v1/installations"
-        || target == SESSION_ATTACH_TARGET
+        || matches!(target, SESSION_ATTACH_TARGET | SESSION_VOICE_TARGET)
         || target == SESSION_STREAM_TARGET
         || memory_route(target).is_some()
     {
@@ -840,7 +841,9 @@ fn cors_route(route: &Route, target: &str) -> Option<CorsRoute> {
         Route::Pod(_) => Some(CorsRoute::Pod),
         Route::Admission(_) => Some(CorsRoute::Admission),
         Route::Steward => Some(CorsRoute::Steward),
-        Route::Tenant if target == SESSION_ATTACH_TARGET => Some(CorsRoute::SessionAttach),
+        Route::Tenant if matches!(target, SESSION_ATTACH_TARGET | SESSION_VOICE_TARGET) => {
+            Some(CorsRoute::SessionPost)
+        }
         Route::Tenant | Route::Web(_) => None,
     }
 }
@@ -1118,7 +1121,7 @@ fn tenant_methods(target: &str) -> (&'static [&'static str], &'static str) {
     }
     match target {
         "/api/v1/catalogue" | SESSION_STREAM_TARGET => (&["GET"], "GET"),
-        SESSION_ATTACH_TARGET => (&["POST"], "POST"),
+        SESSION_ATTACH_TARGET | SESSION_VOICE_TARGET => (&["POST"], "POST"),
         _ => (&["GET", "POST"], "GET, POST"),
     }
 }

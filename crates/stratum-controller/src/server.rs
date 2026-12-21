@@ -270,6 +270,34 @@ pub struct ServeOptions {
     host_addresses: Vec<stratum_node_core::Cidr>,
     provider_socket: Option<PathBuf>,
     provider_attestation_key: Option<PathBuf>,
+    pub(crate) session_voice: Option<SessionVoice>,
+}
+
+/// Operator pins for a private speech broker. Each ID names one approved application.
+#[derive(Clone, Debug)]
+pub struct SessionVoice {
+    pub(crate) revision: std::num::NonZeroU64,
+    pub(crate) speech: stratum_node_core::ApplicationId,
+    pub(crate) transcription: stratum_node_core::ApplicationId,
+}
+
+impl std::str::FromStr for SessionVoice {
+    type Err = &'static str;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let invalid = "expected revision:speech-application:transcription-application";
+        let mut parts = raw.split(':');
+        let revision = parts.next().and_then(|v| v.parse().ok()).ok_or(invalid)?;
+        let speech = parts.next().and_then(|v| v.parse().ok()).ok_or(invalid)?;
+        let transcription = parts.next().and_then(|v| v.parse().ok()).ok_or(invalid)?;
+        if parts.next().is_some() || speech == transcription {
+            return Err(invalid);
+        }
+        Ok(Self {
+            revision,
+            speech,
+            transcription,
+        })
+    }
 }
 
 impl ServeOptions {
@@ -304,7 +332,15 @@ impl ServeOptions {
             host_addresses: Vec::new(),
             provider_socket: None,
             provider_attestation_key: None,
+            session_voice: None,
         }
+    }
+
+    /// Enable the session voice adapter. Requires a separate provider socket.
+    #[must_use]
+    pub fn with_session_voice(mut self, voice: SessionVoice) -> Self {
+        self.session_voice = Some(voice);
+        self
     }
 
     /// Enable member-signed shared tools via a private operator broker.
@@ -659,6 +695,7 @@ pub(crate) struct AppInner {
     pub(crate) provider_socket: Option<PathBuf>,
     /// The key that signs provider dispatch attestations, if configured.
     pub(crate) provider_attestation: Option<Arc<stratum_node_core::NostrSecretKey>>,
+    pub(crate) session_voice: Option<SessionVoice>,
     /// The three work workers' wake-ups.
     pub(crate) work: WorkHandles,
     /// The work engine's in-memory facts for this start: leases launching
@@ -1185,6 +1222,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         host_addresses: options.host_addresses.clone(),
         provider_socket: options.provider_socket.clone(),
         provider_attestation,
+        session_voice: options.session_voice.clone(),
         work: WorkHandles::default(),
         work_state: Arc::default(),
         enforce_state: Arc::new(EnforceState::failing_scans(options.enforce_scan_failures)),

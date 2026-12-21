@@ -124,6 +124,14 @@ pub(super) async fn change(State(app): State<App>, Extension(ctx): Ctx) -> Respo
 }
 
 mod provider;
+mod voice;
+pub(in crate::api) use voice::available as voice_available;
+
+#[derive(Clone, Copy)]
+enum Route {
+    Installation,
+    Voice,
+}
 
 /// Adds the controller's signed attestation of the frame's owner,
 /// generation, dispatch, tool and operation (`attest`), so a service behind
@@ -154,20 +162,26 @@ fn attested(frame: &mut serde_json::Value, key: &NostrSecretKey, now: UnixTime) 
 }
 
 struct Wait {
+    voice: Option<voice::Kind>,
     shared: Option<serde_json::Value>,
     lease: String,
     answer: oneshot::Receiver<ToolReply>,
 }
 
-fn submit(app: &App, ctx: &RequestCtx) -> Result<Wait, Refusal> {
-    let id = installation_in_path(ctx, "/invoke")?;
+fn submit(app: &App, ctx: &RequestCtx, route: Route) -> Result<Wait, Refusal> {
     let owner = signer_of(ctx, app.clock.now())?;
     let _guard = app.owners().blocking_lock(owner);
     let mut core = app.core();
     let now = app.clock.now();
-    let Posted { mutation, request } =
-        posted::<Call>(&core.store, ctx, now, |r| r.operation_id.clone())?
+    let (id, Posted { mutation, request }, voice) = if matches!(route, Route::Voice) {
+        let (id, post, kind) = voice::prepare(app, &core.store, ctx, now)?;
+        (id, post, Some(kind))
+    } else {
+        let id = installation_in_path(ctx, "/invoke")?;
+        let post = posted::<Call>(&core.store, ctx, now, |r| r.operation_id.clone())?
             .map_err(|_| ApiError::conflict("operation already submitted"))?;
+        (id, post, None)
+    };
     let row = core
         .store
         .installation(&id)?
@@ -230,6 +244,7 @@ fn submit(app: &App, ctx: &RequestCtx) -> Result<Wait, Refusal> {
         })?
         .ok_or_else(|| ApiError::conflict("sidecar busy or offline"))?;
     Ok(Wait {
+        voice,
         shared,
         lease: lease.id().to_owned(),
         answer,
@@ -237,8 +252,21 @@ fn submit(app: &App, ctx: &RequestCtx) -> Result<Wait, Refusal> {
 }
 
 pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    dispatch(app, ctx, Route::Installation).await
+}
+
+pub(super) async fn session_voice(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    let mut response = dispatch(app, ctx, Route::Voice).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn dispatch(app: App, ctx: std::sync::Arc<RequestCtx>, route: Route) -> Response {
     let worker = app.clone();
-    let wait = match tokio::task::spawn_blocking(move || submit(&worker, &ctx)).await {
+    let wait = match tokio::task::spawn_blocking(move || submit(&worker, &ctx, route)).await {
         Ok(Ok(wait)) => wait,
         Ok(Err(e)) => return e.into_response(),
         Err(e) => return ApiError::internal(&e).into_response(),
@@ -246,6 +274,9 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
     let Ok(Ok(mut reply)) = tokio::time::timeout(crate::broker::TIMEOUT, wait.answer).await else {
         return ApiError::conflict("no answer, the operation may have run").into_response();
     };
+    if wait.voice.is_some() && (reply.failed || wait.shared.is_none()) {
+        return voice::unavailable().into_response();
+    }
     if let Some(mut shared) = wait.shared.filter(|_| !reply.failed) {
         if reply.output != serde_json::json!({"dispatch":true}) {
             return ApiError::conflict("provider dispatch refused").into_response();
@@ -262,6 +293,9 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
                     return false;
                 };
                 live(&core.store, &check, &lease, check.clock.now()).unwrap_or(false)
+                    && (wait.voice.is_none()
+                        || voice::eligible(&core.store, lease.owner(), lease.generation())
+                            .unwrap_or(false))
             })
             .await,
             Ok(true)
@@ -286,6 +320,14 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
             .ok_or_else(ApiError::not_found)?;
         if !live(&core.store, app, &lease, now)? {
             return Err(ApiError::conflict("lease ended").into());
+        }
+        if let Some(kind) = wait.voice {
+            if !voice::eligible(&core.store, lease.owner(), lease.generation())?
+                || !kind.valid(&reply.output)
+            {
+                return Err(voice::unavailable().into());
+            }
+            return Ok(json(StatusCode::OK, &reply.output));
         }
         Ok(json(StatusCode::OK, &reply))
     })

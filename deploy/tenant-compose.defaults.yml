@@ -38,6 +38,12 @@
 #                                   size limit
 #   STRATUM_WORKSPACE_EXTRA_HOSTS   name:127.0.0.N,... one loopback address per
 #                                   sidecar name, for the worker's /etc/hosts
+#   STRATUM_WORKSPACE_GPUS          opt-in GPU: fully qualified CDI device names,
+#                                   comma-separated (nvidia.com/gpu=0,...), that
+#                                   the tenant daemon lists. Every workspace
+#                                   worker gets them, never a job. Empty (the
+#                                   default) for none. See
+#                                   docs/guides/workspace-defaults.md
 #   STRATUM_WORKSPACE_CPUS / _MEMORY_BYTES / _PIDS / _TMP_BYTES / _HOME_BYTES /
 #   _NOFILE                         worker sizes (still capped by STRATUM_RUNNER_MAX_*)
 #   STRATUM_PROJECT_MOUNTS_RUNNER_PATH  where the runner reads the operator's
@@ -90,6 +96,7 @@ services:
       - --workspace-auth-root=${STRATUM_WORKSPACE_AUTH_ROOT:-}
       - --workspace-member-skills-root=${STRATUM_WORKSPACE_MEMBER_SKILLS_ROOT:-}
       - --workspace-extra-host=${STRATUM_WORKSPACE_EXTRA_HOSTS:-}
+      - --workspace-gpu=${STRATUM_WORKSPACE_GPUS:-}
       - --workspace-cpus=${STRATUM_WORKSPACE_CPUS:-4}
       - --workspace-memory-bytes=${STRATUM_WORKSPACE_MEMORY_BYTES:-4294967296}
       - --workspace-pids=${STRATUM_WORKSPACE_PIDS:-512}

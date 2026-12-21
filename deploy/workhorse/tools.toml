@@ -27,9 +27,12 @@ tools = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "c
 name = "node"
 tools = ["node", "npm", "npx", "bun"]
 
-# Prune Python environments containing torch, triton or CUDA libraries.
-# the workspace has no GPU (GPU work goes to separately authorised
-# providers), and those packages are about 6 GB of its 10.
+# Prune Python environments containing torch, triton or CUDA libraries:
+# by default the workspace has no GPU (GPU work goes to separately
+# authorised providers), and those packages are about 6 GB of its 10.
+# A GPU is opt-in: on a node whose runner sets STRATUM_WORKSPACE_GPUS
+# (--workspace-gpu), run `stratum-skills bundle --keep-gpu-packages` to keep
+# them. This list is left as it is either way.
 [[layer]]
 name = "python"
 tools = ["python3", "python", "pip", "pip3", "uv", "uvx", "yt-dlp"]

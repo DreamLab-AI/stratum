@@ -124,6 +124,7 @@ jobs:
       - run: deploy/host/tests/refresh-lock-test.sh
       - run: deploy/host/tests/workspace-bundle-test.sh
       - run: deploy/host/tests/cache-tmp-expire-test.sh
+      - run: deploy/host/tests/workspace-attach-gpu-test.sh
   # Workflow lint. actionlint checks the syntax, expressions and the shell in
   # every `run:` step (it runs shellcheck itself when one is on the PATH, as it
   # is on the runner). zizmor audits for security faults: credential
@@ -315,6 +316,7 @@ jobs:
       - run: deploy/host/tests/refresh-lock-test.sh
       - run: deploy/host/tests/workspace-bundle-test.sh
       - run: deploy/host/tests/cache-tmp-expire-test.sh
+      - run: deploy/host/tests/workspace-attach-gpu-test.sh
       # The node-project images, built natively for arm64 and not pushed.
       # Every base image in deploy/Dockerfile is pinned by the digest of a
       # multi-architecture index that lists linux/arm64. Free the Rust test

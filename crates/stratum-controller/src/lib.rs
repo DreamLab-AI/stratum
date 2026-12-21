@@ -420,7 +420,7 @@ pub use restore::{
 pub use runner_client::RunnerError;
 pub use server::{
     start, AppKeyFault, PodOptions, ProvisionFault, ServeError, ServeOptions, ServerHandle,
-    WorkOptions, FREE_SPACE_INTERVAL, MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE,
+    SessionVoice, WorkOptions, FREE_SPACE_INTERVAL, MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE,
     PROVISION_RETRY_CAP, SIGNER_RETRY_BASE,
 };
 pub use signer_client::{SignerBridgeError, DEFAULT_SIGNER_ADMIN_SOCKET};
