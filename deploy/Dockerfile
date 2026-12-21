@@ -47,7 +47,7 @@
 # run deploy/refresh-lock.sh (see deploy/README.md).
 
 ARG STRATUM_VERSION=0.1.0-alpha.30
-ARG SOLID_POD_RS_SERVER_VERSION=0.5.0-alpha.28
+ARG SOLID_POD_RS_SERVER_VERSION=0.5.0-alpha.29
 ARG CARGO_AUDITABLE_VERSION=0.7.8
 # Debian packages come from snapshot.debian.org at this timestamp, never from
 # the live mirrors (D01, "zero floating apt-get"), so an image is rebuilt from
