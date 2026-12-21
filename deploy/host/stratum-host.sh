@@ -1162,7 +1162,7 @@ do_member_dirs() {
             member_dir_ok "$m" || stop 9 "member directories" "$U9_MSG (an existing directory is not changed)"
             item_line 9 "member directories" "already present: $U9_MSG"
         else
-            # Nothing is recorded for undo: the directory holds a member's data and goes with their purge.
+            # Nothing is recorded for undo: the directory holds a member's data, and no purge removes it (D26).
             run install -d -o "$uid" -g "$TMG" -m 0750 -- "$p" || stop 9 "member directories" "cannot create $p"
             note_created 9 "member directories" "$(verb create created) $p (owner $MEMORY_USER, group $TMG, 0750)"
         fi

@@ -19,6 +19,8 @@ In the consuming project, use `stratum/` beside `agentbox/` during the transitio
 | `stratum/sidecars/<name>/` | Own the new implementation, recipe and tests | Maintain on the extension's release cycle |
 | `scripts/launch.sh` | Switch accepted consumers individually | Select Stratum deployment only |
 
+*Note of 21 December 2026.* Agentbox has been retired as an agent runtime. Step 1 below was written while its build tree was in use: do not start Agentbox or build from it as a running system. Read recipes and settings from the cold copy that [D23](#d23--retire-each-host-as-soon-as-its-essential-work-is-safe) keeps. The steps are otherwise unchanged.
+
 1. **Capture.** Use the working `agentbox/` build tree to identify one service's recipe, inputs, configuration, health checks and outputs. Record both the parent gitlink and the actual checkout revision, plus any local changes. Build a reference image there when needed. Use synthetic inputs or an authorised isolated copy to record behaviour.
 2. **Extract.** Borrow directory-relative path resolution, locked inputs and explicit service selection. Port useful integration logic to Rust. Keep upstream specialist engines and supported language bindings where appropriate. Preserve licence and provenance.
 3. **Build separately.** Use distinct project names, networks, image references and writable volumes. Bring across no entrypoint, supervisor, ambient host mounts or credentials. Compare both implementations on the same fixtures. Verify the candidate again with `agentbox/` absent. Building a package must neither start production services nor grant access.

@@ -61,7 +61,7 @@ Two consequences follow.
    Both are lines of output. Nothing here stops a readmission, because the controller cannot see the host. This check is the only signal that a retirement was skipped.
 10. **The restore guide changes.** It says today to restore every memory dump that was kept, which brings a retired member's database back. It will say: restore a dump only for a member the restored node reports as provisioned, active or suspended; then purge and retire again each member it reports as removed.
 11. **The backup script tolerates a database that disappears** between its listing and its dump. Today the first failed database ends the run and every later member's dump is skipped.
-12. **The words are corrected.** The host script, its README and D25 stop saying a member's directories go "with their purge". They go with `member-retire`.
+12. **The words are corrected.** The host script, its README and D25 stop saying a member's directories go "with their purge". They go with `member-retire`. *Done in part, 21 December 2026:* the script and its README now say that no purge removes them; they will name `member-retire` once it exists.
 
 ### Not in this decision
 
