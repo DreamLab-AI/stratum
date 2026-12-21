@@ -225,6 +225,48 @@ else
   check "a start_cache_tmp_expiry() function sits between the cache-tmp-launch markers" false
 fi
 
+# 7. A busy host: more open files than fit in one argument list. Listing
+#    them as arguments made the listing command fail to start, nothing looked
+#    in use, and files that processes held open were removed (seen on a CI
+#    runner on 21 December 2026). The argument limit is shrunk to the kernel's
+#    floor and one process holds thousands of descriptors, so the old listing
+#    cannot run; held entries must still be kept.
+build
+hold
+busy_ok=0
+( ulimit -n 20000 2>/dev/null || exit 3
+  i=10
+  while [ "$i" -lt 12000 ]; do eval "exec $i</dev/null" 2>/dev/null || exit 3; i=$((i + 1)); done
+  : >"$work/busy-ready"
+  exec sleep 300 ) &
+busy_pid=$!
+for _ in $(seq 1 100); do
+  [ -e "$work/busy-ready" ] && { busy_ok=1; break; }
+  kill -0 "$busy_pid" 2>/dev/null || break
+  sleep 0.2
+done
+if [ "$busy_ok" -eq 1 ]; then
+  ( ulimit -s 512
+    if readlink -- /proc/[0-9]*/cwd /proc/[0-9]*/fd/* >/dev/null 2>&1; then
+      echo "skip the argument list still fits here; the busy-host case is not exercised"
+    else
+      : >"$work/busy-exercised"
+    fi
+    env -i PATH="$PATH" STRATUM_CACHE_TMP_EXPIRE_DAYS=5 \
+      bash -c '. "$1"; expire_cache_tmp "$2" "$3"' _ "$work/expire.sh" "$later" "$work/tmp" >"$work/out" 2>&1 )
+  if [ -e "$work/busy-exercised" ]; then
+    check "busy host: old file held open by a process kept" kept "$work/tmp/heldfile"
+    check "busy host: old directory that is a process cwd kept" kept "$work/tmp/cwddir/a"
+    check "busy host: an old entry nothing holds is still removed" gone "$work/tmp/oldfile"
+  fi
+else
+  echo "skip cannot hold 12000 descriptors here; the busy-host case is not exercised"
+fi
+kill "$busy_pid" 2>/dev/null || true
+wait "$busy_pid" 2>/dev/null || true
+rm -f -- "$work/busy-ready" "$work/busy-exercised"
+release
+
 if [ "$fail" -ne 0 ]; then
   echo "cache-tmp-expire-test: FAILED"
   exit 1

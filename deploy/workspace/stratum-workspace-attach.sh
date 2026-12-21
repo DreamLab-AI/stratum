@@ -102,11 +102,18 @@ expire_cache_tmp() {
   root_dev="$(stat -c %d -- "$base")"
 
   # Succeeds when a process has $1 (or anything under it) open or as its cwd.
+  # find walks /proc itself: the open files of every process are never passed
+  # as one argument list, which on a busy host is longer than the kernel
+  # allows; the command then does not run at all and nothing looks in use.
+  # A listing that comes back empty is not believed either (this shell has a
+  # working directory, so a true listing is never empty): the entry is kept.
   entry_in_use() {
-    local target="$1" l
+    local target="$1" l seen=0
     while IFS= read -r l; do
+      seen=1
       case "$l" in "$target" | "$target"/*) return 0 ;; esac
-    done < <(readlink -- /proc/[0-9]*/cwd /proc/[0-9]*/fd/* 2>/dev/null || true)
+    done < <(find /proc -mindepth 2 -maxdepth 3 \( -path '/proc/[0-9]*/cwd' -o -path '/proc/[0-9]*/fd/*' \) -type l -printf '%l\n' 2>/dev/null || true)
+    [ "$seen" -eq 1 ] || return 0
     return 1
   }
 
