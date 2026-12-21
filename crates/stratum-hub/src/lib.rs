@@ -70,6 +70,24 @@
 //! user = "stratum-mcp"
 //! ```
 //!
+//! # Credential-shaped arguments
+//!
+//! On a node that admits more than one member, `stratum-hub --check
+//! --max-tenants N` refuses a node-scoped server that holds an `env_file`,
+//! any `env` value or a credential-shaped argument. The argument test is a
+//! **heuristic that reduces accidents, not a guarantee**. It recognises a
+//! credential option name (`--token`, `--authToken`, `--client-secret`;
+//! `--token-limit`, `--auth-mode` and `--no-auth` are plain), `NAME=value`
+//! with a credential name (`-e API_KEY=abc`), `Authorization:` and `Bearer `
+//! header values, URL user information (any on `https`, a password elsewhere) and credential query
+//! parameters (`?token=`, `&api_key=`), known secret prefixes (`ghp_`,
+//! `sk-`, ...), and `-u user:secret`. It cannot see a secret passed as a
+//! bare positional argument, as `-p hunter2`, or as an unlabelled base64 or
+//! hex string. The real control is `scope = "member"`, with the hub's socket
+//! directory mounted into one member's workspace only, or moving the
+//! credential into a per-installation application. Every other argument on a
+//! node-scoped server draws a warning, not a refusal.
+//!
 //! # Examples
 //!
 //! ```

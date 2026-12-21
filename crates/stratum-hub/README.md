@@ -86,6 +86,20 @@ size, request time, line length, requests in flight and connections; the
 example in the repository (`deploy/examples/hub.example.toml`) lists each with
 its default.
 
+## Credential-shaped arguments
+
+With `--max-tenants N` above 1, `--check` refuses a node-scoped server that
+holds an `env_file`, any `env` value or a credential-shaped argument
+(`--token`, `--authToken`, `-e API_KEY=abc`, `--header "Authorization: Bearer
+..."`, `://user:pass@`, `?token=`, a known prefix such as `ghp_`, `-u
+user:secret`). Plain options such as `--token-limit`, `--auth-mode=none`,
+`--no-auth` and, on non-web schemes, user information without a password
+(`git@github.com`, `postgres://user@host/db`) are accepted; on `http(s)` and
+`ws(s)` URLs any user information (`https://TOKEN@host`) is refused. This is a heuristic that reduces accidents, not a guarantee: a
+secret passed as a bare argument, as `-p hunter2` or as an unlabelled base64
+or hex string is not seen. `scope = "member"` (a hub mounted into one
+member's workspace only) is the real control.
+
 ## What the hub guarantees
 
 - **Names select, nothing else.** An unknown name is `404`.

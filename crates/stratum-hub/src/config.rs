@@ -310,7 +310,7 @@ impl Server {
     /// (`credential_shaped_argument`).
     #[must_use]
     pub fn holds_credential_arguments(&self) -> bool {
-        self.args.iter().any(|arg| credential_shaped_argument(arg))
+        credential_shaped_arguments(&self.args)
     }
 
     /// Whether the server may hold credentials, for D22: it is given an
@@ -349,23 +349,25 @@ impl Server {
     }
 }
 
-/// Option-name words that mark an argument as carrying a credential. An
-/// option name is lower-cased, split on `-` and `_`, and each segment is
-/// compared whole against this list, so `--auth-token`, `--API_KEY` and
-/// `--client-secret` match while `--author`, `--tokenizer` and `--authority`
-/// do not. Plurals are listed where they still name a credential; `tokens` is
-/// deliberately absent, so `--max-tokens` (a common model-server argument, a
-/// count) is not refused and only earns the plain-argument warning.
+/// Name words that always mark a credential, wherever they sit in a name.
+/// A name (an option name, the `NAME` of `NAME=value`, a URL query
+/// parameter, an HTTP header name) is split into words at `-`, `_`, any other
+/// non-alphanumeric character and camelCase boundaries (`authToken` is
+/// `auth`, `token`), lower-cased, and each word is compared whole, so
+/// `--client-secret`, `--clientSecret`, `GITHUB_PAT_PASSWORD` and `--API_KEY`
+/// match while `--author`, `--tokenizer` and `--authority` do not. Plurals
+/// are listed where they still name a credential; `tokens` is deliberately
+/// absent, so `--max-tokens` (a count) is not refused and only earns the
+/// plain-argument warning.
 const CREDENTIAL_WORDS: &[&str] = &[
-    "token",
     "secret",
     "secrets",
     "password",
     "passwords",
     "passwd",
+    "passphrase",
     "apikey",
     "apikeys",
-    "auth",
     "authorization",
     "credential",
     "credentials",
@@ -373,11 +375,39 @@ const CREDENTIAL_WORDS: &[&str] = &[
     "secretkey",
     "accesskey",
     "privatekey",
+    "authtoken",
+    "accesstoken",
+    "clientsecret",
 ];
 
-/// Two consecutive segments that together name a credential (`api-key`,
+/// Words that name a credential only when they end the name: `--token`,
+/// `--auth-token`, `GITHUB_TOKEN`, `--basic-auth`, but not `--token-limit`,
+/// `--auth-mode` or `--token-file` (a limit, a mode, a path: none holds the
+/// secret). This is what lets `--auth-mode=none` and `--token-limit=100`
+/// start on a multi-member node.
+const CREDENTIAL_TAIL_WORDS: &[&str] = &["token", "auth"];
+
+/// Two consecutive words that together name a credential (`api-key`,
 /// `private_key`, `access-key`).
 const CREDENTIAL_PAIRS: &[(&str, &str)] = &[("api", "key"), ("private", "key"), ("access", "key")];
+
+/// A name that starts with one of these words says a credential is absent or
+/// switched off (`--no-auth`, `--disable-auth`, `--skip-auth`,
+/// `--without-token`), so it is plain.
+const NEGATING_WORDS: &[&str] = &["no", "without", "disable", "skip"];
+
+/// URL query parameters that name a credential without a credential word:
+/// `?key=`, `?sig=`, `?signature=`, `?pwd=`, `?jwt=`. Parameters whose name
+/// is a credential name by the word rules above (`token`, `access_token`,
+/// `api_key`, `secret`, `password`, `auth`) count as well. `?code=`, `?id=`
+/// and the like are not listed: they are far more often not secret.
+const CREDENTIAL_QUERY_PARAMS: &[&str] = &["key", "sig", "signature", "pwd", "jwt"];
+
+/// Options whose next element is `user:secret` (`curl -u`, `--user`,
+/// `--proxy-user`, `psql -U`). This is the only place the detector looks at
+/// what follows a single-letter option by name; see
+/// [`credential_shaped_arguments`].
+const USER_PASSWORD_OPTIONS: &[&str] = &["u", "U", "user", "proxy-user"];
 
 /// Well-known secret prefixes. Matched case-insensitively at the start of an
 /// argument, or of the value after `=` in `--name=value`.
@@ -394,72 +424,225 @@ const SECRET_PREFIXES: &[&str] = &[
     "akia",
 ];
 
-/// Whether `arg`, an element of a server's `args`, looks like a credential. D22 note
-/// of 21 December 2026: not every non-empty `args` is credential-bearing
-/// (that would refuse ordinary node-scoped servers), so only these shapes
-/// count, all matched case-insensitively:
+/// Whether `arg`, an element of a server's `args`, looks like a credential.
+/// D22 note of 21 December 2026 (review round 3, finding 10): not every
+/// non-empty `args` is credential-bearing (that would refuse ordinary
+/// node-scoped servers), so only these shapes count, all matched
+/// case-insensitively. This is a heuristic that reduces accidents. It is not
+/// a guarantee: a secret passed as a bare positional argument with no known
+/// prefix, or as base64 or hex with no name around it, is not seen.
+/// `scope = "member"` is the control.
 ///
-/// 1. an option (`-` or `--` prefix) whose name, before any `=`, has a whole
-///    segment from `CREDENTIAL_WORDS` or two consecutive segments from
-///    `CREDENTIAL_PAIRS`, in either the `--name=value` or the
-///    `--name value` form; the option counts on its own, so a flagged option
-///    with no value after it still does (conservatively);
-/// 2. an element containing a URL with user information (`://user:pass@` or
-///    `://token@`, the `@` coming before the first `/`, `?` or `#`);
-/// 3. an element, or the value after `=` in an option, that starts with
-///    `Bearer ` or with `sk-`, `ghp_`, `gho_`, `ghs_`, `github_pat_`,
-///    `xoxb-`, `xoxp-`, `glpat-` or `AKIA`.
+/// 1. an option (`-` or `--` prefix) whose name, before any `=`, is a
+///    credential name (see `CREDENTIAL_WORDS`, `CREDENTIAL_TAIL_WORDS`,
+///    `CREDENTIAL_PAIRS`, `NEGATING_WORDS`), in either the `--name=value` or
+///    the `--name value` form; the option counts on its own, so a flagged
+///    option with no value after it still does (conservatively);
+/// 2. a value (the whole element, or the part after the first `=` of an
+///    option) that is
+///    - `NAME=value` with a credential `NAME` (`API_KEY=abc`, the `docker
+///      run -e` form; `-e NAME` with no `=` passes a variable through and
+///      carries nothing);
+///    - an HTTP header line `Name: value` with a credential name
+///      (`X-API-Key: abc`), or any text containing `Authorization:` or
+///      `Bearer ` (`--header "Authorization: Bearer x"`);
+///    - a URL with user information: on `http`, `https`, `ws` and `wss` any
+///      (`https://TOKEN@host`), on other schemes only with a password
+///      (`postgres://user:pw@host`; `git@github.com` and `user@host` are
+///      plain);
+///    - a URL whose query string has a credential parameter (`?token=`,
+///      `&api_key=`, `access_token`, and the names in
+///      `CREDENTIAL_QUERY_PARAMS`);
+///    - starting with `Bearer ` or with `sk-`, `ghp_`, `gho_`, `ghs_`,
+///      `github_pat_`, `xoxb-`, `xoxp-`, `glpat-` or `AKIA`;
+/// 3. an option in `USER_PASSWORD_OPTIONS` with a `user:secret` value, in
+///    the `=` form here, in the two-element form by
+///    [`credential_shaped_arguments`].
 ///
-/// Rule 1 flags the option itself, so it also covers the element that
-/// follows a flagged option.
 /// Anything else (`-y`, a package name, a path, `--port`, `8080`) is plain.
 #[must_use]
 pub(crate) fn credential_shaped_argument(arg: &str) -> bool {
-    let value_of_option = arg.split_once('=').map(|(_, value)| value);
-    if arg.starts_with('-') {
-        let name = arg.trim_start_matches('-');
-        let name = name.split_once('=').map_or(name, |(name, _)| name);
-        if credential_option_name(name) {
+    let mut value = None;
+    if let Some(option) = arg.strip_prefix('-') {
+        let option = option.trim_start_matches('-');
+        let (name, after) = match option.split_once('=') {
+            Some((name, after)) => (name, Some(after)),
+            None => (option, None),
+        };
+        if credential_name(name) {
             return true;
         }
+        if let Some(after) = after {
+            if USER_PASSWORD_OPTIONS.contains(&name) && user_password_shape(after) {
+                return true;
+            }
+            value = Some(after);
+        }
     }
-    let lower = arg.to_ascii_lowercase();
-    if has_url_userinfo(&lower) {
-        return true;
-    }
-    let starts_with_secret = |text: &str| {
-        let text = text.to_ascii_lowercase();
-        SECRET_PREFIXES
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
-    };
-    starts_with_secret(arg)
-        || (arg.starts_with('-') && value_of_option.is_some_and(starts_with_secret))
+    credential_value(arg) || value.is_some_and(credential_value)
 }
 
-fn credential_option_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let segments: Vec<&str> = name.split(['-', '_']).filter(|s| !s.is_empty()).collect();
-    let word = |segment: &str| CREDENTIAL_WORDS.contains(&segment);
-    segments.iter().any(|s| word(s))
-        || segments.windows(2).any(|pair| {
+/// Whether any element of a server's `args` is credential-shaped, judged
+/// element by element ([`credential_shaped_argument`]) and, for the
+/// two-element form, with the element before it.
+///
+/// Single-letter options are not read by name: `-p` is as often a port as a
+/// password and `-k` as often `--insecure` as a key, so guessing would
+/// refuse working servers. What is caught is a secret that announces itself
+/// (a known prefix, `Authorization:`, `NAME=secret` with a credential
+/// `NAME`) after any option, and the one shape that is unmistakable,
+/// `-u`/`-U`/`--user`/`--proxy-user` followed by `user:secret` (a colon with
+/// text on both sides, not two numbers, so `-u 1000:1000` is plain).
+/// `-u node:node` is therefore flagged, and so is a secret passed as `-p
+/// hunter2`, which is not seen: `scope = "member"` is the control.
+#[must_use]
+pub(crate) fn credential_shaped_arguments(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(i, arg)| {
+        credential_shaped_argument(arg)
+            || i.checked_sub(1)
+                .and_then(|before| args[before].strip_prefix('-'))
+                .is_some_and(|option| {
+                    USER_PASSWORD_OPTIONS.contains(&option.trim_start_matches('-'))
+                        && user_password_shape(arg)
+                })
+    })
+}
+
+/// `user:secret`: a colon with text on both sides and no whitespace, `/` or
+/// `@`, and not two numbers (`uid:gid`, as in `docker run -u 1000:1000`).
+fn user_password_shape(text: &str) -> bool {
+    let Some((user, secret)) = text.split_once(':') else {
+        return false;
+    };
+    let numeric = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    let both_numbers = numeric(user) && numeric(secret);
+    let odd = |c: char| c.is_whitespace() || c == '/' || c == '@';
+    !user.is_empty() && !secret.is_empty() && !text.contains(odd) && !both_numbers
+}
+
+/// Split a name into lower-case words at non-alphanumerics and camelCase
+/// boundaries: `authToken` and `AUTH_TOKEN` are both `auth`, `token`;
+/// `APIKey` is `api`, `key`.
+fn name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        let boundary = i > 0
+            && c.is_uppercase()
+            && (chars[i - 1].is_lowercase()
+                || chars[i - 1].is_ascii_digit()
+                || (chars[i - 1].is_uppercase()
+                    && chars.get(i + 1).is_some_and(|next| next.is_lowercase())));
+        if boundary && !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+        }
+        word.extend(c.to_lowercase());
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// Whether a name (option name without dashes, `NAME` of `NAME=value`, query
+/// parameter, header name) is a credential name. See `CREDENTIAL_WORDS`.
+fn credential_name(name: &str) -> bool {
+    let words = name_words(name);
+    let word = |i: usize| words[i].as_str();
+    if words.is_empty() || NEGATING_WORDS.contains(&word(0)) {
+        return false;
+    }
+    words.iter().any(|w| CREDENTIAL_WORDS.contains(&w.as_str()))
+        || CREDENTIAL_TAIL_WORDS.contains(&word(words.len() - 1))
+        || words.windows(2).any(|pair| {
             CREDENTIAL_PAIRS.iter().any(|(a, b)| {
                 pair[0] == *a && (pair[1] == *b || pair[1].strip_suffix('s') == Some(*b))
             })
         })
 }
 
-/// Whether `text` holds `scheme://userinfo@host`.
-fn has_url_userinfo(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        rest = &rest[at + 3..];
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.contains('@') {
+/// Whether `text`, a whole element or the value of an option, carries a
+/// credential by shape. See rule 2 of [`credential_shaped_argument`].
+fn credential_value(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if SECRET_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || lower.contains("authorization:")
+        || lower.contains("bearer ")
+        || has_url_password(&lower)
+        || has_credential_query(text)
+    {
+        return true;
+    }
+    let identifier = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    if let Some((name, _)) = text.split_once('=') {
+        if identifier(name) && credential_name(name) {
+            return true;
+        }
+    }
+    // `Name: value` header lines; a URL (`https://`) has no name before `:`.
+    text.split_once(':').is_some_and(|(name, value)| {
+        identifier(name) && !value.trim().is_empty() && credential_name(name)
+    })
+}
+
+/// Whether `text` holds a URL whose user information is a credential.
+///
+/// The rule depends on the scheme. On `http`, `https`, `ws` and `wss`, any
+/// user information counts, with or without a colon: `https://TOKEN@host`
+/// and `https://x-access-token:secret@host` are the usual ways to put a
+/// token in a clone or API URL, and a web URL has no account name to
+/// confuse it with. On every other scheme (`ssh`, `git+ssh`, `git`,
+/// `postgres`, `postgresql`, `mysql`, `redis`, `amqp`, ...) user information
+/// counts only when it has a `:`, a password: `git@github.com` and
+/// `postgres://user@host/db` name an account, not a secret.
+/// `text` is lower-case.
+fn has_url_password(text: &str) -> bool {
+    let mut from = 0;
+    while let Some(found) = text[from..].find("://") {
+        let at = from + found;
+        from = at + 3;
+        let scheme = text[..at]
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
+            .next()
+            .unwrap_or("");
+        let web = matches!(scheme, "http" | "https" | "ws" | "wss");
+        let authority = text[from..].split(['/', '?', '#']).next().unwrap_or("");
+        if authority
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| web || userinfo.contains(':'))
+        {
             return true;
         }
     }
     false
+}
+
+/// Whether the query string of a URL in `text` (from the first `?` to any
+/// `#`) has a parameter with a credential name or one in
+/// `CREDENTIAL_QUERY_PARAMS`.
+fn has_credential_query(text: &str) -> bool {
+    let Some((_, query)) = text.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or("");
+    query.split(['&', ';']).any(|pair| {
+        pair.split_once('=').is_some_and(|(name, _)| {
+            credential_name(name)
+                || CREDENTIAL_QUERY_PARAMS.contains(&name.to_ascii_lowercase().as_str())
+        })
+    })
 }
 
 /// A validated hub configuration.
@@ -1297,7 +1480,8 @@ mod tests {
     fn urls_with_user_information_match() {
         for arg in [
             "https://user:pass@example.org/mcp",
-            "postgres://token@db.internal/x",
+            "https://TOKEN@example.org/mcp",
+            "wss://tok@host",
             "--url=https://u:p@host",
             "HTTPS://USER:PASS@HOST",
         ] {
@@ -1308,6 +1492,11 @@ mod tests {
             "https://example.org/?mail=a@b",
             "https://example.org:8080/mcp",
             "user@example.org",
+            // User information without a password names an account on a
+            // non-web scheme (review round 3, finding 10).
+            "postgres://token@db.internal/x",
+            "postgres://user@host/db",
+            "git+ssh://git@github.com/org/mcp.git",
         ] {
             assert!(!credential_shaped_argument(arg), "{arg} must not match");
         }
@@ -1359,6 +1548,94 @@ mod tests {
         ] {
             assert!(!credential_shaped_argument(arg), "{arg:?} must not match");
         }
+    }
+
+    /// Each row is one argument list and whether the detector must flag it.
+    /// The first block is review round 3 finding 10; the second is every
+    /// argument list this repository's own examples and docs configure.
+    #[test]
+    #[rustfmt::skip]
+    fn credential_detector_table() {
+        let cases: &[(&[&str], bool)] = &[
+            // False negatives named in the review.
+            (&["run", "-i", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN=ghp_abcdef", "ghcr.io/github/github-mcp-server"], true),
+            (&["-e", "API_KEY=abc"], true),
+            (&["--env=API_KEY=abc"], true),
+            (&["-e", "AWS_SECRET_ACCESS_KEY=x"], true),
+            (&["--header", "Authorization: Bearer x"], true),
+            (&["--header=Authorization: Bearer x"], true),
+            (&["-H", "Authorization: Basic dXNlcjpwdw=="], true),
+            (&["-H", "X-API-Key: abc"], true),
+            (&["--header", "Bearer x"], true),
+            (&["--authToken", "x"], true),
+            (&["--accessToken=x"], true),
+            (&["--clientSecret", "x"], true),
+            (&["-u", "alice:hunter2"], true),
+            (&["--user", "alice:hunter2"], true),
+            (&["-k", "sk-abc"], true),
+            (&["-p", "ghp_abc"], true),
+            (&["https://host/mcp?token=abc"], true),
+            (&["https://host/mcp?a=1&api_key=abc"], true),
+            (&["https://host/mcp?access_token=abc#frag"], true),
+            (&["https://host/mcp?key=abc"], true),
+            (&["https://host/mcp?sig=abc"], true),
+            (&["--url=https://host/mcp?password=abc"], true),
+            (&["postgres://user:pw@host/db"], true),
+            (&["https://ghp_x@github.com/o/r.git"], true),
+            (&["https://abcdef0123456789@host/repo"], true),
+            (&["https://x-access-token:abc@github.com/o/r.git"], true),
+            (&["wss://tok@host/mcp"], true),
+            // Controls that stay flagged.
+            (&["--api-key=sk-abc"], true),
+            (&["--password", "x"], true),
+            // False positives named in the review.
+            (&["--no-auth"], false),
+            (&["--auth-mode=none"], false),
+            (&["--token-limit=100"], false),
+            (&["--token-limit", "100"], false),
+            (&["git+ssh://git@github.com/org/mcp.git"], false),
+            (&["postgres://user@host/db"], false),
+            (&["ssh://git@host/x"], false),
+            (&["redis://cache@host:6379/0"], false),
+            // Neighbours that must stay plain.
+            (&["-p", "8080"], false),
+            (&["-p", "127.0.0.1:8080"], false),
+            (&["-k"], false),
+            (&["-u", "1000:1000"], false),
+            (&["-u", "node"], false),
+            (&["-e", "GITHUB_PERSONAL_ACCESS_TOKEN"], false),
+            (&["-e", "LOG_LEVEL=debug"], false),
+            (&["-e", "AUTH_MODE=none"], false),
+            (&["--header", "Accept: application/json"], false),
+            (&["https://host/mcp?page=2&limit=10"], false),
+            (&["https://host:8080/mcp"], false),
+            (&["--max-tokens=4096"], false),
+            (&["--authority=x", "--author", "me"], false),
+            // Real argument lists from deploy/ and docs/.
+            (&["stdio", "--socket", "/run/sidecars/memory-8080.sock"], false),
+            (&["stdio", "--socket", "/run/sidecars/shared-memory.sock"], false),
+            (&["stdio", "--socket", "/run/memory/memory.sock"], false),
+            (&["stdio", "--socket", "/run/memory/legacy.sock"], false),
+            (&["-B", "-I", "/opt/stratum-gcpu/sandbox/py/gcpu_mcp_server.py", "--local-gpu", "0", "--encrypted"], false),
+            (&["STDIO", "UNIX-CONNECT:/var/lib/stratum-rvf/rvf.sock"], false),
+            (&["app", "mcp", "0123456789abcdef0123456789abcdef", "--origin", "https://node.example.org", "--key-file", "/etc/member/stratum.nsec"], false),
+            (&["tool-filter", "--tools", "/etc/stratum/meta-tools.toml", "--grant", "read", "--need-env", "META_DATA_DIR", "--need-env", "META_WORKTREES", "--", "meta-mcp"], false),
+            (&["tool-filter", "--tools", "/etc/stratum/notes-tools.toml", "--grant", "read", "--need-env", "NOTES_DIR", "--", "notes-mcp"], false),
+            (&["serve", "--member-store", "/var/lib/stratum-skills-member"], false),
+            (&["-y", "@modelcontextprotocol/server-filesystem", "/data"], false),
+            (&[], false),
+        ];
+        let mut wrong = Vec::new();
+        for (args, expected) in cases {
+            let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            if credential_shaped_arguments(&owned) != *expected {
+                wrong.push(format!(
+                    "{args:?} should be {}",
+                    if *expected { "flagged" } else { "plain" }
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     #[test]

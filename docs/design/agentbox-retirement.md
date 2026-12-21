@@ -82,3 +82,16 @@ These are inspected source snapshots. They establish the starting layout and pro
 | Stratum `00bb824e954b62a37b78df18b7fb3dd62b3b7fc1` | [Local sidecar contract](../guides/pod-applications.md) and [example worker](../../crates/stratum-node-sdk/examples/echo_sidecar.rs) |
 | Agentbox `62a4d46f2e730985c4a424dfcf4494c30621a3c6` | `agentbox.sh` resolves service overlays from its directory. `docker-compose.browsercontainer.yml` and `docker-compose.speech.yml` select package build contexts. `flake.nix` includes provider choices. |
 | Consuming project `a485b43023f8060a40fc6fe3730733cda34ff86f` | `.gitmodules` declares `agentbox`. `scripts/launch.sh` invokes its launcher and selects a speech overlay directly. Both paths need removal. |
+
+## D22 note, 21 December 2026 (review round 3, finding 10: the argument detector, revised)
+
+This note amends the D22 argument rule recorded above; the original text stands. The detector missed common real shapes and refused working servers. Decision, again made by the engineer fixing the finding and open to a stricter rule from the owner: the rule stays a heuristic that reduces accidents, not a guarantee, and `scope = "member"` stays the control. Changes in `credential_shaped_argument` and `credential_shaped_arguments` (`crates/stratum-hub/src/config.rs`):
+
+- Names (option names, the `NAME` of `NAME=value`, query parameters, header names) are split into words at non-alphanumerics and camelCase boundaries. `secret`, `password`, `passwd`, `passphrase`, `apikey`, `authorization`, `credential`, `bearer`, `authtoken`, `accesstoken`, `clientsecret` and the pairs `api-key`, `private-key`, `access-key` match anywhere; `token` and `auth` match only as the last word, so `--token-limit`, `--auth-mode=none` and `--token-file` pass and `--token`, `--auth-token`, `--basic-auth` and `GITHUB_TOKEN` are refused. A name starting `no`, `without`, `disable` or `skip` is plain (`--no-auth`).
+- `NAME=value` elements are read by name (`-e API_KEY=abc`); `-e NAME` alone is plain.
+- Any text containing `Authorization:` or `Bearer `, and header lines such as `X-API-Key: abc`, are credentials, in the `--header X` and `--header=X` forms and after `-H`.
+- URL user information counts on `http`, `https`, `ws` and `wss` whenever it is present (`https://TOKEN@github.com/o/r.git`, `https://x-access-token:secret@host`), and on any other scheme only with a password (`user:pass@`); `git+ssh://git@github.com/…`, `ssh://git@host/x` and `postgres://user@host/db` pass.
+- URL query parameters named like a credential, or `key`, `sig`, `signature`, `pwd`, `jwt`, count.
+- Single-letter options are not read by name (`-p` is as often a port). Only `-u`, `-U`, `--user` and `--proxy-user` followed by `user:secret` count (a colon with text on both sides, not two numbers, so `-u 1000:1000` passes and `-u node:node` is refused), plus any option followed by an element that announces itself by a known prefix or `Authorization:`.
+
+Not detected: a bare positional secret, `-p hunter2`, an unlabelled base64 or hex blob, `-uuser:pass`. Implementation: complete, with a table test that includes every argument list this repository's examples and docs configure; not run on a host.
