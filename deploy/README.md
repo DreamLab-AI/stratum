@@ -332,6 +332,13 @@ Not released yet; these are the changes on `main` that need an action.
 - **A configuration apply no longer ends any hold**, including one from a restore recorded before `0.1.0-alpha.25`.
 - **A federated message that names a recipient is taken only while that recipient is an active member.** One for a key that is not a member, or is suspended, not yet active or removed, is refused before anything is stored and counted in `federation.message_rejected` as `recipient_not_member`. The sending node is not told: its outbox reads `published`, which has only ever meant that the relay took the message.
 
+**The pinned pod server moves to `solid-pod-rs-server` 0.5.0-alpha.29.** The controller pins the exact version, so `/readyz` reports the pod as degraded until the `pod` image is the new one: bring the images up together. No setting changes, and nothing in a pod is rewritten. This has not been run on a host.
+
+- **A full replay guard is now 429, not 401.** The pod server counts live signed requests per signing key (1,024) and for the whole server (65,536), and answers 429 with `Retry-After` when either is full. The gate's own limits keep a node far below the second. A member can reach the first only by signing reads dated ahead, and then only that member is refused.
+- **After the pod server restarts,** a request signed more than a second before the start is refused 429 for one minute. The `stratum` client waits and signs again. In a browser the member may have to try again by hand. A device whose clock runs two seconds or more behind is affected for about as long as it lags.
+- **Leave the proxy settings alone.** The launcher starts the pod server without `JSS_TRUST_PROXY`, `JSS_NIP98_LOCAL_CLIENTS` or `JSS_NIP98_PROXY_PEERS`, and none can be passed through it. That is right while the `gate-pod` network has a private address range (RFC 1918 or an IPv6 unique-local one), as Docker's defaults do. If the daemon's `default-address-pools` are set to anything else, `100.64.0.0/10` included, the pod server counts the gate as one ordinary client: all members then share 2,048 live requests, about 34 a second. Give `gate-pod` a private range before you upgrade such a host.
+- **Pages stored in a pod** are now sandboxed by the pod server too. The gate already sets its own `sandbox` policy on every pod answer, so members see no change.
+
 ## Upgrading from `0.1.0-alpha.29`
 
 `0.1.0-alpha.30` adds opt-in `node.session_browser_origins` and browser WebSocket attach tickets via `Sec-WebSocket-Protocol` (D28) without changing `DB_SCHEMA_VERSION` (stays at 11) and without altering `node.browser_origins` / FT78 when `node.session_browser_origins` is left empty. **Nothing new in alpha.30 has been run on a host yet.**

@@ -169,6 +169,7 @@ fn start(server: &Path, control: &Path, pod_root: &Path, port: u16, log: PathBuf
         .env("JSS_CONFIG", "/x")
         .env("SOLID_ADMIN_KEY", "wrong")
         .env("JSS_TRUST_PROXY", "true")
+        .env("JSS_NIP98_LOCAL_CLIENTS", "true")
         .env("JSS_MCP", "true")
         .env("HOME", "/home/someone")
         .stdin(Stdio::null())
