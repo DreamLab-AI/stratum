@@ -395,8 +395,8 @@ fn mg18_with_egress_off_nothing_is_read_or_answered() {
 
 /// MG18: on a restored node, a request is neither read nor answered: since
 /// Step 5 (5a) the wrap is dropped before the signer opens it, so nothing is
-/// counted or audited either; once the hold ends (here a restore recorded
-/// before Step 5, which an apply also ends), the node answers. Positive
+/// counted or audited either; once the hold ends (here by a release after a
+/// recorded `verify-restore`), the node answers. Positive
 /// control: the same node answers before it is restored.
 #[test]
 fn mg18_on_a_restored_node_nothing_is_read_or_answered() {
@@ -433,10 +433,24 @@ fn mg18_on_a_restored_node_nothing_is_read_or_answered() {
         "the wrap is dropped unread: nothing is counted or audited"
     );
 
-    crate::support::apply(
-        s.node(),
-        &[json!({"path": "federation.egress_enabled", "value": true})],
+    {
+        let mut store = s.node().store();
+        let restore = store.held_restore().expect("hold").expect("held");
+        store
+            .record_restore_verified(UnixTime::from_secs(s.node().now()), &restore)
+            .expect("a verified record");
+    }
+    let released = s.node().admin_post(
+        &crate::common::admin(),
+        "/api/v1/restore/release",
+        json!({
+            "node": s.node().did.to_string(),
+            "operation_id": crate::common::op("release"),
+        })
+        .to_string()
+        .as_bytes(),
     );
+    assert_eq!(released.status, 200, "release: {}", released.text());
     s.node().clock.advance(1);
     assert_eq!(status(&s.ask(&s.search("notes"))), MemoryAnswerStatus::Ok);
 }

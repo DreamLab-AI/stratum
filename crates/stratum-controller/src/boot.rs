@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use stratum_node_config::{Config, ConfigDocument};
 use stratum_node_core::{DidNostr, UnixTime};
-use stratum_store::{Actor, NodeDidRecord, RestoreHold, Store};
+use stratum_store::{Actor, NodeDidRecord, Store};
 
 use crate::configs;
 use crate::fsutil;
@@ -122,13 +122,8 @@ pub(crate) struct Runtime {
     /// Whether the store was restored and the administrator has not yet
     /// released it (ADR D08, Step 5 5a): no relay connection is opened and
     /// no federated request is answered. Derived from the audit chain at
-    /// boot; only the release clears it (a restore recorded before Step 5
-    /// is also cleared by a configuration apply).
+    /// boot; only the release clears it.
     pub(crate) restored: bool,
-    /// Whether the hold is one a configuration apply also ends: a restore
-    /// recorded before Step 5, which had no release. Always `false` for a
-    /// restore made since.
-    pub(crate) restored_until_apply: bool,
     /// The latest applied revision while it is not running: an apply whose
     /// differences are not all live is held until the restart. A removal
     /// it makes from `node.browser_origins` or `membership.stewards` still
@@ -424,7 +419,6 @@ pub(crate) fn boot(
             running,
             degraded,
             restored: hold.is_held(),
-            restored_until_apply: hold == RestoreHold::UntilApplyOrRelease,
             held: None,
         },
         listen,

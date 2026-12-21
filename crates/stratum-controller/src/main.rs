@@ -564,12 +564,13 @@ fn verify_restore(
     backup: &Path,
     pod_data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
-    let report = stratum_controller::verify_restore_with_pods(
+    let (report, recorded) = stratum_controller::verify_restore_and_record(
         state_dir,
         signer_admin_socket,
         node,
         backup,
         pod_data_dir,
+        SystemClock.now(),
     )
     .context("verify-restore failed")?;
     out(&format!("verified {}", report.node_did));
@@ -586,6 +587,11 @@ fn verify_restore(
     ));
     for record in &report.installation_records {
         out(&format!("{record}"));
+    }
+    if let Some(sequence) = recorded {
+        out(&format!(
+            "recorded {sequence}: the restore hold can now be released"
+        ));
     }
     Ok(ExitCode::SUCCESS)
 }

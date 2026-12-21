@@ -109,6 +109,17 @@ fn fed_error(err: FederationError) -> ApiError {
         FederationError::RestoreNotHeld => {
             ApiError::conflict("the node is not held after a restore")
         }
+        FederationError::RestoreNotVerified => ApiError::conflict(
+            "verify-restore has not passed for this restore; run `stratumd verify-restore` on the \
+             node's host with the backup it was restored from, then release",
+        ),
+        FederationError::AuditChain(err) => {
+            tracing::error!(error = %err, "restore hold kept: the audit chain does not verify");
+            ApiError::conflict(
+                "the audit chain does not verify, so the node stays held; run `stratumd \
+                 verify-restore` on the node's host",
+            )
+        }
         FederationError::DuplicateOutbox => ApiError::conflict("rumor is already queued"),
         FederationError::OperationConflict(_) => {
             ApiError::conflict("operation id was used for a different request")
@@ -269,7 +280,6 @@ fn handle_release_hold(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
         return stored_release(&core, outcome.response().clone());
     }
     core.runtime.restored = false;
-    core.runtime.restored_until_apply = false;
     drop(core);
     // The subscriptions and the outbox start within this wake, not at the
     // end of their poll interval.

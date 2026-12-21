@@ -4,7 +4,7 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{
     is_memory_kind, is_valid_relay_url, DidNostr, FederationDirection, OutboxState, PeerState,
-    UnixTime, MEMORY_ANSWER_KIND,
+    Sha256Digest, UnixTime, MEMORY_ANSWER_KIND,
 };
 
 use crate::audit::{self, action, Actor, AppendAuditError, AuditDetail, Checkpoint};
@@ -1049,14 +1049,18 @@ impl Store {
     }
 }
 
-/// The value of the `hold` key a `node.restored` record carries when the
-/// restore hold lasts until an explicit release (Step 5, 5a). A restore
-/// recorded before then has no such key and is released by the next
-/// configuration apply, as it always was.
+/// The value of the `hold` key a `node.restored` record carries: the restore
+/// hold lasts until an explicit release (Step 5, 5a). A restore recorded
+/// before then has no such key.
 pub const RESTORE_HOLD_UNTIL_RELEASE: &str = "until_release";
 
-/// The detail key a `node.restored` record carries its hold rule in.
+/// The detail key a `node.restored` record carries its hold rule in, and a
+/// `config.applied` record made under a hold says it did not end it in.
 pub const RESTORE_HOLD_KEY: &str = "hold";
+
+/// The value of the `hold` key on a `config.applied` record made while the
+/// node was held.
+pub(crate) const RESTORE_HOLD_KEPT: &str = "kept";
 
 /// How the audit chain leaves the node after a restore (Step 5, 5a).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1064,10 +1068,8 @@ pub const RESTORE_HOLD_KEY: &str = "hold";
 pub enum RestoreHold {
     /// Not held: never restored, or released.
     None,
-    /// Held by a restore recorded before Step 5, which the next
-    /// configuration apply also releases, as it always did.
-    UntilApplyOrRelease,
-    /// Held until the administrator's release; an apply does not end it.
+    /// Held until the administrator's release, which needs a recorded pass
+    /// of `verify-restore` for this restore. Nothing else ends it.
     UntilRelease,
 }
 
@@ -1079,34 +1081,97 @@ impl RestoreHold {
     }
 }
 
-/// Reads the hold from the audit chain: the last `node.restored` record
-/// is later than the last `node.restore_released` record and, when that
-/// restore predates Step 5 (no `hold` key), also later than the last
-/// `config.applied` record. A legacy restore keeps its old rule, so an
-/// upgrade never re-holds a node an apply had already released. Also
-/// returns the sequence of that restore record.
-fn restore_hold_in(conn: &Connection) -> Result<(RestoreHold, Option<u64>), DatabaseError> {
+/// One restore, identified by its `node.restored` audit record: the chain
+/// hash covers that record and every record before it, so no other restore,
+/// of this backup or another, has the same identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreRecord {
+    sequence: u64,
+    hash: Sha256Digest,
+    manifest_event: Option<String>,
+}
+
+impl RestoreRecord {
+    /// The record's sequence number in the audit chain.
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// The record's chain hash.
+    #[must_use]
+    pub fn hash(&self) -> Sha256Digest {
+        self.hash
+    }
+
+    /// The manifest event of the backup that was restored, in lower-case
+    /// hex. `None` if the record does not name one.
+    #[must_use]
+    pub fn manifest_event(&self) -> Option<&str> {
+        self.manifest_event.as_deref()
+    }
+}
+
+/// What the audit chain says of the last restore.
+pub(crate) struct RestoreState {
+    pub(crate) hold: RestoreHold,
+    /// The last restore, held or released.
+    restore: Option<RestoreRecord>,
+    /// The sequence of the first `node.restore_verified` record that names
+    /// that restore by sequence and hash.
+    verified: Option<u64>,
+}
+
+/// Reads the hold from the audit chain: the last `node.restored` record is
+/// later than the last `node.restore_released` record.
+///
+/// A restore recorded before Step 5 (no `hold` key) was also ended by a
+/// configuration apply. A node such an apply released under an older build
+/// stays released, so an upgrade never re-holds it; an apply since then
+/// carries `hold = kept` when the node is held, and ends nothing.
+pub(crate) fn restore_state(conn: &Connection) -> Result<RestoreState, DatabaseError> {
     const PAGE: usize = 512;
     let mut from = 0;
-    let mut restore: Option<(u64, bool)> = None;
-    let mut released = None;
-    let mut applied = None;
+    let mut restore: Option<(RestoreRecord, bool)> = None;
+    let mut verified = None;
+    let mut ended = false;
     loop {
         let entries = audit::entries(conn, from, PAGE)?;
         let Some(last) = entries.last() else { break };
         let next = last.sequence().saturating_add(1);
         for entry in &entries {
             let record = entry.record();
+            let detail = record.detail();
             match record.action() {
                 action::NODE_RESTORED => {
-                    let explicit = record
-                        .detail()
+                    let explicit = detail
                         .get(RESTORE_HOLD_KEY)
                         .is_some_and(|v| v == RESTORE_HOLD_UNTIL_RELEASE);
-                    restore = Some((entry.sequence(), explicit));
+                    let found = RestoreRecord {
+                        sequence: entry.sequence(),
+                        hash: entry.hash(),
+                        manifest_event: detail.get("manifest_event").cloned(),
+                    };
+                    restore = Some((found, explicit));
+                    verified = None;
+                    ended = false;
                 }
-                action::NODE_RESTORE_RELEASED => released = Some(entry.sequence()),
-                action::CONFIG_APPLIED => applied = Some(entry.sequence()),
+                action::NODE_RESTORE_RELEASED => ended = true,
+                action::NODE_RESTORE_VERIFIED => {
+                    let names_it = restore.as_ref().is_some_and(|(r, _)| {
+                        detail.get("restore_sequence") == Some(&r.sequence.to_string())
+                            && detail.get("restore_hash") == Some(&r.hash.to_string())
+                    });
+                    if names_it && verified.is_none() {
+                        verified = Some(entry.sequence());
+                    }
+                }
+                action::CONFIG_APPLIED => {
+                    let legacy = restore.as_ref().is_some_and(|(_, explicit)| !explicit);
+                    if legacy && !detail.contains_key(RESTORE_HOLD_KEY) {
+                        ended = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1115,19 +1180,16 @@ fn restore_hold_in(conn: &Connection) -> Result<(RestoreHold, Option<u64>), Data
         }
         from = next;
     }
-    let Some((at, explicit)) = restore else {
-        return Ok((RestoreHold::None, None));
-    };
-    let hold = if released.is_some_and(|seq| seq > at) {
-        RestoreHold::None
-    } else if explicit {
+    let hold = if restore.is_some() && !ended {
         RestoreHold::UntilRelease
-    } else if applied.is_some_and(|seq| seq > at) {
-        RestoreHold::None
     } else {
-        RestoreHold::UntilApplyOrRelease
+        RestoreHold::None
     };
-    Ok((hold, Some(at)))
+    Ok(RestoreState {
+        hold,
+        restore: restore.map(|(record, _)| record),
+        verified,
+    })
 }
 
 impl Store {
@@ -1140,7 +1202,60 @@ impl Store {
     ///
     /// [`DatabaseError`] if the audit chain cannot be read.
     pub fn restore_hold(&self) -> Result<RestoreHold, DatabaseError> {
-        restore_hold_in(&self.conn).map(|(hold, _)| hold)
+        restore_state(&self.conn).map(|state| state.hold)
+    }
+
+    /// The restore that holds the node, or `None` when it is not held.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`] if the audit chain cannot be read.
+    pub fn held_restore(&self) -> Result<Option<RestoreRecord>, DatabaseError> {
+        restore_state(&self.conn).map(|state| state.restore.filter(|_| state.hold.is_held()))
+    }
+
+    /// Records that `verify-restore` passed for `restore`, which must be the
+    /// restore that holds the node now: one `node.restore_verified` record
+    /// naming it by sequence and chain hash. Returns the record's sequence;
+    /// a restore already recorded as verified gets no second record.
+    ///
+    /// The caller has made the checks. This is the only writer of the record
+    /// that [`release_restore_hold`](Self::release_restore_hold) requires.
+    ///
+    /// # Errors
+    ///
+    /// [`FederationError::RestoreNotHeld`] when the node is not held by that
+    /// restore; [`FederationError::AuditChain`] when the chain does not
+    /// verify; [`FederationError::Database`] for storage failures.
+    pub fn record_restore_verified(
+        &mut self,
+        now: UnixTime,
+        restore: &RestoreRecord,
+    ) -> Result<u64, FederationError> {
+        let tx = self.write()?;
+        audit::verify(&tx).map_err(FederationError::AuditChain)?;
+        let state = restore_state(&tx)?;
+        if !state.hold.is_held() || state.restore.as_ref() != Some(restore) {
+            return Err(FederationError::RestoreNotHeld);
+        }
+        if let Some(sequence) = state.verified {
+            return Ok(sequence);
+        }
+        let mut detail = AuditDetail::new();
+        detail.insert("restore_sequence".to_owned(), restore.sequence.to_string());
+        detail.insert("restore_hash".to_owned(), restore.hash.to_string());
+        if let Some(event) = &restore.manifest_event {
+            detail.insert("manifest_event".to_owned(), event.clone());
+        }
+        let checkpoint = audit::append(
+            &tx,
+            now,
+            Actor::Operator,
+            action::NODE_RESTORE_VERIFIED,
+            &detail,
+        )?;
+        tx.commit()?;
+        Ok(checkpoint.sequence())
     }
 
     /// Records that this node was restored from a backup, with the
@@ -1168,7 +1283,7 @@ impl Store {
     }
 
     /// Plants a restore record as a build before Step 5 wrote it (no `hold`
-    /// marker), so a test can prove the upgrade rule. Not part of a normal
+    /// marker), so a test can prove what holds and releases it. Not part of a normal
     /// build.
     ///
     /// # Errors
@@ -1202,6 +1317,12 @@ impl Store {
     /// after this release and restored later is held again and a resend of
     /// this request cannot release it.
     ///
+    /// The release needs a pass of `verify-restore` recorded for that same
+    /// restore ([`record_restore_verified`](Self::record_restore_verified))
+    /// in a chain that verifies. Without one it is
+    /// [`FederationError::RestoreNotVerified`] and the node stays held; a
+    /// pass for an earlier restore does not count.
+    ///
     /// A resend of the same operation answers with the stored response
     /// whatever the hold is by then; any other use of the operation ID is
     /// [`FederationError::OperationConflict`]. A node that is not held is
@@ -1219,11 +1340,11 @@ impl Store {
         F: FnOnce(u64) -> StoredResponse,
     {
         let tx = self.write()?;
-        let (hold, restore) = restore_hold_in(&tx)?;
+        let state = restore_state(&tx)?;
         // Bound to the last restore record, held or not, so a resend after
         // the release still finds its stored answer.
-        let bound = mutation.bound_to(match restore {
-            Some(at) => format!("restore-hold:{at}"),
+        let bound = mutation.bound_to(match &state.restore {
+            Some(restore) => format!("restore-hold:{}", restore.sequence),
             None => "restore-hold:none".to_owned(),
         });
         if let ReplayCheck::Replayed(stored) =
@@ -1233,11 +1354,17 @@ impl Store {
             return Ok(Outcome::Replayed(stored));
         }
         let admin = require_administrator(&tx, &bound).map_err(admin_refusal)?;
-        let Some(restore) = restore.filter(|_| hold.is_held()) else {
+        let Some(restore) = state.restore.filter(|_| state.hold.is_held()) else {
             return Err(FederationError::RestoreNotHeld);
         };
+        // The pass is only as good as the chain that holds it.
+        audit::verify(&tx).map_err(FederationError::AuditChain)?;
+        let Some(verified) = state.verified else {
+            return Err(FederationError::RestoreNotVerified);
+        };
         let mut detail = mutation_detail(&bound);
-        detail.insert("restore_sequence".to_owned(), restore.to_string());
+        detail.insert("restore_sequence".to_owned(), restore.sequence.to_string());
+        detail.insert("verified_sequence".to_owned(), verified.to_string());
         let checkpoint = audit::append(
             &tx,
             bound.now(),
@@ -1577,6 +1704,14 @@ mod tests {
         })
     }
 
+    /// Records a pass of `verify-restore` for the restore that holds.
+    fn verified(store: &mut Store, at: u64) -> u64 {
+        let restore = store.held_restore().unwrap().expect("held");
+        store
+            .record_restore_verified(UnixTime::from_secs(at), &restore)
+            .unwrap()
+    }
+
     #[test]
     fn the_hold_reads_the_restore_release_and_apply_records_as_stated() {
         let (_dir, store, ..) = bound_store();
@@ -1587,14 +1722,170 @@ mod tests {
         );
         // A restore recorded before Step 5 carries no `hold` key.
         note(&store, action::NODE_RESTORED, 1, &[]);
-        assert_eq!(
-            store.restore_hold().unwrap(),
-            RestoreHold::UntilApplyOrRelease
+        assert_eq!(store.restore_hold().unwrap(), RestoreHold::UntilRelease);
+        // An apply an older build made ended it, and an upgrade does not
+        // hold the node again.
+        note(&store, action::CONFIG_APPLIED, 1, &[]);
+        assert_eq!(store.restore_hold().unwrap(), RestoreHold::None);
+        // An apply made under a hold since then says that it ended nothing.
+        note(&store, action::NODE_RESTORED, 1, &[]);
+        note(
+            &store,
+            action::CONFIG_APPLIED,
+            1,
+            &[(RESTORE_HOLD_KEY, RESTORE_HOLD_KEPT)],
         );
-        // A restore since carries it.
+        assert_eq!(store.restore_hold().unwrap(), RestoreHold::UntilRelease);
+        // A restore since carries the key, and no apply ever ended it.
         note(&store, action::NODE_RESTORED, 2, STEP_5);
+        note(&store, action::CONFIG_APPLIED, 2, &[]);
         assert_eq!(store.restore_hold().unwrap(), RestoreHold::UntilRelease);
         assert!(store.restore_hold().unwrap().is_held());
+    }
+
+    /// The apply itself writes the marker, so it cannot end a hold whose
+    /// restore record carries no key.
+    #[test]
+    fn d08_an_apply_under_a_hold_keeps_it_and_says_so() {
+        let (_dir, mut store, _node, admin, _peer) = bound_store();
+        let apply = |store: &mut Store, event: u8| {
+            let m = Mutation::new(
+                EventId::from_bytes([event; 32]),
+                admin,
+                UnixTime::from_secs(1_700_000_500),
+            );
+            let base = store.head_revision().unwrap();
+            store
+                .apply_config(&m, base, "[node]\nname = \"next\"\n", |_| {
+                    StoredResponse::new(200, b"{}".to_vec())
+                })
+                .unwrap();
+            let last = store.audit_entries(0, 1000).unwrap().pop().unwrap();
+            assert_eq!(last.record().action(), action::CONFIG_APPLIED);
+            last.record().detail().get(RESTORE_HOLD_KEY).cloned()
+        };
+        assert_eq!(apply(&mut store, 40), None, "not held: no marker");
+        note(&store, action::NODE_RESTORED, 1, &[]);
+        assert_eq!(
+            apply(&mut store, 41).as_deref(),
+            Some(RESTORE_HOLD_KEPT),
+            "held: the record says the hold stays"
+        );
+        assert!(store.restore_hold().unwrap().is_held());
+    }
+
+    #[test]
+    fn d08_a_release_needs_a_pass_for_the_restore_that_holds() {
+        let (_dir, mut store, _node, admin, _peer) = bound_store();
+        note(&store, action::NODE_RESTORED, 1, STEP_5);
+        assert_eq!(
+            release(&mut store, 10, "none", admin).unwrap_err(),
+            FederationError::RestoreNotVerified,
+            "no record of a pass"
+        );
+        let first = store.held_restore().unwrap().expect("held");
+        let at = verified(&mut store, 2);
+        assert_eq!(verified(&mut store, 3), at, "a second pass writes nothing");
+
+        // Restored again: the first restore's pass is an old one.
+        note(&store, action::NODE_RESTORED, 4, STEP_5);
+        assert_eq!(
+            release(&mut store, 11, "old-pass", admin).unwrap_err(),
+            FederationError::RestoreNotVerified
+        );
+        assert_eq!(
+            store
+                .record_restore_verified(UnixTime::from_secs(5), &first)
+                .unwrap_err(),
+            FederationError::RestoreNotHeld,
+            "a pass for a restore that no longer holds the node is not recorded"
+        );
+        // Records that name another restore, or not this one in full.
+        let held = store.held_restore().unwrap().expect("held");
+        let (sequence, hash) = (held.sequence().to_string(), held.hash().to_string());
+        let other = first.hash().to_string();
+        for detail in [
+            vec![("restore_sequence", sequence.as_str())],
+            vec![("restore_hash", hash.as_str())],
+            vec![
+                ("restore_sequence", sequence.as_str()),
+                ("restore_hash", other.as_str()),
+            ],
+        ] {
+            note(&store, action::NODE_RESTORE_VERIFIED, 6, &detail);
+            assert_eq!(
+                release(&mut store, 12, "mismatch", admin).unwrap_err(),
+                FederationError::RestoreNotVerified,
+                "{detail:?}"
+            );
+        }
+        assert!(store.restore_hold().unwrap().is_held());
+
+        let at = verified(&mut store, 7);
+        release(&mut store, 13, "verified", admin).unwrap();
+        let last = store.audit_entries(0, 1000).unwrap().pop().unwrap();
+        assert_eq!(last.record().action(), action::NODE_RESTORE_RELEASED);
+        assert_eq!(
+            last.record().detail().get("verified_sequence"),
+            Some(&at.to_string()),
+            "the release names the pass it relied on"
+        );
+        assert_eq!(store.held_restore().unwrap(), None);
+    }
+
+    /// A pass recorded in a chain that does not verify is no pass, and a
+    /// record that cannot be read leaves the hold unknown, not off.
+    #[test]
+    fn d08_a_chain_that_does_not_verify_keeps_the_hold() {
+        let (_dir, mut store, _node, admin, _peer) = bound_store();
+        note(&store, action::NODE_RESTORED, 1, STEP_5);
+        let at = i64::try_from(verified(&mut store, 2)).unwrap();
+        let hash_of = |store: &Store| -> Vec<u8> {
+            store
+                .conn
+                .query_row("SELECT hash FROM audit WHERE seq = ?1", [at], |r| r.get(0))
+                .unwrap()
+        };
+        let good = hash_of(&store);
+        let guards: Vec<String> = {
+            let mut found = store
+                .conn
+                .prepare(
+                    "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'audit'",
+                )
+                .unwrap();
+            let names = found.query_map([], |r| r.get(0)).unwrap();
+            names.map(Result::unwrap).collect()
+        };
+        for name in guards {
+            store
+                .conn
+                .execute_batch(&format!("DROP TRIGGER \"{name}\""))
+                .unwrap();
+        }
+        let set = |store: &Store, column: &str, value: &[u8]| {
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE audit SET {column} = ?1 WHERE seq = ?2"),
+                    params![value, at],
+                )
+                .unwrap();
+        };
+        set(&store, "hash", &[7; 32]);
+        assert!(matches!(
+            release(&mut store, 10, "tampered", admin).unwrap_err(),
+            FederationError::AuditChain(_)
+        ));
+        assert!(store.restore_hold().unwrap().is_held());
+
+        set(&store, "hash", &good);
+        set(&store, "record", b"not a record");
+        assert!(store.restore_hold().is_err(), "unreadable, not released");
+        assert!(matches!(
+            release(&mut store, 11, "unreadable", admin).unwrap_err(),
+            FederationError::Database(_)
+        ));
     }
 
     /// D07: a named recipient must be an active member; the peer is judged
@@ -1655,6 +1946,7 @@ mod tests {
     fn a_release_ends_either_kind_of_hold_and_a_later_restore_holds_again() {
         let (_dir, mut store, _node, admin, _peer) = bound_store();
         note(&store, action::NODE_RESTORED, 1, &[]);
+        verified(&mut store, 1);
         release(&mut store, 10, "release-legacy", admin).unwrap();
         assert_eq!(
             store.restore_hold().unwrap(),
@@ -1663,6 +1955,7 @@ mod tests {
         );
         note(&store, action::NODE_RESTORED, 2, STEP_5);
         assert_eq!(store.restore_hold().unwrap(), RestoreHold::UntilRelease);
+        verified(&mut store, 2);
         release(&mut store, 11, "release-explicit", admin).unwrap();
         assert_eq!(
             store.restore_hold().unwrap(),
@@ -1686,6 +1979,7 @@ mod tests {
             "a node that was never restored has nothing to release"
         );
         note(&store, action::NODE_RESTORED, 1, STEP_5);
+        verified(&mut store, 1);
         let first = release(&mut store, 11, "release-1", admin).unwrap();
         assert!(!first.is_replayed());
         let again = release(&mut store, 12, "release-1", admin).unwrap();
@@ -1725,16 +2019,18 @@ mod tests {
     }
 
     #[test]
-    fn a_caller_cannot_forge_a_release_record() {
+    fn a_caller_cannot_forge_a_release_or_a_verified_record() {
         let (_dir, mut store, ..) = bound_store();
-        assert!(store
-            .append_audit(
-                UnixTime::from_secs(1),
-                Actor::Operator,
-                action::NODE_RESTORE_RELEASED,
-                &AuditDetail::new(),
-            )
-            .is_err());
+        for reserved in [action::NODE_RESTORE_RELEASED, action::NODE_RESTORE_VERIFIED] {
+            assert!(store
+                .append_audit(
+                    UnixTime::from_secs(1),
+                    Actor::Operator,
+                    reserved,
+                    &AuditDetail::new(),
+                )
+                .is_err());
+        }
     }
 
     #[test]

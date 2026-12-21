@@ -174,9 +174,9 @@ fn e1_16_backup_restore_verify_end_to_end() {
         "challenges expired"
     );
     assert_eq!(
-        actions.last().map(String::as_str),
-        Some("node.restored"),
-        "restore recorded last"
+        actions[actions.len() - 2..],
+        ["node.restored", "node.restore_verified"],
+        "the restore, then its verification, recorded last"
     );
     assert_eq!(
         store
@@ -243,6 +243,88 @@ fn e1_16_backup_restore_verify_end_to_end() {
         false,
         "the release clears the flag"
     );
+}
+
+/// The administrator's signed release of `server`'s restore hold.
+fn release_hold(server: &Server, node: &str, operation: &str) -> Resp {
+    server.send(
+        &server.signed_post(
+            &admin(),
+            "/api/v1/restore/release",
+            json!({"node": node, "operation_id": operation})
+                .to_string()
+                .as_bytes(),
+        ),
+    )
+}
+
+/// D08: the hold ends only after `stratumd verify-restore` has passed for
+/// this restore. Without a pass the release is refused, before and after a
+/// restart; a failed `verify-restore` (wrong node, unreachable signer) is no
+/// pass; the same backup restored again needs its own.
+#[test]
+fn d08_the_release_is_refused_until_verify_restore_passes_for_this_restore() {
+    let f = fixture();
+    let did = f.node.to_string();
+    let restore_as = |name: &str| {
+        let dest = f.work.path().join(name);
+        let keys = f.work.path().join(format!("{name}-keys"));
+        let (ok, text) = Fixture::restore(&f.backup, &dest, &keys, &f.identity_file, &did);
+        assert!(ok, "restore: {text}");
+        let signer = crate::common::TestSigner::start(
+            keys,
+            f.work.path().join(format!("{name}-admin.sock")),
+            f.work.path().join(format!("{name}-app.sock")),
+        );
+        (dest, signer)
+    };
+    let refused = |server: &Server, operation: &str| {
+        let r = release_hold(server, &did, operation);
+        assert_eq!(r.status, 409, "{operation}: {}", r.text());
+        assert!(
+            r.text().contains("verify-restore"),
+            "it says what is missing: {}",
+            r.text()
+        );
+        assert_eq!(
+            server.get("/readyz").json()["restored"],
+            true,
+            "{operation}: still held"
+        );
+    };
+
+    let (first, first_signer) = restore_as("first");
+    let server = Server::start(&first, &first_signer.admin_sock, &ManualClock::new(T0));
+    refused(&server, "never-verified");
+    server.stop();
+
+    let other = admin().public().to_string();
+    let (ok, _) = f.verify(&first, &first_signer.admin_sock, &other);
+    assert!(!ok, "verify-restore for another node fails");
+    let (ok, _) = f.verify(&first, &f.work.path().join("no-such.sock"), &did);
+    assert!(!ok, "verify-restore without the signer fails");
+    let server = Server::start(&first, &first_signer.admin_sock, &ManualClock::new(T0 + 10));
+    refused(&server, "only-failed-verifications");
+    server.stop();
+
+    let (ok, text) = f.verify(&first, &first_signer.admin_sock, &did);
+    assert!(ok, "verify-restore: {text}");
+
+    // The same backup, restored somewhere else, has not been verified.
+    let (second, second_signer) = restore_as("second");
+    let server = Server::start(
+        &second,
+        &second_signer.admin_sock,
+        &ManualClock::new(T0 + 20),
+    );
+    refused(&server, "verified-elsewhere");
+    server.stop();
+
+    // The pass is in the store, so it is there after a restart.
+    let server = Server::start(&first, &first_signer.admin_sock, &ManualClock::new(T0 + 30));
+    let released = release_hold(&server, &did, "verified");
+    assert_eq!(released.status, 200, "release: {}", released.text());
+    assert_eq!(server.get("/readyz").json()["restored"], false, "released");
 }
 
 /// E1.16: an empty existing destination is accepted.

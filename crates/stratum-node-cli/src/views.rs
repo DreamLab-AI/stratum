@@ -213,7 +213,8 @@ pub(crate) const RESTORE_HOLD_NOTICE: &str =
     "restore hold: ON. Federation and memory answers are held: no relay \
      connection is opened, no inbound wrap is taken and no federated request \
      is answered. Release it with `stratum federation release-hold` once \
-     the original node is gone.";
+     `stratumd verify-restore` has passed for this restore and the original \
+     node is gone.";
 
 /// The lines `stratum member list` prints.
 pub(crate) fn member_list_lines(list: &MemberList) -> Vec<String> {

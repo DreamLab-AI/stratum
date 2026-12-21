@@ -13,7 +13,9 @@ use stratum_signer::{
     import_keystore, verify_backup_manifest, verify_restore_proof, ImportError, KeysError,
     PqIdentity, VerifyEventError, MAX_EXPORT_CIPHERTEXT_LEN,
 };
-use stratum_store::{Actor, AuditDetail, AuditError, Checkpoint, Store};
+use stratum_store::{
+    Actor, AuditDetail, AuditError, Checkpoint, FederationError, RestoreRecord, Store,
+};
 use zeroize::Zeroizing;
 
 use crate::backup::{
@@ -1257,6 +1259,14 @@ pub enum VerifyRestoreError {
         "the backup has pods: pass --pod-data-dir with the restored pod data directory to verify them"
     )]
     PodDataDirRequired,
+    /// The restore that holds the node was made from another backup, or its
+    /// record names none, so this check says nothing about it.
+    #[error("the node is held by a restore of another backup, not of the one given")]
+    OtherBackup,
+    /// Every check passed, but the pass could not be recorded, so the node
+    /// cannot be released on it.
+    #[error("the checks passed but the pass could not be recorded")]
+    Record(#[source] FederationError),
 }
 
 /// The result of a successful `verify-restore`.
@@ -1276,6 +1286,9 @@ pub struct VerifyRestoreReport {
     /// Every installation row of the restored store, with its owner, state
     /// and key reasons, in installation order (contract, Restore).
     pub installation_records: Vec<RestoredInstallation>,
+    /// The restore that holds the node, which these checks were made of;
+    /// `None` when the node is not held.
+    pub held_restore: Option<RestoreRecord>,
 }
 
 /// Opens a store for reading. A read-only open is tried first; a WAL
@@ -1306,6 +1319,44 @@ fn verify_key_challenge(
     verify_restore_proof(&reparsed, expected_did, &challenge)
         .map_err(|_| VerifyRestoreError::Proof { key: *expected_did })?;
     Ok(())
+}
+
+/// Runs [`verify_restore_with_pods`] and, when it passes on a node held
+/// after a restore, records the pass for that restore
+/// (`node.restore_verified`). Without that record the administrator's
+/// release is refused. Returns the report and the record's audit sequence,
+/// which is `None` when the node is not held and nothing was written.
+///
+/// The store may be in use by a running node. If the node is restored again
+/// or released between the checks and the record, nothing is recorded.
+///
+/// # Errors
+///
+/// As [`verify_restore_with_pods`], in which case nothing is written, and
+/// [`VerifyRestoreError::Record`] when the pass could not be recorded.
+pub fn verify_restore_and_record(
+    state_dir: &Path,
+    signer_admin_socket: &Path,
+    expected: &DidNostr,
+    backup: &Path,
+    pod_data_dir: Option<&Path>,
+    now: UnixTime,
+) -> Result<(VerifyRestoreReport, Option<u64>), VerifyRestoreError> {
+    let report = verify_restore_with_pods(
+        state_dir,
+        signer_admin_socket,
+        expected,
+        backup,
+        pod_data_dir,
+    )?;
+    let Some(restore) = &report.held_restore else {
+        return Ok((report, None));
+    };
+    let sequence = Store::open(state_dir.join(DATABASE_FILE_NAME))
+        .map_err(|err| VerifyRestoreError::Store(err.to_string()))?
+        .record_restore_verified(now, restore)
+        .map_err(VerifyRestoreError::Record)?;
+    Ok((report, Some(sequence)))
 }
 
 /// Proves the restored signer holds the node key and every application key
@@ -1371,7 +1422,8 @@ pub fn verify_restore_with_pods(
             reason,
         })
     })?;
-    let (manifest, _) = parse_manifest(&bytes, expected).map_err(VerifyRestoreError::Manifest)?;
+    let (manifest, event) =
+        parse_manifest(&bytes, expected).map_err(VerifyRestoreError::Manifest)?;
     let backup_checkpoint = manifest_checkpoint(&manifest).map_err(VerifyRestoreError::Manifest)?;
 
     let store =
@@ -1385,6 +1437,16 @@ pub fn verify_restore_with_pods(
     let checkpoint = store
         .verify_audit_against(backup_checkpoint)
         .map_err(VerifyRestoreError::AuditChain)?;
+    // The restored chain also extends the checkpoint of every earlier backup
+    // of this node, so the backup must be the one this restore was made from.
+    let held_restore = store
+        .held_restore()
+        .map_err(|err| VerifyRestoreError::Store(err.to_string()))?;
+    if let Some(restore) = &held_restore {
+        if restore.manifest_event() != Some(event.id().to_hex().as_str()) {
+            return Err(VerifyRestoreError::OtherBackup);
+        }
+    }
 
     let undestroyed = store
         .undestroyed_app_keys()
@@ -1434,6 +1496,7 @@ pub fn verify_restore_with_pods(
         members: summaries,
         installations,
         installation_records,
+        held_restore,
     };
     let Some(pods) = pod_data_dir else {
         if manifest.pod_archive.is_some() || !with_pods.is_empty() {
@@ -1441,8 +1504,15 @@ pub fn verify_restore_with_pods(
         }
         return Ok(report);
     };
+    check_pods(pods, with_pods)?;
+    Ok(report)
+}
+
+/// Checks that each of `members` has its pod directory and root ACL under
+/// the pod data directory `pods`.
+fn check_pods(pods: &Path, members: Vec<DidNostr>) -> Result<(), VerifyRestoreError> {
     let pods_dir = pods.join(crate::poddata::PODS_DIR);
-    for did in with_pods {
+    for did in members {
         let pk = did.to_hex();
         let dir_ok =
             fs::symlink_metadata(pods_dir.join(&pk)).is_ok_and(|meta| meta.file_type().is_dir());
@@ -1452,7 +1522,7 @@ pub fn verify_restore_with_pods(
             return Err(VerifyRestoreError::PodMissing { did });
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Why `stratumd audit verify` failed.
