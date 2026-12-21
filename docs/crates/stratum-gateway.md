@@ -33,7 +33,7 @@ A route may instead carry the tools of an MCP server, such as the Ontology Loom'
 | `stratum-gateway serve` | `--config <path>` (default `/etc/stratum/gateway.toml`) | Validates the configuration, loads the certificate authorities, reads the consent file, opens the usage database and binds every member's socket. Serves until SIGTERM or SIGINT, then ends requests in hand (each is settled from what is known of it), writes the database and removes the sockets. |
 | `stratum-gateway check` | `--config <path>` | Validates the same things without binding a socket or opening the database, and prints each member's socket, routes (with whether each remote route has a recorded consent) and budgets. Never prints a key. Exits non-zero with the setting at fault. |
 
-The library exposes `Config` (`load`, `parse`, `members`, `routes`, `socket_dir`, `socket_path`, `database_path`, `consent_file`), `ConfigError`, `Limits`, `Api`, `Locality`, `Period`, `Member`, `Route`, `Gateway` (`start`, `socket_paths`, `shutdown`), `describe`, `StartError`, `SocketError`, `LedgerError`, `TlsError` and `Clock`.
+The library exposes `Config` (`load`, `parse`, `members`, `routes`, `socket_dir`, `socket_path`, `database_path`, `decisions_path`, `tool_decisions`, `consent_file`), `ConfigError`, `Limits`, `ToolDecisions`, `DecisionMode`, `ToolClass`, `TOOL_CLASSES`, `tool_class`, `Api`, `Locality`, `Period`, `Member`, `Route`, `Gateway` (`start`, `socket_paths`, `shutdown`), `describe`, `StartError`, `SocketError`, `LedgerError`, `TlsError` and `Clock`.
 
 ## Endpoints
 
@@ -74,7 +74,7 @@ A refusal has one shape, which clients of both API styles read: `{"type": "error
 
 Any other upstream answer, including its own 4xx and 5xx, is passed on with its status and body.
 
-Two refusals on a tool route are not HTTP errors. A method the gateway does not carry, and a tool outside the route's `tools`, are answered `200` with a JSON-RPC error `-32601` that carries the caller's own `id` and `data.stratum` set to `method_not_allowed` or `tool_not_allowed`, because that is what a stock MCP client shows its model. Nothing is sent upstream.
+Three refusals on a tool route are not HTTP errors. A method the gateway does not carry, and a tool outside the route's `tools`, are answered `200` with a JSON-RPC error `-32601` that carries the caller's own `id` and `data.stratum` set to `method_not_allowed` or `tool_not_allowed`, because that is what a stock MCP client shows its model. In enforce mode a tool that needs a signed decision is refused the same way with code `-32000` ([Tool classes](#tool-classes)). Nothing is sent upstream.
 
 A connection beyond the member's `max_connections_per_member` is answered `503` with `Retry-After: 1` and closed as it is accepted.
 
@@ -160,6 +160,52 @@ The ledger row is `(member, day, route, tool name)` with `requests` and no token
 **Who the Loom sees.** Every member reaches the Loom with the route's one credential, so the Loom cannot tell members apart. The gateway ledger is the only per-member record of tool use. Give the gateway its own `read` token for this route, apart from the chat route's.
 
 **Profile.** A profile feature can point each harness's MCP client at the route; see [`deploy/gcpu/README.md`](../../deploy/gcpu/README.md). It is not in the default profile. The feature checks that the gateway socket is mounted and nothing more: a member who is not granted the route gets an MCP server that fails at `initialize`.
+
+## Tool classes
+
+Every tool a shipped route offers has a class in one table, `TOOL_CLASSES` in `crates/stratum-gateway/src/tool_class.rs`. A test fails when a route in `deploy/` or on this page names a tool that is not in it.
+
+| Class | Meaning | Tools today |
+|---|---|---|
+| `read_only` | Returns information, changes nothing | The six `loom.*` tools |
+| `write` | Changes something the member can put right alone | None |
+| `needs_decision` | Publishes, spends, deletes, sends or changes access | None |
+| *(unclassified)* | Nobody has said. Treated as `needs_decision` | Any other tool an operator puts in a route |
+
+The assignments are the coordinator's recommendation, applied under the owner's general instruction; the owner may reverse it. The table is keyed by the tool's name alone, so an upstream that gives a harmful tool a harmless tool's name gets the harmless class: name in `tools` only what you know the upstream to do.
+
+```toml
+[tool_decisions]
+mode = "report"         # the default, also without the table; or "enforce"
+approvers = []          # keys, 64 lower-case hex, whose approval counts
+max_age_secs = 3600     # how long after signing an approval may be used
+```
+
+**Report**, the default, carries every call as before. A call of a tool that needs a decision writes one warning with the member, route, tool, class, whether enforce mode would refuse it and why. Arguments are never logged. Report mode does not record decisions as used, so it does not say when one is used twice.
+
+**Enforce** refuses such a call unless it cites a decision for exactly that call. The refusal is `200` with a JSON-RPC error `-32000`; its `data` has `stratum = "decision_required"`, the `reason`, and `call_digest`, the digest a decision must carry. Nothing is sent or charged.
+
+| Reason | Meaning |
+|---|---|
+| `no_decision`, `malformed` | None is cited, or it is not two events |
+| `wrong_kind`, `bad_signature` | Not a kind-31402 request and a kind-31403 response, or an id or signature is wrong |
+| `other_request`, `other_call` | The response answers another request, or the request is for another call: other arguments, tool, route or member |
+| `not_an_approver`, `self_approved` | The response's key is not in `approvers`, or it signed the request too |
+| `not_approved` | The outcome is anything but `approve` |
+| `out_of_date` | Signed more than `max_age_secs` ago, or over a minute ahead of the gateway's clock |
+| `already_used` | One request allows one call, however often it is approved |
+| `unreadable_arguments` | The arguments are not JSON the gateway can hash |
+
+A decision is recorded as used in `<state_dir>/decisions.sqlite`, synced, before the call is sent, and stays used if the upstream then fails. If it cannot be recorded, the answer is `503 decision_unavailable`. An approved call is sent as its name and its arguments in canonical form, and nothing else the caller put beside them. Losing the file, or restoring an old one, lets a decision still inside `max_age_secs` be used again.
+
+**The format is provisional and private to Stratum.** The forum's events have no agreed way to name a tool call. Until they do, the kind-31402 request's content holds `fields.stratum_call_digest`: the lower-case hex SHA-256 of `{"arguments": …, "member": …, "route": …, "tool": …, "v": 1}` with sorted keys and no white space. The call carries both events in `params._meta["stratum/decision"]` as `{"request": …, "response": …}`, which the gateway removes before sending. `nostr-bbs-core`, the forum's published crate, checks the ids, signatures and outcome. Do not build on this shape outside Stratum.
+
+**What this does not do.**
+
+- No harness cites a decision by itself, and nothing in Stratum makes the request or asks for the approval yet. Turning on `enforce` today means such tools are refused.
+- The approver's client shows what the requester wrote beside the digest, not what the digest covers. An approver who wants certainty must work the digest out from the arguments.
+- It does not see a decision withdrawn after it was signed. `max_age_secs` is the bound.
+- Tools served by [stratum-hub](stratum-hub.md) or run inside the workspace do not pass through the gateway and are not held to this.
 
 ## Consent
 

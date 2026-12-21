@@ -4,7 +4,7 @@ Source decisions: D09 in [ADR](../design/ADR.md) ("broker-authorised model route
 
 ## Status of this contract
 
-Amended 22 December 2026: G61 bounds the memory a request's fields can cost, and the length of an `id`. Revision 4 (18 December 2026): the gateway carries MCP tool routes ([D27](../design/gateway-tools.md)); G43 says that tools, unlike models, may go to every harness, and G44 to G55 are added. Revision 3 (12 December 2026): the decision on which harnesses the gateway is pointed at by default (OpenCode only) is recorded, and G43 is added. Revision 2 (8 December 2026). Revision 1 was written with the build of `stratum-gateway`. Revision 2 follows a security review of that build: it amends G3, G4, G12, G13, G16, G18, G20, G23, G24, G29, G30 and G31, adds G37 to G42, and adds rows to the table of what is left out. Each amended case says what changed in its last sentence.
+Amended 22 December 2026: G61 bounds the memory a request's fields can cost, and the length of an `id`. Revision 5 (21 December 2026): tool classes and signed decisions, G56 to G59; the default changes nothing a member sees. Revision 4 (18 December 2026): the gateway carries MCP tool routes ([D27](../design/gateway-tools.md)); G43 says that tools, unlike models, may go to every harness, and G44 to G55 are added. Revision 3 (12 December 2026): the decision on which harnesses the gateway is pointed at by default (OpenCode only) is recorded, and G43 is added. Revision 2 (8 December 2026). Revision 1 was written with the build of `stratum-gateway`. Revision 2 follows a security review of that build: it amends G3, G4, G12, G13, G16, G18, G20, G23, G24, G29, G30 and G31, adds G37 to G42, and adds rows to the table of what is left out. Each amended case says what changed in its last sentence.
 
 Cases marked **tests** are checked by `cargo test -p stratum-gateway`, except G4 and G31, which are checked by `cargo test -p stratum-runner`, and G32, by `cargo test -p stratum-e2e --test e2e compose::`. Two clauses have no test: in G1, giving a socket to `socket_owner`, which needs root (G34, and the root half of G40: that the lock is taken and honoured by a root process holding `CAP_CHOWN` alone, which stays a host case; the rest of G40 is tested except its usage-directory clause: `StateDirectoryMode=0755` in the shipped unit is not tested, and `Ledger::open` applies 0700 only to a directory it creates, so that clause is open and likely failing on a host); in G38, the memory figures, which are read from the code and not measured. Every upstream in those tests is a stand-in in the test process; no request has been sent to a model provider. On a host, `opencode` has been pointed at the gateway (G35, alpha.20, below); no other harness has. G27 needs `openssl` on the test machine and says `skipped` on standard error without it. Cases marked **host** need a node; each says in its own cell how far it has been run.
 
@@ -124,6 +124,19 @@ A route of the `mcp` API carries one JSON-RPC message of the Model Context Proto
 | G61 | Four requests at once of 4 MiB, whose `id`, `jsonrpc`, `method`, `params`, `model`, `max_tokens`, `tools` or `stream_options` would cost the most memory if built into a tree, take the gateway no more than 32 MiB above four ordinary calls of that size; so do 4 MiB answers of a tool server with such an `id`, `error` or `result`. A request `id` is a string or a whole number of at most 1024 bytes. | tests, on the peak resident memory of a gateway process |
 
 What no test shows: that the Loom, or any server other than the stand-in, answers as the stand-in does; that Claude Code, Codex, OpenCode or Antigravity can use the route; that the gateway's close after each request does not break a stock client; and the profile feature's use on a host.
+
+## Tool classes
+
+Revision 5. The class assignments and the default are the coordinator's recommendation, applied under the owner's general instruction; the owner may reverse it. The binding of a decision to a call is provisional and private to Stratum ([crate page](../crates/stratum-gateway.md#tool-classes)).
+
+| Case | Expectation | Checked by |
+|---|---|---|
+| G56 | Every tool named in a route in `deploy/` or on the crate page has a class in `TOOL_CLASSES`, once. Only `read_only` and `write` need no decision; an unclassified tool does. | tests |
+| G57 | Without `[tool_decisions]`, or with `mode = "report"`, a call that needs a decision is sent as it arrived and logged with `would_refuse` and the reason, without its arguments; no new file is made. The digest of a call is the SHA-256 of its canonical JSON, and a used decision stays used across a reopening. | tests |
+| G58 | With `mode = "enforce"`, a call of an unclassified tool is `200` with JSON-RPC `-32000`, `data.stratum = "decision_required"`, a reason and the call's digest; nothing is sent or charged. A kind-31403 approval, by a listed approver other than the requester, in date, of a kind-31402 request carrying that digest lets one call through. Changed arguments, another member, a second use (after a restart too), the agent's own approval, a rejection, a forged event and a stale one are refused. The approved call is sent as its name and canonical arguments alone. | tests |
+| G59 | An unknown mode, an approver that is not 64 lower-case hex, a zero `max_age_secs` and an unknown key are refused. `stratum-gateway check` prints the mode, the number of approvers and the offered tools that need a decision. | tests |
+
+What no test shows: a harness that cites a decision, or an approval signed by the forum's own client.
 
 ## Upstream connections
 

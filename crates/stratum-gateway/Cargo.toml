@@ -31,12 +31,16 @@ clap.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
+hex.workspace = true
+# The forum's own reading of its events: ids, signatures, kinds and outcomes.
+nostr-bbs-core.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 stratum-instance-lock.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
+sha2.workspace = true
 # `raw_value`: a request is split into its top-level fields without building
 # a tree of everything inside them.
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -52,6 +56,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+stratum-node-core.workspace = true
 stratum-gateway = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
 
