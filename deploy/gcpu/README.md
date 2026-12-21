@@ -72,12 +72,16 @@ the only per-member record of tool use. The behaviour, limits and charges are on
 the [gateway page](../../docs/crates/stratum-gateway.md#tool-routes) and in
 [D27](../../docs/design/gateway-tools.md).
 
-**`loom.sparql` is not in the allowlist, on purpose.** The Loom runs a SPARQL
-query synchronously on a worker with no deadline, so one member's expensive query
-can stall the Loom for everyone, and the gateway's timeout frees the member's slot
-without stopping the work. To add it back, put `"loom.sparql"` in the route's
-`tools` list and restart the gateway; do that only once the Loom bounds queries
-with a deadline.
+**`loom.sparql` is not in the allowlist, on purpose.** The memory a query can use
+is not bounded. Since its commit `6888e14` the Loom answers each query by a
+deadline (5 seconds by default), on a thread of its own and two at a time, so an
+expensive query no longer stalls the Loom for everyone. A sort already under way
+cannot be stopped, though: the Loom's own measurement had one sorted query peak at
+10 GB with a 10 second deadline and still hold its slot a minute later. A deadline
+alone is therefore not the condition for adding the tool. To add it, put
+`"loom.sparql"` in the route's `tools` list and restart the gateway; do that only
+once the Loom evaluates queries in a child process with a memory limit, killed at
+the deadline. That is not built. A Loom older than `6888e14` has no deadline either.
 
 **Run the Loom on loopback.** Its default bind is all interfaces. On the HP set
 `LOOM_FACADE_BIND=127.0.0.1`, or turn caller tokens on, so that the gateway's grants
