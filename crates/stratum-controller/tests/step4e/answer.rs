@@ -113,7 +113,7 @@ fn status(opened: &Opened) -> MemoryAnswerStatus {
     opened.answer.status
 }
 
-fn suspend(node: &Node, key: &NostrSecretKey) {
+pub(crate) fn suspend(node: &Node, key: &NostrSecretKey) {
     let r = node.admin_post(
         &admin(),
         &format!("/api/v1/members/{}/suspend", key.public().to_hex()),

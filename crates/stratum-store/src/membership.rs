@@ -1618,6 +1618,11 @@ pub(crate) fn member(conn: &Connection, did: DidNostr) -> Result<Option<Member>,
     member_with(conn, did, MEMBER_COLUMNS)
 }
 
+/// Whether `did` is an `active` member now.
+pub(crate) fn is_active_member(conn: &Connection, did: DidNostr) -> Result<bool, DatabaseError> {
+    Ok(member(conn, did)?.is_some_and(|m| m.state() == MemberState::Active))
+}
+
 fn member_with(
     conn: &Connection,
     did: DidNostr,

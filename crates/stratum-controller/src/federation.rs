@@ -41,7 +41,7 @@ use stratum_node_core::{
 };
 use stratum_signer::client::ClientError;
 use stratum_signer::wire::{codes, FederationUnwrapResponse};
-use stratum_store::{InboxCommit, NewInboxMessage};
+use stratum_store::{InboxCommit, NamedRecipient, NewInboxMessage};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -832,13 +832,7 @@ pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork>
 /// acted on is the rumor's own: the inbox row of a memory kind holds none.
 fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork> {
     let rumor = unwrapped.rumor;
-    let recipient_member = rumor.tags.iter().find_map(|tag| {
-        if tag.first().map(String::as_str) == Some("recipient_member") {
-            tag.get(1).and_then(|v| v.parse::<DidNostr>().ok())
-        } else {
-            None
-        }
-    });
+    let recipient_member = named_recipient(&rumor.tags);
     let now = app.clock.now();
     let msg = NewInboxMessage {
         sender: unwrapped.sender,
@@ -895,6 +889,26 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
     None
 }
 
+/// The member a rumor's `recipient_member` tag names. A tag that does not
+/// parse, or more than one, names nobody the node can check: the store
+/// refuses it, where reading it as absent would take the message as the
+/// node's own.
+fn named_recipient(tags: &[Vec<String>]) -> Option<NamedRecipient> {
+    let mut named = tags
+        .iter()
+        .filter(|tag| tag.first().map(String::as_str) == Some("recipient_member"));
+    let first = named.next()?;
+    if named.next().is_some() {
+        return Some(NamedRecipient::Unreadable);
+    }
+    Some(
+        first
+            .get(1)
+            .and_then(|value| value.parse().ok())
+            .map_or(NamedRecipient::Unreadable, NamedRecipient::Member),
+    )
+}
+
 /// The reasons the store rejects an inbound message for, as `'static`
 /// strings for the tally.
 fn rejection_reason(reason: &str) -> &'static str {
@@ -903,6 +917,7 @@ fn rejection_reason(reason: &str) -> &'static str {
         "peer_withdrawn" => "peer_withdrawn",
         "direction_not_allowed" => "direction_not_allowed",
         "kind_not_allowed" => "kind_not_allowed",
+        "recipient_not_member" => "recipient_not_member",
         _ => "other",
     }
 }

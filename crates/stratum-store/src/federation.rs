@@ -12,7 +12,7 @@ use crate::db::{
     did_from_sql, from_sql_int, time_from_sql, time_to_sql, to_sql_int, DatabaseError,
 };
 use crate::error::FederationError;
-use crate::membership::{require_administrator, AdminRefusal};
+use crate::membership::{is_active_member, require_administrator, AdminRefusal};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema::STEP5_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
@@ -126,10 +126,22 @@ pub struct NewInboxMessage {
     pub kind: u16,
     /// Plaintext content from the verified inner rumor.
     pub content: String,
-    /// Optional recipient member DID.
-    pub recipient_member: Option<DidNostr>,
+    /// The member the message names as its recipient; `None` when it names
+    /// none and is for the node itself.
+    pub recipient_member: Option<NamedRecipient>,
     /// Rumor creation timestamp.
     pub created_at: UnixTime,
+}
+
+/// The member an inbound message names as its recipient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NamedRecipient {
+    /// A DID, member of this node or not.
+    Member(DidNostr),
+    /// The message names a recipient that cannot be read, or more than one.
+    /// Never taken: it was meant for somebody, and not for the node.
+    Unreadable,
 }
 
 /// Result of attempting to commit a verified inbound federation message.
@@ -791,8 +803,11 @@ impl Store {
     /// is currently trusted for inbound delivery and allows the kind,
     /// deduplicating by `(sender, recipient, rumor_id)`.
     ///
-    /// If the sender is unknown, withdrawn, disallowed inbound or the kind is
-    /// not permitted, writes nothing and returns [`InboxCommit::Rejected`];
+    /// A message that names a member as its recipient is taken only while
+    /// that member is `active` (D07); one that names no member is the
+    /// node's own. If the sender is unknown, withdrawn, disallowed inbound,
+    /// the kind is not permitted or the named recipient is not an active
+    /// member, writes nothing and returns [`InboxCommit::Rejected`];
     /// the caller counts it and records the tally with
     /// [`record_federation_rejections`](Self::record_federation_rejections).
     ///
@@ -820,7 +835,13 @@ impl Store {
             Some(ref p) if p.state != PeerState::Trusted => Some("peer_withdrawn"),
             Some(ref p) if !p.directions.allows_inbound() => Some("direction_not_allowed"),
             Some(ref p) if !p.allowed_kinds.contains(&msg.kind) => Some("kind_not_allowed"),
-            Some(_) => None,
+            // Last, so the membership is looked at for a trusted peer only:
+            // to anyone else every recipient, member or not, is one refusal.
+            Some(_) => match msg.recipient_member {
+                None => None,
+                Some(NamedRecipient::Member(did)) if is_active_member(&tx, did)? => None,
+                Some(_) => Some("recipient_not_member"),
+            },
         };
         if let Some(reason) = rejection_reason {
             // Nothing is appended here: a sender that is unknown, withdrawn
@@ -833,6 +854,10 @@ impl Store {
             });
         }
 
+        let recipient_member = match msg.recipient_member {
+            Some(NamedRecipient::Member(did)) => Some(did),
+            Some(NamedRecipient::Unreadable) | None => None,
+        };
         // A memory request or answer is acted on by the caller and never
         // stored.
         let content = if is_memory_kind(msg.kind) {
@@ -851,7 +876,7 @@ impl Store {
                 msg.rumor_id,
                 i64::from(msg.kind),
                 content,
-                msg.recipient_member.map(|d| d.to_string()),
+                recipient_member.map(|d| d.to_string()),
                 time_to_sql(msg.created_at)?,
                 now_sql,
             ],
@@ -880,7 +905,7 @@ impl Store {
             rumor_id: msg.rumor_id.clone(),
             kind: msg.kind,
             content: content.to_owned(),
-            recipient_member: msg.recipient_member,
+            recipient_member,
             created_at: msg.created_at,
             received_at: now,
         }))
@@ -1570,6 +1595,60 @@ mod tests {
         note(&store, action::NODE_RESTORED, 2, STEP_5);
         assert_eq!(store.restore_hold().unwrap(), RestoreHold::UntilRelease);
         assert!(store.restore_hold().unwrap().is_held());
+    }
+
+    /// D07: a named recipient must be an active member; the peer is judged
+    /// first, so only a trusted one gets that far.
+    #[test]
+    fn d07_a_named_recipient_must_be_an_active_member() {
+        let (_dir, mut store, node, admin, peer) = bound_store();
+        let now = UnixTime::from_secs(1_700_000_100);
+        let to = |recipient_member| NewInboxMessage {
+            sender: peer,
+            recipient: node,
+            rumor_id: "ab".repeat(32),
+            kind: 14,
+            content: "hello".to_owned(),
+            recipient_member,
+            created_at: now,
+        };
+        let named = [
+            Some(NamedRecipient::Member(admin)),
+            Some(NamedRecipient::Unreadable),
+        ];
+        let reason = |store: &mut Store, msg: &NewInboxMessage| match store
+            .commit_federation_inbox(msg, now)
+            .unwrap()
+        {
+            InboxCommit::Rejected { reason } => Some(reason),
+            _ => None,
+        };
+        for name in named {
+            assert_eq!(
+                reason(&mut store, &to(name)).as_deref(),
+                Some("unknown_peer")
+            );
+        }
+        let m = Mutation::new(EventId::from_bytes([2; 32]), admin, now);
+        let new = NewPeer {
+            peer,
+            relay_url: "wss://192.0.2.1:7469".to_owned(),
+            directions: FederationDirection::Both,
+            allowed_kinds: vec![14],
+        };
+        store
+            .upsert_federation_peer(&m, &new, |_| StoredResponse::new(200, b"ok".to_vec()))
+            .unwrap();
+        let before = store.audit_entries(0, 1000).unwrap().len();
+        for name in named {
+            assert_eq!(
+                reason(&mut store, &to(name)).as_deref(),
+                Some("recipient_not_member")
+            );
+        }
+        assert_eq!(store.federation_inbox(10).unwrap().len(), 0);
+        assert_eq!(store.audit_entries(0, 1000).unwrap().len(), before);
+        assert_eq!(reason(&mut store, &to(None)), None, "the node's own");
     }
 
     #[test]
