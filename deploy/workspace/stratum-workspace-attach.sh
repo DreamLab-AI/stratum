@@ -60,12 +60,24 @@ set -euo pipefail
 # read, and a file mapped but no longer open is not seen). The whole pass has a
 # time budget (STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS, default 600): what is not
 # reached is left for the next attach.
-# The directory is STRATUM_CACHE_TMP_DIR (default /cache/tmp); the test sets it.
-# The function takes the current time (Unix seconds) as its argument and reads
-# no environment variable for it: the caller below passes $(date +%s). A test
-# cannot make a change time old, so it sources this block (between the BEGIN
-# and END markers, as the GPU test does for its block) and passes a later
-# "now"; nothing the member's environment holds can move the clock.
+# The directory is /cache/tmp. No environment variable chooses it: the member's
+# own $AUTH_ROOT/env file is sourced with `set -a`, so every variable in it
+# reaches the background pass, and one that named the directory could point the
+# expiry at /workspace.
+# The function takes the current time (Unix seconds) as its first argument and
+# the directory as an optional second one, and reads no environment variable
+# for either: the caller below passes $(date +%s) and no directory. Only a
+# harness that sources this block (between the BEGIN and END markers, as the
+# GPU test does for its block) can pass a later "now", which a test needs since
+# it cannot make a change time old, or another directory; an env file cannot.
+# What is still read from the environment is STRATUM_CACHE_TMP_EXPIRE_DAYS,
+# the setting itself, and STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS, a bound (both
+# are validated). The pass is started with a cleared environment, a fixed PATH
+# and no BASH_ENV (start_cache_tmp_expiry below), and the --expire-cache-tmp
+# branch fixes PATH and drops BASH_ENV again, so a member's wrapper cannot
+# stand in for `date`, `find` or `rm`. The pass runs as the member, so the
+# worst a member can do is to their own files; this keeps the environment from
+# being the way to do it.
 # BEGIN cache-tmp-expire (deploy/host/tests/cache-tmp-expire-test.sh sources this)
 expire_cache_tmp() {
   local now="$1" days="${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}"
@@ -77,7 +89,7 @@ expire_cache_tmp() {
       return 0
       ;;
   esac
-  local dir="${STRATUM_CACHE_TMP_DIR:-/cache/tmp}" base
+  local dir="${2:-/cache/tmp}" base
   if [ -L "$dir" ] || [ ! -d "$dir" ]; then
     echo "$(stamp) cache-tmp-expire: $dir is not a directory; nothing removed"
     return 0
@@ -148,11 +160,42 @@ expire_cache_tmp() {
 }
 # END cache-tmp-expire
 
+# Starts one expiry pass in the background, as the attach does. The child gets
+# a cleared environment (`env -i`) holding only a fixed PATH, HOME, LANG and
+# the two expiry settings, never what the member's env file exported (PATH,
+# BASH_ENV, STRATUM_CACHE_TMP_DIR and the like). $1 is this script; $2 and $3
+# are the log and lock files, which only a test passes (an env file cannot).
+# The utilities, bash included, are found on the fixed PATH, which `env -i`
+# applies before it looks the command up (not "$BASH", which the env file,
+# sourced with `set -a`, could overwrite).
+# BEGIN cache-tmp-launch (deploy/host/tests/cache-tmp-expire-test.sh sources this)
+start_cache_tmp_expiry() {
+  local self="$1" log="${2:-/workspace/.stratum/cache-tmp-expire.log}"
+  local lock="${3:-/workspace/.stratum/cache-tmp-expire.lock}"
+  local fixed_path="/usr/local/bin:/usr/bin:/bin"
+  mkdir -p -- "$(dirname -- "$log")"
+  # One pass at a time: a second attach while a pass runs starts none.
+  local expire_lock=()
+  if [ -x /usr/bin/flock ] || [ -x /bin/flock ]; then
+    expire_lock=(flock -n "$lock")
+  fi
+  /usr/bin/env -i PATH="$fixed_path" HOME=/home/stratum LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    STRATUM_CACHE_TMP_EXPIRE_DAYS="${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}" \
+    STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS="${STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS:-}" \
+    nohup timeout 1800 "${expire_lock[@]}" bash "$self" --expire-cache-tmp \
+    >>"$log" 2>&1 </dev/null &
+}
+# END cache-tmp-launch
+
 SESSION="${1:-main}"
 
 # `stratum-workspace-attach --expire-cache-tmp` runs only the expiry above (the
 # attach below starts it this way, in the background) and exits.
 if [ "$SESSION" = "--expire-cache-tmp" ]; then
+  # Whatever environment this was started with (start_cache_tmp_expiry clears
+  # it, but the script can be run by hand), use the fixed search path.
+  export PATH="/usr/local/bin:/usr/bin:/bin"
+  unset BASH_ENV ENV STRATUM_CACHE_TMP_DIR
   expire_cache_tmp "$(date +%s)"
   exit 0
 fi
@@ -256,14 +299,7 @@ if [ "$WORKHORSE" = 1 ]; then
     # and time-bounded, so attach is not delayed; there is no periodic job in
     # a workspace, so it runs at each attach.
     if [ -n "${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}" ]; then
-      mkdir -p /workspace/.stratum
-      # One pass at a time: a second attach while a pass runs starts none.
-      expire_lock=()
-      if command -v flock >/dev/null 2>&1; then
-        expire_lock=(flock -n /workspace/.stratum/cache-tmp-expire.lock)
-      fi
-      nohup timeout 1800 "${expire_lock[@]}" bash "$0" --expire-cache-tmp \
-        >>/workspace/.stratum/cache-tmp-expire.log 2>&1 </dev/null &
+      start_cache_tmp_expiry "$0"
     fi
   fi
   # codebase-memory's daemon socket wants a directory it owns under a parent

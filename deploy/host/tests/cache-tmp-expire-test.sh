@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Tests for the opt-in /cache/tmp expiry in deploy/workspace/stratum-workspace-attach.sh
-# (`--expire-cache-tmp`). The script has no clock override; the removal cases
-# source the function (the block between `# BEGIN cache-tmp-expire` and
-# `# END cache-tmp-expire`) and pass it a later "now" as its argument. Builds a fake tree under a temporary directory with
-# controlled timestamps; needs no root and never touches /cache.
+# (`--expire-cache-tmp`). The script has no clock or directory override in the
+# environment; the removal cases source the function (the block between
+# `# BEGIN cache-tmp-expire` and `# END cache-tmp-expire`) and pass it a later
+# "now" and the directory as arguments. Section 6 runs the script and its
+# launcher with a hostile member environment. Builds a fake tree under a
+# temporary directory with controlled timestamps; needs no root and never
+# touches /cache.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,16 +55,18 @@ build() { # fresh fake tree in $work/tmp, with outside data in $work/outside
   old "$t/olddir" "$t/mixeddir" "$t/cwddir" "$t/heldfile-dir"
 }
 
-run() { # settings as env assignments, output to $work/out; the real clock
-  env -i PATH="$PATH" STRATUM_CACHE_TMP_DIR="$work/tmp" "$@" \
-    bash "$attach" --expire-cache-tmp >"$work/out" 2>&1
-}
 # The function alone, never the attach script itself.
 sed -n '/^# BEGIN cache-tmp-expire/,/^# END cache-tmp-expire/p' "$attach" >"$work/expire.sh"
 grep -q '^expire_cache_tmp()' "$work/expire.sh" || { echo "FAIL no expire_cache_tmp() between the markers"; exit 1; }
+# The directory is the function's second argument, which only a harness can
+# pass; the script itself uses /cache/tmp and reads no variable for it.
+run() { # settings as env assignments, output to $work/out; the real clock
+  env -i PATH="$PATH" "$@" \
+    bash -c '. "$1"; expire_cache_tmp "$(date +%s)" "$2"' _ "$work/expire.sh" "$work/tmp" >"$work/out" 2>&1
+}
 run_later() { # as run, with the clock 20 days on (the argument, not the environment)
-  env -i PATH="$PATH" STRATUM_CACHE_TMP_DIR="$work/tmp" "$@" \
-    bash -c '. "$1"; expire_cache_tmp "$2"' _ "$work/expire.sh" "$later" >"$work/out" 2>&1
+  env -i PATH="$PATH" "$@" \
+    bash -c '. "$1"; expire_cache_tmp "$2" "$3"' _ "$work/expire.sh" "$later" "$work/tmp" >"$work/out" 2>&1
 }
 
 # Hold one old file open and use one old directory as a working directory.
@@ -154,6 +159,71 @@ for setting in unset empty abc 0 -3 1.5 "5 " 007 123456; do
     *) check "setting '$setting' logs one line" test "$(wc -l <"$work/out")" -eq 1 ;;
   esac
 done
+
+# 6. The member's own environment cannot steer the expiry (review round 3,
+#    finding 11). /workspace/.stratum-auth/env is sourced with `set -a`, so
+#    anything in it reaches the background `--expire-cache-tmp` child. The
+#    script must therefore use its fixed directory, a fixed PATH and no
+#    BASH_ENV whatever the environment says. Neither seam below is reachable
+#    from an env file: the expiry function's optional second argument (a
+#    directory, passed only by a harness that sources the function), and a
+#    copy of the script in which the one `:-/cache/tmp}` default is replaced
+#    by a sentinel directory, so that no case here can act on a real
+#    /cache/tmp.
+fixed="$work/fixed"
+steered="$work/steered"
+member="$work/member"
+copy="$work/attach-copy.sh"
+sed "s#:-/cache/tmp}#:-$fixed}#" "$attach" >"$copy"
+check "the copy names the sentinel directory in exactly one place" test "$(grep -c -- ":-$fixed}" "$copy")" -eq 1
+mkdir -p "$member/bin"
+printf '#!/bin/sh\n: >"%s/date-wrapper-ran"\nexec /usr/bin/date "$@"\n' "$member" >"$member/bin/date"
+chmod +x "$member/bin/date"
+printf 'echo "bash-env-ran:$0:$*" >>"%s/bash-env-ran"\n' "$member" >"$member/bashenv.sh"
+member_env() { # the variables an env file could set, then the command
+  env PATH="$member/bin:$PATH" BASH_ENV="$member/bashenv.sh" STRATUM_CACHE_TMP_DIR="$steered" \
+    STRATUM_CACHE_TMP_EXPIRE_DAYS=1 "$@"
+}
+reset_member() {
+  rm -rf -- "$fixed" "$steered" "$member/date-wrapper-ran" "$member/bash-env-ran"
+  mkdir -p "$fixed" "$steered"
+  echo x >"$fixed/a"
+  echo x >"$steered/a"
+}
+
+reset_member
+member_env bash "$copy" --expire-cache-tmp >"$work/out" 2>&1 || true
+check "STRATUM_CACHE_TMP_DIR in the member env does not choose the directory" \
+  grep -q "older than 1 days: $(readlink -f "$fixed")" "$work/out"
+check "the steered directory is never named in the log" bash -c '! grep -q "$1" "$2"' _ "$steered" "$work/out"
+check "a date wrapper on the member's PATH is not run" test ! -e "$member/date-wrapper-ran"
+
+# The launch: a function between markers, sourced here with its log and lock
+# paths as arguments (only a harness passes them), started with the member's
+# variables exported, as `set -a` leaves them.
+sed -n '/^# BEGIN cache-tmp-launch/,/^# END cache-tmp-launch/p' "$attach" >"$work/launch.sh"
+if grep -q '^start_cache_tmp_expiry()' "$work/launch.sh"; then
+  reset_member
+  member_env bash -c '. "$1"; start_cache_tmp_expiry "$2" "$3" "$4"; wait' \
+    _ "$work/launch.sh" "$copy" "$work/launch.log" "$work/launch.lock"
+  check "the child's log shows the fixed directory" grep -q "older than 1 days: $(readlink -f "$fixed")" "$work/launch.log"
+  check "the expiry setting reaches the child" grep -q 'removed 0 entries' "$work/launch.log"
+  # The harness shell reads BASH_ENV itself at start-up (as `bash -c`, $0 is
+  # "_"); only a line written by the child, whose $0 is the script, counts.
+  check "BASH_ENV from the member env does not reach the child" bash -c '! grep -qs "bash-env-ran:$1" "$2"' _ "$copy" "$member/bash-env-ran"
+  check "a date wrapper on the member's PATH is not run by the child" test ! -e "$member/date-wrapper-ran"
+  # BASH is a plain variable once bash has started, and the env file is
+  # sourced after that, so it can overwrite it: the launch must not run "$BASH".
+  reset_member
+  printf '#!/bin/sh\n: >"%s/bash-wrapper-ran"\nexec /bin/bash "$@"\n' "$member" >"$member/bin/fakebash"
+  chmod +x "$member/bin/fakebash"
+  rm -f -- "$member/bash-wrapper-ran"
+  member_env bash -c '. "$1"; BASH="$5"; start_cache_tmp_expiry "$2" "$3" "$4"; wait' \
+    _ "$work/launch.sh" "$copy" "$work/launch.log" "$work/launch.lock" "$member/bin/fakebash"
+  check "a BASH set by the member env does not choose the child's interpreter" test ! -e "$member/bash-wrapper-ran"
+else
+  check "a start_cache_tmp_expiry() function sits between the cache-tmp-launch markers" false
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "cache-tmp-expire-test: FAILED"
