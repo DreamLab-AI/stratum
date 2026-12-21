@@ -61,10 +61,14 @@ set -euo pipefail
 # time budget (STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS, default 600): what is not
 # reached is left for the next attach.
 # The directory is STRATUM_CACHE_TMP_DIR (default /cache/tmp); the test sets it.
-# STRATUM_CACHE_TMP_EXPIRE_TEST_NOW (Unix seconds) replaces the clock, for the
-# test only: a test cannot make a change time old, so it moves "now" instead.
+# The function takes the current time (Unix seconds) as its argument and reads
+# no environment variable for it: the caller below passes $(date +%s). A test
+# cannot make a change time old, so it sources this block (between the BEGIN
+# and END markers, as the GPU test does for its block) and passes a later
+# "now"; nothing the member's environment holds can move the clock.
+# BEGIN cache-tmp-expire (deploy/host/tests/cache-tmp-expire-test.sh sources this)
 expire_cache_tmp() {
-  local days="${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}"
+  local now="$1" days="${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}"
   [ -n "$days" ] || return 0
   stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
   case "$days" in
@@ -81,8 +85,6 @@ expire_cache_tmp() {
   base="$(readlink -f -- "$dir")"
   local budget="${STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS:-600}"
   case "$budget" in '' | *[!0-9]* | 0*) budget=600 ;; esac
-  local now="${STRATUM_CACHE_TMP_EXPIRE_TEST_NOW:-}"
-  case "$now" in '' | *[!0-9]* | 0?* | ?????????????*) now="$(date +%s)" ;; esac
   local cutoff=$((now - days * 86400)) deadline=$((SECONDS + budget))
   local root_dev entry dev left kib fresh total=0 count=0 kept=0
   root_dev="$(stat -c %d -- "$base")"
@@ -144,13 +146,14 @@ expire_cache_tmp() {
   done < <(find "$base" -mindepth 1 -maxdepth 1 -print0)
   echo "$(stamp) cache-tmp-expire: removed $count entries, freed ${total} KiB, kept $kept (older than $days days: $base)"
 }
+# END cache-tmp-expire
 
 SESSION="${1:-main}"
 
 # `stratum-workspace-attach --expire-cache-tmp` runs only the expiry above (the
 # attach below starts it this way, in the background) and exits.
 if [ "$SESSION" = "--expire-cache-tmp" ]; then
-  expire_cache_tmp
+  expire_cache_tmp "$(date +%s)"
   exit 0
 fi
 TMUX_SOCK="/run/tmux/stratum.sock"

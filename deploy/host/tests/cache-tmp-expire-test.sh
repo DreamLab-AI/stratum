@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Tests for the opt-in /cache/tmp expiry in deploy/workspace/stratum-workspace-attach.sh
-# (`--expire-cache-tmp`). Builds a fake tree under a temporary directory with
+# (`--expire-cache-tmp`). The script has no clock override; the removal cases
+# source the function (the block between `# BEGIN cache-tmp-expire` and
+# `# END cache-tmp-expire`) and pass it a later "now" as its argument. Builds a fake tree under a temporary directory with
 # controlled timestamps; needs no root and never touches /cache.
 set -euo pipefail
 
@@ -24,8 +26,8 @@ gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 kept() { [ -e "$1" ] || [ -L "$1" ]; }
 
 old() { touch -a -m -d '10 days ago' -- "$@"; }
-# A change time cannot be set back, so the cases that expect removal run with
-# the script's clock moved 20 days on (STRATUM_CACHE_TMP_EXPIRE_TEST_NOW): every
+# A change time cannot be set back, so the cases that expect removal call the
+# function with "now" moved 20 days on (see run_later): every
 # change time is then 20 days old, "old" entries 30 days old in every time,
 # and "fresh" ones are given modification and access times of that moment.
 later=$(($(date +%s) + 20 * 86400))
@@ -54,8 +56,12 @@ run() { # settings as env assignments, output to $work/out; the real clock
   env -i PATH="$PATH" STRATUM_CACHE_TMP_DIR="$work/tmp" "$@" \
     bash "$attach" --expire-cache-tmp >"$work/out" 2>&1
 }
-run_later() { # as run, with the clock 20 days on
-  run STRATUM_CACHE_TMP_EXPIRE_TEST_NOW="$later" "$@"
+# The function alone, never the attach script itself.
+sed -n '/^# BEGIN cache-tmp-expire/,/^# END cache-tmp-expire/p' "$attach" >"$work/expire.sh"
+grep -q '^expire_cache_tmp()' "$work/expire.sh" || { echo "FAIL no expire_cache_tmp() between the markers"; exit 1; }
+run_later() { # as run, with the clock 20 days on (the argument, not the environment)
+  env -i PATH="$PATH" STRATUM_CACHE_TMP_DIR="$work/tmp" "$@" \
+    bash -c '. "$1"; expire_cache_tmp "$2"' _ "$work/expire.sh" "$later" >"$work/out" 2>&1
 }
 
 # Hold one old file open and use one old directory as a working directory.
@@ -124,10 +130,15 @@ check "file copied with cp -a just now kept" kept "$work/tmp/copiedfile"
 run_later STRATUM_CACHE_TMP_EXPIRE_DAYS=5
 check "the copied tree goes once its change times are old too" gone "$work/tmp/copied"
 check "the copied file goes once its change time is old too" gone "$work/tmp/copiedfile"
-# A test clock that is not a plain number is ignored: the real clock is used.
+# The shipped script has no clock override: a member's own environment cannot
+# make it see a future time and expire everything.
+build
+run STRATUM_CACHE_TMP_EXPIRE_DAYS=5 STRATUM_CACHE_TMP_EXPIRE_TEST_NOW="$later"
+check "STRATUM_CACHE_TMP_EXPIRE_TEST_NOW in the environment has no effect" kept "$work/tmp/oldfile"
+check "STRATUM_CACHE_TMP_EXPIRE_TEST_NOW in the environment removes nothing" grep -q 'removed 0 entries' "$work/out"
 build
 run STRATUM_CACHE_TMP_EXPIRE_DAYS=5 STRATUM_CACHE_TMP_EXPIRE_TEST_NOW=soon
-check "an invalid test clock falls back to the real one" kept "$work/tmp/oldfile"
+check "a non-numeric STRATUM_CACHE_TMP_EXPIRE_TEST_NOW has no effect either" kept "$work/tmp/oldfile"
 
 # 4. Unset, empty and invalid settings remove nothing.
 for setting in unset empty abc 0 -3 1.5 "5 " 007 123456; do
