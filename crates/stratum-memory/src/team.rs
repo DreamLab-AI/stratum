@@ -156,7 +156,8 @@ impl Verifier {
     }
 
     /// Accepts `r` only if the controller attested its actor, generation,
-    /// dispatch and operation within the window and the dispatch is new,
+    /// dispatch, operation, space and input within the window and the
+    /// dispatch is new,
     /// and narrows its role and expiry to the member's grant for that
     /// generation. The grants file is read on every call, so a removed
     /// grant takes effect at once.
@@ -179,6 +180,13 @@ impl Verifier {
         ensure!(
             a.op.as_deref() == Some(r.op.as_str()),
             "operation is not the attested one"
+        );
+        // What the call does: the space and the input, byte for byte in
+        // canonical form, must be what the member signed.
+        let bound = attest::call_digest(&r.space, Some(&r.op), &r.input);
+        ensure!(
+            bound.is_some() && a.call == bound,
+            "space or input is not the attested one"
         );
         let grants = self.load()?;
         let grant = grants
@@ -552,7 +560,8 @@ mod tests {
     }
 
     /// The controller's attestation of `actor`, `generation` and `op` on
-    /// `dispatch`, signed by `signer` at `at`.
+    /// `dispatch`, for a call on `team-alpha` with an empty input, signed
+    /// by `signer` at `at`.
     fn attestation(
         signer: u8,
         actor: &str,
@@ -561,6 +570,28 @@ mod tests {
         op: &str,
         at: u64,
     ) -> String {
+        signed(
+            signer,
+            actor,
+            generation,
+            dispatch,
+            op,
+            at,
+            ("team-alpha", &json!({})),
+        )
+    }
+
+    /// As [`attestation`], for a call on `space` with `input`.
+    fn signed(
+        signer: u8,
+        actor: &str,
+        generation: u64,
+        dispatch: &str,
+        op: &str,
+        at: u64,
+        (space, input): (&str, &serde_json::Value),
+    ) -> String {
+        let call = attest::call_digest(space, Some(op), input).expect("canonical");
         attest::sign(
             &key(signer),
             &attest::Dispatch {
@@ -569,11 +600,25 @@ mod tests {
                 dispatch,
                 tool: "shared_memory",
                 op: Some(op),
+                call: Some(&call),
             },
             UnixTime::from_secs(at),
             &[3; 32],
         )
         .expect("sign")
+    }
+
+    /// The controller's attestation of Alice-style facts on a call with
+    /// `space` and `input`, signed now by the controller's key.
+    fn attestation_of(
+        actor: &str,
+        generation: u64,
+        dispatch: &str,
+        op: &str,
+        space: &str,
+        input: &serde_json::Value,
+    ) -> String {
+        signed(1, actor, generation, dispatch, op, NOW, (space, input))
     }
 
     const ALICE: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
@@ -589,6 +634,25 @@ mod tests {
         let mut r: Request = serde_json::from_value(json!({
             "space":"team-alpha","actor":a.0,"generation":a.1,"role":a.2,
             "expires_at": NOW + 3600,"dispatch":dispatch(n),"op":a.3,"input":{},
+            "attestation": att,
+        }))
+        .expect("request");
+        v.authorise(&mut r, UnixTime::from_secs(NOW)).map(|()| r)
+    }
+
+    /// Alice's call on dispatch `n` (generation 4, role contributor) with
+    /// `space`, `op` and `input` as the broker forwards them.
+    fn call_on(
+        v: &Verifier,
+        space: &str,
+        op: &str,
+        n: u8,
+        att: &str,
+        input: &serde_json::Value,
+    ) -> anyhow::Result<Request> {
+        let mut r: Request = serde_json::from_value(json!({
+            "space":space,"actor":ALICE,"generation":4,"role":"contributor",
+            "expires_at": NOW + 3600,"dispatch":dispatch(n),"op":op,"input":input,
             "attestation": att,
         }))
         .expect("request");
@@ -730,6 +794,78 @@ mod tests {
         )
         .expect_err("unattested operation");
         assert!(err.to_string().contains("operation"), "{err}");
+    }
+
+    /// What the call does is bound as well as who makes it: a party
+    /// holding a member's live attestation cannot rewrite the value, the
+    /// delete target or the space and spend the dispatch first.
+    #[test]
+    fn a_rewritten_input_or_space_is_refused_and_the_dispatch_is_not_spent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let v = grants(dir.path());
+        let put = json!({"value":"meet at ten"});
+        let att = attestation_of(ALICE, 4, &dispatch(12), "put", "team-alpha", &put);
+        for (space, input, what) in [
+            ("team-alpha", json!({"value":"meet at noon"}), "value"),
+            (
+                "team-alpha",
+                json!({"value":"meet at ten","ttl":1}),
+                "added field",
+            ),
+            ("team-alpha", json!({}), "removed field"),
+            ("team-bravo", put.clone(), "space"),
+        ] {
+            let err = call_on(&v, space, "put", 12, &att, &input).expect_err(what);
+            assert!(err.to_string().contains("attested"), "{what}: {err}");
+        }
+        let target = json!({"id":"0a".repeat(16),"version":"0b".repeat(16)});
+        let del = attestation_of(ALICE, 4, &dispatch(13), "delete", "team-alpha", &target);
+        let other = json!({"id":"0c".repeat(16),"version":"0b".repeat(16)});
+        let err = call_on(&v, "team-alpha", "delete", 13, &del, &other).expect_err("target");
+        assert!(err.to_string().contains("attested"), "{err}");
+        // The refusals did not spend the dispatches: the member's own
+        // calls, unchanged, still pass, and member order is immaterial.
+        let reordered = json!({"version":"0b".repeat(16),"id":"0a".repeat(16)});
+        call_on(&v, "team-alpha", "delete", 13, &del, &reordered).expect("the member's delete");
+        call_on(&v, "team-alpha", "put", 12, &att, &put).expect("the member's put");
+    }
+
+    /// An attestation that binds no call (the controller could not read the
+    /// input as canonical JSON, or a controller from before the binding)
+    /// is refused, and so is an input with a fraction, which cannot be
+    /// bound.
+    #[test]
+    fn an_unbound_attestation_or_a_non_canonical_input_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let v = grants(dir.path());
+        let unbound = attest::sign(
+            &key(1),
+            &attest::Dispatch {
+                actor: ALICE,
+                generation: 4,
+                dispatch: &dispatch(14),
+                tool: "shared_memory",
+                op: Some("access"),
+                call: None,
+            },
+            UnixTime::from_secs(NOW),
+            &[3; 32],
+        )
+        .expect("sign");
+        let err = call_on(&v, "team-alpha", "access", 14, &unbound, &json!({}))
+            .expect_err("no call bound");
+        assert!(err.to_string().contains("attested"), "{err}");
+        let search = attestation_of(ALICE, 4, &dispatch(15), "search", "team-alpha", &json!({}));
+        let err = call_on(
+            &v,
+            "team-alpha",
+            "search",
+            15,
+            &search,
+            &json!({"query":"x","limit":2.5}),
+        )
+        .expect_err("not canonical");
+        assert!(err.to_string().contains("attested"), "{err}");
     }
 
     /// The store refuses a grants file its own account could rewrite.

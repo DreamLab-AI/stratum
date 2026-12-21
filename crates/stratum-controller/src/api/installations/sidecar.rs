@@ -134,16 +134,23 @@ enum Route {
 }
 
 /// Adds the controller's signed attestation of the frame's owner,
-/// generation, dispatch, tool and operation (`attest`), so a service behind
-/// the operator broker can check them against this key rather than believe
-/// the broker. Returns `None`, and the frame is not sent, if a field is
-/// missing or no randomness is available.
+/// generation, dispatch, tool and operation (`attest`), and of what the
+/// call does: the digest of the signed `stratum_provider.data_class`,
+/// `input_type` and the JSON value its `input` string holds
+/// ([`attest::call_digest`]), omitted when `data_class` is absent or the
+/// input is not canonical JSON. So a service behind the operator broker
+/// can check them against this key rather than believe the broker.
+/// Returns `None`, and the frame is not sent, if a field is missing or no
+/// randomness is available.
 fn attested(frame: &mut serde_json::Value, key: &NostrSecretKey, now: UnixTime) -> Option<()> {
     let mut aux = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::fill(aux.as_mut_slice()).ok()?;
-    let op = frame["request"]["stratum_provider"]["input_type"]
-        .as_str()
-        .map(str::to_owned);
+    let q = &frame["request"]["stratum_provider"];
+    let op = q["input_type"].as_str().map(str::to_owned);
+    let call = q["data_class"].as_str().and_then(|space| {
+        let input = serde_json::from_str(q["input"].as_str()?).ok()?;
+        attest::call_digest(space, op.as_deref(), &input)
+    });
     let json = attest::sign(
         key,
         &attest::Dispatch {
@@ -152,6 +159,7 @@ fn attested(frame: &mut serde_json::Value, key: &NostrSecretKey, now: UnixTime) 
             dispatch: frame["dispatch"].as_str()?,
             tool: frame["tool"].as_str()?,
             op: op.as_deref(),
+            call: call.as_deref(),
         },
         now,
         &aux,
@@ -349,7 +357,8 @@ mod tests {
         let mut frame = serde_json::json!({
             "owner":owner, "generation":6, "application":"app", "installation":"inst",
             "lease":"l", "dispatch":dispatch, "tool":"shared_memory",
-            "request":{"stratum_provider":{"input_type":"put","input":"{}"}},
+            "request":{"stratum_provider":{"revision":1,"data_class":"team-alpha",
+                "input_type":"put","input":"{ \"value\" : \"meet at ten\" }"}},
         });
         let before = frame.clone();
         let now = UnixTime::from_secs(1_800_000_000);
@@ -367,16 +376,43 @@ mod tests {
                 seen.generation,
                 seen.dispatch,
                 seen.tool,
-                seen.op
+                seen.op,
+                seen.call
             ),
             (
-                owner,
+                owner.clone(),
                 6,
-                dispatch,
+                dispatch.clone(),
                 "shared_memory".to_owned(),
-                Some("put".to_owned())
+                Some("put".to_owned()),
+                // What the broker forwards: the parsed input, which the
+                // store re-encodes canonically.
+                attest::call_digest(
+                    "team-alpha",
+                    Some("put"),
+                    &serde_json::json!({"value":"meet at ten"})
+                )
             )
         );
+        // A plain-text input (a speech request) or a missing data class is
+        // signed without a call binding, not refused.
+        for request in [
+            serde_json::json!({"stratum_provider":{"data_class":"private","input":"Ready."}}),
+            serde_json::json!({"stratum_provider":{"input_type":"put","input":"{}"}}),
+        ] {
+            let mut frame = serde_json::json!({
+                "owner":owner, "generation":6, "dispatch":dispatch,
+                "tool":"shared_speech", "request":request,
+            });
+            attested(&mut frame, &key, now).expect("attested");
+            let seen = attest::verify(
+                frame["attestation"].as_str().expect("attestation"),
+                &key.public(),
+                now,
+            )
+            .expect("verifies");
+            assert_eq!(seen.call, None);
+        }
         let mut broken = serde_json::json!({"owner":"x","generation":"six"});
         assert!(
             attested(&mut broken, &key, now).is_none(),
