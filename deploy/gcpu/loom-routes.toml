@@ -17,7 +17,7 @@ data_class = "internal"
 models = [{ name = "loom", upstream = "qwen4-35b-a3b-uncensored-q8e6" }]
 max_output_tokens = 32768
 
-# NEEDS A GATEWAY BUILT AFTER 0.1.0-alpha.29 (unreleased when this was written):
+# NEEDS A GATEWAY AT 0.1.0-alpha.30 OR LATER:
 # an alpha.29 or older gateway refuses the whole file for `api = "mcp"` and
 # `tools`. Leave this route out until the gateway is upgraded, and remove it
 # before any downgrade.

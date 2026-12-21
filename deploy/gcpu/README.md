@@ -13,7 +13,7 @@ five-minute idle timeout. No TCP listener, workspace mount or pod grant is added
 `/v1/models` endpoints before using it or swapping models. Back up the
 current configuration. Replace the old test route with the fragment and grant
 `routes = ["house", "loom", "loom-tools"]` to the intended members (the third
-only once the gateway is newer than alpha.29). The third
+needs alpha.30 or later). The third
 route carries the Loom's ontology tools (see [below](#the-looms-tools-for-members-agents)),
 and a member needs its grant separately from `loom`'s. Keep their budgets,
 socket settings, consent file and ledger. Check the complete file with
@@ -58,8 +58,7 @@ uses a 60 GB FP8 checkpoint. The HP has two 24 GiB cards and serves GGUF with ll
 
 ## The Loom's tools for members' agents
 
-**The route needs a gateway built after `0.1.0-alpha.29`** (unreleased when this
-was written). An alpha.29 or older gateway refuses the whole configuration file
+**The route needs a gateway at `0.1.0-alpha.30` or later.** An alpha.29 or older gateway refuses the whole configuration file
 for `api = "mcp"` and `tools`, so leave the `loom-tools` table out of the file
 until the gateway is upgraded, and remove it before any downgrade.
 

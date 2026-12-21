@@ -109,7 +109,7 @@ A work command on a pods-only node gets the node's existing refusal; the client 
 
 This image carries the four coding harnesses, the two monitoring TUIs, `stratum-ws-bridge` and `stratum-sessions`. (The workhorse image, below, is built differently.) It is built from a staged context, not from the repository root. The harness binaries come from the build host (an explicit path per tool, else its `PATH`): they are not fetched by version and checksum, so the build host is part of what you trust. The bundle records what it took (below), and you can pin each binary's sha256.
 
-1. On a host that has the harnesses (a Nix host such as an Agentbox host), stage the context:
+1. On a Nix host that has the harnesses, stage the context:
 
    ```sh
    deploy/workspace-bundle.sh /tmp/ws-ctx - [-]
