@@ -69,9 +69,10 @@ user = "stratum-mcp"
 # socket_dir reaches it. "member": this hub's socket_dir is mounted into one
 # member's workspace only (a private hub, docs/guides/pod-applications.md).
 # Any other value is refused. A server with no scope is read as "node", and
-# `stratum-hub --check` names it if it holds an env_file or env. A node-scoped
-# server with an env_file or any env value is allowed only while the node
-# admits one tenant: check with
+# `stratum-hub --check` names it if it holds an env_file, env or a
+# credential-shaped arg (--api-key=..., a URL with user:pass@, sk-...). A node-scoped
+# server with an env_file, any env value or such an arg is allowed only while the
+# node admits one tenant: check with
 #   stratum-hub --check --config /etc/stratum/hub.toml --max-tenants <membership.max_tenants>
 # or `stratum-host.sh check ... --hub-config /etc/stratum/hub.toml --max-tenants N`.
 scope = "node"

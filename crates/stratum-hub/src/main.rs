@@ -27,7 +27,8 @@ struct Args {
     #[arg(long, value_name = "SET")]
     expect_servers: Option<String>,
     /// The node's `membership.max_tenants` from `stratum.toml`. Above 1, refuse
-    /// any node-shared server that holds an `env_file` (decision D22).
+    /// any node-shared server that holds an `env_file`, `env` values or a
+    /// credential-shaped argument (decision D22), and warn of plain arguments.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=10_000))]
     max_tenants: Option<u32>,
 }
@@ -76,7 +77,10 @@ async fn main() -> Result<()> {
         }
     }
     // On standard error, so the socket list on standard output is unchanged.
-    let warnings = config.scope_warnings();
+    let mut warnings = config.scope_warnings();
+    if let Some(max_tenants) = args.max_tenants {
+        warnings.extend(config.tenancy_warnings(max_tenants));
+    }
     if args.check {
         let mut err = std::io::stderr().lock();
         for warning in &warnings {

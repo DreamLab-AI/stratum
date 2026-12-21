@@ -232,8 +232,9 @@ impl Scope {
 
 /// One validated server entry.
 ///
-/// `Debug` shows environment values as `***`, so a server can be logged
-/// without leaking what the operator put in `env`.
+/// `Debug` shows environment values as `***` and prints no argument (only
+/// how many there are), so a server can be logged without leaking what the
+/// operator put in `env` or on the command line.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Server {
     pub(crate) name: String,
@@ -258,7 +259,7 @@ impl std::fmt::Debug for Server {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("command", &self.command)
-            .field("args", &self.args)
+            .field("args", &format_args!("[{} redacted]", self.args.len()))
             .field("env", &env)
             .field("env_file", &self.env_file)
             .field("working_dir", &self.working_dir)
@@ -305,24 +306,160 @@ impl Server {
         self.env_file.is_some()
     }
 
+    /// Whether any argument looks like a credential
+    /// (`credential_shaped_argument`).
+    #[must_use]
+    pub fn holds_credential_arguments(&self) -> bool {
+        self.args.iter().any(|arg| credential_shaped_argument(arg))
+    }
+
     /// Whether the server may hold credentials, for D22: it is given an
-    /// `env_file` or a non-empty `env` table. The hub cannot know which
-    /// variables are secret, so every `env` key counts, `LOG_LEVEL` as much
-    /// as `API_KEY`.
+    /// `env_file`, a non-empty `env` table, or a credential-shaped argument.
+    /// The hub cannot know which variables are secret, so every `env` key
+    /// counts, `LOG_LEVEL` as much as `API_KEY`. Arguments are different:
+    /// plain ones (`-y`, a package name, a path, `--port 8080`) are far more
+    /// common than secret ones, so they are not refused wholesale; see
+    /// `credential_shaped_argument` for what is, and
+    /// [`Config::tenancy_warnings`] for the warning every other argument
+    /// earns.
     #[must_use]
     pub fn holds_credentials(&self) -> bool {
-        self.holds_credential_file() || !self.env.is_empty()
+        self.holds_credential_file() || !self.env.is_empty() || self.holds_credential_arguments()
     }
 
     /// Where the server's possible credentials come from, for a message:
-    /// `env_file`, `env`, or both. Never a key or a value.
-    fn credential_sources(&self) -> &'static str {
-        match (self.env_file.is_some(), !self.env.is_empty()) {
-            (true, true) => "env_file and env",
-            (true, false) => "env_file",
-            _ => "env",
+    /// any of `env_file`, `env` and `args`. Never a key, a value or an
+    /// argument.
+    fn credential_sources(&self) -> String {
+        let mut from = Vec::new();
+        if self.env_file.is_some() {
+            from.push("env_file");
+        }
+        if !self.env.is_empty() {
+            from.push("env");
+        }
+        if self.holds_credential_arguments() {
+            from.push("args");
+        }
+        match from.as_slice() {
+            [] => String::new(),
+            [only] => (*only).to_owned(),
+            [head @ .., last] => format!("{} and {last}", head.join(", ")),
         }
     }
+}
+
+/// Option-name words that mark an argument as carrying a credential. An
+/// option name is lower-cased, split on `-` and `_`, and each segment is
+/// compared whole against this list, so `--auth-token`, `--API_KEY` and
+/// `--client-secret` match while `--author`, `--tokenizer` and `--authority`
+/// do not. Plurals are listed where they still name a credential; `tokens` is
+/// deliberately absent, so `--max-tokens` (a common model-server argument, a
+/// count) is not refused and only earns the plain-argument warning.
+const CREDENTIAL_WORDS: &[&str] = &[
+    "token",
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passwd",
+    "apikey",
+    "apikeys",
+    "auth",
+    "authorization",
+    "credential",
+    "credentials",
+    "bearer",
+    "secretkey",
+    "accesskey",
+    "privatekey",
+];
+
+/// Two consecutive segments that together name a credential (`api-key`,
+/// `private_key`, `access-key`).
+const CREDENTIAL_PAIRS: &[(&str, &str)] = &[("api", "key"), ("private", "key"), ("access", "key")];
+
+/// Well-known secret prefixes. Matched case-insensitively at the start of an
+/// argument, or of the value after `=` in `--name=value`.
+const SECRET_PREFIXES: &[&str] = &[
+    "bearer ",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "glpat-",
+    "akia",
+];
+
+/// Whether `arg`, an element of a server's `args`, looks like a credential. D22 note
+/// of 21 December 2026: not every non-empty `args` is credential-bearing
+/// (that would refuse ordinary node-scoped servers), so only these shapes
+/// count, all matched case-insensitively:
+///
+/// 1. an option (`-` or `--` prefix) whose name, before any `=`, has a whole
+///    segment from `CREDENTIAL_WORDS` or two consecutive segments from
+///    `CREDENTIAL_PAIRS`, in either the `--name=value` or the
+///    `--name value` form; the option counts on its own, so a flagged option
+///    with no value after it still does (conservatively);
+/// 2. an element containing a URL with user information (`://user:pass@` or
+///    `://token@`, the `@` coming before the first `/`, `?` or `#`);
+/// 3. an element, or the value after `=` in an option, that starts with
+///    `Bearer ` or with `sk-`, `ghp_`, `gho_`, `ghs_`, `github_pat_`,
+///    `xoxb-`, `xoxp-`, `glpat-` or `AKIA`.
+///
+/// Rule 1 flags the option itself, so it also covers the element that
+/// follows a flagged option.
+/// Anything else (`-y`, a package name, a path, `--port`, `8080`) is plain.
+#[must_use]
+pub(crate) fn credential_shaped_argument(arg: &str) -> bool {
+    let value_of_option = arg.split_once('=').map(|(_, value)| value);
+    if arg.starts_with('-') {
+        let name = arg.trim_start_matches('-');
+        let name = name.split_once('=').map_or(name, |(name, _)| name);
+        if credential_option_name(name) {
+            return true;
+        }
+    }
+    let lower = arg.to_ascii_lowercase();
+    if has_url_userinfo(&lower) {
+        return true;
+    }
+    let starts_with_secret = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        SECRET_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+    };
+    starts_with_secret(arg)
+        || (arg.starts_with('-') && value_of_option.is_some_and(starts_with_secret))
+}
+
+fn credential_option_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let segments: Vec<&str> = name.split(['-', '_']).filter(|s| !s.is_empty()).collect();
+    let word = |segment: &str| CREDENTIAL_WORDS.contains(&segment);
+    segments.iter().any(|s| word(s))
+        || segments.windows(2).any(|pair| {
+            CREDENTIAL_PAIRS.iter().any(|(a, b)| {
+                pair[0] == *a && (pair[1] == *b || pair[1].strip_suffix('s') == Some(*b))
+            })
+        })
+}
+
+/// Whether `text` holds `scheme://userinfo@host`.
+fn has_url_userinfo(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        rest = &rest[at + 3..];
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    false
 }
 
 /// A validated hub configuration.
@@ -489,7 +626,8 @@ impl Config {
     /// Applies D22 for a node whose `membership.max_tenants` (in
     /// `stratum.toml`) is `max_tenants`: while the node may admit more than
     /// one tenant, no server of [`Scope::Node`] may hold credentials, that
-    /// is an `env_file` or any `env` value ([`Server::holds_credentials`]).
+    /// is an `env_file`, any `env` value or a credential-shaped argument
+    /// ([`Server::holds_credentials`]).
     ///
     /// A server with no `scope` key counts as [`Scope::Node`]. The hub has no
     /// access to the node configuration, so the caller supplies the value;
@@ -523,18 +661,45 @@ impl Config {
             return Ok(());
         }
         Err(ConfigError::SharedCredentials(format!(
-            "node-shared hub server {} holds credentials (an env_file or env values, all of \
-             which count because the hub cannot tell which are secret), and a node may not \
+            "node-shared hub server {} holds credentials (an env_file, env values or credential-shaped \
+             arguments; every env value counts because the hub cannot tell which are secret), and a node may not \
              admit a second member while one does, but membership.max_tenants in stratum.toml \
              is {max_tenants}. Set membership.max_tenants = 1; or move the credential into a \
-             per-installation application (stratum app secret set) and remove the env_file and \
-             env; or, only if this hub's socket directory is mounted into one member's \
+             per-installation application (stratum app secret set) and remove the env_file, env and \
+             credential arguments; or, only if this hub's socket directory is mounted into one member's \
              workspace, declare scope = \"member\" for the server",
             shared.join(", ")
         )))
     }
 
-    /// One line for each server that holds credentials (an `env_file` or `env`) and declares no
+    /// One line for each node-scoped server that has arguments none of
+    /// which is credential-shaped, when `max_tenants` is above 1: its
+    /// arguments are visible to every member (in the process list and in
+    /// this file), so the operator should confirm none is secret. A server
+    /// that is refused by [`check_tenancy`](Self::check_tenancy) is not
+    /// listed. Never prints an argument. `stratum-hub --check` prints these
+    /// to standard error.
+    #[must_use]
+    pub fn tenancy_warnings(&self, max_tenants: u32) -> Vec<String> {
+        if max_tenants <= 1 {
+            return Vec::new();
+        }
+        self.servers
+            .iter()
+            .filter(|s| s.scope == Scope::Node && !s.args.is_empty() && !s.holds_credentials())
+            .map(|s| {
+                format!(
+                    "server {} is node-scoped with {} argument(s); args are visible to every \
+                     member of a node with membership.max_tenants {max_tenants}. Check that none \
+                     is a secret, or declare scope = \"member\"",
+                    s.name,
+                    s.args.len()
+                )
+            })
+            .collect()
+    }
+
+    /// One line for each server that holds credentials (an `env_file`, `env` or `args`) and declares no
     /// `scope`, telling the operator it is read as `scope = "node"` and to
     /// declare it. `stratum-hub --check` prints these to standard error.
     #[must_use]
@@ -1092,6 +1257,108 @@ mod tests {
         let error = read_env_file(&path).expect_err("malformed");
         assert!(error.contains("line 2"), "{error}");
         assert!(!error.contains("SECRET"), "{error}");
+    }
+
+    #[test]
+    fn credential_options_match_by_whole_name_segment() {
+        for arg in [
+            "--api-key=x",
+            "--api_key",
+            "--API-KEY=x",
+            "--apikey=x",
+            "--apiKey",
+            "--token",
+            "--auth-token=x",
+            "--access_token",
+            "--client-secret",
+            "--secrets-file",
+            "--password=x",
+            "--passwd",
+            "--auth",
+            "--authorization=x",
+            "--credentials",
+            "--bearer",
+            "--private-key=x",
+            "--private_key",
+            "--access-key",
+            "--access_keys",
+            "-token",
+        ] {
+            assert!(credential_shaped_argument(arg), "{arg} should match");
+        }
+        // A count of model tokens is not a credential; nor is a plural the
+        // list does not name.
+        for arg in ["--max-tokens", "--max_tokens=4096", "--tokens", "--authors"] {
+            assert!(!credential_shaped_argument(arg), "{arg} must not match");
+        }
+    }
+
+    #[test]
+    fn urls_with_user_information_match() {
+        for arg in [
+            "https://user:pass@example.org/mcp",
+            "postgres://token@db.internal/x",
+            "--url=https://u:p@host",
+            "HTTPS://USER:PASS@HOST",
+        ] {
+            assert!(credential_shaped_argument(arg), "{arg} should match");
+        }
+        for arg in [
+            "https://example.org/a@b",
+            "https://example.org/?mail=a@b",
+            "https://example.org:8080/mcp",
+            "user@example.org",
+        ] {
+            assert!(!credential_shaped_argument(arg), "{arg} must not match");
+        }
+    }
+
+    #[test]
+    fn well_known_secret_prefixes_match() {
+        for arg in [
+            "Bearer abc",
+            "bearer abc",
+            "sk-abc",
+            "SK-abc",
+            "ghp_abc",
+            "gho_abc",
+            "ghs_abc",
+            "github_pat_abc",
+            "xoxb-1-2",
+            "xoxp-1-2",
+            "glpat-abc",
+            "AKIAIOSFODNN7EXAMPLE",
+            "--key=sk-abc",
+            "--header=Bearer abc",
+        ] {
+            assert!(credential_shaped_argument(arg), "{arg} should match");
+        }
+    }
+
+    #[test]
+    fn ordinary_arguments_do_not_match() {
+        for arg in [
+            "-y",
+            "@modelcontextprotocol/server-filesystem",
+            "/data",
+            "--port",
+            "8080",
+            "--port=8080",
+            "--author",
+            "--author-name",
+            "--authority=x",
+            "--tokenizer",
+            "--keyboard",
+            "--key",
+            "--public-key",
+            "--skip",
+            "task-runner",
+            "Bearer",
+            "akin",
+            "",
+        ] {
+            assert!(!credential_shaped_argument(arg), "{arg:?} must not match");
+        }
     }
 
     #[test]

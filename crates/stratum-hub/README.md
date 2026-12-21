@@ -70,7 +70,7 @@ env = { LOG_LEVEL = "warn" }
 user = "stratum-mcp"          # an unprivileged user; a server left as root can read the host
 working_dir = "/var/lib/stratum-hub/web-researcher"
 scope = "node"                # or "member" for a hub mounted into one member's workspace; unset reads as "node".
-                              # D22: a "node" server with env_file or env is refused by --check --max-tenants N above 1
+                              # D22: a "node" server with env_file, env or a credential-shaped arg is refused by --check --max-tenants N above 1
 
 [[server]]
 name = "catalogue-session"

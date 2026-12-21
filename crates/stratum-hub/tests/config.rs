@@ -333,6 +333,84 @@ mod d22_scope {
         assert!(config.check_tenancy(2).is_ok(), "member scope");
     }
 
+    /// A config with one server `consultant` and the given TOML `args` array.
+    fn hub_with_args(scope: Option<&str>, args: &str) -> Config {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server =
+            "[[server]]\nname = \"consultant\"\nkind = \"resident\"\ncommand = \"/bin/true\"\n"
+                .to_owned();
+        if let Some(scope) = scope {
+            writeln!(server, "scope = {scope:?}").expect("write to a String");
+        }
+        writeln!(server, "args = {args}").expect("write to a String");
+        Config::parse(&text(dir.path(), &server)).expect("valid config")
+    }
+
+    /// A credential-shaped argument counts like an `env` value: a node-scoped
+    /// server holding one is refused on a multi-member node.
+    #[test]
+    fn node_scope_with_a_credential_argument_and_two_tenants_is_refused() {
+        for args in [
+            "[\"--api-key=sk-never-printed-arg\"]",
+            "[\"--token\", \"never-printed-arg\"]",
+            "[\"https://user:never-printed-arg@example.org/mcp\"]",
+            "[\"ghp_never-printed-arg\"]",
+        ] {
+            for scope in [Some("node"), None] {
+                let config = hub_with_args(scope, args);
+                assert!(config.check_tenancy(1).is_ok(), "one tenant: {args}");
+                let error = refusal(&config, 2);
+                assert!(
+                    error.contains("consultant") && error.contains("args"),
+                    "{error}"
+                );
+                assert!(!error.contains("never-printed-arg"), "{error}");
+            }
+            let config = hub_with_args(Some("member"), args);
+            assert!(config.check_tenancy(2).is_ok(), "member scope: {args}");
+        }
+    }
+
+    /// Plain arguments are not refused; on a multi-member node a node-scoped
+    /// server with any is named in a warning that never shows them.
+    #[test]
+    fn plain_arguments_are_accepted_with_a_warning_for_a_multi_member_node() {
+        let config = hub_with_args(
+            Some("node"),
+            "[\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/data-never-printed\"]",
+        );
+        assert!(config.check_tenancy(2).is_ok());
+        let warnings = config.tenancy_warnings(2);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("consultant") && warnings[0].contains("every member"),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("never-printed"), "{warnings:?}");
+        assert!(config.tenancy_warnings(1).is_empty(), "single-tenant node");
+        let member = hub_with_args(Some("member"), "[\"-y\"]");
+        assert!(member.tenancy_warnings(2).is_empty(), "member scope");
+        let none = hub_with_args(Some("node"), "[]");
+        assert!(none.tenancy_warnings(2).is_empty(), "no arguments");
+    }
+
+    /// `Debug` for a server and for the configuration shows no argument and
+    /// no environment value.
+    #[test]
+    fn debug_output_shows_no_argument_and_no_environment_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = format!(
+            "{GOOD}args = [\"--api-key=sk-never-printed-arg\", \"plain-never-printed\"]\n\
+             env = {{ API_KEY = \"never-printed-env\" }}\n"
+        );
+        let config = Config::parse(&text(dir.path(), &server)).expect("valid config");
+        for shown in [format!("{config:?}"), format!("{:?}", config.servers()[0])] {
+            assert!(!shown.contains("never-printed"), "{shown}");
+            assert!(!shown.contains("api-key"), "{shown}");
+            assert!(shown.contains("[2 redacted]"), "{shown}");
+        }
+    }
+
     #[test]
     fn an_unknown_scope_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");

@@ -1070,7 +1070,7 @@ host_run prepare --tenant-user t --node-user n --bridge-parent "$PARENT" --proje
 expect "hub_options_apply_only_to_check" "$(rc_is 2)" "$(has 'apply only to check')"
 
 if [[ -n ${HOST_TEST_HUB_BIN:-} ]]; then
-    # real_hub SCOPE-LINE CREDENTIALS(0 none|1 env_file|2 inline env) MAX:
+    # real_hub SCOPE-LINE CREDENTIALS(0 none|1 env_file|2 inline env|3 credential arg|4 plain args) MAX:
     # write hub.toml for one server `consultant` and run check_hub with the
     # real binary.
     real_hub() {
@@ -1086,6 +1086,8 @@ if [[ -n ${HOST_TEST_HUB_BIN:-} ]]; then
                 printf 'env_file = "%s/consultant.env"\n' "$HUBDIR"
             fi
             [[ $2 != 2 ]] || printf 'env = { API_KEY = "never-printed" }\n'
+            [[ $2 != 3 ]] || printf 'args = ["--api-key=sk-never-printed"]\n'
+            [[ $2 != 4 ]] || printf 'args = ["-y", "/data-never-printed"]\n'
         } >"$HUBCONF"
         hub_check "$3"
     }
@@ -1107,6 +1109,18 @@ if [[ -n ${HOST_TEST_HUB_BIN:-} ]]; then
         "$(t lacks "$OUT" never-printed)" "$(t lacks "$OUT" API_KEY)"
     real_hub 'scope = "member"' 2 2
     expect "real_hub_member_scope_inline_env_two_tenants_passes" "$(rc_is 0)"
+    real_hub 'scope = "node"' 3 2
+    expect "real_hub_node_scope_credential_arg_two_tenants_fails" "$(rc_is 1)" "$(has 'D22')" "$(has 'consultant')" \
+        "$(t lacks "$OUT" never-printed)"
+    real_hub 'scope = "node"' 3 1
+    expect "real_hub_node_scope_credential_arg_one_tenant_passes" "$(rc_is 0)"
+    real_hub 'scope = "member"' 3 2
+    expect "real_hub_member_scope_credential_arg_two_tenants_passes" "$(rc_is 0)"
+    real_hub 'scope = "node"' 4 2
+    expect "real_hub_node_scope_plain_args_two_tenants_warn_and_pass" "$(rc_is 0)" "$(has 'every member')" \
+        "$(t lacks "$OUT" never-printed)"
+    real_hub 'scope = "node"' 4 1
+    expect "real_hub_node_scope_plain_args_one_tenant_passes_quietly" "$(rc_is 0)" "$(t lacks "$OUT" 'every member')"
     real_hub 'scope = "tenant"' 0 1
     expect "real_hub_unknown_scope_fails" "$(rc_is 1)" "$(has 'tenant')"
 fi
