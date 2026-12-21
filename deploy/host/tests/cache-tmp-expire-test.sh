@@ -24,6 +24,12 @@ gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 kept() { [ -e "$1" ] || [ -L "$1" ]; }
 
 old() { touch -a -m -d '10 days ago' -- "$@"; }
+# A change time cannot be set back, so the cases that expect removal run with
+# the script's clock moved 20 days on (STRATUM_CACHE_TMP_EXPIRE_TEST_NOW): every
+# change time is then 20 days old, "old" entries 30 days old in every time,
+# and "fresh" ones are given modification and access times of that moment.
+later=$(($(date +%s) + 20 * 86400))
+fresh() { touch -a -m -d "@$later" -- "$@"; }
 
 build() { # fresh fake tree in $work/tmp, with outside data in $work/outside
   rm -rf -- "$work/tmp" "$work/outside"
@@ -39,13 +45,17 @@ build() { # fresh fake tree in $work/tmp, with outside data in $work/outside
   echo x >"$t/cwddir/a"
   echo x >"$work/outside/olddir/keep"
   ln -s "$work/outside/olddir" "$t/link"
+  fresh "$t/freshfile" "$t/mixeddir/fresh"
   old "$t/oldfile" "$t/olddir/a" "$t/mixeddir/stale" "$t/heldfile" "$t/cwddir/a" "$work/outside/olddir/keep" "$work/outside/olddir"
   old "$t/olddir" "$t/mixeddir" "$t/cwddir" "$t/heldfile-dir"
 }
 
-run() { # settings as env assignments, output to $work/out
+run() { # settings as env assignments, output to $work/out; the real clock
   env -i PATH="$PATH" STRATUM_CACHE_TMP_DIR="$work/tmp" "$@" \
     bash "$attach" --expire-cache-tmp >"$work/out" 2>&1
+}
+run_later() { # as run, with the clock 20 days on
+  run STRATUM_CACHE_TMP_EXPIRE_TEST_NOW="$later" "$@"
 }
 
 # Hold one old file open and use one old directory as a working directory.
@@ -65,7 +75,7 @@ release() {
 # 1. Expiry on: old goes, fresh stays, held and linked things stay.
 build
 hold
-run STRATUM_CACHE_TMP_EXPIRE_DAYS=5
+run_later STRATUM_CACHE_TMP_EXPIRE_DAYS=5
 release
 check "old file removed" gone "$work/tmp/oldfile"
 check "old directory removed" gone "$work/tmp/olddir"
@@ -79,14 +89,45 @@ check "log names a removed entry" grep -q "removed $(readlink -f "$work/tmp")/ol
 check "log gives a total" grep -Eq 'removed 3 entries, freed [0-9]+ KiB' "$work/out"
 
 # 2. Held entries go once the process has gone.
-run STRATUM_CACHE_TMP_EXPIRE_DAYS=5
+run_later STRATUM_CACHE_TMP_EXPIRE_DAYS=5
 check "released file removed on the next pass" gone "$work/tmp/heldfile"
 check "released cwd directory removed on the next pass" gone "$work/tmp/cwddir"
 
-# 3. A longer period keeps what is younger than it.
+# 3. A longer period keeps what is younger than it (30 days old in every
+#    time, 40-day period), and on the real clock the same old entries stay,
+#    since their change times are new.
 build
-run STRATUM_CACHE_TMP_EXPIRE_DAYS=30
-check "nothing is older than 30 days" kept "$work/tmp/oldfile"
+run_later STRATUM_CACHE_TMP_EXPIRE_DAYS=40
+check "nothing is older than 40 days" kept "$work/tmp/oldfile"
+run STRATUM_CACHE_TMP_EXPIRE_DAYS=5
+check "an entry whose change time is new is kept" kept "$work/tmp/oldfile"
+check "a directory with new change times inside is kept" kept "$work/tmp/olddir/a"
+check "the real clock removes nothing here" grep -q 'removed 0 entries' "$work/out"
+
+# 5. A tree copied in just now keeps its old modification and access times
+#    (cp -a, tar, rsync -a), but its change times are new: it stays.
+build
+mkdir -p "$work/outside/oldtree/sub"
+echo x >"$work/outside/oldtree/sub/a"
+echo x >"$work/outside/oldtree/b"
+old "$work/outside/oldtree/sub/a" "$work/outside/oldtree/b" "$work/outside/oldtree/sub" "$work/outside/oldtree"
+cp -a -- "$work/outside/oldtree" "$work/tmp/copied"
+(cd "$work/outside" && tar -cf - oldtree) | (mkdir "$work/tmp/untarred" && cd "$work/tmp/untarred" && tar -xpf -)
+old "$work/tmp/untarred"
+echo x >"$work/outside/oldfile"
+old "$work/outside/oldfile"
+cp -a -- "$work/outside/oldfile" "$work/tmp/copiedfile"
+run STRATUM_CACHE_TMP_EXPIRE_DAYS=1
+check "tree copied with cp -a just now kept" kept "$work/tmp/copied/sub/a"
+check "tree unpacked with tar just now kept" kept "$work/tmp/untarred/oldtree/b"
+check "file copied with cp -a just now kept" kept "$work/tmp/copiedfile"
+run_later STRATUM_CACHE_TMP_EXPIRE_DAYS=5
+check "the copied tree goes once its change times are old too" gone "$work/tmp/copied"
+check "the copied file goes once its change time is old too" gone "$work/tmp/copiedfile"
+# A test clock that is not a plain number is ignored: the real clock is used.
+build
+run STRATUM_CACHE_TMP_EXPIRE_DAYS=5 STRATUM_CACHE_TMP_EXPIRE_TEST_NOW=soon
+check "an invalid test clock falls back to the real one" kept "$work/tmp/oldfile"
 
 # 4. Unset, empty and invalid settings remove nothing.
 for setting in unset empty abc 0 -3 1.5 "5 " 007 123456; do

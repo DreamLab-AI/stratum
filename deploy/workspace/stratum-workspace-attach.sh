@@ -41,8 +41,15 @@ set -euo pipefail
 # integer of at most five digits: one line is logged and nothing is removed.
 #
 # Only direct children of the directory are candidates, and a child is removed
-# only when nothing inside it (itself included) was modified within the period
-# and no file inside it, other than a directory, was read within the period.
+# only when nothing inside it (itself included) was modified or changed within
+# the period and no file inside it, other than a directory, was read within the
+# period. The change time (ctime) counts because a copy keeps the old
+# modification and access times (cp -a, rsync -a, tar -x) but cannot keep the
+# old ctime: a tree copied in a minute ago is new. For a directory this is the
+# newest ctime anywhere inside it, found by the same walk that looks for a
+# recent modification or read: the walk stops at the first recent entry, and
+# a walk cut short by the time budget counts as recent, so the cost stays
+# within the budget below.
 # Directory access times are ignored on purpose: listing a directory (this scan
 # does) can refresh them under relatime, which would let the scan keep its own
 # entries alive. A child that is a symbolic link is skipped, never followed and
@@ -54,6 +61,8 @@ set -euo pipefail
 # time budget (STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS, default 600): what is not
 # reached is left for the next attach.
 # The directory is STRATUM_CACHE_TMP_DIR (default /cache/tmp); the test sets it.
+# STRATUM_CACHE_TMP_EXPIRE_TEST_NOW (Unix seconds) replaces the clock, for the
+# test only: a test cannot make a change time old, so it moves "now" instead.
 expire_cache_tmp() {
   local days="${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}"
   [ -n "$days" ] || return 0
@@ -72,7 +81,9 @@ expire_cache_tmp() {
   base="$(readlink -f -- "$dir")"
   local budget="${STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS:-600}"
   case "$budget" in '' | *[!0-9]* | 0*) budget=600 ;; esac
-  local mins=$((days * 1440)) deadline=$((SECONDS + budget))
+  local now="${STRATUM_CACHE_TMP_EXPIRE_TEST_NOW:-}"
+  case "$now" in '' | *[!0-9]* | 0?* | ?????????????*) now="$(date +%s)" ;; esac
+  local cutoff=$((now - days * 86400)) deadline=$((SECONDS + budget))
   local root_dev entry dev left kib fresh total=0 count=0 kept=0
   root_dev="$(stat -c %d -- "$base")"
 
@@ -94,10 +105,11 @@ expire_cache_tmp() {
     [ -L "$entry" ] && continue
     dev="$(stat -c %d -- "$entry" 2>/dev/null)" || continue
     [ "$dev" = "$root_dev" ] || continue
-    # Any fresh file, or fresh modification anywhere inside, keeps the entry.
-    # A walk cut short by the budget counts as fresh.
+    # Any fresh modification or change anywhere inside, or a fresh read of a
+    # file, keeps the entry. A walk cut short by the budget counts as fresh.
     if ! fresh="$(timeout "$left" find "$entry" -xdev \
-        \( -mmin "-$mins" -o \( ! -type d -a -amin "-$mins" \) \) -print -quit 2>/dev/null)"; then
+        \( -newermt "@$cutoff" -o -newerct "@$cutoff" \
+        -o \( ! -type d -a -newerat "@$cutoff" \) \) -print -quit 2>/dev/null)"; then
       kept=$((kept + 1))
       continue
     fi
