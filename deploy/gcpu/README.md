@@ -25,10 +25,11 @@ socket settings, consent file and ledger. Check the complete file with
 | `default` | llama.cpp on 8085 | OpenCode and streaming tool calls |
 | `loom` | Loom on 8084 | Ontology scaffolding, whole JSON replies |
 
-Both serve the same GGUF: Qwen4 since 16 December 2026, after DeepSeek V4.1
-Flash served them from 15 to 16 December (see
-[below](#deepseek-v41-flash-on-the-hp)). Qwen4's context on the HP is currently
-262,144 tokens (DeepSeek's was 131,072), and either takes OpenCode's
+Both serve the same GGUF: Muse Glimmer 1.5 30B Uncensored since 21 December 2026,
+served by the [Loom sidecar](#the-loom-sidecar) on GPU 1. Qwen4 served them from 16 to
+21 December, and DeepSeek V4.1 Flash from 15 to 16 December (see
+[below](#deepseek-v41-flash-on-the-hp)). The context on the HP is 262,144 tokens
+(DeepSeek's was 131,072), and either takes OpenCode's
 32,000-token request at a 32,768 output limit. The gateway refuses a request whose `max_tokens`
 exceeds the route's limit, so the limit cannot be cut below what a client asks
 for. Loom's scaffold mode returned whole JSON even
@@ -54,7 +55,8 @@ header, so nothing breaks in between. The `house` route goes to llama.cpp on 808
 and is not affected. Not run on the HP.
 
 GCPU executes tools independently. Its documented [Qwen4 setup](https://github.com/Generated-Computers/GCPU/blob/ef6cfbfdf996985dfa1f06dc0793df7989f6329b/docs/QWEN4_SETUP.md)
-uses a 60 GB FP8 checkpoint. The HP has two 24 GiB cards and serves GGUF with llama.cpp.
+uses a 60 GB FP8 checkpoint. The HP has two 48 GiB RTX 6000 Ada cards (two 24 GiB Quadro
+RTX 6000 cards until 21 December 2026) and serves GGUF with llama.cpp.
 
 ## The Loom's tools for members' agents
 
@@ -224,6 +226,59 @@ gateway file as it stood with DeepSeek live is saved on the HP at
 version at `/var/lib/stratum-rollback/gateway-pre-dsv41-20261215.toml`. Gateway
 requests fail while the model and the upstream name disagree.
 
+## The Loom sidecar
+
+Since 21 December 2026, the HP's model and Loom façade run in the node user's rootless
+Docker, as the Compose project `stratum-loom` ([loom-sidecar.compose.yml](loom-sidecar.compose.yml),
+installed as `~stratum/sidecars/loom/compose.yml`). The operator's own Docker no longer runs
+them. Each service runs as 65532 with a read-only root, every capability dropped and
+`no-new-privileges`. The model and the façade share a private network. The façade reaches the
+model at `http://model:8085/v1`.
+
+| Service | What | Port |
+|---|---|---|
+| `model` | llama.cpp (`loom-model:llamacpp-muse-5617839-sm89`) serving Muse Glimmer 1.5 30B Uncensored Q8_0, with the vision projector and the DFlash-2 drafter (`--spec-draft-n-max 8`), 262,144 tokens of f16 KV and one slot. Alias `muse-glimmer-1.5-30b-uncensored-q8_0` | 8085 |
+| `facade` | The Loom (`loom:rust`), profile `a`, its ledger in the volume `loom-ledger` | 8084 |
+
+**One GPU.** The model gets one card through CDI. `STRATUM_LOOM_GPU`, in a `.env` beside the
+Compose file, names it by UUID: `nvidia.com/gpu=GPU-<uuid>` (list the UUIDs with
+`nvidia-smi -L`). On the HP that is GPU 1 (C1:00.0), which keeps GPU 0 for the desktop and a VR
+headset. The model takes 39.3 GiB, the GCPU sandbox (same card) about 0.7 GiB per connection,
+and about 9 GiB is left. Weights, data and retained bundles are read-only binds from
+`/srv/stratum-loom/{models,data,bundles}`, owned by the node user. The weights are btrfs reflinks
+of the operator's downloads.
+
+**Who reaches it.** Both ports are published on all addresses. The host firewall decides who
+gets through: loopback (the model gateway's `house` and `loom` routes), the federation peer on
+the direct link (`ufw allow in on <link> from <peer> to <host> port 8084,8085 proto tcp`), and the
+bridge of a local Open WebUI on 8085. A narrower bind would fail at boot if its address were not
+up yet. Neither port asks for a key.
+
+**New Loom generations.** The nightly promotion still builds in the operator's Loom checkout.
+[stratum-loom-reload.sh](stratum-loom-reload.sh), run as root every five minutes by
+[stratum-loom-reload.timer](stratum-loom-reload.timer), does three things. It copies a
+generation that verifies complete into `/srv/stratum-loom`. It hands the result to the Loom's
+`reload_published_generation` (installed as `/usr/local/bin/loom-reload-published-generation`).
+That binary recreates the `facade` service, through the node user's daemon, when the generation
+changed. Its settings live in `/etc/stratum/loom-sidecar.env`; see
+[loom-sidecar.example.env](loom-sidecar.example.env). Disable the operator's own
+`loom-generation-reload.timer`, or it will start a second façade on 8084.
+
+**Measured on the HP** (2026-12-21, Loom repository
+`docs/research/evidence/muse-glimmer-1.5-ada-2026-12-21/`):
+- **Generation:** 125 to 148 tokens/s on code, tool calls and image requests, and about 60 on
+  prose. Without the drafter it was 29.
+- **Prefill:** 1,875 tokens/s at 64K.
+- **Function:** tool calls, thinking off, images and a 64K-token recall all answered correctly
+  through the raw port. Both gateway routes answered through a member socket, metered.
+- **Untested:** a request from the federation peer itself.
+
+**Rollback.**
+- Run `docker compose down` on the sidecar as the node user.
+- Restore `/var/lib/stratum-rollback/gateway-pre-muse-20261221.toml`, check it and restart
+  `stratum-gateway`.
+- Re-enable the operator's reload timer and Loom containers.
+
 ## Install the sandbox on the HP
 
 These commands assume the HP's CUDA 13.4 toolkit, GCC 15, Python 3, NVIDIA
@@ -236,7 +291,7 @@ files=$PWD/deploy/gcpu
 git clone https://github.com/Generated-Computers/GCPU.git
 cd GCPU
 git checkout --detach ef6cfbfdf996985dfa1f06dc0793df7989f6329b
-NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-15" make -j6 ARCH=sm_75 sandbox-gpu
+NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-15" make -j6 ARCH=sm_89 sandbox-gpu   # sm_75 for the old Turing cards
 getent passwd stratum-gcpu || sudo useradd --system --no-create-home \
   --home-dir /nonexistent --shell /usr/bin/nologin stratum-gcpu
 for f in LICENSE sandbox/csrc/libsbx_sandbox_gpu.so sandbox/py/{gcpu_mcp_server,cc_attest,gpu_diff,frontend/sandbox_api}.py; do
@@ -265,7 +320,7 @@ tools it calls. No model automatically gains execution rights.
 
 ## Boundaries and acceptance
 
-The two Quadro RTX 6000 cards lack MIG and hardware confidential computing.
+The two RTX 6000 Ada cards lack MIG and hardware confidential computing.
 Use only within one trust domain. The operator and the model service share
 GPU memory capacity. An idle connected child used 702 MiB in one observation.
 The connection limit does not cap VRAM or sandboxes inside that connection.

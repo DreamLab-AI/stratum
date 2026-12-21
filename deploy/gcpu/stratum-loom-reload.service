@@ -1,0 +1,9 @@
+[Unit]
+Description=Copy a newly published Loom generation into the Loom sidecar and reload its façade
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/stratum/loom-sidecar.env
+StateDirectory=stratum-loom
+ExecStart=/usr/local/sbin/stratum-loom-reload.sh
