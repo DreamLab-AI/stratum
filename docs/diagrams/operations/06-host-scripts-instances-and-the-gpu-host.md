@@ -3,7 +3,7 @@ id: OP-06
 title: Host scripts, instances and the GPU host
 area: operations
 governing: [deploy/host/README.md, deploy/gcpu/README.md, docs/design/ADR.md]
-adrs: [D01, D08]
+adrs: [D01, D08, D09]
 sources:
   - deploy/host/stratum-host.sh
   - deploy/host/stratum-instance
@@ -24,7 +24,7 @@ sources:
   - deploy/examples/tenant.env.example
   - crates/stratum-instance-lock/src/lib.rs
   - deploy/host/README.md
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers
@@ -63,11 +63,11 @@ flowchart TB
     SCR --> EGP
 ```
 
-**What it shows.** The five host units shipped here, what each executes, and what they have in common. The hub and the sidecar relay share a systemd state directory and so must run as the same user, or systemd re-owns it at each start. The egress proxy is a template unit with one instance per node, serving a socket named for the instance.
+**What it shows.** The five host units shipped here, what each executes, and what they have in common. The hub and the sidecar relay share a systemd state directory and so must run as the same user, or systemd re-owns it at each start. The egress proxy is a template unit with one instance per node, serving a socket named for the instance. Its arguments come from `STRATUM_EGRESS_PROXY_ARGS` (`deploy/host/stratum-egress-proxy@.service:35`): an allowlist file by default, or, on a single-operator node, `--allow-any-public-host`, which the host README documents since the 19 December amendment to D09 (`deploy/host/README.md:672`).
 
 **Why it is this way.** The hub runs as root on purpose, to give each socket to the workspace user, read root-owned environment files, and start each child as the user its entry names; the comment says a child left as root is root, and every server entry should name an unprivileged user (`deploy/host/stratum-hub.service:15`). A unit that runs a daemon can fail the start on its own check: the gateway's `ExecStartPre` runs `check` against its configuration (`deploy/host/stratum-gateway.service:31`).
 
-**Debt:** the instance-lock crate offers `RestartPreventExitStatus=75` as a way for a unit to tell a duplicate from a fault (`crates/stratum-instance-lock/src/lib.rs:56`), and the host README tells the operator to add it to a unit that should not retry (`deploy/host/README.md:687`). None of the shipped units sets it (`deploy/host/stratum-gateway.service:33`, `deploy/host/stratum-egress-proxy@.service:36`), so they leave the choice to the operator and a duplicate refused with status 75 restarts like any failure until it is added.
+**Debt:** the instance-lock crate offers `RestartPreventExitStatus=75` as a way for a unit to tell a duplicate from a fault (`crates/stratum-instance-lock/src/lib.rs:56`), and the host README tells the operator to add it to a unit that should not retry (`deploy/host/README.md:696`). None of the shipped units sets it (`deploy/host/stratum-gateway.service:33`, `deploy/host/stratum-egress-proxy@.service:36`), so they leave the choice to the operator and a duplicate refused with status 75 restarts like any failure until it is added.
 
 ## OP-06.2 Instance lifecycle
 
@@ -212,6 +212,6 @@ flowchart TB
 
 **What it shows.** A private GPU sandbox on its own host. A hub runs with no network and only the Unix address family, serves one socket owned by one trusted operator, and starts one sandbox server per connection with a single connection allowed. The probe script opens the socket, creates an encrypted sandbox with a file, reads the file back and destroys the sandbox.
 
-**Why it is this way.** The unit denies every device but three and caps memory and tasks, so a sandbox that goes wrong cannot take the host's GPU or memory (`deploy/gcpu/stratum-gcpu.service:25`). The route fragment grants two loopback model routes to intended members, and it is a fragment, not a whole gateway configuration (`deploy/gcpu/loom-routes.toml:1`).
+**Why it is this way.** The unit denies every device but three and caps memory and tasks, so a sandbox that goes wrong cannot take the host's GPU or memory (`deploy/gcpu/stratum-gcpu.service:25`). The route fragment declares two loopback model routes and, since D27, one tool route for the Loom's corpus tools, each granted to intended members separately, and it is a fragment, not a whole gateway configuration (`deploy/gcpu/loom-routes.toml:1`, `deploy/gcpu/loom-routes.toml:32`).
 
 **Debt:** `socket_owner` in the hub configuration is a placeholder comment, "set this to the one trusted operator's uid before installation" (`deploy/gcpu/gcpu.toml:1`); nothing in the cited files checks that it was changed from the shipped value.

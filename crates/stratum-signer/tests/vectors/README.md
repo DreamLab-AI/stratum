@@ -26,6 +26,9 @@ Provenance and licence, checked on 13 December 2026:
   and the crate is not published (`publish = false`). If
   the upstream project adds a licence, record it here.
 
+The tests check the file's digest against the value above and fail if the file
+gains a section that no test runs.
+
 It is read by the tests in `crates/stratum-signer/src/nip44.rs`, which check
 conversation keys, message keys, padding lengths, encryption and decryption
 with a fixed nonce, the longest message, and every invalid case. If the file is

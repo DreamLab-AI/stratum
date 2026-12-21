@@ -13,7 +13,7 @@ sources:
   - crates/stratum-node-cli/src/vault/manifest.rs
   - crates/stratum-node-cli/src/vault/remote.rs
   - crates/stratum-node-cli/src/vault/state.rs
-verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers
@@ -141,7 +141,7 @@ classDiagram
 
 **Invariant:** a pod revision that is older than the one this folder last synced, or the same number with other contents, is refused with nothing changed, and the message says what to do if the pod was restored from an older backup (`crates/stratum-node-cli/src/vault/mod.rs:343`, `crates/stratum-node-cli/src/vault/mod.rs:346`).
 
-**Debt:** a vault file may be up to 50 MiB, the most any node can be set to accept (`crates/stratum-node-cli/src/vault/manifest.rs:19-21`, `crates/stratum-node-config/src/schema.rs:656`), while a default node refuses a body over 16 MiB (`crates/stratum-node-config/src/schema.rs:658`). The client cannot read the node's setting, so the scan lists a 20 MiB file as syncable and the upload then fails and reports the limit (`crates/stratum-node-cli/src/vault/mod.rs:1200-1204`). The engine's 16 MiB constant only words a reset connection (`crates/stratum-node-cli/src/vault/mod.rs:211-214`).
+**Debt:** a vault file may be up to 50 MiB, the most any node can be set to accept (`crates/stratum-node-cli/src/vault/manifest.rs:19-21`, `crates/stratum-node-config/src/schema.rs:669`), while a default node refuses a body over 16 MiB (`crates/stratum-node-config/src/schema.rs:671`). The client cannot read the node's setting, so the scan lists a 20 MiB file as syncable and the upload then fails and reports the limit (`crates/stratum-node-cli/src/vault/mod.rs:1200-1204`). The engine's 16 MiB constant only words a reset connection (`crates/stratum-node-cli/src/vault/mod.rs:211-214`).
 
 ## OP-03.4 Conflict states
 
@@ -196,4 +196,4 @@ flowchart TB
 
 **Invariant:** every upload re-reads the file and checks its digest against the one in the plan before it is sent (`crates/stratum-node-cli/src/vault/mod.rs:1193`).
 
-Files go to the pod as they are (`crates/stratum-node-cli/src/vault/mod.rs:1193-1194`); D12 makes client-side encryption of pod content a review trigger, not a decision (`docs/design/ADR.md:38`; ES-03 Open).
+Files go to the pod as they are (`crates/stratum-node-cli/src/vault/mod.rs:1193-1194`); D12 makes client-side encryption of pod content a review trigger, not a decision (`docs/design/ADR.md:42`; ES-03 Open).

@@ -41,13 +41,15 @@ sources:
   - crates/stratum-start-gate/Cargo.toml
   - crates/stratum-fake-docker/Cargo.toml
   - .github/workflows/ci.yml
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+  - crates/stratum-animate/Cargo.toml
+  - crates/stratum-animation/Cargo.toml
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
-The repository is one Cargo workspace of 29 member crates under `crates/*` (`Cargo.toml:3`), plus one sidecar that is deliberately outside it (`Cargo.toml:6`). Every member inherits one version, edition, licence and lint table from the root, and every sibling dependency is declared once in `[workspace.dependencies]` with an exact `=` pin (`Cargo.toml:21`). This topic maps the layering of the crates, which binary each crate yields and which image carries it, what is published to crates.io, why the RVF sidecar has its own workspace, the lint and supply-chain policy, and how one release number reaches the manifests, the images and the host scripts.
+The repository is one Cargo workspace of 32 member crates under `crates/*` (`Cargo.toml:3`), plus one sidecar that is deliberately outside it (`Cargo.toml:6`). Every member inherits one version, edition, licence and lint table from the root, and every sibling dependency is declared once in `[workspace.dependencies]` with an exact `=` pin (`Cargo.toml:20`, `Cargo.toml:22`). This topic maps the layering of the crates, which binary each crate yields and which image carries it, what is published to crates.io, why the RVF sidecar has its own workspace, the lint and supply-chain policy, and how one release number reaches the manifests, the images and the host scripts.
 
-It does not map what each crate does inside; the area topics own that. The ADR that owns the shape is D01 (modular Rust workspace, which crates publish, pinned supply chain), with D20 and D21 extending it for extension boundaries and builds (`docs/design/ADR.md:21`).
+It does not map what each crate does inside; the area topics own that. The ADR that owns the shape is D01 (modular Rust workspace, which crates publish, pinned supply chain), with D20 and D21 extending it for extension boundaries and builds (`docs/design/ADR.md:25`).
 
 ## For the business
 
@@ -59,8 +61,9 @@ The product ships as one codebase that builds a small set of programmes, each in
 flowchart TB
     subgraph L0["Layer 0: no internal dependency"]
         CORE["stratum-node-core<br/>crates/stratum-node-core/Cargo.toml:2"]
-        LOCK["stratum-instance-lock<br/>Cargo.toml:26"]
-        IND["stratum-pod-launch, stratum-floor,<br/>stratum-hub, stratum-skills,<br/>stratum-sessions"]
+        LOCK["stratum-instance-lock<br/>Cargo.toml:27"]
+        IND["stratum-pod-launch, stratum-floor,<br/>stratum-hub, stratum-skills,<br/>stratum-sessions, stratum-recall"]
+        ANM["stratum-animation<br/>Cargo.toml:21"]
         SGT["stratum-start-gate<br/>crates/stratum-start-gate/Cargo.toml:2"]
     end
     subgraph L1["Layer 1: on node-core"]
@@ -68,12 +71,13 @@ flowchart TB
         SIG["stratum-signer<br/>crates/stratum-signer/Cargo.toml:32"]
         WW["stratum-work-wire<br/>crates/stratum-work-wire/Cargo.toml:26"]
         FED["stratum-federation<br/>crates/stratum-federation/Cargo.toml:25"]
-        WC["stratum-web-core<br/>Cargo.toml:31"]
+        WC["stratum-web-core<br/>Cargo.toml:32"]
+        ANI["stratum-animate<br/>crates/stratum-animate/Cargo.toml:17"]
         TEL["stratum-telemetry"]
         FDK["stratum-fake-docker<br/>crates/stratum-fake-docker/Cargo.toml:25"]
     end
     subgraph L2["Layer 2: on layer 1"]
-        STORE["stratum-store, workspace pin<br/>Cargo.toml:23"]
+        STORE["stratum-store, workspace pin<br/>Cargo.toml:24"]
         GATE["stratum-gate<br/>crates/stratum-gate/Cargo.toml:28"]
         RUN["stratum-runner<br/>crates/stratum-runner/Cargo.toml:55"]
         MEM["stratum-memory<br/>crates/stratum-memory/Cargo.toml:20"]
@@ -96,6 +100,7 @@ flowchart TB
     CORE --> FED
     CORE --> WC
     CORE --> TEL
+    ANM --> ANI
     SGT --> FDK
     WW --> SDK
     WW --> EGR
@@ -132,11 +137,11 @@ flowchart TB
     RUN -.->|dev only| E2E
 ```
 
-**What it shows.** Dependencies run strictly downwards from `stratum-node-core`, which declares no sibling; the dotted edges are dev-dependencies (`crates/stratum-store/Cargo.toml:29`, `crates/stratum-controller/Cargo.toml:52`, `crates/stratum-e2e/Cargo.toml:28`, `crates/stratum-e2e/Cargo.toml:32`). `stratum-controller` composes six siblings (`crates/stratum-controller/Cargo.toml:31-36`), and the pod proxy takes the gate, signer and wire crates (`crates/stratum-pod-proxy/Cargo.toml:19-22`). The gate itself depends only on node-core (`crates/stratum-gate/Cargo.toml:28`), and the controller takes it for tests alone (`crates/stratum-controller/Cargo.toml:52`). Eight crates have no sibling dependency at all: node-core, instance-lock, pod-launch, floor, hub, skills, sessions and start-gate. The fake Docker engine is no longer one of them: it takes `stratum-start-gate` by path so that a held container runs the real gate logic (`crates/stratum-fake-docker/Cargo.toml:25`).
+**What it shows.** Dependencies run strictly downwards from `stratum-node-core`, which declares no sibling; the dotted edges are dev-dependencies (`crates/stratum-store/Cargo.toml:29`, `crates/stratum-controller/Cargo.toml:52`, `crates/stratum-e2e/Cargo.toml:28`, `crates/stratum-e2e/Cargo.toml:32`). `stratum-controller` composes six siblings (`crates/stratum-controller/Cargo.toml:31-36`), and the pod proxy takes the gate, signer and wire crates (`crates/stratum-pod-proxy/Cargo.toml:19-22`). The gate itself depends only on node-core (`crates/stratum-gate/Cargo.toml:28`), and the controller takes it for tests alone (`crates/stratum-controller/Cargo.toml:52`). Ten crates have no sibling dependency at all: node-core, instance-lock, pod-launch, floor, hub, skills, sessions, recall, animation and start-gate; `stratum-animate` takes only `stratum-animation` (`crates/stratum-animate/Cargo.toml:17`). The fake Docker engine is no longer one of them: it takes `stratum-start-gate` by path so that a held container runs the real gate logic (`crates/stratum-fake-docker/Cargo.toml:25`).
 
-**Why it is this way.** D01 says to split a module when custody, scaling or release ownership warrants it (`docs/design/ADR.md:21`). The gate, signer and store are separate crates because they run as separate processes with separate keys and volumes.
+**Why it is this way.** D01 says to split a module when custody, scaling or release ownership warrants it (`docs/design/ADR.md:25`). The gate, signer and store are separate crates because they run as separate processes with separate keys and volumes.
 
-**Invariant:** every sibling in the workspace table is pinned with `=` (`Cargo.toml:21`), so two crates that take a sibling through the table cannot resolve to different versions of it. One crate bypasses the table: `stratum-deploy` takes `stratum-node-cli` by path (`crates/stratum-deploy/Cargo.toml:35`), which `deny.toml:43-44` allows for unpublished crates.
+**Invariant:** every sibling in the workspace table is pinned with `=` (`Cargo.toml:21-32`), so two crates that take a sibling through the table cannot resolve to different versions of it. One crate bypasses the table: `stratum-deploy` takes `stratum-node-cli` by path (`crates/stratum-deploy/Cargo.toml:35`), which `deny.toml:43-44` allows for unpublished crates.
 
 ## ES-01.2 Binary, crate and image
 
@@ -177,20 +182,21 @@ flowchart TB
 
 **What it shows.** Two build stages feed the runtime images. The `workspace` stage compiles the daemons from this repository, and the `client` stage fetches `stratum-node-cli` from crates.io by version and builds it with the lock file it ships (`deploy/Dockerfile:190-195`). The node image then holds `stratumd`, `stratum-signer` and the `stratum` client together (`deploy/Dockerfile:378-380`). The pod, pod-proxy, runner, report, probe and memory targets follow the same pattern from the same `workspace` stage (`deploy/Dockerfile:232`, `deploy/Dockerfile:268`, `deploy/Dockerfile:284`, `deploy/Dockerfile:296`, `deploy/Dockerfile:318`, `deploy/Dockerfile:364`).
 
-**Why it is this way.** D01 requires multi-stage builds, digest-pinned bases and no floating package installs (`docs/design/ADR.md:21`). The `node` target is last so a build with no `--target` yields the node image (`deploy/Dockerfile:373`).
+**Why it is this way.** D01 requires multi-stage builds, digest-pinned bases and no floating package installs (`docs/design/ADR.md:25`). The `node` target is last so a build with no `--target` yields the node image (`deploy/Dockerfile:373`).
 
-**Debt:** `stratum-hub`, `stratum-floor`, `stratum-skills`, `stratum-telemetry`, `stratum-web` and `stratum-start-gate` build no image target in this Dockerfile and are absent from the list of crates the image workspace copies (`deploy/registry-workspace.sh:25`; the start gate is a static launcher that `crates/stratum-start-gate/Cargo.toml:3` says is built for scratch and distroless images); they ship by other routes, covered in the topics for those crates.
+**Debt:** `stratum-hub`, `stratum-floor`, `stratum-skills`, `stratum-telemetry`, `stratum-web`, `stratum-start-gate`, `stratum-recall`, `stratum-animate` and `stratum-animation` build no image target in this Dockerfile and are absent from the list of crates the image workspace copies (`deploy/registry-workspace.sh:25`; the start gate is a static launcher that `crates/stratum-start-gate/Cargo.toml:3` says is built for scratch and distroless images); they ship by other routes, covered in the topics for those crates.
 
 ## ES-01.3 Published and unpublished crates
 
 ```mermaid
 flowchart TB
-    D01["D01 names the published set<br/>docs/design/ADR.md:21"]
+    D01["D01 names the published set<br/>docs/design/ADR.md:25"]
     subgraph PUB["No publish = false line"]
         P1["stratum-node-core<br/>crates/stratum-node-core/Cargo.toml:2"]
         P2["stratum-node-config<br/>crates/stratum-node-config/Cargo.toml:2"]
         P3["stratum-node-cli, fetched from crates.io by version<br/>deploy/Dockerfile:190"]
         P4["stratum-hub, with docs.rs and keywords<br/>crates/stratum-hub/Cargo.toml:7"]
+        P5["stratum-animation, workspace pin<br/>Cargo.toml:21"]
     end
     subgraph PRV["publish = false"]
         N1["stratum-node-sdk<br/>crates/stratum-node-sdk/Cargo.toml:4"]
@@ -205,13 +211,15 @@ flowchart TB
     P2 --> IMG
 ```
 
-**What it shows.** Node-core, node-config and node-cli are the crates the image build takes from crates.io (`deploy/registry-workspace.sh:3-5`, `deploy/Dockerfile:29-32`), and the hub's manifest has no `publish = false` line. The daemons and the SDK carry `publish = false`, and the image build names the store among the unpublished internal crates (`deploy/registry-workspace.sh:23-25`). The image build takes node-core and node-config from crates.io rather than from their directories, so the image compiles the released bytes of the libraries (`deploy/registry-workspace.sh:27`).
+**What it shows.** Node-core, node-config and node-cli are the crates the image build takes from crates.io (`deploy/registry-workspace.sh:3-5`, `deploy/Dockerfile:29-32`), and neither the hub's manifest nor `stratum-animation`'s has a `publish = false` line (`crates/stratum-animation/Cargo.toml:1-10`). The daemons and the SDK carry `publish = false`, and the image build names the store among the unpublished internal crates (`deploy/registry-workspace.sh:23-25`). The image build takes node-core and node-config from crates.io rather than from their directories, so the image compiles the released bytes of the libraries (`deploy/registry-workspace.sh:27`).
 
-**Why it is this way.** D01 publishes the public contract and client crates under the `stratum-node-*` prefix and keeps server crates private (`docs/design/ADR.md:21`).
+**Why it is this way.** D01 publishes the public contract and client crates under the `stratum-node-*` prefix and keeps server crates private (`docs/design/ADR.md:25`).
 
-**Drift:** D01 lists `stratum-node-sdk` among the crates to publish (`docs/design/ADR.md:21`), but its manifest says `publish = false` (`crates/stratum-node-sdk/Cargo.toml:4`).
+**Drift:** D01 lists `stratum-node-sdk` among the crates to publish (`docs/design/ADR.md:25`), but its manifest says `publish = false` (`crates/stratum-node-sdk/Cargo.toml:4`).
 
-**Drift:** D01 does not name `stratum-hub` among the published crates (`docs/design/ADR.md:21`), yet its manifest carries registry metadata and a docs.rs link and no `publish = false` (`crates/stratum-hub/Cargo.toml:4-8`).
+**Drift:** D01 does not name `stratum-hub` among the published crates (`docs/design/ADR.md:25`), yet its manifest carries registry metadata and a docs.rs link and no `publish = false` (`crates/stratum-hub/Cargo.toml:4-8`).
+
+**Drift:** D01 does not name `stratum-animation` either (`docs/design/ADR.md:25`), while its manifest has no `publish = false` and the root pins it in the workspace table like the published libraries (`Cargo.toml:21`).
 
 **Open:** whether the SDK is meant to stay private, since `stratum-report` depends on it (`crates/stratum-report/Cargo.toml:24`) and the report image builds from it (`deploy/registry-workspace.sh:25`).
 
@@ -242,15 +250,15 @@ The sidecar's advisory exception carries a review date, 2027-03-10, in a comment
 ```mermaid
 flowchart TB
     subgraph LINT["Root lint table"]
-        U["unsafe_code = deny<br/>Cargo.toml:121"]
-        DOC["missing_docs = warn<br/>Cargo.toml:124"]
-        PED["clippy pedantic = warn<br/>Cargo.toml:130"]
-        UNW["unwrap_used warn, expect_used allow<br/>Cargo.toml:131"]
-        CAST["as_conversions = warn<br/>Cargo.toml:150"]
+        U["unsafe_code = deny<br/>Cargo.toml:122"]
+        DOC["missing_docs = warn<br/>Cargo.toml:125"]
+        PED["clippy pedantic = warn<br/>Cargo.toml:131"]
+        UNW["unwrap_used warn, expect_used allow<br/>Cargo.toml:132"]
+        CAST["as_conversions = warn<br/>Cargo.toml:151"]
         CT["clippy.toml: max-fn-params-bools 0<br/>clippy.toml:7"]
     end
     subgraph OPT["Release profile"]
-        REL["lto thin, strip symbols, panic abort<br/>Cargo.toml:159"]
+        REL["lto thin, strip symbols, panic abort<br/>Cargo.toml:160"]
     end
     subgraph DENY["deny.toml"]
         ADVY["advisories: yanked = deny<br/>deny.toml:8"]
@@ -268,9 +276,9 @@ flowchart TB
 
 **What it shows.** Lints come from one root table and each crate opts in with its own `[lints]` table (`crates/stratum-node-core/Cargo.toml:42`). The supply-chain policy is a cargo-deny file that denies yanked releases, wildcard versions, unknown registries and unknown git sources, and keeps one advisory ignore.
 
-**Why it is this way.** D01 requires `unsafe_code = "deny"`, `lto = "thin"` and `strip = "symbols"` (`docs/design/ADR.md:21`), and the root manifest sets all three (`Cargo.toml:121`, `Cargo.toml:159`, `Cargo.toml:161`).
+**Why it is this way.** D01 requires `unsafe_code = "deny"`, `lto = "thin"` and `strip = "symbols"` (`docs/design/ADR.md:25`), and the root manifest sets all three (`Cargo.toml:122`, `Cargo.toml:160`, `Cargo.toml:162`).
 
-`expect_used` is allowed workspace-wide (`Cargo.toml:132`) while `unwrap_used` is a warning (`Cargo.toml:131`), so a panic by `expect` passes where one by `unwrap` is flagged.
+`expect_used` is allowed workspace-wide (`Cargo.toml:133`) while `unwrap_used` is a warning (`Cargo.toml:132`), so a panic by `expect` passes where one by `unwrap` is flagged.
 
 **Debt:** `multiple-versions` is only a warning (`deny.toml:41`), so duplicate dependency versions do not fail the supply-chain job. The one advisory ignore, basic-toml through the `age` crate, carries a review date (`deny.toml:14`) that CI enforces (`.github/workflows/ci.yml:165-181`).
 
@@ -278,8 +286,8 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    V["workspace version 0.1.0-alpha.28<br/>Cargo.toml:9"]
-    PINS["sibling pins =0.1.0-alpha.28<br/>Cargo.toml:21"]
+    V["workspace version 0.1.0-alpha.30<br/>Cargo.toml:9"]
+    PINS["sibling pins =0.1.0-alpha.30<br/>Cargo.toml:21"]
     RVF["sidecar repeats the version by hand<br/>sidecars/stratum-rvf/Cargo.toml:3"]
     ARG["Dockerfile default STRATUM_VERSION<br/>deploy/Dockerfile:49"]
     CHK["build fails if Cargo.toml differs<br/>deploy/Dockerfile:126"]

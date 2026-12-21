@@ -10,3 +10,5 @@ user = "stratum-memory-mcp"
 max_connections = 16
 idle_timeout_secs = 3600
 stderr = "count"
+# A single-owner host: its one member is the node's only tenant.
+scope = "node"

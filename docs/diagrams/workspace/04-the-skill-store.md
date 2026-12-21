@@ -7,7 +7,8 @@ governing:
   - docs/guides/extension-examples.md
   - docs/capabilities.md
   - docs/expectations/step-4b-profile.md
-adrs: [D15, D20]
+  - docs/design/skill-modules.md
+adrs: [D15, D20, D29]
 sources:
   - crates/stratum-skills/src/main.rs
   - crates/stratum-skills/src/catalogue.rs
@@ -27,19 +28,22 @@ sources:
   - docs/design/agent-runtime.md
   - docs/design/extensions.md
   - docs/design/ADR.md
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+  - docs/design/skill-modules.md
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
 The skill store is how a workspace learns what an agent can be taught to do. Skills are directories of instructions, and some need commands, sidecars, MCP servers or credentials to be useful. `stratum-skills` has one command per stage: `audit` finds what a skill appears to need, a human reviews that into a catalogue, `build` makes a content-addressed store from the catalogue, `check` decides inside a workspace which skills can work there, and `serve` offers them to every harness over one MCP surface (`crates/stratum-skills/src/main.rs:1`). `add` and `remove` change a second, member-written store on a running node. `tool-filter` is a separate use of the same binary: it limits which tools of another MCP server a harness may see.
 
-The store is read-only in the workspace at `/run/skills` (`crates/stratum-skills/src/build.rs:36`). Each skill sits under its content digest and a relative link carries its name, so an edited skill never shadows an approved one (`crates/stratum-skills/src/build.rs:601`).
+The store is read-only in the workspace at `/run/skills` (`crates/stratum-skills/src/build.rs:36`). Each skill sits under its content digest and a relative link carries its name, so an edited skill never shadows an approved one (`crates/stratum-skills/src/build.rs:701`).
+
+Since D29 (`docs/design/skill-modules.md:5`, amendment at `docs/design/ADR.md:19`), `build` also takes skill modules: `--module` names a directory with its own `catalogue.toml` and one complete directory per skill, and may be repeated (`crates/stratum-skills/src/main.rs:65`). A module entry must use `keep`, may not offer a skill the base catalogue merges or drops, may not reuse a bound installation, and a name offered by two modules is refused; a name only a module has becomes an overlay slot (`crates/stratum-skills/src/build.rs:147`, `crates/stratum-skills/src/build.rs:166`, `crates/stratum-skills/src/build.rs:184`, `crates/stratum-skills/src/build.rs:188`). With modules alone there is no base catalogue (`crates/stratum-skills/src/main.rs:63`). No module is installed by default; the published modules live under `skills/` in this repository.
 
 This topic does not cover how the projector links Tier 0 skills into harness directories (WS-02), the image `bundle` and `closure` commands beyond naming them, or the contents of any single skill.
 
 **Tension (D09 vs catalogue):** D09 describes a pinned native set of about five to ten daily-driver skills (`docs/design/agent-runtime.md:75`), while the reviewed catalogue marks one skill as Tier 0 (`deploy/skills/catalogue.toml:252`).
 
-**Debt:** 102 of the catalogue's 132 entries have action `overlay`, meaning only a reviewed project replacement may supply them, and a build without that overlay does not carry them (`deploy/skills/catalogue.toml:9`, `crates/stratum-skills/src/build.rs:161`). The shipped catalogue alone therefore carries 15 skills (13 adapt, 2 keep).
+**Debt:** 102 of the catalogue's 132 entries have action `overlay`, meaning only a reviewed project replacement or a module may supply them, and a build without one does not carry them (`deploy/skills/catalogue.toml:9`, `crates/stratum-skills/src/build.rs:261`). The shipped catalogue alone therefore carries 15 skills (13 adapt, 2 keep).
 
 ## For the business
 
@@ -57,11 +61,11 @@ flowchart TB
     AUD["audit reads each skill and records candidates:<br/>commands, MCP servers, endpoints, packages, host paths, credentials<br/>crates/stratum-skills/src/audit.rs:71"]
     REV["human review into catalogue.toml<br/>action keep, adapt, overlay, merge or drop<br/>crates/stratum-skills/src/catalogue.rs:37"]
     LD["catalogue load: names unique, every merge names a carried skill<br/>crates/stratum-skills/src/catalogue.rs:67"]
-    BLD["build<br/>crates/stratum-skills/src/build.rs:115"]
-    STG["stage: copy without dotfiles, rewrite text, record requirements<br/>crates/stratum-skills/src/build.rs:253"]
-    DIG["digest over sorted paths, modes and lengths<br/>crates/stratum-skills/src/build.rs:601"]
-    PLC["place tree at sha256 digest, link by name<br/>crates/stratum-skills/src/build.rs:273"]
-    IDX["index.json and egress allowlist for carried skills<br/>crates/stratum-skills/src/build.rs:315"]
+    BLD["build<br/>crates/stratum-skills/src/build.rs:125"]
+    STG["stage: copy without dotfiles, rewrite text, record requirements<br/>crates/stratum-skills/src/build.rs:353"]
+    DIG["digest over sorted paths, modes and lengths<br/>crates/stratum-skills/src/build.rs:701"]
+    PLC["place tree at sha256 digest, link by name<br/>crates/stratum-skills/src/build.rs:373"]
+    IDX["index.json and egress allowlist for carried skills<br/>crates/stratum-skills/src/build.rs:415"]
     SRC --> AUD
     AUD --> REV
     REV --> LD
@@ -74,7 +78,7 @@ flowchart TB
 
 **What it shows.** Audit output is a list of candidates found by pattern. It feeds a reviewed table and nothing installs from it directly (`crates/stratum-skills/src/audit.rs:7`). Build is the only step that makes the store, and it reads requirements from the catalogue, not from the audit.
 
-**Why it is this way.** The digest is SHA-256 over the rewritten tree with each path, mode and length, so the same input gives the same address (`crates/stratum-skills/src/build.rs:601`). An `overlay` entry is carried only when a reviewed project overlay supplies the skill, and an overlay must replace an existing carried skill or a declared overlay slot (`crates/stratum-skills/src/build.rs:128`).
+**Why it is this way.** The digest is SHA-256 over the rewritten tree with each path, mode and length, so the same input gives the same address (`crates/stratum-skills/src/build.rs:701`). An `overlay` entry is carried only when a reviewed project overlay supplies the skill, and an overlay must replace an existing carried skill, a declared overlay slot or a skill a module supplies (`crates/stratum-skills/src/build.rs:199`).
 
 **Invariant:** the audit can over-report but never grants anything, because only the catalogue's lists reach the index (`crates/stratum-skills/src/audit.rs:7`).
 
@@ -150,7 +154,7 @@ stateDiagram-v2
 
 **Why it is this way.** Every change holds an exclusive `flock`, and the order is tree, link, index (the reverse on removal) so a reader that follows the index always finds the files (`crates/stratum-skills/src/member.rs:235`, `crates/stratum-skills/src/member.rs:382`). The member store has no egress allowlist file, so a skill nobody reviewed never widens what the workspace may reach (`crates/stratum-skills/src/member.rs:5`).
 
-**Invariant:** a store left larger than before and over its limits is refused with a distinct error and exit code (`crates/stratum-skills/src/member.rs:339`, `crates/stratum-skills/src/main.rs:343`).
+**Invariant:** a store left larger than before and over its limits is refused with a distinct error and exit code (`crates/stratum-skills/src/member.rs:339`, `crates/stratum-skills/src/main.rs:348`).
 
 **Debt:** the member store's limits (256 MiB, `crates/stratum-skills/src/member.rs:56`; 256 skills, `crates/stratum-skills/src/member.rs:59`) guard an honest author or tool, not a quota: whoever can run `add` can also write the directory (`crates/stratum-skills/src/member.rs:28`).
 

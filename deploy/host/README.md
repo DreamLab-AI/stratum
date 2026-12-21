@@ -17,7 +17,7 @@ that daemon's socket exists.
 
 | Command | Root | Items | What it does |
 |---|---|---|---|
-| `check` | yes (it warns and mostly fails without root) | 1 to 10 | Read-only. Prints one `PASS`/`FAIL` line per item and the facts E3b.36 records: systemd version, cgroup version, delegated controllers, the tenant daemon's `docker info`, unit and lingering state, both users' subordinate ranges and whether they overlap, and the bridge ACLs. Exits 1 if any item fails. Item 7 is skipped when neither `--slot-dir` nor `--workspace-root` is given; item 8 is listed, not checked. Item 10 reports the installed federation relay (`--version` against `RELEASE_VERSION` beside the script, or `--release-version`; a stale, symlinked, non-root-owned or too-old binary fails it, no binary is `SKIP`) |
+| `check` | yes (it warns and mostly fails without root) | 1 to 11 | Read-only. Prints one `PASS`/`FAIL` line per item and the facts E3b.36 records: systemd version, cgroup version, delegated controllers, the tenant daemon's `docker info`, unit and lingering state, both users' subordinate ranges and whether they overlap, and the bridge ACLs. Exits 1 if any item fails. Item 7 is skipped when neither `--slot-dir` nor `--workspace-root` is given; item 8 is listed, not checked. Item 10 reports the installed federation relay (`--version` against `RELEASE_VERSION` beside the script, or `--release-version`; a stale, symlinked, non-root-owned or too-old binary fails it, no binary is `SKIP`). Item 11 applies D22 to the hub's configuration when `--hub-config` is given (see below); without it, item 11 fails on a host where `/etc/stratum/hub.toml` or the `stratum-hub.service` unit exists, and is `SKIP` only where neither does |
 | `prepare` | required | 1–6, 8 | Checks each item in order and creates what is missing. It stops at the first item that fails, with the reason, and goes no further |
 | `add-slots` | required | 7 | Makes the project's workspace slots up to `--slots` in total, at `--usable-size` usable bytes each, and, where `--auth-root`, `--cache-root` and `--member-skills-root` are given, each slot's directory under each. Existing slots are checked, never changed or removed |
 | `remove-slots` | required | 7 | Removes only the slots named with `--slot` (repeatable), and their per-slot directories when empty. It reads no other record and touches no bridge directory. Safe on a node in service, for slots that are free |
@@ -58,6 +58,9 @@ that a container mounts is reported as refused in a dry run too.
 | `--image FILE` (repeatable) | `STRATUM_IMAGES` (colon-separated) | prepare | Image archives (`docker save` output) to load into the tenant daemon |
 | `--relay-bin PATH` | `STRATUM_RELAY_BIN` | check | The installed federation relay (default `/usr/local/bin/stratum-relay`), run with `--version` as the tenant user |
 | `--release-version VER` | `STRATUM_RELEASE_VERSION` | check | Overrides the version in the `RELEASE_VERSION` file shipped beside the script (one line, root-owned, not writable by others; the release step bumps it and CI checks it against the workspace version). If neither is usable an `INFO` line gives the version and nothing is compared (not a pass) |
+| `--hub-config PATH` | `STRATUM_HUB_CONFIG` | check | The hub's configuration (`/etc/stratum/hub.toml`). Given, item 11 runs; absent, item 11 fails if the host has a hub (`/etc/stratum/hub.toml` or `/etc/systemd/system/stratum-hub.service` exists) and is `SKIP` otherwise |
+| `--hub-bin PATH` | `STRATUM_HUB_BIN` | check | The installed hub (default `/usr/local/bin/stratum-hub`). It must be a root-owned regular file, not a symlink, not writable by group or others; it is run as root (it reads the root-only configuration) with a clean environment and a 10 second limit |
+| `--max-tenants N` | `STRATUM_MAX_TENANTS` | check | The node's `membership.max_tenants` from `stratum.toml`, 1 to 10000. The script does not read `stratum.toml`, so give the value; `--hub-config` needs it |
 | `--rootful-socket PATH` | `STRATUM_ROOTFUL_SOCKET` | check, prepare | The rootful Docker socket the tenant user must not be able to write (default `/var/run/docker.sock`) |
 | `--slot-dir PATH` | `STRATUM_SLOT_DIR` | check, add-slots, undo | Directory for the slot image files (created root-owned, 0700, copy-on-write off) |
 | `--workspace-root PATH` | `STRATUM_WORKSPACE_ROOT` | check, add-slots, undo | Directory for the slot mount points and `markers/` (root-owned, 0755) |
@@ -135,6 +138,9 @@ directory differs, `prepare` stops and leaves it alone.
 | 7 | Workspace slots | See below | Reversible while the slot is empty: stop and disable the unit, remove it, delete the image and the mount point, and rmdir the slot's per-slot directories if empty. With `--host`, the `user@<uid>.service.wants` directory is removed if enabling created it and it is empty |
 | 9 | Member directories | `member-dirs` only: `<memory dir>/<member hex>`, one per `--member` | Not recorded: they hold a member's data and go with that member's purge |
 | 8 | Application images | `docker load` as the tenant user, fed on stdin. Image IDs that were not present before are recorded | Reversible (with `--host`): `docker image rm` of the recorded IDs |
+| 11 | Hub credentials (D22) | Nothing; `check` only. Runs `stratum-hub --config <hub config> --check --max-tenants N`. The hub refuses any server of scope `node` (declared, or read so because it has no `scope`) that holds credentials, an `env_file`, any `env` value (the hub cannot tell which are secret) or a credential-shaped argument (D22 note, 21 December 2026), while N is above 1; plain arguments on such a server only draw a warning, printed under the item; the `FAIL` line carries its reason, naming D22, the server and `membership.max_tenants`. Its warnings about undeclared scopes are printed under the item | — |
+
+**Item 11 and D22.** D22 ([agentbox-retirement.md](../../docs/design/agentbox-retirement.md#interim-hub-servers-with-file-credentials-outstanding)) says a node may not admit a second member while a node-shared hub server holds a file credential; the owner ruled on 20 December 2026 that the rule applies to node-shared hubs and is enforced through each server's declared `scope` and this check. To pass on a node that admits more than one tenant: set `membership.max_tenants = 1`; or move the credential into a per-installation application (`stratum app secret set`) and remove the `env_file`; or, only for a hub whose `socket_dir` is mounted into one member's workspace, declare `scope = "member"`. The check reads the files as they are now; nothing stops an operator from raising `max_tenants` later without running it again. The node cannot consult the hub when it admits a member, so `stratum invite create` prints this check's command (`stratum-hub --check --config /etc/stratum/hub.toml --max-tenants N`) on standard error for the administrator to run on the host.
 
 ### Slot creation (item 7)
 
@@ -877,7 +883,8 @@ temporary directory. `deploy/host/tests/stratum-node-daemon-test.sh` does the
 same for `node-daemon`: it runs the real script against stubs for `runuser`,
 `systemctl --user`, `loginctl` and the docker CLI, with a real tarball, real
 SHA-256s, the real single open, the private copy and its hash for `load-image`, and the
-wrapper's passthrough. CI runs all six, after `shellcheck -S warning` on every
+wrapper's passthrough. Set `HOST_TEST_HUB_BIN` to a built `stratum-hub` to run item 11's cases
+against the real binary as well as a stand-in. CI runs all six, after `shellcheck -S warning` on every
 shell file under `deploy/`.
 
 > **Warning: undo an instance only through the wrapper.** In this release,

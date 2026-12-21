@@ -123,6 +123,7 @@ jobs:
       - run: deploy/host/tests/stratum-memory-backup-test.sh
       - run: deploy/host/tests/refresh-lock-test.sh
       - run: deploy/host/tests/workspace-bundle-test.sh
+      - run: deploy/host/tests/cache-tmp-expire-test.sh
       - run: deploy/host/tests/workspace-attach-gpu-test.sh
   # Workflow lint. actionlint checks the syntax, expressions and the shell in
   # every `run:` step (it runs shellcheck itself when one is on the PATH, as it
@@ -307,12 +308,14 @@ jobs:
           { grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' deploy scripts; grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' crates --include='*.sh'; } | sort | xargs shellcheck -S warning
       - run: docker compose version
       - run: STRATUM_INSTANCE_TEST_COMPOSE=1 deploy/host/tests/stratum-instance-test.sh
-      - run: deploy/host/tests/stratum-host-test.sh
+      # `cargo test` above built stratum-hub: item 11 also runs against it.
+      - run: HOST_TEST_HUB_BIN="$PWD/target/debug/stratum-hub" deploy/host/tests/stratum-host-test.sh
       - run: deploy/host/tests/stratum-node-daemon-test.sh
       - run: deploy/host/tests/stratum-memory-provision-test.sh
       - run: deploy/host/tests/stratum-memory-backup-test.sh
       - run: deploy/host/tests/refresh-lock-test.sh
       - run: deploy/host/tests/workspace-bundle-test.sh
+      - run: deploy/host/tests/cache-tmp-expire-test.sh
       - run: deploy/host/tests/workspace-attach-gpu-test.sh
       # The node-project images, built natively for arm64 and not pushed.
       # Every base image in deploy/Dockerfile is pinned by the digest of a

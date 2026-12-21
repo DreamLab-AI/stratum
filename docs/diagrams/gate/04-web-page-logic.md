@@ -22,7 +22,7 @@ sources:
   - crates/stratum-gate/src/handler.rs
   - crates/stratum-gate/src/replay.rs
   - docs/crates/stratum-gate.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 

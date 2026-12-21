@@ -269,6 +269,7 @@ pub struct ServeOptions {
     memory_prune_interval: Duration,
     host_addresses: Vec<stratum_node_core::Cidr>,
     provider_socket: Option<PathBuf>,
+    provider_attestation_key: Option<PathBuf>,
     pub(crate) session_voice: Option<SessionVoice>,
 }
 
@@ -330,6 +331,7 @@ impl ServeOptions {
             memory_prune_interval: crate::memory::MEMORY_PRUNE_INTERVAL,
             host_addresses: Vec::new(),
             provider_socket: None,
+            provider_attestation_key: None,
             session_voice: None,
         }
     }
@@ -345,6 +347,17 @@ impl ServeOptions {
     #[must_use]
     pub fn with_provider_socket(mut self, path: PathBuf) -> Self {
         self.provider_socket = Some(path);
+        self
+    }
+
+    /// Sign each provider dispatch with the secret key in `path` (an
+    /// owner-only file holding 64 hex digits or an nsec), adding an
+    /// `attestation` to the frame sent over the provider socket, so that a
+    /// service behind the broker can check the actor, generation, dispatch
+    /// and operation against this key. Without it the frame is unchanged.
+    #[must_use]
+    pub fn with_provider_attestation_key(mut self, path: PathBuf) -> Self {
+        self.provider_attestation_key = Some(path);
         self
     }
 
@@ -680,6 +693,8 @@ pub(crate) struct AppInner {
     /// one when a configuration is applied. Empty when none were given.
     pub(crate) host_addresses: Vec<stratum_node_core::Cidr>,
     pub(crate) provider_socket: Option<PathBuf>,
+    /// The key that signs provider dispatch attestations, if configured.
+    pub(crate) provider_attestation: Option<Arc<stratum_node_core::NostrSecretKey>>,
     pub(crate) session_voice: Option<SessionVoice>,
     /// The three work workers' wake-ups.
     pub(crate) work: WorkHandles,
@@ -1166,6 +1181,11 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         );
     }
     let federation_tls = load_federation_tls(options.federation_ca_file.as_deref())?;
+    let provider_attestation = options
+        .provider_attestation_key
+        .as_deref()
+        .map(load_provider_attestation_key)
+        .transpose()?;
     if let Some(dir) = &options.memory_grant_dir {
         if !crate::memory::sidecar::grant_dir_fits(dir) {
             return Err(BootError::MemoryGrantDirTooLong);
@@ -1201,6 +1221,7 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         egress,
         host_addresses: options.host_addresses.clone(),
         provider_socket: options.provider_socket.clone(),
+        provider_attestation,
         session_voice: options.session_voice.clone(),
         work: WorkHandles::default(),
         work_state: Arc::default(),
@@ -1261,6 +1282,28 @@ async fn setup_pods(
     .await
     .map_err(|_| BootError::Interrupted)??;
     Ok(Some(prepared))
+}
+
+/// Reads the provider attestation key: an owner-only regular file, not a
+/// symbolic link, holding one secret key as 64 hex digits or an nsec.
+fn load_provider_attestation_key(
+    path: &Path,
+) -> Result<Arc<stratum_node_core::NostrSecretKey>, BootError> {
+    let rules = crate::fsutil::ReadRules {
+        owner_only: true,
+        max_len: 128,
+    };
+    let bytes = zeroize::Zeroizing::new(
+        crate::fsutil::read_regular(path, rules)
+            .map_err(|err| BootError::ProviderAttestationKey(err.to_string()))?,
+    );
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| BootError::ProviderAttestationKey("not text".into()))?
+        .trim();
+    stratum_node_core::NostrSecretKey::from_hex(text)
+        .or_else(|_| stratum_node_core::NostrSecretKey::from_nsec(text))
+        .map(Arc::new)
+        .map_err(|_| BootError::ProviderAttestationKey("not a secret key".into()))
 }
 
 fn load_federation_tls(

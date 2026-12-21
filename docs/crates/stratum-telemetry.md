@@ -22,7 +22,7 @@ The [Stratum TUI hardware panels](../../crates/stratum-node-cli/README.md#hardwa
 | `--activity-port` | `TELEMETRY_ACTIVITY_PORT` | off | Read numeric activity gauges on request from a local Systemscape OpenMetrics exporter at this loopback port. |
 | `--no-record` | none | off | Do not record this host's slots; peers then get no catch-up history. |
 
-The unit is `deploy/host/stratum-telemetry.service`; the example environment file, `deploy/examples/telemetry.example.env`, lists the variables with no values.
+The unit is `deploy/host/stratum-telemetry.service`; the example environment file, `deploy/examples/telemetry.example.env`, gives `STRATUM_BIN`, `OPERATOR_KEY`, `LOCAL_NAME` and `TELEMETRY_PEERS` as `<…>` placeholders and `SYSTEMSCAPE_BIN` as `/usr/local/bin/systemscape`, shows `TELEMETRY_DIR` and `TELEMETRY_STATE_DIR` as commented defaults, and leaves `TELEMETRY_ACTIVITY_PORT` unset.
 
 ## Activity counts
 

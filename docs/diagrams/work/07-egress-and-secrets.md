@@ -3,7 +3,7 @@ id: WK-07
 title: Egress and secrets for applications
 area: work
 governing: [docs/design/ADR.md, docs/expectations/step-4f.md]
-adrs: [D05, D12]
+adrs: [D05, D09, D12]
 sources:
   - crates/stratum-egress/src/lib.rs
   - crates/stratum-egress/src/policy.rs
@@ -29,7 +29,8 @@ sources:
   - crates/stratum-pod-proxy/src/handler.rs
   - crates/stratum-node-sdk/src/client.rs
   - crates/stratum-store/src/egress.rs
-verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
+  - docs/design/ADR.md
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -57,7 +58,7 @@ flowchart TB
     end
     W1 -->|"CONNECT over a Unix socket"| WP["workspace proxy<br/>crates/stratum-egress/src/proxy.rs:188"]
     J1 -->|"CONNECT, per-lease socket, no lease secret"| JS["job egress service<br/>crates/stratum-egress/src/jobs/tunnel.rs:241"]
-    WP --> AL["domain allowlist<br/>wildcards allowed, port list<br/>crates/stratum-egress/src/policy.rs:79"]
+    WP --> AL["domain allowlist, or any public host if the operator opts in<br/>wildcards allowed, port list<br/>crates/stratum-egress/src/policy.rs:136"]
     AL --> DNS1["resolve, keep public addresses"]
     JS --> V["lease view from the controller<br/>exact host and port per lease<br/>crates/stratum-egress/src/jobs/poller.rs:141"]
     V --> DNS2["resolve once, classify every address"]
@@ -66,7 +67,9 @@ flowchart TB
     CT["controller<br/>crates/stratum-controller/src/egress.rs:294"] -->|"answer to a poll"| V
 ```
 
-**What it shows.** Two services in one crate. The workspace proxy matches host and port against a list of exact names and `*.suffix` patterns and resolves only after a match (`crates/stratum-egress/src/policy.rs:79`, `crates/stratum-egress/src/proxy.rs:214`, `crates/stratum-egress/src/proxy.rs:227`). The job service matches host and port exactly against the lease's own list, with no wildcard and no IP literal for an external destination (`crates/stratum-egress/src/jobs/mod.rs:21`).
+**What it shows.** Two services in one crate. The workspace proxy matches host and port against a list of exact names and `*.suffix` patterns and resolves only after a match (`crates/stratum-egress/src/policy.rs:136`, `crates/stratum-egress/src/proxy.rs:214`, `crates/stratum-egress/src/proxy.rs:227`). The job service matches host and port exactly against the lease's own list, with no wildcard and no IP literal for an external destination (`crates/stratum-egress/src/jobs/mod.rs:21`).
+
+The workspace proxy has a second mode. Started with `--allow-any-public-host`, every host name passes the name check, while IP literals are still refused, the port list still applies and only public addresses are dialled after resolution (`crates/stratum-egress/src/policy.rs:109`, `crates/stratum-egress/src/policy.rs:141`, `crates/stratum-egress/src/bin/stratum_egress_proxy.rs:73`). The amendment of 19 December to D09 allows it for a single-operator node only (`docs/design/ADR.md:17`); the job service has no such mode.
 
 **Why it is this way.** A workspace needs a broad, stable list of registries and model providers. A job needs the few destinations one installation's member agreed to, which vary per lease and change while it runs. So the job service takes its list from the controller on each poll and closes a tunnel when its lease leaves the view or narrows past that destination (`crates/stratum-egress/src/jobs/mod.rs:50`).
 
@@ -109,7 +112,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     A["every address a name resolved to"] --> C{"class the destination was listed in"}
-    C -->|external| E1{"public address?<br/>crates/stratum-egress/src/policy.rs:129"}
+    C -->|external| E1{"public address?<br/>crates/stratum-egress/src/policy.rs:189"}
     E1 -->|no| X1["refuse the whole answer: address_class"]
     E1 -->|yes| E2{"one of the host's own addresses?"}
     E2 -->|yes| X2["refuse: host_address"]
@@ -123,7 +126,7 @@ flowchart TD
     L4 -->|yes| OK
 ```
 
-**What it shows.** An external address must be public: loopback, private, link-local including the metadata range, multicast, unspecified, carrier-grade NAT and documentation ranges are all refused, and for IPv6 anything outside global unicast or inside the transitional ranges (`crates/stratum-egress/src/policy.rs:136`, `crates/stratum-egress/src/policy.rs:154`). A range that embeds an IPv4 address is refused rather than judged by the embedded address (`crates/stratum-egress/src/policy.rs:125`). One bad address refuses the whole answer, not only that address (`crates/stratum-egress/src/jobs/tunnel.rs:298`). A LAN destination is judged against the node's operator-written ranges and the service's own table of addresses no class may reach, which does not come from the view, so a controller that lists the metadata address still cannot reach it (`crates/stratum-egress/src/jobs/mod.rs:27`, `crates/stratum-egress/src/jobs/tunnel.rs:129`).
+**What it shows.** An external address must be public: loopback, private, link-local including the metadata range, multicast, unspecified, carrier-grade NAT and documentation ranges are all refused, and for IPv6 anything outside global unicast or inside the transitional ranges (`crates/stratum-egress/src/policy.rs:196`, `crates/stratum-egress/src/policy.rs:214`). A range that embeds an IPv4 address is refused rather than judged by the embedded address (`crates/stratum-egress/src/policy.rs:185`). One bad address refuses the whole answer, not only that address (`crates/stratum-egress/src/jobs/tunnel.rs:298`). A LAN destination is judged against the node's operator-written ranges and the service's own table of addresses no class may reach, which does not come from the view, so a controller that lists the metadata address still cannot reach it (`crates/stratum-egress/src/jobs/mod.rs:27`, `crates/stratum-egress/src/jobs/tunnel.rs:129`).
 
 **Why it is this way.** A name the member controls can point at the host's own public address, so an external address is also checked against the host's addresses (`crates/stratum-egress/src/jobs/tunnel.rs:132`). Without a reading of its own networks the service cannot tell the host's gateway from a device, so the LAN class reaches nothing (`crates/stratum-egress/src/jobs/tunnel.rs:142`, `crates/stratum-egress/src/jobs/own.rs:13`).
 

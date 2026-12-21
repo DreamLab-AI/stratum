@@ -23,7 +23,7 @@ sources:
   - deploy/cargo-auditable.sha256
   - deploy/solid-pod-rs-server.sha256
   - deploy/stratum-node-cli.sha256
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers
@@ -218,4 +218,4 @@ flowchart TB
 
 **Why it is this way.** This was found by measurement: without the flag every mount point was 0755 (comment at `deploy/Dockerfile:175`), and `--chmod` on `COPY` needs BuildKit, which the pinned `syntax` line selects. An existing volume keeps its first mode, so correcting the image does not correct a volume made earlier.
 
-**Debt:** volumes created from the `0.1.0-alpha.19` images keep mode 0755 until the operator changes them; later images set 0700 on every mount point (`deploy/Dockerfile:220`, `deploy/Dockerfile:236`, `deploy/Dockerfile:254`), and the README gives the manual fix (`deploy/README.md:60`, `deploy/README.md:866`).
+**Debt:** volumes created from the `0.1.0-alpha.19` images keep mode 0755 until the operator changes them; later images set 0700 on every mount point (`deploy/Dockerfile:220`, `deploy/Dockerfile:236`, `deploy/Dockerfile:254`), and the README gives the manual fix (`deploy/README.md:60`, `deploy/README.md:918`).

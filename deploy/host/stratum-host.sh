@@ -67,6 +67,16 @@ RELEASE_VERSION=${STRATUM_RELEASE_VERSION:-}
 SCRIPT_SOURCE=${BASH_SOURCE[0]}
 VERSION_FILE=
 VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+# The hub (check, item 11): its configuration, its installed binary and the
+# node's membership.max_tenants, which stratum-hub --check compares under D22.
+# The script does not read stratum.toml, so the setting is an argument.
+HUB_CONFIG=${STRATUM_HUB_CONFIG:-}
+HUB_BIN=${STRATUM_HUB_BIN:-/usr/local/bin/stratum-hub}
+MAX_TENANTS=${STRATUM_MAX_TENANTS:-}
+# Where the shipped unit reads the hub's configuration: when it, or the unit
+# itself ($UNIT_DIR/stratum-hub.service), exists, a hub is configured on this
+# host and item 11 fails without --hub-config rather than skipping.
+HUB_DEFAULT_CONFIG=/etc/stratum/hub.toml
 # The node daemon's socket (undo --with-bridges); default /run/user/<uid>/docker.sock.
 NODE_SOCKET=${STRATUM_NODE_DOCKER_SOCKET:-}
 MEMBERS=()
@@ -119,6 +129,9 @@ Options (environment variable in brackets):
   --node-socket PATH        the node daemon's socket, undo --with-bridges [STRATUM_NODE_DOCKER_SOCKET]
   --relay-bin PATH          check: the installed federation relay (default /usr/local/bin/stratum-relay) [STRATUM_RELAY_BIN]
   --release-version VER     check: override the version in RELEASE_VERSION beside this script that the relay must report [STRATUM_RELEASE_VERSION]
+  --hub-config PATH         check: the hub's configuration (hub.toml) to test under D22 [STRATUM_HUB_CONFIG]
+  --hub-bin PATH            check: the installed hub (default /usr/local/bin/stratum-hub) [STRATUM_HUB_BIN]
+  --max-tenants N           check: membership.max_tenants from the node's stratum.toml (1-10000) [STRATUM_MAX_TENANTS]
   --dry-run                 prepare, add-slots, remove-slots, member-dirs, undo: print what would be done
   --host                    undo: also reverse host-wide items (8, 5, 4, 3, 2, the bridge parent)
   --with-bridges            undo: also remove the lease and runner bridge directories, unless a container mounts them
@@ -170,6 +183,9 @@ parse_args() {
             --node-socket) need_val "$@"; NODE_SOCKET=$2; shift 2 ;;
             --relay-bin) need_val "$@"; RELAY_BIN=$2; shift 2 ;;
             --release-version) need_val "$@"; RELEASE_VERSION=$2; shift 2 ;;
+            --hub-config) need_val "$@"; HUB_CONFIG=$2; shift 2 ;;
+            --hub-bin) need_val "$@"; HUB_BIN=$2; shift 2 ;;
+            --max-tenants) need_val "$@"; MAX_TENANTS=$2; shift 2 ;;
             --dry-run) DRY_RUN=1; shift ;;
             --host) UNDO_HOST=1; shift ;;
             --with-bridges) WITH_BRIDGES=1; shift ;;
@@ -252,6 +268,19 @@ validate_common() {
     [[ $RELAY_BIN =~ ^/[A-Za-z0-9._/@+-]*$ && $RELAY_BIN != */ ]] && valid_abs "$RELAY_BIN" || die "invalid --relay-bin: must be an absolute path to a file"
     if [[ $CMD != check ]] && [[ -n ${STRATUM_RELAY_BIN:-} || -n $RELEASE_VERSION || $RELAY_BIN != /usr/local/bin/stratum-relay ]]; then
         die "--relay-bin and --release-version apply only to check"
+    fi
+    [[ $HUB_BIN =~ ^/[A-Za-z0-9._/@+-]*$ && $HUB_BIN != */ ]] && valid_abs "$HUB_BIN" || die "invalid --hub-bin: must be an absolute path to a file"
+    if [[ -n $HUB_CONFIG ]]; then
+        [[ $HUB_CONFIG =~ ^/[A-Za-z0-9._/@+-]*$ && $HUB_CONFIG != */ ]] && valid_abs "$HUB_CONFIG" || die "invalid --hub-config: must be an absolute path to a file"
+    fi
+    if [[ -n $MAX_TENANTS ]]; then
+        if [[ ! $MAX_TENANTS =~ ^[0-9]{1,5}$ ]] || ((10#$MAX_TENANTS < 1 || 10#$MAX_TENANTS > 10000)); then
+            die "invalid --max-tenants: membership.max_tenants is 1-10000"
+        fi
+        MAX_TENANTS=$((10#$MAX_TENANTS))
+    fi
+    if [[ $CMD != check ]] && [[ -n $HUB_CONFIG$MAX_TENANTS || $HUB_BIN != /usr/local/bin/stratum-hub ]]; then
+        die "--hub-config, --hub-bin and --max-tenants apply only to check"
     fi
     if [[ -n $RELEASE_VERSION ]] && [[ ! $RELEASE_VERSION =~ $VERSION_RE ]]; then
         die "invalid --release-version: expected a version such as 0.1.0-alpha.24"
@@ -1265,6 +1294,66 @@ check_relay() {
     return 0
 }
 
+H_MSG=''
+H_NOTES=()
+# check_hub: item 11, D22 (ruled 20 December 2026). A node may not admit a
+# second member while a node-shared hub server holds a credential file. The
+# installed hub applies the rule to its own configuration
+# (stratum-hub --check --max-tenants N; crates/stratum-hub/src/config.rs,
+# Config::check_tenancy), so the script never parses TOML. Returns 0 pass,
+# 1 fail, 2 not applicable (no --hub-config and no hub on this host: neither
+# $HUB_DEFAULT_CONFIG nor $UNIT_DIR/stratum-hub.service exists). A host that
+# has either and is checked without --hub-config fails: D22 is unchecked.
+check_hub() {
+    local p=$HUB_BIN facts mode owner raw rc=0 line found=''
+    H_MSG='' H_NOTES=()
+    if [[ -z $HUB_CONFIG ]]; then
+        if [[ -e $HUB_DEFAULT_CONFIG || -L $HUB_DEFAULT_CONFIG ]]; then found=$HUB_DEFAULT_CONFIG
+        elif [[ -e $UNIT_DIR/stratum-hub.service || -L $UNIT_DIR/stratum-hub.service ]]; then found=$UNIT_DIR/stratum-hub.service
+        fi
+        if [[ -n $found ]]; then
+            H_MSG="a hub is configured on this host ($found exists) and no --hub-config was given, so D22's rule on node-shared credentials is unchecked; run check again with --hub-config $HUB_DEFAULT_CONFIG --max-tenants N (N is membership.max_tenants from the node's stratum.toml)"
+            return 1
+        fi
+        H_MSG="no --hub-config given and no hub on this host (neither $HUB_DEFAULT_CONFIG nor $UNIT_DIR/stratum-hub.service exists)"
+        return 2
+    fi
+    if [[ -z $MAX_TENANTS ]]; then H_MSG="--hub-config needs --max-tenants: give membership.max_tenants from the node's stratum.toml"; return 1; fi
+    if [[ ! -f $HUB_CONFIG || -L $HUB_CONFIG ]]; then H_MSG="$HUB_CONFIG is not a regular file"; return 1; fi
+    # The binary is run as root (it must read the root-only configuration and
+    # stat the root-owned env files), so it gets the relay's installation rules.
+    if [[ $(realpath -m -- "${p%/*}") != "${p%/*}" ]]; then H_MSG="the directory of $p is or passes through a symbolic link; use the canonical path"; return 1; fi
+    if [[ -L $p ]]; then H_MSG="$p is a symbolic link; install the binary itself, not a link"; return 1; fi
+    if [[ ! -f $p ]]; then H_MSG="no hub installed at $p (give --hub-bin)"; return 1; fi
+    facts=$(stat -c '%u %a' -- "$p") || { H_MSG="cannot stat $p"; return 1; }
+    owner=${facts%% *}
+    mode=${facts##* }
+    if ! root_owned "$p"; then H_MSG="$p is owned by uid $owner, not root; reinstall it as root (install -o root -g root -m 0755)"; return 1; fi
+    if (( (8#$mode & 8#022) != 0 )); then H_MSG="$p has mode $mode, writable by group or others; chmod 0755 it"; return 1; fi
+    if [[ ! -x $p ]]; then H_MSG="$p is not executable"; return 1; fi
+    # A clean environment, no input, a time limit; the output is data, cut
+    # at 4 KiB, and the hub never prints a credential.
+    raw=$(env -i PATH=/usr/bin:/bin /usr/bin/timeout -k 1 10 "$p" --config "$HUB_CONFIG" --check --max-tenants "$MAX_TENANTS" </dev/null 2>&1 >/dev/null | head -c 4096) || rc=$?
+    # pipefail: rc is the hub's status unless head failed. The hub's error is
+    # anyhow's chain ("Error: configuration", "Caused by:", the reason); keep
+    # the lines that say something, joined.
+    while IFS= read -r line; do
+        line=${line//[^[:print:]]/}
+        line=${line#"${line%%[![:space:]]*}"}
+        case $line in
+            warning:*) H_NOTES+=("$line") ;;
+            ''|'Caused by:') ;;
+            *) H_MSG=${H_MSG:+$H_MSG; }$line ;;
+        esac
+    done <<<"$raw"
+    if ((rc != 0)); then
+        H_MSG="$p refused $HUB_CONFIG with membership.max_tenants = $MAX_TENANTS: ${H_MSG:-no reason given (an old hub without --max-tenants? install stratum-hub from the release)}"
+        return 1
+    fi
+    H_MSG="$HUB_CONFIG has no node-shared server with a credential file that membership.max_tenants = $MAX_TENANTS forbids"
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # check
 
@@ -1369,6 +1458,16 @@ do_check() {
         3) out "INFO  item 10 federation relay: $R_MSG" ;;
         *) fail 10 "federation relay" "$R_MSG" ;;
     esac
+
+    # 11
+    local hrc=0 note
+    check_hub || hrc=$?
+    case $hrc in
+        0) pass 11 "hub credentials (D22)" "$H_MSG" ;;
+        2) out "SKIP  item 11 hub credentials (D22): $H_MSG" ;;
+        *) fail 11 "hub credentials (D22)" "$H_MSG" ;;
+    esac
+    for note in "${H_NOTES[@]}"; do detail "$note"; done
 
     # 8
     if [[ -n $TU ]] && tdocker info >/dev/null 2>&1; then

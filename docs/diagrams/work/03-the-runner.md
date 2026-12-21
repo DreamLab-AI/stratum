@@ -28,7 +28,7 @@ sources:
   - docs/crates/stratum-runner.md
   - deploy/README.md
   - docs/design/ADR.md
-verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -49,7 +49,7 @@ The runner also checks that the box really got the memory, processor and process
 ```mermaid
 flowchart TB
     CT["controller, over runner.sock<br/>crates/stratum-runner/src/server.rs:53"]
-    RT["router, one route per call<br/>crates/stratum-runner/src/server.rs:373"]
+    RT["router, one route per call<br/>crates/stratum-runner/src/server.rs:376"]
     RN["Runner, per-owner lock<br/>crates/stratum-runner/src/service.rs:557"]
     BE["RuntimeBackend, the only way to a daemon<br/>crates/stratum-runner/src/backend.rs:306"]
     DK["DockerBackend, bollard over a Unix socket<br/>crates/stratum-runner/src/docker.rs:141"]
@@ -63,9 +63,9 @@ flowchart TB
     TD -.->|"binds shim and directory into the job"| GD
 ```
 
-**What it shows.** The controller reaches the runner only over its socket, whose mode is set to 0660 after `bind` (`crates/stratum-runner/src/server.rs:416`). Every call goes through `RuntimeBackend`, and `DockerBackend` is its one real implementation (`crates/stratum-runner/src/docker.rs:141`). The runner reads limits from a read-only mount of the tenant user's container slice, and it checks that the mount is a directory before it serves (`crates/stratum-runner/src/cli.rs:1062`). At start it also refuses a daemon with `live-restore` on, a cgroup version other than 2, a driver other than systemd, or no seccomp (`crates/stratum-runner/src/service.rs:125`, `crates/stratum-runner/src/service.rs:128`, `crates/stratum-runner/src/service.rs:131`, `crates/stratum-runner/src/service.rs:139`).
+**What it shows.** The controller reaches the runner only over its socket, whose mode is set to 0660 after `bind` (`crates/stratum-runner/src/server.rs:419`). Every call goes through `RuntimeBackend`, and `DockerBackend` is its one real implementation (`crates/stratum-runner/src/docker.rs:141`). The runner reads limits from a read-only mount of the tenant user's container slice, and it checks that the mount is a directory before it serves (`crates/stratum-runner/src/cli.rs:1062`). At start it also refuses a daemon with `live-restore` on, a cgroup version other than 2, a driver other than systemd, or no seccomp (`crates/stratum-runner/src/service.rs:125`, `crates/stratum-runner/src/service.rs:128`, `crates/stratum-runner/src/service.rs:131`, `crates/stratum-runner/src/service.rs:139`).
 
-**Why it is this way.** The runner page states the intent: the runner is the only process that talks to the tenant daemon, and nothing in a request can change how a container is confined (`docs/crates/stratum-runner.md:11`). D05 starts with one Docker implementation against a dedicated rootless daemon (`docs/design/ADR.md:25`). Putting the trait between the service and bollard lets the fake engine and the in-process fake backend stand in for a daemon in tests. The start gate directories are drawn dotted because the runner writes them and the daemon only binds them, from the same host path (`deploy/tenant-compose.gate.yml:39`).
+**Why it is this way.** The runner page states the intent: the runner is the only process that talks to the tenant daemon, and nothing in a request can change how a container is confined (`docs/crates/stratum-runner.md:11`). D05 starts with one Docker implementation against a dedicated rootless daemon (`docs/design/ADR.md:29`). Putting the trait between the service and bollard lets the fake engine and the in-process fake backend stand in for a daemon in tests. The start gate directories are drawn dotted because the runner writes them and the daemon only binds them, from the same host path (`deploy/tenant-compose.gate.yml:39`).
 
 **Invariant:** the runner treats a container as its own only if its `org.stratum.node` label equals the runner's node DID (`crates/stratum-runner/src/service.rs:569`, `crates/stratum-runner/src/service.rs:574`).
 
@@ -99,7 +99,7 @@ sequenceDiagram
 
 **What it shows.** The request is bounded and parsed before any state is touched (`crates/stratum-runner/src/server.rs:157`, `crates/stratum-runner/src/validate.rs:85`). The create then waits for its owner's turn, and only once that turn is held does it test `not_after` against the monotonic clock (`crates/stratum-runner/src/service.rs:625`, `crates/stratum-runner/src/service.rs:627`). The work after that runs in its own task, so a caller that disconnects cannot leave a container half made (`crates/stratum-runner/src/service.rs:635`). If the name already exists with the same labels and profile the create resumes it, and if either differs it is `container_identity_conflict` (`crates/stratum-runner/src/service.rs:689`, `crates/stratum-runner/src/service.rs:698`, `crates/stratum-runner/src/service.rs:703`). A failed create or start discards what the daemon made (`crates/stratum-runner/src/service.rs:742`, `crates/stratum-runner/src/service.rs:748`).
 
-**Why it is this way.** Calls for one owner run in arrival order so that a wipe or a stop never overtakes a create in flight, and a create is registered as pending before it waits so that a list cannot miss it (`crates/stratum-runner/src/service.rs:624`). The expiry test runs after the wait because a create that queued past its window must not start (`crates/stratum-runner/src/service.rs:627`). A create for a lease whose container already exists with the same identity resumes it, so the controller can send a create again by its lease ID, which is the runner's half of D06's reconcile by stable operation ID (`crates/stratum-runner/src/service.rs:703`, `docs/design/ADR.md:26`).
+**Why it is this way.** Calls for one owner run in arrival order so that a wipe or a stop never overtakes a create in flight, and a create is registered as pending before it waits so that a list cannot miss it (`crates/stratum-runner/src/service.rs:624`). The expiry test runs after the wait because a create that queued past its window must not start (`crates/stratum-runner/src/service.rs:627`). A create for a lease whose container already exists with the same identity resumes it, so the controller can send a create again by its lease ID, which is the runner's half of D06's reconcile by stable operation ID (`crates/stratum-runner/src/service.rs:703`, `docs/design/ADR.md:30`).
 
 **Invariant:** a create whose `not_after` has passed when its turn begins is refused with `create_expired` and nothing is created (`crates/stratum-runner/src/service.rs:627`).
 

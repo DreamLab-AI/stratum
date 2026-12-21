@@ -28,11 +28,11 @@ sources:
   - docs/design/agent-runtime.md
   - docs/design/ADR.md
   - docs/design/gateway-tools.md
-verified_commit: df032979d36d755a12d14405cd11313818159dd5
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
-`stratum-gateway` is a host daemon that holds the node's model API keys and gives each member a Unix socket with authorised routes and budgets (`crates/stratum-gateway/src/lib.rs:1`). The workspace has no network, so a harness reaches a model either under the member's own subscription login through the egress allowlist, or through this gateway. The gateway is the first kind of route D09 describes, the metered one (`docs/design/ADR.md:32`).
+`stratum-gateway` is a host daemon that holds the node's model API keys and gives each member a Unix socket with authorised routes and budgets (`crates/stratum-gateway/src/lib.rs:1`). The workspace has no network, so a harness reaches a model either under the member's own subscription login through the egress proxy, or through this gateway. The proxy confines a subscription route to its vendor's hosts only in its default, allowlist mode: on a single-operator node started with `--allow-any-public-host` those routes are no longer confined, and remain unmetered (`docs/design/ADR.md:17`). The gateway is the first kind of route D09 describes, the metered one (`docs/design/ADR.md:36`).
 
 A chat request goes through six steps, in this order: who, which route, consent, budget, upstream, metering (`crates/stratum-gateway/src/lib.rs:13`). The member is the socket the request arrived on and nothing in the request is read for identity. The request's `model` selects a configured route and nothing else, and no request is passed to a destination the configuration does not name.
 
@@ -40,7 +40,7 @@ Since D27 a route may have a third wire format, `api = "mcp"`, which carries the
 
 This topic does not cover TLS certificate handling beyond the dialer's address rule, the SQLite writer thread's batching, the per-provider request shaping in `shape`, or the Loom's own behaviour behind a tool route.
 
-**Drift (D09 vs profile):** D09 says no shipped profile points a harness at the gateway (`docs/design/ADR.md:32`), while the workhorse profile carries a `model-gateway-opencode` feature that sets an OpenCode provider and default model against the member's gateway socket (`deploy/workhorse/profile.toml:116`).
+**Drift (D09 vs profile):** D09 says no shipped profile points a harness at the gateway (`docs/design/ADR.md:36`), while the workhorse profile carries a `model-gateway-opencode` feature that sets an OpenCode provider and default model against the member's gateway socket (`deploy/workhorse/profile.toml:231`).
 
 **Drift (design vs code):** the runtime design describes cost-aware route selection by a nearest-neighbour selector as a sidecar (`docs/design/agent-runtime.md:50`), and this crate has no selection step: the route is the one the request's model name maps to (`crates/stratum-gateway/src/server.rs:638`), or, for a tool request, the one its path names (`crates/stratum-gateway/src/server.rs:666`).
 
@@ -62,9 +62,9 @@ Models that run on the organisation's own machines need no consent and are held 
 flowchart TB
     subgraph WSC["workspace container, no network"]
         direction TB
-        HAR["harness, OpenCode in the shipped profile<br/>deploy/workhorse/profile.toml:116"]
+        HAR["harness, OpenCode in the shipped profile<br/>deploy/workhorse/profile.toml:231"]
         MCPC["harness MCP client, opt-in profile feature<br/>deploy/gcpu/loom-tools.profile.inc.toml:22"]
-        BRG["bridge on loopback port 8119<br/>deploy/workhorse/profile.toml:97"]
+        BRG["bridge on loopback port 8119<br/>deploy/workhorse/profile.toml:212"]
     end
     subgraph HOST["host"]
         direction TB
@@ -87,13 +87,13 @@ flowchart TB
 
 **What it shows.** The harness talks to a loopback address inside its container. A bridge carries that to the member's socket, and the host daemon does everything else. Chat and tool requests share the bridge, the socket and the ledger, and differ in the upstream they reach.
 
-**Why it is this way.** The runner mounts a member's socket directory into that member's workspace alone (`crates/stratum-gateway/src/lib.rs:7`), and the key never enters the workspace. The profile sets a placeholder key because the gateway ignores whatever a harness sends as one (`deploy/workhorse/profile.toml:99`). The tool profile feature writes no header at all for the same reason (`deploy/gcpu/loom-tools.profile.inc.toml:16`). D27 chose the gateway over the MCP hub because the hub has no per-member grant, budget or ledger (`docs/design/gateway-tools.md:11`).
+**Why it is this way.** The runner mounts a member's socket directory into that member's workspace alone (`crates/stratum-gateway/src/lib.rs:7`), and the key never enters the workspace. The profile sets a placeholder key because the gateway ignores whatever a harness sends as one (`deploy/workhorse/profile.toml:214`). The tool profile feature writes no header at all for the same reason (`deploy/gcpu/loom-tools.profile.inc.toml:16`). D27 chose the gateway over the MCP hub because the hub has no per-member grant, budget or ledger (`docs/design/gateway-tools.md:11`).
 
 **Invariant:** a key appears in no log, error or answer: an upstream's 401 or 403 is replaced, and an answer that contains the route's key is withheld (`crates/stratum-gateway/src/lib.rs:43`, `crates/stratum-gateway/src/server.rs:1477`).
 
 **Invariant:** nothing the member sends selects the destination or the credential: the request target is the route's own path prefix plus a fixed suffix, the connection goes to the route's host, a tool route forwards no header of the member's, and the key is the one read from the route's `key_file` (`crates/stratum-gateway/src/server.rs:1191`, `crates/stratum-gateway/src/server.rs:1328`, `crates/stratum-gateway/src/server.rs:1222`, `crates/stratum-gateway/src/config.rs:929`).
 
-**Debt:** the model name `default` is a convention, not configuration. The operator's gateway must offer a model of that name on an OpenAI-style route, and a member not granted it gets a 404 from OpenCode until they set their own model (`deploy/workhorse/profile.toml:104`).
+**Debt:** the model name `default` is a convention, not configuration. The operator's gateway must offer a model of that name on an OpenAI-style route, and a member not granted it gets a 404 from OpenCode until they set their own model (`deploy/workhorse/profile.toml:219`).
 
 ## WS-07.2 Request path
 
@@ -142,7 +142,7 @@ stateDiagram-v2
 
 **Why it is this way.** A route that is reclassified or pointed elsewhere needs a new consent (`crates/stratum-gateway/src/consent.rs:3`). The file is re-read whenever it changes (`crates/stratum-gateway/src/consent.rs:114`), and `readyz` reports not ready when it cannot be used (`crates/stratum-gateway/src/server.rs:581`).
 
-**Tension (D09 text vs code):** D09 describes consent by a client-signed grant, while the gateway reads consent from an operator-written file, a difference the ADR itself records (`docs/design/ADR.md:32`, `crates/stratum-gateway/src/consent.rs:1`).
+**Tension (D09 text vs code):** D09 describes consent by a client-signed grant, while the gateway reads consent from an operator-written file, a difference the ADR itself records (`docs/design/ADR.md:36`, `crates/stratum-gateway/src/consent.rs:1`).
 
 **Invariant:** a local route needs no consent and a remote route with no readable consent file is refused, for a tool route as for a chat route (`crates/stratum-gateway/src/server.rs:597`, `crates/stratum-gateway/src/server.rs:698`).
 

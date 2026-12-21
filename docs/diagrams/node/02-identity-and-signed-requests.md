@@ -15,7 +15,7 @@ sources:
   - crates/stratum-node-core/src/encoding.rs
   - crates/stratum-node-core/src/error_code.rs
   - crates/stratum-node-core/src/pod_path.rs
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers
