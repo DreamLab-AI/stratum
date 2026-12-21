@@ -96,6 +96,10 @@ pub(super) struct Verifier {
     store_uid: u32,
     /// Dispatches accepted within the attestation window, with their time.
     seen: Mutex<HashMap<String, u64>>,
+    /// When this process started, in Unix seconds. `seen` is not
+    /// persisted, so an attestation the previous process could have
+    /// accepted is refused: see [`Verifier::authorise`].
+    started: u64,
 }
 
 impl Verifier {
@@ -111,6 +115,7 @@ impl Verifier {
             grants,
             store_uid,
             seen: Mutex::new(HashMap::new()),
+            started: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         };
         v.load()?;
         Ok(v)
@@ -161,12 +166,28 @@ impl Verifier {
     /// and narrows its role and expiry to the member's grant for that
     /// generation. The grants file is read on every call, so a removed
     /// grant takes effect at once.
+    ///
+    /// Replay across a restart. The record of used dispatches lives in
+    /// memory only, so an attestation signed (by the controller's clock)
+    /// before `started` + [`attest::MAX_SKEW_SECS`] is refused: a previous
+    /// process could only have accepted it at a store time before
+    /// `started`, which bounds its signing time below that by the skew
+    /// `verify` allows, while every attestation signed after it can only
+    /// ever have been seen by this process. The cost is that calls signed
+    /// in the first five seconds after a start, or in flight across it,
+    /// are refused and must be retried. This assumes the store's clock
+    /// does not step backwards across the restart and that one process
+    /// serves the team database, as the guide requires.
     fn authorise(&self, r: &mut Request, now: UnixTime) -> Result<()> {
         let json = r
             .attestation
             .as_deref()
             .context("no controller attestation on the call")?;
         let a = attest::verify(json, &self.controller, now)?;
+        ensure!(
+            a.created_at.as_secs() >= self.started.saturating_add(attest::MAX_SKEW_SECS),
+            "attestation signed before this store's restart; retry the call"
+        );
         ensure!(a.tool == "shared_memory", "attestation is for another tool");
         ensure!(
             a.actor == r.actor,
@@ -671,7 +692,10 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode");
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("mode");
         let other = std::fs::metadata(dir).expect("dir").uid().wrapping_add(1);
-        Verifier::new(&key(1).public().to_hex(), path, other).expect("verifier")
+        let mut v = Verifier::new(&key(1).public().to_hex(), path, other).expect("verifier");
+        // The store has been running for an hour at the test's time.
+        v.started = NOW - 3600;
+        v
     }
 
     /// Alice holds reader at generation 4; Mallory curator at generation 2.
@@ -866,6 +890,62 @@ mod tests {
         )
         .expect_err("not canonical");
         assert!(err.to_string().contains("attested"), "{err}");
+    }
+
+    /// A restart forgets the dispatches seen, so the restarted store must
+    /// not accept an attestation the previous process could have accepted.
+    #[test]
+    fn a_restart_does_not_reopen_a_used_dispatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = grants(dir.path());
+        let att = attestation(1, ALICE, 4, &dispatch(16), "search", NOW - 10);
+        call(
+            &first,
+            &Asserted(ALICE, 4, "reader", "search"),
+            16,
+            Some(&att),
+        )
+        .expect("first use");
+        drop(first);
+        // Restarted 5 seconds before the test's time.
+        let mut restarted = grants(dir.path());
+        restarted.started = NOW - 5;
+        let err = call(
+            &restarted,
+            &Asserted(ALICE, 4, "reader", "search"),
+            16,
+            Some(&att),
+        )
+        .expect_err("replayed after a restart");
+        assert!(err.to_string().contains("restart"), "{err}");
+        // Within the skew of the start, a fresh dispatch is refused too
+        // (the previous process could have seen one signed then).
+        let edge = attestation(1, ALICE, 4, &dispatch(17), "search", NOW - 1);
+        let err = call(
+            &restarted,
+            &Asserted(ALICE, 4, "reader", "search"),
+            17,
+            Some(&edge),
+        )
+        .expect_err("signed within the skew of the start");
+        assert!(err.to_string().contains("restart"), "{err}");
+        // From the start plus the skew, the restarted store accepts, once.
+        let fresh = attestation(1, ALICE, 4, &dispatch(18), "search", NOW);
+        call(
+            &restarted,
+            &Asserted(ALICE, 4, "reader", "search"),
+            18,
+            Some(&fresh),
+        )
+        .expect("signed after the restart window");
+        let err = call(
+            &restarted,
+            &Asserted(ALICE, 4, "reader", "search"),
+            18,
+            Some(&fresh),
+        )
+        .expect_err("then a replay");
+        assert!(err.to_string().contains("already used"), "{err}");
     }
 
     /// The store refuses a grants file its own account could rewrite.
