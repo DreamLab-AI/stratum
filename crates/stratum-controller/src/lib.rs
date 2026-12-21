@@ -350,6 +350,7 @@ mod backup;
 mod backups;
 mod boot;
 mod broker;
+mod checkpoints;
 mod clock;
 mod configs;
 mod control;
@@ -397,6 +398,7 @@ pub use backup::{
 };
 pub use backups::{BackupDeleteStage, DELETING_PREFIX as BACKUP_DELETING_PREFIX};
 pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
+pub use checkpoints::CheckpointFileError;
 #[cfg(debug_assertions)]
 pub use clock::FileClock;
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -416,10 +418,10 @@ pub use projection::{ProjectionError, CONFIG_FILE_NAME, PROJECTION_REPAIRED_ACTI
 pub use purge::{PurgeError, PurgeReport, PurgeRestsOn, PurgeRun, PurgeStage};
 pub use quota::{MEASURE_INTERVAL, SLOW_MEASUREMENT};
 pub use restore::{
-    audit_verify, restore, restore_with_pods, verify_restore, verify_restore_and_record,
-    verify_restore_with_pods, AuditVerifyError, FileRefusal, MemberSummary, RestoreError,
-    RestoreReport, RestoredInstallation, RestoredKeySummary, VerifyRestoreError,
-    VerifyRestoreReport, RESTORED_ACTION,
+    audit_verify, audit_verify_signed, restore, restore_with_pods, verify_restore,
+    verify_restore_and_record, verify_restore_with_pods, AuditVerifyError, FileRefusal,
+    MemberSummary, RestoreError, RestoreReport, RestoredInstallation, RestoredKeySummary,
+    VerifyRestoreError, VerifyRestoreReport, RESTORED_ACTION,
 };
 pub use runner_client::RunnerError;
 pub use server::{

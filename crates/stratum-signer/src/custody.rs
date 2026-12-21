@@ -26,8 +26,8 @@ use crate::keys::{
 use crate::keystore::{Created, KeyMaterial};
 use crate::secrets::Secrets;
 use crate::signer::{
-    APP_DATA_KIND, ARCHIVE_MANIFEST_DOMAIN, BACKUP_MANIFEST_DOMAIN, MAX_CHALLENGE_LEN,
-    MIN_CHALLENGE_LEN, RESTORE_PROOF_DOMAIN,
+    APP_DATA_KIND, ARCHIVE_MANIFEST_DOMAIN, AUDIT_CHECKPOINT_DOMAIN, BACKUP_MANIFEST_DOMAIN,
+    MAX_CHALLENGE_LEN, MIN_CHALLENGE_LEN, RESTORE_PROOF_DOMAIN,
 };
 use crate::wire::{
     codes, BootId, ChallengeKey, CreateKeyRequest, CreateKeyResponse, ExportResponse,
@@ -901,6 +901,15 @@ impl Custody {
                 let json = serde_json::to_string(manifest).map_err(|_| schema())?;
                 UnsignedEvent::new(APP_DATA_KIND, now)
                     .with_tag(["d", ARCHIVE_MANIFEST_DOMAIN])
+                    .with_content(json)
+            }
+            NodeSignRequest::AuditCheckpoint(checkpoint) => {
+                if checkpoint.node_did != self.node.did() {
+                    return Err(schema());
+                }
+                let json = serde_json::to_string(checkpoint).map_err(|_| schema())?;
+                UnsignedEvent::new(APP_DATA_KIND, now)
+                    .with_tag(["d", AUDIT_CHECKPOINT_DOMAIN])
                     .with_content(json)
             }
             NodeSignRequest::RestoreProof(content) => restore_proof_event(&content.challenge, now)?,

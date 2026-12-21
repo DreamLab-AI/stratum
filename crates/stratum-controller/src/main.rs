@@ -145,6 +145,12 @@ struct ServeArgs {
         requires = "provider_socket"
     )]
     provider_attestation_key: Option<PathBuf>,
+    /// Write a signed checkpoint of the audit log's end into this existing
+    /// directory once a day (UTC), as `audit-checkpoint-YYYY-MM-DD.json`.
+    /// It is of use on storage another machine holds. Check a log against
+    /// one with `stratumd audit verify --checkpoint-file`.
+    #[arg(long, env = "STRATUM_AUDIT_CHECKPOINT_DIR")]
+    audit_checkpoint_dir: Option<PathBuf>,
     /// Allow private session voice for `REVISION:SPEECH_APP:TRANSCRIPTION_APP`.
     #[arg(long, env = "STRATUM_SESSION_VOICE", requires = "provider_socket")]
     session_voice: Option<stratum_controller::SessionVoice>,
@@ -282,6 +288,11 @@ enum AuditCommand {
         /// A checkpoint `<seq>:<hex>` the chain must extend.
         #[arg(long)]
         checkpoint: Option<Checkpoint>,
+        /// A signed checkpoint file, as `serve --audit-checkpoint-dir`
+        /// writes one a day: its signature must be this node's and the
+        /// chain must extend the position in it.
+        #[arg(long, conflicts_with = "checkpoint")]
+        checkpoint_file: Option<PathBuf>,
     },
 }
 
@@ -473,6 +484,13 @@ fn serve(args: ServeArgs) -> Result<()> {
             "provider attestation key requires an absolute path"
         );
         options = options.with_provider_attestation_key(path);
+    }
+    if let Some(dir) = args.audit_checkpoint_dir {
+        anyhow::ensure!(
+            dir.is_absolute(),
+            "the audit checkpoint directory must be an absolute path"
+        );
+        options = options.with_audit_checkpoint_dir(dir);
     }
     #[cfg(debug_assertions)]
     if let Some(path) = args.test_clock_file {
@@ -750,8 +768,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 AuditCommand::Verify {
                     state_dir,
                     checkpoint,
+                    checkpoint_file,
                 },
         } => {
+            if let Some(file) = checkpoint_file {
+                let (kept, tail) = stratum_controller::audit_verify_signed(&state_dir, &file)
+                    .context("audit verification failed")?;
+                out(&format!("extends signed checkpoint {kept}"));
+                out(&format!("audit chain verified; checkpoint {tail}"));
+                return Ok(ExitCode::SUCCESS);
+            }
             let tail = stratum_controller::audit_verify(&state_dir, checkpoint)
                 .context("audit verification failed")?;
             out(&format!("audit chain verified; checkpoint {tail}"));

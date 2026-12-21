@@ -426,6 +426,23 @@ pub struct ArchiveManifest {
     pub archive: ManifestFile,
 }
 
+/// The content schema of purpose `audit_checkpoint`: the position the
+/// node's audit log had reached at `created_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditCheckpoint {
+    /// The checkpoint format name.
+    pub format: String,
+    /// The checkpoint format version.
+    pub format_version: u32,
+    /// The node whose log it is; must be the signer's node key.
+    pub node_did: DidNostr,
+    /// When the position was read.
+    pub created_at: UnixTime,
+    /// The log's tail, as `<seq>:<hex>`.
+    pub checkpoint: String,
+}
+
 /// The content schema of purpose `restore_proof`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -447,6 +464,8 @@ pub enum NodeSignRequest {
     RestoreProof(RestoreProofContent),
     /// Sign a member archive manifest.
     ArchiveManifest(ArchiveManifest),
+    /// Sign the position the audit log has reached.
+    AuditCheckpoint(AuditCheckpoint),
     /// Sign the post-quantum recipient secrets are encrypted to. The
     /// signer builds the content from its own identity; the caller sends
     /// nothing but the purpose.

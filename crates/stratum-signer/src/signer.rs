@@ -18,6 +18,9 @@ pub const BACKUP_MANIFEST_DOMAIN: &str = "stratum/backup-manifest/v1";
 /// The `d` tag value that marks a signed member archive manifest.
 pub const ARCHIVE_MANIFEST_DOMAIN: &str = "stratum/archive-manifest/v1";
 
+/// The `d` tag value that marks a signed position of the audit log.
+pub const AUDIT_CHECKPOINT_DOMAIN: &str = "stratum/audit-checkpoint/v1";
+
 /// The `d` tag value that marks a restore proof.
 pub const RESTORE_PROOF_DOMAIN: &str = "stratum/restore-proof/v1";
 
@@ -287,6 +290,31 @@ pub fn verify_archive_manifest<'e>(
     expected: &DidNostr,
 ) -> Result<&'e str, VerifyEventError> {
     check_envelope(event, expected, ARCHIVE_MANIFEST_DOMAIN)?;
+    if event.tags().len() != 1 {
+        return Err(VerifyEventError::WrongPurpose);
+    }
+    Ok(event.content())
+}
+
+/// Checks that `event` is an audit checkpoint signed by `expected` and
+/// returns its JSON.
+///
+/// The event must already be signature-checked, which every [`SignedEvent`]
+/// is. This needs no key. The running signer makes these events: see
+/// [`NodeSignRequest::AuditCheckpoint`](crate::wire::NodeSignRequest::AuditCheckpoint).
+///
+/// # Errors
+///
+/// Returns [`VerifyEventError::WrongSigner`] when another key signed it,
+/// [`VerifyEventError::WrongKind`] for a kind other than [`APP_DATA_KIND`],
+/// and [`VerifyEventError::WrongPurpose`] unless the tags are exactly
+/// `["d", AUDIT_CHECKPOINT_DOMAIN]`, which is what a manifest or a restore
+/// proof fails on.
+pub fn verify_audit_checkpoint<'e>(
+    event: &'e SignedEvent,
+    expected: &DidNostr,
+) -> Result<&'e str, VerifyEventError> {
+    check_envelope(event, expected, AUDIT_CHECKPOINT_DOMAIN)?;
     if event.tags().len() != 1 {
         return Err(VerifyEventError::WrongPurpose);
     }

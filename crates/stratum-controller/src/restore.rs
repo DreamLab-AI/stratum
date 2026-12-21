@@ -1535,6 +1535,46 @@ pub enum AuditVerifyError {
     /// The chain is inconsistent, or does not extend the checkpoint.
     #[error("audit chain verification failed")]
     Chain(#[source] AuditError),
+    /// The checkpoint file could not be read.
+    #[error("the checkpoint file could not be read")]
+    CheckpointFile(#[source] ReadFileError),
+    /// The checkpoint file is not one this node signed.
+    #[error("the checkpoint file was refused")]
+    Checkpoint(#[source] crate::checkpoints::CheckpointFileError),
+    /// The store names no node, so no signature can be checked.
+    #[error("the store names no node")]
+    NoNode,
+}
+
+/// Verifies the audit chain of the store in `state_dir`, and that it extends
+/// the position in `file`, a checkpoint the store's own node signed. Returns
+/// that position and the tail.
+///
+/// # Errors
+///
+/// [`AuditVerifyError::CheckpointFile`] when the file cannot be read,
+/// [`AuditVerifyError::Checkpoint`] when it is not this node's signed
+/// checkpoint, and the errors of [`audit_verify`].
+pub fn audit_verify_signed(
+    state_dir: &Path,
+    file: &Path,
+) -> Result<(Checkpoint, Checkpoint), AuditVerifyError> {
+    let rules = ReadRules {
+        owner_only: false,
+        max_len: crate::checkpoints::MAX_CHECKPOINT_BYTES,
+    };
+    let bytes = fsutil::read_regular(file, rules).map_err(AuditVerifyError::CheckpointFile)?;
+    let store =
+        open_for_reading(&state_dir.join(DATABASE_FILE_NAME)).map_err(AuditVerifyError::Store)?;
+    let node = store
+        .node_did()
+        .map_err(|_| AuditVerifyError::NoNode)?
+        .ok_or(AuditVerifyError::NoNode)?;
+    let kept = crate::checkpoints::parse(&bytes, &node).map_err(AuditVerifyError::Checkpoint)?;
+    let tail = store
+        .verify_audit_against(kept)
+        .map_err(AuditVerifyError::Chain)?;
+    Ok((kept, tail))
 }
 
 /// Verifies the audit chain of the store in `state_dir`, and that it extends

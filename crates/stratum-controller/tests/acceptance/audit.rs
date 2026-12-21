@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::common::{admin, apply, bind, key, output_text, stratumd, Server, THIRD_HEX};
+use crate::common::{
+    admin, apply, bind, key, loopback0, output_text, stratumd, Server, Volume, THIRD_HEX,
+};
 
 /// A bound node with several audit records, stopped, its database copied
 /// into a fresh directory. Returns the copy's state directory and the
@@ -418,4 +420,154 @@ fn tu31_audit_records_refuses_unauthorized_invalid_limits_and_leaks_no_secrets()
             "{rec}"
         );
     }
+}
+
+/// Waits for `path` to exist.
+fn appears(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} was not written",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn verify_file(state: &Path, file: &Path) -> (bool, String) {
+    let output = stratumd(&[
+        "audit".to_owned(),
+        "verify".to_owned(),
+        "--state-dir".to_owned(),
+        state.display().to_string(),
+        "--checkpoint-file".to_owned(),
+        file.display().to_string(),
+    ]);
+    (output.status.success(), output_text(&output))
+}
+
+/// One signed checkpoint a day is written to the configured directory and
+/// never replaced. A log that grew passes against it; one that was cut,
+/// rewritten or belongs to another node fails, as does an edited file.
+#[test]
+fn a_daily_signed_checkpoint_holds_the_log_to_what_it_was() {
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let volume = Volume::new();
+    let clock = stratum_controller::ManualClock::new(1_796_731_200);
+    let server = Server::try_start_with(
+        stratum_controller::ServeOptions::new(&volume.state, volume.signer_admin())
+            .with_listen(loopback0())
+            .with_audit_checkpoint_dir(away.path().to_path_buf())
+            .with_audit_checkpoint_poll(std::time::Duration::from_millis(20)),
+        &clock,
+    )
+    .expect("start");
+    let first = away.path().join("audit-checkpoint-2026-12-08.json");
+    appears(&first);
+    let written = std::fs::read(&first).expect("the first day's file");
+    bind(&server, &volume);
+    let resp = apply(
+        &server,
+        &admin(),
+        1,
+        "t",
+        &json!([{"path": "node.name", "value": "one"}]),
+    );
+    assert_eq!(resp.status, 200);
+    clock.advance(86_400);
+    let second = away.path().join("audit-checkpoint-2026-12-09.json");
+    appears(&second);
+    assert_eq!(
+        std::fs::read(&first).expect("the first day's file"),
+        written,
+        "a day's file is never replaced"
+    );
+    server.stop();
+
+    let copy = |name: &str| {
+        let state = away.path().join(name);
+        std::fs::create_dir(&state).expect("mkdir");
+        std::fs::copy(volume.state.join("stratum.db"), state.join("stratum.db")).expect("copy");
+        state
+    };
+    let state = copy("intact");
+    for file in [&first, &second] {
+        let (ok, text) = verify_file(&state, file);
+        assert!(ok, "the log extends both: {text}");
+        assert!(text.contains("extends signed checkpoint"), "{text}");
+    }
+
+    let cut = copy("cut");
+    sql(
+        &cut,
+        &["DELETE FROM audit WHERE seq = (SELECT max(seq) FROM audit)"],
+    );
+    let (ok, text) = verify(&cut, None);
+    assert!(ok, "the log alone shows nothing: {text}");
+    let (ok, text) = verify_file(&cut, &second);
+    assert!(!ok && text.contains("before checkpoint"), "{text}");
+
+    // Another node's log is a whole, valid chain written afresh.
+    let (other, other_server) = Server::fresh();
+    other_server.stop();
+    let (ok, text) = verify_file(&other.state, &first);
+    assert!(!ok && text.contains("signed by this node"), "{text}");
+
+    let edited = away.path().join("edited.json");
+    let text = String::from_utf8(written)
+        .expect("JSON")
+        .replacen("2026", "2027", 1);
+    let text = text.replacen("stratum-audit-checkpoint", "stratum-audit-checkpoinT", 1);
+    std::fs::write(&edited, text).expect("write");
+    let (ok, text) = verify_file(&state, &edited);
+    assert!(!ok && text.contains("not a signed event"), "{text}");
+}
+
+/// A log rewritten from some point on, by the same node with its own key, is
+/// a whole and valid chain. It is not the one that was signed.
+#[test]
+fn a_rewritten_log_diverges_from_its_signed_checkpoint() {
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let volume = Volume::new();
+    let clock = stratum_controller::ManualClock::new(1_796_731_200);
+    let start = || {
+        Server::try_start_with(
+            stratum_controller::ServeOptions::new(&volume.state, volume.signer_admin())
+                .with_listen(loopback0())
+                .with_audit_checkpoint_dir(away.path().to_path_buf())
+                .with_audit_checkpoint_poll(std::time::Duration::from_millis(20)),
+            &clock,
+        )
+        .expect("start")
+    };
+    let name = |server: &Server, base: u64, name: &str| {
+        let change = json!([{"path": "node.name", "value": name}]);
+        let resp = apply(server, &admin(), base, name, &change);
+        assert_eq!(resp.status, 200, "{name}");
+    };
+    let server = start();
+    bind(&server, &volume);
+    server.stop();
+    let database = volume.state.join("stratum.db");
+    let before = std::fs::read(&database).expect("the log so far");
+
+    let server = start();
+    name(&server, 1, "what-happened");
+    clock.advance(86_400);
+    let kept = away.path().join("audit-checkpoint-2026-12-09.json");
+    appears(&kept);
+    server.stop();
+    let (ok, text) = verify_file(&volume.state, &kept);
+    assert!(ok, "the true log: {text}");
+
+    std::fs::write(&database, before).expect("put the old log back");
+    let server = start();
+    name(&server, 1, "another-story");
+    name(&server, 2, "and-more-of-it");
+    server.stop();
+    let (ok, text) = verify(&volume.state, None);
+    assert!(ok, "the rewritten log alone shows nothing: {text}");
+    let (ok, text) = verify_file(&volume.state, &kept);
+    assert!(!ok && text.contains("diverges"), "{text}");
 }
