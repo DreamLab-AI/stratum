@@ -215,6 +215,8 @@ mod d22_scope {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Credentials {
         File,
+        /// Inline `env = { ... }` in the hub configuration.
+        Inline,
         None,
     }
 
@@ -234,6 +236,9 @@ mod d22_scope {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
             writeln!(server, "env_file = {:?}", file.display().to_string())
                 .expect("write to a String");
+        }
+        if credentials == Credentials::Inline {
+            server.push_str("env = { API_KEY = \"never-printed-inline\" }\n");
         }
         let config = Config::parse(&text(dir.path(), &server)).expect("valid config");
         (dir, config)
@@ -304,6 +309,28 @@ mod d22_scope {
             warnings[0].contains("consultant") && warnings[0].contains("scope = \"node\""),
             "{warnings:?}"
         );
+    }
+
+    /// Inline `env` values count as credentials: the hub cannot know which
+    /// variables are secret, so any non-empty `env` does.
+    #[test]
+    fn node_scope_with_inline_env_and_two_tenants_is_refused() {
+        for scope in [Some("node"), None] {
+            let (_dir, config) = hub(scope, Credentials::Inline);
+            assert!(config.check_tenancy(1).is_ok(), "one tenant");
+            let error = refusal(&config, 2);
+            for needle in ["D22", "consultant", "env", "is 2"] {
+                assert!(error.contains(needle), "{needle} missing from: {error}");
+            }
+            assert!(
+                !error.contains("never-printed-inline") && !error.contains("API_KEY"),
+                "never the key or value: {error}"
+            );
+        }
+        let (_dir, config) = hub(None, Credentials::Inline);
+        assert_eq!(config.scope_warnings().len(), 1, "undeclared scope named");
+        let (_dir, config) = hub(Some("member"), Credentials::Inline);
+        assert!(config.check_tenancy(2).is_ok(), "member scope");
     }
 
     #[test]

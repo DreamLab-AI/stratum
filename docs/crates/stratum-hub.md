@@ -19,11 +19,11 @@ A hub is a port of the loopback MCP hub in the owner's agentbox: the same child 
 |---|---|---|
 | `stratum-hub` | `--config <path>` (default `/etc/stratum/hub.toml`), `--check`, `--list-servers`, `--expect-servers SET`, `--max-tenants N` | Loads and validates the config. With `--check` it prints the sockets it would create and exits; a server that holds an `env_file` and declares no `scope` is named on standard error. With `--list-servers` it prints the configured server set and exits. Otherwise it binds the sockets and serves until SIGTERM or SIGINT, then stops every child and removes the sockets. |
 
-`--max-tenants N` takes the node's `membership.max_tenants` from `stratum.toml` (1 to 10000; the hub does not read that file). When N is above 1, any server of scope `node` (declared, or read so because it declares none) that holds an `env_file` is refused with a message naming D22, the server and `membership.max_tenants`, and the hub exits non-zero before it binds anything (`Config::check_tenancy` in `src/config.rs`). `stratum-host.sh check --hub-config PATH --max-tenants N` runs this as item 11 ([host README](../../deploy/host/README.md)).
+`--max-tenants N` takes the node's `membership.max_tenants` from `stratum.toml` (1 to 10000; the hub does not read that file). When N is above 1, any server of scope `node` (declared, or read so because it declares none) that holds credentials (an `env_file` or any `env` value: the hub cannot know which variables are secret, so all count) is refused with a message naming D22, the server and `membership.max_tenants`, and the hub exits non-zero before it binds anything (`Config::check_tenancy` in `src/config.rs`). `stratum-host.sh check --hub-config PATH --max-tenants N` runs this as item 11 ([host README](../../deploy/host/README.md)).
 
 The optional `--expect-servers` check runs before either inspection mode or normal startup. Use a comma-separated list such as `resident:search,per_connection:editor` or `none`. See [reviewing the server set](../../crates/stratum-hub/README.md#review-the-server-set) for its scope and limits.
 
-The library exposes `Config` (`load`, `parse`, `socket_dir`, `servers`, `socket_paths`, `resident_socket`, `check_tenancy`, `scope_warnings`), `ConfigError` (including `SharedCredentials`), `Limits`, `Scope`, `Server` (`name`, `kind`, `scope`, `scope_declared`, `holds_credential_file`), `ServerKind`, `Hub::start`, `HubHandle` (`socket_paths`, `resident_socket`, `shutdown`) and `StartError`.
+The library exposes `Config` (`load`, `parse`, `socket_dir`, `servers`, `socket_paths`, `resident_socket`, `check_tenancy`, `scope_warnings`), `ConfigError` (including `SharedCredentials`), `Limits`, `Scope`, `Server` (`name`, `kind`, `scope`, `scope_declared`, `holds_credential_file`, `holds_credentials`), `ServerKind`, `Hub::start`, `HubHandle` (`socket_paths`, `resident_socket`, `shutdown`) and `StartError`.
 
 ## Configuration
 
@@ -40,7 +40,7 @@ One TOML file, host-only. Every table refuses unknown keys. The example is `depl
 | `kind` | `resident` or `per_connection`. |
 | `command` | Absolute path. Children start with a cleared environment, so there is no `PATH` lookup. |
 | `args` | Argument list, passed as given. |
-| `env` | Table of variables, set after the allowlist. |
+| `env` | Table of variables, set after the allowlist. Under D22 any `env` value counts as a credential (see `scope`). |
 | `env_file` | Absolute path to a `KEY=value` file. Must be a regular file, owned by root or the hub's user, mode with no group or other bits (`0600`). Checked at load and at every start. |
 | `working_dir` | Absolute path; also the child's `HOME`. Without it, `HOME` is described under "A child's environment". |
 | `user` | Optional. A numeric uid, or a name from `/etc/passwd`, that the child runs as. The hub resolves it when it starts and refuses to start at all if it cannot, or if it is not root and the user is not its own. With no `group` the child gets the user's primary group from `/etc/passwd`, never the hub's. See "Running a server as another user". |
@@ -48,7 +48,7 @@ One TOML file, host-only. Every table refuses unknown keys. The example is `depl
 | `stderr` | `"count"` (default) or `"journal"`. See "A child's standard error". |
 | `idle_timeout_secs` | `per_connection` only, at least 1, default 3600. A session with no traffic in either direction for this long is closed and its child stopped. |
 | `max_connections` | `per_connection` only; default 8. |
-| `scope` | `"node"` or `"member"`; any other value is refused. `"node"`: every workspace that mounts this hub's `socket_dir` reaches the server. `"member"`: the `socket_dir` is mounted into one member's workspace only (a private hub, as in [pod applications](../guides/pod-applications.md)). The hub cannot see the mounts, so this is the operator's declaration. **No `scope` is read as `"node"`**, the reading that refuses more, and `--check` tells the operator to declare it when the server holds an `env_file`. Under D22 a `"node"` server with an `env_file` is allowed only while `membership.max_tenants` is 1 (`--max-tenants`). |
+| `scope` | `"node"` or `"member"`; any other value is refused. `"node"`: every workspace that mounts this hub's `socket_dir` reaches the server. `"member"`: the `socket_dir` is mounted into one member's workspace only (a private hub, as in [pod applications](../guides/pod-applications.md)). The hub cannot see the mounts, so this is the operator's declaration. **No `scope` is read as `"node"`**, the reading that refuses more, and `--check` tells the operator to declare it when the server holds an `env_file` or `env`. Under D22 a `"node"` server with an `env_file` or any `env` value is allowed only while `membership.max_tenants` is 1 (`--max-tenants`). |
 
 ## A child's environment
 

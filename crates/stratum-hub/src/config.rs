@@ -299,12 +299,29 @@ impl Server {
         self.scope_declared
     }
 
-    /// Whether the server is given a credential file (`env_file`). The hub
-    /// treats every `env_file` as holding credentials; `env` values are
-    /// documented as not secret.
+    /// Whether the server is given a credential file (`env_file`).
     #[must_use]
     pub fn holds_credential_file(&self) -> bool {
         self.env_file.is_some()
+    }
+
+    /// Whether the server may hold credentials, for D22: it is given an
+    /// `env_file` or a non-empty `env` table. The hub cannot know which
+    /// variables are secret, so every `env` key counts, `LOG_LEVEL` as much
+    /// as `API_KEY`.
+    #[must_use]
+    pub fn holds_credentials(&self) -> bool {
+        self.holds_credential_file() || !self.env.is_empty()
+    }
+
+    /// Where the server's possible credentials come from, for a message:
+    /// `env_file`, `env`, or both. Never a key or a value.
+    fn credential_sources(&self) -> &'static str {
+        match (self.env_file.is_some(), !self.env.is_empty()) {
+            (true, true) => "env_file and env",
+            (true, false) => "env_file",
+            _ => "env",
+        }
     }
 }
 
@@ -471,7 +488,8 @@ impl Config {
 
     /// Applies D22 for a node whose `membership.max_tenants` (in
     /// `stratum.toml`) is `max_tenants`: while the node may admit more than
-    /// one tenant, no server of [`Scope::Node`] may hold a credential file.
+    /// one tenant, no server of [`Scope::Node`] may hold credentials, that
+    /// is an `env_file` or any `env` value ([`Server::holds_credentials`]).
     ///
     /// A server with no `scope` key counts as [`Scope::Node`]. The hub has no
     /// access to the node configuration, so the caller supplies the value;
@@ -488,13 +506,14 @@ impl Config {
         let shared: Vec<String> = self
             .servers
             .iter()
-            .filter(|s| s.scope == Scope::Node && s.holds_credential_file())
+            .filter(|s| s.scope == Scope::Node && s.holds_credentials())
             .map(|s| {
+                let from = s.credential_sources();
                 if s.scope_declared {
-                    format!("{} (scope = \"node\")", s.name)
+                    format!("{} (scope = \"node\"; {from})", s.name)
                 } else {
                     format!(
-                        "{} (declares no scope, so it is read as scope = \"node\")",
+                        "{} (declares no scope, so it is read as scope = \"node\"; {from})",
                         s.name
                     )
                 }
@@ -504,30 +523,32 @@ impl Config {
             return Ok(());
         }
         Err(ConfigError::SharedCredentials(format!(
-            "node-shared hub server {} holds a credential file (env_file), and a node may not \
+            "node-shared hub server {} holds credentials (an env_file or env values, all of \
+             which count because the hub cannot tell which are secret), and a node may not \
              admit a second member while one does, but membership.max_tenants in stratum.toml \
              is {max_tenants}. Set membership.max_tenants = 1; or move the credential into a \
-             per-installation application (stratum app secret set) and remove the env_file; or, \
-             only if this hub's socket directory is mounted into one member's workspace, \
-             declare scope = \"member\" for the server",
+             per-installation application (stratum app secret set) and remove the env_file and \
+             env; or, only if this hub's socket directory is mounted into one member's \
+             workspace, declare scope = \"member\" for the server",
             shared.join(", ")
         )))
     }
 
-    /// One line for each server that holds a credential file and declares no
+    /// One line for each server that holds credentials (an `env_file` or `env`) and declares no
     /// `scope`, telling the operator it is read as `scope = "node"` and to
     /// declare it. `stratum-hub --check` prints these to standard error.
     #[must_use]
     pub fn scope_warnings(&self) -> Vec<String> {
         self.servers
             .iter()
-            .filter(|s| !s.scope_declared && s.holds_credential_file())
+            .filter(|s| !s.scope_declared && s.holds_credentials())
             .map(|s| {
                 format!(
-                    "server {} holds a credential file (env_file) and declares no scope; it is \
+                    "server {} holds credentials ({}) and declares no scope; it is \
                      read as scope = \"node\" (D22). Declare scope = \"node\" or \
                      scope = \"member\" in its [[server]] table",
-                    s.name
+                    s.name,
+                    s.credential_sources()
                 )
             })
             .collect()

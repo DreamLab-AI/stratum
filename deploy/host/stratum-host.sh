@@ -73,6 +73,10 @@ VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 HUB_CONFIG=${STRATUM_HUB_CONFIG:-}
 HUB_BIN=${STRATUM_HUB_BIN:-/usr/local/bin/stratum-hub}
 MAX_TENANTS=${STRATUM_MAX_TENANTS:-}
+# Where the shipped unit reads the hub's configuration: when it, or the unit
+# itself ($UNIT_DIR/stratum-hub.service), exists, a hub is configured on this
+# host and item 11 fails without --hub-config rather than skipping.
+HUB_DEFAULT_CONFIG=/etc/stratum/hub.toml
 # The node daemon's socket (undo --with-bridges); default /run/user/<uid>/docker.sock.
 NODE_SOCKET=${STRATUM_NODE_DOCKER_SOCKET:-}
 MEMBERS=()
@@ -1297,11 +1301,23 @@ H_NOTES=()
 # installed hub applies the rule to its own configuration
 # (stratum-hub --check --max-tenants N; crates/stratum-hub/src/config.rs,
 # Config::check_tenancy), so the script never parses TOML. Returns 0 pass,
-# 1 fail, 2 not applicable (no --hub-config).
+# 1 fail, 2 not applicable (no --hub-config and no hub on this host: neither
+# $HUB_DEFAULT_CONFIG nor $UNIT_DIR/stratum-hub.service exists). A host that
+# has either and is checked without --hub-config fails: D22 is unchecked.
 check_hub() {
-    local p=$HUB_BIN facts mode owner raw rc=0 line
+    local p=$HUB_BIN facts mode owner raw rc=0 line found=''
     H_MSG='' H_NOTES=()
-    if [[ -z $HUB_CONFIG ]]; then H_MSG="no --hub-config given; D22's rule on node-shared credentials is not checked"; return 2; fi
+    if [[ -z $HUB_CONFIG ]]; then
+        if [[ -e $HUB_DEFAULT_CONFIG || -L $HUB_DEFAULT_CONFIG ]]; then found=$HUB_DEFAULT_CONFIG
+        elif [[ -e $UNIT_DIR/stratum-hub.service || -L $UNIT_DIR/stratum-hub.service ]]; then found=$UNIT_DIR/stratum-hub.service
+        fi
+        if [[ -n $found ]]; then
+            H_MSG="a hub is configured on this host ($found exists) and no --hub-config was given, so D22's rule on node-shared credentials is unchecked; run check again with --hub-config $HUB_DEFAULT_CONFIG --max-tenants N (N is membership.max_tenants from the node's stratum.toml)"
+            return 1
+        fi
+        H_MSG="no --hub-config given and no hub on this host (neither $HUB_DEFAULT_CONFIG nor $UNIT_DIR/stratum-hub.service exists)"
+        return 2
+    fi
     if [[ -z $MAX_TENANTS ]]; then H_MSG="--hub-config needs --max-tenants: give membership.max_tenants from the node's stratum.toml"; return 1; fi
     if [[ ! -f $HUB_CONFIG || -L $HUB_CONFIG ]]; then H_MSG="$HUB_CONFIG is not a regular file"; return 1; fi
     # The binary is run as root (it must read the root-only configuration and

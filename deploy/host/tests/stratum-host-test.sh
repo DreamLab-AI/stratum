@@ -1034,8 +1034,20 @@ hub_check 2
 expect "hub_check_fails_with_the_hubs_reason" "$(rc_is 1)" "$(has 'refused by D22')" "$(has 'consultant')" \
     "$(has 'membership.max_tenants = 2')"
 
-host_eval 'HUB_CONFIG=; check_hub; rc=$?; echo "$H_MSG"; exit "$rc"'
-expect "hub_check_without_a_hub_config_is_not_applicable" "$(rc_is 2)" "$(has 'not checked')"
+# Without --hub-config, item 11 is not applicable only on a host with no hub:
+# neither the hub's configuration nor its unit is installed.
+mkdir -p -- "$CASE/nohub/units"
+host_eval 'HUB_CONFIG=; HUB_DEFAULT_CONFIG='"$CASE"'/nohub/hub.toml; UNIT_DIR='"$CASE"'/nohub/units; check_hub; rc=$?; echo "$H_MSG"; exit "$rc"'
+expect "hub_check_without_a_hub_config_or_a_hub_is_not_applicable" "$(rc_is 2)" "$(has 'no hub on this host')"
+: >"$CASE/nohub/hub.toml"
+host_eval 'HUB_CONFIG=; HUB_DEFAULT_CONFIG='"$CASE"'/nohub/hub.toml; UNIT_DIR='"$CASE"'/nohub/units; check_hub; rc=$?; echo "$H_MSG"; exit "$rc"'
+expect "hub_check_fails_when_a_hub_config_exists_and_none_was_given" "$(rc_is 1)" \
+    "$(has "$CASE/nohub/hub.toml")" "$(has "--hub-config $CASE/nohub/hub.toml --max-tenants")"
+rm -f -- "$CASE/nohub/hub.toml"
+: >"$CASE/nohub/units/stratum-hub.service"
+host_eval 'HUB_CONFIG=; HUB_DEFAULT_CONFIG='"$CASE"'/nohub/hub.toml; UNIT_DIR='"$CASE"'/nohub/units; check_hub; rc=$?; echo "$H_MSG"; exit "$rc"'
+expect "hub_check_fails_when_the_hub_unit_is_installed_and_no_config_was_given" "$(rc_is 1)" \
+    "$(has 'stratum-hub.service')" "$(has '--hub-config')"
 
 fake_hub 'exit 0'
 hub_check ''
@@ -1058,8 +1070,9 @@ host_run prepare --tenant-user t --node-user n --bridge-parent "$PARENT" --proje
 expect "hub_options_apply_only_to_check" "$(rc_is 2)" "$(has 'apply only to check')"
 
 if [[ -n ${HOST_TEST_HUB_BIN:-} ]]; then
-    # real_hub SCOPE-LINE CREDENTIALS(0|1) MAX: write hub.toml for one server
-    # `consultant` and run check_hub with the real binary.
+    # real_hub SCOPE-LINE CREDENTIALS(0 none|1 env_file|2 inline env) MAX:
+    # write hub.toml for one server `consultant` and run check_hub with the
+    # real binary.
     real_hub() {
         rm -rf -- "$HUBDIR"
         mkdir -p -- "$HUBDIR"
@@ -1072,6 +1085,7 @@ if [[ -n ${HOST_TEST_HUB_BIN:-} ]]; then
                 chmod 0600 "$HUBDIR/consultant.env"
                 printf 'env_file = "%s/consultant.env"\n' "$HUBDIR"
             fi
+            [[ $2 != 2 ]] || printf 'env = { API_KEY = "never-printed" }\n'
         } >"$HUBCONF"
         hub_check "$3"
     }
@@ -1088,6 +1102,11 @@ if [[ -n ${HOST_TEST_HUB_BIN:-} ]]; then
     expect "real_hub_missing_scope_with_credentials_is_node" "$(rc_is 1)" "$(has 'declares no scope')"
     real_hub '' 1 1
     expect "real_hub_missing_scope_is_named_in_a_note" "$(rc_is 0)" "$(has 'note: warning: server consultant')"
+    real_hub 'scope = "node"' 2 2
+    expect "real_hub_node_scope_inline_env_two_tenants_fails" "$(rc_is 1)" "$(has 'D22')" "$(has 'consultant')" \
+        "$(t lacks "$OUT" never-printed)" "$(t lacks "$OUT" API_KEY)"
+    real_hub 'scope = "member"' 2 2
+    expect "real_hub_member_scope_inline_env_two_tenants_passes" "$(rc_is 0)"
     real_hub 'scope = "tenant"' 0 1
     expect "real_hub_unknown_scope_fails" "$(rc_is 1)" "$(has 'tenant')"
 fi
