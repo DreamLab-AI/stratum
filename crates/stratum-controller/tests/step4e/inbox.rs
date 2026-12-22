@@ -113,9 +113,20 @@ fn rejection_reasons(node: &Node) -> Vec<String> {
 /// Delivers a kind 14 message from `sender` whose rumor carries one
 /// `recipient_member` tag per entry of `recipients`; returns its rumor ID.
 fn message_to(node: &Node, sender: &PeerSigner, recipients: &[&str]) -> String {
+    let tags: Vec<[&str; 2]> = recipients
+        .iter()
+        .map(|recipient| ["recipient_member", *recipient])
+        .collect();
+    let tags: Vec<&[&str]> = tags.iter().map(<[&str; 2]>::as_slice).collect();
+    message_tagged(node, sender, &tags)
+}
+
+/// Delivers a kind 14 message from `sender` whose rumor carries `extra`
+/// after its `p` tag; returns its rumor ID.
+fn message_tagged(node: &Node, sender: &PeerSigner, extra: &[&[&str]]) -> String {
     let mut tags = vec![vec!["p".to_owned(), node.did.to_hex()]];
-    for recipient in recipients {
-        tags.push(vec!["recipient_member".to_owned(), (*recipient).to_owned()]);
+    for tag in extra {
+        tags.push(tag.iter().map(|part| (*part).to_owned()).collect());
     }
     let (wrap, rumor_id) = sender.wrap(
         node.did,
@@ -195,6 +206,49 @@ fn d07_a_message_naming_a_recipient_who_is_not_an_active_member_is_refused() {
         !reasons.is_empty() && reasons.iter().all(|r| r == "recipient_not_member"),
         "the administrator's audit says why: {reasons:?}"
     );
+}
+
+/// D07: a recipient tag the node cannot take as exactly one member is
+/// refused, not stored as the node's own message: extra or missing values,
+/// and a tag name that is a near miss for `recipient_member`. Other tags
+/// are not recipients and change nothing.
+#[test]
+fn d07_a_recipient_tag_that_is_not_exact_is_refused() {
+    let s = GrantNode::start();
+    let node = &s.node;
+    let peer = PeerSigner::start();
+    let added = add_peer(node, peer.did, &[DEFAULT_FEDERATION_KIND], "both");
+    assert_eq!(added.status, 200, "add peer: {}", added.text());
+    active(node, &tenant_a());
+    let a = tenant_a().public().to_string();
+    let c = stranger().public().to_string();
+
+    let other = message_tagged(node, &peer, &[&["subject", "x"], &["e", "y", "z"]]);
+    assert_eq!(inbox_rows(node, &other), 1, "tags that name no recipient");
+    let refused: &[&[&str]] = &[
+        &["recipient_member", &a, &c],
+        &["recipient_member", &a, ""],
+        &["recipient_member"],
+        &["Recipient_Member", &a],
+        &["recipient_member ", &a],
+        &["recipient-member", &a],
+        &["recipientMember", &a],
+        &["recipient_members", &a],
+        &["recipient_membr", &a],
+        &["recipent_member", &a],
+        &["recipient", &a],
+    ];
+    for tag in refused {
+        let rumor = message_tagged(node, &peer, &[tag]);
+        assert_eq!(inbox_rows(node, &rumor), 0, "{tag:?}: not stored");
+    }
+    // A near miss beside a good tag is a second recipient, not a spare one.
+    let both = message_tagged(
+        node,
+        &peer,
+        &[&["recipient_member", &a], &["Recipient", &c]],
+    );
+    assert_eq!(inbox_rows(node, &both), 0, "a good tag and a near miss");
 }
 
 /// D07: a sender the node does not trust is refused for what it is, before

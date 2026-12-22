@@ -889,24 +889,40 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
     None
 }
 
-/// The member a rumor's `recipient_member` tag names. A tag that does not
-/// parse, or more than one, names nobody the node can check: the store
-/// refuses it, where reading it as absent would take the message as the
-/// node's own.
+/// The member a rumor's `recipient_member` tag names. The tag must be exactly
+/// the name and one DID. One that is not (no value, extra values, a value
+/// that does not parse), a repeated one, or one whose name is a near miss
+/// names nobody the node can check: the store refuses it, where reading it as
+/// absent would take the message as the node's own.
 fn named_recipient(tags: &[Vec<String>]) -> Option<NamedRecipient> {
     let mut named = tags
         .iter()
-        .filter(|tag| tag.first().map(String::as_str) == Some("recipient_member"));
+        .filter(|tag| tag.first().is_some_and(|name| means_recipient(name)));
     let first = named.next()?;
     if named.next().is_some() {
         return Some(NamedRecipient::Unreadable);
     }
-    Some(
-        first
-            .get(1)
-            .and_then(|value| value.parse().ok())
+    Some(match first.as_slice() {
+        [name, member] if name == RECIPIENT_TAG => member
+            .parse()
             .map_or(NamedRecipient::Unreadable, NamedRecipient::Member),
-    )
+        _ => NamedRecipient::Unreadable,
+    })
+}
+
+/// The rumor tag that names the member a message is for.
+const RECIPIENT_TAG: &str = "recipient_member";
+
+/// Whether a tag name is [`RECIPIENT_TAG`] or looks like a misspelling of
+/// it: with case and everything but ASCII letters and digits ignored, it
+/// starts as the tag does or ends as it does.
+fn means_recipient(name: &str) -> bool {
+    let letters: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    letters.starts_with("recip") || letters.ends_with("member")
 }
 
 /// The reasons the store rejects an inbound message for, as `'static`
