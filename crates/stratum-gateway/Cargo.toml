@@ -57,6 +57,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 stratum-gateway = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
 

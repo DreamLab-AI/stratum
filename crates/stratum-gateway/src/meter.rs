@@ -283,7 +283,248 @@ impl Lines {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use serde_json::Value;
+
     use super::*;
+
+    /// The usage reading by a whole parse into a tree, which the scan stands
+    /// in for: what it says of any JSON is what the scan must say.
+    mod by_tree {
+        use super::*;
+
+        fn count(usage: &Value, field: &str) -> Option<u64> {
+            usage.get(field).and_then(Value::as_u64)
+        }
+
+        fn from_usage(api: Api, usage: &Value) -> Reported {
+            match api {
+                Api::Openai => Reported {
+                    input: count(usage, "prompt_tokens"),
+                    output: count(usage, "completion_tokens"),
+                },
+                Api::Mcp => Reported::default(),
+                Api::Anthropic => Reported {
+                    input: count(usage, "input_tokens").map(|tokens| {
+                        ["cache_creation_input_tokens", "cache_read_input_tokens"]
+                            .iter()
+                            .filter_map(|field| count(usage, field))
+                            .fold(tokens, u64::saturating_add)
+                    }),
+                    output: count(usage, "output_tokens"),
+                },
+            }
+        }
+
+        pub(super) fn from_body(api: Api, tree: &Value) -> Reported {
+            tree.get("usage")
+                .map(|usage| from_usage(api, usage))
+                .unwrap_or_default()
+        }
+
+        pub(super) fn from_event(api: Api, tree: &Value) -> Reported {
+            let mut reported = from_body(api, tree);
+            if let Some(usage) = tree.pointer("/message/usage") {
+                reported.merge(from_usage(api, usage));
+            }
+            reported
+        }
+
+        pub(super) fn is_end(tree: &Value) -> bool {
+            tree.get("type").and_then(Value::as_str) == Some("message_stop")
+        }
+    }
+
+    /// Keys the reading looks for, some written with escapes, and others
+    /// that only look like them.
+    fn key() -> impl Strategy<Value = String> {
+        prop_oneof![
+            6 => prop::sample::select(vec![
+                "usage", "message", "type",
+                "prompt_tokens", "completion_tokens",
+                "input_tokens", "output_tokens",
+                "cache_creation_input_tokens", "cache_read_input_tokens",
+            ]).prop_map(|name| format!("\"{name}\"")),
+            1 => prop::sample::select(vec![
+                r#""\u0075sage""#, r#""usag\u0065""#, r#""prompt\u005ftokens""#,
+                r#""input\u005Ftokens""#, r#""m\u0065ssage""#, r#""typ\u0065""#,
+            ]).prop_map(str::to_owned),
+            1 => prop::sample::select(vec![
+                r#""Usage""#, r#""usage ""#, r#""\"usage\"""#, r#""usage\u0000""#, r#""""#, r#""é""#,
+            ]).prop_map(str::to_owned),
+        ]
+    }
+
+    fn scalar() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => (0_u64..5000).prop_map(|number| number.to_string()),
+            1 => any::<u64>().prop_map(|number| number.to_string()),
+            2 => prop::sample::select(vec![
+                "0", "-0", "-1", "1.0", "1.5", "0.0", "1e2", "1E+2", "10e-1", "1e300",
+                "18446744073709551615", "18446744073709551616",
+                "-9223372036854775809", "123456789012345678901234567890",
+                "true", "false", "null",
+            ]).prop_map(str::to_owned),
+            2 => prop::sample::select(vec![
+                r#""message_stop""#, r#""message\u005fstop""#, r#""12""#, r#""usage""#, r#""\\""#,
+                r#""{\"usage\":{\"prompt_tokens\":9,\"input_tokens\":9}}""#,
+                r#""\\\",\"usage\":{\"prompt_tokens\":9}""#, r#""}]\ud83d\ude00[{""#, r#""\n\t\/ü""#,
+            ]).prop_map(str::to_owned),
+        ]
+    }
+
+    fn space() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["", "", "", " ", "\t", " \r\n "])
+    }
+
+    /// The text of an object of such fields, with repeated keys as often as
+    /// they fall.
+    fn object(field: impl Strategy<Value = (String, String)>) -> impl Strategy<Value = String> {
+        prop::collection::vec((space(), field, space()), 0..6).prop_map(|fields| {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(before, (key, value), after)| {
+                    format!("{before}{key}{after}:{value}{before}")
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        })
+    }
+
+    /// A field `name` holding an object of `field`s.
+    fn named(
+        name: &'static str,
+        field: impl Strategy<Value = (String, String)>,
+    ) -> impl Strategy<Value = (String, String)> {
+        object(field).prop_map(move |value| (format!("\"{name}\""), value))
+    }
+
+    /// JSON text: mostly an object shaped somewhat like an answer, with
+    /// anything at all in it.
+    fn json() -> impl Strategy<Value = String> {
+        let value = scalar().prop_recursive(3, 24, 5, |inner| {
+            prop_oneof![
+                3 => object((key(), inner.clone())),
+                1 => prop::collection::vec(inner, 0..4)
+                    .prop_map(|items| format!("[{}]", items.join(" ,"))),
+            ]
+        });
+        let usage = || named("usage", (key(), scalar()));
+        let answer = object(prop_oneof![
+            3 => (key(), value.clone()),
+            2 => usage(),
+            1 => named("message", prop_oneof![usage(), (key(), scalar())]),
+        ]);
+        (space(), prop_oneof![9 => answer, 1 => value], space())
+            .prop_map(|(before, text, after)| format!("{before}{text}{after}"))
+    }
+
+    /// Asserts that the scan and the whole parse read `text` alike, and
+    /// returns whether there was a count to read. Text the parse refuses is
+    /// not compared.
+    fn read_alike(text: &str) -> Result<bool, TestCaseError> {
+        let Ok(tree) = serde_json::from_str::<Value>(text) else {
+            return Ok(false);
+        };
+        let mut found = false;
+        let line = format!("data:{text}");
+        for api in [Api::Openai, Api::Anthropic] {
+            let expected = by_tree::from_body(api, &tree);
+            prop_assert_eq!(
+                from_body(api, text.as_bytes()),
+                expected,
+                "{:?} {}",
+                api,
+                text
+            );
+            found |= expected != Reported::default();
+            // A line is read only when the word is in it, unescaped.
+            let expected = if text.contains("\"usage\"") {
+                by_tree::from_event(api, &tree)
+            } else {
+                Reported::default()
+            };
+            prop_assert_eq!(
+                from_line(api, line.as_bytes()),
+                expected,
+                "{:?} {}",
+                api,
+                line
+            );
+        }
+        let ends = text.contains("message_stop") && by_tree::is_end(&tree);
+        prop_assert_eq!(is_end(Api::Anthropic, text.as_bytes()), ends, "{}", text);
+        Ok(found)
+    }
+
+    #[test]
+    fn the_scan_reads_any_json_as_a_whole_parse_does() {
+        let cases = 8000;
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        let (counted, valid) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        runner
+            .run(
+                &(
+                    json(),
+                    any::<prop::sample::Index>(),
+                    "[\\[\\]{}\",:0-9 \\\\]",
+                ),
+                |(text, at, put)| {
+                    prop_assert!(serde_json::from_str::<Value>(&text).is_ok(), "{}", text);
+                    counted.set(counted.get() + u32::from(read_alike(&text)?));
+                    // The same with one character replaced: often no longer JSON,
+                    // and otherwise JSON of a shape nobody chose.
+                    let mut changed: Vec<char> = text.chars().collect();
+                    let at = at.index(changed.len());
+                    changed.splice(at..=at, put.chars());
+                    let changed: String = changed.into_iter().collect();
+                    valid.set(
+                        valid.get() + u32::from(serde_json::from_str::<Value>(&changed).is_ok()),
+                    );
+                    read_alike(&changed)?;
+                    Ok(())
+                },
+            )
+            .expect("the scan and the parse agree");
+        println!(
+            "{} with counts, {} changed and still JSON",
+            counted.get(),
+            valid.get()
+        );
+        assert!(counted.get() > cases / 8, "{} had a count", counted.get());
+        assert!(valid.get() > cases / 10, "{} were still JSON", valid.get());
+    }
+
+    /// What a whole parse refuses and the scan reads: such an answer used to
+    /// report nothing. Text that is no JSON object at all reports nothing.
+    #[test]
+    fn the_scan_reads_usage_beside_what_a_tree_cannot_hold() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for beside in ["1e999", r#""\ud800""#, &deep] {
+            let text = format!(r#"{{"x":{beside},"usage":{{"prompt_tokens":3}}}}"#);
+            assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+            assert_eq!(
+                from_body(Api::Openai, text.as_bytes()).input,
+                Some(3),
+                "{text}"
+            );
+        }
+        for broken in [
+            r#"{"usage":{"prompt_tokens":3},}"#,
+            r#"{"usage":{"prompt_tokens":3},"x":[1,]}"#,
+            r#"{"usage":{"prompt_tokens":3},"x":"\q"}"#,
+            r#"{"usage":{"prompt_tokens":03}}"#,
+            r#"{"usage":{"prompt_tokens":3}}{}"#,
+            r#"{"usage":{"prompt_tokens":3},"x":"#,
+        ] {
+            let read = from_body(Api::Openai, broken.as_bytes());
+            assert_eq!(read, Reported::default(), "{broken}");
+        }
+    }
 
     #[test]
     fn a_whole_answer_reports_usage_in_either_style() {
