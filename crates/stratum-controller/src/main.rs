@@ -289,10 +289,15 @@ enum AuditCommand {
         #[arg(long)]
         checkpoint: Option<Checkpoint>,
         /// A signed checkpoint file, as `serve --audit-checkpoint-dir`
-        /// writes one a day: its signature must be this node's and the
-        /// chain must extend the position in it.
+        /// writes one a day: its signature must be this node's, its name
+        /// that of the day it was signed for, and the chain must extend the
+        /// position in it.
         #[arg(long, conflicts_with = "checkpoint")]
         checkpoint_file: Option<PathBuf>,
+        /// The directory of those files: checks every one, that none is
+        /// missing from between them, and names the days without one.
+        #[arg(long, conflicts_with_all = ["checkpoint", "checkpoint_file"])]
+        checkpoint_dir: Option<PathBuf>,
     },
 }
 
@@ -700,6 +705,34 @@ fn pod_options(
     })
 }
 
+/// `audit verify --checkpoint-dir`: prints everything found, and fails when
+/// any of it is a problem or there is nothing to hold the log to.
+fn verify_checkpoint_dir(state_dir: &Path, dir: &Path) -> Result<ExitCode> {
+    let (report, tail) = stratum_controller::audit_verify_dir(state_dir, dir)
+        .context("audit verification failed")?;
+    out(&format!("audit chain verified; checkpoint {tail}"));
+    out(&format!("signed checkpoints {}", report.checkpoints.len()));
+    if let (Some(first), Some(last)) = (report.checkpoints.first(), report.checkpoints.last()) {
+        out(&format!("from {} to {}", first.date, last.date));
+    }
+    for gap in &report.gaps {
+        out(&format!("gap: {gap}"));
+    }
+    for problem in &report.problems {
+        out(&format!("problem: {problem}"));
+    }
+    anyhow::ensure!(
+        !report.checkpoints.is_empty(),
+        "the directory holds no signed checkpoint of this node"
+    );
+    anyhow::ensure!(
+        report.problems.is_empty(),
+        "the checkpoints show {} problem(s)",
+        report.problems.len()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve(args) => serve(*args).map(|()| ExitCode::SUCCESS),
@@ -769,12 +802,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     state_dir,
                     checkpoint,
                     checkpoint_file,
+                    checkpoint_dir,
                 },
         } => {
+            if let Some(dir) = checkpoint_dir {
+                return verify_checkpoint_dir(&state_dir, &dir);
+            }
             if let Some(file) = checkpoint_file {
                 let (kept, tail) = stratum_controller::audit_verify_signed(&state_dir, &file)
                     .context("audit verification failed")?;
-                out(&format!("extends signed checkpoint {kept}"));
+                out(&format!(
+                    "extends signed checkpoint {} of {}",
+                    kept.position, kept.date
+                ));
                 out(&format!("audit chain verified; checkpoint {tail}"));
                 return Ok(ExitCode::SUCCESS);
             }

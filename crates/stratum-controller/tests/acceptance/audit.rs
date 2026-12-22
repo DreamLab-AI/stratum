@@ -571,3 +571,174 @@ fn a_rewritten_log_diverges_from_its_signed_checkpoint() {
     let (ok, text) = verify_file(&volume.state, &kept);
     assert!(!ok && text.contains("diverges"), "{text}");
 }
+
+/// A node that writes its checkpoints into `away`, looking every 20 ms.
+fn checkpointing(volume: &Volume, away: &Path, clock: &stratum_controller::ManualClock) -> Server {
+    Server::try_start_with(
+        stratum_controller::ServeOptions::new(&volume.state, volume.signer_admin())
+            .with_listen(loopback0())
+            .with_audit_checkpoint_dir(away.to_path_buf())
+            .with_audit_checkpoint_poll(std::time::Duration::from_millis(20)),
+        clock,
+    )
+    .expect("start")
+}
+
+fn verify_dir(state: &Path, dir: &Path) -> (bool, String) {
+    let output = stratumd(&[
+        "audit".to_owned(),
+        "verify".to_owned(),
+        "--state-dir".to_owned(),
+        state.display().to_string(),
+        "--checkpoint-dir".to_owned(),
+        dir.display().to_string(),
+    ]);
+    (output.status.success(), output_text(&output))
+}
+
+/// Waits for the node to log an error that names `dir` and says `what`.
+fn logs_an_error(dir: &Path, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let dir = dir.display().to_string();
+    loop {
+        let logs = String::from_utf8_lossy(&crate::common::captured()).into_owned();
+        if logs
+            .lines()
+            .any(|line| line.contains("ERROR") && line.contains(&dir) && line.contains(what))
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no error says {what:?} of {dir}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A file that has the name of the day's checkpoint and is not it does not
+/// hide the day: the node says so each time it looks, writes the checkpoint
+/// once the file is gone, and `audit verify` names the file.
+#[test]
+fn a_file_in_the_place_of_a_checkpoint_is_reported_not_passed_over() {
+    crate::common::init_capture();
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let volume = Volume::new();
+    let clock = stratum_controller::ManualClock::new(1_796_731_200);
+    let first = away.path().join("audit-checkpoint-2026-12-08.json");
+    let second = away.path().join("audit-checkpoint-2026-12-09.json");
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&first);
+
+    std::fs::write(&second, "").expect("an empty file");
+    clock.advance(86_400);
+    logs_an_error(away.path(), "it is not a signed event");
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("problem: audit-checkpoint-2026-12-09.json: it is not a signed event"),
+        "{text}"
+    );
+
+    // Yesterday's genuine checkpoint is not today's.
+    std::fs::copy(&first, &second).expect("copy");
+    logs_an_error(away.path(), "it was signed for 2026-12-08");
+
+    std::fs::remove_file(&second).expect("remove");
+    appears(&second);
+    server.stop();
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(ok, "{text}");
+}
+
+/// A directory that cannot be written is the operator's to notice, and the
+/// log is where the node says so.
+#[test]
+fn a_checkpoint_that_cannot_be_written_is_logged_as_an_error() {
+    crate::common::init_capture();
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let missing = away.path().join("not-mounted");
+    let volume = Volume::new();
+    let clock = stratum_controller::ManualClock::new(1_796_731_200);
+    let server = checkpointing(&volume, &missing, &clock);
+    logs_an_error(&missing, "the checkpoint file could not be written");
+    server.stop();
+}
+
+/// An older checkpoint under a newer name would hide what was cut from the
+/// log since: the signed day decides.
+#[test]
+fn an_older_checkpoint_under_a_newer_name_is_refused() {
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let volume = Volume::new();
+    let clock = stratum_controller::ManualClock::new(1_796_731_200);
+    let server = checkpointing(&volume, away.path(), &clock);
+    let first = away.path().join("audit-checkpoint-2026-12-08.json");
+    let second = away.path().join("audit-checkpoint-2026-12-09.json");
+    appears(&first);
+    bind(&server, &volume);
+    clock.advance(86_400);
+    appears(&second);
+    server.stop();
+
+    let (ok, text) = verify_file(&volume.state, &second);
+    assert!(ok && text.contains("of 2026-12-09"), "{text}");
+    std::fs::copy(&first, &second).expect("copy");
+    let (ok, text) = verify_file(&volume.state, &second);
+    assert!(!ok, "{text}");
+    assert!(text.contains("it was signed for 2026-12-08"), "{text}");
+}
+
+/// Each checkpoint names the one before, across restarts. A day without one
+/// is named as a gap; a deleted one, the newest included, is a problem.
+#[test]
+fn a_missing_checkpoint_is_found_by_the_links_between_them() {
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let volume = Volume::new();
+    let clock = stratum_controller::ManualClock::new(1_796_731_200);
+    let day = |day: u32| {
+        away.path()
+            .join(format!("audit-checkpoint-2026-12-{day:02}.json"))
+    };
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&day(8));
+    clock.advance(86_400);
+    appears(&day(9));
+    server.stop();
+    // The node is off on the tenth.
+    clock.advance(2 * 86_400);
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&day(11));
+    server.stop();
+
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(ok, "{text}");
+    assert!(text.contains("signed checkpoints 3"), "{text}");
+    assert!(text.contains("from 2026-12-08 to 2026-12-11"), "{text}");
+    assert!(text.contains("gap: no checkpoint for 2026-12-10"), "{text}");
+    assert!(!text.contains("problem"), "{text}");
+
+    for (gone, says) in [
+        (9, "the checkpoint of 2026-12-11 follows a checkpoint"),
+        (
+            11,
+            "the last checkpoint the node wrote, of 2026-12-11, is missing",
+        ),
+    ] {
+        let kept = std::fs::read(day(gone)).expect("read");
+        std::fs::remove_file(day(gone)).expect("delete");
+        let (ok, text) = verify_dir(&volume.state, away.path());
+        assert!(!ok && text.contains(says), "{gone}: {text}");
+        std::fs::write(day(gone), kept).expect("put back");
+    }
+
+    // A state directory without the node's own copy, as after a restore,
+    // goes on from the newest file.
+    std::fs::remove_file(volume.state.join("audit-checkpoint-last.json")).expect("the copy");
+    clock.advance(86_400);
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&day(12));
+    server.stop();
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(ok && text.contains("signed checkpoints 4"), "{text}");
+}

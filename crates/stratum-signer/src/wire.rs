@@ -11,7 +11,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use stratum_node_core::{DidNostr, FederationRumor, Revision, Sha256Digest, SignedEvent, UnixTime};
+use stratum_node_core::{
+    DidNostr, EventId, FederationRumor, Revision, Sha256Digest, SignedEvent, UnixTime,
+};
 
 /// The file name of the administration socket in the `signer-admin` volume.
 pub const ADMIN_SOCKET_NAME: &str = "signer-admin.sock";
@@ -441,6 +443,9 @@ pub struct AuditCheckpoint {
     pub created_at: UnixTime,
     /// The log's tail, as `<seq>:<hex>`.
     pub checkpoint: String,
+    /// The event id of the checkpoint the node wrote before this one, or
+    /// `None` for its first.
+    pub previous: Option<EventId>,
 }
 
 /// The content schema of purpose `restore_proof`.
