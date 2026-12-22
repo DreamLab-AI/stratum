@@ -87,7 +87,7 @@ async fn ar19_the_references_have_one_form() {
         format!("https://pod.example/r\n{fragment}"),
         format!("https://pod.example/\u{202e}{fragment}"),
         format!("https://pod.example/é{fragment}"),
-        long("https://pod.example/", &fragment, 1025),
+        long("https://pod.example/", &fragment, 513),
     ];
     let bad_runs = [
         String::new(),
@@ -96,7 +96,7 @@ async fn ar19_the_references_have_one_form() {
         "https://".to_owned(),
         "https://pod.example/a b".to_owned(),
         "https://pod.example/\u{7f}".to_owned(),
-        long("https://pod.example/", "", 1025),
+        long("https://pod.example/", "", 513),
     ];
     let cases = bad_results
         .into_iter()
@@ -120,12 +120,12 @@ async fn ar19_the_references_have_one_form() {
     }
     let world = World::new().await;
     *world.work.outcome.lock().expect("outcome") = Ok(WorkResult {
-        result: long("https://pod.example/", &fragment, 1024),
-        run: long("https://pod.example/", "", 1024),
+        result: long("https://pod.example/", &fragment, 512),
+        run: long("https://pod.example/", "", 512),
     });
     let intent = world.intent().await;
     let outcome = world.responder().respond(&intent, NOW).await;
-    assert!(outcome.is_ok(), "1024 bytes each: {outcome:?}");
+    assert!(outcome.is_ok(), "512 bytes each: {outcome:?}");
 }
 
 #[tokio::test]
@@ -407,4 +407,63 @@ async fn ar18_a_signer_key_changed_during_the_work_is_not_asked() {
     let error = responder.respond(&intent, NOW).await.expect_err("refused");
     assert_eq!(error.code(), "wrong_target");
     assert_eq!(world.signatures(), 0, "asked");
+}
+
+fn demote(forum: &Forum) {
+    forum.state().admins.retain(|a| *a != pubkey(MAINTAINER));
+}
+
+#[tokio::test]
+async fn ar18_an_author_no_longer_an_admin_after_the_work_is_refused() {
+    let world = World::new().await;
+    world.work.then(demote);
+    let intent = world.intent().await;
+    let error = world
+        .responder()
+        .respond(&intent, NOW)
+        .await
+        .expect_err("refused");
+    assert_eq!(error.code(), "board_not_binding");
+    assert!(error.spent && !error.stored);
+    assert_eq!(world.signatures(), 0, "asked");
+}
+
+#[tokio::test]
+async fn ar27_an_author_no_longer_an_admin_after_the_signature_is_refused() {
+    let world = World::new().await;
+    let responder = world.responder();
+    let intent = world.intent().await;
+    let forum = world.forum.clone();
+    *world.signing.waiting.lock().expect("waiting") = Some(Box::new(move || demote(&forum)));
+    let error = responder.respond(&intent, NOW).await.expect_err("withheld");
+    assert_eq!(error.code(), "board_not_binding");
+    assert!(error.spent && error.stored && !error.is_retryable());
+
+    // A repeat asks again.
+    let error = responder.respond(&intent, NOW).await.expect_err("repeat");
+    assert_eq!(error.code(), "board_not_binding");
+    world.forum.state().admins.push(pubkey(MAINTAINER));
+    responder
+        .respond(&intent, NOW)
+        .await
+        .expect("an admin again");
+    assert_eq!(world.signatures(), 1, "signed again");
+}
+
+#[tokio::test]
+async fn ar27_an_unknown_author_after_the_signature_is_retryable() {
+    let world = World::new().await;
+    let responder = world.responder();
+    let intent = world.intent().await;
+    let forum = world.forum.clone();
+    *world.signing.waiting.lock().expect("waiting") =
+        Some(Box::new(move || forum.state().down = Some("author")));
+    for call in ["first", "repeat"] {
+        let error = responder.respond(&intent, NOW).await.expect_err(call);
+        assert_eq!(error.code(), "unavailable", "{call}");
+        assert!(error.spent && error.is_retryable(), "{call}");
+    }
+    world.forum.state().down = None;
+    responder.respond(&intent, NOW).await.expect("stored");
+    assert_eq!(world.signatures(), 1, "signed again");
 }

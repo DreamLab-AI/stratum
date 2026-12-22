@@ -85,11 +85,6 @@ async fn ar09_a_board_that_does_not_bind_the_column_is_refused() {
         "board_not_binding",
         "not the board asked for"
     );
-    assert_eq!(
-        code_with_board(&|u| retag(u, "p", &[&[&pubkey(DISPATCHER)]])).await,
-        "board_not_binding",
-        "author not a maintainer"
-    );
     let agent = pubkey(AGENT);
     let second = pubkey(SECOND_AGENT);
     let prompt = prompt_ref();
@@ -811,4 +806,100 @@ async fn ar03_an_empty_card_id_is_a_bad_intent() {
     .await;
     let error = world.refused_unclaimed(&responder, &intent).await;
     assert_eq!(error.code(), "bad_intent");
+}
+
+#[tokio::test]
+async fn ar09_only_a_forum_admin_sets_up_an_agent_column() {
+    // The board lists its author as a maintainer, which the author wrote.
+    let world = World::new().await;
+    world
+        .forum
+        .state()
+        .admins
+        .retain(|a| *a != pubkey(MAINTAINER));
+    let responder = world.responder();
+    let intent = world.intent().await;
+    let error = world.refused_unclaimed(&responder, &intent).await;
+    assert_eq!(error.code(), "board_not_binding");
+
+    // An admin author needs no entry in the board's own list.
+    let world = World::new().await;
+    world.forum.state().board = Some(board(&|u| retag(u, "p", &[&[&pubkey(DISPATCHER)]])).await);
+    let intent = world.intent().await;
+    let outcome = world.responder().respond(&intent, NOW).await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn ar09_an_author_whose_standing_is_unknown_is_refused() {
+    let world = World::new().await;
+    world.forum.state().down = Some("author");
+    let responder = world.responder();
+    let intent = world.intent().await;
+    let error = world.refused_unclaimed(&responder, &intent).await;
+    assert_eq!(error.code(), "unavailable");
+}
+
+/// The agent is no admin when AR8 asks and is one when AR9 does.
+struct Promoted(Forum, std::sync::atomic::AtomicBool);
+
+impl stratum_responder::ForumView for Promoted {
+    async fn gates(&self) -> Result<stratum_responder::Gates, stratum_responder::LookupError> {
+        self.0.gates().await
+    }
+    async fn agent(
+        &self,
+        key: &str,
+    ) -> Result<Option<stratum_responder::AgentRow>, stratum_responder::LookupError> {
+        self.0.agent(key).await
+    }
+    async fn is_admin(&self, key: &str) -> Result<bool, stratum_responder::LookupError> {
+        if key == pubkey(AGENT) {
+            return Ok(self.1.swap(true, std::sync::atomic::Ordering::SeqCst));
+        }
+        self.0.is_admin(key).await
+    }
+    async fn may_write(
+        &self,
+        key: &str,
+        zone: Option<&str>,
+    ) -> Result<bool, stratum_responder::LookupError> {
+        self.0.may_write(key, zone).await
+    }
+    async fn board(
+        &self,
+        _: &str,
+    ) -> Result<Option<nostr_bbs_core::NostrEvent>, stratum_responder::LookupError> {
+        Ok(Some(board_by(AGENT, NOW - 100, &keep).await))
+    }
+    async fn card_versions(
+        &self,
+        board: &str,
+        card_d: &str,
+    ) -> Result<Vec<nostr_bbs_core::NostrEvent>, stratum_responder::LookupError> {
+        self.0.card_versions(board, card_d).await
+    }
+}
+
+#[tokio::test]
+async fn ar09_an_agent_made_admin_still_sets_up_no_column() {
+    let world = World::new().await;
+    let input = CardInput {
+        board: nostr_bbs_core::board_coord(&pubkey(AGENT), "board"),
+        ..card_input()
+    };
+    let card = card_by(DISPATCHER, NOW - 50, &input, &keep).await;
+    world.forum.state().cards = vec![card.clone()];
+    let responder = stratum_responder::Responder::new(
+        config(),
+        &world.state_file(),
+        Promoted(world.forum.clone(), false.into()),
+        world.prompts.clone(),
+        world.work.clone(),
+        world.signing.clone(),
+    )
+    .expect("a responder");
+    let outcome = responder.respond(&intent_for(&card).await, NOW).await;
+    assert_eq!(outcome.err().map(|e| e.code()), Some("board_not_binding"));
+    assert_eq!(world.work.count(), 0, "the worker ran");
 }

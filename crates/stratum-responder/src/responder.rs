@@ -99,15 +99,17 @@ where
     /// The gates, the intent's own form and its target are checked, then the
     /// state file is asked about this intent. A finished one is answered with
     /// the same event, however old the intent is by now or whatever the card
-    /// has become, provided the agent still passes AR8. Otherwise the remaining
+    /// has become, provided the agent still passes AR8 and the board's author
+    /// is still a forum admin. Otherwise the remaining
     /// checks run, the intent is claimed, the worker runs, the forum is read
     /// again and the request is signed.
     ///
     /// `now` dates the request, so the date is from before the work however
     /// long that took; a signer may date it later.
     ///
-    /// The gates and the agent's standing (AR2, AR8) are checked once more
-    /// after the signature, which may have waited for a person (AR27). If
+    /// The gates, the agent's standing and the board author's (AR2, AR8, AR9)
+    /// are checked once more after the signature, which may have waited for a
+    /// person (AR27). If
     /// they fail the signed event is stored but not returned.
     ///
     /// # Errors
@@ -120,7 +122,7 @@ where
         let intent = checks::read_intent(intent)?;
         checks::targets(&intent, &self.agent, &self.signer.public_key())?;
         if let Some(entry) = self.store.lookup(&intent.id)? {
-            return self.answer(entry).await;
+            return self.answer(entry, &intent.board).await;
         }
 
         checks::in_date(&intent, now, self.max_intent_age_secs)?;
@@ -133,7 +135,7 @@ where
             .claim(&intent.id, &card.board, &card.d_tag, &card.id, now)?
         {
             Claim::Taken(held) => held,
-            Claim::Intent(entry) => return self.answer(entry).await,
+            Claim::Intent(entry) => return self.answer(entry, &intent.board).await,
             Claim::Card => return Err(Refusal::AlreadyDispatched.into()),
         };
         let outcome = match self.work(&intent, &before, prompt, now).await {
@@ -152,24 +154,29 @@ where
         })?;
         // AR27: the signer may have waited hours for a person. The claim stays
         // finished, so AR14 answers a repeat.
-        self.still_stands().await.map_err(withheld)?;
+        self.still_stands(&intent.board).await.map_err(withheld)?;
         Ok(proposal)
     }
 
-    /// AR2 and AR8.
-    async fn still_stands(&self) -> Result<(), Refusal> {
+    /// AR2, AR8 and the board's author under AR9.
+    async fn still_stands(&self, board: &str) -> Result<(), Refusal> {
         checks::gates_enforce(&self.forum).await?;
-        checks::agent_stands(&self.forum, &self.agent).await
+        self.parties_stand(board).await
+    }
+
+    /// AR8, and the board's author under AR9.
+    async fn parties_stand(&self, board: &str) -> Result<(), Refusal> {
+        checks::agent_stands(&self.forum, &self.agent).await?;
+        checks::author_stands(&self.forum, board, &self.agent).await
     }
 
     /// The answer to an intent that already has a claim.
-    async fn answer(&self, entry: Entry) -> Result<Proposal, Error> {
+    async fn answer(&self, entry: Entry, board: &str) -> Result<Proposal, Error> {
         let refusal = match entry {
             Entry::Finished(proposal) => {
-                // AR14: a revoked agent's stored request is not handed out.
-                checks::agent_stands(&self.forum, &self.agent)
-                    .await
-                    .map_err(withheld)?;
+                // AR14: a stored request is not handed out once the agent or
+                // the board's author no longer stands.
+                self.parties_stand(board).await.map_err(withheld)?;
                 return Ok(*proposal);
             }
             Entry::Live => Refusal::InProgress,

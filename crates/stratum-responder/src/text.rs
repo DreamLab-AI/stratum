@@ -3,7 +3,10 @@
 use url::Url;
 
 /// The longest reference taken, in bytes.
+/// The longest prompt reference, in bytes (AR13).
 const MAX_REFERENCE: usize = 1024;
+/// The longest result or run reference, in bytes (AR19).
+const MAX_OUTPUT_REFERENCE: usize = 512;
 
 /// An `https` URL with a host and no user information, at most
 /// [`MAX_REFERENCE`] bytes of visible ASCII. The URL parser drops some white
@@ -34,12 +37,13 @@ pub(crate) fn digest_of(reference: &str) -> Option<&str> {
 
 /// Whether `reference` is a result reference: digest in lower case (AR19).
 pub(crate) fn is_result_reference(reference: &str) -> bool {
-    digest_of(reference).is_some_and(|d| !d.bytes().any(|b| b.is_ascii_uppercase()))
+    reference.len() <= MAX_OUTPUT_REFERENCE
+        && digest_of(reference).is_some_and(|d| !d.bytes().any(|b| b.is_ascii_uppercase()))
 }
 
 /// Whether `reference` is a run reference (AR19).
 pub(crate) fn is_run_reference(reference: &str) -> bool {
-    https(reference).is_some()
+    reference.len() <= MAX_OUTPUT_REFERENCE && https(reference).is_some()
 }
 
 /// Whether `text` shows as what it holds (AR25): no control character, line or

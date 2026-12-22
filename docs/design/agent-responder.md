@@ -4,9 +4,10 @@ Proposed 22 December 2026. The Stratum half of forum ADR-2035. It relates to
 [D27](gateway-tools.md), and neither replaces nor extends it. The acceptance
 contract is [agent-responder.md](../expectations/agent-responder.md).
 
-**Status, 22 December 2026.** Decision: proposed. The owner has ruled on one
-point only: on 22 December 2026 they approved the result living on the 31402, as
-an amendment to ADR-2035 decision 3. ADR-2035 as a whole, and this record, stay
+**Status, 22 December 2026.** Decision: proposed. The owner has ruled on two
+points only, both on 22 December 2026: they approved the result living on the
+31402, as an amendment to ADR-2035 decision 3, and they ruled that only forum
+admins may set up an agent column. ADR-2035 as a whole, and this record, stay
 proposed. Implementation: built as a library, for simulation only. Activation:
 inactive; nothing in a node starts it.
 
@@ -37,8 +38,9 @@ worker is given the card as the responder read it.
 
 It checks the intent, the agent, the board and the card; claims the intent
 durably; runs the work; reads the facts that can change again; asks for the
-signature; and, because a signer may wait for a person, checks the gates and
-the agent once more before it returns the event. A refusal before the claim leaves the intent usable.
+signature; and, because a signer may wait for a person, checks the gates, the
+agent and the board author's standing once more before it returns the event. A
+refusal before the claim leaves the intent usable.
 A claimed intent is never run again automatically.
 
 ```mermaid
@@ -75,6 +77,13 @@ sequenceDiagram
 
 The path from the person to the responder, and from the responder to the relay,
 needs a transport that does not exist.
+
+## Who sets up an agent column
+
+Only a forum admin (owner's ruling, 2026-12-22). The responder asks the forum
+whether the board's author is an admin now, before it runs the work, after it,
+after the signature and before it returns a stored request. The author must not
+be the agent. What the board lists as its maintainers is not asked.
 
 ## Who signs what
 
@@ -174,17 +183,17 @@ check, and a kanban decision carries no call digest to satisfy it.
   Whether to require a different person waits for the owner's ruling.
 - The request is dated with the time given to `respond`, which is before the
   work. A signer that refuses old dates refuses the result of a long run; the
-  unmerged forum signer's default is five minutes.
+  forum signer's default is five minutes.
 - The future of `respond` is not `Send`, so a host cannot hand it to
   `tokio::spawn`.
 - `card_version` records the version worked from. The forum client has to warn
   the approver when the card has changed since; that is not built.
 - The approval binds the request, which names the result. Nothing makes the
   approver fetch or read it.
-- The default policy of the forum's agent signer (unmerged, may change) does not
-  name kind 31402, limits an event to eight tags and a tag value to 256 bytes,
-  and limits content to 4,000 bytes. The request carries ten tags, and a
-  reference may be up to 1,024 bytes.
+- The default policy of the forum's agent signer refuses this request: it does
+  not name kind 31402, limits an event to eight tags and a tag value to 256
+  bytes, and limits content to 4,000 bytes. The request carries ten tags, and a
+  result or run reference may be up to 512 bytes.
 - The tier of the case is what the kit's request builder declares. Board `tp-*`
   tags (ADR-2035 decision 4) are not handled.
 - The claim lock is local to one host.
@@ -194,10 +203,9 @@ check, and a kanban decision carries no call digest to satisfy it.
 - A worker has no time limit, and nothing limits how many run at once.
 - After a crash nobody is told that an intent stopped, unless the same intent is
   handed in again.
-- The board's author is not checked for write access to the board's zone.
-  Whoever writes the board chooses the prompt.
-- After the signature only the gates and the agent are read again. A card or
-  board that changes while the signer waits is not noticed by the responder.
+- After the signature only the gates, the agent and the board author's standing
+  are read again. A card or board that changes while the signer waits is not
+  noticed by the responder.
   The client's warning against `card_version` is not built.
 - A title or approval column id with a double quotation mark is refused.
 - The five tags are provisional and may change when the kit takes them.
@@ -211,9 +219,8 @@ it is met:
 
 - the owner accepts ADR-2035;
 - the prompt fetcher has its own host rules;
-- the responder checks the board author's right to configure the agent, refuses a
-  state file open to others, reports an empty or missing one, limits a worker's
-  time and number, and reports stopped intents;
+- the responder refuses a state file open to others, reports an empty or
+  missing one, limits a worker's time and number, and reports stopped intents;
 - both relay gates run at `enforce`, and the relay advertises both;
 - the kit carries the five tags;
 - the kit's approval request names the card's text (`card_text`), so that an
@@ -221,7 +228,10 @@ it is met:
 - the responder is pinned to that kit and folds the board's own card versions
   with it;
 - the kit gives each intent its own `d`;
-- the forum's agent signer is merged and its policy allows kind 31402;
+- the forum's agent signer (merged, forum PR 216) is given a policy that allows
+  this request, which its defaults refuse;
+- the responder uses a signer entry separate from any that serves a forum
+  section;
 - the forum client shows the result, warns when the card has changed since
   `card_version`, and writes `pending_move`;
 - a transport, a real worker and an operator runbook are reviewed;
@@ -233,7 +243,7 @@ checklist.
 ## Review trigger
 
 Before any mode other than `simulation` is added; when the kit carries the five
-tags or an intent `d`; when the forum's agent signer merges or its default
-policy changes; when the relay advertises the kanban gate; when the owner
+tags or an intent `d`; when the default policy of the forum's agent signer
+changes; when the relay advertises the kanban gate; when the owner
 rules on a dispatcher approving their own card; or if a proposal asks for one
 decision to cover a card move and a vault change.

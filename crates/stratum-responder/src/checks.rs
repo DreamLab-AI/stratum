@@ -218,6 +218,21 @@ pub(crate) async fn agent_stands(forum: &impl ForumView, agent: &str) -> Result<
     Ok(())
 }
 
+/// AR9: only a forum admin sets up an agent column, so the board's author is
+/// one now and is not the agent. What the board says about its author is not
+/// asked. `coordinate` is the board's, and names that author.
+pub(crate) async fn author_stands(
+    forum: &impl ForumView,
+    coordinate: &str,
+    agent: &str,
+) -> Result<(), Refusal> {
+    let (_, author, _) = parse_coord(coordinate).ok_or(Refusal::BoardNotBinding)?;
+    if author == agent || !forum.is_admin(author).await.map_err(unavailable)? {
+        return Err(Refusal::BoardNotBinding);
+    }
+    Ok(())
+}
+
 /// AR9: the prompt reference of the one `agent_col` for `column`, which names
 /// `agent`. A tag without one gives an empty reference, which no intent carries.
 fn binding<'a>(event: &'a NostrEvent, column: &str, agent: &str) -> Option<&'a str> {
@@ -301,9 +316,8 @@ pub(crate) async fn inspect(
     agent_stands(forum, agent).await?;
     // AR9. The card's column is the one of the version the person dispatched.
     // The board's author is asked about first: that needs no card.
-    let (board_event, board) = board
-        .filter(|(_, b)| b.pubkey != agent && b.maintainers.contains(&b.pubkey))
-        .ok_or(Refusal::BoardNotBinding)?;
+    let (board_event, board) = board.ok_or(Refusal::BoardNotBinding)?;
+    author_stands(forum, &intent.board, agent).await?;
     let versions = forum
         .card_versions(&intent.board, &intent.card_d)
         .await
