@@ -196,9 +196,11 @@ intent is answered after steps 1 to 3:
 Nothing retries a claimed intent. A person moves the card again, which makes a
 new card version.
 
-**The state file is what prevents a second run.** If it is lost, or replaced by
-a new or older copy, an intent that is still in date can run and be signed
-again.
+**The state file is what prevents a second run.** If it is lost, emptied, or
+replaced by a new or older copy, an intent that is still in date can run and be
+signed again, and nothing warns of it. The mode of a file that already exists is
+not checked. Further limits are in the
+[design](../design/agent-responder.md).
 
 After the signature only the gates and the agent are read again. A card or board
 that changes while the signer waits is not noticed by the responder. The

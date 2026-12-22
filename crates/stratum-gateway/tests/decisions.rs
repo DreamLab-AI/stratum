@@ -407,6 +407,38 @@ async fn g58_a_decision_that_is_not_the_approvers_is_refused() {
 
 /// A member whose own key is a listed approver cannot approve its own call,
 /// not even one that another key asks for. Another approver still can.
+/// The id does not cover the signature, so only the strict check sees its case.
+#[tokio::test]
+async fn g58_a_signature_in_upper_case_hexadecimal_is_refused() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let (owner, agent, now) = (signer(1), alice_key(), Now::noon());
+    let gateway = gateway(dir.path(), &fake, &enforce(&owner), &now);
+    let alice = socket(dir.path(), &agent.id);
+    let request = agent.request(&digest(&agent.id, "{}"));
+    let approval = owner.answer(&request, "approve", NOON);
+    let upper = |event: &Value| {
+        let mut event = event.clone();
+        let sig = event["sig"].as_str().expect("a signature").to_uppercase();
+        event["sig"] = json!(sig);
+        event
+    };
+    for (request, response) in [
+        (upper(&request), approval.clone()),
+        (request.clone(), upper(&approval)),
+    ] {
+        let cited = json!({"request": request, "response": response});
+        let got = post(&alice, PATH, &tool_call(&json!({}), Some(&cited))).await;
+        assert_eq!(reason(&got), "bad_signature");
+    }
+    assert!(fake.seen().is_empty(), "nothing was sent");
+
+    let cited = json!({"request": request, "response": approval});
+    post(&alice, PATH, &tool_call(&json!({}), Some(&cited))).await;
+    assert_eq!(fake.seen().len(), 1, "the same decision in lower case");
+    gateway.shutdown().await;
+}
+
 #[tokio::test]
 async fn g58_a_member_cannot_approve_its_own_call() {
     let dir = scratch();

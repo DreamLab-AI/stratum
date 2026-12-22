@@ -188,8 +188,14 @@ check, and a kanban decision carries no call digest to satisfy it.
 - The tier of the case is what the kit's request builder declares. Board `tp-*`
   tags (ADR-2035 decision 4) are not handled.
 - The claim lock is local to one host.
-- The state file is what prevents a second run. If it is lost or replaced, an
-  intent that is still in date can run again.
+- The state file is what prevents a second run. If it is lost, replaced or
+  emptied, an intent that is still in date can run again, and nothing warns of
+  it. The mode of a file that already exists is not checked.
+- A worker has no time limit, and nothing limits how many run at once.
+- After a crash nobody is told that an intent stopped, unless the same intent is
+  handed in again.
+- The board's author is not checked for write access to the board's zone.
+  Whoever writes the board chooses the prompt.
 - After the signature only the gates and the agent are read again. A card or
   board that changes while the signer waits is not noticed by the responder.
   The client's warning against `card_version` is not built.
@@ -205,6 +211,9 @@ it is met:
 
 - the owner accepts ADR-2035;
 - the prompt fetcher has its own host rules;
+- the responder checks the board author's right to configure the agent, refuses a
+  state file open to others, reports an empty or missing one, limits a worker's
+  time and number, and reports stopped intents;
 - both relay gates run at `enforce`, and the relay advertises both;
 - the kit carries the five tags;
 - the kit's approval request names the card's text (`card_text`), so that an

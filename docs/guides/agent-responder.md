@@ -38,6 +38,9 @@ it is met.
 
 - [ ] The owner has accepted forum ADR-2035.
 - [ ] The prompt fetcher has its own host rules.
+- [ ] The responder checks the board author's right to configure the agent,
+      refuses a state file open to others, reports an empty or missing one,
+      limits a worker's time and number, and reports stopped intents.
 - [ ] Both relay gates (panel binding and kanban approval) run at `enforce`, and
       the relay advertises both.
 - [ ] The forum kit carries the `agent_col`, `prompt`, `result`, `run` and
@@ -85,5 +88,5 @@ approved move.
 
 Keep the responder's [state file](../crates/stratum-responder.md#state-file)
 and the signer's log for the record. The state file is what prevents a second
-run: if it is lost or replaced, an intent that is still in date can run again. Do not delete a claim to make an intent run
+run: if it is lost, emptied or replaced, an intent that is still in date can run again. Do not delete a claim to make an intent run
 again; move the card instead.

@@ -145,7 +145,7 @@ The prompt fetcher must have its own host rules: the address it is given comes
 from a board, and the responder checks only its form and the digest of the
 bytes.
 
-None of these is met by this slice: the owner accepts ADR-2035; both relay gates
+None of these is met by this slice: the owner accepts ADR-2035; the responder checks the board author's right to configure the agent, refuses a state file open to others, reports an empty or missing one, limits a worker's time and number, and reports stopped intents; both relay gates
 run at `enforce`, and the relay advertises both; the kit carries the five tags,
 its approval request names the card's text (`card_text`) so that an approval covers that text only, the responder is pinned to that
 kit and folds the board's own card versions with it, and the kit gives each intent its own `d` (kind 38000 is addressable, so without one a
