@@ -42,6 +42,8 @@ pub(crate) fn removed(grace_days: u64) -> (Volume, PodStandIn, Node) {
     std::fs::write(dir.join("photos").join("2026").join("a.jpg"), b"jpeg").expect("file");
     std::fs::write(dir.join("card"), b"card").expect("file");
     std::fs::write(pods.join(format!("{pk}.meta.json")), b"{}").expect("meta");
+    // What the pod server leaves if it is killed while it writes `<pk>.acl`.
+    std::fs::write(pods.join(leftover(&pk)), b"half an acl").expect("leftover");
     std::fs::create_dir(pods.join(format!("{pk}x"))).expect("neighbour dir");
     std::fs::write(pods.join(format!("{pk}x")).join("keep"), b"not a's").expect("neighbour");
     std::fs::write(pods.join(format!("{pk}0.acl")), b"not a's either").expect("neighbour file");
@@ -56,14 +58,23 @@ pub(crate) fn removed(grace_days: u64) -> (Volume, PodStandIn, Node) {
     (volume, pod, node)
 }
 
+/// The temporary file of an interrupted write of `<pk>.acl`.
+fn leftover(pk: &str) -> String {
+    format!(".{pk}.acl.solid-pod-tmp-6f9619ff-8b86-4d01-b42d-00cf4fc964ff")
+}
+
 /// Everything under the pod data root except A's own entries.
 fn others(volume: &Volume, a: &DidNostr) -> Vec<(String, String)> {
     let pk = a.to_hex();
     snapshot(&volume.pods)
         .into_iter()
         .filter(|(path, _)| {
-            let rest = path.strip_prefix("pods/").unwrap_or(path);
+            let rest = path
+                .strip_prefix("pods/")
+                .or_else(|| path.strip_prefix(".server/pod-owners/"))
+                .unwrap_or(path);
             !(rest == pk
+                || rest == leftover(&pk)
                 || rest.starts_with(&format!("{pk}/"))
                 || rest.starts_with(&format!("{pk}.")))
         })
@@ -140,10 +151,16 @@ fn e3a_18_purge_deletes_exactly_that_key() {
     let report = run.finish(at(PURGE_AT)).expect("finish");
     assert_eq!(
         report.deleted,
-        [pk.clone(), format!("{pk}.acl"), format!("{pk}.meta.json")],
+        [
+            leftover(&pk),
+            pk.clone(),
+            format!("{pk}.acl"),
+            format!("{pk}.meta.json")
+        ],
         "deleted"
     );
     assert!(entries_of(&volume, &a).is_empty(), "nothing of A's remains");
+    assert_eq!(mine(&volume, &a), [], "the owner record included");
     assert_eq!(others(&volume, &a), before, "everything else untouched");
     assert_eq!(
         purge_records(&volume.state),
@@ -367,6 +384,7 @@ fn e3a_18_a_purge_killed_at_each_stage_finishes_when_run_again() {
         assert!(again.is_resumed(), "{stage}: resumes");
         again.finish(at(PURGE_AT + 1)).expect("finish");
         assert!(entries_of(&volume, &a).is_empty(), "{stage}: all gone");
+        assert_eq!(mine(&volume, &a), [], "{stage}: the owner record included");
         assert_eq!(others(&volume, &a), before, "{stage}: nothing else touched");
         let records: Vec<String> = purge_records(&volume.state)
             .into_iter()
@@ -609,6 +627,7 @@ fn e3a_18_the_purge_command() {
         format!("rests on archive waived by {}", admin().public()),
         format!("deleted pods/{pk}"),
         format!("deleted pods/{pk}.acl"),
+        format!("deleted .server/pod-owners/{pk}"),
         "backups and archives still hold their copies".to_owned(),
     ] {
         assert!(stdout.contains(&line), "prints {line:?}: {stdout}");
@@ -785,4 +804,49 @@ fn entries_of_did(volume: &Volume, did: &DidNostr) -> Vec<String> {
         .into_iter()
         .filter(|name| name == &pk || name.starts_with(&format!("{pk}.")))
         .collect()
+}
+
+/// The owner record is found without following a link: a `.server` or
+/// `pod-owners` that is a link, or a record that is not a directory, is
+/// refused with nothing deleted, in the pod or behind the link.
+#[test]
+fn e3a_18_an_owner_record_behind_a_link_is_refused() {
+    for linked in [".server", ".server/pod-owners", "record"] {
+        let (volume, _pod, node) = removed(0);
+        let a = tenant_a().public();
+        node.stop();
+        let linked = match linked {
+            "record" => format!(".server/pod-owners/{}", a.to_hex()),
+            other => other.to_owned(),
+        };
+        let at_path = volume.pods.join(&linked);
+        let elsewhere = volume.dir.path().join("elsewhere");
+        std::fs::rename(&at_path, &elsewhere).expect("move it away");
+        std::os::unix::fs::symlink(&elsewhere, &at_path).expect("link");
+        let before = (snapshot(&volume.pods), snapshot(&elsewhere));
+        let run = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("begin");
+        let refused = run.finish(at(PURGE_AT));
+        assert!(
+            matches!(refused, Err(PurgeError::NotPodData(_))),
+            "{linked}: {refused:?}"
+        );
+        assert_eq!(
+            (snapshot(&volume.pods), snapshot(&elsewhere)),
+            before,
+            "{linked}: nothing deleted"
+        );
+    }
+}
+
+/// A provisioning cut short after the owner record and before the pod
+/// leaves only the record; purge removes it.
+#[test]
+fn e3a_18_an_owner_record_without_a_pod_is_purged() {
+    let (volume, _pod, node) = removed(0);
+    let a = tenant_a().public();
+    node.stop();
+    std::fs::remove_dir_all(volume.pods.join("pods")).expect("no pods at all");
+    let run = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("begin");
+    run.finish(at(PURGE_AT)).expect("finish");
+    assert_eq!(mine(&volume, &a), [], "nothing of A's remains");
 }

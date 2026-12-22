@@ -17,7 +17,8 @@
 //! 3. [`PurgeRun::finish`] deletes the key's pod data
 //!    ([`crate::poddata`]) relative to one opened `pods/` descriptor, never
 //!    following a symbolic link and never crossing a mount point, syncs
-//!    `pods/`, and appends `purge.done`. Where the kernel reports no mount
+//!    `pods/`, and appends `purge.done`. The pod server's owner record,
+//!    `.server/pod-owners/<pk>/`, goes last, before the sync. Where the kernel reports no mount
 //!    IDs, or an entry with a pod data name has another type, it refuses
 //!    with nothing deleted.
 //!
@@ -48,7 +49,7 @@ pub enum PurgeStage {
     Listed,
     /// One top-level entry, named here relative to `pods/`, is deleted.
     Removed(String),
-    /// Every entry is deleted; `pods/` is not synced.
+    /// Every entry and the owner record are deleted; `pods/` is not synced.
     Emptied,
     /// `pods/` is synced; `purge.done` is not recorded.
     Synced,
@@ -135,6 +136,9 @@ pub struct PurgeReport {
     /// The top-level entries this run deleted, relative to `pods/`; empty
     /// when an earlier, interrupted run had already deleted everything.
     pub deleted: Vec<String>,
+    /// The pod server's owner record this run deleted, relative to the pod
+    /// data root; `None` when there was none.
+    pub owner_record: Option<String>,
 }
 
 /// A purge that has begun: the lock is held and `purge.begun` recorded.
@@ -258,6 +262,7 @@ impl PurgeRun {
                 .iter()
                 .map(|name| name.to_string_lossy().into_owned())
                 .collect(),
+            owner_record: deleted.owner_record,
         })
     }
 }

@@ -11,6 +11,15 @@
 //! the `pod_data_present` test all go through it, so a key that is a name
 //! prefix of another entry (`<pk>x`, `<pk>0.acl`) never matches.
 //!
+//! Purge alone also removes two things that name the member and are not pod
+//! data, so nothing else counts or copies them:
+//!
+//! - the pod server's record of who owns the pod, the directory
+//!   `.server/pod-owners/<pk>/`, which it writes when it provisions one
+//!   (`solid-pod-rs-server` 0.5.0-alpha.29 and later);
+//! - `pods/.<pk>.<suffix>.solid-pod-tmp-<id>`, the temporary file left when
+//!   the pod server is killed while it writes `<pk>.<suffix>`.
+//!
 //! The names alone decide presence: any entry with a matching name, of any
 //! type, makes the data present, which fails closed. Archive, purge and
 //! the quota measurement also require each type: `<pk>` must be a
@@ -64,6 +73,17 @@ pub(crate) fn is_pod_entry(name: &[u8], pk: &str) -> bool {
         Some([b'.', suffix @ ..]) => !suffix.is_empty(),
         _ => false,
     }
+}
+
+/// Whether `name`, an entry of `pods/`, is what an interrupted write of one
+/// of the member's metadata files left: `.<pk>.<suffix>.solid-pod-tmp-<id>`.
+fn is_interrupted_write(name: &[u8], pk: &str) -> bool {
+    const MARK: &[u8] = b".solid-pod-tmp-";
+    name.strip_prefix(b".")
+        .and_then(|rest| rest.strip_prefix(pk.as_bytes()))
+        .is_some_and(|rest| {
+            rest.starts_with(b".") && rest.windows(MARK.len()).skip(1).any(|part| part == MARK)
+        })
 }
 
 /// What `statx` (or `fstatat`) says about one entry, never following a
@@ -195,6 +215,60 @@ fn open_pods(pod_data_dir: &Path) -> io::Result<Option<OwnedFd>> {
     }
 }
 
+/// The directory of the pod server's owner records, relative to the pod data
+/// root.
+const OWNERS_DIR: &str = ".server/pod-owners";
+
+/// Opens `<pod_data_dir>/.server/pod-owners`, following no link below the
+/// root. `Ok(None)` when it does not exist: a pod server before
+/// 0.5.0-alpha.29 kept no owner record.
+fn open_owners(pod_data_dir: &Path) -> Result<Option<OwnedFd>, SelectError> {
+    let mut dir = rustix::fs::openat(
+        CWD,
+        pod_data_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mut shown = String::new();
+    for part in OWNERS_DIR.split('/') {
+        if !shown.is_empty() {
+            shown.push('/');
+        }
+        shown.push_str(part);
+        let name = CString::new(part).map_err(io::Error::other)?;
+        dir = match open_dir_at(dir.as_fd(), &name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                return Err(SelectError::WrongType {
+                    name: shown,
+                    found: kind_name(meta_at(dir.as_fd(), &name)?.kind),
+                    wanted: kind_name(FileType::Directory),
+                })
+            }
+            Err(err) => return Err(io::Error::from(err).into()),
+        };
+    }
+    Ok(Some(dir))
+}
+
+/// `did`'s owner record in the open `.server/pod-owners`, checked to be a
+/// directory; `None` when there is none.
+fn owner_record(owners: BorrowedFd<'_>, did: &DidNostr) -> Result<Option<CString>, SelectError> {
+    let name = CString::new(did.to_hex()).map_err(io::Error::other)?;
+    match meta_at(owners, &name) {
+        Ok(meta) if meta.kind == FileType::Directory => Ok(Some(name)),
+        Ok(meta) => Err(SelectError::WrongType {
+            name: format!("{OWNERS_DIR}/{}", display(&name)),
+            found: kind_name(meta.kind),
+            wanted: kind_name(FileType::Directory),
+        }),
+        Err(err) if err.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// The names in `dir`, without `.` and `..`.
 fn list(dir: BorrowedFd<'_>) -> io::Result<Vec<CString>> {
     let mut names = Vec::new();
@@ -228,9 +302,9 @@ pub(crate) enum SelectError {
     /// An entry has a pod data name but not the type pod data has: `<pk>`
     /// that is not a directory, or `<pk>.<suffix>` that is not a regular
     /// file. It is not pod data; nothing was read or deleted.
-    #[error("pods/{name} is a {found}, not a {wanted}: it is not pod data; move it away by hand")]
+    #[error("{name} is a {found}, not a {wanted}: it is not pod data; move it away by hand")]
     WrongType {
-        /// The entry, relative to `pods/`.
+        /// The entry, relative to the pod data root.
         name: String,
         /// What it is.
         found: &'static str,
@@ -280,13 +354,39 @@ fn select_in(pods: BorrowedFd<'_>, did: &DidNostr) -> Result<Vec<(CString, Meta)
         };
         if meta.kind != wanted {
             return Err(SelectError::WrongType {
-                name: display(&name),
+                name: format!("{PODS_DIR}/{}", display(&name)),
                 found: kind_name(meta.kind),
                 wanted: kind_name(wanted),
             });
         }
         selected.push((name, meta));
     }
+    Ok(selected)
+}
+
+/// What purge removes from the open `pods/`: [`select_in`]'s entries and the
+/// files interrupted writes of them left.
+fn select_for_purge(
+    pods: BorrowedFd<'_>,
+    did: &DidNostr,
+) -> Result<Vec<(CString, Meta)>, SelectError> {
+    let pk = did.to_hex();
+    let mut selected = Vec::new();
+    for name in list(pods)? {
+        if is_interrupted_write(name.to_bytes(), &pk) {
+            let meta = meta_at(pods, &name)?;
+            if meta.kind != FileType::RegularFile {
+                return Err(SelectError::WrongType {
+                    name: format!("{PODS_DIR}/{}", display(&name)),
+                    found: kind_name(meta.kind),
+                    wanted: kind_name(FileType::RegularFile),
+                });
+            }
+            selected.push((name, meta));
+        }
+    }
+    selected.sort_by(|(a, _), (b, _)| a.cmp(b));
+    selected.extend(select_in(pods, did)?);
     Ok(selected)
 }
 
@@ -496,7 +596,8 @@ pub(crate) enum DeleteStage {
     Listed,
     /// One top-level entry, named here, has been removed.
     Removed(OsString),
-    /// Every entry is removed; `pods/` is not yet synced.
+    /// Every entry and the owner record are removed; `pods/` is not yet
+    /// synced.
     Emptied,
 }
 
@@ -545,9 +646,12 @@ impl From<SelectError> for DeleteError {
 pub(crate) struct Deleted {
     /// The top-level entries removed, relative to `pods/`.
     pub(crate) entries: Vec<OsString>,
+    /// The owner record removed, relative to the pod data root.
+    pub(crate) owner_record: Option<String>,
 }
 
-/// Deletes `did`'s pod data, then syncs `pods/` (E3a.18).
+/// Deletes `did`'s pod data, what interrupted writes of it left, and last
+/// the pod server's owner record, then syncs `pods/` (E3a.18).
 ///
 /// `pods/` is opened once; every removal is relative to a descriptor,
 /// never follows a symbolic link (a link is removed, not its target), and
@@ -570,36 +674,58 @@ pub(crate) fn delete(
     did: &DidNostr,
     hook: &mut dyn FnMut(&DeleteStage) -> ControlFlow<()>,
 ) -> Result<Deleted, DeleteError> {
-    let Some(pods) = open_pods(pod_data_dir)? else {
-        return Ok(Deleted {
-            entries: Vec::new(),
-        });
-    };
+    let pods = open_pods(pod_data_dir)?;
+    let owners = open_owners(pod_data_dir)?;
     let at = |hook: &mut dyn FnMut(&DeleteStage) -> ControlFlow<()>, stage: DeleteStage| match hook(
         &stage,
     ) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => Err(DeleteError::Stopped(stage)),
     };
-    let root = meta_at(pods.as_fd(), c"")?;
-    if root.mount.is_none() {
-        return Err(DeleteError::MountUnknown(".".to_owned()));
-    }
-    let names: Vec<CString> = select_in(pods.as_fd(), did)?
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+    // Everything is examined before anything is removed.
+    let known_mount = |dir: &OwnedFd, shown: &str| match meta_at(dir.as_fd(), c"")? {
+        Meta { mount: None, .. } => Err(DeleteError::MountUnknown(shown.to_owned())),
+        root => Ok(root),
+    };
+    let entries = match &pods {
+        Some(pods) => Some((
+            pods,
+            known_mount(pods, ".")?,
+            select_for_purge(pods.as_fd(), did)?,
+        )),
+        None => None,
+    };
+    let record = match &owners {
+        Some(owners) => match owner_record(owners.as_fd(), did)? {
+            Some(name) => Some((owners, known_mount(owners, OWNERS_DIR)?, name)),
+            None => None,
+        },
+        None => None,
+    };
     at(hook, DeleteStage::Listed)?;
-    let mut removed = Vec::with_capacity(names.len());
-    for name in names {
-        remove_entry(pods.as_fd(), &name, &root)?;
-        let name = OsString::from_vec(name.into_bytes());
-        removed.push(name.clone());
-        at(hook, DeleteStage::Removed(name))?;
+    let mut removed = Vec::new();
+    if let Some((pods, root, names)) = entries {
+        for (name, _) in names {
+            remove_entry(pods.as_fd(), &name, &root)?;
+            let name = OsString::from_vec(name.into_bytes());
+            removed.push(name.clone());
+            at(hook, DeleteStage::Removed(name))?;
+        }
+    }
+    let mut owner_record = None;
+    if let Some((owners, root, name)) = record {
+        remove_entry(owners.as_fd(), &name, &root)?;
+        rustix::fs::fsync(owners).map_err(io::Error::from)?;
+        owner_record = Some(format!("{OWNERS_DIR}/{}", display(&name)));
     }
     at(hook, DeleteStage::Emptied)?;
-    rustix::fs::fsync(&pods).map_err(io::Error::from)?;
-    Ok(Deleted { entries: removed })
+    if let Some(pods) = &pods {
+        rustix::fs::fsync(pods).map_err(io::Error::from)?;
+    }
+    Ok(Deleted {
+        entries: removed,
+        owner_record,
+    })
 }
 
 fn display(name: &CStr) -> String {
@@ -828,6 +954,29 @@ mod tests {
         ] {
             assert!(
                 !is_pod_entry(name.as_bytes(), PK),
+                "does not match {name:?}"
+            );
+        }
+    }
+
+    /// An interrupted write of one of the member's metadata files matches;
+    /// a neighbour's, or another dotted name, does not.
+    #[test]
+    fn interrupted_writes_match_exactly() {
+        let other = PK.replace("79be", "79bf");
+        assert!(super::is_interrupted_write(
+            format!(".{PK}.acl.solid-pod-tmp-1").as_bytes(),
+            PK
+        ));
+        for name in [
+            format!(".{PK}"),
+            format!(".{PK}.acl"),
+            format!(".{PK}0.acl.solid-pod-tmp-1"),
+            format!(".{other}.acl.solid-pod-tmp-1"),
+            format!("{PK}.acl.solid-pod-tmp-1"),
+        ] {
+            assert!(
+                !super::is_interrupted_write(name.as_bytes(), PK),
                 "does not match {name:?}"
             );
         }
