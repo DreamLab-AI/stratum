@@ -3758,6 +3758,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nostr-bbs-core",
+ "proptest",
  "rusqlite",
  "rustix",
  "rustls",

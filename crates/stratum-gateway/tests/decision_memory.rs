@@ -142,7 +142,11 @@ async fn peak(table: &str, body: &str) -> (u64, Vec<String>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn g60_a_call_that_needs_a_decision_costs_no_more_memory_than_one_that_does_not() {
-    let enforce = format!("mode = \"enforce\"\napprovers = [\"{}\"]", common::BOB);
+    let approver = stratum_node_core::NostrSecretKey::from_hex(&"01".repeat(32)).expect("a key");
+    let enforce = format!(
+        "mode = \"enforce\"\napprovers = [\"{}\"]",
+        approver.public().to_hex()
+    );
     let room = BODY - 512;
     let arguments = |size: usize| format!(r#""arguments":{}"#, dear(size));
     let cited = |size: usize| {

@@ -642,6 +642,45 @@ fn a_clock_set_back_and_corrected_forks_no_checkpoints() {
     assert!(text.contains("gap: no checkpoint for 2026-12-09"), "{text}");
 }
 
+/// A history carried on twice from one point: the node went on from an old
+/// state with its newest file out of sight, and the file then came back.
+#[test]
+fn a_forked_history_fails_the_check_as_a_fork() {
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let volume = Volume::new();
+    let clock = stratum_controller::ManualClock::new(1_796_731_200);
+    let file = |name: &str| {
+        away.path()
+            .join(format!("audit-checkpoint-2026-12-{name}.json"))
+    };
+    let copy = volume.state.join("audit-checkpoint-last.json");
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&copy);
+    let first = std::fs::read(&copy).expect("the first copy");
+    clock.advance(86_400);
+    appears(&file("09"));
+    server.stop();
+
+    let second = std::fs::read(file("09")).expect("the second file");
+    std::fs::remove_file(file("09")).expect("out of sight");
+    std::fs::write(&copy, first).expect("the old state");
+    clock.advance(86_400);
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&file("10"));
+    server.stop();
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(ok, "one history so far: {text}");
+
+    std::fs::write(file("09"), second).expect("back again");
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("fork: the checkpoints of 2026-12-09 and 2026-12-10 are both number 2"),
+        "{text}"
+    );
+    assert!(text.contains("0 problem(s) and 1 fork(s)"), "{text}");
+}
+
 /// The node's own copy of its last checkpoint can be behind, when the node
 /// stopped before writing it, or gone. The next one is linked right all the
 /// same, and the copy is made good.

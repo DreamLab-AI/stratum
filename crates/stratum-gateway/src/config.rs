@@ -16,7 +16,8 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
+use stratum_node_core::DidNostr;
 use zeroize::Zeroizing;
 
 /// Longest path `bind(2)` and `connect(2)` accept for a Unix socket, without
@@ -493,6 +494,7 @@ pub struct ToolDecisions {
     pub mode: DecisionMode,
     /// The public keys, 64 lower-case hex characters each, whose approval
     /// counts. With none, no decision is accepted.
+    #[serde(deserialize_with = "read_approvers")]
     pub approvers: BTreeSet<String>,
     /// Seconds after it is signed that an approval may be used (default
     /// 3600).
@@ -509,13 +511,36 @@ impl Default for ToolDecisions {
     }
 }
 
+/// Reads `approvers`. What is wrong with an entry is said by its position and
+/// never by its value: the likeliest mistake is a secret key.
+fn read_approvers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let toml::Value::Array(entries) = toml::Value::deserialize(deserializer)? else {
+        return Err(de::Error::custom(
+            "tool_decisions: approvers must be a list; what is there is not shown, as it may be a \
+             secret key",
+        ));
+    };
+    let mut approvers = BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let key = entry
+            .as_str()
+            .filter(|text| DidNostr::from_hex(text).is_ok())
+            .ok_or_else(|| {
+                de::Error::custom(format!(
+                    "tool_decisions: entry {} of approvers is not a public key as 64 lower-case \
+                     hex characters; it is not shown, as it may be a secret key",
+                    index + 1
+                ))
+            })?;
+        approvers.insert(key.to_owned());
+    }
+    Ok(approvers)
+}
+
 impl ToolDecisions {
     fn validate(&self) -> Result<(), ConfigError> {
-        if let Some(bad) = self.approvers.iter().find(|key| !is_valid_member(key)) {
-            return Err(invalid(format!(
-                "tool_decisions: approver {bad:?} is not 64 lower-case hex characters"
-            )));
-        }
         if self.max_age_secs == 0 {
             return Err(invalid("tool_decisions: max_age_secs must be at least 1"));
         }
@@ -738,8 +763,8 @@ impl Config {
 
         let mut members = Vec::with_capacity(raw.member.len());
         let mut ids = BTreeSet::new();
-        for entry in raw.member {
-            let member = validate_member(entry, &route_names)?;
+        for (index, entry) in raw.member.into_iter().enumerate() {
+            let member = validate_member(index + 1, entry, &route_names)?;
             if !ids.insert(member.id.clone()) {
                 return Err(invalid(format!("member {} is listed twice", member.id)));
             }
@@ -1301,13 +1326,15 @@ fn read_key_file(path: &Path) -> Result<Secret, String> {
 }
 
 fn validate_member(
+    position: usize,
     raw: RawMember,
     route_names: &BTreeMap<String, usize>,
 ) -> Result<Member, ConfigError> {
     let id = raw.id;
     if !is_valid_member(&id) {
         return Err(invalid(format!(
-            "member id {id:?} must be 64 lower-case hex characters (the member's public key)"
+            "member {position}: id must be 64 lower-case hex characters (the member's public key); \
+             it is not shown, as it may be a secret key"
         )));
     }
     let short = &id[..8];

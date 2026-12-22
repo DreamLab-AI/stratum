@@ -259,7 +259,6 @@ pub fn describe(config: &Config) -> Result<Vec<String>, StartError> {
     Ok(lines)
 }
 
-/// The mode of `[tool_decisions]`, and the tools it bears on.
 /// The approvers' keys, one a line, so that an operator can go through them.
 fn describe_approvers(config: &Config) -> impl Iterator<Item = String> + '_ {
     config.tool_decisions.approvers.iter().map(|key| {
@@ -273,6 +272,7 @@ fn describe_approvers(config: &Config) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+/// The mode of `[tool_decisions]`, and the tools it bears on.
 fn describe_decisions(config: &Config) -> String {
     let rules = &config.tool_decisions;
     let named: BTreeSet<String> = config
