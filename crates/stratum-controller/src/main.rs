@@ -661,6 +661,9 @@ fn purge(state_dir: &Path, pod_data_dir: &Path, member: &DidNostr) -> Result<Exi
     for entry in &report.deleted {
         out(&format!("deleted pods/{entry}"));
     }
+    if let Some(record) = &report.owner_record {
+        out(&format!("deleted {record}"));
+    }
     out(&format!(
         "purged {} generation {}; backups and archives still hold their copies",
         report.did, report.generation
