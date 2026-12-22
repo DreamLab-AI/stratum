@@ -459,6 +459,70 @@ impl Member {
     }
 }
 
+/// What the gateway does about a tool call that needs a signed decision and
+/// does not cite one that approves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DecisionMode {
+    /// Log what would be refused, and carry the call.
+    #[default]
+    Report,
+    /// Refuse the call.
+    Enforce,
+}
+
+impl DecisionMode {
+    /// The mode as the configuration writes it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+/// The `[tool_decisions]` table: how calls of a tool that needs a decision,
+/// or that has no class, are treated. Without the table the gateway reports.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct ToolDecisions {
+    /// Report (the default) or enforce.
+    pub mode: DecisionMode,
+    /// The public keys, 64 lower-case hex characters each, whose approval
+    /// counts. With none, no decision is accepted.
+    pub approvers: BTreeSet<String>,
+    /// Seconds after it is signed that an approval may be used (default
+    /// 3600).
+    pub max_age_secs: u64,
+}
+
+impl Default for ToolDecisions {
+    fn default() -> Self {
+        Self {
+            mode: DecisionMode::Report,
+            approvers: BTreeSet::new(),
+            max_age_secs: 3600,
+        }
+    }
+}
+
+impl ToolDecisions {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(bad) = self.approvers.iter().find(|key| !is_valid_member(key)) {
+            return Err(invalid(format!(
+                "tool_decisions: approver {bad:?} is not 64 lower-case hex characters"
+            )));
+        }
+        if self.max_age_secs == 0 {
+            return Err(invalid("tool_decisions: max_age_secs must be at least 1"));
+        }
+        Ok(())
+    }
+}
+
 /// A validated gateway configuration.
 ///
 /// Built only by [`Config::parse`] or [`Config::load`], so holding one means
@@ -473,6 +537,7 @@ pub struct Config {
     pub(crate) ca_file: PathBuf,
     pub(crate) consent_file: Option<PathBuf>,
     pub(crate) limits: Limits,
+    pub(crate) tool_decisions: ToolDecisions,
     pub(crate) routes: Vec<Route>,
     pub(crate) members: Vec<Member>,
     /// Set only by the tests' constructor: a `remote` route may then be plain
@@ -494,6 +559,8 @@ struct RawConfig {
     consent_file: Option<PathBuf>,
     #[serde(default)]
     limits: Limits,
+    #[serde(default)]
+    tool_decisions: ToolDecisions,
     #[serde(default)]
     route: Vec<RawRoute>,
     #[serde(default)]
@@ -625,6 +692,7 @@ impl Config {
         let raw: RawConfig =
             toml::from_str(text).map_err(|e| ConfigError::Parse(e.message().to_owned()))?;
         raw.limits.validate()?;
+        raw.tool_decisions.validate()?;
         let socket_mode = parse_mode(&raw.socket_mode)?;
         check_dir_setting("socket_dir", &raw.socket_dir)?;
         check_dir_setting("state_dir", &raw.state_dir)?;
@@ -687,6 +755,7 @@ impl Config {
             ca_file,
             consent_file: raw.consent_file,
             limits: raw.limits,
+            tool_decisions: raw.tool_decisions,
             routes,
             members,
             loopback_remote: rules == Rules::Tests,
@@ -732,6 +801,19 @@ impl Config {
     #[must_use]
     pub fn database_path(&self) -> PathBuf {
         self.state_dir.join("usage.sqlite")
+    }
+
+    /// The decisions already used, `<state_dir>/decisions.sqlite`. The file
+    /// exists only once the gateway has run in enforce mode.
+    #[must_use]
+    pub fn decisions_path(&self) -> PathBuf {
+        self.state_dir.join("decisions.sqlite")
+    }
+
+    /// How calls that need a signed decision are treated.
+    #[must_use]
+    pub fn tool_decisions(&self) -> &ToolDecisions {
+        &self.tool_decisions
     }
 
     /// The file consent is read from, if one is configured.

@@ -33,12 +33,23 @@ ca_file = "/etc/ssl/certs/ca-certificates.crt"
 # (gateway-consent.example.toml). Without it no remote route is usable.
 consent_file = "/etc/stratum/gateway-consent.toml"
 
+# Tools of an mcp route that publish, spend, delete, send or change access,
+# or that this release gives no class. Without the table a call of one is
+# carried and logged. A gateway older than the table refuses a file with it.
+# Read docs/crates/stratum-gateway.md ("Tool classes") before "enforce".
+# [tool_decisions]
+# mode = "report"          # or "enforce"
+# A member who holds a listed key can approve its own calls: list only keys
+# of people who are not members here.
+# approvers = ["<64 lower-case hex: a key whose kind-31403 approval counts>"]
+# max_age_secs = 3600
+
 # Bounds, all optional. Shown with their defaults.
 [limits]
 # One request body, and the body bytes in hand at once: for one member, and
 # for every member together. A request counts from before its body is read
 # until it has been sent, so these bound the memory members can make the
-# gateway hold: about twice max_in_flight_bytes at the very worst.
+# gateway hold: about five times max_in_flight_bytes at the very worst.
 max_request_bytes = 4194304
 max_in_flight_bytes_per_member = 16777216
 max_in_flight_bytes = 268435456

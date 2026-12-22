@@ -25,6 +25,7 @@ use crate::backup::{
     BACKUP_POD_ARCHIVE,
 };
 use crate::boot::DATABASE_FILE_NAME;
+use crate::checkpoints::{CheckpointDirReport, SignedCheckpoint};
 use crate::fsutil::{self, DirGuard, ReadFileError, ReadRules};
 use crate::podarchive::{self, PodArchiveError};
 use crate::projection;
@@ -1535,6 +1536,69 @@ pub enum AuditVerifyError {
     /// The chain is inconsistent, or does not extend the checkpoint.
     #[error("audit chain verification failed")]
     Chain(#[source] AuditError),
+    /// The checkpoint file is not this node's for the day in its name.
+    #[error("the checkpoint file was refused")]
+    Checkpoint(#[source] crate::checkpoints::CheckpointFileError),
+    /// The checkpoint directory could not be listed.
+    #[error("the checkpoint directory could not be read")]
+    CheckpointDir(#[source] std::io::Error),
+    /// The store names no node, so no signature can be checked.
+    #[error("the store names no node")]
+    NoNode,
+}
+
+/// Opens the store in `state_dir` to verify it against checkpoints its node
+/// signed.
+fn open_signed(
+    state_dir: &Path,
+) -> Result<(stratum_store::Store, stratum_node_core::DidNostr), AuditVerifyError> {
+    let store =
+        open_for_reading(&state_dir.join(DATABASE_FILE_NAME)).map_err(AuditVerifyError::Store)?;
+    let node = store
+        .node_did()
+        .map_err(|_| AuditVerifyError::NoNode)?
+        .ok_or(AuditVerifyError::NoNode)?;
+    Ok((store, node))
+}
+
+/// Verifies the audit chain of the store in `state_dir`, and that it extends
+/// the position in `file`, a checkpoint the store's own node signed for the
+/// day in the file's name. Returns that checkpoint and the tail.
+///
+/// # Errors
+///
+/// [`AuditVerifyError::Checkpoint`] when the file is not this node's signed
+/// checkpoint for that day, and the errors of [`audit_verify`].
+pub fn audit_verify_signed(
+    state_dir: &Path,
+    file: &Path,
+) -> Result<(SignedCheckpoint, Checkpoint), AuditVerifyError> {
+    let (store, node) = open_signed(state_dir)?;
+    let kept = crate::checkpoints::read_file(file, &node).map_err(AuditVerifyError::Checkpoint)?;
+    let tail = store
+        .verify_audit_against(kept.position)
+        .map_err(AuditVerifyError::Chain)?;
+    Ok((kept, tail))
+}
+
+/// Verifies the audit chain of the store in `state_dir`, then holds it to
+/// every checkpoint file in `dir`, and the files to each other. Returns what
+/// was found and the tail; the report's `problems` are for the caller to act
+/// on.
+///
+/// # Errors
+///
+/// [`AuditVerifyError::CheckpointDir`] when `dir` cannot be listed, and the
+/// errors of [`audit_verify`].
+pub fn audit_verify_dir(
+    state_dir: &Path,
+    dir: &Path,
+) -> Result<(CheckpointDirReport, Checkpoint), AuditVerifyError> {
+    let (store, node) = open_signed(state_dir)?;
+    let tail = store.verify_audit().map_err(AuditVerifyError::Chain)?;
+    let report = crate::checkpoints::check_dir(&store, state_dir, dir, &node)
+        .map_err(AuditVerifyError::CheckpointDir)?;
+    Ok((report, tail))
 }
 
 /// Verifies the audit chain of the store in `state_dir`, and that it extends

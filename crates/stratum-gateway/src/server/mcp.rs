@@ -11,12 +11,15 @@
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{header, Response, StatusCode};
+use nostr_bbs_core::governance::canonical_json_string;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
 
 use super::{invalid_request, Answer, Fields, Reply};
-use crate::config::Route;
+use crate::config::{DecisionMode, Route, ToolDecisions};
+use crate::decision::{self, Call, Decision, CITATION_KEY};
+use crate::tool_class::{needs_decision, tool_class, ToolClass};
 
 /// Methods that are forwarded.
 const METHODS: [&str; 4] = ["initialize", "ping", "tools/list", "tools/call"];
@@ -26,6 +29,13 @@ const METHODS: [&str; 4] = ["initialize", "ping", "tools/list", "tools/call"];
 const NOTIFICATIONS: [&str; 2] = ["notifications/initialized", "notifications/cancelled"];
 /// JSON-RPC's code for a method the server does not have.
 const METHOD_NOT_FOUND: i64 = -32601;
+/// The first of the codes JSON-RPC leaves to a server: the call was read and
+/// is refused until a decision allows it.
+const DECISION_REQUIRED: i64 = -32000;
+
+/// The longest arguments, and the longest citation, read for a decision. It
+/// keeps such a call no dearer in memory than any other of the largest size.
+const MAX_DECIDED_BYTES: usize = 64 * 1024;
 
 /// The longest `id` a request may have, as JSON text.
 const MAX_ID_BYTES: usize = 1024;
@@ -55,6 +65,25 @@ pub(super) struct Rpc {
 pub(super) struct Message {
     pub(super) call: Rpc,
     pub(super) body: Vec<u8>,
+    /// The decision that lets it be sent, once that is spent. Set only in
+    /// enforce mode, for a tool that needs one.
+    pub(super) cited: Option<Cited>,
+}
+
+/// What a tool call is held to besides its route's list.
+pub(super) struct Gate<'a> {
+    pub(super) member: &'a str,
+    pub(super) rules: &'a ToolDecisions,
+    /// Unix seconds.
+    pub(super) now: i64,
+}
+
+/// A decision that approves a call, and the answer if it was used before.
+pub(super) struct Cited {
+    pub(super) decision: Decision,
+    /// The digest of the call it approves.
+    pub(super) digest: String,
+    pub(super) used: Local,
 }
 
 /// A request the gateway answers itself, and the name of that decision.
@@ -96,11 +125,144 @@ fn not_carried(id: &str, message: &str, why: &'static str) -> Local {
     }
 }
 
-/// Reads and checks one request body against `route`.
+/// HTTP 200 with a JSON-RPC error that says a decision is needed, why the one
+/// cited (if any) does not do, and the digest a decision must carry.
+fn undecided(id: &str, reason: &'static str, digest: Option<&str>) -> Local {
+    let error = serde_json::json!({
+        "code": DECISION_REQUIRED,
+        "message": "this tool needs a signed decision for exactly this call",
+        "data": {"stratum": "decision_required", "reason": reason, "call_digest": digest},
+    });
+    let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{error}}}"#);
+    Local {
+        decision: "decision_required",
+        reply: whole(StatusCode::OK, body.into_bytes()),
+    }
+}
+
+/// Takes the citation of a decision out of `params._meta`, so that it never
+/// reaches an upstream. A `_meta` it was alone in goes with it.
+fn take_citation(params: &mut Fields) -> Option<String> {
+    let mut meta = params.read::<Fields>("_meta")?.ok()?;
+    let cited = meta.0.remove(CITATION_KEY)?;
+    if meta.0.is_empty() {
+        params.remove("_meta");
+    } else {
+        params.set("_meta", &meta.0);
+    }
+    Some(cited.get().to_owned())
+}
+
+/// A call that its citation approves.
+struct Decided {
+    decision: Decision,
+    digest: String,
+    /// The arguments as they were hashed, if the call has any.
+    arguments: Option<String>,
+}
+
+/// Whether `cited` approves this call. `Err` is the reason, and the digest a
+/// decision must carry when it could be worked out.
+///
+/// The digest needs the arguments as a tree, which takes some two hundred
+/// times their length for the worst text. So only arguments of at most
+/// [`MAX_DECIDED_BYTES`] are read; longer ones are refused by length.
+fn decide(
+    tool: &str,
+    params: &Fields,
+    route: &Route,
+    gate: &Gate<'_>,
+    cited: Option<&str>,
+) -> Result<Decided, (&'static str, Option<String>)> {
+    let sent = params.0.get("arguments");
+    if sent.is_some_and(|raw| raw.get().len() > MAX_DECIDED_BYTES) {
+        return Err(("arguments_too_long", None));
+    }
+    let arguments = sent
+        .map_or(Ok(Value::Null), |raw| serde_json::from_str(raw.get()))
+        .map_err(|_| ("unreadable_arguments", None))?;
+    let digest = Call {
+        member: gate.member,
+        route: &route.name,
+        tool,
+        arguments: &arguments,
+    }
+    .digest();
+    let verified = match cited {
+        None => Err("no_decision"),
+        Some(cited) if cited.len() > MAX_DECIDED_BYTES => Err("malformed"),
+        Some(cited) => decision::verify(cited, &digest, gate.member, gate.rules, gate.now),
+    };
+    match verified {
+        Err(reason) => Err((reason, Some(digest))),
+        Ok(decision) => Ok(Decided {
+            decision,
+            digest,
+            arguments: sent.is_some().then(|| canonical_json_string(&arguments)),
+        }),
+    }
+}
+
+/// Holds a call of `tool` to its class. `Ok(None)` when it may go as it is.
+///
+/// In enforce mode a decided call is cut to what the decision is about: its
+/// name and its arguments, written as they were hashed. A repeated key, a
+/// number two parsers read differently or a field beside `arguments` then
+/// cannot make the upstream do something other than what was approved.
+fn hold_to_class(
+    id_text: &str,
+    tool: &str,
+    params: &mut Fields,
+    route: &Route,
+    gate: &Gate<'_>,
+) -> Result<Option<Cited>, Local> {
+    let cited = take_citation(params);
+    let class = tool_class(tool);
+    if !needs_decision(class) {
+        return Ok(None);
+    }
+    let verdict = if cited.is_none() && gate.rules.mode == DecisionMode::Report {
+        // The report needs no digest, so the arguments are not read at all.
+        Err(("no_decision", None))
+    } else {
+        decide(tool, params, route, gate, cited.as_deref())
+    };
+    if gate.rules.mode == DecisionMode::Report {
+        tracing::warn!(
+            member = &gate.member[..8],
+            route = %route.name,
+            tool,
+            class = class.map_or("unclassified", ToolClass::as_str),
+            decision = verdict.as_ref().map_or_else(|(reason, _)| *reason, |_| "approved"),
+            would_refuse = verdict.is_err(),
+            "a tool that needs a decision was called; tool_decisions reports and does not refuse"
+        );
+        return Ok(None);
+    }
+    let Decided {
+        decision,
+        digest,
+        arguments,
+    } = verdict.map_err(|(reason, digest)| undecided(id_text, reason, digest.as_deref()))?;
+    params
+        .0
+        .retain(|name, _| matches!(name.as_str(), "name" | "arguments"));
+    if let Some(arguments) = arguments {
+        params.set_raw("arguments", arguments);
+    }
+    Ok(Some(Cited {
+        used: undecided(id_text, "already_used", Some(&digest)),
+        decision,
+        digest,
+    }))
+}
+
+/// Reads and checks one request body against `route`, and a tool call
+/// against its class.
 ///
 /// The body to send is rebuilt from the fields that were checked, so what
 /// the upstream receives is exactly what was read, at both levels.
-pub(super) fn read_message(body: &[u8], route: &Route) -> Result<Message, Local> {
+pub(super) fn read_message(body: &[u8], route: &Route, gate: &Gate<'_>) -> Result<Message, Local> {
     let Ok(mut fields) = serde_json::from_slice::<Fields>(body) else {
         return Err(bad(
             "the body must be one JSON-RPC message, an object of at most 128 fields; the \
@@ -141,8 +303,9 @@ pub(super) fn read_message(body: &[u8], route: &Route) -> Result<Message, Local>
         ));
     }
     let mut tool = None;
+    let mut cited = None;
     if method == "tools/call" {
-        let Some(Ok(params)) = fields.read::<Fields>("params") else {
+        let Some(Ok(mut params)) = fields.read::<Fields>("params") else {
             return Err(bad("params of tools/call must be an object"));
         };
         let Some(Ok(name)) = params.read::<String>("name") else {
@@ -155,6 +318,12 @@ pub(super) fn read_message(body: &[u8], route: &Route) -> Result<Message, Local>
                 "tool_not_allowed",
             ));
         }
+        cited = hold_to_class(&id_text, &name, &mut params, route, gate)?;
+        if cited.is_some() {
+            fields
+                .0
+                .retain(|name, _| matches!(name.as_str(), "jsonrpc" | "id" | "method" | "params"));
+        }
         // The upstream is sent the nested fields that were checked.
         fields.set("params", &params.0);
         tool = Some(name);
@@ -162,6 +331,7 @@ pub(super) fn read_message(body: &[u8], route: &Route) -> Result<Message, Local>
     Ok(Message {
         call: Rpc { id, method, tool },
         body: fields.to_body(),
+        cited,
     })
 }
 

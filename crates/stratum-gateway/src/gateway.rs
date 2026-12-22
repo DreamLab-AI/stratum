@@ -1,5 +1,6 @@
 //! Starting and stopping the gateway.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,12 +8,14 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::config::{Api, Config, Locality};
+use crate::config::{Api, Config, DecisionMode, Locality};
 use crate::consent::{Consents, Verdict};
+use crate::decision::Spent;
 use crate::ledger::{Clock, Ledger, LedgerError};
 use crate::lock::{InstanceLock, LockError, SOCKET_LOCK, STATE_LOCK};
 use crate::server::{self, Shared};
 use crate::socket::{Binder, SocketError};
+use crate::tool_class::{needs_decision, tool_class, ToolClass};
 use crate::upstream::{Dialer, TlsError};
 
 /// How long a stop waits for requests in hand to settle.
@@ -29,7 +32,8 @@ pub enum StartError {
     /// The certificate authorities for `https` routes could not be loaded.
     #[error(transparent)]
     Tls(#[from] TlsError),
-    /// The usage database could not be opened.
+    /// The usage database, or the database of used decisions, could not be
+    /// opened.
     #[error(transparent)]
     Ledger(#[from] LedgerError),
     /// A consent file is configured and cannot be used.
@@ -90,7 +94,11 @@ impl Gateway {
         if let Some(why) = consents.refresh() {
             return Err(StartError::Consent(why));
         }
-        let ledger = Ledger::open(&config.state_dir, &config.database_path(), clock)?;
+        let ledger = Ledger::open(&config.state_dir, &config.database_path(), clock.clone())?;
+        let spent = match config.tool_decisions.mode {
+            DecisionMode::Report => None,
+            DecisionMode::Enforce => Some(Spent::open(&config.decisions_path())?),
+        };
 
         let mut binder = Binder::prepare(&config)?;
         let mut listeners = Vec::with_capacity(config.members.len());
@@ -114,7 +122,14 @@ impl Gateway {
         }
         binder.finish();
 
-        let shared = Arc::new(Shared::new(config, Arc::clone(&ledger), consents, dialer));
+        let shared = Arc::new(Shared::new(
+            config,
+            Arc::clone(&ledger),
+            consents,
+            dialer,
+            spent,
+            clock,
+        ));
         let (stop, stopped) = watch::channel(false);
         let (alive, ended) = mpsc::channel(1);
         for (index, listener) in listeners.into_iter().enumerate() {
@@ -237,5 +252,52 @@ pub fn describe(config: &Config) -> Result<Vec<String>, StartError> {
             lines.push("  no budget: unlimited".to_owned());
         }
     }
+    if config.routes.iter().any(|route| route.api == Api::Mcp) {
+        lines.push(describe_decisions(config));
+        lines.extend(describe_approvers(config));
+    }
     Ok(lines)
+}
+
+/// The mode of `[tool_decisions]`, and the tools it bears on.
+/// The approvers' keys, one a line, so that an operator can go through them.
+fn describe_approvers(config: &Config) -> impl Iterator<Item = String> + '_ {
+    config.tool_decisions.approvers.iter().map(|key| {
+        let member = config.members.iter().any(|member| member.id == *key);
+        let note = if member {
+            " (a member of this gateway)"
+        } else {
+            ""
+        };
+        format!("approver {key}{note}")
+    })
+}
+
+fn describe_decisions(config: &Config) -> String {
+    let rules = &config.tool_decisions;
+    let named: BTreeSet<String> = config
+        .routes
+        .iter()
+        .flat_map(|route| &route.tools)
+        .filter_map(|tool| {
+            let class = tool_class(tool);
+            needs_decision(class).then(|| {
+                format!(
+                    "{tool} ({})",
+                    class.map_or("unclassified", ToolClass::as_str)
+                )
+            })
+        })
+        .collect();
+    let named = if named.is_empty() {
+        "no tool offered needs one".to_owned()
+    } else {
+        let needing: Vec<String> = named.into_iter().collect();
+        format!("needed by {}", needing.join(", "))
+    };
+    format!(
+        "tool decisions: {}, {} approver(s); {named}",
+        rules.mode.as_str(),
+        rules.approvers.len()
+    )
 }

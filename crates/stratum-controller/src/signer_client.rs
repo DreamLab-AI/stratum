@@ -400,6 +400,15 @@ impl SignerBridge {
             .sign_node(&NodeSignRequest::ArchiveManifest(manifest))
     }
 
+    /// Signs the audit log's position through `POST /v1/node/sign`.
+    pub(crate) fn sign_audit_checkpoint(
+        &self,
+        checkpoint: wire::AuditCheckpoint,
+    ) -> Result<SignedEvent, ClientError> {
+        self.client
+            .sign_node(&NodeSignRequest::AuditCheckpoint(checkpoint))
+    }
+
     /// Requests the encrypted keystore export through `POST /v1/export`.
     /// Takes no recipients: the signer encrypts only to its own configured
     /// post-quantum recipients.

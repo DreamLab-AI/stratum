@@ -11,7 +11,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use stratum_node_core::{DidNostr, FederationRumor, Revision, Sha256Digest, SignedEvent, UnixTime};
+use stratum_node_core::{
+    DidNostr, EventId, FederationRumor, Revision, Sha256Digest, SignedEvent, UnixTime,
+};
 
 /// The file name of the administration socket in the `signer-admin` volume.
 pub const ADMIN_SOCKET_NAME: &str = "signer-admin.sock";
@@ -426,6 +428,29 @@ pub struct ArchiveManifest {
     pub archive: ManifestFile,
 }
 
+/// The content schema of purpose `audit_checkpoint`: the position the
+/// node's audit log had reached at `created_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditCheckpoint {
+    /// The checkpoint format name.
+    pub format: String,
+    /// The checkpoint format version.
+    pub format_version: u32,
+    /// The node whose log it is; must be the signer's node key.
+    pub node_did: DidNostr,
+    /// When the position was read.
+    pub created_at: UnixTime,
+    /// The log's tail, as `<seq>:<hex>`.
+    pub checkpoint: String,
+    /// Its place in the order the node wrote its checkpoints in, from 1. The
+    /// clock can be set back; this only grows.
+    pub number: u64,
+    /// The event id of the checkpoint the node wrote before this one, or
+    /// `None` for its first.
+    pub previous: Option<EventId>,
+}
+
 /// The content schema of purpose `restore_proof`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -447,6 +472,8 @@ pub enum NodeSignRequest {
     RestoreProof(RestoreProofContent),
     /// Sign a member archive manifest.
     ArchiveManifest(ArchiveManifest),
+    /// Sign the position the audit log has reached.
+    AuditCheckpoint(AuditCheckpoint),
     /// Sign the post-quantum recipient secrets are encrypted to. The
     /// signer builds the content from its own identity; the caller sends
     /// nothing but the purpose.
