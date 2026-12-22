@@ -50,13 +50,13 @@ does not publish it.
 
 It depends on four traits, each with a synthetic implementation in the tests:
 
-- `ForumView`: the agent's registry row, whether that key is an admin, whether a key may write to a zone, the
+- `ForumView`: the agent's registry row, whether a key is an admin, whether a key may write to a zone, the
   current board event, every stored version of a card, and which relay gates
   enforce. A lookup that fails is an error (`unavailable`), never an empty answer.
 - `PromptSource`: the bytes at a prompt address.
 - `Worker`: runs the task and returns a result reference and a run reference.
 - `ProposalSigner`: the public key, and one signature or a typed refusal. The
-  forum's agent signer (forum ADR-2053) will sit behind it once merged.
+  forum's agent signer (forum ADR-2053) can sit behind it.
 
 ## Cases
 
@@ -79,7 +79,7 @@ the claim leaves the intent usable; no refusal returns a signed event.
 **The agent and the board**
 
 - **AR8** `agent_not_active`: no registry row, or revoked. `agent_not_bound`: no operator panel, or one the agent wrote (ADR-2024). `agent_is_admin`: the agent's key is a forum admin, which the relay's approval gate does not bind.
-- **AR9** `board_not_binding`: board missing or unverifiable, written by the agent, its author not among its maintainers, or no single `agent_col` naming this agent for the card's column.
+- **AR9** `board_not_binding`: board missing or unverifiable, or no single `agent_col` naming this agent for the card's column. Only a forum admin may set up an agent column (owner's ruling, 2026-12-22): the board's author must be an admin now and must not be the agent, whatever maintainers the board lists. A failed lookup is `unavailable`. The author is asked about again after the work (AR18), after the signature (AR27) and before a stored request is returned (AR14).
 - **AR10** `no_approval_column`: the column directly after the agent column is not an approval column.
 - **AR11** `card_changed`: the card's current version is deleted, in another column, already has a pending move, was written by someone other than the `a` tag names, or is not the `card_version` the person signed. The title and text given to the worker come from the card as the responder read it.
 - **AR12** `zone_mismatch`: intent, card and board do not name one and the same zone. A board has to name its zone in this slice.
@@ -87,7 +87,7 @@ the claim leaves the intent usable; no refusal returns a signed event.
 
 **Once only**
 
-- **AR14** The intent is claimed durably before the worker runs. The same intent again returns the same signed event when it finished, and never runs or signs again. AR2 and AR8 are checked first, so a revoked agent's stored request is not handed out.
+- **AR14** The intent is claimed durably before the worker runs. The same intent again returns the same signed event when it finished, and never runs or signs again. AR2, AR8 and the board author's standing under AR9 are checked first, so a stored request is not handed out for a revoked agent or an author who is no longer an admin.
 - **AR15** `already_dispatched`: a different intent for the same card version. A new card version may be dispatched.
 - **AR16** `interrupted`: claimed by a run that stopped. It is never retried automatically; a person moves the card again.
 - **AR17** Two calls at once for one intent run the worker once.
@@ -95,7 +95,7 @@ the claim leaves the intent usable; no refusal returns a signed event.
 **After the work**
 
 - **AR18** Registry, gates, permission, board and card are read again after the work and before signing. A key revoked, a board changed or a card moved meanwhile signs nothing.
-- **AR19** `bad_result`: the result is not an `https` address with a SHA-256, or the run reference is not `https`. The limits on a reference in AR13 apply to both.
+- **AR19** `bad_result`: the result is not an `https` address with a SHA-256, or the run reference is not `https`. Each is at most 512 bytes; the rules on a reference's characters and host in AR13 apply to both.
 - **AR20** `signer_refused` carries the signer's reason. An answer that is not the event asked for (kind, tags, content, author, signature, an earlier time, or a time more than 7 days after the one given to `respond`) is refused too. A reason from the signer or the worker is cut to 500 characters.
 - **AR21** The bridge to the signer refuses every kind but 31402 before the signer sees it.
 - **AR22** The request is a valid kanban approval request for this card and the approval column. It carries `result`, `run` and `card_version` (the event id of the version the agent worked from) once each, and its readable text names the result.
@@ -111,7 +111,7 @@ the claim leaves the intent usable; no refusal returns a signed event.
   - a title, card `d`, board `d`, column id or zone over 200 characters;
   - a title or approval column id holding a double quotation mark, straight or curly.
 - **AR26** In these tests a person's client writes the `pending_move` version and then the move. No event signed by the agent is a card, and folding the agent's output with the card's versions changes nothing a reader sees.
-- **AR27** A signer may wait for a person, so AR2 and AR8 are checked once more after the signature. If either fails, the signed event is not returned. The claim is finished, and a repeat is answered under AR14.
+- **AR27** A signer may wait for a person, so AR2, AR8 and the board author's standing under AR9 are checked once more after the signature. If any fails, the signed event is not returned. The claim is finished, and a repeat is answered under AR14.
 
 **Codes outside the cases above**
 
@@ -127,7 +127,8 @@ the claim leaves the intent usable; no refusal returns a signed event.
 | `board_changed` | the board's version changed during the work (AR18) | yes |
 
 A repeat of a claimed intent is answered after AR2, AR3 and AR4. The later
-checks are not made again, apart from AR8 before a stored event is returned.
+checks are not made again, apart from AR8 and the board author's standing under
+AR9 before a stored event is returned.
 A refusal made before the state file is read, or because it cannot be read,
 reports the intent as not spent even if an earlier call claimed it. When a
 request is stored and only a lookup failed afterwards (AR14, AR27), the error
@@ -145,10 +146,12 @@ The prompt fetcher must have its own host rules: the address it is given comes
 from a board, and the responder checks only its form and the digest of the
 bytes.
 
-None of these is met by this slice: the owner accepts ADR-2035; the responder checks the board author's right to configure the agent, refuses a state file open to others, reports an empty or missing one, limits a worker's time and number, and reports stopped intents; both relay gates
+None of these is met by this slice: the owner accepts ADR-2035; the responder refuses a state file open to others, reports an empty or missing one, limits a worker's time and number, and reports stopped intents; both relay gates
 run at `enforce`, and the relay advertises both; the kit carries the five tags,
 its approval request names the card's text (`card_text`) so that an approval covers that text only, the responder is pinned to that
 kit and folds the board's own card versions with it, and the kit gives each intent its own `d` (kind 38000 is addressable, so without one a
 person's next intent replaces the last at the relay); the forum's agent signer
-is merged and its policy allows kind 31402; the forum client shows the result, warns when the card has changed since `card_version`, and writes `pending_move`; a transport, a real worker and an
+(merged, forum PR 216) is given a policy that allows this request, which its
+defaults refuse, through a signer entry separate from any that serves a forum
+section; the forum client shows the result, warns when the card has changed since `card_version`, and writes `pending_move`; a transport, a real worker and an
 operator runbook are reviewed; and the owner authorises the trial.

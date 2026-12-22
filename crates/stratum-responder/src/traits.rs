@@ -48,8 +48,8 @@ pub trait ForumView {
     async fn gates(&self) -> Result<Gates, LookupError>;
     /// The registry row of `pubkey`, or `None` when it has none.
     async fn agent(&self, pubkey: &str) -> Result<Option<AgentRow>, LookupError>;
-    /// Whether `pubkey` is a forum admin, which the relay's approval gate
-    /// does not bind (AR8).
+    /// Whether `pubkey` is a forum admin now. The agent may not be one (AR8),
+    /// and the author of a board with an agent column must be (AR9).
     async fn is_admin(&self, pubkey: &str) -> Result<bool, LookupError>;
     /// Whether `pubkey` may write to `zone`; `None` is an unzoned board.
     async fn may_write(&self, pubkey: &str, zone: Option<&str>) -> Result<bool, LookupError>;

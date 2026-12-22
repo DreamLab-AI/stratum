@@ -14,13 +14,18 @@ cargo test --locked -j 4 -p stratum-responder
 ```
 
 On 22 December 2026, with a separate `CARGO_TARGET_DIR`, this command exited 0:
-81 tests passed, none failed and none was ignored, across the library's unit
+87 tests passed, none failed and none was ignored, across the library's unit
 tests and `after_work`, `agent_board`, `intent`, `once` and `round_trip`. There
 are no documentation tests.
 
 The tests use synthetic keys and stand-ins for the forum, the prompt source, the
 worker and the signer. They reach no forum, relay or signer. A pass says nothing
 about a live forum.
+
+## Who may set up an agent column
+
+Only a forum admin (owner's ruling, 2026-12-22). A dispatch from a board whose
+author is not an admin now is refused with `board_not_binding`.
 
 ## Live trial: not available
 
@@ -38,9 +43,8 @@ it is met.
 
 - [ ] The owner has accepted forum ADR-2035.
 - [ ] The prompt fetcher has its own host rules.
-- [ ] The responder checks the board author's right to configure the agent,
-      refuses a state file open to others, reports an empty or missing one,
-      limits a worker's time and number, and reports stopped intents.
+- [ ] The responder refuses a state file open to others, reports an empty or
+      missing one, limits a worker's time and number, and reports stopped intents.
 - [ ] Both relay gates (panel binding and kanban approval) run at `enforce`, and
       the relay advertises both.
 - [ ] The forum kit carries the `agent_col`, `prompt`, `result`, `run` and
@@ -50,8 +54,10 @@ it is met.
 - [ ] The responder is pinned to that kit and folds the board's own card
       versions with it.
 - [ ] The kit gives each intent its own `d`.
-- [ ] The forum's agent signer (forum ADR-2053) is merged, and its policy allows
-      kind 31402.
+- [ ] The forum's agent signer (forum ADR-2053, merged in forum PR 216) has a
+      policy that allows this request. Its defaults refuse it.
+- [ ] The responder uses a signer entry separate from any that serves a forum
+      section.
 - [ ] The forum client shows the result, warns when the card has changed since
       `card_version`, and writes `pending_move`.
 - [ ] A transport, a real worker and an operator runbook have been reviewed.

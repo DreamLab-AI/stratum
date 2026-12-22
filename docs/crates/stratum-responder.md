@@ -101,10 +101,11 @@ as the kit reads it.
    missing or does not verify is left to step 9.
 8. The agent is active, bound and not an admin (`agent_not_active`,
    `agent_not_bound`, `agent_is_admin`).
-9. The board was not written by the agent and its author is a maintainer
-   (`board_not_binding`); at least one version of the card verifies
-   (`card_changed`); one `agent_col` for the card's column names this agent
-   (`board_not_binding`).
+9. The board exists and verifies, and its author is a forum admin now and is
+   not the agent (`board_not_binding`): only a forum admin may set up an agent
+   column (owner's ruling, 2026-12-22). The maintainers a board lists are not
+   asked. At least one version of the card verifies (`card_changed`); one
+   `agent_col` for the card's column names this agent (`board_not_binding`).
 10. An approval column follows that column directly (`no_approval_column`).
 11. The current version is the one `card_version` names, is not deleted or
     already pending, is in that column, and is by the author `a` names
@@ -127,11 +128,12 @@ as the kit reads it.
 16. Steps 1, 3 and 6 to 13 run again, without fetching the prompt. A board that
     is another version is `board_changed`.
 17. The request is signed (`signer_refused`) and recorded.
-18. Steps 1 and 8 run once more, because a signer may wait for a person. If
-    either fails, the recorded request is not returned.
+18. Steps 1, 8 and the question about the board's author in step 9 run once
+    more, because a signer may wait for a person. If any fails, the recorded request is not returned.
 
-A reference is an `https` URL with a host, at most 1,024 bytes of visible ASCII,
-with no user information and no backslash.
+A reference is an `https` URL with a host, visible ASCII, with no user
+information and no backslash. A prompt reference is at most 1,024 bytes; a
+result or run reference at most 512.
 The prompt and the result also carry `#sha256=` and 64 hex digits, lower case in
 a result.
 
@@ -142,7 +144,7 @@ An `Error` holds the `refusal`, and two flags.
 | Flag | `true` when |
 |---|---|
 | `spent` | This call found or made a claim on the intent: it will not run or be signed again |
-| `stored` | This call withheld a request that is recorded: at step 18, or on a repeat whose agent check failed |
+| `stored` | This call withheld a request that is recorded: at step 18, or on a repeat whose check of the agent or the board's author failed |
 
 `is_retryable` is `true` for `unavailable` when `spent` is `false` or `stored`
 is `true`: a repeat may succeed once the lookup works. A lookup that fails
@@ -161,7 +163,7 @@ refusal made at steps 1 to 3, or because the state file cannot be read, reports
 | `agent_not_active` | No registry row, or revoked |
 | `agent_not_bound` | No panel by a key other than the agent's |
 | `agent_is_admin` | The agent's key is a forum admin |
-| `board_not_binding` | Board missing or unverifiable, written by the agent, author not a maintainer, or no single `agent_col` naming this agent for the column |
+| `board_not_binding` | Board missing or unverifiable, written by the agent or by someone who is not a forum admin, or no single `agent_col` naming this agent for the column |
 | `no_approval_column` | The next column is not an approval column |
 | `card_changed` | No verified version, or the current one is deleted, moved, already pending, by another author than `a` names, or not the dispatched version |
 | `unsafe_text` | Step 12 |
@@ -188,7 +190,7 @@ intent is answered after steps 1 to 3:
 
 | The claim is | Answer |
 |---|---|
-| Finished | The stored request, after the agent check (step 8) is made again. The intent's age, the board and the card are not looked at |
+| Finished | The stored request, after the checks of the agent (step 8) and of the board author's standing (step 9) are made again. The intent's age, the board event and the card are not looked at |
 | Live: a call in this responder is working on it | `in_progress` |
 | Stopped: running in the file, with no call working on it (the process ended, the call panicked or its future was dropped) | `interrupted` |
 | Failed | `claim_spent` |
@@ -202,7 +204,8 @@ signed again, and nothing warns of it. The mode of a file that already exists is
 not checked. Further limits are in the
 [design](../design/agent-responder.md).
 
-After the signature only the gates and the agent are read again. A card or board
+After the signature only the gates, the agent and the board author's standing are
+read again. A card or board
 that changes while the signer waits is not noticed by the responder. The
 client's warning against `card_version` is not built.
 

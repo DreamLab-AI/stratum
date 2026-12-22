@@ -279,7 +279,12 @@ impl ForumView for Forum {
         Ok(self.up("agent")?.agents.get(pubkey).cloned())
     }
     async fn is_admin(&self, pubkey: &str) -> Result<bool, LookupError> {
-        Ok(self.up("is_admin")?.admins.iter().any(|a| a == pubkey))
+        let state = self.up("is_admin")?;
+        // `author` fails the question about the board's author alone.
+        if state.down == Some("author") && pubkey == self::pubkey(MAINTAINER) {
+            return Err(LookupError("author is down".to_owned()));
+        }
+        Ok(state.admins.iter().any(|a| a == pubkey))
     }
     async fn may_write(&self, pubkey: &str, zone: Option<&str>) -> Result<bool, LookupError> {
         let state = self.up("may_write")?;
@@ -444,7 +449,7 @@ impl World {
         let forum = Forum(Arc::new(Mutex::new(ForumState {
             gates: enforcing(),
             agents: HashMap::from([(pubkey(AGENT), row())]),
-            admins: vec![pubkey(APPROVER)],
+            admins: vec![pubkey(APPROVER), pubkey(MAINTAINER)],
             writers: vec![pubkey(DISPATCHER), pubkey(MAINTAINER)],
             board: Some(board(&keep).await),
             cards: vec![card().await],
