@@ -69,6 +69,7 @@ fn launcher(control: &Path, extra: &[&str]) -> Command {
         .env("JSS_CONFIG", "/x")
         .env("SOLID_ADMIN_KEY", "wrong")
         .env("JSS_TRUST_PROXY", "true")
+        .env("JSS_NIP98_LOCAL_CLIENTS", "true")
         .env("RUST_LOG", "trace")
         .env("HOME", "/home/someone")
         .stdin(Stdio::null())
