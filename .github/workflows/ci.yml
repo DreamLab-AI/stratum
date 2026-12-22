@@ -154,6 +154,20 @@ jobs:
       # Offline: no token is handed to the audit, so it skips the checks that
       # query the GitHub API (they cover action refs, which are SHA-pinned).
       - run: zizmor --offline --min-severity medium .github/workflows
+  # The decision-record checker other repositories download from here by commit
+  # and SHA-256 (scripts/README.md). A changed script with an unchanged digest
+  # in that page fails. Its own cases run it on fixture ledgers; this
+  # repository's register (docs/design/ADR.md) is not in the layout it reads.
+  adr-checker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: grep -E '^[0-9a-f]{64}  scripts/adr-index-gen\.js$' scripts/README.md | sha256sum --check --strict
+      - run: node scripts/tests/adr-index-check.test.mjs
+      - run: node scripts/tests/adr-ledger-config.test.mjs
+      - run: node scripts/tests/adr-guard.test.mjs
   supply-chain:
     runs-on: ubuntu-latest
     steps:

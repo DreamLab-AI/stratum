@@ -22,6 +22,7 @@ Shell scripts under `deploy/`, `scripts/` and `crates/` are checked with `shellc
 
 - [`docs/README.md`](docs/README.md) indexes everything.
 - [`docs/design/ADR.md`](docs/design/ADR.md) is the decision register; [`docs/design/DDD.md`](docs/design/DDD.md) is the architecture entry point.
+- [`scripts/adr-index-gen.js`](scripts/README.md) checks decision records kept as one file each with YAML frontmatter. Other repositories download it from here; this repository's own register does not use that layout.
 - [`docs/expectations/`](docs/expectations/) holds the acceptance contracts. Each step is built and checked against its contract, and the contracts cite review findings by ID.
 - [`docs/evidence/`](docs/evidence/) holds dated records of host runs. Do not edit them after the fact.
 
