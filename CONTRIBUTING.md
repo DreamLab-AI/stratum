@@ -12,7 +12,7 @@ cargo test --workspace --locked
 cargo doc --workspace --no-deps --locked
 ```
 
-The workspace tests use a pod server. CI installs it with `cargo install solid-pod-rs-server --version =0.5.0-alpha.29 --locked` and sets `STRATUM_TEST_POD_SERVER` to its path.
+The workspace tests use a pod server. CI installs it with `cargo install solid-pod-rs-server --version =0.5.0-alpha.30 --locked` and sets `STRATUM_TEST_POD_SERVER` to its path.
 
 The web bundle is rebuilt with `scripts/build-web.sh`. CI fails if that changes anything under `crates/stratum-gate/web-dist`, so commit the rebuilt output with the source change. The script needs `wasm-bindgen-cli` and `wasm-opt`; CI pins their versions.
 

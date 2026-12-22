@@ -18,9 +18,11 @@
 //!    ([`crate::poddata`]) relative to one opened `pods/` descriptor, never
 //!    following a symbolic link and never crossing a mount point, syncs
 //!    `pods/`, and appends `purge.done`. The pod server's owner record,
-//!    `.server/pod-owners/<pk>/`, goes last, before the sync. Where the kernel reports no mount
-//!    IDs, or an entry with a pod data name has another type, it refuses
-//!    with nothing deleted.
+//!    `.server/pod-owners/<pk>/`, goes last, before the sync. Where the
+//!    kernel reports no mount IDs, or an entry with a pod data name has
+//!    another type, it refuses with nothing deleted. If anything that names
+//!    the member is there after the sync, which takes a pod server that is
+//!    still running, it fails, naming it, and does not append `purge.done`.
 //!
 //! A run killed between any two steps leaves `purge.begun` without
 //! `purge.done`; the next run resumes and finishes. Purge deletes the live
@@ -51,7 +53,8 @@ pub enum PurgeStage {
     Removed(String),
     /// Every entry and the owner record are deleted; `pods/` is not synced.
     Emptied,
-    /// `pods/` is synced; `purge.done` is not recorded.
+    /// `pods/` is synced and nothing of the member's is left; `purge.done`
+    /// is not recorded.
     Synced,
 }
 
@@ -94,6 +97,15 @@ pub enum PurgeError {
     /// An entry changed while it was being deleted.
     #[error("{0} changed while it was being deleted; run purge again")]
     Changed(String),
+    /// These entries, relative to the pod data root, name the member and
+    /// were there after the deletion. `purge.done` was not recorded.
+    #[error(
+        "{} {} written for the member while purge ran: {}; stop the pod server, then run purge again",
+        .0.len(),
+        if .0.len() == 1 { "entry was" } else { "entries were" },
+        .0.join(", ")
+    )]
+    Remains(Vec<String>),
     /// A filesystem call failed.
     #[error("pod data could not be deleted")]
     Io(#[source] std::io::Error),
@@ -209,8 +221,8 @@ impl PurgeRun {
     /// # Errors
     ///
     /// [`PurgeError::MountPoint`], [`PurgeError::MountUnknown`],
-    /// [`PurgeError::NotPodData`], [`PurgeError::Changed`] and
-    /// [`PurgeError::Io`] from the deletion, and [`PurgeError::Refused`] if
+    /// [`PurgeError::NotPodData`], [`PurgeError::Changed`],
+    /// [`PurgeError::Remains`] and [`PurgeError::Io`] from the deletion, and [`PurgeError::Refused`] if
     /// the store will not record `purge.done`. `purge.begun` stays without
     /// `purge.done`; run purge again.
     pub fn finish(self, now: UnixTime) -> Result<PurgeReport, PurgeError> {
@@ -243,6 +255,7 @@ impl PurgeRun {
                 DeleteError::MountUnknown(name) => PurgeError::MountUnknown(name),
                 DeleteError::NotPodData(reason) => PurgeError::NotPodData(reason),
                 DeleteError::Changed(name) => PurgeError::Changed(name),
+                DeleteError::Remains(names) => PurgeError::Remains(names),
                 DeleteError::Stopped(stage) => PurgeError::Stopped(PurgeStage::from(&stage)),
                 DeleteError::Io(err) => PurgeError::Io(err),
             })?;
