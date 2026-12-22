@@ -8,12 +8,14 @@
 //! `stratumd audit verify --checkpoint-file` holds a log to such a file.
 //!
 //! A file is written once and never replaced. A day the node did not run,
-//! or could not reach the directory or the signer, has no file. Each names
-//! the one written before it, so a file that is taken away leaves a link to
-//! nothing. The node keeps its own copy of the last one it wrote, in the
+//! or could not reach the directory or the signer, has no file. Each is
+//! numbered and names the one written before it, so a file that is taken
+//! away leaves a link to nothing. The number and the link say the order they
+//! were written in; the day is only what the clock said, and a clock can be
+//! set back. The node keeps its own copy of the last one it wrote, in the
 //! state directory, to link the next to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,7 +93,9 @@ pub enum CheckpointFileError {
 pub struct SignedCheckpoint {
     /// The id of the signed event, which the next checkpoint names.
     pub id: EventId,
-    /// The UTC day it was signed for.
+    /// Its place in the order the node wrote them in, from 1.
+    pub number: u64,
+    /// The UTC day it was signed for, by the node's clock.
     pub date: Date,
     /// The position the audit log had reached.
     pub position: Checkpoint,
@@ -184,7 +188,7 @@ fn write_today(app: &App, dir: &Path) -> Result<Option<Checkpoint>, WriteError> 
     let today = day_of(now).ok_or(WriteError::Clock)?;
     let name = file_name(today);
     if let Some(there) = existing(dir, &name, &app.node_did)? {
-        remember_newer(app, dir, &name, &there);
+        remember_later(app, dir, &name, &there);
         return Ok(None);
     }
     let checkpoint = app
@@ -192,6 +196,7 @@ fn write_today(app: &App, dir: &Path) -> Result<Option<Checkpoint>, WriteError> 
         .store
         .audit_checkpoint()
         .map_err(WriteError::Store)?;
+    let previous = previous(app, dir);
     let event = app
         .signer
         .sign_audit_checkpoint(wire::AuditCheckpoint {
@@ -200,7 +205,8 @@ fn write_today(app: &App, dir: &Path) -> Result<Option<Checkpoint>, WriteError> 
             node_did: app.node_did,
             created_at: now,
             checkpoint: checkpoint.to_string(),
-            previous: previous(app, dir),
+            number: previous.map_or(1, |last| last.number.saturating_add(1)),
+            previous: previous.map(|last| last.id),
         })
         .map_err(WriteError::Sign)?;
     let bytes = event.to_json();
@@ -227,30 +233,27 @@ fn existing(
     }
 }
 
-/// The checkpoint the next one follows: the last this node wrote or, when
-/// the state directory does not say (a restored node), the newest one of its
-/// own in `dir`.
-fn previous(app: &App, dir: &Path) -> Option<EventId> {
-    match last_written(&app.state_dir, &app.node_did) {
-        Ok(Some(last)) => return Some(last.id),
-        Ok(None) => {}
-        Err(error) => tracing::error!(
+/// The checkpoint the next one follows: of the node's own copy of its last
+/// and its files in `dir`, the one written last. The copy may be behind (the
+/// node stopped before it was written) or gone (a restored node).
+fn previous(app: &App, dir: &Path) -> Option<SignedCheckpoint> {
+    let copy = last_written(&app.state_dir, &app.node_did).unwrap_or_else(|error| {
+        tracing::error!(
             ?error,
             "the node's copy of its last audit checkpoint is not usable: {error}"
-        ),
-    }
-    let names = match file_names(dir) {
-        Ok(names) => names,
-        Err(error) => {
-            tracing::error!(%error, "the audit checkpoint directory could not be listed");
-            return None;
-        }
-    };
+        );
+        None
+    });
+    let names = file_names(dir).unwrap_or_else(|error| {
+        tracing::error!(%error, "the audit checkpoint directory could not be listed");
+        Vec::new()
+    });
+    // Of two with one number the copy stands: `max_by_key` takes the last.
     names
         .iter()
-        .rev()
-        .find_map(|name| read_file(&dir.join(name), &app.node_did).ok())
-        .map(|newest| newest.id)
+        .filter_map(|name| read_file(&dir.join(name), &app.node_did).ok())
+        .chain(copy)
+        .max_by_key(|signed| signed.number)
 }
 
 /// The node's own copy of the last checkpoint it wrote.
@@ -272,10 +275,11 @@ fn remember(app: &App, bytes: &[u8]) {
 }
 
 /// Takes up `there`, found under `name`, as the last checkpoint written if
-/// it is newer than the copy: the node stopped between writing the two.
-fn remember_newer(app: &App, dir: &Path, name: &str, there: &SignedCheckpoint) {
+/// it was written after the copy: the node stopped between writing the two.
+/// Its number says so, never its day.
+fn remember_later(app: &App, dir: &Path, name: &str, there: &SignedCheckpoint) {
     let known = last_written(&app.state_dir, &app.node_did);
-    if matches!(&known, Ok(Some(last)) if last.date >= there.date) {
+    if matches!(&known, Ok(Some(last)) if last.number >= there.number) {
         return;
     }
     if let Ok(bytes) = read_regular(&dir.join(name), READ_RULES) {
@@ -335,7 +339,11 @@ fn parse(bytes: &[u8], node: &DidNostr) -> Result<SignedCheckpoint, CheckpointFi
     let content = verify_audit_checkpoint(&event, node).map_err(CheckpointFileError::Purpose)?;
     let content: wire::AuditCheckpoint =
         serde_json::from_str(content).map_err(|_| CheckpointFileError::Format)?;
-    if content.format != FORMAT_NAME || content.format_version != FORMAT_VERSION {
+    if content.format != FORMAT_NAME || content.format_version != FORMAT_VERSION
+        // Number 1 is the first, and only the first follows none.
+        || content.number == 0
+        || (content.number == 1) != content.previous.is_none()
+    {
         return Err(CheckpointFileError::Format);
     }
     Ok(SignedCheckpoint {
@@ -346,6 +354,7 @@ fn parse(bytes: &[u8], node: &DidNostr) -> Result<SignedCheckpoint, CheckpointFi
             .parse()
             .map_err(|_| CheckpointFileError::Format)?,
         previous: content.previous,
+        number: content.number,
     })
 }
 
@@ -353,11 +362,17 @@ fn parse(bytes: &[u8], node: &DidNostr) -> Result<SignedCheckpoint, CheckpointFi
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CheckpointDirReport {
-    /// The files this node signed, oldest day first.
+    /// The files this node signed, in the order it wrote them.
     pub checkpoints: Vec<SignedCheckpoint>,
     /// What is wrong: a file that is not this node's checkpoint for its day,
     /// a position the log does not hold, a checkpoint that is missing.
     pub problems: Vec<String>,
+    /// Two checkpoints of one number: the node's history was carried on
+    /// twice from one point, which one node with one state never does.
+    pub forks: Vec<String>,
+    /// A checkpoint dated before the one written before it: the node's clock
+    /// was set back. The order of writing holds, so nothing is wrong.
+    pub clock: Vec<String>,
     /// Days between the first and the last file for which the node wrote
     /// none, one line for each run of them; and where the files begin, when
     /// that is not at the node's first.
@@ -396,8 +411,7 @@ pub(crate) fn check_dir(
             .problems
             .push(format!("the node's copy of its last checkpoint: {error}")),
     }
-    check_links(&mut report);
-    note_missing_days(&mut report);
+    report.check_order();
     Ok(report)
 }
 
@@ -418,59 +432,83 @@ fn held(store: &Store, position: Checkpoint) -> Result<(), String> {
     }
 }
 
-/// Every checkpoint but the oldest must follow one that is here, and no two
-/// may follow the same.
-fn check_links(report: &mut CheckpointDirReport) {
-    let days: BTreeMap<EventId, Date> = report
-        .checkpoints
-        .iter()
-        .map(|signed| (signed.id, signed.date))
-        .collect();
-    let mut followed: BTreeMap<EventId, Date> = BTreeMap::new();
-    for (index, signed) in report.checkpoints.iter().enumerate() {
-        let day = signed.date;
-        match signed.previous {
-            None if index > 0 => report.problems.push(format!(
-                "the checkpoint of {day} says it is the node's first, but there are older ones"
-            )),
-            None => {}
-            Some(previous) => {
-                if let Some(other) = followed.insert(previous, day) {
-                    report.problems.push(format!(
-                        "the checkpoints of {other} and {day} both follow the same one"
-                    ));
-                }
-                if days.contains_key(&previous) {
-                    continue;
-                }
-                if index == 0 {
-                    report.gaps.push(format!(
-                        "the oldest file, of {day}, follows a checkpoint {previous} that is not here"
-                    ));
-                } else {
-                    report.problems.push(format!(
-                        "the checkpoint of {day} follows a checkpoint {previous} that is missing"
+impl CheckpointDirReport {
+    /// Holds the checkpoints to each other, in the order of writing.
+    fn check_order(&mut self) {
+        self.checkpoints
+            .sort_by_key(|signed| (signed.number, signed.date));
+        self.check_links();
+        self.note_clock();
+        self.note_missing_days();
+    }
+
+    /// Every checkpoint but the first here must follow one that is here, by
+    /// its id and with the next number, and no two may have one number.
+    fn check_links(&mut self) {
+        let numbers: BTreeMap<EventId, u64> = self
+            .checkpoints
+            .iter()
+            .map(|signed| (signed.id, signed.number))
+            .collect();
+        let first = self.checkpoints.first().map(|signed| signed.number);
+        for signed in &self.checkpoints {
+            let SignedCheckpoint { number, date, .. } = signed;
+            let Some(previous) = signed.previous else {
+                continue;
+            };
+            match numbers.get(&previous) {
+                Some(before) if before.checked_add(1) == Some(*number) => {}
+                Some(before) => self.problems.push(format!(
+                    "number {number}, of {date}, follows number {before}"
+                )),
+                None if Some(*number) == first => self.gaps.push(format!(
+                    "the first file, number {number}, of {date}, follows a checkpoint {previous} \
+                     that is not here"
+                )),
+                None => self.problems.push(format!(
+                    "number {number}, of {date}, follows a checkpoint {previous} that is missing"
+                )),
+            }
+        }
+        for pair in self.checkpoints.windows(2) {
+            if let [one, other] = pair {
+                if one.number == other.number {
+                    self.forks.push(format!(
+                        "the checkpoints of {} and {} are both number {}",
+                        one.date, other.date, one.number
                     ));
                 }
             }
         }
     }
-}
 
-fn note_missing_days(report: &mut CheckpointDirReport) {
-    let mut gaps = Vec::new();
-    for pair in report.checkpoints.windows(2) {
-        let [before, after] = pair else { continue };
-        let (Some(first), Some(last)) = (before.date.next_day(), after.date.previous_day()) else {
-            continue;
-        };
-        if first == last {
-            gaps.push(format!("no checkpoint for {first}"));
-        } else if first < last {
-            gaps.push(format!("no checkpoint from {first} to {last}"));
+    fn note_clock(&mut self) {
+        for pair in self.checkpoints.windows(2) {
+            if let [before, after] = pair {
+                if after.number > before.number && after.date < before.date {
+                    self.clock.push(format!(
+                        "number {}, of {}, was written after number {}, of {}",
+                        after.number, after.date, before.number, before.date
+                    ));
+                }
+            }
         }
     }
-    report.gaps.append(&mut gaps);
+
+    fn note_missing_days(&mut self) {
+        let days: BTreeSet<Date> = self.checkpoints.iter().map(|signed| signed.date).collect();
+        for (before, after) in days.iter().zip(days.iter().skip(1)) {
+            let (Some(first), Some(last)) = (before.next_day(), after.previous_day()) else {
+                continue;
+            };
+            if first == last {
+                self.gaps.push(format!("no checkpoint for {first}"));
+            } else if first < last {
+                self.gaps
+                    .push(format!("no checkpoint from {first} to {last}"));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -483,8 +521,8 @@ mod tests {
     use stratum_store::Checkpoint;
 
     use super::{
-        check_links, day_of, file_name, note_missing_days, parse, read_file, repeat,
-        CheckpointDirReport, CheckpointFileError, SignedCheckpoint,
+        day_of, file_name, parse, read_file, repeat, CheckpointDirReport, CheckpointFileError,
+        SignedCheckpoint,
     };
 
     #[test]
@@ -540,6 +578,7 @@ mod tests {
             "node_did": node.public().to_string(),
             "created_at": 1_796_774_399,
             "checkpoint": format!("7:{}", "ab".repeat(32)),
+            "number": 1,
             "previous": null,
         });
         for (name, value) in change {
@@ -564,6 +603,9 @@ mod tests {
             ("format_version", serde_json::json!(2)),
             ("checkpoint", serde_json::json!("7")),
             ("more", serde_json::json!(1)),
+            ("number", serde_json::json!(0)),
+            ("number", serde_json::json!(2)),
+            ("previous", serde_json::json!("ab".repeat(32))),
         ] {
             let what = change.0;
             assert!(
@@ -586,48 +628,63 @@ mod tests {
         ));
     }
 
-    /// A report of checkpoints `(day of December, id, previous)`.
-    fn links(of: &[(u64, u8, Option<u8>)]) -> CheckpointDirReport {
+    /// A report of checkpoints `(day of December, number, id, previous)`.
+    fn links(of: &[(u64, u64, u8, Option<u8>)]) -> CheckpointDirReport {
         let id = |byte: u8| EventId::from_bytes([byte; 32]);
         let position: Checkpoint = format!("1:{}", "ab".repeat(32))
             .parse()
             .expect("a position");
         let mut report = CheckpointDirReport::default();
-        for (day, own, previous) in of {
+        for (day, number, own, previous) in of {
             let noon = 1_796_083_200 + 86_400 * day;
             report.checkpoints.push(SignedCheckpoint {
                 id: id(*own),
+                number: *number,
                 date: day_of(UnixTime::from_secs(noon)).expect("a day"),
                 position,
                 previous: previous.map(id),
             });
         }
-        check_links(&mut report);
-        note_missing_days(&mut report);
+        report.check_order();
         report
     }
 
     #[test]
     fn a_deleted_checkpoint_and_a_missed_day_are_told_apart() {
-        let whole = links(&[(1, 1, None), (2, 2, Some(1)), (3, 3, Some(2))]);
+        let whole = links(&[(1, 1, 1, None), (2, 2, 2, Some(1)), (3, 3, 3, Some(2))]);
         assert_eq!((whole.problems, whole.gaps), (vec![], vec![]));
 
-        let missed = links(&[(1, 1, None), (3, 3, Some(1)), (7, 7, Some(3))]);
+        let missed = links(&[(1, 1, 1, None), (3, 2, 3, Some(1)), (7, 3, 7, Some(3))]);
         assert_eq!(missed.problems, Vec::<String>::new());
         assert_eq!(missed.gaps.len(), 2, "{:?}", missed.gaps);
         assert!(missed.gaps[0].starts_with("no checkpoint for 2026-12-0"));
         assert!(missed.gaps[1].starts_with("no checkpoint from 2026-12-0"));
 
-        let deleted = links(&[(1, 1, None), (3, 3, Some(2))]);
+        let deleted = links(&[(1, 1, 1, None), (3, 3, 3, Some(2))]);
         assert_eq!(deleted.problems.len(), 1, "{:?}", deleted.problems);
         assert!(deleted.problems[0].contains("missing"));
         assert_eq!(deleted.gaps.len(), 1, "and the day is named");
 
-        let begun_again = links(&[(1, 1, None), (2, 2, None)]);
-        assert_eq!(begun_again.problems.len(), 1);
-        let forked = links(&[(1, 1, None), (2, 2, Some(1)), (3, 3, Some(1))]);
-        assert_eq!(forked.problems.len(), 1);
-        let pruned = links(&[(2, 2, Some(1)), (3, 3, Some(2))]);
+        let pruned = links(&[(2, 2, 2, Some(1)), (3, 3, 3, Some(2))]);
         assert_eq!((pruned.problems.len(), pruned.gaps.len()), (0, 1));
+
+        let misnumbered = links(&[(1, 1, 1, None), (2, 3, 2, Some(1))]);
+        assert_eq!(misnumbered.problems.len(), 1);
+    }
+
+    /// A clock set back is a note; a history carried on twice is a fork; and
+    /// neither is taken for the other.
+    #[test]
+    fn a_fork_and_a_clock_set_back_are_told_apart() {
+        let back = links(&[(10, 1, 1, None), (8, 2, 2, Some(1)), (11, 3, 3, Some(2))]);
+        assert_eq!((back.problems, back.forks), (vec![], vec![]));
+        assert_eq!(back.clock.len(), 1, "{:?}", back.clock);
+
+        let forked = links(&[(1, 1, 1, None), (2, 2, 2, Some(1)), (3, 2, 3, Some(1))]);
+        assert_eq!((forked.problems, forked.clock), (vec![], vec![]));
+        assert_eq!(forked.forks.len(), 1, "{:?}", forked.forks);
+
+        let begun_again = links(&[(1, 1, 1, None), (2, 1, 2, None)]);
+        assert_eq!(begun_again.forks.len(), 1);
     }
 }

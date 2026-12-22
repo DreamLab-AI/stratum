@@ -712,11 +712,18 @@ fn verify_checkpoint_dir(state_dir: &Path, dir: &Path) -> Result<ExitCode> {
         .context("audit verification failed")?;
     out(&format!("audit chain verified; checkpoint {tail}"));
     out(&format!("signed checkpoints {}", report.checkpoints.len()));
-    if let (Some(first), Some(last)) = (report.checkpoints.first(), report.checkpoints.last()) {
-        out(&format!("from {} to {}", first.date, last.date));
+    let days = || report.checkpoints.iter().map(|signed| signed.date);
+    if let (Some(first), Some(last)) = (days().min(), days().max()) {
+        out(&format!("from {first} to {last}"));
     }
     for gap in &report.gaps {
         out(&format!("gap: {gap}"));
+    }
+    for note in &report.clock {
+        out(&format!("clock: {note}"));
+    }
+    for fork in &report.forks {
+        out(&format!("fork: {fork}"));
     }
     for problem in &report.problems {
         out(&format!("problem: {problem}"));
@@ -726,9 +733,10 @@ fn verify_checkpoint_dir(state_dir: &Path, dir: &Path) -> Result<ExitCode> {
         "the directory holds no signed checkpoint of this node"
     );
     anyhow::ensure!(
-        report.problems.is_empty(),
-        "the checkpoints show {} problem(s)",
-        report.problems.len()
+        report.problems.is_empty() && report.forks.is_empty(),
+        "the checkpoints show {} problem(s) and {} fork(s)",
+        report.problems.len(),
+        report.forks.len()
     );
     Ok(ExitCode::SUCCESS)
 }

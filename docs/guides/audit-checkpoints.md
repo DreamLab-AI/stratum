@@ -2,7 +2,7 @@
 
 A node's audit log is a hash chain: changing or removing a record inside it is always visible. Two things are not visible from the log alone. Someone with control of the node can cut records off the end, or write a whole new log. To notice either, a copy of where the log had got to must be kept somewhere that person does not control.
 
-The node can write that copy for you: once a day (UTC), a small file holding the log's latest position and the id of the checkpoint before it, signed by the node's key.
+The node can write that copy for you: once a day (UTC), a small file holding the log's latest position, the checkpoint's number and the id of the checkpoint before it, signed by the node's key.
 
 **Built 21 December 2026, not yet run on a host.** This is a first step. The node writes a file; it does not send anything to another node.
 
@@ -56,7 +56,9 @@ stratumd audit verify --state-dir <state dir> --checkpoint-dir <directory of the
 This holds the log to every file, and the files to each other. It prints how many there are and the first and last day, then:
 
 - **`problem:`** Something is wrong, and the command exits 1. A file is not this node's checkpoint for its day; the log does not hold a position; or a checkpoint that a later one names is missing, so it was deleted. The node keeps its own copy of the last checkpoint it wrote, so a missing newest file is found too, if the state directory you check has that copy.
-- **`gap:`** Nothing contradicts the node, and the command still exits 0. A day has no file; with no problem beside it, the next checkpoint follows the one before directly, so the node wrote none that day. Or the oldest file follows one that is not here, as it does once you delete old files. Delete only from the oldest end.
+- **`fork:`** Two files have the same number, and the command exits 1. The node's history was carried on twice from one point: two nodes ran from one backup, or a node lost its state directory and could not see its older files when it wrote again. It is never caused by a clock.
+- **`clock:`** A file bears an earlier day than the one written before it, because the node's clock was set back. The files are numbered in the order they were written, so nothing is wrong and the command still exits 0.
+- **`gap:`** Nothing contradicts the node, and the command still exits 0. A day has no file; with no problem beside it, the next checkpoint follows the one before directly, so the node wrote none that day. Or the first file follows one that is not here, as it does once you delete old files. Delete only from the start, the lowest numbers first.
 
 The position in the file is the same `<seq>:<hex>` that `--checkpoint` takes and `GET /api/v1/audit/checkpoint` answers.
 
@@ -67,7 +69,7 @@ The position in the file is the same `<seq>:<hex>` that `--checkpoint` takes and
 - **A file in the way.** If something else has the day's name, even an empty file, the node writes nothing over it and logs an error every ten minutes: `another file has the name of today's checkpoint`. Move it away and the node writes the day's checkpoint.
 - **A directory that hangs.** The node stops within a few seconds all the same, and logs that the directory did not answer.
 - **An unmounted directory.** If the mount is missing but its empty mount point exists, the node writes to the mount point. Check the files arrive on the other machine.
-- **After a restore.** A restored log ends where the backup did, so it fails against checkpoints made after that backup. That is correct: records were lost. Keep the older files; the restored log must still pass against those. The backup does not hold the node's copy of its last checkpoint, so the restored node links its next one to the newest file it finds in the directory.
+- **After a restore.** A restored log ends where the backup did, so it fails against checkpoints made after that backup. That is correct: records were lost. Keep the older files; the restored log must still pass against those. The backup does not hold the node's copy of its last checkpoint, so the restored node links its next one to the file it finds in the directory that was written last.
 
 ## What it does not do
 

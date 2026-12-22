@@ -443,6 +443,9 @@ pub struct AuditCheckpoint {
     pub created_at: UnixTime,
     /// The log's tail, as `<seq>:<hex>`.
     pub checkpoint: String,
+    /// Its place in the order the node wrote its checkpoints in, from 1. The
+    /// clock can be set back; this only grows.
+    pub number: u64,
     /// The event id of the checkpoint the node wrote before this one, or
     /// `None` for its first.
     pub previous: Option<EventId>,

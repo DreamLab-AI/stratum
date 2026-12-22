@@ -596,6 +596,89 @@ fn verify_dir(state: &Path, dir: &Path) -> (bool, String) {
     (output.status.success(), output_text(&output))
 }
 
+/// A clock that ran ahead, was set back and was then corrected is not a
+/// second history: each checkpoint follows the one written before it,
+/// whatever day it bears.
+#[test]
+fn a_clock_set_back_and_corrected_forks_no_checkpoints() {
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let volume = Volume::new();
+    let day = 86_400;
+    let eighth = 1_796_731_200;
+    let clock = stratum_controller::ManualClock::new(eighth + 2 * day);
+    let file = |name: &str| {
+        away.path()
+            .join(format!("audit-checkpoint-2026-12-{name}.json"))
+    };
+    let looks = || std::thread::sleep(std::time::Duration::from_millis(200));
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&file("10"));
+    clock.set(eighth);
+    appears(&file("08"));
+    let copy = volume.state.join("audit-checkpoint-last.json");
+    let last_is = |name: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::fs::read(&copy).ok() != std::fs::read(file(name)).ok() {
+            assert!(std::time::Instant::now() < deadline, "last is {name}");
+            looks();
+        }
+    };
+    last_is("08");
+    clock.set(eighth + 2 * day);
+    looks();
+    last_is("08");
+    clock.set(eighth + 3 * day);
+    appears(&file("11"));
+    looks();
+    server.stop();
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(ok, "nothing is wrong with the log: {text}");
+    assert!(!text.contains("problem:"), "{text}");
+    assert!(
+        text.contains("clock: number 2, of 2026-12-08, was written after number 1, of 2026-12-10"),
+        "{text}"
+    );
+    assert!(text.contains("from 2026-12-08 to 2026-12-11"), "{text}");
+    assert!(text.contains("gap: no checkpoint for 2026-12-09"), "{text}");
+}
+
+/// The node's own copy of its last checkpoint can be behind, when the node
+/// stopped before writing it, or gone. The next one is linked right all the
+/// same, and the copy is made good.
+#[test]
+fn a_late_or_lost_copy_of_the_last_checkpoint_is_made_good() {
+    let away = tempfile::tempdir().expect("the other machine's directory");
+    let volume = Volume::new();
+    let clock = stratum_controller::ManualClock::new(1_796_731_200);
+    let file = |name: &str| {
+        away.path()
+            .join(format!("audit-checkpoint-2026-12-{name}.json"))
+    };
+    let copy = volume.state.join("audit-checkpoint-last.json");
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&copy);
+    let first = std::fs::read(&copy).expect("the first copy");
+    clock.advance(86_400);
+    appears(&file("09"));
+    server.stop();
+
+    std::fs::write(&copy, first).expect("put the first copy back");
+    clock.advance(86_400);
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&file("10"));
+    server.stop();
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(ok, "the third follows the second: {text}");
+
+    std::fs::remove_file(&copy).expect("lose the copy");
+    let server = checkpointing(&volume, away.path(), &clock);
+    appears(&copy);
+    server.stop();
+    std::fs::remove_file(file("10")).expect("delete the newest file");
+    let (ok, text) = verify_dir(&volume.state, away.path());
+    assert!(!ok && text.contains("of 2026-12-10, is missing"), "{text}");
+}
+
 /// Waits for the node to log an error that names `dir` and says `what`.
 fn logs_an_error(dir: &Path, what: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -719,7 +802,7 @@ fn a_missing_checkpoint_is_found_by_the_links_between_them() {
     assert!(!text.contains("problem"), "{text}");
 
     for (gone, says) in [
-        (9, "the checkpoint of 2026-12-11 follows a checkpoint"),
+        (9, "number 3, of 2026-12-11, follows a checkpoint"),
         (
             11,
             "the last checkpoint the node wrote, of 2026-12-11, is missing",

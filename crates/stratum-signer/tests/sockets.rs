@@ -1003,6 +1003,7 @@ fn an_audit_checkpoint_is_signed_for_its_own_purpose_and_node_only() {
             node_did,
             created_at: UnixTime::from_secs(T0),
             checkpoint: format!("1:{}", "ab".repeat(32)),
+            number: 1,
             previous: None,
         })
     };
