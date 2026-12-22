@@ -591,6 +591,22 @@ mod tests {
         event.to_json().into_bytes()
     }
 
+    /// Number 0 is refused on its own account, not for want of a predecessor.
+    #[test]
+    fn a_checkpoint_has_a_number_from_one() {
+        let node = NostrSecretKey::from_hex(&"11".repeat(32)).expect("a key");
+        let read = |number: u64| {
+            let previous = serde_json::json!("ab".repeat(32));
+            let number = serde_json::json!(number);
+            parse(
+                &signed(&node, &[("number", number), ("previous", previous)]),
+                &node.public(),
+            )
+        };
+        assert_eq!(read(2).expect("the second").number, 2);
+        assert!(matches!(read(0), Err(CheckpointFileError::Format)));
+    }
+
     #[test]
     fn a_file_is_read_only_in_its_format_and_under_its_own_day() {
         let node = NostrSecretKey::from_hex(&"11".repeat(32)).expect("a key");
