@@ -1,5 +1,5 @@
 //! Case G61 of `docs/expectations/step-4c-gateway.md`: no field of a request,
-//! and no field of a tool server's answer, makes the gateway use more memory
+//! and no field of an upstream's answer, makes the gateway use more memory
 //! than carrying a request of the same size does. The gateway runs as its
 //! own process, so that its peak is its own.
 
@@ -47,8 +47,13 @@ async fn answer(mut stream: TcpStream, body: Arc<str>) -> std::io::Result<()> {
     while left > 0 {
         left -= stream.read(&mut piece).await?.min(left);
     }
+    let kind = if body.starts_with("data:") {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
     let reply = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+        "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
          connection: close\r\n\r\n{body}",
         body.len()
     );
@@ -275,6 +280,69 @@ fn tool_answers(dear: &str) -> Vec<Case> {
     ]
 }
 
+/// A list of tools far longer than any server's, in items and in bytes.
+fn tool_lists(dear: &str) -> Vec<Case> {
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let listed =
+        |tools: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{tools}]}}}}"#);
+    let tool = r#"{"name":"loom.browse"}"#;
+    vec![
+        (
+            "a list of tiny items",
+            TOOLS,
+            list.to_owned(),
+            listed(&vec!["0"; BODY / 2 - 512].join(",")),
+            "HTTP/1.1 502",
+        ),
+        (
+            "a list of one tool many times",
+            TOOLS,
+            list.to_owned(),
+            listed(&vec![tool; (BODY - 512) / (tool.len() + 1)].join(",")),
+            "HTTP/1.1 502",
+        ),
+        (
+            "a list of one long tool",
+            TOOLS,
+            list.to_owned(),
+            listed(&format!(r#"{{"name":"loom.browse","inputSchema":{dear}}}"#)),
+            "HTTP/1.1 502",
+        ),
+    ]
+}
+
+/// A chat upstream's answer, whole and streamed.
+fn chat_answers(dear: &str) -> Vec<Case> {
+    let ask = r#"{"model":"m","messages":[]}"#;
+    let counts = r#""prompt_tokens":1,"completion_tokens":1"#;
+    // Within `max_line_bytes`, so that each line is read.
+    let line = self::dear(1024 * 1024 - 512);
+    let line = format!("data: {{\"usage\":{{{counts}}},\"x\":{line}}}\n\n");
+    vec![
+        (
+            "a chat answer",
+            CHAT,
+            ask.to_owned(),
+            format!(r#"{{"choices":{dear},"usage":{{{counts}}}}}"#),
+            "HTTP/1.1 200",
+        ),
+        (
+            "a chat answer's usage",
+            CHAT,
+            ask.to_owned(),
+            format!(r#"{{"choices":[],"usage":{{{counts},"x":{dear}}}}}"#),
+            "HTTP/1.1 200",
+        ),
+        (
+            "a chat stream's lines",
+            CHAT,
+            r#"{"model":"m","messages":[],"stream":true}"#.to_owned(),
+            format!("{}data: [DONE]\n\n", line.repeat(3)),
+            "[DONE]",
+        ),
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn g61_no_field_costs_more_memory_than_a_request_of_its_size() {
     let dear = dear(BODY - 512);
@@ -288,6 +356,8 @@ async fn g61_no_field_costs_more_memory_than_a_request_of_its_size() {
     let mut cases = tool_requests(&dear);
     cases.extend(chat_requests(&dear));
     cases.extend(tool_answers(&dear));
+    cases.extend(tool_lists(&dear));
+    cases.extend(chat_answers(&dear));
     let mut wrong = Vec::new();
     for (what, at, body, reply, expected) in cases {
         let (used, answers) = peak(at, &body, &reply).await;

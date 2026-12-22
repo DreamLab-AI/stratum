@@ -51,10 +51,38 @@ fn list_answer(id: &Value, case: &str) -> Canned {
     let tools = match case {
         "list-null" => Value::Null,
         "list-string" => json!("x"),
+        "list-4096-tools" | "list-4097-tools" => {
+            let more = if case == "list-4096-tools" {
+                4095
+            } else {
+                4096
+            };
+            let mut tools = vec![json!({"name": "another"}); more];
+            tools.push(json!({"name": "loom.browse"}));
+            json!(tools)
+        }
+        "list-1048576-bytes" | "list-1048577-bytes" => {
+            let size = if case == "list-1048576-bytes" {
+                1_048_576
+            } else {
+                1_048_577
+            };
+            let around = r#"[{"name":"loom.browse"},""]"#.len();
+            json!([{"name": "loom.browse"}, "x".repeat(size - around)])
+        }
         "list-noname" => json!([{"description": "d"}, {"name": "loom.browse"}]),
         _ => json!([{"name": 3}, {"name": "loom.browse"}]),
     };
     Canned::json(200, &result_of(id, &json!({"tools": tools})))
+}
+
+/// A JSON-RPC error of `fields` fields.
+fn wide_error(id: &Value, fields: usize) -> Canned {
+    let mut error = json!({"code": 1});
+    for index in 1..fields {
+        error[format!("field{index}")] = json!(0);
+    }
+    Canned::json(200, &json!({"jsonrpc": "2.0", "id": id, "error": error}))
 }
 
 /// A stand-in tool server that behaves as the request's `case` says.
@@ -93,6 +121,8 @@ fn mcp_answer(seen: &Seen) -> Canned {
             return Canned::json(200, &json!({"jsonrpc": "2.0", "id": id, "error": "bad"}))
         }
         "neither" => return Canned::json(200, &json!({"jsonrpc": "2.0", "id": id})),
+        "error-128" => return wide_error(&id, 128),
+        "error-129" => return wide_error(&id, 129),
         "escaped-id" => {
             return Canned::Whole {
                 status: 200,
@@ -980,7 +1010,9 @@ async fn answer_to(case: &str) -> (common::Got, Vec<Value>) {
 
 #[tokio::test]
 async fn g51_an_accepted_or_malformed_answer_is_a_502_and_charged() {
-    for case in ["202", "error-empty", "error-text", "neither"] {
+    let (got, _) = answer_to("error-128").await;
+    assert_eq!(got.status, 200, "an error of 128 fields is carried");
+    for case in ["202", "error-empty", "error-text", "error-129", "neither"] {
         let (got, usage) = answer_to(case).await;
         assert_eq!(got.status, 502, "{case}: {}", got.text());
         assert_eq!(got.code(), "upstream_error", "{case}");
@@ -998,6 +1030,22 @@ async fn g49_a_malformed_tools_list_is_cut_or_refused() {
     for case in ["list-null", "list-string"] {
         let (got, _) = answer_to(case).await;
         assert_eq!(got.status, 502, "{case}: {}", got.text());
+    }
+    // At most 4096 tools, and 1 MiB of them, are read.
+    for (case, status) in [
+        ("list-4096-tools", 200),
+        ("list-4097-tools", 502),
+        ("list-1048576-bytes", 200),
+        ("list-1048577-bytes", 502),
+    ] {
+        let (got, _) = answer_to(case).await;
+        assert_eq!(got.status, status, "{case}");
+        if status == 200 {
+            let kept = got.json()["result"]["tools"].as_array().map(Vec::len);
+            assert_eq!(kept, Some(1), "{case}");
+        } else {
+            assert!(got.text().contains("listed more tools"), "{}", got.text());
+        }
     }
     for case in ["list-noname", "list-badname"] {
         let (got, _) = answer_to(case).await;

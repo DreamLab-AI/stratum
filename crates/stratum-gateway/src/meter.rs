@@ -4,7 +4,10 @@
 //! Nothing here keeps or logs what it reads: a line is parsed, its numbers
 //! are taken, and it is dropped.
 
-use serde_json::Value;
+use std::fmt;
+
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::value::RawValue;
 
 use crate::config::Api;
 
@@ -28,44 +31,112 @@ impl Reported {
     }
 }
 
-fn count(usage: &Value, field: &str) -> Option<u64> {
-    usage.get(field).and_then(Value::as_u64)
+/// The values, as text, of the fields `names` of the JSON object `text`; the
+/// last of a repeated one. Everything else is checked to be JSON and passed
+/// over, so nothing in an answer is copied or built into a tree. `None` when
+/// `text` is not one JSON object.
+fn fields<'a, const N: usize>(text: &'a [u8], names: [&str; N]) -> Option<[Option<&'a str>; N]> {
+    let mut reader = serde_json::Deserializer::from_slice(text);
+    let found = reader.deserialize_map(Pick(names)).ok()?;
+    reader.end().ok()?;
+    Some(found.map(|value| value.map(RawValue::get)))
 }
 
-/// The counts in one `usage` object. Anthropic's cache tokens are input:
-/// counted at the input price, which overstates a cache read.
-fn from_usage(api: Api, usage: &Value) -> Reported {
-    match api {
-        Api::Openai => Reported {
-            input: count(usage, "prompt_tokens"),
-            output: count(usage, "completion_tokens"),
-        },
-        // A tool call is counted as a request, never in tokens.
-        Api::Mcp => Reported::default(),
-        Api::Anthropic => {
-            let input = count(usage, "input_tokens").map(|tokens| {
-                tokens
-                    .saturating_add(count(usage, "cache_creation_input_tokens").unwrap_or(0))
-                    .saturating_add(count(usage, "cache_read_input_tokens").unwrap_or(0))
-            });
-            Reported {
-                input,
-                output: count(usage, "output_tokens"),
+/// Picks named fields out of an object.
+struct Pick<'n, const N: usize>([&'n str; N]);
+
+impl<'de, const N: usize> Visitor<'de> for Pick<'_, N> {
+    type Value = [Option<&'de RawValue>; N];
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = [None; N];
+        while let Some(place) = map.next_key_seed(Place(&self.0))? {
+            match place.and_then(|place| found.get_mut(place)) {
+                Some(slot) => *slot = Some(map.next_value::<&RawValue>()?),
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
             }
         }
+        Ok(found)
+    }
+}
+
+/// Reads a key as its place among the names looked for.
+struct Place<'n>(&'n [&'n str]);
+
+impl<'de> DeserializeSeed<'de> for Place<'_> {
+    type Value = Option<usize>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Place<'_> {
+    type Value = Option<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self.0.iter().position(|name| *name == key))
+    }
+}
+
+/// A count: a whole number, or nothing.
+fn count(value: Option<&str>) -> Option<u64> {
+    serde_json::from_str(value?).ok()
+}
+
+/// The counts in one `usage` object, given as text. Anthropic's cache tokens
+/// are input: counted at the input price, which overstates a cache read.
+fn from_usage(api: Api, usage: &str) -> Reported {
+    let usage = usage.as_bytes();
+    match api {
+        Api::Openai => fields(usage, ["prompt_tokens", "completion_tokens"])
+            .map(|[input, output]| Reported {
+                input: count(input),
+                output: count(output),
+            })
+            .unwrap_or_default(),
+        // A tool call is counted as a request, never in tokens.
+        Api::Mcp => Reported::default(),
+        Api::Anthropic => fields(
+            usage,
+            [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "output_tokens",
+            ],
+        )
+        .map(|[input, created, read, output]| Reported {
+            input: count(input).map(|tokens| {
+                tokens
+                    .saturating_add(count(created).unwrap_or(0))
+                    .saturating_add(count(read).unwrap_or(0))
+            }),
+            output: count(output),
+        })
+        .unwrap_or_default(),
     }
 }
 
 /// The usage in a whole (not streamed) answer.
 pub(crate) fn from_body(api: Api, body: &[u8]) -> Reported {
-    // A tool's answer reports no tokens, and may be large and deeply nested:
-    // it is not built into a tree to find that out.
+    // A tool's answer reports no tokens.
     if api == Api::Mcp {
         return Reported::default();
     }
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| value.get("usage").map(|usage| from_usage(api, usage)))
+    fields(body, ["usage"])
+        .and_then(|[usage]| usage)
+        .map(|usage| from_usage(api, usage))
         .unwrap_or_default()
 }
 
@@ -79,9 +150,10 @@ fn is_end(api: Api, data: &[u8]) -> bool {
         Api::Mcp => false,
         Api::Anthropic => {
             contains(data, b"message_stop")
-                && serde_json::from_slice::<Value>(data).is_ok_and(|event| {
-                    event.get("type").and_then(Value::as_str) == Some("message_stop")
-                })
+                && fields(data, ["type"])
+                    .and_then(|[kind]| kind)
+                    .and_then(|kind| serde_json::from_str::<String>(kind).ok())
+                    .is_some_and(|kind| kind == "message_stop")
         }
     }
 }
@@ -101,15 +173,16 @@ fn from_line(api: Api, line: &[u8]) -> Reported {
     if !contains(data, b"\"usage\"") {
         return Reported::default();
     }
-    let Ok(event) = serde_json::from_slice::<Value>(data) else {
+    let Some([usage, message]) = fields(data, ["usage", "message"]) else {
         return Reported::default();
     };
     let mut reported = Reported::default();
-    if let Some(usage) = event.get("usage").filter(|usage| usage.is_object()) {
+    if let Some(usage) = usage {
         reported.merge(from_usage(api, usage));
     }
     // Anthropic's `message_start` nests the message, and its usage.
-    if let Some(usage) = event.pointer("/message/usage") {
+    let message = message.and_then(|message| fields(message.as_bytes(), ["usage"]));
+    if let Some([Some(usage)]) = message {
         reported.merge(from_usage(api, usage));
     }
     reported
@@ -233,6 +306,42 @@ mod tests {
         );
         for silent in [&b"{}"[..], b"not json", br#"{"usage":null}"#, b""] {
             assert_eq!(from_body(Api::Openai, silent), Reported::default());
+        }
+    }
+
+    /// What the scan makes of answers no upstream should send is what a full
+    /// parse would.
+    #[test]
+    fn usage_is_read_as_a_whole_parse_would_read_it() {
+        let some = |input, output| Reported { input, output };
+        for (body, expected) in [
+            // The last of a repeated field, and a key written with escapes.
+            (
+                r#"{"usage":{"prompt_tokens":1},"usage":{"prompt_tokens":2,"prompt_tokens":3}}"#,
+                some(Some(3), None),
+            ),
+            (r#"{"\u0075sage":{"prompt_tokens":4}}"#, some(Some(4), None)),
+            // Only the top level counts, and only whole numbers.
+            (
+                r#"{"choices":[{"usage":{"prompt_tokens":5}}]}"#,
+                some(None, None),
+            ),
+            (
+                r#"{"usage":{"prompt_tokens":-1,"completion_tokens":1.5}}"#,
+                some(None, None),
+            ),
+            (
+                r#"{"usage":{"prompt_tokens":"6","completion_tokens":7}}"#,
+                some(None, Some(7)),
+            ),
+            (r#"{"usage":null}"#, some(None, None)),
+            (r#"{"usage":[1]}"#, some(None, None)),
+            // Not JSON to its end.
+            (r#"{"usage":{"prompt_tokens":8}"#, some(None, None)),
+            (r#"{"usage":{"prompt_tokens":8}} x"#, some(None, None)),
+            (r#"[{"usage":{"prompt_tokens":8}}]"#, some(None, None)),
+        ] {
+            assert_eq!(from_body(Api::Openai, body.as_bytes()), expected, "{body}");
         }
     }
 

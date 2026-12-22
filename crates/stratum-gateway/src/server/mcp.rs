@@ -8,10 +8,13 @@
 //! request that was sent, and a `tools/list` answer is cut to the tools the
 //! route names.
 
+use std::fmt;
+
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{header, Response, StatusCode};
 use nostr_bbs_core::governance::canonical_json_string;
+use serde::de::{self, Deserializer as _, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -349,6 +352,48 @@ pub(super) struct Checked {
     pub(super) rpc_error: Option<i64>,
 }
 
+/// Why an answer is not carried, as the member is told.
+const NOT_AN_ANSWER: &str = "the upstream's answer was not a JSON-RPC response to this request";
+const TOO_LONG_A_LIST: &str =
+    "the upstream listed more tools than the gateway reads: 4096, or 1 MiB of them";
+
+/// The most tools a server may list, and the longest its list may be as JSON
+/// text: far above any server's, and what keeps the list from costing more
+/// memory than the answer that holds it.
+const MAX_LISTED_TOOLS: usize = 4096;
+const MAX_LISTED_BYTES: usize = 1024 * 1024;
+
+/// Reads a list of tools, keeping the text of those the route names.
+struct Carried<'r> {
+    route: &'r Route,
+    /// How many it has read.
+    listed: &'r mut usize,
+}
+
+impl<'de> Visitor<'de> for Carried<'_> {
+    type Value = Vec<&'de RawValue>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of tools")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+        let mut kept = Vec::new();
+        while let Some(tool) = list.next_element::<&RawValue>()? {
+            *self.listed += 1;
+            if *self.listed > MAX_LISTED_TOOLS {
+                return Err(de::Error::custom("too many tools"));
+            }
+            if serde_json::from_str::<ToolHead>(tool.get())
+                .is_ok_and(|head| self.route.tools.contains(&head.name))
+            {
+                kept.push(tool);
+            }
+        }
+        Ok(kept)
+    }
+}
+
 #[derive(Deserialize)]
 struct ToolHead {
     name: String,
@@ -357,12 +402,17 @@ struct ToolHead {
 /// Checks that `bytes` answer `rpc`: a JSON-RPC 2.0 object with the request's
 /// `id` (compared as values, since a server may write the same string with
 /// other escapes) and exactly one of `result` and `error`. A `tools/list`
-/// result is cut to the tools the route names. `Err` means the answer is not
-/// a response to this request.
-pub(super) fn check_answer(rpc: &Rpc, route: &Route, bytes: &[u8]) -> Result<Checked, ()> {
-    let mut fields = serde_json::from_slice::<Fields>(bytes).map_err(|_| ())?;
+/// result is cut to the tools the route names, and one over
+/// [`MAX_LISTED_TOOLS`] or [`MAX_LISTED_BYTES`] is refused. `Err` says what
+/// is wrong with the answer.
+pub(super) fn check_answer(
+    rpc: &Rpc,
+    route: &Route,
+    bytes: &[u8],
+) -> Result<Checked, &'static str> {
+    let mut fields = serde_json::from_slice::<Fields>(bytes).map_err(|_| NOT_AN_ANSWER)?;
     if !matches!(fields.read::<String>("jsonrpc"), Some(Ok(version)) if version == "2.0") {
-        return Err(());
+        return Err(NOT_AN_ANSWER);
     }
     // A server may write each character of the same `id` as a six-byte escape.
     let id = fields
@@ -370,23 +420,23 @@ pub(super) fn check_answer(rpc: &Rpc, route: &Route, bytes: &[u8]) -> Result<Che
         .get("id")
         .and_then(|raw| read_id(raw.get().trim(), 6 * MAX_ID_BYTES));
     if id.as_ref() != Some(&rpc.id) {
-        return Err(());
+        return Err(NOT_AN_ANSWER);
     }
     let (result, error) = (
         fields.0.contains_key("result"),
         fields.0.contains_key("error"),
     );
     if result == error {
-        return Err(());
+        return Err(NOT_AN_ANSWER);
     }
     // An error is an object with an integer code, so that no code in the log
     // line only ever means a result. The rest of it is not looked into.
     let rpc_error = match fields.read::<Fields>("error") {
         Some(Ok(error)) => match error.read::<i64>("code") {
             Some(Ok(code)) => Some(code),
-            _ => return Err(()),
+            _ => return Err(NOT_AN_ANSWER),
         },
-        Some(Err(())) => return Err(()),
+        Some(Err(())) => return Err(NOT_AN_ANSWER),
         None => None,
     };
     if rpc.method != "tools/list" || !result {
@@ -396,25 +446,31 @@ pub(super) fn check_answer(rpc: &Rpc, route: &Route, bytes: &[u8]) -> Result<Che
         });
     }
     let Some(Ok(mut list)) = fields.read::<Fields>("result") else {
-        return Err(());
+        return Err(NOT_AN_ANSWER);
     };
-    let kept: Vec<Box<RawValue>> = match list.read::<Vec<Box<RawValue>>>("tools") {
+    let Some(tools) = list.0.remove("tools") else {
         // Nothing listed, so nothing to cut.
-        None => {
-            return Ok(Checked {
-                body: None,
-                rpc_error,
-            })
-        }
-        Some(Err(())) => return Err(()),
-        Some(Ok(tools)) => tools
-            .into_iter()
-            .filter(|tool| {
-                serde_json::from_str::<ToolHead>(tool.get())
-                    .is_ok_and(|head| route.tools.contains(&head.name))
-            })
-            .collect(),
+        return Ok(Checked {
+            body: None,
+            rpc_error,
+        });
     };
+    if tools.get().len() > MAX_LISTED_BYTES {
+        return Err(TOO_LONG_A_LIST);
+    }
+    let mut listed = 0;
+    let kept = serde_json::Deserializer::from_str(tools.get())
+        .deserialize_seq(Carried {
+            route,
+            listed: &mut listed,
+        })
+        .map_err(|_| {
+            if listed > MAX_LISTED_TOOLS {
+                TOO_LONG_A_LIST
+            } else {
+                NOT_AN_ANSWER
+            }
+        })?;
     list.set("tools", &kept);
     fields.set("result", &list.0);
     Ok(Checked {

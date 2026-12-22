@@ -1566,12 +1566,8 @@ impl Exchange<'_> {
                         bytes = Bytes::from(cut);
                     }
                 }
-                Err(()) => {
-                    return self.fail(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream_error",
-                        "the upstream's answer was not a JSON-RPC response to this request",
-                    );
+                Err(why) => {
+                    return self.fail(StatusCode::BAD_GATEWAY, "upstream_error", why);
                 }
             }
         }
