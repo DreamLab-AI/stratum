@@ -109,7 +109,7 @@ A work command on a pods-only node gets the node's existing refusal; the client 
 
 This image carries the four coding harnesses, the two monitoring TUIs, `stratum-ws-bridge` and `stratum-sessions`. (The workhorse image, below, is built differently.) It is built from a staged context, not from the repository root. The harness binaries come from the build host (an explicit path per tool, else its `PATH`): they are not fetched by version and checksum, so the build host is part of what you trust. The bundle records what it took (below), and you can pin each binary's sha256.
 
-1. On a host that has the harnesses (a Nix host such as an Agentbox host), stage the context:
+1. On a Nix host that has the harnesses, stage the context:
 
    ```sh
    deploy/workspace-bundle.sh /tmp/ws-ctx - [-]
@@ -323,6 +323,14 @@ docker inspect --format '{{json .Mounts}}' "$WORKER" |
 ```
 
 Any `true` here means that mount will change. After replacement, expect `false` for each configured directory. A missing directory means the worker has no such mount. Mount protection still permits connections, so remove obsolete routes separately. To test the Linux behaviour without touching workers, run `bash deploy/host/tests/workspace-socket-mounts.sh` on a Linux host with Python 3, util-linux and permission to create a private mount namespace. It uses disposable listeners and checks reconnection after each socket is replaced.
+
+## Upgrading from `0.1.0-alpha.30`
+
+Not released yet; these are the changes on `main` that need an action.
+
+- **A node held after a restore needs a recorded `verify-restore`.** `stratum federation release-hold` is refused with 409 until `stratumd verify-restore`, run with this build, has passed for the restore that holds the node. A pass by an older build was not recorded, so a node that is still held when you upgrade must run it again, with the backup it was restored from ([Restore](#restore)). A node that is not held is not affected.
+- **A configuration apply no longer ends any hold**, including one from a restore recorded before `0.1.0-alpha.25`.
+- **A federated message that names a recipient is taken only while that recipient is an active member.** One for a key that is not a member, or is suspended, not yet active or removed, is refused before anything is stored and counted in `federation.message_rejected` as `recipient_not_member`. The sending node is not told: its outbox reads `published`, which has only ever meant that the relay took the message.
 
 ## Upgrading from `0.1.0-alpha.29`
 
@@ -1808,14 +1816,16 @@ sudo rm -rf restore-input
 
 The hold exists because a restored node has the original's identity. Two running nodes with one identity both read the same wraps and both send as the same sender; a peer cannot tell them apart. **Stop the original, and be sure it is stopped, before you release.** The node cannot see another node using its identity: neither the signer nor the relay shows who else holds a subscription (a gift wrap's outer key is a fresh one each time), so the release does not check, and no command can. That is your decision, and the release records that you made it (`node.restore_released`, signed by the administrator).
 
-The hold survives a restart. **A configuration apply does not end it.** (Before `0.1.0-alpha.25` any apply did, so a routine change during recovery could re-arm federation unannounced.) Release it when the original is gone and `verify-restore` has passed:
+The hold survives a restart. **A configuration apply does not end it.** (Before `0.1.0-alpha.25` any apply did, so a routine change during recovery could re-arm federation unannounced.) **The release is refused (409) until `verify-restore` has passed for this restore.** A pass is recorded in the restored store, bound to that one restore: a pass from an earlier restore, or for the same backup restored elsewhere, does not count, and a run that fails records nothing. Known limit: the pass is part of the state directory, so a copy of a verified state directory carries it. `verify-restore` must be given the backup this node was restored from, so keep `restore-input/backup` until it has passed. It prints `recorded <n>: the restore hold can now be released`. Release the node when the original is gone:
 
 ```sh
 stratum --key-file ./operator.nsec status                       # restore hold: ON
 stratum --key-file ./operator.nsec federation release-hold      # asks first; -y skips it
 ```
 
-The release is one signed request with an operation ID (`--operation-id` to retry safely: a resend returns the stored answer and writes nothing). A node that is not held answers 409. The subscriptions start within two seconds (usually at once), and delivery of any queued outbound message resumes, both only if `federation.egress_enabled` is on. Messages queued before the backup that had not been delivered are sent then; a peer that already received one drops it as a duplicate while its inbox still holds the row (retention is longer than the six-day window in which a wrap is accepted). A restore recorded before `0.1.0-alpha.25` has no marker for this and keeps its earlier rule: the next configuration apply, or the release, ends its hold.
+The release is one signed request with an operation ID (`--operation-id` to retry safely: a resend returns the stored answer and writes nothing). A node that is not held answers 409. The subscriptions start within two seconds (usually at once), and delivery of any queued outbound message resumes, both only if `federation.egress_enabled` is on. Messages queued before the backup that had not been delivered are sent then; a peer that already received one drops it as a duplicate while its inbox still holds the row (retention is longer than the six-day window in which a wrap is accepted). A restore recorded before `0.1.0-alpha.25` is held by the same rule; its hold used to end with the next configuration apply as well, and an apply made by such a build still counts.
+
+What this cannot stop: the operator has root and the database (D12). Someone who rewrites the audit chain, or starts an older `stratumd` on the volume, can end a hold without a verification.
 
 Every restored application key that was not already destroyed is installed disabled with reason `restore` (a destroyed key stays destroyed and keeps the reason it had) and is omitted from the gate's `app_keys` until resumed. `verify-restore` challenges the node key and every application key and prints each installation with its owner, state and disable reasons.
 

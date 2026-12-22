@@ -4,7 +4,7 @@
 use stratum_node_core::{MemberState, Revision, UnixTime};
 
 use crate::application::ApplicationState;
-use crate::audit::InvalidActionError;
+use crate::audit::{AuditError, InvalidActionError};
 use crate::db::DatabaseError;
 use crate::installation::InstallationState;
 use crate::job::JobState;
@@ -960,6 +960,14 @@ pub enum FederationError {
     /// release.
     #[error("the node is not held after a restore")]
     RestoreNotHeld,
+    /// No pass of `stratumd verify-restore` is recorded for the restore
+    /// that holds the node. A pass for an earlier restore does not count.
+    #[error("verify-restore has not passed for the restore that holds the node")]
+    RestoreNotVerified,
+    /// The audit chain does not verify, so no record in it, a pass of
+    /// `verify-restore` included, can be relied on.
+    #[error("the audit chain does not verify")]
+    AuditChain(#[source] AuditError),
     /// The operation ID was already used by a different request.
     #[error(transparent)]
     OperationConflict(#[from] OperationConflictError),

@@ -523,8 +523,9 @@ enum FederationCommand {
     ///
     /// A node restored from a backup opens no relay connection, answers no
     /// federated request and takes no inbound wrap until this command
-    /// succeeds; a configuration apply does not end the hold. Run it only
-    /// once the original node is gone: it signs as the same identity, and
+    /// succeeds; a configuration apply does not end the hold. The node
+    /// refuses until `stratumd verify-restore` has passed for this restore.
+    /// Run it only once the original node is gone: it signs as the same identity, and
     /// two running nodes with one identity cannot be told apart by a peer.
     ReleaseHold {
         /// Operation ID to reuse when retrying; random when omitted.

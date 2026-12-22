@@ -5,6 +5,10 @@ Decision, 20 December 2026. Extends [D28](browser-client.md) and
 native members and browser clients. A user chooses when to send each
 utterance. A transcript is a draft and never terminal input by itself.
 
+**Status, added 21 December 2026.** Decision: proposed; no ruling by the owner
+is recorded here. Implementation: complete, on `main` after `0.1.0-alpha.30`
+and unreleased. Activation: inactive; off by default and not run on a host.
+
 ## Authority
 
 Use the existing tenant socket, NIP-98 verification and installation broker.

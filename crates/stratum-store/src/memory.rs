@@ -29,7 +29,7 @@ use crate::error::{FederationError, MemoryGrantError};
 use crate::federation::{
     fetch_peer, insert_outbox, queue_outbox, FederationPeer, NewOutboxMessage, OutboxEntry,
 };
-use crate::membership::{member, Member};
+use crate::membership::{is_active_member, member, Member};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema::STEP6_SCHEMA_VERSION;
 use crate::store::{mutation_detail, Store};
@@ -832,8 +832,7 @@ impl Store {
         let Some(grant) = grant else {
             return Ok(MemoryAnswerCommit::GrantGone);
         };
-        let grantor_active =
-            member(&tx, grant.grantor)?.is_some_and(|found| found.state() == MemberState::Active);
+        let grantor_active = is_active_member(&tx, grant.grantor)?;
         if !grantor_active {
             return Ok(MemoryAnswerCommit::GrantGone);
         }
@@ -1061,7 +1060,8 @@ impl Store {
     /// sender of the answer) and it must have been queued at or after
     /// `pending_since`, the caller's expiry bound. An answer for an
     /// unknown rumor, from another node, to a request already answered or
-    /// to one that has expired changes nothing and returns `false`.
+    /// to one that has expired changes nothing and returns `false`, and so
+    /// does an answer for a member who is no longer `active`.
     ///
     /// # Errors
     ///
@@ -1075,6 +1075,16 @@ impl Store {
         now: UnixTime,
     ) -> Result<bool, DatabaseError> {
         let tx = self.write()?;
+        // The answer is one member's: it is not kept for a member who is
+        // suspended or gone since asking (D07).
+        let asked_by = fetch_remote(&tx, rumor_id)?.map(|request| request.member);
+        let active = match asked_by {
+            Some(member) => is_active_member(&tx, member)?,
+            None => false,
+        };
+        if !active {
+            return Ok(false);
+        }
         let changed = tx.execute(
             "UPDATE memory_remote_request SET state = 'answered', answer = ?3, updated_at = ?5 \
              WHERE rumor_id = ?1 AND peer = ?2 AND state = 'pending' AND created_at >= ?4",

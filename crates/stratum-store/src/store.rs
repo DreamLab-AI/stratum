@@ -22,6 +22,7 @@ use crate::error::{
     ActivateError, ApplyError, ChallengeError, ClaimError, OpenError, OperationError,
     SnapshotError, TokenError,
 };
+use crate::federation::{restore_state, RESTORE_HOLD_KEPT, RESTORE_HOLD_KEY};
 use crate::mutation::{self, Mutation, Outcome, ReplayCheck, StoredResponse};
 use crate::schema;
 use crate::snapshot;
@@ -823,6 +824,12 @@ impl Store {
         detail.insert("base_revision".to_owned(), base_revision.to_string());
         detail.insert("revision".to_owned(), revision.to_string());
         detail.insert("config_sha256".to_owned(), config_sha256.to_string());
+        // An apply never ends a restore hold. Builds before this rule let an
+        // apply end the hold of a restore recorded before Step 5, so one made
+        // under a hold says that it did not (see `restore_hold`).
+        if restore_state(&tx)?.hold.is_held() {
+            detail.insert(RESTORE_HOLD_KEY.to_owned(), RESTORE_HOLD_KEPT.to_owned());
+        }
         let audit = audit::append(
             &tx,
             mutation.now(),
