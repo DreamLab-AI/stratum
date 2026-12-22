@@ -11,6 +11,8 @@ use common::{
     eventually, logs, member, post, raw, route, scratch, socket, start, usage_today, Canned, Fake,
     Now, BODY_MARK,
 };
+use nostr_bbs_core::event::{recompute_event_id, NostrEvent};
+use nostr_bbs_core::keys::signing_key_from_bytes;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use stratum_gateway::{tool_class, Config, Gateway, ToolClass};
@@ -74,6 +76,20 @@ impl Signer {
             &json!({"action": action}),
         )
     }
+}
+
+/// `event` signed again by `signer(byte)`, its author's key written as `spell`
+/// has it: the id is computed over that spelling and the signature is over the
+/// id.
+fn spelt(byte: u8, event: &Value, spell: fn(&str) -> String) -> Value {
+    let mut event: NostrEvent = serde_json::from_value(event.clone()).expect("an event");
+    event.pubkey = spell(&event.pubkey);
+    let id = recompute_event_id(&event);
+    let key = signing_key_from_bytes(&[byte; 32]).expect("a key");
+    let signature = key.sign_raw(&id, &[7; 32]).expect("sign");
+    event.id = hex::encode(id);
+    event.sig = hex::encode(signature.to_bytes());
+    serde_json::to_value(&event).expect("an event is JSON")
 }
 
 /// The digest of a call, worked out from the documented format and not by
@@ -405,8 +421,6 @@ async fn g58_a_decision_that_is_not_the_approvers_is_refused() {
     gateway.shutdown().await;
 }
 
-/// A member whose own key is a listed approver cannot approve its own call,
-/// not even one that another key asks for. Another approver still can.
 /// The id does not cover the signature, so only the strict check sees its case.
 #[tokio::test]
 async fn g58_a_signature_in_upper_case_hexadecimal_is_refused() {
@@ -439,6 +453,40 @@ async fn g58_a_signature_in_upper_case_hexadecimal_is_refused() {
     gateway.shutdown().await;
 }
 
+/// The id covers the key as it is spelt, so it is computed over the upper-case
+/// one and signed: nothing but the case of the key is wrong.
+#[tokio::test]
+async fn g58_a_public_key_in_upper_case_hexadecimal_is_refused() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let (owner, agent, now) = (signer(1), alice_key(), Now::noon());
+    let gateway = gateway(dir.path(), &fake, &enforce(&owner), &now);
+    let alice = socket(dir.path(), &agent.id);
+    let request = agent.request(&digest(&agent.id, "{}"));
+    let approval = owner.answer(&request, "approve", NOON);
+
+    let upper_request = spelt(2, &request, str::to_uppercase);
+    let answered = owner.answer(&upper_request, "approve", NOON);
+    let upper_approval = spelt(1, &approval, str::to_uppercase);
+    for (request, response) in [(upper_request, answered), (request.clone(), upper_approval)] {
+        let cited = json!({"request": request, "response": response});
+        let got = post(&alice, PATH, &tool_call(&json!({}), Some(&cited))).await;
+        assert_eq!(reason(&got), "bad_signature");
+    }
+    assert!(fake.seen().is_empty(), "nothing was sent");
+
+    // The same signing by hand, with the keys left as they were.
+    let cited = json!({
+        "request": spelt(2, &request, str::to_owned),
+        "response": spelt(1, &approval, str::to_owned),
+    });
+    post(&alice, PATH, &tool_call(&json!({}), Some(&cited))).await;
+    assert_eq!(fake.seen().len(), 1, "the same decision in lower case");
+    gateway.shutdown().await;
+}
+
+/// A member whose own key is a listed approver cannot approve its own call,
+/// not even one that another key asks for. Another approver still can.
 #[tokio::test]
 async fn g58_a_member_cannot_approve_its_own_call() {
     let dir = scratch();
