@@ -763,8 +763,8 @@ impl Config {
 
         let mut members = Vec::with_capacity(raw.member.len());
         let mut ids = BTreeSet::new();
-        for entry in raw.member {
-            let member = validate_member(entry, &route_names)?;
+        for (index, entry) in raw.member.into_iter().enumerate() {
+            let member = validate_member(index + 1, entry, &route_names)?;
             if !ids.insert(member.id.clone()) {
                 return Err(invalid(format!("member {} is listed twice", member.id)));
             }
@@ -1326,13 +1326,15 @@ fn read_key_file(path: &Path) -> Result<Secret, String> {
 }
 
 fn validate_member(
+    position: usize,
     raw: RawMember,
     route_names: &BTreeMap<String, usize>,
 ) -> Result<Member, ConfigError> {
     let id = raw.id;
     if !is_valid_member(&id) {
         return Err(invalid(format!(
-            "member id {id:?} must be 64 lower-case hex characters (the member's public key)"
+            "member {position}: id must be 64 lower-case hex characters (the member's public key); \
+             it is not shown, as it may be a secret key"
         )));
     }
     let short = &id[..8];
