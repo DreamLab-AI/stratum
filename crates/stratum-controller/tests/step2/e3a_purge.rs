@@ -850,3 +850,124 @@ fn e3a_18_an_owner_record_without_a_pod_is_purged() {
     run.finish(at(PURGE_AT)).expect("finish");
     assert_eq!(mine(&volume, &a), [], "nothing of A's remains");
 }
+
+/// The owner record goes last: it is there when each entry of `pods/` has
+/// just been removed, and gone when the deletion is done.
+#[test]
+fn e3a_18_the_owner_record_is_deleted_last() {
+    let (volume, _pod, node) = removed(0);
+    let a = tenant_a().public();
+    node.stop();
+    let record = volume.pods.join(".server/pod-owners").join(a.to_hex());
+    let mut seen = Vec::new();
+    let run = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("begin");
+    run.finish_with(at(PURGE_AT), &mut |stage| {
+        match stage {
+            PurgeStage::Removed(name) => seen.push((name.clone(), record.is_dir())),
+            PurgeStage::Emptied => seen.push(("emptied".to_owned(), record.is_dir())),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    })
+    .expect("purge");
+    let (last, entries) = seen.split_last().expect("stages");
+    assert_eq!(last, &("emptied".to_owned(), false), "gone at the end");
+    assert!(entries.len() > 1, "entries were removed: {seen:?}");
+    assert!(
+        entries.iter().all(|(_, there)| *there),
+        "there until the pod is gone: {seen:?}"
+    );
+}
+
+/// A directory with the name of an interrupted write is not one: it is
+/// refused, and nothing is deleted.
+#[test]
+fn e3a_18_a_directory_is_not_an_interrupted_write() {
+    let (volume, _pod, node) = removed(0);
+    let a = tenant_a().public();
+    node.stop();
+    let path = volume.pods.join("pods").join(leftover(&a.to_hex()));
+    std::fs::remove_file(&path).expect("the file");
+    std::fs::create_dir(&path).expect("a directory");
+    std::fs::write(path.join("keep"), b"whose?").expect("inside");
+    let before = snapshot(&volume.pods);
+    let run = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("begin");
+    let refused = run.finish(at(PURGE_AT));
+    assert!(
+        matches!(refused, Err(PurgeError::NotPodData(_))),
+        "{refused:?}"
+    );
+    assert_eq!(snapshot(&volume.pods), before, "nothing deleted");
+}
+
+/// What a pod server left running writes after purge listed the pod is not
+/// passed over: the purge fails, naming it, and is not recorded as done.
+/// Run again with the server stopped, it finishes.
+#[test]
+fn e3a_18_what_appears_during_a_purge_is_reported() {
+    let pk = tenant_a().public().to_hex();
+    for late in [
+        format!("pods/{pk}.late"),
+        format!("pods/{}", leftover(&pk)),
+        format!("pods/{pk}/card"),
+        format!(".server/pod-owners/{pk}/admin"),
+    ] {
+        let (volume, _pod, node) = removed(0);
+        let a = tenant_a().public();
+        node.stop();
+        let path = volume.pods.join(&late);
+        let run = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("begin");
+        let failed = run
+            .finish_with(at(PURGE_AT), &mut |stage| {
+                if *stage == PurgeStage::Emptied {
+                    std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+                    std::fs::write(&path, b"late").expect("a late write");
+                }
+                ControlFlow::Continue(())
+            })
+            .expect_err("something is left");
+        let named = late.trim_end_matches("/card").trim_end_matches("/admin");
+        let told = failed.to_string();
+        assert!(
+            told.starts_with("1 entry") && told.contains(named),
+            "{late}: {told}"
+        );
+        let actions = |records: Vec<(String, Actor)>| -> Vec<String> {
+            records.into_iter().map(|(action, _)| action).collect()
+        };
+        assert_eq!(
+            actions(purge_records(&volume.state)),
+            ["purge.begun"],
+            "{late}: not done"
+        );
+        let again = PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT)).expect("again");
+        assert!(again.is_resumed(), "{late}: resumes");
+        again.finish(at(PURGE_AT)).expect("finishes");
+        assert_eq!(mine(&volume, &a), [], "{late}: nothing of A's remains");
+    }
+}
+
+/// Purging a finished member again removes what a purge before this one left:
+/// an owner record, or an interrupted write.
+#[test]
+fn e3a_18_purging_again_removes_a_leftover() {
+    let (volume, _pod, node) = removed(0);
+    let a = tenant_a().public();
+    node.stop();
+    let purge = || {
+        PurgeRun::begin(&volume.state, &volume.pods, &a, at(PURGE_AT))
+            .expect("begin")
+            .finish(at(PURGE_AT))
+            .expect("finish")
+    };
+    purge();
+    let record = volume.pods.join(".server/pod-owners").join(a.to_hex());
+    std::fs::create_dir_all(&record).expect("record");
+    std::fs::write(record.join("admin"), b"").expect("admin");
+    let temporary = leftover(&a.to_hex());
+    std::fs::write(volume.pods.join("pods").join(&temporary), b"half").expect("leftover");
+    let report = purge();
+    assert_eq!(report.deleted, [temporary], "the temporary file");
+    assert!(report.owner_record.is_some(), "the record");
+    assert_eq!(mine(&volume, &a), [], "nothing of A's remains");
+}

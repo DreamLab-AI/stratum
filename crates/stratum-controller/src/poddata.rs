@@ -974,6 +974,9 @@ mod tests {
             format!(".{PK}0.acl.solid-pod-tmp-1"),
             format!(".{other}.acl.solid-pod-tmp-1"),
             format!("{PK}.acl.solid-pod-tmp-1"),
+            // No suffix, and an empty one: the pod server writes neither.
+            format!(".{PK}.solid-pod-tmp-1"),
+            format!(".{PK}..solid-pod-tmp-1"),
         ] {
             assert!(
                 !super::is_interrupted_write(name.as_bytes(), PK),
