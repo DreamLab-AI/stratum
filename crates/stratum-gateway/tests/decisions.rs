@@ -500,10 +500,6 @@ async fn g59_the_settings_are_checked_and_shown() {
     };
     for (table, expected) in [
         ("mode = \"off\"", "unknown variant"),
-        (
-            "approvers = [\"AB\"]",
-            "is not 64 lower-case hex characters",
-        ),
         ("max_age_secs = 0", "max_age_secs must be at least 1"),
         ("modes = 1", "unknown field"),
     ] {
@@ -512,6 +508,37 @@ async fn g59_the_settings_are_checked_and_shown() {
             .to_string();
         assert!(error.contains(expected), "{table}: {error}");
     }
+    // An approver that is no public key is named by its place, never shown.
+    let good = signer(1).id;
+    let no_point = format!("{:064x}", 5);
+    for (entry, place) in [
+        (r#""nsec1notshown""#, "entry 2 of approvers"),
+        (r#""AB""#, "entry 2 of approvers"),
+        (&format!("\"{no_point}\""), "entry 2 of approvers"),
+        (r#"["nsec1notshown"]"#, "entry 2 of approvers"),
+        ("77", "entry 2 of approvers"),
+        ("nsec1notshown", ""),
+    ] {
+        let table = format!("approvers = [\"{good}\", {entry}]");
+        let error = Config::parse_for_tests(&common::config_text(dir.path(), &body(&table)))
+            .expect_err(entry);
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(text.contains(place), "{entry}: {text}");
+            for hidden in ["nsec1", "\"AB\"", "77", &no_point] {
+                assert!(!text.contains(hidden), "{entry}: {text}");
+            }
+        }
+    }
+    let error = Config::parse_for_tests(&common::config_text(
+        dir.path(),
+        &body("approvers = \"nsec1notshown\""),
+    ))
+    .expect_err("not a list")
+    .to_string();
+    assert!(
+        error.contains("must be a list") && !error.contains("nsec1"),
+        "{error}"
+    );
     let shown = |table: &str| {
         stratum_gateway::describe(&common::test_config(dir.path(), &body(table)))
             .expect("describe")

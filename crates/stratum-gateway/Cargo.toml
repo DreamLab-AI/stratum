@@ -37,6 +37,7 @@ nostr-bbs-core.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 stratum-instance-lock.workspace = true
+stratum-node-core.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -56,7 +57,6 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-stratum-node-core.workspace = true
 stratum-gateway = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
 

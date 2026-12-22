@@ -207,7 +207,7 @@ A decision is recorded as used in `<state_dir>/decisions.sqlite`, synced, before
 
 **Keep an approver's key out of every workspace.** The gateway refuses a member's approval of its own call, but it cannot know who holds a key. An agent that can sign with a listed approver's key can approve another member's calls, **and its own member's too**: a request signed by the member and approved with a second, listed key that the same member holds is carried, because the gateway sees two unrelated keys.
 
-So list only keys of people who are not members of this gateway, or whom you accept as approving their own calls. No setting checks this for you. `stratum-gateway check` prints every listed key, one a line, and marks one that is itself a member's id. For each of the others, find out from the person who gave it to you who holds it and where it is kept, and do so again whenever you change `approvers` or add a member. A key you cannot place does not belong in the list.
+So list only keys of people who are not members of this gateway, or whom you accept as approving their own calls. No setting checks this for you. `stratum-gateway check` prints every listed key, one a line, and marks one that is itself a member's id. An entry that is not a public key, such as an `nsec`, is refused by its place in the list and never printed. A secret key written as 64 hex characters can look just like a public one, and is then printed: list only what the person gave you as their public key. For each of the others, find out from the person who gave it to you who holds it and where it is kept, and do so again whenever you change `approvers` or add a member. A key you cannot place does not belong in the list.
 
 **What this does not do.**
 
