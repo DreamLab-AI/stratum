@@ -401,12 +401,24 @@ fn the_socket_is_mode_0600_and_an_oversize_line_ends_the_connection() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o600, "socket mode");
-    let staging: Vec<_> = fs::read_dir(server.socket.parent().expect("parent"))
-        .expect("dir")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(".stratum-rvf-staging"))
-        .collect();
-    assert!(staging.is_empty(), "staging directory left: {staging:?}");
+    // The socket answers from the moment it is renamed into place; the empty
+    // staging directory is removed just after that.
+    let started = Instant::now();
+    loop {
+        let staging: Vec<_> = fs::read_dir(server.socket.parent().expect("parent"))
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".stratum-rvf-staging"))
+            .collect();
+        if staging.is_empty() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "staging directory left: {staging:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let mut client = Client::connect(&server);
     let huge = "x".repeat(200 * 1024);
