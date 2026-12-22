@@ -205,7 +205,9 @@ A decision is recorded as used in `<state_dir>/decisions.sqlite`, synced, before
 
 **The format is provisional and private to Stratum.** The forum's events have no agreed way to name a tool call. Until they do, the kind-31402 request's content holds `fields.stratum_call_digest`: the lower-case hex SHA-256 of `{"arguments": …, "member": …, "route": …, "tool": …, "v": 1}` with sorted keys and no white space. The call carries both events in `params._meta["stratum/decision"]` as `{"request": …, "response": …}`, which the gateway removes before sending. `nostr-bbs-core`, the forum's published crate, checks the ids, signatures and outcome. Do not build on this shape outside Stratum.
 
-**Keep an approver's key out of every workspace.** The gateway refuses a member's approval of its own call, but it cannot know who holds a key. An agent that can sign with a listed approver's key can approve another member's calls.
+**Keep an approver's key out of every workspace.** The gateway refuses a member's approval of its own call, but it cannot know who holds a key. An agent that can sign with a listed approver's key can approve another member's calls, **and its own member's too**: a request signed by the member and approved with a second, listed key that the same member holds is carried, because the gateway sees two unrelated keys.
+
+So list only keys of people who are not members of this gateway, or whom you accept as approving their own calls. No setting checks this for you. `stratum-gateway check` prints every listed key, one a line, and marks one that is itself a member's id. For each of the others, find out from the person who gave it to you who holds it and where it is kept, and do so again whenever you change `approvers` or add a member. A key you cannot place does not belong in the list.
 
 **What this does not do.**
 

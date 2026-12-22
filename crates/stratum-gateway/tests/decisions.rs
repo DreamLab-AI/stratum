@@ -8,8 +8,8 @@ mod common;
 use std::path::Path;
 
 use common::{
-    eventually, logs, member, post, route, scratch, socket, start, usage_today, Canned, Fake, Now,
-    BODY_MARK,
+    eventually, logs, member, post, raw, route, scratch, socket, start, usage_today, Canned, Fake,
+    Now, BODY_MARK,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -450,10 +450,29 @@ async fn g58_long_arguments_are_judged_by_their_length() {
     assert_eq!(got.json()["error"]["data"]["call_digest"], Value::Null);
     let got = post(&alice, PATH, &tool_call(&fits, None)).await;
     assert_eq!(reason(&got), "no_decision", "64 KiB exactly is read");
-    let padded = json!({"request": "x".repeat(64 * 1024)});
-    let got = post(&alice, PATH, &tool_call(&json!({}), Some(&padded))).await;
-    assert_eq!(reason(&got), "malformed");
     assert_eq!(fake.count(), 0);
+
+    // A valid decision, padded with white space: only its length is wrong.
+    let request = alice_key().request(&digest(&alice_key().id, "{}"));
+    let cited =
+        json!({"request": request, "response": signer(1).answer(&request, "approve", NOON)});
+    let call = tool_call(&json!({}), Some(&cited)).to_string();
+    let text = cited.to_string();
+    let send = |length: usize| {
+        let padded = format!("{{{}{}", " ".repeat(length - text.len()), &text[1..]);
+        let body = call.replace(&text, &padded);
+        let request = format!(
+            "POST {PATH} HTTP/1.1\r\nhost: gateway\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let alice = &alice;
+        async move { raw(alice, request.as_bytes()).await }
+    };
+    let got = send(64 * 1024 + 1).await;
+    assert!(got.contains("\"reason\":\"malformed\""), "{got}");
+    let got = send(64 * 1024).await;
+    assert!(got.contains("\"result\""), "64 KiB exactly is read: {got}");
     started.shutdown().await;
 
     let started = gateway(dir.path(), &fake, "", &Now::noon());
@@ -496,15 +515,25 @@ async fn g59_the_settings_are_checked_and_shown() {
     let shown = |table: &str| {
         stratum_gateway::describe(&common::test_config(dir.path(), &body(table)))
             .expect("describe")
-            .pop()
-            .expect("a last line")
+            .into_iter()
+            .skip_while(|line| !line.starts_with("tool decisions"))
+            .collect::<Vec<_>>()
     };
     assert_eq!(
         shown(""),
-        "tool decisions: report, 0 approver(s); needed by wallet.pay (unclassified)"
+        ["tool decisions: report, 0 approver(s); needed by wallet.pay (unclassified)"]
     );
     assert_eq!(
         shown(&enforce(&signer(1))),
-        "tool decisions: enforce, 1 approver(s); needed by wallet.pay (unclassified)"
+        [
+            "tool decisions: enforce, 1 approver(s); needed by wallet.pay (unclassified)"
+                .to_owned(),
+            format!("approver {}", signer(1).id),
+        ]
+    );
+    let alice = alice_key();
+    assert_eq!(
+        shown(&enforce(&alice))[1],
+        format!("approver {} (a member of this gateway)", alice.id)
     );
 }

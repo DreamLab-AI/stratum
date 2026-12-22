@@ -254,11 +254,25 @@ pub fn describe(config: &Config) -> Result<Vec<String>, StartError> {
     }
     if config.routes.iter().any(|route| route.api == Api::Mcp) {
         lines.push(describe_decisions(config));
+        lines.extend(describe_approvers(config));
     }
     Ok(lines)
 }
 
 /// The mode of `[tool_decisions]`, and the tools it bears on.
+/// The approvers' keys, one a line, so that an operator can go through them.
+fn describe_approvers(config: &Config) -> impl Iterator<Item = String> + '_ {
+    config.tool_decisions.approvers.iter().map(|key| {
+        let member = config.members.iter().any(|member| member.id == *key);
+        let note = if member {
+            " (a member of this gateway)"
+        } else {
+            ""
+        };
+        format!("approver {key}{note}")
+    })
+}
+
 fn describe_decisions(config: &Config) -> String {
     let rules = &config.tool_decisions;
     let named: BTreeSet<String> = config
