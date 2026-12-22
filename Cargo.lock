@@ -2243,9 +2243,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-core"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "207f580da75884cc78853801c9a53f9cd5b1503c9e04e0ffd2daeb016456ae6b"
+checksum = "705ae6a5da468bae1d2fd79f7b53ddbb7b2cc5ff481317dbb92411f18a489809"
 dependencies = [
  "aes",
  "async-trait",
@@ -2261,6 +2261,7 @@ dependencies = [
  "js-sys",
  "k256",
  "nostr",
+ "percent-encoding",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
@@ -3974,6 +3975,26 @@ dependencies = [
  "sha2 0.11.3",
  "stratum-node-sdk",
  "tempfile",
+]
+
+[[package]]
+name = "stratum-responder"
+version = "0.1.0-alpha.30"
+dependencies = [
+ "async-trait",
+ "hex",
+ "nostr-bbs-core",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "stratum-instance-lock",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "url",
 ]
 
 [[package]]

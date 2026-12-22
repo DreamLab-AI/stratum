@@ -190,7 +190,7 @@ max_age_secs = 3600     # how long after signing an approval may be used
 | Reason | Meaning |
 |---|---|
 | `no_decision`, `malformed` | None is cited, or it is not two events, or it is longer than 64 KiB |
-| `wrong_kind`, `bad_signature` | Not a kind-31402 request and a kind-31403 response, or an id or signature is wrong |
+| `wrong_kind`, `bad_signature` | Not a kind-31402 request and a kind-31403 response, or an id or signature is wrong. From the forum kit `1.0.0-beta.26`, a `pubkey` or `sig` that is not lower-case hexadecimal is `bad_signature` too; before, it was accepted |
 | `other_request`, `other_call` | The response answers another request, or the request is for another call: other arguments, tool, route or member |
 | `not_an_approver` | The response's key is not in `approvers` |
 | `self_approved` | The response's key is the calling member's own, or it signed the request too |
