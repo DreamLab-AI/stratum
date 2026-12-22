@@ -82,7 +82,8 @@ fn is_interrupted_write(name: &[u8], pk: &str) -> bool {
     name.strip_prefix(b".")
         .and_then(|rest| rest.strip_prefix(pk.as_bytes()))
         .is_some_and(|rest| {
-            rest.starts_with(b".") && rest.windows(MARK.len()).skip(1).any(|part| part == MARK)
+            // From the third byte: a dot and a suffix of one byte or more.
+            rest.starts_with(b".") && rest.windows(MARK.len()).skip(2).any(|part| part == MARK)
         })
 }
 
@@ -390,6 +391,30 @@ fn select_for_purge(
     Ok(selected)
 }
 
+/// Every name, relative to the pod data root, that purge would remove for
+/// `did`, of any type; the root is opened afresh.
+fn remaining(pod_data_dir: &Path, did: &DidNostr) -> Result<Vec<String>, SelectError> {
+    let pk = did.to_hex();
+    let mut names = Vec::new();
+    if let Some(pods) = open_pods(pod_data_dir)? {
+        for name in list(pods.as_fd())? {
+            if is_pod_entry(name.to_bytes(), &pk) || is_interrupted_write(name.to_bytes(), &pk) {
+                names.push(format!("{PODS_DIR}/{}", display(&name)));
+            }
+        }
+    }
+    if let Some(owners) = open_owners(pod_data_dir)? {
+        if list(owners.as_fd())?
+            .iter()
+            .any(|name| name.to_bytes() == pk.as_bytes())
+        {
+            names.push(format!("{OWNERS_DIR}/{pk}"));
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// The names of `did`'s pod data entries in `<pod_data_dir>/pods`, sorted,
 /// each of the type its name calls for; empty when `pods/` does not exist.
 /// What an archive takes.
@@ -624,6 +649,10 @@ pub(crate) enum DeleteError {
     /// An entry changed between being examined and being opened.
     #[error("{0} changed while it was being deleted")]
     Changed(String),
+    /// These entries, relative to the pod data root, name the member and
+    /// were there after the deletion.
+    #[error("{} left", .0.len())]
+    Remains(Vec<String>),
     /// A test stopped the deletion at a stage.
     #[error("stopped at {0:?}")]
     Stopped(DeleteStage),
@@ -651,7 +680,9 @@ pub(crate) struct Deleted {
 }
 
 /// Deletes `did`'s pod data, what interrupted writes of it left, and last
-/// the pod server's owner record, then syncs `pods/` (E3a.18).
+/// the pod server's owner record, then syncs `pods/` (E3a.18). It then lists
+/// the pod data root again: anything of `did`'s written there meanwhile, by a
+/// pod server that was not stopped, is [`DeleteError::Remains`].
 ///
 /// `pods/` is opened once; every removal is relative to a descriptor,
 /// never follows a symbolic link (a link is removed, not its target), and
@@ -721,6 +752,10 @@ pub(crate) fn delete(
     at(hook, DeleteStage::Emptied)?;
     if let Some(pods) = &pods {
         rustix::fs::fsync(pods).map_err(io::Error::from)?;
+    }
+    let left = remaining(pod_data_dir, did)?;
+    if !left.is_empty() {
+        return Err(DeleteError::Remains(left));
     }
     Ok(Deleted {
         entries: removed,
