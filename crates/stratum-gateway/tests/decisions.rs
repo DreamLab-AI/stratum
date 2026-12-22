@@ -9,7 +9,7 @@ use std::path::Path;
 
 use common::{
     eventually, logs, member, post, route, scratch, socket, start, usage_today, Canned, Fake, Now,
-    ALICE, BOB, BODY_MARK,
+    BODY_MARK,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -26,6 +26,15 @@ const TOOL: &str = "wallet.pay";
 struct Signer {
     key: NostrSecretKey,
     id: String,
+}
+
+/// The two members, who sign their own requests.
+fn alice_key() -> Signer {
+    signer(2)
+}
+
+fn bob_key() -> Signer {
+    signer(4)
 }
 
 fn signer(byte: u8) -> Signer {
@@ -104,8 +113,8 @@ fn gateway(dir: &Path, fake: &Fake, table: &str, now: &Now) -> Gateway {
             &format!("{}/mcp", fake.url()),
             &format!("tools = [\"{TOOL}\", \"loom.browse\"]"),
         ),
-        member(ALICE, &["desk"], ""),
-        member(BOB, &["desk"], ""),
+        member(&alice_key().id, &["desk"], ""),
+        member(&bob_key().id, &["desk"], ""),
     );
     start(dir, &body, now)
 }
@@ -185,7 +194,7 @@ async fn g57_without_a_setting_the_call_is_carried_and_reported() {
     let dir = scratch();
     let fake = tool_server().await;
     let gateway = gateway(dir.path(), &fake, "", &Now::noon());
-    let alice = socket(dir.path(), ALICE);
+    let alice = socket(dir.path(), &alice_key().id);
     let sent = tool_call(&json!({"to": BODY_MARK, "n": 1.0}), None);
 
     let got = post(&alice, PATH, &sent).await;
@@ -212,13 +221,13 @@ async fn g58_enforced_an_unclassified_tool_is_refused_without_a_decision() {
     let fake = tool_server().await;
     let owner = signer(1);
     let gateway = gateway(dir.path(), &fake, &enforce(&owner), &Now::noon());
-    let alice = socket(dir.path(), ALICE);
+    let alice = socket(dir.path(), &alice_key().id);
 
     let got = post(&alice, PATH, &tool_call(&json!({"b": 2, "a": 1}), None)).await;
     assert_eq!(reason(&got), "no_decision");
     assert_eq!(
         got.json()["error"]["data"]["call_digest"],
-        digest(ALICE, r#"{"a":1,"b":2}"#),
+        digest(&alice_key().id, r#"{"a":1,"b":2}"#),
         "the caller is told what a decision must carry"
     );
     assert_eq!(fake.count(), 0, "nothing is sent");
@@ -235,23 +244,24 @@ async fn g58_enforced_an_unclassified_tool_is_refused_without_a_decision() {
 async fn g58_a_decision_lets_exactly_its_call_through_once() {
     let dir = scratch();
     let fake = tool_server().await;
-    let (owner, agent) = (signer(1), signer(2));
+    let (owner, agent) = (signer(1), alice_key());
     let started = gateway(dir.path(), &fake, &enforce(&owner), &Now::noon());
-    let alice = socket(dir.path(), ALICE);
+    let alice = socket(dir.path(), &alice_key().id);
     let arguments = json!({"to": "shop", "pence": 500});
-    let request = agent.request(&digest(ALICE, r#"{"pence":500,"to":"shop"}"#));
+    let request = agent.request(&digest(&alice_key().id, r#"{"pence":500,"to":"shop"}"#));
     let cited = json!({"request": request, "response": owner.answer(&request, "approve", NOON)});
 
-    // Changed arguments, and another member's socket, are other calls.
+    // Changed arguments are another call. Another member cannot use this
+    // one's request, nor ask for itself with this one's digest.
     let changed = json!({"to": "shop", "pence": 50_000});
     let got = post(&alice, PATH, &tool_call(&changed, Some(&cited))).await;
     assert_eq!(reason(&got), "other_call");
-    let got = post(
-        &socket(dir.path(), BOB),
-        PATH,
-        &tool_call(&arguments, Some(&cited)),
-    )
-    .await;
+    let bob = socket(dir.path(), &bob_key().id);
+    let got = post(&bob, PATH, &tool_call(&arguments, Some(&cited))).await;
+    assert_eq!(reason(&got), "not_the_members_request");
+    let copied = bob_key().request(&digest(&agent.id, r#"{"pence":500,"to":"shop"}"#));
+    let copied = json!({"request": copied, "response": owner.answer(&copied, "approve", NOON)});
+    let got = post(&bob, PATH, &tool_call(&arguments, Some(&copied))).await;
     assert_eq!(reason(&got), "other_call");
     assert_eq!(fake.count(), 0);
 
@@ -286,9 +296,9 @@ async fn g58_a_decision_lets_exactly_its_call_through_once() {
 async fn g58_a_repeated_key_cannot_hide_what_is_sent() {
     let dir = scratch();
     let fake = tool_server().await;
-    let (owner, agent) = (signer(1), signer(2));
+    let (owner, agent) = (signer(1), alice_key());
     let gateway = gateway(dir.path(), &fake, &enforce(&owner), &Now::noon());
-    let request = agent.request(&digest(ALICE, r#"{"pence":1}"#));
+    let request = agent.request(&digest(&alice_key().id, r#"{"pence":1}"#));
     let cited = json!({"request": request, "response": owner.answer(&request, "approve", NOON)});
     let body = format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{TOOL}",
@@ -300,7 +310,7 @@ async fn g58_a_repeated_key_cannot_hide_what_is_sent() {
         body.len()
     );
     let got = common::raw(
-        &socket(dir.path(), ALICE),
+        &socket(dir.path(), &alice_key().id),
         format!("{head}{body}").as_bytes(),
     )
     .await;
@@ -315,17 +325,26 @@ async fn g58_a_repeated_key_cannot_hide_what_is_sent() {
 async fn g58_a_decision_that_is_not_the_approvers_is_refused() {
     let dir = scratch();
     let fake = tool_server().await;
-    let (owner, agent, other) = (signer(1), signer(2), signer(3));
+    let (owner, agent, other) = (signer(1), alice_key(), signer(3));
     let now = Now::noon();
     let gateway = gateway(dir.path(), &fake, &enforce(&owner), &now);
-    let alice = socket(dir.path(), ALICE);
-    let right = digest(ALICE, "{}");
+    let alice = socket(dir.path(), &alice_key().id);
+    let right = digest(&alice_key().id, "{}");
     let request = agent.request(&right);
     let own = owner.request(&right);
     let elsewhere = agent.sign(31402, NOON, &[&["d", "case-2"]], &json!({"fields": {}}));
     let approval = owner.answer(&request, "approve", NOON);
     let mut forged = approval.clone();
     forged["content"] = json!(r#"{"action":"approve","x":1}"#);
+    // An approved request made to name this call: its id still matches the
+    // approval, but no longer its content.
+    let approved = agent.request(&digest(&agent.id, r#"{"pence":1}"#));
+    let mut tampered = approved.clone();
+    tampered["content"] = request["content"].clone();
+    // The same with the id put right, so that only the signature is wrong.
+    let mut resigned = request.clone();
+    resigned["sig"] = approved["sig"].clone();
+    let throwaway = other.request(&right);
 
     for (why, request, response) in [
         ("self_approved", &own, owner.answer(&own, "approve", NOON)),
@@ -346,6 +365,18 @@ async fn g58_a_decision_that_is_not_the_approvers_is_refused() {
             owner.answer(&request, "reject", NOON),
         ),
         ("bad_signature", &request, forged),
+        (
+            "bad_signature",
+            &tampered,
+            owner.answer(&approved, "approve", NOON),
+        ),
+        ("bad_signature", &resigned, approval.clone()),
+        // The approver is real, but the member did not ask.
+        (
+            "not_the_members_request",
+            &throwaway,
+            owner.answer(&throwaway, "approve", NOON),
+        ),
         ("other_request", &elsewhere, approval.clone()),
         (
             "other_call",
@@ -374,6 +405,63 @@ async fn g58_a_decision_that_is_not_the_approvers_is_refused() {
     gateway.shutdown().await;
 }
 
+/// A member whose own key is a listed approver cannot approve its own call,
+/// not even one that another key asks for. Another approver still can.
+#[tokio::test]
+async fn g58_a_member_cannot_approve_its_own_call() {
+    let dir = scratch();
+    let fake = tool_server().await;
+    let (owner, agent, throwaway) = (signer(1), alice_key(), signer(9));
+    let table = format!(
+        "mode = \"enforce\"\napprovers = [\"{}\", \"{}\"]",
+        owner.id, agent.id
+    );
+    let gateway = gateway(dir.path(), &fake, &table, &Now::noon());
+    let alice = socket(dir.path(), &agent.id);
+    let right = digest(&agent.id, "{}");
+    for asked_by in [&throwaway, &agent] {
+        let request = asked_by.request(&right);
+        let cited =
+            json!({"request": request, "response": agent.answer(&request, "approve", NOON)});
+        let got = post(&alice, PATH, &tool_call(&json!({}), Some(&cited))).await;
+        assert_eq!(reason(&got), "self_approved");
+    }
+    assert_eq!(fake.count(), 0);
+
+    let request = agent.request(&right);
+    let cited = json!({"request": request, "response": owner.answer(&request, "approve", NOON)});
+    let got = post(&alice, PATH, &tool_call(&json!({}), Some(&cited))).await;
+    assert_eq!(got.json()["result"], json!({"content": []}));
+    gateway.shutdown().await;
+}
+
+/// Arguments over 64 KiB are not read for a decision: carried and reported
+/// by default, refused without a digest when enforced.
+#[tokio::test]
+async fn g58_long_arguments_are_judged_by_their_length() {
+    let long = json!({"text": "x".repeat(64 * 1024)});
+    let fits = json!({"text": "x".repeat(64 * 1024 - 11)});
+    let fake = tool_server().await;
+    let dir = scratch();
+    let started = gateway(dir.path(), &fake, &enforce(&signer(1)), &Now::noon());
+    let alice = socket(dir.path(), &alice_key().id);
+    let got = post(&alice, PATH, &tool_call(&long, None)).await;
+    assert_eq!(reason(&got), "arguments_too_long");
+    assert_eq!(got.json()["error"]["data"]["call_digest"], Value::Null);
+    let got = post(&alice, PATH, &tool_call(&fits, None)).await;
+    assert_eq!(reason(&got), "no_decision", "64 KiB exactly is read");
+    let padded = json!({"request": "x".repeat(64 * 1024)});
+    let got = post(&alice, PATH, &tool_call(&json!({}), Some(&padded))).await;
+    assert_eq!(reason(&got), "malformed");
+    assert_eq!(fake.count(), 0);
+    started.shutdown().await;
+
+    let started = gateway(dir.path(), &fake, "", &Now::noon());
+    let got = post(&alice, PATH, &tool_call(&long, None)).await;
+    assert_eq!(got.json()["result"], json!({"content": []}));
+    started.shutdown().await;
+}
+
 #[tokio::test]
 async fn g59_the_settings_are_checked_and_shown() {
     let dir = scratch();
@@ -388,7 +476,7 @@ async fn g59_the_settings_are_checked_and_shown() {
                 &fake.url(),
                 &format!("tools = [\"{TOOL}\", \"loom.browse\"]"),
             ),
-            member(ALICE, &["desk"], ""),
+            member(&alice_key().id, &["desk"], ""),
         )
     };
     for (table, expected) in [

@@ -33,6 +33,10 @@ const METHOD_NOT_FOUND: i64 = -32601;
 /// is refused until a decision allows it.
 const DECISION_REQUIRED: i64 = -32000;
 
+/// The longest arguments, and the longest citation, read for a decision. It
+/// keeps such a call no dearer in memory than any other of the largest size.
+const MAX_DECIDED_BYTES: usize = 64 * 1024;
+
 /// The longest `id` a request may have, as JSON text.
 const MAX_ID_BYTES: usize = 1024;
 
@@ -149,6 +153,56 @@ fn take_citation(params: &mut Fields) -> Option<String> {
     Some(cited.get().to_owned())
 }
 
+/// A call that its citation approves.
+struct Decided {
+    decision: Decision,
+    digest: String,
+    /// The arguments as they were hashed, if the call has any.
+    arguments: Option<String>,
+}
+
+/// Whether `cited` approves this call. `Err` is the reason, and the digest a
+/// decision must carry when it could be worked out.
+///
+/// The digest needs the arguments as a tree, which takes some two hundred
+/// times their length for the worst text. So only arguments of at most
+/// [`MAX_DECIDED_BYTES`] are read; longer ones are refused by length.
+fn decide(
+    tool: &str,
+    params: &Fields,
+    route: &Route,
+    gate: &Gate<'_>,
+    cited: Option<&str>,
+) -> Result<Decided, (&'static str, Option<String>)> {
+    let sent = params.0.get("arguments");
+    if sent.is_some_and(|raw| raw.get().len() > MAX_DECIDED_BYTES) {
+        return Err(("arguments_too_long", None));
+    }
+    let arguments = sent
+        .map_or(Ok(Value::Null), |raw| serde_json::from_str(raw.get()))
+        .map_err(|_| ("unreadable_arguments", None))?;
+    let digest = Call {
+        member: gate.member,
+        route: &route.name,
+        tool,
+        arguments: &arguments,
+    }
+    .digest();
+    let verified = match cited {
+        None => Err("no_decision"),
+        Some(cited) if cited.len() > MAX_DECIDED_BYTES => Err("malformed"),
+        Some(cited) => decision::verify(cited, &digest, gate.member, gate.rules, gate.now),
+    };
+    match verified {
+        Err(reason) => Err((reason, Some(digest))),
+        Ok(decision) => Ok(Decided {
+            decision,
+            digest,
+            arguments: sent.is_some().then(|| canonical_json_string(&arguments)),
+        }),
+    }
+}
+
 /// Holds a call of `tool` to its class. `Ok(None)` when it may go as it is.
 ///
 /// In enforce mode a decided call is cut to what the decision is about: its
@@ -167,24 +221,11 @@ fn hold_to_class(
     if !needs_decision(class) {
         return Ok(None);
     }
-    let arguments = params.read::<Value>("arguments");
-    let present = arguments.is_some();
-    let verdict = match arguments.unwrap_or(Ok(Value::Null)) {
-        Err(()) => Err(("unreadable_arguments", None)),
-        Ok(arguments) => {
-            let digest = Call {
-                member: gate.member,
-                route: &route.name,
-                tool,
-                arguments: &arguments,
-            }
-            .digest();
-            match cited.map(|cited| decision::verify(&cited, &digest, gate.rules, gate.now)) {
-                None => Err(("no_decision", Some(digest))),
-                Some(Err(reason)) => Err((reason, Some(digest))),
-                Some(Ok(decision)) => Ok((decision, digest, arguments)),
-            }
-        }
+    let verdict = if cited.is_none() && gate.rules.mode == DecisionMode::Report {
+        // The report needs no digest, so the arguments are not read at all.
+        Err(("no_decision", None))
+    } else {
+        decide(tool, params, route, gate, cited.as_deref())
     };
     if gate.rules.mode == DecisionMode::Report {
         tracing::warn!(
@@ -198,13 +239,16 @@ fn hold_to_class(
         );
         return Ok(None);
     }
-    let (decision, digest, arguments) =
-        verdict.map_err(|(reason, digest)| undecided(id_text, reason, digest.as_deref()))?;
+    let Decided {
+        decision,
+        digest,
+        arguments,
+    } = verdict.map_err(|(reason, digest)| undecided(id_text, reason, digest.as_deref()))?;
     params
         .0
         .retain(|name, _| matches!(name.as_str(), "name" | "arguments"));
-    if present {
-        params.set_raw("arguments", canonical_json_string(&arguments));
+    if let Some(arguments) = arguments {
+        params.set_raw("arguments", arguments);
     }
     Ok(Some(Cited {
         used: undecided(id_text, "already_used", Some(&digest)),

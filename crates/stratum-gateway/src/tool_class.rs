@@ -1,8 +1,7 @@
 //! What each tool the gateway exposes can do: one table, and nothing else
 //! decides it.
 //!
-//! The class assignments are the coordinator's recommendation, applied under
-//! the owner's general instruction; the owner may reverse it.
+//! The class assignments are a recommendation; the owner may reverse it.
 
 /// What calling a tool can change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

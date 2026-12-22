@@ -163,6 +163,8 @@ The ledger row is `(member, day, route, tool name)` with `requests` and no token
 
 ## Tool classes
 
+**The classes cover only what passes through this gateway as a tool call.** They say nothing about tools served by [`stratum-hub`](stratum-hub.md), tools a workspace runs itself, or tools a model provider runs during a chat request on a route with `server_tools = true`. Those are neither reported nor refused here, in either mode.
+
 Every tool a shipped route offers has a class in one table, `TOOL_CLASSES` in `crates/stratum-gateway/src/tool_class.rs`. A test fails when a route in `deploy/` or on this page names a tool that is not in it.
 
 | Class | Meaning | Tools today |
@@ -172,7 +174,7 @@ Every tool a shipped route offers has a class in one table, `TOOL_CLASSES` in `c
 | `needs_decision` | Publishes, spends, deletes, sends or changes access | None |
 | *(unclassified)* | Nobody has said. Treated as `needs_decision` | Any other tool an operator puts in a route |
 
-The assignments are the coordinator's recommendation, applied under the owner's general instruction; the owner may reverse it. The table is keyed by the tool's name alone, so an upstream that gives a harmful tool a harmless tool's name gets the harmless class: name in `tools` only what you know the upstream to do.
+The assignments are a recommendation; the owner may reverse it. The table is keyed by the tool's name alone, so an upstream that gives a harmful tool a harmless tool's name gets the harmless class: name in `tools` only what you know the upstream to do.
 
 ```toml
 [tool_decisions]
@@ -181,31 +183,36 @@ approvers = []          # keys, 64 lower-case hex, whose approval counts
 max_age_secs = 3600     # how long after signing an approval may be used
 ```
 
-**Report**, the default, carries every call as before. A call of a tool that needs a decision writes one warning with the member, route, tool, class, whether enforce mode would refuse it and why. Arguments are never logged. Report mode does not record decisions as used, so it does not say when one is used twice.
+**Report**, the default, carries every call as before. A call of a tool that needs a decision writes one warning with the member, route, tool, class, whether enforce mode would refuse it and why. Arguments are never logged. Report mode does not record decisions as used, so it does not say when one is used twice. When nothing is cited it does not read the arguments either, so it says `no_decision` whatever they are.
 
 **Enforce** refuses such a call unless it cites a decision for exactly that call. The refusal is `200` with a JSON-RPC error `-32000`; its `data` has `stratum = "decision_required"`, the `reason`, and `call_digest`, the digest a decision must carry. Nothing is sent or charged.
 
 | Reason | Meaning |
 |---|---|
-| `no_decision`, `malformed` | None is cited, or it is not two events |
+| `no_decision`, `malformed` | None is cited, or it is not two events, or it is longer than 64 KiB |
 | `wrong_kind`, `bad_signature` | Not a kind-31402 request and a kind-31403 response, or an id or signature is wrong |
 | `other_request`, `other_call` | The response answers another request, or the request is for another call: other arguments, tool, route or member |
-| `not_an_approver`, `self_approved` | The response's key is not in `approvers`, or it signed the request too |
+| `not_an_approver` | The response's key is not in `approvers` |
+| `self_approved` | The response's key is the calling member's own, or it signed the request too |
+| `not_the_members_request` | The request is not signed by the calling member's key |
 | `not_approved` | The outcome is anything but `approve` |
 | `out_of_date` | Signed more than `max_age_secs` ago, or over a minute ahead of the gateway's clock |
 | `already_used` | One request allows one call, however often it is approved |
 | `unreadable_arguments` | The arguments are not JSON the gateway can hash |
+| `arguments_too_long` | The arguments are longer than 64 KiB, as sent. The gateway does not read them, so `call_digest` is `null` and no decision can allow the call |
 
 A decision is recorded as used in `<state_dir>/decisions.sqlite`, synced, before the call is sent, and stays used if the upstream then fails. If it cannot be recorded, the answer is `503 decision_unavailable`. An approved call is sent as its name and its arguments in canonical form, and nothing else the caller put beside them. Losing the file, or restoring an old one, lets a decision still inside `max_age_secs` be used again.
 
 **The format is provisional and private to Stratum.** The forum's events have no agreed way to name a tool call. Until they do, the kind-31402 request's content holds `fields.stratum_call_digest`: the lower-case hex SHA-256 of `{"arguments": …, "member": …, "route": …, "tool": …, "v": 1}` with sorted keys and no white space. The call carries both events in `params._meta["stratum/decision"]` as `{"request": …, "response": …}`, which the gateway removes before sending. `nostr-bbs-core`, the forum's published crate, checks the ids, signatures and outcome. Do not build on this shape outside Stratum.
 
+**Keep an approver's key out of every workspace.** The gateway refuses a member's approval of its own call, but it cannot know who holds a key. An agent that can sign with a listed approver's key can approve another member's calls.
+
 **What this does not do.**
 
+- The request must be signed with the calling member's key. A workspace that does not hold that key cannot ask for itself.
 - No harness cites a decision by itself, and nothing in Stratum makes the request or asks for the approval yet. Turning on `enforce` today means such tools are refused.
 - The approver's client shows what the requester wrote beside the digest, not what the digest covers. An approver who wants certainty must work the digest out from the arguments.
 - It does not see a decision withdrawn after it was signed. `max_age_secs` is the bound.
-- Tools served by [stratum-hub](stratum-hub.md) or run inside the workspace do not pass through the gateway and are not held to this.
 
 ## Consent
 
@@ -287,7 +294,7 @@ Isolation between members on the host is the mount: every workspace runs as the 
 
 What bounds it, by reading the code (a test holds the fields of a request, and a tool server's answer, to it):
 
-- **Request bodies.** A request takes room for its declared length (or `max_request_bytes` when it declares none) before any of its body is read, and gives it back once the request has been sent upstream. A member has `max_in_flight_bytes_per_member` of room and the node `max_in_flight_bytes`. A body is held at most about twice at once (as received, and as its top-level fields; then as fields, and as the body to send), and nothing nested in it is built into a tree. The worst case for bodies is therefore about twice `max_in_flight_bytes`: 512 MiB with the defaults, 32 MiB of it from any one member.
+- **Request bodies.** A request takes room for its declared length (or `max_request_bytes` when it declares none) before any of its body is read, and gives it back once the request has been sent upstream. A member has `max_in_flight_bytes_per_member` of room and the node `max_in_flight_bytes`. A body is held at most about twice at once (as received, and as its top-level fields; then as fields, and as the body to send). For a tool call, whose fields are read at two levels more, it is up to about five times: four 4 MiB calls at once took a gateway to between 80 and 90 MiB in a test build. Nothing nested in a body is built into a tree, with one exception: to work out a decision's digest the gateway reads arguments and a citation of at most 64 KiB each, and in report mode only when a decision is cited. The worst case for bodies is therefore about five times `max_in_flight_bytes`, if all of it is tool calls: 1.25 GiB with the defaults, 80 MiB of it from any one member.
 - **Answers.** A buffered answer is at most `max_response_bytes`, and a member has at most `max_in_flight_per_member` in flight: 32 MiB a member with the defaults, and only if the upstream sends answers that large. A tool server's answer is not built into a tree. A chat answer, and a stream line that reports usage, is, to find the usage in it, and that takes more than its length. A stream holds one line of at most `max_line_bytes` and a backlog of 16 pieces.
 - **Connections.** At most `max_connections`, each with a 64 KiB head buffer.
 
@@ -312,7 +319,7 @@ What bounds it, by reading the code (a test holds the fields of a request, and a
 - **Run once under the shipped unit, at alpha.18, on one host.** The capabilities in `deploy/host/stratum-gateway.service` were enough for G40: sockets were given to `socket_owner`, and a second start was refused as already served ([record](../evidence/step-4f/alpha18-host-run.md)). Kernel permission rules differ between hosts, so one run is one run. The unit's `StateDirectoryMode=0755` also applies to the usage directory; the database in it is 0600.
 - The key is held zeroised-on-drop, but a copy is made for the request header and is not zeroised.
 - A reasoning level is passed through uninterpreted (design note T14 asks the gateway to report or refuse one; it does neither).
-- Nothing has been measured: no throughput, latency or memory figures exist.
+- No throughput or latency has been measured, and memory only as [above](#memory).
 
 ## Tests
 

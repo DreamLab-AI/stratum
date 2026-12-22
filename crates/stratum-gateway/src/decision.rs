@@ -87,11 +87,13 @@ pub(crate) struct Decision {
     pub(crate) response: String,
 }
 
-/// Checks that `cited` approves the call whose digest is `digest`, at `now`
-/// in Unix seconds. `Err` is the reason, for the log and the caller.
+/// Checks that `cited` approves the call of `member` whose digest is
+/// `digest`, at `now` in Unix seconds. The member must have signed the
+/// request and somebody else the approval. `Err` is the reason, for the log and the caller.
 pub(crate) fn verify(
     cited: &str,
     digest: &str,
+    member: &str,
     rules: &ToolDecisions,
     now: i64,
 ) -> Result<Decision, &'static str> {
@@ -115,8 +117,15 @@ pub(crate) fn verify(
         return Err("not_an_approver");
     }
     // Hex reads the same in either case, so the comparison must too.
-    if response.pubkey.eq_ignore_ascii_case(&request.pubkey) {
+    if response.pubkey.eq_ignore_ascii_case(member)
+        || response.pubkey.eq_ignore_ascii_case(&request.pubkey)
+    {
         return Err("self_approved");
+    }
+    // Else any throw-away key could ask, and the request would show nothing
+    // of who did.
+    if !request.pubkey.eq_ignore_ascii_case(member) {
+        return Err("not_the_members_request");
     }
     if DecisionOutcome::from_response_content(&response.content) != Some(DecisionOutcome::Approve) {
         return Err("not_approved");
