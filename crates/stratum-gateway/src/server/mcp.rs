@@ -27,6 +27,20 @@ const NOTIFICATIONS: [&str; 2] = ["notifications/initialized", "notifications/ca
 /// JSON-RPC's code for a method the server does not have.
 const METHOD_NOT_FOUND: i64 = -32601;
 
+/// The longest `id` a request may have, as JSON text.
+const MAX_ID_BYTES: usize = 1024;
+
+/// Reads an `id`, a string or a whole number, from at most `most` bytes of
+/// JSON text. An array or object is refused by its first byte: built into a
+/// tree it would take some hundred times the memory of its text.
+fn read_id(text: &str, most: usize) -> Option<Value> {
+    if text.len() > most || text.starts_with(['[', '{']) {
+        return None;
+    }
+    let id: Value = serde_json::from_str(text).ok()?;
+    (id.is_string() || id.is_i64() || id.is_u64()).then_some(id)
+}
+
 /// What a request was, for the exchange that carries it.
 #[derive(Debug)]
 pub(super) struct Rpc {
@@ -112,12 +126,13 @@ pub(super) fn read_message(body: &[u8], route: &Route) -> Result<Message, Local>
             ))
         };
     };
-    let id_text = raw_id.get().trim().to_owned();
-    let id = match serde_json::from_str::<Value>(&id_text) {
-        Ok(id @ Value::String(_)) => id,
-        Ok(id @ Value::Number(_)) if id.is_i64() || id.is_u64() => id,
-        _ => return Err(bad("id must be a string or a whole number")),
+    let id_text = raw_id.get().trim();
+    let Some(id) = read_id(id_text, MAX_ID_BYTES) else {
+        return Err(bad(
+            "id must be a string or a whole number, of at most 1024 bytes",
+        ));
     };
+    let id_text = id_text.to_owned();
     if !METHODS.contains(&method.as_str()) {
         return Err(not_carried(
             &id_text,
@@ -179,7 +194,12 @@ pub(super) fn check_answer(rpc: &Rpc, route: &Route, bytes: &[u8]) -> Result<Che
     if !matches!(fields.read::<String>("jsonrpc"), Some(Ok(version)) if version == "2.0") {
         return Err(());
     }
-    if fields.read::<Value>("id").and_then(Result::ok).as_ref() != Some(&rpc.id) {
+    // A server may write each character of the same `id` as a six-byte escape.
+    let id = fields
+        .0
+        .get("id")
+        .and_then(|raw| read_id(raw.get().trim(), 6 * MAX_ID_BYTES));
+    if id.as_ref() != Some(&rpc.id) {
         return Err(());
     }
     let (result, error) = (
@@ -190,9 +210,12 @@ pub(super) fn check_answer(rpc: &Rpc, route: &Route, bytes: &[u8]) -> Result<Che
         return Err(());
     }
     // An error is an object with an integer code, so that no code in the log
-    // line only ever means a result.
-    let rpc_error = match fields.read::<Value>("error") {
-        Some(Ok(error)) => Some(error.get("code").and_then(Value::as_i64).ok_or(())?),
+    // line only ever means a result. The rest of it is not looked into.
+    let rpc_error = match fields.read::<Fields>("error") {
+        Some(Ok(error)) => match error.read::<i64>("code") {
+            Some(Ok(code)) => Some(code),
+            _ => return Err(()),
+        },
         Some(Err(())) => return Err(()),
         None => None,
     };

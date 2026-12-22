@@ -66,7 +66,7 @@ A refusal has one shape, which clients of both API styles read: `{"type": "error
 | `ledger_unavailable` | 503 | Usage cannot be written, so nothing is sent. |
 | `request_too_large` | 413 | The body is over `max_request_bytes`. |
 | `request_timeout` | 408 | The request body did not arrive within `body_timeout_secs`. |
-| `invalid_request` | 400 | The body is not a JSON object naming a model, has more than 128 top-level fields, asks for `n` above 128, or its output limit is above the route's. On a tool route: the body is not one JSON-RPC 2.0 object (a batch is refused), `id` is not a string or a whole number, a notification other than the two carried, `jsonrpc` is not `"2.0"`, `method` is not a string, `params` of a `tools/call` is not an object, or `params.name` is missing or not a string. |
+| `invalid_request` | 400 | The body is not a JSON object naming a model, has more than 128 top-level fields, asks for `n` above 128, or its output limit is above the route's. On a tool route: the body is not one JSON-RPC 2.0 object (a batch is refused), `id` is not a string or a whole number of at most 1024 bytes, a notification other than the two carried, `jsonrpc` is not `"2.0"`, `method` is not a string, `params` of a `tools/call` is not an object, or `params.name` is missing or not a string. |
 | `upstream_unreachable` | 502 | The upstream did not resolve, resolved to no address of the route's kind, refused the connection or failed TLS. Nothing was sent. |
 | `upstream_auth_failed` | 502 | The upstream answered 401 or 403. Its body is not passed on. |
 | `upstream_timeout` | 504 | The upstream did not begin to answer, or stopped. |
@@ -239,10 +239,10 @@ Isolation between members on the host is the mount: every workspace runs as the 
 
 ## Memory
 
-Not measured. What bounds it, by reading the code:
+What bounds it, by reading the code (a test holds the fields of a request, and a tool server's answer, to it):
 
 - **Request bodies.** A request takes room for its declared length (or `max_request_bytes` when it declares none) before any of its body is read, and gives it back once the request has been sent upstream. A member has `max_in_flight_bytes_per_member` of room and the node `max_in_flight_bytes`. A body is held at most about twice at once (as received, and as its top-level fields; then as fields, and as the body to send), and nothing nested in it is built into a tree. The worst case for bodies is therefore about twice `max_in_flight_bytes`: 512 MiB with the defaults, 32 MiB of it from any one member.
-- **Answers.** A buffered answer is at most `max_response_bytes`, and a member has at most `max_in_flight_per_member` in flight: 32 MiB a member with the defaults, and only if the upstream sends answers that large. A stream holds one line of at most `max_line_bytes` and a backlog of 16 pieces.
+- **Answers.** A buffered answer is at most `max_response_bytes`, and a member has at most `max_in_flight_per_member` in flight: 32 MiB a member with the defaults, and only if the upstream sends answers that large. A tool server's answer is not built into a tree. A chat answer, and a stream line that reports usage, is, to find the usage in it, and that takes more than its length. A stream holds one line of at most `max_line_bytes` and a backlog of 16 pieces.
 - **Connections.** At most `max_connections`, each with a 64 KiB head buffer.
 
 `deploy/host/stratum-gateway.service` sets `MemoryMax=2G`. With the defaults the request side cannot reach it. The answer side could, with about 45 members whose upstreams all send 4 MiB answers to eight requests each at once; lower `max_response_bytes` or raise `MemoryMax` on a node that large.

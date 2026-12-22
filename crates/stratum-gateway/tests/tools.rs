@@ -1044,6 +1044,13 @@ async fn g48_an_id_is_echoed_as_written_and_matched_as_a_value() {
     )
     .await;
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    // With its quotes, an id of 1024 bytes is the longest carried.
+    for (length, status) in [(1022, "HTTP/1.1 200"), (1023, "HTTP/1.1 400")] {
+        let id = "x".repeat(length);
+        let ping = format!(r#"{{"jsonrpc":"2.0","id":"{id}","method":"ping"}}"#);
+        let text = raw_post(&alice, PATH, &ping).await;
+        assert!(text.starts_with(status), "{length}: {text}");
+    }
     gateway.shutdown().await;
 }
 

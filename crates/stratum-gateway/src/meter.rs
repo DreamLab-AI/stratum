@@ -58,6 +58,11 @@ fn from_usage(api: Api, usage: &Value) -> Reported {
 
 /// The usage in a whole (not streamed) answer.
 pub(crate) fn from_body(api: Api, body: &[u8]) -> Reported {
+    // A tool's answer reports no tokens, and may be large and deeply nested:
+    // it is not built into a tree to find that out.
+    if api == Api::Mcp {
+        return Reported::default();
+    }
     serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|value| value.get("usage").map(|usage| from_usage(api, usage)))
