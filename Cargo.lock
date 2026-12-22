@@ -3978,6 +3978,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-responder"
+version = "0.1.0-alpha.30"
+dependencies = [
+ "async-trait",
+ "hex",
+ "nostr-bbs-core",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "stratum-instance-lock",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "url",
+]
+
+[[package]]
 name = "stratum-runner"
 version = "0.1.0-alpha.30"
 dependencies = [
