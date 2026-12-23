@@ -2,7 +2,6 @@
 
 use url::Url;
 
-/// The longest reference taken, in bytes.
 /// The longest prompt reference, in bytes (AR13).
 const MAX_REFERENCE: usize = 1024;
 /// The longest result or run reference, in bytes (AR19).
@@ -76,18 +75,23 @@ pub(crate) fn is_refused_request_char(c: char) -> bool {
         | '\u{061C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{200B}'
         | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
         | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
-        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// Whether `text` holds at least one visible character (AR25): one that is not
-/// white space, not [refused](is_refused_request_char), and not U+200C,
-/// U+200D or a variation selector in U+FE00 to U+FE0F or U+180B to U+180F.
-/// A combining mark counts.
+/// white space, not [refused](is_refused_request_char), and not one that shows
+/// nothing alone: U+200C, U+200D, the variation selectors U+FE00 to U+FE0F and
+/// U+180B to U+180F, the object replacement U+FFFC, the hieroglyph blanks
+/// U+13441 and U+13442, the Khitan filler U+16FE4 and the null note head
+/// U+1D159. A combining mark counts.
 pub(crate) fn has_visible_text(text: &str) -> bool {
     text.chars().any(|c| {
         !c.is_whitespace()
             && !is_refused_request_char(c)
-            && !matches!(c, '\u{180B}'..='\u{180F}' | '\u{200C}'..='\u{200D}' | '\u{FE00}'..='\u{FE0F}')
+            && !matches!(c,
+                '\u{180B}'..='\u{180F}' | '\u{200C}'..='\u{200D}' | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FFFC}' | '\u{13441}'..='\u{13442}' | '\u{16FE4}' | '\u{1D159}')
     })
 }
 
@@ -113,13 +117,22 @@ mod tests {
         (0xFEFF, 0xFEFF),
         (0xFFA0, 0xFFA0),
         (0xFFF0, 0xFFFB),
+        (0x13430, 0x1343F),
         (0x1BCA0, 0x1BCA3),
         (0x1D173, 0x1D17A),
         (0xE0000, 0xE0FFF),
     ];
 
     /// Allowed, but not text on their own.
-    const UNSEEN: &[(u32, u32)] = &[(0x180B, 0x180F), (0x200C, 0x200D), (0xFE00, 0xFE0F)];
+    const UNSEEN: &[(u32, u32)] = &[
+        (0x180B, 0x180F),
+        (0x200C, 0x200D),
+        (0xFE00, 0xFE0F),
+        (0xFFFC, 0xFFFC),
+        (0x13441, 0x13442),
+        (0x16FE4, 0x16FE4),
+        (0x1D159, 0x1D159),
+    ];
 
     fn within(ranges: &[(u32, u32)], c: char) -> bool {
         ranges
@@ -160,10 +173,11 @@ mod tests {
             "\u{3000}",
             "\u{200d}\u{200c}",
             " \u{fe0f} \u{180b}",
+            "\u{fffc} \u{13441}\u{16fe4}\u{1d159}",
         ] {
             assert!(!has_visible_text(unseen), "{unseen:?}");
         }
-        for seen in ["Fix the gate", " x ", "\u{301}", "\u{200d}x"] {
+        for seen in ["Fix the gate", " x ", "\u{301}", "\u{200d}x", "\u{13440}"] {
             assert!(has_visible_text(seen), "{seen:?}");
         }
     }
