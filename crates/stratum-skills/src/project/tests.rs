@@ -3338,6 +3338,8 @@ fn hooks_name_a_harness_with_a_hook_file_and_one_of_its_events() {
     };
     for (harness, event) in [
         ("codex", "SessionStart"),
+        ("codex", "PreCompact"),
+        ("codex", "PostCompact"),
         ("codex", "SubagentStop"),
         ("agy", "PreInvocation"),
         ("antigravity", "Stop"),
@@ -3350,8 +3352,8 @@ fn hooks_name_a_harness_with_a_hook_file_and_one_of_its_events() {
             "unknown hook event `SessionStart` for antigravity",
         ),
         (
-            hook("codex", "PreCompact", ""),
-            "unknown hook event `PreCompact` for codex",
+            hook("codex", "UnknownCompact", ""),
+            "unknown hook event `UnknownCompact` for codex",
         ),
         (
             hook("agy", "Stop", "matcher = \"Bash\"\n"),

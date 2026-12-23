@@ -73,9 +73,11 @@ pub(crate) const HOOK_EVENTS: [&str; 9] = [
 ];
 
 /// Codex hook events a profile may name: the events whose input and output
-/// schemas Codex 0.172 carries (`<event>.command.input` and `.output`).
+/// schemas Codex 0.179 carries (`<event>.command.input` and `.output`).
 /// Codex reads hooks from `~/.codex/hooks.json` in Claude Code's shape.
-pub(crate) const CODEX_HOOK_EVENTS: [&str; 8] = [
+pub(crate) const CODEX_HOOK_EVENTS: [&str; 10] = [
+    "PreCompact",
+    "PostCompact",
     "SessionStart",
     "UserPromptSubmit",
     "Stop",
