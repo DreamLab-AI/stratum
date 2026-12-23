@@ -47,9 +47,9 @@ pub(crate) fn is_run_reference(reference: &str) -> bool {
 
 /// Whether `text` shows as what it holds (AR25): no control character, line or
 /// paragraph separator, and nothing Unicode renders as nothing or uses to set
-/// the direction of text (the format characters and the default-ignorable
-/// code points). This also refuses emoji built with a joiner or a variation
-/// selector.
+/// the direction of text (the format characters, the default-ignorable code
+/// points and the blank Braille pattern U+2800). This also refuses emoji built
+/// with a joiner or a variation selector.
 pub(crate) fn is_plain(text: &str) -> bool {
     !text.chars().any(|c| {
         c.is_control()
@@ -57,7 +57,7 @@ pub(crate) fn is_plain(text: &str) -> bool {
                 '\u{00AD}' | '\u{034F}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}'
                 | '\u{070F}' | '\u{0890}'..='\u{0891}' | '\u{08E2}' | '\u{115F}'..='\u{1160}'
                 | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
+                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
                 | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
                 | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1345F}'
                 | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
@@ -153,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn ar25_one_character_is_visible_unless_it_is_space_refused_or_a_joiner() {
+    fn ar25_one_character_is_visible_unless_it_is_space_refused_or_unseen() {
         for c in '\0'..=char::MAX {
             let visible = !c.is_whitespace() && !within(REFUSED, c) && !within(UNSEEN, c);
             assert_eq!(
@@ -204,6 +204,7 @@ mod tests {
             '\u{202e}',
             '\u{2066}',
             '\u{2069}',
+            '\u{2800}',
             '\u{3164}',
             '\u{fe0f}',
             '\u{feff}',
