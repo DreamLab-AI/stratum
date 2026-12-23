@@ -1,5 +1,5 @@
 USER root
-RUN set -eu; \
+RUN export PATH=/usr/sbin:/sbin:$PATH; set -eu; \
     test "$(dpkg --print-architecture)" = amd64; \
     curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda.deb; \
     echo 'e7f219eab6fe4819cdb5c15b98233dc3420302d9c00883219cd3d896857cf48d  /tmp/cuda.deb' | sha256sum -c -; \

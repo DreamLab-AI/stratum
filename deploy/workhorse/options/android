@@ -1,5 +1,5 @@
 USER root
-RUN set -eu; test "$(dpkg --print-architecture)" = amd64; \
+RUN export PATH=/usr/sbin:/sbin:$PATH; set -eu; test "$(dpkg --print-architecture)" = amd64; \
     apt-get update; apt-get install -y --no-install-recommends adb openjdk-17-jdk-headless; \
     rm -rf /var/lib/apt/lists/*; \
     curl -fsSL https://dl.google.com/android/repository/android-ndk-r27d-linux.zip -o /tmp/ndk.zip; \
