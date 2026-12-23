@@ -2,7 +2,7 @@
 
 [Decision register](ADR.md) · [Runner](../crates/stratum-runner.md) · [Egress and bridges](../crates/stratum-egress.md) · [Skills](../crates/stratum-skills.md) · [Host services for a member](host-reconciler.md)
 
-## D30 · One runner-owned browser container per member (proposal)
+## D34 · One runner-owned browser container per member (proposal)
 
 **Draft proposal. Not agreed, not built.** Nothing here exists in the code. It extends D05 (runtime behind the runner), D15 (workspace profile) and D17 (mounts), and is constrained by D12 (operator trust). It is separate from [D28](browser-client.md), which concerns the browser a human uses to reach Stratum, not a browser the member's agents drive.
 
