@@ -4,7 +4,7 @@ Proposed 20 December 2026. Extends [D09](ADR.md) and the [D28 attach handshake](
 
 **Accepted by the owner, 23 December 2026.** Built on `main` after `0.1.0-alpha.30` (`2dd7e17`, `a1c106e`; `crates/stratum-runner/src/workspaces/windows.rs`; [Docker evidence](../evidence/d30-docker.md)) and unreleased. The check through the gate with the deployed image, under Verification, is still to run.
 
-**Limit: tmux version.** The workspace image has tmux 3.3a, and every case passes there. tmux 3.8 did not report the `active-pane` client flag this design asks for, so two clients in one split window may share the active pane there; each still keeps its own window. Settle this before the workspace image moves to a newer tmux: `real_private_view` fails on 3.8 as a reminder.
+**Limit: tmux version.** The workspace image has tmux 3.3a. The Docker and local tmux tests pass with that version. tmux 3.8 did not report the `active-pane` client flag this design asks for, so two clients in one split window may share the active pane there; each still keeps its own window. Settle this before the workspace image moves to a newer tmux: `real_private_view` fails on 3.8 as a reminder.
 
 ## Decision
 

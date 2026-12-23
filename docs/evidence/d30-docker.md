@@ -18,7 +18,7 @@ Reproduction commands are in [D30](../design/window-views.md). Separate controll
 
 ## Second run · 23 December 2026
 
-At `f2db122c`, from a fresh clone on another Linux host: Docker Engine 29.9.2, Rust 1.89, host tmux 3.8. The disposable container came from a workhorse image of 17 December 2026 (`sha256:5e9612be29df`, tmux 3.3a), which is not the image deployed that day. No member credentials or live sessions were involved, and the test left no container behind.
+At `f2db122c`, from a fresh clone on another Linux host: Docker Engine 29.9.2, Rust 1.89, host tmux 3.8. The disposable container came from a workhorse image of 17 December 2026 (`sha256:5e9612be29df`, tmux 3.3a), which is not the image deployed on 23 December 2026. No member credentials or live sessions were involved, and the test left no container behind.
 
 | Test | Result |
 | --- | --- |
