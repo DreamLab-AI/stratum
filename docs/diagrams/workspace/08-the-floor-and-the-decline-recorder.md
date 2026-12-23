@@ -19,7 +19,7 @@ sources:
   - docs/expectations/step-4b-profile.md
   - docs/design/ADR.md
   - crates/stratum-runner/src/profile.rs
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -29,7 +29,7 @@ The decline recorder is what makes the floor's other promise true: that a report
 
 This topic does not cover the runner's mount and its start-up checks on the floor file (held for a later pass), or the memory server's side of the store call (WS-06).
 
-**Debt:** the recorder runs in Claude Code and Codex only. Antigravity's payloads are not ones it reads and OpenCode has no hook file, so a decline there is not recorded, although the floor tells every agent it will be (`deploy/workhorse/profile.toml:58`, `docs/design/ADR.md:76`).
+**Debt:** the recorder runs in Claude Code and Codex only. Antigravity's payloads are not ones it reads and OpenCode has no hook file, so a decline there is not recorded, although the floor tells every agent it will be (`deploy/workhorse/profile.toml:151`, `docs/design/ADR.md:80`).
 
 **Drift (example floor vs recorder):** the recorder treats `FLOOR:` as a second marker (`crates/stratum-floor/src/detect.rs:70`), while the example floor text never mentions it and says only that where declines are recorded is set by the operator (`deploy/examples/floor.example.md:11`).
 
@@ -174,7 +174,7 @@ flowchart TB
 
 **What it shows.** The floor is a host file the runner checks and then mounts read-only into each workspace container. The checks hold through the compose mount, except the symlink refusal, which does not.
 
-**Why it is this way.** Through a bind mount the runner sees a symlink's target, so its symlink refusal does not hold, and the file must be kept root-owned and mode 0644 (`deploy/tenant-compose.floor.yml:19`). D15 puts the floor in tier 1, applied by the runner when it creates the container, so members cannot alter it (`docs/design/ADR.md:76`).
+**Why it is this way.** Through a bind mount the runner sees a symlink's target, so its symlink refusal does not hold, and the file must be kept root-owned and mode 0644 (`deploy/tenant-compose.floor.yml:19`). D15 puts the floor in tier 1, applied by the runner when it creates the container, so members cannot alter it (`docs/design/ADR.md:80`).
 
 **Invariant:** a job container never gets the floor file (`crates/stratum-runner/src/profile.rs:640`, `deploy/tenant-compose.floor.yml:12`).
 

@@ -27,16 +27,18 @@ Clocks, timeouts and limits are constants, not flags. The library exposes `start
 3. `Authorization: Bearer <secret>`: 64 lower-case hex whose SHA-256 equals this lease's hash, compared in constant time, else 401.
 4. No query string, else 400.
 5. `/_lease/v1/exchange` goes to the exchange route (POST only, else 405; a declared length over 32 KiB is 413); `/_lease/v1/result` to the result route (`POST`, else 404); a path under `/_lease/v1/secrets/` to the secrets route; a path under `/pods/` to the pod route; anything else is 404.
-6. Pod route: the lease `started` and before its deadline (403 `lease_revoked`); method `GET`, `HEAD`, `PUT` or `DELETE` (405); the owner's own pod, not an ACL, inside a granted container (403 `outside_grant`); a method that container declares (405); a declared length within the lease's `max_body_bytes` (413).
+6. Pod route: the lease `started` (a `claimed` lease is 503 `lease_starting` with `Retry-After: 2`; any other state is 403 `lease_revoked`) and before its deadline (403 `lease_revoked`); method `GET`, `HEAD`, `PUT` or `DELETE` (405); the owner's own pod, not an ACL, inside a granted container (403 `outside_grant`); a method that container declares (405); a declared length within the lease's `max_body_bytes` (413).
 7. Tokens: 10 a second, burst 20, per application key, and 20 a second, burst 20, for all keys, all or nothing (429 with `Retry-After`).
 8. A reservation: 2 in flight per lease, 16 in all, 128 MiB of bodies (503 `busy`, `Retry-After: 1`).
 9. The body in full, 10 s stall, 60 s whole (408).
-10. The lease again on the view held now: same secret hash, still started, still in time (403 `lease_revoked`).
+10. The lease again on the view held now: same secret hash, still started (503 `lease_starting` while `claimed`), still in time (403 `lease_revoked`).
 11. Signing through the signer: `key_disabled` 403, `no_window` 503 `lease_starting`, `outside_pod` 403, anything else 502.
 12. One exchange with the gate, 60 s, no retry (504 on timeout, 502 otherwise). A 401 with the pod server's `Nostr realm="Solid"` challenge and an empty body is counted and answered 503 `pod_auth_refused`.
 13. The answer relayed with `Content-Type`, `Content-Length`, `ETag` and `Retry-After` only, and the connection closed.
 
-The result route needs the lease (claimed, started or ended) and the secret, a `Content-Length` of at most 64 KiB, a reservation and the body; it adds the lease from the socket and posts the report unsigned to the controller, relaying its answer.
+The result route needs the lease (claimed, started or ended) and the secret, a `Content-Length` of at most 64 KiB, a reservation, a token from the lease's own result bucket (`RESULT_BURST`, 5, refilled one every `RESULT_REFILL_SECS`, 10 s; 429 `rate_limited` with `Retry-After`) and the body; a resource name over 1,024 bytes is 400. It adds the lease from the socket and posts the report unsigned to the controller, relaying its answer. A final answer (200, or 409 for a started or ended lease) of at most `MAX_CACHED_ANSWER_BYTES` (4,096) is remembered per lease and body hash, up to `MAX_CACHED_RESULTS_PER_LEASE` (4) answers, so a job that sends the same result again is answered by the proxy without reaching the controller.
+
+The exchange route is the sidecar's reverse call over its lease socket: the job cannot name a lease, a member, a route, headers or a target. It needs `POST` (405), a `Content-Length` (400) of at most `MAX_EXCHANGE_BYTES`, 32 KiB (413), a reservation (503 `busy`), the lease `started` and in time (as on the pod route), a token from the application key's bucket (429) and a body that parses as an `Exchange` (400). The lease is checked again, and the proxy then posts a `WorkerExchange` (the socket's lease and the job's exchange) to the controller's `POST /internal/v1/exchange`. A controller answer of 403, 404 or 409 is 403 `lease_revoked`, any other failure 502; a 200 of at most 32 KiB is checked against the lease once more and written to the job as `application/json`: the next invocation for the sidecar, if any.
 
 ## Invariants it holds
 
@@ -58,7 +60,7 @@ The result route needs the lease (claimed, started or ended) and the secret, a `
 
 - Tokens are taken before the reservation, so a request then refused `busy` has spent them.
 - A passed lease deadline is answered 403 `lease_revoked`, while the shared error code's documentation describes it under `lease_expired`.
-- The signer's `no_window` becomes a retryable 503 `lease_starting`, where the contract lists `no_window` as 403.
+- The signer's `no_window` becomes a retryable 503 `lease_starting`, where the contract lists `no_window` as 403. A lease the view still shows as `claimed` is answered the same way, before any signing.
 - The result route does not compare the secret hash a second time after the body, as the pod route does.
 - The start-up sweep is spent on the first applied answer even if a bind in it failed.
 - It reports nothing of the signer's or the gate's reachability.

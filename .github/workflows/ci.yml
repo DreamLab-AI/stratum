@@ -35,9 +35,9 @@ jobs:
         id: pod-server
         with:
           path: ~/.cargo/bin/solid-pod-rs-server
-          key: solid-pod-rs-server-0.5.0-alpha.28-${{ runner.os }}
+          key: solid-pod-rs-server-0.5.0-alpha.30-${{ runner.os }}
       - if: steps.pod-server.outputs.cache-hit != 'true'
-        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.28 --locked
+        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.30 --locked
       - run: echo "STRATUM_TEST_POD_SERVER=$HOME/.cargo/bin/solid-pod-rs-server" >> "$GITHUB_ENV"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -123,6 +123,7 @@ jobs:
       - run: deploy/host/tests/stratum-memory-backup-test.sh
       - run: deploy/host/tests/refresh-lock-test.sh
       - run: deploy/host/tests/workspace-bundle-test.sh
+      - run: deploy/host/tests/cache-tmp-expire-test.sh
       - run: deploy/host/tests/workspace-attach-gpu-test.sh
   # Workflow lint. actionlint checks the syntax, expressions and the shell in
   # every `run:` step (it runs shellcheck itself when one is on the PATH, as it
@@ -153,6 +154,20 @@ jobs:
       # Offline: no token is handed to the audit, so it skips the checks that
       # query the GitHub API (they cover action refs, which are SHA-pinned).
       - run: zizmor --offline --min-severity medium .github/workflows
+  # The decision-record checker other repositories download from here by commit
+  # and SHA-256 (scripts/README.md). A changed script with an unchanged digest
+  # in that page fails. Its own cases run it on fixture ledgers; this
+  # repository's register (docs/design/ADR.md) is not in the layout it reads.
+  adr-checker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: grep -E '^[0-9a-f]{64}  scripts/adr-index-gen\.js$' scripts/README.md | sha256sum --check --strict
+      - run: node scripts/tests/adr-index-check.test.mjs
+      - run: node scripts/tests/adr-ledger-config.test.mjs
+      - run: node scripts/tests/adr-guard.test.mjs
   supply-chain:
     runs-on: ubuntu-latest
     steps:
@@ -292,9 +307,9 @@ jobs:
         id: pod-server
         with:
           path: ~/.cargo/bin/solid-pod-rs-server
-          key: solid-pod-rs-server-0.5.0-alpha.28-${{ runner.os }}-${{ runner.arch }}
+          key: solid-pod-rs-server-0.5.0-alpha.30-${{ runner.os }}-${{ runner.arch }}
       - if: steps.pod-server.outputs.cache-hit != 'true'
-        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.28 --locked
+        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.30 --locked
       - run: echo "STRATUM_TEST_POD_SERVER=$HOME/.cargo/bin/solid-pod-rs-server" >> "$GITHUB_ENV"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -307,12 +322,14 @@ jobs:
           { grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' deploy scripts; grep -rlE '^#!.*[/ ](ba)?sh( .*)?$' crates --include='*.sh'; } | sort | xargs shellcheck -S warning
       - run: docker compose version
       - run: STRATUM_INSTANCE_TEST_COMPOSE=1 deploy/host/tests/stratum-instance-test.sh
-      - run: deploy/host/tests/stratum-host-test.sh
+      # `cargo test` above built stratum-hub: item 11 also runs against it.
+      - run: HOST_TEST_HUB_BIN="$PWD/target/debug/stratum-hub" deploy/host/tests/stratum-host-test.sh
       - run: deploy/host/tests/stratum-node-daemon-test.sh
       - run: deploy/host/tests/stratum-memory-provision-test.sh
       - run: deploy/host/tests/stratum-memory-backup-test.sh
       - run: deploy/host/tests/refresh-lock-test.sh
       - run: deploy/host/tests/workspace-bundle-test.sh
+      - run: deploy/host/tests/cache-tmp-expire-test.sh
       - run: deploy/host/tests/workspace-attach-gpu-test.sh
       # The node-project images, built natively for arm64 and not pushed.
       # Every base image in deploy/Dockerfile is pinned by the digest of a

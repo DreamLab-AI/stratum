@@ -3,7 +3,7 @@ id: ES-03
 title: Trust boundaries
 area: estate
 governing: [docs/design/ADR.md, SECURITY.md]
-adrs: [D04, D12, D14]
+adrs: [D04, D09, D12, D14]
 sources:
   - deploy/README.md
   - deploy/host/stratum-host.sh
@@ -17,19 +17,20 @@ sources:
   - crates/stratum-runner/src/start_gate.rs
   - crates/stratum-pod-proxy/src/lib.rs
   - crates/stratum-egress/src/lib.rs
+  - crates/stratum-egress/src/bin/stratum_egress_proxy.rs
   - crates/stratum-hub/src/lib.rs
   - crates/stratum-gateway/src/lib.rs
-verified_commit: df032979d36d755a12d14405cd11313818159dd5
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
 This topic maps who can reach what on a node, which process holds which secret, and what the operator can and cannot see. The node project is five long-running services on private Compose networks, each with the same hardening block (`deploy/compose.yml:52`); the runner lives in a second project on a different Docker daemon (`deploy/tenant-compose.yml:45`). The compose file's own footer table is the statement of intent for the network graph (`deploy/compose.yml:409`), and this topic checks the graph against the service definitions rather than repeating it.
 
-D04 owns resource authority and signing custody (`docs/design/ADR.md:24`), D12 owns operator trust (`docs/design/ADR.md:38`) and D14 owns cryptographic posture (`docs/design/ADR.md:53`). It does not cover key algorithms, which ES-07 inventories, or the gate's request ladder, which ES-02 traces.
+D04 owns resource authority and signing custody (`docs/design/ADR.md:28`), D12 owns operator trust (`docs/design/ADR.md:42`) and D14 owns cryptographic posture (`docs/design/ADR.md:57`). It does not cover key algorithms, which ES-07 inventories, or the gate's request ladder, which ES-02 traces.
 
 ## For the business
 
-A member's data sits in a store that nothing on the internet can reach directly. The only public-facing door checks who is asking, and every other part of the node is on a private network with no route to the internet or to the parts it has no reason to talk to. The keys that sign for the node live in one small service with no network at all. Background jobs run in a separate, locked-down container system and can only talk to the node through a single narrow channel each. The administrator can still read everything on the machine, including backups. The design says so plainly and does not claim otherwise: ownership is enforced by policy, key custody and an audit trail, and is not confidentiality against the operator.
+A member's data sits in a store that nothing on the internet can reach directly. The only public-facing door checks who is asking, and every other part of the node is on a private network with no route to the internet or to the parts it has no reason to talk to. A member's workspace reaches the web only through a proxy that, by default, allows a fixed list of sites; the operator of a single-person node can open it to any public site, which is wrong for a node with other members. The keys that sign for the node live in one small service with no network at all. Background jobs run in a separate, locked-down container system and can only talk to the node through a single narrow channel each. The administrator can still read everything on the machine, including backups. The design says so plainly and does not claim otherwise: ownership is enforced by policy, key custody and an audit trail, and is not confidentiality against the operator.
 
 ## ES-03.1 Network and container boundary map
 
@@ -62,7 +63,7 @@ flowchart TB
 
 **What it shows.** Five networks and two services with no network. The gate is on three networks, each carrying one purpose: the member listener on `gate-edge`, the pod upstream on `gate-pod`, the application listener on `proxy-gate`. The node and the gate share no network and talk only over Unix sockets in the run volume (`deploy/compose.yml:199`). The signer and the runner reach the rest only over sockets (dotted lines).
 
-**Why it is this way.** Each listener is bound to the address it has on one network, through an alias that exists on that network alone, because a listener on every address let the pod server send a loopback `Host` header and be answered (`deploy/compose.yml:424-428`). D04 binds the pod server to the internal network only (`docs/design/ADR.md:24`).
+**Why it is this way.** Each listener is bound to the address it has on one network, through an alias that exists on that network alone, because a listener on every address let the pod server send a loopback `Host` header and be answered (`deploy/compose.yml:424-428`). D04 binds the pod server to the internal network only (`docs/design/ADR.md:28`).
 
 **Invariant:** the gate refuses a non-loopback listen address unless the private-network flag is set (`crates/stratum-gate/src/lib.rs:1004`), and the compose file sets that flag for both services (`deploy/compose.yml:188`, `deploy/compose.yml:85`), so inside the containers the barrier is the network bind through an alias and not the loopback rule.
 
@@ -90,14 +91,14 @@ flowchart TB
         HK["hub: credentials in a root-owned file<br/>crates/stratum-hub/src/lib.rs:6"]
         GK["gateway: route keys in root-owned files<br/>crates/stratum-gateway/src/lib.rs:7"]
     end
-    TEN["tenant sovereign keys stay on the tenant client<br/>docs/design/ADR.md:24"]
+    TEN["tenant sovereign keys stay on the tenant client<br/>docs/design/ADR.md:28"]
     SG --- NO
     NO --> PO
 ```
 
 **What it shows.** Custody splits four ways. The signer holds node and per-installation application keys and mounts the only volumes that carry them. The controller never mounts keys and reaches the signer over a read-only admin socket, while it writes the pod server's admin key and origin to the control volume that the pod server reads. The gate holds no key at all. The two host daemons for workspaces keep upstream credentials in root-owned files outside any container. Tenant keys never reach the node.
 
-**Why it is this way.** D04 states that the signer holds only node and application keypairs and never tenant keys (`docs/design/ADR.md:24`). The signer's secrets volume is mounted by no other service, and the export and backup carry nothing from it (`deploy/compose.yml:161-163`).
+**Why it is this way.** D04 states that the signer holds only node and application keypairs and never tenant keys (`docs/design/ADR.md:28`). The signer's secrets volume is mounted by no other service, and the export and backup carry nothing from it (`deploy/compose.yml:161-163`).
 
 **Invariant:** the signer's process has no network, so a key cannot leave over a connection it opens itself (`deploy/compose.yml:143`).
 
@@ -140,7 +141,7 @@ flowchart TB
     subgraph HOSTD["Host daemons, outside the container"]
         HUB["hub: stdio MCP servers over sockets<br/>crates/stratum-hub/src/lib.rs:1"]
         GWY["gateway: one socket per member, model keys<br/>crates/stratum-gateway/src/lib.rs:8"]
-        EGR["egress: allowlisting CONNECT proxy over sockets<br/>crates/stratum-egress/src/lib.rs:1"]
+        EGR["egress: CONNECT proxy over sockets, allowlist by default,<br/>any public host if the operator opts in<br/>crates/stratum-egress/src/lib.rs:1"]
     end
     ID["identity is the socket the request came in on<br/>crates/stratum-gateway/src/lib.rs:13"]
     ROUTE["model must be on a granted route, else 404<br/>crates/stratum-gateway/src/lib.rs:15"]
@@ -154,9 +155,11 @@ flowchart TB
     HUB --> ALLOW
 ```
 
-**What it shows.** A workspace has no network. Its three ways out are sockets in a directory mounted into it: MCP servers through the hub, models and, since D27, the tools of a tool server through the gateway (`crates/stratum-gateway/src/lib.rs:35`), and an allowlisted proxy through the egress daemon. The gateway reads identity from the socket, never from the request, and checks route, consent and budget in that order before it connects upstream.
+**What it shows.** A workspace has no network. Its three ways out are sockets in a directory mounted into it: MCP servers through the hub, models and, since D27, the tools of a tool server through the gateway (`crates/stratum-gateway/src/lib.rs:35`), and a proxy through the egress daemon that allows listed hosts only, unless the operator has opted into any public host. The gateway reads identity from the socket, never from the request, and checks route, consent and budget in that order before it connects upstream.
 
 **Why it is this way.** Holding upstream credentials in host files lets the workspace run with none (`crates/stratum-hub/src/lib.rs:1-2`). The hub answers `initialize` itself and forwards no client notifications, because resident servers are shared by every client (`crates/stratum-hub/src/lib.rs:15-18`).
+
+The egress allowlist is the default, not a fixed property. Since the 19 December amendment to D09 (`docs/design/ADR.md:17`), a single-operator node may start the proxy with `--allow-any-public-host`: any host name then passes the name check, while IP literals stay refused, the port list still applies and only public addresses are dialled after resolution (`crates/stratum-egress/src/bin/stratum_egress_proxy.rs:4-8`, `:73`). The amendment calls the mode wrong for a node that hosts other members, because it opens every member's workspace; nothing in the proxy refuses it on such a node.
 
 **Debt:** the egress crate's module documentation is two lines (`crates/stratum-egress/src/lib.rs:1-2`), so its allowlist and address filtering rules are stated in code and tests rather than in the crate's own front matter.
 
@@ -164,13 +167,13 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    OP["administrator: root on the host<br/>docs/design/ADR.md:38"]
-    BK["holds backups containing every pod<br/>docs/design/ADR.md:38"]
+    OP["administrator: root on the host<br/>docs/design/ADR.md:42"]
+    BK["holds backups containing every pod<br/>docs/design/ADR.md:42"]
     ADM["administrator listener, loopback publish only<br/>deploy/compose.yml:99"]
     NODEPODS["node mounts pod data read-only for backup<br/>deploy/compose.yml:111"]
-    TLS["TLS terminator for the public origin can read traffic in transit<br/>docs/design/ADR.md:38"]
+    TLS["TLS terminator for the public origin can read traffic in transit<br/>docs/design/ADR.md:42"]
     OOS["root on the host and the operator are trusted parties<br/>SECURITY.md:16"]
-    NOT["not confidentiality against the operator<br/>docs/design/ADR.md:38"]
+    NOT["not confidentiality against the operator<br/>docs/design/ADR.md:42"]
     OP --> BK
     OP --> ADM
     ADM --> NODEPODS
@@ -181,9 +184,9 @@ flowchart TB
 
 **What it shows.** The operator can read every pod through the host and through backups. A second party, the TLS terminator for the public origin, can read pod traffic in transit. The node enforces ownership by policy, custody and an audit trail, and the security policy records both parties as trusted, so a report that depends on either is design feedback and not a vulnerability (`SECURITY.md:16`).
 
-**Why it is this way.** D12 says to state this at invitation and to review it if client-side encryption of pod content becomes a requirement (`docs/design/ADR.md:38`).
+**Why it is this way.** D12 says to state this at invitation and to review it if client-side encryption of pod content becomes a requirement (`docs/design/ADR.md:42`).
 
-**Open:** whether client-side encryption of pod content becomes a requirement, which D12 leaves as a review trigger and not a decision (`docs/design/ADR.md:38`).
+**Open:** whether client-side encryption of pod content becomes a requirement, which D12 leaves as a review trigger and not a decision (`docs/design/ADR.md:42`).
 
 ## ES-03.6 What a compromised component reaches
 
@@ -204,6 +207,6 @@ flowchart TB
 
 **What it shows.** Each box lists what that component's mounts and networks give it. A job reaches only its own lease socket, and the proxy lets it act only within the lease's grant and secret. The proxy can ask the signer to sign as an application key only within an open window (`crates/stratum-signer/src/lib.rs:12-13`). The controller can administer the signer but mounts no key (`deploy/compose.yml:109`).
 
-**Why it is this way.** The aim is that no service can reach one it has no reason to talk to (`deploy/compose.yml:11`). D04 chose a separate gate binary so controller restarts do not interrupt pod traffic (`docs/design/ADR.md:24`).
+**Why it is this way.** The aim is that no service can reach one it has no reason to talk to (`deploy/compose.yml:11`). D04 chose a separate gate binary so controller restarts do not interrupt pod traffic (`docs/design/ADR.md:28`).
 
 The compose file records that `depends_on` is deliberately absent and that the node must stay up while the signer is down (`deploy/compose.yml:30-44`), so a degraded signer is a designed state and not an exception.

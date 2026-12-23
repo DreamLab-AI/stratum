@@ -15,11 +15,11 @@ sources:
   - crates/stratum-controller/src/control.rs
   - crates/stratum-controller/src/api/public.rs
   - docs/design/ADR.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
-The pod server (`solid-pod-rs-server`) is a third-party binary configured only by environment variables. `stratum-pod-launch` is the small wrapper that waits for two files the controller writes, validates them, builds the whole environment from nothing and replaces itself with the pod server (`crates/stratum-pod-launch/src/lib.rs:194`). D04 fixes the intent: the pod server is bound to the internal network, its registration-opening settings are never set, and the gate sits in front of it (`docs/design/ADR.md:24`).
+The pod server (`solid-pod-rs-server`) is a third-party binary configured only by environment variables. `stratum-pod-launch` is the small wrapper that waits for two files the controller writes, validates them, builds the whole environment from nothing and replaces itself with the pod server (`crates/stratum-pod-launch/src/lib.rs:194`). D04 fixes the intent: the pod server is bound to the internal network, its registration-opening settings are never set, and the gate sits in front of it (`docs/design/ADR.md:28`).
 
 Two things in this topic differ from the plan. The plan listed a "pod path layout and WAC" diagram. The launcher carries no path layout: it sets only the storage root (`crates/stratum-pod-launch/src/server_env.rs:17`), and the per-member `/pods/<64-hex>/` layout is enforced by the gate (GT-01.3) and by the pod server. That diagram is replaced by one on how the launcher reads the control files. The plan also named the controller's `control.rs`; it is cited here only for the writer side of the control directory contract.
 
@@ -95,7 +95,7 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    D["D04: start solid-pod-rs with neither registration-opening setting<br/>docs/design/ADR.md:24"]
+    D["D04: start solid-pod-rs with neither registration-opening setting<br/>docs/design/ADR.md:28"]
     E["launcher passes eight variables only<br/>crates/stratum-pod-launch/src/server_env.rs:14"]
     C["environment cleared first<br/>crates/stratum-pod-launch/src/lib.rs:195"]
     R["no registration variable in the list"]
@@ -109,7 +109,7 @@ flowchart TB
 
 **What it shows.** Registration is closed by omission: the launcher never sets a registration-opening variable, and `env_clear` stops one being inherited from the container. The 403 on `/.pods` and `/api/accounts/new` and the NodeInfo confirmation are what D04 requires of the running server, and this crate does not test them.
 
-**Why it is this way.** D03 and D04 make admission the node's own invitation flow, with membership and pod provisioning done by the controller (`docs/design/ADR.md:24`).
+**Why it is this way.** D03 and D04 make admission the node's own invitation flow, with membership and pod provisioning done by the controller (`docs/design/ADR.md:28`).
 
 **Invariant:** the controller reads the pod server's NodeInfo on each readiness answer and reports the node degraded if it says registration is open (`crates/stratum-controller/src/api/public.rs:53`); the launcher itself queries nothing (`crates/stratum-pod-launch/src/lib.rs:209`).
 

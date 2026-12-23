@@ -126,7 +126,7 @@ fn g29_g30_each_bad_setting_is_refused_by_name() {
         ("locality = \"remote\"", "locality = \"remote\"\nplaintext_lan = true", "plaintext_lan applies only to a local route over http"),
         ("locality = \"remote\"", "locality = \"remote\"\nmax_tokens_field = \"tokens\"", "unknown variant"),
         // Members, grants and budgets.
-        (ALICE, "ABCDEF", "64 lower-case hex"),
+        (ALICE, "ABCDEF", "member 1: id must be 64 lower-case hex"),
         ("routes = [\"house\", \"provider\"]", "routes = [\"house\", \"nowhere\"]", "\"nowhere\", which is not a route"),
         ("routes = [\"house\", \"provider\"]", "routes = [\"house\", \"house\"]", "route house is listed twice"),
         ("tokens = 10", "", "sets none of tokens, cost_micros and requests"),
@@ -156,6 +156,16 @@ fn g29_g30_each_bad_setting_is_refused_by_name() {
         .expect_err("a member twice")
         .to_string();
     assert!(message.contains("is listed twice"), "{message}");
+
+    // A wrong id may be a secret key: it is named by its place, never shown.
+    let secret = format!(
+        "{}\n[[member]]\nid = \"nsec1notshown\"\nroutes = []\n",
+        base(d)
+    );
+    let error = Config::parse(&secret).expect_err("no public key");
+    let text = format!("{error} {error:?}");
+    assert!(text.contains("member 2: id must be"), "{text}");
+    assert!(!text.contains("nsec1"), "{text}");
 
     // What the plaintext rule accepts.
     for (from, to) in [

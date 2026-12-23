@@ -28,6 +28,22 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_after(|_| ()).0
+}
+
+/// Takes a backup through the running node and returns its directory.
+fn take_backup(server: &Server, operation: &str) -> PathBuf {
+    let resp = server.send(&server.signed_post(
+        &admin(),
+        "/api/v1/backup",
+        &backup_body(server, operation),
+    ));
+    assert_eq!(resp.status, 200, "backup: {}", resp.text());
+    PathBuf::from(resp.json()["directory"].as_str().expect("directory"))
+}
+
+/// The fixture, with `before` run on the node just before its backup.
+fn fixture_after<T>(before: impl FnOnce(&Server) -> T) -> (Fixture, T) {
     let (volume, server, identity) = node_with_recipient();
     let body = apply_body(
         &server,
@@ -40,19 +56,14 @@ fn fixture() -> Fixture {
         .host(&server.host());
     let recorded_response = server.send(&recorded);
     assert_eq!(recorded_response.status, 200, "apply before backup");
-    let resp = server.send(&server.signed_post(
-        &admin(),
-        "/api/v1/backup",
-        &backup_body(&server, "for-restore"),
-    ));
-    assert_eq!(resp.status, 200, "backup: {}", resp.text());
-    let backup = PathBuf::from(resp.json()["directory"].as_str().expect("directory"));
+    let extra = before(&server);
+    let backup = take_backup(&server, "for-restore");
     let node = server.node_did;
     server.stop();
     let work = tempfile::tempdir().expect("work dir");
     let identity_file = work.path().join("identity.txt");
     write_0600(&identity_file, &format!("# test identity\n{identity}\n"));
-    Fixture {
+    let fixture = Fixture {
         _volume: volume,
         work,
         backup,
@@ -60,7 +71,8 @@ fn fixture() -> Fixture {
         node,
         recorded,
         recorded_response,
-    }
+    };
+    (fixture, extra)
 }
 
 impl Fixture {
@@ -100,6 +112,15 @@ impl Fixture {
     }
 
     fn verify(&self, state: &Path, signer_admin: &Path, did: &str) -> (bool, String) {
+        Self::verify_against(&self.backup, state, signer_admin, did)
+    }
+
+    fn verify_against(
+        backup: &Path,
+        state: &Path,
+        signer_admin: &Path,
+        did: &str,
+    ) -> (bool, String) {
         let output = stratumd([
             "verify-restore".as_ref(),
             "--state-dir".as_ref(),
@@ -109,7 +130,7 @@ impl Fixture {
             "--expect-node-did".as_ref(),
             std::ffi::OsStr::new(did),
             "--backup".as_ref(),
-            self.backup.as_os_str(),
+            backup.as_os_str(),
         ]);
         (output.status.success(), output_text(&output))
     }
@@ -174,9 +195,9 @@ fn e1_16_backup_restore_verify_end_to_end() {
         "challenges expired"
     );
     assert_eq!(
-        actions.last().map(String::as_str),
-        Some("node.restored"),
-        "restore recorded last"
+        actions[actions.len() - 2..],
+        ["node.restored", "node.restore_verified"],
+        "the restore, then its verification, recorded last"
     );
     assert_eq!(
         store
@@ -243,6 +264,122 @@ fn e1_16_backup_restore_verify_end_to_end() {
         false,
         "the release clears the flag"
     );
+}
+
+/// The administrator's signed release of `server`'s restore hold.
+fn release_hold(server: &Server, node: &str, operation: &str) -> Resp {
+    server.send(
+        &server.signed_post(
+            &admin(),
+            "/api/v1/restore/release",
+            json!({"node": node, "operation_id": operation})
+                .to_string()
+                .as_bytes(),
+        ),
+    )
+}
+
+/// D08: the hold ends only after `stratumd verify-restore` has passed for
+/// this restore. Without a pass the release is refused, before and after a
+/// restart; a failed `verify-restore` (wrong node, unreachable signer) is no
+/// pass; the same backup restored again needs its own.
+#[test]
+fn d08_the_release_is_refused_until_verify_restore_passes_for_this_restore() {
+    let f = fixture();
+    let did = f.node.to_string();
+    let restore_as = |name: &str| {
+        let dest = f.work.path().join(name);
+        let keys = f.work.path().join(format!("{name}-keys"));
+        let (ok, text) = Fixture::restore(&f.backup, &dest, &keys, &f.identity_file, &did);
+        assert!(ok, "restore: {text}");
+        let signer = crate::common::TestSigner::start(
+            keys,
+            f.work.path().join(format!("{name}-admin.sock")),
+            f.work.path().join(format!("{name}-app.sock")),
+        );
+        (dest, signer)
+    };
+    let refused = |server: &Server, operation: &str| {
+        let r = release_hold(server, &did, operation);
+        assert_eq!(r.status, 409, "{operation}: {}", r.text());
+        assert!(
+            r.text().contains("verify-restore"),
+            "it says what is missing: {}",
+            r.text()
+        );
+        assert_eq!(
+            server.get("/readyz").json()["restored"],
+            true,
+            "{operation}: still held"
+        );
+    };
+
+    let (first, first_signer) = restore_as("first");
+    let server = Server::start(&first, &first_signer.admin_sock, &ManualClock::new(T0));
+    refused(&server, "never-verified");
+    server.stop();
+
+    let other = admin().public().to_string();
+    let (ok, _) = f.verify(&first, &first_signer.admin_sock, &other);
+    assert!(!ok, "verify-restore for another node fails");
+    let (ok, _) = f.verify(&first, &f.work.path().join("no-such.sock"), &did);
+    assert!(!ok, "verify-restore without the signer fails");
+    let server = Server::start(&first, &first_signer.admin_sock, &ManualClock::new(T0 + 10));
+    refused(&server, "only-failed-verifications");
+    server.stop();
+
+    let (ok, text) = f.verify(&first, &first_signer.admin_sock, &did);
+    assert!(ok, "verify-restore: {text}");
+
+    // The same backup, restored somewhere else, has not been verified.
+    let (second, second_signer) = restore_as("second");
+    let server = Server::start(
+        &second,
+        &second_signer.admin_sock,
+        &ManualClock::new(T0 + 20),
+    );
+    refused(&server, "verified-elsewhere");
+    server.stop();
+
+    // The pass is in the store, so it is there after a restart.
+    let server = Server::start(&first, &first_signer.admin_sock, &ManualClock::new(T0 + 30));
+    let released = release_hold(&server, &did, "verified");
+    assert_eq!(released.status, 200, "release: {}", released.text());
+    assert_eq!(server.get("/readyz").json()["restored"], false, "released");
+}
+
+/// D08: a pass is earned only with the backup the node was restored from.
+/// Another genuine backup of the same node fails `verify-restore` and leaves
+/// the release refused; the right one is the control.
+#[test]
+fn d08_verify_restore_against_another_backup_of_the_node_is_no_pass() {
+    let (f, earlier) = fixture_after(|server| take_backup(server, "earlier"));
+    assert_ne!(earlier, f.backup, "two backups");
+    let did = f.node.to_string();
+    let dest = f.work.path().join("restored");
+    let keys = f.work.path().join("restored-keys");
+    let (ok, text) = Fixture::restore(&f.backup, &dest, &keys, &f.identity_file, &did);
+    assert!(ok, "restore: {text}");
+    let signer = crate::common::TestSigner::start(
+        keys,
+        f.work.path().join("admin.sock"),
+        f.work.path().join("app.sock"),
+    );
+
+    let (ok, text) = Fixture::verify_against(&earlier, &dest, &signer.admin_sock, &did);
+    assert!(!ok, "verified against another backup: {text}");
+    assert!(text.contains("another backup"), "it says why: {text}");
+    let server = Server::start(&dest, &signer.admin_sock, &ManualClock::new(T0 + 10));
+    let refused = release_hold(&server, &did, "other-backup");
+    assert_eq!(refused.status, 409, "release: {}", refused.text());
+    assert_eq!(server.get("/readyz").json()["restored"], true, "held");
+    server.stop();
+
+    let (ok, text) = f.verify(&dest, &signer.admin_sock, &did);
+    assert!(ok, "the restored backup: {text}");
+    let server = Server::start(&dest, &signer.admin_sock, &ManualClock::new(T0 + 20));
+    let released = release_hold(&server, &did, "right-backup");
+    assert_eq!(released.status, 200, "release: {}", released.text());
 }
 
 /// E1.16: an empty existing destination is accepted.

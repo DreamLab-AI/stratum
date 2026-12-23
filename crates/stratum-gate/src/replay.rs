@@ -231,4 +231,73 @@ mod tests {
             "one window"
         );
     }
+
+    /// The estate's NIP-98 conformance corpus, vendored beside the verifier
+    /// in `stratum-node-core` (whose own test checks the copy against its
+    /// manifest), run through the gate's composition: verify, then reserve
+    /// the event last, so a refused presentation reserves nothing. Each
+    /// vector starts with an empty cache.
+    #[test]
+    fn nip98_corpus_outcomes_with_the_gate_replay_cache() {
+        use stratum_node_core::{
+            verify_request, ExpectedRequest, ParseEventError, RequestPolicy, UnixTime,
+            VerifyRequestError,
+        };
+
+        const VECTORS: &str =
+            include_str!("../../stratum-node-core/tests/vectors/nip98/vectors.json");
+
+        let corpus: serde_json::Value = serde_json::from_str(VECTORS).expect("corpus parses");
+        let vectors = corpus["vectors"].as_array().expect("vectors");
+        assert_eq!(vectors.len(), 17, "vector count");
+        for vector in vectors {
+            let case = vector["case"].as_str().expect("case");
+            let text = |key: &str| vector["request"][key].as_str();
+            let number = |key: &str| vector[key].as_u64().expect("number");
+            let header = vector["authorization_header"].as_str().expect("header");
+            let policy = RequestPolicy::new()
+                .with_max_clock_skew(Duration::from_secs(number("max_age_secs")))
+                .expect("age limit within the profile");
+            let expected = ExpectedRequest::new(
+                text("method").expect("method"),
+                text("url").expect("url"),
+                text("body_utf8").map(str::as_bytes),
+            );
+            let now = UnixTime::from_secs(number("now"));
+            let cache = ReplayCache::new(DEFAULT_REPLAY_CAPACITY);
+            let expect: Vec<&str> = vector["expect"]
+                .as_array()
+                .expect("expect")
+                .iter()
+                .map(|code| code.as_str().expect("code"))
+                .collect();
+            let got: Vec<&str> = expect
+                .iter()
+                .map(|_| match verify_request(header, &expected, now, &policy) {
+                    Ok(checked) => {
+                        match cache.reserve(checked.event_id(), checked.created_at(), now) {
+                            Ok(()) => "ok",
+                            Err(ReserveError::Duplicate) => "replayed",
+                            Err(ReserveError::Stale) => "timestamp_expired",
+                            Err(ReserveError::Full) => "replay_full",
+                        }
+                    }
+                    Err(VerifyRequestError::UrlMismatch) => "url_mismatch",
+                    Err(VerifyRequestError::MethodMismatch) => "method_mismatch",
+                    Err(VerifyRequestError::PayloadMismatch) => "payload_mismatch",
+                    Err(VerifyRequestError::MissingPayloadTag) => "missing_payload_tag",
+                    Err(
+                        VerifyRequestError::CreatedTooLongAgo { .. }
+                        | VerifyRequestError::CreatedTooFarInFuture { .. },
+                    ) => "timestamp_expired",
+                    Err(VerifyRequestError::Event(
+                        ParseEventError::IdMismatch | ParseEventError::BadSignature,
+                    )) => "invalid_signature",
+                    Err(VerifyRequestError::WrongKind { .. }) => "wrong_kind",
+                    Err(_) => "unmapped",
+                })
+                .collect();
+            assert_eq!(got, expect, "{case}");
+        }
+    }
 }

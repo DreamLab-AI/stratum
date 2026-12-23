@@ -6,6 +6,8 @@
 
 **Updated 20 December 2026 for the delegated BBS workspace.** Settles the "voice" item that D15 left open. Extends D09 (`stratum attach` is an authenticated PTY stream) and D13 (replaces the retired Agentbox `:8444` voice cockpit); constrained by D03 (admission), D12 (operator trust) and FT78 (pod-only browser origins never gain shell access implicitly). The forum companion record is `nostr-rust-forum` ADR-2046.
 
+**Status re-verified 20 December 2026.** Still a draft decision, but its browser attach core is released in `0.1.0-alpha.30`: `node.session_browser_origins` and the origin-bound single-use `stratum.attach.v1` WebSocket ticket at the gate. The `OSC 7701` side channel is not built. Not run on a host.
+
 ### Decision
 
 1. **Opt-in `node.session_browser_origins` keeps pod origins and session origins separate.** `node.browser_origins` (FT1–FT78) remains pod, admission and steward routes only. A node operator explicitly lists browser origins permitted to attach to interactive member sessions in `node.session_browser_origins` (same validation rules as `node.browser_origins`, empty by default, `ApplyClass::Live`, with FT74 live-removal intersection). When empty, every gate answer is unchanged.

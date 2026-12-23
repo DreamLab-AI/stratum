@@ -18,7 +18,7 @@ sources:
   - crates/stratum-controller/src/reconcile.rs
   - crates/stratum-controller/src/quota.rs
   - crates/stratum-store/src/membership.rs
-verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -132,7 +132,7 @@ flowchart TB
 
 **Invariant:** the audit record of a steward's invitation names the steward as actor with `via: steward` (`crates/stratum-store/src/membership.rs:688-690`).
 
-**Debt:** the steward route and the administrator route take the same request shape but bound the lifetime differently: the steward module imports the administrator's lower bound `MIN_INVITATION_TTL_SECS` and reads its upper bound from `membership.steward_invitation_ttl_secs` (`crates/stratum-controller/src/api/steward.rs:53`, `crates/stratum-controller/src/api/steward.rs:133-140`), while the administrator's upper bound is the constant of 30 days (`crates/stratum-controller/src/api/members.rs:39-40`). A change to the lower bound moves both routes and a change to the upper bound moves only one. The config field's own bounds are a third copy (`crates/stratum-node-config/src/schema.rs:608`).
+**Debt:** the steward route and the administrator route take the same request shape but bound the lifetime differently: the steward module imports the administrator's lower bound `MIN_INVITATION_TTL_SECS` and reads its upper bound from `membership.steward_invitation_ttl_secs` (`crates/stratum-controller/src/api/steward.rs:53`, `crates/stratum-controller/src/api/steward.rs:133-140`), while the administrator's upper bound is the constant of 30 days (`crates/stratum-controller/src/api/members.rs:39-40`). A change to the lower bound moves both routes and a change to the upper bound moves only one. The config field's own bounds are a third copy (`crates/stratum-node-config/src/schema.rs:621`).
 
 ## ND-05.5 Pod provisioning resumes after a crash
 
@@ -164,11 +164,11 @@ sequenceDiagram
 
 **What it shows.** How a reserved member becomes a provisioned one and why a crash is safe. The pod call and the store write are two steps; a crash between them leaves a pod the store does not know about, the next start calls the admin route again, and the pod server answers with the same URL without changing anything (`crates/stratum-controller/src/reconcile.rs:22-25`). `mark_provisioned` leaves an already provisioned or active member alone and writes no second audit record, so a repeated call records the transition once (`crates/stratum-store/src/membership.rs:966-970`). A test hook stops the reconciler exactly after a successful pod call (`crates/stratum-controller/src/reconcile.rs:226-229`).
 
-**Why it is this way.** D06 asks for the intent to be persisted before the external effect and reconciled by a stable operation identifier (`docs/design/ADR.md:26`): the reserved row and its operation identifier are the persisted intent, and the pod server's answer is idempotent. The controller calls exactly two pod routes over plain HTTP, once each, with no retry inside a call, no redirect, no proxy and no pooled connection that could be silently re-sent (`crates/stratum-controller/src/pod.rs:5-9`, `crates/stratum-controller/src/pod.rs:107-114`). The returned `podUrl` must be exactly the URL the node promised, or the call fails as `WrongUrl` (`crates/stratum-controller/src/pod.rs:140-142`). The writer lock is taken before the re-read so a cancel, a repair or a cancel followed by a new redemption cannot be overtaken (`crates/stratum-controller/src/reconcile.rs:4-9`).
+**Why it is this way.** D06 asks for the intent to be persisted before the external effect and reconciled by a stable operation identifier (`docs/design/ADR.md:30`): the reserved row and its operation identifier are the persisted intent, and the pod server's answer is idempotent. The controller calls exactly two pod routes over plain HTTP, once each, with no retry inside a call, no redirect, no proxy and no pooled connection that could be silently re-sent (`crates/stratum-controller/src/pod.rs:5-9`, `crates/stratum-controller/src/pod.rs:107-114`). The returned `podUrl` must be exactly the URL the node promised, or the call fails as `WrongUrl` (`crates/stratum-controller/src/pod.rs:140-142`). The writer lock is taken before the re-read so a cancel, a repair or a cancel followed by a new redemption cannot be overtaken (`crates/stratum-controller/src/reconcile.rs:4-9`).
 
 **Invariant:** only `reserved` members are provisioned from here, and the store refuses to record provisioning for a suspended or removed member (`crates/stratum-controller/src/reconcile.rs:17-19`).
 
-**Open:** the retry delay doubles up to a cap of 60 seconds and the pass loops while any member is reserved, so a member whose pod server never recovers is retried at that cap with no attempt limit (`crates/stratum-controller/src/reconcile.rs:12-15`, `crates/stratum-controller/src/reconcile.rs:317-321`, `crates/stratum-controller/src/reconcile.rs:383`); D06 says to retry boundedly (`docs/design/ADR.md:26`), and the cited files do not say whether a capped delay is what it means.
+**Open:** the retry delay doubles up to a cap of 60 seconds and the pass loops while any member is reserved, so a member whose pod server never recovers is retried at that cap with no attempt limit (`crates/stratum-controller/src/reconcile.rs:12-15`, `crates/stratum-controller/src/reconcile.rs:317-321`, `crates/stratum-controller/src/reconcile.rs:383`); D06 says to retry boundedly (`docs/design/ADR.md:30`), and the cited files do not say whether a capped delay is what it means.
 
 **Open:** the pod server is pinned to one version, and any other reported version makes the node `degraded` (`crates/stratum-controller/src/pod.rs:23-25`); the decision records that justify the pin's value are not among this topic's sources.
 
@@ -177,7 +177,7 @@ sequenceDiagram
 ```mermaid
 flowchart TB
     subgraph CAP["Capacity: members and invitations"]
-        MAX["membership.max_tenants, 1 to 10000<br/>crates/stratum-node-config/src/config.rs:230-233"]
+        MAX["membership.max_tenants, 1 to 10000<br/>crates/stratum-node-config/src/config.rs:239-242"]
         SLOT["slots used: members whose state holds a slot<br/>crates/stratum-store/src/membership.rs:1587-1595"]
         OUT["outstanding: invitations issued and unexpired<br/>crates/stratum-store/src/membership.rs:1578-1585"]
         RD["redeem refuses at max: CapacityExhausted<br/>crates/stratum-store/src/membership.rs:904-909"]

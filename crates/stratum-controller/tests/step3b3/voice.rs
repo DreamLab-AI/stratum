@@ -34,6 +34,15 @@ fn approve(work: &WorkNode, byte: u8, tool: &str) -> String {
 }
 
 fn setup(path: std::path::PathBuf) -> (WorkNode, [String; 2]) {
+    setup_with(path, None)
+}
+
+/// As [`setup`], with the controller given `attestation` as its
+/// `--provider-attestation-key` file when there is one.
+fn setup_with(
+    path: std::path::PathBuf,
+    attestation: Option<std::path::PathBuf>,
+) -> (WorkNode, [String; 2]) {
     let work = slot_node(vec![slot("slot0")]);
     let job = approved(&work, 0x55, "write");
     installed_on(&work.node, &tenant_a(), &job, "write", "slot0");
@@ -52,9 +61,14 @@ fn setup(path: std::path::PathBuf) -> (WorkNode, [String; 2]) {
     start.clock = ManualClock::new(real_now());
     let node = start
         .tune(move |o| {
-            o.with_pods(pods)
+            let o = o
+                .with_pods(pods)
                 .with_provider_socket(path)
-                .with_session_voice(pins)
+                .with_session_voice(pins);
+            match attestation {
+                Some(key) => o.with_provider_attestation_key(key),
+                None => o,
+            }
         })
         .run();
     (
@@ -83,6 +97,19 @@ fn invoke(
     body: &Value,
     listener: &UnixListener,
 ) -> Value {
+    invoke_frame(pause, work, app, tool, body, listener).0
+}
+
+/// As [`invoke`], also returning the frame the broker received (null when
+/// none was sent).
+fn invoke_frame(
+    pause: Pause,
+    work: &WorkNode,
+    app: &str,
+    tool: &str,
+    body: &Value,
+    listener: &UnixListener,
+) -> (Value, Value) {
     let node = &work.node;
     let request = node.tenant_req(&tenant_a(), "POST", PATH, Some(body.to_string().as_bytes()));
     let mut proxy = work.scripted_proxy(1);
@@ -115,7 +142,7 @@ fn invoke(
         )
     };
     assert_eq!(exchange(Value::Null).status, 200, "worker poll");
-    let output = std::thread::scope(|scope| {
+    let (output, sent) = std::thread::scope(|scope| {
         let result = scope.spawn(|| node.tenant(&request));
         let mut call = Value::Null;
         wait_for("sidecar command", || {
@@ -133,7 +160,7 @@ fn invoke(
             let refused = result.join().expect("request");
             assert_eq!(refused.status, 409, "paused before dispatch");
             assert!(listener.accept().is_err(), "no broker dispatch after pause");
-            return Value::Null;
+            return (Value::Null, Value::Null);
         }
         assert_eq!(status, 200, "veto cleared");
         let mut peer = None;
@@ -164,7 +191,7 @@ fn invoke(
                     .contains(output["data"].as_str().expect("audio")),
                 "no released audio"
             );
-            return Value::Null;
+            return (Value::Null, frame);
         }
         assert_eq!(answer.status, 200, "accepted voice response");
         assert_eq!(
@@ -173,13 +200,13 @@ fn invoke(
             "never cache private speech"
         );
         assert_eq!(answer.json(), output, "only provider output");
-        output
+        (output, frame)
     });
     assert_eq!(node.tenant(&request).status, 409, "refuse replay");
     if pause == Pause::After {
         check_paused(work, &created.id, body);
     }
-    output
+    (output, sent)
 }
 
 fn check_arguments(call: &Value, tool: &str) {
@@ -372,6 +399,7 @@ fn check_frame(frame: &Value, call: &Value, app: &str, id: &str) {
         frame["request"], call["arguments"],
         "signed arguments preserved"
     );
+    assert_eq!(frame["dispatch"], call["id"], "the worker's dispatch id");
     assert_eq!(frame["application"], app, "pinned application");
     assert_eq!(frame["installation"], id, "current installation");
     assert_eq!(
@@ -392,5 +420,99 @@ fn pause_blocks_pending_dispatch_and_pending_audio() {
         let tts = json!({"op":"speak","voice":"jarvis","text":"Ready."});
         let output = invoke(pause, &work, &speech, "shared_speech", &tts, &listener);
         assert!(output.is_null(), "paused call returned output");
+    }
+}
+
+/// The controller's attestation key, for the attested voice test.
+const ATTESTATION_KEY: &str = "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b";
+
+/// Speech and transcription frames go through the same builder as other
+/// provider frames; with `--provider-attestation-key` each carries the
+/// controller's attestation of exactly its owner, generation, dispatch,
+/// tool and operation, and no call binding (the input is text or audio,
+/// not JSON). Without the key, the frame carries no attestation (the other
+/// tests here).
+#[test]
+fn voice_frames_carry_the_controllers_attestation_when_a_key_is_given() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use stratum_node_core::{NostrSecretKey, UnixTime};
+    use stratum_work_wire::attest;
+
+    let tmp = tempfile::tempdir_in("/tmp").expect("private test");
+    let path = tmp.path().join("test.sock");
+    let key_file = tmp.path().join("attestation.key");
+    std::fs::write(&key_file, ATTESTATION_KEY).expect("key");
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    let controller = NostrSecretKey::from_hex(ATTESTATION_KEY)
+        .expect("key")
+        .public();
+    let listener = UnixListener::bind(&path).expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let (work, [speech, asr]) = setup_with(path, Some(key_file));
+    let tts = json!({"op":"speak","voice":"jarvis","text":"Ready when you are."});
+    let (audio, frame) = invoke_frame(
+        Pause::After,
+        &work,
+        &speech,
+        "shared_speech",
+        &tts,
+        &listener,
+    );
+    let stt = json!({"op":"transcribe","data":clip(&audio)});
+    let (_, heard) = invoke_frame(
+        Pause::After,
+        &work,
+        &asr,
+        "shared_transcribe",
+        &stt,
+        &listener,
+    );
+    for (frame, tool, op) in [
+        (&frame, "shared_speech", None),
+        (&heard, "shared_transcribe", Some("audio/ogg")),
+    ] {
+        let json = frame["attestation"].as_str().expect("an attestation");
+        let at = attest::verify(json, &controller, UnixTime::from_secs(real_now()))
+            .expect("signed by the controller's key, and fresh");
+        assert_eq!(at.actor, tenant_a().public().to_hex(), "{tool}: owner");
+        assert_eq!(Some(at.generation), frame["generation"].as_u64(), "{tool}");
+        assert_eq!(
+            Some(at.dispatch.as_str()),
+            frame["dispatch"].as_str(),
+            "{tool}"
+        );
+        assert_eq!(at.tool, tool);
+        assert_eq!(at.op.as_deref(), op, "{tool}: operation");
+        assert_eq!(at.call, None, "{tool}: text or audio input is not bound");
+        // Nothing but the attestation was added to the frame.
+        let mut keys: Vec<&str> = frame
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "application",
+                "attestation",
+                "dispatch",
+                "generation",
+                "installation",
+                "lease",
+                "owner",
+                "request",
+                "tool"
+            ],
+            "{tool}"
+        );
+        let other = NostrSecretKey::from_hex(&"4c".repeat(32))
+            .expect("key")
+            .public();
+        assert!(
+            attest::verify(json, &other, UnixTime::from_secs(real_now())).is_err(),
+            "{tool}: not another key's"
+        );
     }
 }

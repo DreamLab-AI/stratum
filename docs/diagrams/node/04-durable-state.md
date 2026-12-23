@@ -20,13 +20,13 @@ sources:
   - crates/stratum-store/src/federation.rs
   - crates/stratum-store/src/memory.rs
   - crates/stratum-controller/src/backup.rs
-verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
 This topic maps `stratum-store`, the one SQLite file that holds a node's durable state. It is a synchronous library with no clock, no network, no key material and no signature verification: the controller verifies a signed request and hands the store the verified facts as a `Mutation` (`crates/stratum-store/src/lib.rs:3-8`). Every time is a parameter. The topic covers the table groups, the path a mutation takes from a verified request to a commit, the hash-chained audit log, the schema versions and their migration, the snapshot used by backups, and the file settings that make deleted rows disappear.
 
-It does not cover what the controller does with the store (membership is ND-05, backup is ND-07, federation is FD-02), nor the signer's separate key store. The decision behind the store is D06: a local transactional controller database for memberships, reservations, install revisions, job leases, peer policy state, outbox and audit (`docs/design/ADR.md:26`).
+It does not cover what the controller does with the store (membership is ND-05, backup is ND-07, federation is FD-02), nor the signer's separate key store. The decision behind the store is D06: a local transactional controller database for memberships, reservations, install revisions, job leases, peer policy state, outbox and audit (`docs/design/ADR.md:30`).
 
 ## For the business
 
@@ -274,6 +274,6 @@ flowchart TB
 
 **Debt:** `secure_delete` overwrites the main file but the crate documentation itself says a page image written before the delete may survive in the write-ahead log until it is checkpointed and reused (`crates/stratum-store/src/lib.rs:12-14`). The node therefore does not promise that a pruned answer is unrecoverable from disk, only that it is not left in a free page.
 
-**Drift:** D06 lists sessions (`authority_rev`) among what the SQLite database holds (`docs/design/ADR.md:26`), and the store crate holds no `authority_rev` and no session table in its schema (`crates/stratum-store/src/schema.rs:107-173`).
+**Drift:** D06 lists sessions (`authority_rev`) among what the SQLite database holds (`docs/design/ADR.md:30`), and the store crate holds no `authority_rev` and no session table in its schema (`crates/stratum-store/src/schema.rs:107-173`).
 
 **Open:** the index plans are pinned by tests that assert the scheduler's queries read only the pending-job and current-lease indexes (`crates/stratum-store/src/plans.rs:81-93`); no equivalent test covers the other tables' read paths.

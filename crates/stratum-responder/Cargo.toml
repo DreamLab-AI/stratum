@@ -1,0 +1,40 @@
+[package]
+name = "stratum-responder"
+description = "Internal: the kanban agent responder of forum ADR-2035, a simulation-only library that nothing in a node starts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "stratum_responder"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait.workspace = true
+# The forum's own kinds, builders, validation and signatures.
+nostr-bbs-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+stratum-instance-lock.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

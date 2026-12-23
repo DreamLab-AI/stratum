@@ -6,7 +6,7 @@ governing:
   - docs/expectations/step-4b-sessions.md
   - docs/design/agent-runtime.md
   - docs/design/ADR.md
-adrs: [D09]
+adrs: [D09, D30]
 sources:
   - deploy/workspace/stratum-animate
   - crates/stratum-animate/src/main.rs
@@ -29,13 +29,18 @@ sources:
   - docs/design/agent-runtime.md
   - docs/design/ADR.md
   - docs/expectations/step-4b-sessions.md
-verified_commit: 824f6011d187cff99b78a2a066db4f7e9701128a
+  - docs/design/window-views.md
+  - crates/stratum-runner/src/workspaces/windows.rs
+  - crates/stratum-runner/src/workspaces.rs
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
 The session plane is how a member's tabs exist. `stratum-sessions` reconciles one private tmux server to a declaration: the node ships a default, the member may keep a file that reorders, disables and adds tabs, and `apply` creates what is missing (`crates/stratum-sessions/src/main.rs:1`). It has no step that ends anything: `plan` has none and `tmux` has no call that does (`crates/stratum-sessions/src/main.rs:23`). What it will not fix it reports as drift.
 
-The launch script is the caller. On `stratum attach` it exports the environment, runs `apply` when no tmux session exists yet, pushes the environment into the server and then execs `tmux attach-session` (`deploy/workspace/stratum-workspace-attach.sh:361`, `deploy/workspace/stratum-workspace-attach.sh:445`). The controller side of attach is WS-01.4. The transport and the single-use ticket are not repeated here.
+The launch script is the caller. On `stratum attach` it exports the environment, runs `apply` when no tmux session exists yet, pushes the environment into the server and then execs `tmux attach-session` (`deploy/workspace/stratum-workspace-attach.sh:362`, `deploy/workspace/stratum-workspace-attach.sh:446`). The controller side of attach is WS-01.4. The transport and the single-use ticket are not repeated here.
+
+Since D30 (proposed 20 December 2026 and built on main after alpha.30, `docs/design/window-views.md:3`), an attached stream may also carry opt-in window controls. The runner lists the member's windows only through a separate, fixed `list-windows` invocation and switches a private tmux view, never interpreting terminal output or writing a control into the terminal (`crates/stratum-runner/src/workspaces/windows.rs:1-3`); its replies travel in their own frame tag beside the terminal bytes (`crates/stratum-runner/src/workspaces.rs:963`). The tabs themselves are unchanged.
 
 This topic does not cover the host-side fleet picker beyond naming it, or what each default tab runs.
 
@@ -91,7 +96,7 @@ sequenceDiagram
     participant AP as apply<br/>crates/stratum-sessions/src/main.rs
     participant PL as steps<br/>crates/stratum-sessions/src/plan.rs
     participant TM as Tmux driver<br/>crates/stratum-sessions/src/tmux.rs
-    SC->>AP: apply with socket and session (deploy/workspace/stratum-workspace-attach.sh:375)
+    SC->>AP: apply with socket and session (deploy/workspace/stratum-workspace-attach.sh:376)
     AP->>AP: lock beside the socket, one apply at a time (crates/stratum-sessions/src/main.rs:489)
     AP->>TM: observe the session (crates/stratum-sessions/src/main.rs:499)
     TM-->>AP: windows, panes, slug and seeded markers (crates/stratum-sessions/src/tmux.rs:209)
@@ -113,12 +118,12 @@ sequenceDiagram
 ```mermaid
 flowchart TB
     S1["bind private socket path for this container<br/>deploy/workspace/stratum-workspace-attach.sh:33"]
-    S2{"binary present and no tmux session yet?<br/>deploy/workspace/stratum-workspace-attach.sh:361"}
-    S3["apply with node default and member file<br/>deploy/workspace/stratum-workspace-attach.sh:375"]
-    S4["a failure is logged and attach goes on<br/>deploy/workspace/stratum-workspace-attach.sh:376"]
-    S5{"session exists after apply?<br/>deploy/workspace/stratum-workspace-attach.sh:385"}
-    S6["fallback: seed the same eight tabs imperatively<br/>deploy/workspace/stratum-workspace-attach.sh:401"]
-    S7["exec tmux attach-session<br/>deploy/workspace/stratum-workspace-attach.sh:445"]
+    S2{"binary present and no tmux session yet?<br/>deploy/workspace/stratum-workspace-attach.sh:362"}
+    S3["apply with node default and member file<br/>deploy/workspace/stratum-workspace-attach.sh:376"]
+    S4["a failure is logged and attach goes on<br/>deploy/workspace/stratum-workspace-attach.sh:377"]
+    S5{"session exists after apply?<br/>deploy/workspace/stratum-workspace-attach.sh:386"}
+    S6["fallback: seed the same eight tabs imperatively<br/>deploy/workspace/stratum-workspace-attach.sh:402"]
+    S7["exec tmux attach-session<br/>deploy/workspace/stratum-workspace-attach.sh:446"]
     S1 --> S2
     S2 -- yes --> S3
     S2 -- no --> S5
@@ -131,9 +136,9 @@ flowchart TB
 
 **What it shows.** The launcher prefers the declared path and falls back to an older imperative seeding that creates the same eight tabs, so an image without the binary still opens a usable workspace.
 
-**Why it is this way.** An apply that leaves no session must not leave the member with nothing, so the fallback is tested after apply and not only before it. Both paths mark windows as Stratum's own (`deploy/workspace/stratum-workspace-attach.sh:403`).
+**Why it is this way.** An apply that leaves no session must not leave the member with nothing, so the fallback is tested after apply and not only before it. Both paths mark windows as Stratum's own (`deploy/workspace/stratum-workspace-attach.sh:404`).
 
-**Debt:** the launcher carries two implementations of the default tab set, the declared file and an inline imperative copy, and the imperative one embeds the Sessions tab's command as a long string (`deploy/workspace/stratum-workspace-attach.sh:408`, `deploy/workspace/sessions.toml:39`).
+**Debt:** the launcher carries two implementations of the default tab set, the declared file and an inline imperative copy, and the imperative one embeds the Sessions tab's command as a long string (`deploy/workspace/stratum-workspace-attach.sh:409`, `deploy/workspace/sessions.toml:39`).
 
 ## WS-03.4 Tab states
 
@@ -184,9 +189,9 @@ flowchart TB
 flowchart TB
     A["Member adds a tab with its own command<br/>crates/stratum-sessions/src/declare.rs:279"]
     B{"Visible in tmux?<br/>crates/stratum-animate/src/main.rs:105"}
-    C["Wait for a viewer or key press<br/>crates/stratum-animate/src/main.rs:135"]
-    D["Read local telemetry snapshots<br/>crates/stratum-animate/src/main.rs:176"]
-    E["Generate a character or terrain locally<br/>crates/stratum-animation/src/voice.rs:95"]
+    C["Wait for a viewer or key press<br/>crates/stratum-animate/src/main.rs:201"]
+    D["Read local telemetry snapshots<br/>crates/stratum-animate/src/main.rs:186"]
+    E["Generate a character or terrain locally<br/>crates/stratum-animation/src/voice.rs:96"]
     F["Write changed terminal rows<br/>crates/stratum-animate/src/main.rs:64"]
     G["Optional recording from a single snapshot<br/>crates/stratum-animate/src/main.rs:82"]
     A --> B
@@ -198,6 +203,6 @@ flowchart TB
     A -->|cast option| G
 ```
 
-**What it shows.** A member can run a visual tool in a normal tab. The federation view reads the same frame files as other telemetry viewers. It marks a missing expected peer as awaiting a frame. The positions are illustrative. CPU, memory and sample age come from the files (`crates/stratum-animation/src/lib.rs:150`).
+**What it shows.** A member can run a visual tool in a normal tab. The federation view reads the same frame files as other telemetry viewers. It marks a missing expected peer as awaiting a frame. The positions are illustrative. CPU, memory and sample age come from the files (`crates/stratum-animate/src/telemetry.rs:20`), and the scene is drawn from them by `render` (`crates/stratum-animation/src/lib.rs:150`).
 
-**Why it is this way.** Reading a frame signals demand for remote samples. After the initial draw, the idle loop checks visibility before polling again (`crates/stratum-animate/src/main.rs:135`). The capybara simulates voice states locally. A federation recording includes the displayed aliases and readings, so use synthetic fixtures for a public demonstration.
+**Why it is this way.** Reading a frame signals demand for remote samples. After the initial draw, the idle loop checks visibility before polling again (`crates/stratum-animate/src/main.rs:171`, `crates/stratum-animate/src/main.rs:196`). The capybara simulates voice states locally. A federation recording includes the displayed aliases and readings, so use synthetic fixtures for a public demonstration.

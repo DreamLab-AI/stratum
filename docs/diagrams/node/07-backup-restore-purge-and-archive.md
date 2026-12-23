@@ -18,7 +18,7 @@ sources:
   - crates/stratum-signer/src/archive.rs
   - crates/stratum-signer/src/export.rs
   - deploy/stratum-memory-backup.sh
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers

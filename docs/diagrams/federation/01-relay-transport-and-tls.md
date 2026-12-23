@@ -16,7 +16,7 @@ sources:
   - crates/stratum-federation/src/bin/stratum_relay.rs
   - crates/stratum-egress/src/bin/stratum_sidecar_relay.rs
   - docs/design/ADR.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -61,7 +61,7 @@ flowchart TB
 
 **What it shows.** The client side exposes two calls: publish one event, and hold a subscription for gift wraps addressed to one recipient. Both open the same connection. The relay side accepts connections, speaks the Nostr verbs `EVENT`, `REQ` and `CLOSE`, and keeps recent events in memory. The `stratum-relay` binary only reads three flags, builds a server TLS configuration and starts the server (`crates/stratum-federation/src/bin/stratum_relay.rs:40`).
 
-**Why it is this way.** D07 fixes the transport as node to node over a relay and says public relays are not used (`docs/design/ADR.md:61`). The crate does not choose which relay URL to dial, because that is node configuration.
+**Why it is this way.** D07 fixes the transport as node to node over a relay and says public relays are not used (`docs/design/ADR.md:65`). The crate does not choose which relay URL to dial, because that is node configuration.
 
 **Invariant:** relay URLs must start with `wss://` and contain no control or whitespace characters, so the client never speaks plaintext (`crates/stratum-federation/src/client.rs:42-52`).
 
@@ -90,9 +90,9 @@ sequenceDiagram
 
 **What it shows.** Connection setup is TLS first, WebSocket second, each with its own bound. The client verifies the relay's certificate against a CA bundle from a PEM file and fails if the bundle is empty (`crates/stratum-federation/src/tls.rs:91`). The server presents one certificate chain and asks the client for none (`crates/stratum-federation/src/tls.rs:101`). Both configurations are TLS 1.3 only (`crates/stratum-federation/src/tls.rs:99`). The negotiated protocol and group are returned in `HandshakeInfo` and logged (`crates/stratum-federation/src/client.rs:243`).
 
-**Why it is this way.** D14 says Stratum's own TLS uses `rustls` with `aws-lc-rs`, preferring `X25519MLKEM768` (`docs/design/ADR.md:58`). A provider's group list is rebuilt with the hybrid group first and every default group after it (`crates/stratum-federation/src/tls.rs:65`).
+**Why it is this way.** D14 says Stratum's own TLS uses `rustls` with `aws-lc-rs`, preferring `X25519MLKEM768` (`docs/design/ADR.md:62`). A provider's group list is rebuilt with the hybrid group first and every default group after it (`crates/stratum-federation/src/tls.rs:65`).
 
-**Tension (ADR D14 vs code):** D14 states the relay link "runs over hybrid-key-exchange TLS" (`docs/design/ADR.md:61`), while the provider keeps the classical groups after the hybrid one, so a peer that offers only classical groups still completes a TLS 1.3 handshake (`crates/stratum-federation/src/tls.rs:69`). Nothing refuses a classical group: the client, the relay and the controller only log the negotiated group (`crates/stratum-federation/src/client.rs:249`, `crates/stratum-federation/src/relay.rs:377`, `crates/stratum-controller/src/federation.rs:568`).
+**Tension (ADR D14 vs code):** D14 states the relay link "runs over hybrid-key-exchange TLS" (`docs/design/ADR.md:65`), while the provider keeps the classical groups after the hybrid one, so a peer that offers only classical groups still completes a TLS 1.3 handshake (`crates/stratum-federation/src/tls.rs:69`). Nothing refuses a classical group: the client, the relay and the controller only log the negotiated group (`crates/stratum-federation/src/client.rs:249`, `crates/stratum-federation/src/relay.rs:377`, `crates/stratum-controller/src/federation.rs:568`).
 
 
 ## FD-01.3 WebSocket framing
@@ -116,7 +116,7 @@ flowchart TB
 
 **Why it is this way.** The framing is hand-written over the TLS stream, using the opcode and frame types of `stratum-node-core`, and not a WebSocket library. The tests pin the two refusals above (`crates/stratum-federation/src/ws_io.rs:228`, `crates/stratum-federation/src/ws_io.rs:241`).
 
-**Invariant:** the server end refuses an unmasked client frame and a declared length above its limit, and neither waits for a body that may never arrive (`crates/stratum-node-core/src/sessions.rs:345-346`, `crates/stratum-node-core/src/sessions.rs:369-370`).
+**Invariant:** the server end refuses an unmasked client frame and a declared length above its limit, and neither waits for a body that may never arrive (`crates/stratum-node-core/src/sessions.rs:416-417`, `crates/stratum-node-core/src/sessions.rs:440-441`).
 
 ## FD-01.4 LAN relay
 

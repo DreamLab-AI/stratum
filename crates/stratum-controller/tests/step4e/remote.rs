@@ -7,6 +7,7 @@ use stratum_node_core::{
     MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND,
 };
 
+use crate::answer::suspend;
 use crate::common::{active, admin, operation_body, tenant_a, tenant_b, Node, Resp};
 use crate::peer::{block_on, deliver, rows, search, Behaviour, PeerSigner, Signed, StandIn};
 use crate::support::{
@@ -213,6 +214,24 @@ fn mg30_a_late_answer_is_dropped_and_an_answer_is_read_once() {
         404,
         "an answer unread for ten minutes is gone"
     );
+}
+
+/// D07: an answer is stored for a member. When the member who asked is no
+/// longer active by the time the answer arrives, it is dropped: a peer's
+/// memory is not put in the store for someone who may not read it.
+#[test]
+fn d07_an_answer_for_a_member_no_longer_active_is_not_stored() {
+    let a = Asking::start();
+    let node = a.node();
+    let rumor = a.ask(&tenant_a());
+    suspend(node, &tenant_a());
+    a.answer_from(&a.peer, &rumor, &ok_answer());
+    let row = node
+        .store()
+        .memory_remote_request(&rumor)
+        .expect("read")
+        .expect("the request is kept until it expires");
+    assert_eq!(row.answer, None, "no answer content stored");
 }
 
 /// The memory prune, one pass driven at the node's clock: a remote

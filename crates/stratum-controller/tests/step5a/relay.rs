@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use stratum_controller::restore_with_pods;
+use stratum_controller::{restore_with_pods, verify_restore_and_record};
 use stratum_federation::{server_config, RelayServer};
 use stratum_node_core::{DidNostr, SignedEvent, UnixTime, DEFAULT_FEDERATION_KIND};
 
@@ -335,6 +335,16 @@ fn restore_and_start(
     )
     .expect("restore");
     target.start_signer();
+    let (_, recorded) = verify_restore_and_record(
+        &target.state,
+        &target.signer_admin,
+        &did,
+        backup,
+        Some(&target.pods),
+        UnixTime::from_secs(T0 + 1001),
+    )
+    .expect("verify-restore");
+    assert!(recorded.is_some(), "the pass is recorded");
     let pod = PodStandIn::start(target.pods.clone());
     let node = boot(&target, &pod, Some(ca));
     (target, pod, node)

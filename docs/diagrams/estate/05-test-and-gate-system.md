@@ -19,13 +19,13 @@ sources:
   - deploy/host/tests/stratum-host-test.sh
   - docs/expectations/step-3b.md
   - docs/design/ADR.md
-verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
 Quality is decided by one workflow of eight independent jobs plus an arm64 pair, by an end-to-end suite that starts the real binaries, by a fake Docker engine that lets the runner's requests be checked without a daemon, and by shell tests that stub the host. This topic maps what each layer proves, what it cannot prove, and which claims are accepted only on a host run.
 
-The suite is the answer to the expectation contracts under `docs/expectations/`, and D06 and D08 are the records behind recovery and operations that the tests lean on (`docs/design/ADR.md:26`, `docs/design/ADR.md:28`). The topic owns `crates/stratum-e2e` and `crates/stratum-fake-docker`. The runner, the node CLI and the store appear in prose only.
+The suite is the answer to the expectation contracts under `docs/expectations/`, and D06 and D08 are the records behind recovery and operations that the tests lean on (`docs/design/ADR.md:30`, `docs/design/ADR.md:32`). The topic owns `crates/stratum-e2e` and `crates/stratum-fake-docker`. The runner, the node CLI and the store appear in prose only.
 
 ## For the business
 
@@ -183,7 +183,7 @@ stateDiagram-v2
     end note
     note right of Accepted
         Accepted only on the host run
-        docs/design/ADR.md:71
+        docs/design/ADR.md:75
     end note
     note right of Changed
         Step 4f changed four rules here
@@ -193,7 +193,7 @@ stateDiagram-v2
 
 **What it shows.** A decision starts as a written contract, is built when its tests pass, and is accepted only after a run on the host recorded as evidence. A later contract can change a rule, in which case the tests move and the contract says which. Scenario names carry the expectation ids they cover, such as `e3a_7_` (`crates/stratum-e2e/src/lib.rs:20-22`).
 
-**Why it is this way.** D15 and D17 both use the wording "built ... accepted only on the host run" for their lifecycle (`docs/design/ADR.md:71`, `docs/design/ADR.md:115`).
+**Why it is this way.** D15 and D17 both use the wording "built ... accepted only on the host run" for their lifecycle (`docs/design/ADR.md:75`, `docs/design/ADR.md:119`).
 
 **Debt:** the mapping from scenarios to expectations lives in evidence files named in the crate documentation, not in a machine-checked index (`crates/stratum-e2e/src/lib.rs:15-22`).
 
@@ -211,7 +211,7 @@ flowchart TB
         N2["the workspace and harness images on arm64<br/>.github/workflows/ci.yml:234"]
         N3["the fake engine cannot show a real mount namespace<br/>crates/stratum-fake-docker/src/lib.rs:53"]
     end
-    ACC["accepted only on the host run, recorded as evidence<br/>docs/design/ADR.md:71"]
+    ACC["accepted only on the host run, recorded as evidence<br/>docs/design/ADR.md:75"]
     GUARD["release file equals the workspace version, from a checkout<br/>deploy/host/tests/stratum-host-test.sh:936"]
     C1 --> ACC
     C3 --> N1

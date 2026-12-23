@@ -12,6 +12,9 @@
 //! - [`runner`]: the routes and bodies of `runner.sock`, the container
 //!   labels and name, and [`RunnerClient`](runner::RunnerClient), a
 //!   blocking client for the controller.
+//! - [`attest`]: the controller's signed attestation of a provider
+//!   dispatch (actor, generation, dispatch, tool, operation), which a
+//!   service behind the operator broker checks against the controller's key.
 //! - [`egress`]: the egress service's poll, its usage report and the
 //!   view it enforces (Step 4f, slice 3).
 //! - [`proxy`]: the lease view the proxy polls on `proxy.sock`, the result
@@ -26,6 +29,7 @@
 //! the other way round. Nothing here links tokio, the gate, the signer, the
 //! store or `age`, so the job library above it stays small.
 
+pub mod attest;
 pub mod egress;
 pub mod lease;
 pub mod proxy;

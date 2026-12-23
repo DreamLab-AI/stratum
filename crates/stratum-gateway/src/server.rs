@@ -36,7 +36,8 @@ use tokio::time::Instant;
 
 use crate::config::{Api, AuthStyle, Config, Locality, Member, Model, Route};
 use crate::consent::{Consents, Verdict};
-use crate::ledger::{Ask, Charge, Hold, Ledger, Prices, Refusal};
+use crate::decision::Spent;
+use crate::ledger::{Ask, Charge, Clock, Hold, Ledger, Prices, Refusal};
 use crate::meter::{self, Lines};
 use crate::upstream::Dialer;
 
@@ -75,6 +76,9 @@ pub(crate) struct Shared {
     pub(crate) ledger: Arc<Ledger>,
     pub(crate) consents: Consents,
     pub(crate) dialer: Dialer,
+    /// The decisions already used; held only in enforce mode.
+    pub(crate) spent: Option<Arc<Spent>>,
+    pub(crate) clock: Clock,
     /// A model name of an API to its route and its place in that route.
     pub(crate) models: BTreeMap<(Api, String), (usize, usize)>,
     /// Requests in flight: one per member, in the configuration's order.
@@ -92,6 +96,8 @@ impl Shared {
         ledger: Arc<Ledger>,
         consents: Consents,
         dialer: Dialer,
+        spent: Option<Spent>,
+        clock: Clock,
     ) -> Self {
         let mut models = BTreeMap::new();
         for (route_index, route) in config.routes.iter().enumerate() {
@@ -115,11 +121,49 @@ impl Shared {
             ledger,
             consents,
             dialer,
+            spent: spent.map(Arc::new),
+            clock,
             models,
             in_flight,
             connections,
             bytes,
             all_bytes,
+        }
+    }
+
+    /// Records that the decision a call cites is used, or says why the call
+    /// may not be sent.
+    async fn spend(
+        &self,
+        cited: mcp::Cited,
+        refused: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<(), Reply> {
+        let now = self.clock.unix();
+        let Some(spent) = self.spent.clone() else {
+            return Ok(());
+        };
+        let mcp::Cited {
+            decision,
+            digest,
+            used,
+        } = cited;
+        // The write waits for the disk; keep it off the runtime's threads.
+        let written = tokio::task::spawn_blocking(move || spent.spend(&decision, &digest, now));
+        match written.await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => {
+                refused(used.decision);
+                Err(used.reply)
+            }
+            Ok(Err(_)) | Err(_) => {
+                refused("decision_unavailable");
+                Err(refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "decision_unavailable",
+                    "the use of the decision cannot be recorded, so no request is sent",
+                    None,
+                ))
+            }
         }
     }
 }
@@ -436,6 +480,11 @@ impl Fields {
 
     fn set<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) {
         let text = serde_json::to_string(value).expect("a value the gateway writes serialises");
+        self.set_raw(name, text);
+    }
+
+    /// Sets a field to JSON text the gateway wrote.
+    fn set_raw(&mut self, name: &str, text: String) {
         let raw = RawValue::from_string(text).expect("and is JSON");
         self.0.insert(name.to_owned(), raw);
     }
@@ -698,7 +747,12 @@ impl Call {
         if let Some(refusal) = self.consent_gate(route, &refused) {
             return refusal;
         }
-        let rpc = match mcp::read_message(&body, route) {
+        let gate = mcp::Gate {
+            member: &member,
+            rules: &shared.config.tool_decisions,
+            now: shared.clock.unix(),
+        };
+        let rpc = match mcp::read_message(&body, route, &gate) {
             Ok(rpc) => rpc,
             Err(mcp::Local { decision, reply }) => {
                 if decision == "notification_answered" {
@@ -717,14 +771,12 @@ impl Call {
         // The request body is not kept while the upstream is waited on: what
         // is sent is the checked copy in `rpc`.
         drop(body);
-        // Only a call is counted, under the tool's name; the handshake and
-        // the listing are authorised and logged and cost nothing.
-        let hold = match &rpc.call.tool {
-            Some(tool) => match self.reserve_call(route, tool, &refused) {
-                Ok(hold) => Some(hold),
-                Err(refusal) => return refusal,
-            },
-            None => None,
+        let hold = match self
+            .admit_call(route, rpc.call.tool.as_deref(), rpc.cited, &refused)
+            .await
+        {
+            Ok(hold) => hold,
+            Err(refusal) => return refusal,
         };
         let exchange = Exchange {
             shared: Arc::clone(&shared),
@@ -745,6 +797,28 @@ impl Call {
                 self.alive.clone(),
             )
             .await
+    }
+
+    /// Reserves one request for a call of a tool and spends the decision it
+    /// cites. Only a call is counted, under the tool's name; the handshake
+    /// and the listing are authorised and logged and cost nothing.
+    async fn admit_call(
+        &self,
+        route: &Route,
+        tool: Option<&str>,
+        cited: Option<mcp::Cited>,
+        refused: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<Option<Hold>, Reply> {
+        let Some(tool) = tool else {
+            return Ok(None);
+        };
+        let hold = self.reserve_call(route, tool, &refused)?;
+        // Last, so that a call refused for another reason spends no
+        // decision. Dropping `hold` unsent charges nothing.
+        if let Some(cited) = cited {
+            self.shared.spend(cited, refused).await?;
+        }
+        Ok(Some(hold))
     }
 
     /// Reserves one request for a call of `tool` on `route`, or says why
@@ -1492,12 +1566,8 @@ impl Exchange<'_> {
                         bytes = Bytes::from(cut);
                     }
                 }
-                Err(()) => {
-                    return self.fail(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream_error",
-                        "the upstream's answer was not a JSON-RPC response to this request",
-                    );
+                Err(why) => {
+                    return self.fail(StatusCode::BAD_GATEWAY, "upstream_error", why);
                 }
             }
         }

@@ -19,13 +19,13 @@ sources:
   - deploy/gcpu/gcpu.toml
   - deploy/README.md
   - docs/design/ADR.md
-verified_commit: 7a5c78f5f20c13357775017866943f16e854e03a
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
 A node is `deploy/compose.yml` (five long-running services) plus any number of overlay files layered on it with `-f`, and a second project on a separate daemon for the runner (`deploy/tenant-compose.yml:42`). The overlays are the shapes a node takes: pods-only removes the work plane, federation adds a LAN network and a CA mount, memory adds a Postgres service, egress adds the one service with a route out, and provider adds a socket bind. This topic maps each overlay against the base, what it adds or removes, and which combinations the files themselves forbid.
 
-The records are D01 (Compose as the runtime, `docs/design/ADR.md:21`), D05 (one package and manifest contract, `docs/design/ADR.md:25`), D07 (federation, node to node only, `docs/design/ADR.md:27`) and D08 (operations, `docs/design/ADR.md:28`). It does not cover the Dockerfile targets (ES-01) or the host scripts that bring a project up (the operator topics).
+The records are D01 (Compose as the runtime, `docs/design/ADR.md:25`), D05 (one package and manifest contract, `docs/design/ADR.md:29`), D07 (federation, node to node only, `docs/design/ADR.md:31`) and D08 (operations, `docs/design/ADR.md:32`). It does not cover the Dockerfile targets (ES-01) or the host scripts that bring a project up (the operator topics).
 
 ## For the business
 
@@ -71,7 +71,7 @@ flowchart TB
 
 The tenant project has one overlay of its own, the job start gate (`deploy/tenant-compose.gate.yml:5`). It changes only the `runner` service: two environment variables (`deploy/tenant-compose.gate.yml:29-31`), the shim bound read-only and the release directory bound read-write, each at the same path inside the runner as on the host (`deploy/tenant-compose.gate.yml:32-43`). Both variables are required, so the overlay refuses to resolve without them. The README says nothing in the gate has been run on a host and that it stays off by default (`deploy/README.md:254`).
 
-**Why it is this way.** D01 starts on Docker Compose and keeps the runner behind a trait with one Docker implementation (`docs/design/ADR.md:21`). The compose file leaves out `depends_on` so stopping the node alone leaves the gate and pod server running (`deploy/compose.yml:30-38`).
+**Why it is this way.** D01 starts on Docker Compose and keeps the runner behind a trait with one Docker implementation (`docs/design/ADR.md:25`). The compose file leaves out `depends_on` so stopping the node alone leaves the gate and pod server running (`deploy/compose.yml:30-38`).
 
 **Invariant:** the tenant project publishes no port and has no `depends_on` (`deploy/tenant-compose.yml:39`), and the runner has no network (`deploy/tenant-compose.yml:65`).
 
@@ -128,7 +128,7 @@ flowchart TB
 
 **What it shows.** Only the controller joins the federation network. It reaches a LAN relay over TLS 1.3 and trusts a CA file mounted read-only. Each node uses the same overlay, so a pair is two projects, each with the CA of the relay. With the overlay, Docker forwards the published administrator port to the federation network, so the alias for the administrator listener moves there (`deploy/compose.federation.yml:51-56`).
 
-**Why it is this way.** D07 sends federation node to node only, over an agreed peer transport, and uses two Stratum nodes for acceptance (`docs/design/ADR.md:15`, `docs/design/ADR.md:27`). The alias sits on the federation network only, so exactly one network carries it (`deploy/compose.federation.yml:55-56`).
+**Why it is this way.** D07 sends federation node to node only, over an agreed peer transport, and uses two Stratum nodes for acceptance (`docs/design/ADR.md:15`, `docs/design/ADR.md:31`). The alias sits on the federation network only, so exactly one network carries it (`deploy/compose.federation.yml:55-56`).
 
 **Debt:** the overlay repeats the full node command with one more flag (`deploy/compose.federation.yml:20-42`), so a flag added to the base command must be copied here by hand; `the_federation_overlay_command_is_the_base_command_plus_the_ca_flag` fails until it is (`crates/stratum-deploy/tests/overlay.rs:184`).
 
@@ -152,7 +152,7 @@ flowchart TB
 
 **What it shows.** The overlay adds one service on one internal network and nothing else. Each tenant gets a database and a role, and is reached through that tenant's memory socket (`deploy/compose.memory.yml:3-4`). The overlay itself touches neither the node nor any other service.
 
-**Why it is this way.** The header names Step 4c and requirement R13 and says the store is the default external memory sidecar (`deploy/compose.memory.yml:1`). Image and digest are pinned in the file (`deploy/compose.memory.yml:8`), as D01 requires of images (`docs/design/ADR.md:21`).
+**Why it is this way.** The header names Step 4c and requirement R13 and says the store is the default external memory sidecar (`deploy/compose.memory.yml:1`). Image and digest are pinned in the file (`deploy/compose.memory.yml:8`), as D01 requires of images (`docs/design/ADR.md:25`).
 
 **Open:** the only service that joins `memory-net` here is the database (`deploy/compose.memory.yml:17`), so this overlay does not show which process holds the per-tenant roles or how the tenant socket reaches the network, and the provider overlay's comment refers to memory options in the node command that this overlay does not add (`deploy/compose.provider.yml:2`).
 

@@ -21,7 +21,7 @@ sources:
   - crates/stratum-node-sdk/src/clock.rs
   - crates/stratum-gate/src/handler.rs
   - crates/stratum-node-core/src/error_code.rs
-verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -132,7 +132,7 @@ flowchart TD
     D -->|"upstream fails"| X14["502 bad_gateway or 504 gateway_timeout"]
 ```
 
-**What it shows.** The refusal constructors in `respond.rs` are the proxy's whole vocabulary (`crates/stratum-pod-proxy/src/respond.rs:52` to `crates/stratum-pod-proxy/src/respond.rs:178`). The default limits are 2 requests in flight per lease, 16 in all, 128 MiB of bodies held at once and 16 connections per socket (`crates/stratum-pod-proxy/src/limits.rs:70` to `crates/stratum-pod-proxy/src/limits.rs:77`). The signer's refusals map to three job-visible codes, and an unknown code or an unreachable signer becomes 502 (`crates/stratum-pod-proxy/src/handler.rs:558`). A 403 with the code `app_forbidden` does not come from the proxy. The gate answers it for an application key used on the wrong listener (`crates/stratum-gate/src/handler.rs:464`).
+**What it shows.** The refusal constructors in `respond.rs` are the proxy's whole vocabulary (`crates/stratum-pod-proxy/src/respond.rs:52` to `crates/stratum-pod-proxy/src/respond.rs:178`). The default limits are 2 requests in flight per lease, 16 in all, 128 MiB of bodies held at once and 16 connections per socket (`crates/stratum-pod-proxy/src/limits.rs:70` to `crates/stratum-pod-proxy/src/limits.rs:77`). The signer's refusals map to three job-visible codes, and an unknown code or an unreachable signer becomes 502 (`crates/stratum-pod-proxy/src/handler.rs:558`). A 403 with the code `app_forbidden` does not come from the proxy. The gate answers it for an application key used on the wrong listener (`crates/stratum-gate/src/handler.rs:488`).
 
 **Why it is this way.** Pressure is answered before the body is read, so a hostile job cannot make the proxy hold a large body it will then refuse (`crates/stratum-pod-proxy/src/handler.rs:303`). The token bucket is per application key and also in all, taken together as the gate takes them (`crates/stratum-pod-proxy/src/limits.rs:142`).
 

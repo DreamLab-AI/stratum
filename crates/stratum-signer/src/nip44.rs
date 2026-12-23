@@ -1,6 +1,28 @@
 //! NIP-44 v2 encryption and decryption (`secp256k1` ECDH + HKDF-SHA256 +
 //! `ChaCha20` + HMAC-SHA256) used for NIP-59 gift-wrapped federation messages
 //! inside `stratum-signer`.
+//!
+//! Every primitive comes from a maintained `RustCrypto` crate (`k256` ECDH,
+//! `hkdf`, `chacha20`, `hmac`, `sha2`, `subtle`); this module only composes
+//! them in the order NIP-44 v2 specifies, and its tests run every section of
+//! the official `nip44.vectors.json` (`tests/vectors/`). It is not a protocol
+//! of Stratum's own.
+//!
+//! A maintained NIP-44 crate was considered on 20 December 2026 and not
+//! adopted, because none passes the official vectors with the properties the
+//! signer needs:
+//! - `nostr` 0.44.8 (`nips::nip44::v2`) refuses any plaintext over 65,408
+//!   bytes, so all three `valid.encrypt_decrypt_long_msg` vectors (65,535,
+//!   65,535 and 65,532 bytes) fail, against the specification's 65,535-byte
+//!   limit; it compares the MAC with `!=`, not in constant time; its
+//!   conversation key is `Copy` and never zeroised; and it would bring the C
+//!   `libsecp256k1` into a signer that is pure Rust today.
+//! - `nip44` 0.3.2 has no public encryption with a caller-chosen nonce, so
+//!   the official encryption vectors cannot be run against it, accepts only
+//!   UTF-8 text, and also brings in `libsecp256k1`.
+//!
+//! Review when a maintained crate passes every section of the official file
+//! through its public interface; the tests below can then be pointed at it.
 
 use base64::Engine as _;
 use chacha20::cipher::{KeyIvInit as _, StreamCipher as _};
@@ -198,9 +220,117 @@ mod tests {
     /// unmodified.
     const VECTORS: &str = include_str!("../tests/vectors/nip44.vectors.json");
 
+    /// The SHA-256 recorded for the vendored file, here and in
+    /// `tests/vectors/README.md`.
+    const VECTORS_SHA256: &str = "269ed0f69e4c192512cc779e78c555090cebc7c785b609e338a62afc3ce25040";
+
+    /// Every section of the official file, each run by one test below.
+    const EXERCISED_SECTIONS: [&str; 8] = [
+        "valid.get_conversation_key",
+        "valid.get_message_keys",
+        "valid.calc_padded_len",
+        "valid.encrypt_decrypt",
+        "valid.encrypt_decrypt_long_msg",
+        "invalid.encrypt_msg_lengths",
+        "invalid.get_conversation_key",
+        "invalid.decrypt",
+    ];
+
     fn vectors() -> Value {
         let all: Value = serde_json::from_str(VECTORS).expect("the vector file is JSON");
         all["v2"].clone()
+    }
+
+    /// The vendored file is the official one, byte for byte: an edited vector
+    /// cannot make a test pass.
+    #[test]
+    fn nip44_vectors_file_is_the_recorded_official_file() {
+        assert_eq!(
+            hex::encode(Sha256::digest(VECTORS.as_bytes())),
+            VECTORS_SHA256
+        );
+    }
+
+    /// Every section of the file is run: a section added upstream fails here
+    /// until a test exercises it.
+    #[test]
+    fn nip44_vectors_every_section_is_exercised() {
+        let all: Value = serde_json::from_str(VECTORS).expect("the vector file is JSON");
+        let versions = all.as_object().expect("an object of versions");
+        assert_eq!(
+            versions.keys().collect::<Vec<_>>(),
+            ["v2"],
+            "only NIP-44 v2"
+        );
+        let mut found = Vec::new();
+        for (validity, sections) in vectors().as_object().expect("valid and invalid") {
+            for name in sections.as_object().expect("sections").keys() {
+                found.push(format!("{validity}.{name}"));
+            }
+        }
+        found.sort();
+        let mut expected: Vec<String> =
+            EXERCISED_SECTIONS.iter().map(|s| (*s).to_owned()).collect();
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    /// Crates the non-test code of this module may import: `RustCrypto`
+    /// primitives, `subtle`, and plain encoding and memory hygiene.
+    const ALLOWED_IMPORT_ROOTS: [&str; 9] = [
+        "base64", "chacha20", "hkdf", "hmac", "k256", "sha2", "subtle", "zeroize", "super",
+    ];
+
+    /// Dependency names that would mean a NIP-44 library or a non-RustCrypto
+    /// primitive has been swapped in (D07 amendment of 20 December 2026).
+    const FORBIDDEN_DEPENDENCIES: [&str; 8] = [
+        "nostr",
+        "nostr-sdk",
+        "nip44",
+        "secp256k1",
+        "libsecp256k1",
+        "ring",
+        "openssl",
+        "aes-gcm",
+    ];
+
+    /// The owner's acceptance of the composition holds only while every
+    /// primitive comes from `RustCrypto`: this module imports nothing outside
+    /// the allowed crates and the crate declares no NIP-44 library.
+    #[test]
+    fn nip44_primitives_come_only_from_rustcrypto_crates() {
+        let source = include_str!("nip44.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the module has production code");
+        let mut imports = 0;
+        for line in production.lines() {
+            let Some(rest) = line.strip_prefix("use ") else {
+                continue;
+            };
+            imports += 1;
+            let root = rest.split("::").next().expect("a path");
+            assert!(
+                ALLOWED_IMPORT_ROOTS.contains(&root),
+                "nip44.rs imports `{root}`, which is not an allowed RustCrypto crate"
+            );
+        }
+        assert!(imports >= 8, "the import scan found only {imports} imports");
+
+        let manifest = include_str!("../Cargo.toml");
+        let dependencies = manifest
+            .split("[dependencies]")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .expect("a [dependencies] table");
+        for line in dependencies.lines() {
+            let name = line.split(['.', ' ', '=']).next().unwrap_or("");
+            assert!(
+                !FORBIDDEN_DEPENDENCIES.contains(&name),
+                "stratum-signer must not depend on `{name}`"
+            );
+        }
     }
 
     fn text<'a>(case: &'a Value, field: &str) -> &'a str {

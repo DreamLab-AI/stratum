@@ -435,6 +435,10 @@ impl PodStandIn {
             if fail {
                 (500, json!({"error": "stand-in failure"}).to_string())
             } else {
+                // The owner record, first, as the pinned server does.
+                let owner = data_dir.join(".server").join("pod-owners").join(pk);
+                let _ = std::fs::create_dir_all(&owner);
+                let _ = std::fs::write(owner.join("admin"), format!("pods/{pk}\n"));
                 let pods = data_dir.join("pods");
                 let _ = std::fs::create_dir_all(pods.join(pk));
                 let acl = pods.join(format!("{pk}.acl"));

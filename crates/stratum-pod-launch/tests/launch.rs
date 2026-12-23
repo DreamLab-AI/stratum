@@ -4,7 +4,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -35,6 +35,9 @@ fn put(dir: &Path, name: &str, contents: &str, mode: u32) {
         .expect("create control file");
     file.write_all(contents.as_bytes())
         .expect("write control file");
+    // The mode asked for, whatever the caller's umask took from it.
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .expect("set the control file's mode");
     drop(file);
     fs::rename(&tmp, dir.join(name)).expect("rename control file");
 }
@@ -69,6 +72,7 @@ fn launcher(control: &Path, extra: &[&str]) -> Command {
         .env("JSS_CONFIG", "/x")
         .env("SOLID_ADMIN_KEY", "wrong")
         .env("JSS_TRUST_PROXY", "true")
+        .env("JSS_NIP98_LOCAL_CLIENTS", "true")
         .env("RUST_LOG", "trace")
         .env("HOME", "/home/someone")
         .stdin(Stdio::null())

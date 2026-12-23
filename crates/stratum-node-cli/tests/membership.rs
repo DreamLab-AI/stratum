@@ -60,6 +60,42 @@ fn invite_create_uses_the_configured_lifetime_and_prints_the_join_line() {
     );
 }
 
+/// D22: the node cannot see its hub, so admitting a member prints the exact
+/// host command that checks it, with the node's `membership.max_tenants`
+/// when the CLI read it, on standard error (never in the JSON).
+#[test]
+fn invite_create_prints_the_d22_hub_check_command() {
+    let fx = Fixture::new();
+    let node = FakeNode::start_bound();
+    let did = invitee().to_string();
+    let run = fx.run(&node.url(), &["invite", "create", &did]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("stratum-hub --check --config /etc/stratum/hub.toml --max-tenants 8"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("D22"), "{}", run.stderr);
+    assert!(!run.stdout.contains("stratum-hub"), "{}", run.stdout);
+    let run = fx.run(
+        &node.url(),
+        &["--json", "invite", "create", &did, "--expires-in", "2d"],
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        run.stderr.contains(
+            "stratum-hub --check --config /etc/stratum/hub.toml --max-tenants <membership.max_tenants>"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.json().get("hub_check").is_none(),
+        "the JSON is unchanged"
+    );
+}
+
 #[test]
 fn invite_create_json_and_explicit_lifetime() {
     let fx = Fixture::new();

@@ -2,7 +2,7 @@
 
 The host daemon that holds a node's model API keys and gives each member a Unix socket with authorised routes and budgets, and its binary, `stratum-gateway`. Not published (`publish = false`). The design documents call it `stratum-model-gateway`; the crate has the shorter name.
 
-**Built and tested against stand-in upstreams in the test process, and run on a host in part.** On a host it ran against a stand-in upstream (G33, G34 and G36 at alpha.17, G35 not claimed then; G40 and G41 at alpha.18, [record](../evidence/step-4f/alpha18-host-run.md)), and at alpha.20 against a self-hosted model on a private network the node was allowed to reach (plaintext HTTP) with `opencode` as the harness (G33 and G35, [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)). In the harness turn the meter grew and nothing was estimated, but its token counts were not compared with the upstream's per-request figures; only the direct stream matched exactly. No request has gone to a model provider, and no other harness has been pointed at it. The default profile's OpenCode feature (below) is built and tested but not yet run on a host. Tool routes (`api = "mcp"`, [D27](../design/gateway-tools.md)), merged after alpha.29 and unreleased, are tested against a stand-in tool server only: no host, no stock MCP client and not the Loom itself. The [contract](../expectations/step-4c-gateway.md) lists what is tested (G1 to G32) and what needs a node (G33 to G36).
+**Built and tested against stand-in upstreams in the test process, and run on a host in part.** On a host it ran against a stand-in upstream (G33, G34 and G36 at alpha.17, G35 not claimed then; G40 and G41 at alpha.18, [record](../evidence/step-4f/alpha18-host-run.md)), and at alpha.20 against a self-hosted model on a private network the node was allowed to reach (plaintext HTTP) with `opencode` as the harness (G33 and G35, [record](../evidence/step-4f/alpha20-host-run.md#alpha20-acceptance)). In the harness turn the meter grew and nothing was estimated, but its token counts were not compared with the upstream's per-request figures; only the direct stream matched exactly. No request has gone to a model provider, and no other harness has been pointed at it. The default profile's OpenCode feature (below) is built and tested but not yet run on a host. Tool routes (`api = "mcp"`, [D27](../design/gateway-tools.md)), released in alpha.30, are tested against a stand-in tool server only: no host, no stock MCP client and not the Loom itself. The [contract](../expectations/step-4c-gateway.md) lists what is tested (G1 to G32) and what needs a node (G33 to G36).
 
 The single-instance locks (`.gateway.lock`, `gateway.lock`) are taken by [stratum-instance-lock](stratum-instance-lock.md), shared with the memory server, the egress proxy and the sidecar relay. The gateway's behaviour is unchanged: a held lock still ends the start with status 1.
 
@@ -33,7 +33,7 @@ A route may instead carry the tools of an MCP server, such as the Ontology Loom'
 | `stratum-gateway serve` | `--config <path>` (default `/etc/stratum/gateway.toml`) | Validates the configuration, loads the certificate authorities, reads the consent file, opens the usage database and binds every member's socket. Serves until SIGTERM or SIGINT, then ends requests in hand (each is settled from what is known of it), writes the database and removes the sockets. |
 | `stratum-gateway check` | `--config <path>` | Validates the same things without binding a socket or opening the database, and prints each member's socket, routes (with whether each remote route has a recorded consent) and budgets. Never prints a key. Exits non-zero with the setting at fault. |
 
-The library exposes `Config` (`load`, `parse`, `members`, `routes`, `socket_dir`, `socket_path`, `database_path`, `consent_file`), `ConfigError`, `Limits`, `Api`, `Locality`, `Period`, `Member`, `Route`, `Gateway` (`start`, `socket_paths`, `shutdown`), `describe`, `StartError`, `SocketError`, `LedgerError`, `TlsError` and `Clock`.
+The library exposes `Config` (`load`, `parse`, `members`, `routes`, `socket_dir`, `socket_path`, `database_path`, `decisions_path`, `tool_decisions`, `consent_file`), `ConfigError`, `Limits`, `ToolDecisions`, `DecisionMode`, `ToolClass`, `TOOL_CLASSES`, `tool_class`, `Api`, `Locality`, `Period`, `Member`, `Route`, `Gateway` (`start`, `socket_paths`, `shutdown`), `describe`, `StartError`, `SocketError`, `LedgerError`, `TlsError` and `Clock`.
 
 ## Endpoints
 
@@ -66,7 +66,7 @@ A refusal has one shape, which clients of both API styles read: `{"type": "error
 | `ledger_unavailable` | 503 | Usage cannot be written, so nothing is sent. |
 | `request_too_large` | 413 | The body is over `max_request_bytes`. |
 | `request_timeout` | 408 | The request body did not arrive within `body_timeout_secs`. |
-| `invalid_request` | 400 | The body is not a JSON object naming a model, has more than 128 top-level fields, asks for `n` above 128, or its output limit is above the route's. On a tool route: the body is not one JSON-RPC 2.0 object (a batch is refused), `id` is not a string or a whole number, a notification other than the two carried, `jsonrpc` is not `"2.0"`, `method` is not a string, `params` of a `tools/call` is not an object, or `params.name` is missing or not a string. |
+| `invalid_request` | 400 | The body is not a JSON object naming a model, has more than 128 top-level fields, asks for `n` above 128, or its output limit is above the route's. On a tool route: the body is not one JSON-RPC 2.0 object (a batch is refused), `id` is not a string or a whole number of at most 1024 bytes, a notification other than the two carried, `jsonrpc` is not `"2.0"`, `method` is not a string, `params` of a `tools/call` is not an object, or `params.name` is missing or not a string. |
 | `upstream_unreachable` | 502 | The upstream did not resolve, resolved to no address of the route's kind, refused the connection or failed TLS. Nothing was sent. |
 | `upstream_auth_failed` | 502 | The upstream answered 401 or 403. Its body is not passed on. |
 | `upstream_timeout` | 504 | The upstream did not begin to answer, or stopped. |
@@ -74,7 +74,7 @@ A refusal has one shape, which clients of both API styles read: `{"type": "error
 
 Any other upstream answer, including its own 4xx and 5xx, is passed on with its status and body.
 
-Two refusals on a tool route are not HTTP errors. A method the gateway does not carry, and a tool outside the route's `tools`, are answered `200` with a JSON-RPC error `-32601` that carries the caller's own `id` and `data.stratum` set to `method_not_allowed` or `tool_not_allowed`, because that is what a stock MCP client shows its model. Nothing is sent upstream.
+Three refusals on a tool route are not HTTP errors. A method the gateway does not carry, and a tool outside the route's `tools`, are answered `200` with a JSON-RPC error `-32601` that carries the caller's own `id` and `data.stratum` set to `method_not_allowed` or `tool_not_allowed`, because that is what a stock MCP client shows its model. In enforce mode a tool that needs a signed decision is refused the same way with code `-32000` ([Tool classes](#tool-classes)). Nothing is sent upstream.
 
 A connection beyond the member's `max_connections_per_member` is answered `503` with `Retry-After: 1` and closed as it is accepted.
 
@@ -142,7 +142,7 @@ The route is granted to a member like any other. The member's agent sends `POST 
 
 **Before the body.** A request that carries an `Origin` header is `403 origin_not_allowed`, and one whose `content-type` is not `application/json` (parameters allowed) is `415 unsupported_media_type`; nothing is sent upstream or charged. No harness CLI sends `Origin`; this keeps web pages in a workspace off the route. The chat endpoints do not check `Origin`: a known limit.
 
-**What comes back.** Whole, never streamed. The answer must be `application/json` and a JSON-RPC 2.0 object whose `id` equals the request's (as values, not text) with exactly one of `result` and `error`; otherwise `502 upstream_error`. A 202 is not an answer to a request with an id and is `502 upstream_error`, charged like any 2xx that was not usable. A JSON-RPC `error` from the upstream must be an object with an integer `code`, and is then passed on unchanged. An upstream non-2xx answer reaches the member with its status and body unchanged and is not charged, as on chat. A `tools/list` result is cut to the route's `tools`; its other fields are kept. An answer holding the route's key is withheld, as for chat. No `Mcp-Session-Id` is sent or returned, so an upstream that needs sessions, server-sent events, sampling or elicitation does not work through a tool route.
+**What comes back.** Whole, never streamed. The answer must be `application/json` and a JSON-RPC 2.0 object whose `id` equals the request's (as values, not text) with exactly one of `result` and `error`; otherwise `502 upstream_error`. A 202 is not an answer to a request with an id and is `502 upstream_error`, charged like any 2xx that was not usable. A JSON-RPC `error` from the upstream must be an object with an integer `code` and at most 128 fields, and is then passed on unchanged; any other is `502 upstream_error`. An upstream non-2xx answer reaches the member with its status and body unchanged and is not charged, as on chat. A `tools/list` result is cut to the route's `tools`; its other fields are kept. A list of more than 4096 tools, or longer than 1 MiB before it is cut, is `502 upstream_error`. An answer holding the route's key is withheld, as for chat. No `Mcp-Session-Id` is sent or returned, so an upstream that needs sessions, server-sent events, sampling or elicitation does not work through a tool route.
 
 **Charges.**
 
@@ -155,11 +155,66 @@ The route is granted to a member like any other. The member's agent sends `POST 
 
 The ledger row is `(member, day, route, tool name)` with `requests` and no tokens or cost; `GET /stratum/usage` shows it with the chat rows. The log line `request` for a tool route also carries `method`, `tool` and `rpc_error` (the JSON-RPC error code, or `none`). The ledger keeps no error code.
 
-**What the gateway does not do to results.** It passes tool results and the server's `initialize` instructions on unchanged. It does not scan, sanitise or label them, and it does not inspect SPARQL. The shipped HP route leaves `loom.sparql` out, because the Loom evaluates a query with no deadline and the gateway's timeout does not stop that work; the Loom's own limits are not a backstop for it. Text a reviewer gets into the corpus can reach a member's agent through this path. What guards against that is the harness's treatment of tool results and the corpus's governance (D11), not the gateway.
+**What the gateway does not do to results.** It passes tool results and the server's `initialize` instructions on unchanged. It does not scan, sanitise or label them, and it does not inspect SPARQL. The shipped HP route leaves `loom.sparql` out, because the memory one query can use at the Loom is not bounded and the gateway's timeout does not stop that work: the Loom has had a deadline since its commit `6888e14`, but a sort already under way outlives it ([the condition for adding the tool](../design/gateway-tools.md#known-limits)). Text a reviewer gets into the corpus can reach a member's agent through this path. What guards against that is the harness's treatment of tool results and the corpus's governance (D11), not the gateway.
 
 **Who the Loom sees.** Every member reaches the Loom with the route's one credential, so the Loom cannot tell members apart. The gateway ledger is the only per-member record of tool use. Give the gateway its own `read` token for this route, apart from the chat route's.
 
 **Profile.** A profile feature can point each harness's MCP client at the route; see [`deploy/gcpu/README.md`](../../deploy/gcpu/README.md). It is not in the default profile. The feature checks that the gateway socket is mounted and nothing more: a member who is not granted the route gets an MCP server that fails at `initialize`.
+
+## Tool classes
+
+**The classes cover only what passes through this gateway as a tool call.** They say nothing about tools served by [`stratum-hub`](stratum-hub.md), tools a workspace runs itself, or tools a model provider runs during a chat request on a route with `server_tools = true`. Those are neither reported nor refused here, in either mode.
+
+Every tool a shipped route offers has a class in one table, `TOOL_CLASSES` in `crates/stratum-gateway/src/tool_class.rs`. A test fails when a route in `deploy/` or on this page names a tool that is not in it.
+
+| Class | Meaning | Tools today |
+|---|---|---|
+| `read_only` | Returns information, changes nothing | The six `loom.*` tools |
+| `write` | Changes something the member can put right alone | None |
+| `needs_decision` | Publishes, spends, deletes, sends or changes access | None |
+| *(unclassified)* | Nobody has said. Treated as `needs_decision` | Any other tool an operator puts in a route |
+
+The assignments are a recommendation; the owner may reverse it. The table is keyed by the tool's name alone, so an upstream that gives a harmful tool a harmless tool's name gets the harmless class: name in `tools` only what you know the upstream to do.
+
+```toml
+[tool_decisions]
+mode = "report"         # the default, also without the table; or "enforce"
+approvers = []          # keys, 64 lower-case hex, whose approval counts
+max_age_secs = 3600     # how long after signing an approval may be used
+```
+
+**Report**, the default, carries every call as before. A call of a tool that needs a decision writes one warning with the member, route, tool, class, whether enforce mode would refuse it and why. Arguments are never logged. Report mode does not record decisions as used, so it does not say when one is used twice. When nothing is cited it does not read the arguments either, so it says `no_decision` whatever they are.
+
+**Enforce** refuses such a call unless it cites a decision for exactly that call. The refusal is `200` with a JSON-RPC error `-32000`; its `data` has `stratum = "decision_required"`, the `reason`, and `call_digest`, the digest a decision must carry. Nothing is sent or charged.
+
+| Reason | Meaning |
+|---|---|
+| `no_decision`, `malformed` | None is cited, or it is not two events, or it is longer than 64 KiB |
+| `wrong_kind`, `bad_signature` | Not a kind-31402 request and a kind-31403 response, or an id or signature is wrong. From the forum kit `1.0.0-beta.26`, a `pubkey` or `sig` that is not lower-case hexadecimal is `bad_signature` too; before, it was accepted |
+| `other_request`, `other_call` | The response answers another request, or the request is for another call: other arguments, tool, route or member |
+| `not_an_approver` | The response's key is not in `approvers` |
+| `self_approved` | The response's key is the calling member's own, or it signed the request too |
+| `not_the_members_request` | The request is not signed by the calling member's key |
+| `not_approved` | The outcome is anything but `approve` |
+| `out_of_date` | Signed more than `max_age_secs` ago, or over a minute ahead of the gateway's clock |
+| `already_used` | One request allows one call, however often it is approved |
+| `unreadable_arguments` | The arguments are not JSON the gateway can hash |
+| `arguments_too_long` | The arguments are longer than 64 KiB, as sent. The gateway does not read them, so `call_digest` is `null` and no decision can allow the call |
+
+A decision is recorded as used in `<state_dir>/decisions.sqlite`, synced, before the call is sent, and stays used if the upstream then fails. If it cannot be recorded, the answer is `503 decision_unavailable`. An approved call is sent as its name and its arguments in canonical form, and nothing else the caller put beside them. Losing the file, or restoring an old one, lets a decision still inside `max_age_secs` be used again.
+
+**The format is provisional and private to Stratum.** The forum's events have no agreed way to name a tool call. Until they do, the kind-31402 request's content holds `fields.stratum_call_digest`: the lower-case hex SHA-256 of `{"arguments": …, "member": …, "route": …, "tool": …, "v": 1}` with sorted keys and no white space. The call carries both events in `params._meta["stratum/decision"]` as `{"request": …, "response": …}`, which the gateway removes before sending. `nostr-bbs-core`, the forum's published crate, checks the ids, signatures and outcome. Do not build on this shape outside Stratum.
+
+**Keep an approver's key out of every workspace.** The gateway refuses a member's approval of its own call, but it cannot know who holds a key. An agent that can sign with a listed approver's key can approve another member's calls, **and its own member's too**: a request signed by the member and approved with a second, listed key that the same member holds is carried, because the gateway sees two unrelated keys.
+
+So list only keys of people who are not members of this gateway, or whom you accept as approving their own calls. No setting checks this for you. `stratum-gateway check` prints every listed key, one a line, and marks one that is itself a member's id. An entry that is not a public key, such as an `nsec`, is refused by its place in the list and never printed. A secret key written as 64 hex characters can look just like a public one, and is then printed: list only what the person gave you as their public key. For each of the others, find out from the person who gave it to you who holds it and where it is kept, and do so again whenever you change `approvers` or add a member. A key you cannot place does not belong in the list.
+
+**What this does not do.**
+
+- The request must be signed with the calling member's key. A workspace that does not hold that key cannot ask for itself.
+- No harness cites a decision by itself, and nothing in Stratum makes the request or asks for the approval yet. Turning on `enforce` today means such tools are refused.
+- The approver's client shows what the requester wrote beside the digest, not what the digest covers. An approver who wants certainty must work the digest out from the arguments.
+- It does not see a decision withdrawn after it was signed. `max_age_secs` is the bound.
 
 ## Consent
 
@@ -239,13 +294,13 @@ Isolation between members on the host is the mount: every workspace runs as the 
 
 ## Memory
 
-Not measured. What bounds it, by reading the code:
+What bounds it, by reading the code (a test holds the fields of a request, and an upstream's answer, to it):
 
-- **Request bodies.** A request takes room for its declared length (or `max_request_bytes` when it declares none) before any of its body is read, and gives it back once the request has been sent upstream. A member has `max_in_flight_bytes_per_member` of room and the node `max_in_flight_bytes`. A body is held at most about twice at once (as received, and as its top-level fields; then as fields, and as the body to send), and nothing nested in it is built into a tree. The worst case for bodies is therefore about twice `max_in_flight_bytes`: 512 MiB with the defaults, 32 MiB of it from any one member.
-- **Answers.** A buffered answer is at most `max_response_bytes`, and a member has at most `max_in_flight_per_member` in flight: 32 MiB a member with the defaults, and only if the upstream sends answers that large. A stream holds one line of at most `max_line_bytes` and a backlog of 16 pieces.
+- **Request bodies.** A request takes room for its declared length (or `max_request_bytes` when it declares none) before any of its body is read, and gives it back once the request has been sent upstream. A member has `max_in_flight_bytes_per_member` of room and the node `max_in_flight_bytes`. A body is held at most about twice at once (as received, and as its top-level fields; then as fields, and as the body to send). For a tool call, whose fields are read at two levels more, it is up to about five times: four 4 MiB calls at once took a gateway to between 80 and 90 MiB in a test build. Nothing nested in a body is built into a tree, with one exception: to work out a decision's digest the gateway reads arguments and a citation of at most 64 KiB each, and in report mode only when a decision is cited. The worst case for bodies is therefore about five times `max_in_flight_bytes`, if all of it is tool calls: 1.25 GiB with the defaults, 80 MiB of it from any one member.
+- **Answers.** A buffered answer is at most `max_response_bytes`, and a member has at most `max_in_flight_per_member` in flight: 32 MiB a member with the defaults, and only if the upstream sends answers that large. Reading one takes more. Of a tool server's answer the `id`, of at most 6 KiB, is parsed in full; its other fields are copied as text, a `tools/list` two levels deep, and only the list's tool names are looked at. A chat answer, and a stream line that reports usage, is searched for its counts without copying it. In a test build, four 4 MiB answers at once took a gateway to at most 70 MiB from a tool server and 36 MiB from a chat upstream. A stream holds one line of at most `max_line_bytes` and a backlog of 16 pieces.
 - **Connections.** At most `max_connections`, each with a 64 KiB head buffer.
 
-`deploy/host/stratum-gateway.service` sets `MemoryMax=2G`. With the defaults the request side cannot reach it. The answer side could, with about 45 members whose upstreams all send 4 MiB answers to eight requests each at once; lower `max_response_bytes` or raise `MemoryMax` on a node that large.
+`deploy/host/stratum-gateway.service` sets `MemoryMax=2G`. With the defaults the request side cannot reach it. The answer side could, by those figures, with about 15 members whose tool servers all send 4 MiB answers to eight requests each at once; it takes hostile or faulty upstreams, and in `0.1.0-alpha.30` one member's eight requests to such an upstream were enough. Lower `max_response_bytes` or raise `MemoryMax` on a node that large.
 
 ## Limits of this build
 
@@ -266,7 +321,7 @@ Not measured. What bounds it, by reading the code:
 - **Run once under the shipped unit, at alpha.18, on one host.** The capabilities in `deploy/host/stratum-gateway.service` were enough for G40: sockets were given to `socket_owner`, and a second start was refused as already served ([record](../evidence/step-4f/alpha18-host-run.md)). Kernel permission rules differ between hosts, so one run is one run. The unit's `StateDirectoryMode=0755` also applies to the usage directory; the database in it is 0600.
 - The key is held zeroised-on-drop, but a copy is made for the request header and is not zeroised.
 - A reasoning level is passed through uninterpreted (design note T14 asks the gateway to report or refuse one; it does neither).
-- Nothing has been measured: no throughput, latency or memory figures exist.
+- No throughput or latency has been measured, and memory only as [above](#memory).
 
 ## Tests
 
