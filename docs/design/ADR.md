@@ -9,7 +9,7 @@ Stratum is a general node for member-owned pods and independently installed appl
 | Question | Decisions |
 |---|---|
 | What must every node enforce? | D01–D04 deployment and authority, D06–D08 recovery and federation ([D25 host services for a member](host-reconciler.md) and [D26 their retirement](member-retirement.md), both drafts), D10–D12 identity and trust, D14 cryptography, [D27 the gateway's tool routes](gateway-tools.md) (agreed, released in `0.1.0-alpha.30`, not run on a host) |
-| How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D28 the browser client and voice](browser-client.md) (draft; its browser attach core released in `0.1.0-alpha.30`), [D20 extension boundaries and D21 builds](extensions.md), [D29 published skill modules](skill-modules.md) (released in `0.1.0-alpha.30`, not mounted on a host), [D30 private window views](window-views.md) (proposed; built on `main` after `0.1.0-alpha.30`, unreleased), [D31 opt-in session voice](session-voice.md) (proposed; built on `main` after `0.1.0-alpha.30`, off by default, unreleased), [D33 the kanban agent responder](agent-responder.md) (proposed; built as a library, simulation only, nothing starts it) |
+| How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D28 the browser client and voice](browser-client.md) (draft; its browser attach core released in `0.1.0-alpha.30`), [D20 extension boundaries and D21 builds](extensions.md), [D29 published skill modules](skill-modules.md) (released in `0.1.0-alpha.30`, not mounted on a host), [D30 private window views](window-views.md) (accepted; built on `main` after `0.1.0-alpha.30`, unreleased), [D31 opt-in session voice](session-voice.md) (accepted; built on `main` after `0.1.0-alpha.30`, off by default, unreleased), [D32 optional hook modules](hook-modules.md) (proposed; not built), [D33 the kanban agent responder](agent-responder.md) (proposed; built as a library, simulation only, nothing starts it) |
 | How does the existing estate move? | D13 capability choices, [D22 transfer and D23 fleet retirement](agentbox-retirement.md) |
 
 **Amendment of 16 December 2026.** D20 and D21 apply to general Stratum. D22 and D23 apply only to the Agentbox deployment. D07 now uses two Stratum nodes for acceptance. Earlier inventories, host reports and handoffs describe their recorded revisions.
@@ -30,7 +30,7 @@ Stratum is a general node for member-owned pods and independently installed appl
 - **D27** (accepted; complete; not run on a host). `crates/stratum-gateway/src/server/mcp.rs` is in the `v0.1.0-alpha.30` tag, so the tool routes are released, not "merged after alpha.29 and unreleased".
 - **D28** (draft; partial; not run on a host). The browser attach core is released in alpha.30: `node.session_browser_origins` (`crates/stratum-node-config/src/schema.rs`) and the origin-bound single-use `stratum.attach.v1` WebSocket ticket at the gate (`crates/stratum-gate/src/handler.rs`, `browser_stream_origin`). **Not built:** the display-only `OSC 7701` side channel (no code reads or writes it). The decision itself still awaits a ruling.
 - **D29** (accepted; complete; not mounted in a workspace on a host). `skills/` and `stratum-skills build --module` (`crates/stratum-skills/src/build.rs`) are in the alpha.30 tag.
-- **D30** (proposed; complete on `main`; inactive). Built after the tag (`2dd7e17`, `a1c106e`; `crates/stratum-runner/src/workspaces/windows.rs`; evidence `docs/evidence/d30-docker.md`) and unreleased. It needs an owner ruling to accept it or to revert it.
+- **D30** (accepted 23 December 2026; complete on `main`; inactive). Built after the tag (`2dd7e17`, `a1c106e`; `crates/stratum-runner/src/workspaces/windows.rs`; evidence `docs/evidence/d30-docker.md`) and unreleased. Its host cases, through the gate and with the deployed image, are still to run.
 - **D02** (accepted; partial). **Not built:** the optional browser session cookies (`HttpOnly; SameSite=Strict`, bound to `(did, authority_rev)`). No crate sets a cookie; every authenticated request is NIP-98.
 - **D06** (accepted; partial). The store holds memberships, invitations, installations, jobs, leases, workspace slots, peers, outbox, inbox and audit (`crates/stratum-store/src/schema.rs`). **Not built:** a sessions table and `authority_rev`, which appear in no crate; session attach is authorised per request and by single-use tickets instead.
 - **D13** (accepted; partial). Built: the hash-chained audit log, the `age` keystore archive and the gate's rate limits. **Not built:** the loopback Prometheus-format metrics; no crate serves `/metrics` (the gateway answers it 404), and `stratum-telemetry` reads Systemscape's collector instead.
@@ -59,7 +59,7 @@ Stratum is a general node for member-owned pods and independently installed appl
 - **D22** (accepted; partial). Its "Capture" step sends the reader to a working Agentbox build tree; see the [note on that page](agentbox-retirement.md#d22--transfer-each-capability-to-one-owner). What remains is the transfer itself (large).
 - **D23** (accepted; no host's closure is recorded in this repository). It needs the owner's confirmation for each host.
 - **D26** (draft; none). The host script and its README said a member's directories go with their purge. No purge removes them, or the member's memory database; both now say so.
-- **D31** (proposed: its page records a decision date and no ruling by the owner; complete; inactive). Built on `main` after `0.1.0-alpha.30`, off by default, unreleased and not run on a host.
+- **D31** (accepted 23 December 2026; complete; inactive). Built on `main` after `0.1.0-alpha.30`, off by default, unreleased and not run on a host.
 
 ## Node decisions
 
@@ -84,8 +84,9 @@ Stratum is a general node for member-owned pods and independently installed appl
 
 **D12 · Operator trust.** The administrator has root on the HP and holds backups containing every pod. Tenant ownership is enforced by policy, key custody and a tamper-evident audit trail; it is not confidentiality against the operator. State this at invitation. Review if client-side encryption of pod content becomes a requirement. Cloudflare, as TLS terminator for the public origin (D14), is a second party able to read pod traffic in transit.
 
-**Awaiting the owner (20 December 2026).** One decision is built and not ruled on. No one but the owner should change its status.
-- **D30, private window views** ([page](window-views.md)). Proposed 20 December 2026; built on `main` after `0.1.0-alpha.30` (`2dd7e17`, `a1c106e`) and unreleased; checked with Docker, not on a host. The options are: **accept it**, so it ships in the next release and its status becomes accepted, with the host cases in its evidence still to run; or **reject it**, so `2dd7e17` and `a1c106e` are reverted before the next release and the page is marked rejected. Until the owner rules, a release cut from `main` would carry an unaccepted decision.
+**Ruled by the owner (23 December 2026).** Both were built before they were ruled on; neither is released or switched on by the ruling.
+- **D30, private window views** ([page](window-views.md)): accepted, after its Docker test was run again on a host ([evidence](../evidence/d30-docker.md)). It may ship in the next release. The host cases on its page, through the gate and with the deployed image, are still to run before a client offers it.
+- **D31, opt-in session voice** ([page](session-voice.md)): accepted. It stays off by default and has not been run on a host.
 - D22's second-member rule, which was awaiting the choice between a declared hub `scope` and a documented operator rule, was ruled on 20 December 2026 (above).
 
 **D13 · Agentbox capability disposition.** [D22](agentbox-retirement.md) applies these choices to the running estate. Stratum makes no parity commitment, so each capability Agentbox has and Stratum would otherwise drop silently gets a recorded answer.
@@ -165,7 +166,7 @@ Stratum is a general node for member-owned pods and independently installed appl
 
 *Consequences.* The projector is security-relevant and carries golden-file tests per harness. The hub is a host daemon that starts processes for an untrusted caller, so its limits and its cleared child environment are part of the contract. `stratum-sessions` (D09) is a separate crate and D15 does not depend on it.
 
-*Open.* Harness plugins from the content-addressed store; a trust rule for new worktrees; host-to-workspace token convergence and voice (neither carried until decided; voice is drafted as [D28](browser-client.md)).
+*Open.* Harness plugins from the content-addressed store (proposed as [D32](hook-modules.md)); a trust rule for new worktrees; host-to-workspace token convergence and voice (neither carried until decided; voice is drafted as [D28](browser-client.md)).
 
 *Review trigger.* A feature that needs code at attach time, or a fourth tier.
 
