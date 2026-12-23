@@ -1,0 +1,4 @@
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends xvfb xauth && rm -rf /var/lib/apt/lists/*
+USER 65532:65532
+RUN xvfb-run -a true

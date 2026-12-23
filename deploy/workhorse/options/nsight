@@ -1,0 +1,4 @@
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends cuda-nsight-systems-13-4 && rm -rf /var/lib/apt/lists/*
+USER 65532:65532
+RUN nsys --version
