@@ -27,8 +27,9 @@
 //! The request is dated with the `now` given to [`Responder::respond`], which
 //! is from before the work.
 //!
-//! After the signature only the gates and the agent are read again. A card or
-//! board that changes while the signer waits is not noticed here.
+//! After the signature only the gates, the agent and the board author's
+//! standing are read again. A card or board that changes while the signer
+//! waits is not noticed here.
 //!
 //! The state file is what stops a second run: lose or replace it and an intent
 //! still in date can run again.
