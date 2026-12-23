@@ -1,8 +1,8 @@
 # Stratum skill module `engineering` (docs/design/skill-modules.md, D29).
 #
-# Engineering workflows that need only a checkout and public tools:
+# Engineering workflows that need only a checkout and public toolchains:
 # documentation checks, skill authoring, structural code search, planning from
-# requirements and Jujutsu.
+# requirements, Rust, WebAssembly, Jujutsu and a complexity review.
 #
 # Select it when building a store:
 #
@@ -37,7 +37,24 @@ action = "keep"
 class = "prompt"
 
 [[skill]]
+name = "rust-development"
+action = "keep"
+class = "toolchain"
+commands = ["rustc", "cargo", "rustfmt", "clippy-driver"]
+
+[[skill]]
 name = "skill-builder"
 action = "keep"
 class = "toolchain"
 commands = ["stratum-skills"]
+
+[[skill]]
+name = "vanity-engineering-review"
+action = "keep"
+class = "prompt"
+
+[[skill]]
+name = "wasm-js"
+action = "keep"
+class = "toolchain"
+commands = ["sh", "rustc", "cargo", "wasm-bindgen", "node"]

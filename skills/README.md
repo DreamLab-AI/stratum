@@ -5,8 +5,9 @@ Optional skills for a Stratum workspace, grouped into modules. Nothing here is i
 | Module | Skills | Needs |
 |---|---|---|
 | [github](github/README.md) | Pull request review, several repositories, projects, releases, Actions | `gh`, `git`, the member's `GH_TOKEN`, `api.github.com` |
-| [engineering](engineering/README.md) | Documentation checks, skill authoring, structural code search, planning from requirements, Jujutsu | `git`; per skill: `jj`, `stratum-skills`, the codebase-memory MCP server |
-| [evidence](evidence/README.md) | Citation audit, PDF signing | Node, `pandoc`, Poppler; Python with pyHanko |
+| [engineering](engineering/README.md) | Documentation checks, skill authoring, structural code search, planning from requirements, Rust, WebAssembly, Jujutsu, complexity review | `git`; per skill: a Rust toolchain, `wasm-bindgen`, Node, `jj`, `stratum-skills`, the codebase-memory MCP server |
+| [evidence](evidence/README.md) | Citation audit, UK legal review, EU AI Act research, PDF signing | Node, `pandoc`, Poppler; Python with pyHanko; named public hosts for online lookups |
+| [media](media/README.md) | FFmpeg essentials, checks of recorded physics motion | `ffmpeg`, `ffprobe`, `python3` |
 
 ## Build a store with modules
 
