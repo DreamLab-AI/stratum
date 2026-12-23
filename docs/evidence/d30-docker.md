@@ -15,3 +15,16 @@ The first run failed after switching. Docker reported three attached clients whe
 | Source session removed while linked | The new input did not reach the surviving linked application. Final client count was zero and no supervisor FIFOs remained. |
 
 Reproduction commands are in [D30](../design/window-views.md). Separate controller session tests exercised authenticated upgrades and revocation with a scripted runner. This Docker test starts at the runner frame boundary. It does not establish public-origin browser acceptance, recovery after a daemon crash, or deployment of a release.
+
+## Second run · 23 December 2026
+
+At `f2db122c`, from a fresh clone on another Linux host: Docker Engine 29.9.2, Rust 1.89, host tmux 3.8. The disposable container came from a workhorse image of 17 December 2026 (`sha256:5e9612be29df`, tmux 3.3a), which is not the image deployed that day. No member credentials or live sessions were involved, and the test left no container behind.
+
+| Test | Result |
+| --- | --- |
+| `live_views` (the Docker cases above) | Passed |
+| Library tests of the controller, runner and work wire | 519 passed, 0 failed |
+| `real_private_view`, workspace with tmux 3.3a | Passed |
+| `real_private_view`, host with tmux 3.8 | **Failed.** The source client's window did not change, but the private client did not report `active-pane` |
+
+A separate check with two throwaway clients gave the same answer: 3.3a lists `ignore-size` and `active-pane`, 3.8 lists only `ignore-size`. Whether 3.8 dropped the behaviour or only the report was not established. The first section's limits still hold.
