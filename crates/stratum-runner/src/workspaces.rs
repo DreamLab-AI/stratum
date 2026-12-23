@@ -31,8 +31,8 @@ use crate::backend::{
 };
 use crate::cgroup::{CgroupLimits, CgroupReader};
 use crate::profile::{
-    bind_mount_differences, nofile_differs, project_bind_changes, tmpfs_differs,
-    workspace_container_name, workspace_spec, NormalisedProfile, ProjectBindChanges,
+    bind_mount_differences, expected_device_requests, nofile_differs, project_bind_changes,
+    tmpfs_differs, workspace_container_name, workspace_spec, NormalisedProfile, ProjectBindChanges,
     WorkspaceSockets, JOB_USER,
 };
 use crate::refusal::Refusal;
@@ -109,7 +109,8 @@ fn spec_limits(spec: &ContainerSpec) -> RunLimits {
 
 /// What differs between a running worker and the spec ensure would create
 /// now, beyond the bind mounts: the image, the resource limits, the tmpfs
-/// mounts (their sizes) and the open-file limit.
+/// mounts (their sizes), the open-file limit and the device requests (a
+/// GPU added, removed or changed with `--workspace-gpu`).
 pub(crate) fn config_differences(
     found: &NormalisedProfile,
     spec: &ContainerSpec,
@@ -130,6 +131,9 @@ pub(crate) fn config_differences(
     }
     if nofile_differs(found, spec) {
         out.push("nofile");
+    }
+    if found.device_requests != expected_device_requests(spec) {
+        out.push("device_requests");
     }
     out
 }
@@ -689,6 +693,7 @@ impl<B: RuntimeBackend, C: CgroupReader> Runner<B, C> {
             auth_source: per_slot(MemberDir::Auth),
             member_skills_source: per_slot(MemberDir::MemberSkills),
             extra_hosts: extras.extra_hosts.clone(),
+            cdi_devices: extras.cdi_devices.clone(),
             // Keyed by the owner the ensure names, never by the slot: a slot
             // handed to another member brings that member's entries only.
             project_mounts: self.project_mounts.bind_mounts(owner),

@@ -18,6 +18,8 @@ anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
 serde.workspace = true
 stratum-instance-lock.workspace = true
+stratum-node-core.workspace = true
+stratum-work-wire.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 hex.workspace = true

@@ -198,3 +198,123 @@ fn reviewed_routes_are_checked_before_binding_in_both_modes() {
     assert!(empty.status.success(), "{:?}", empty.stderr);
     assert_eq!(empty.stdout, b"none\n");
 }
+
+/// D22: `--check --max-tenants N` refuses a node-shared server holding a
+/// credential file when N is above 1, and names a missing scope.
+#[test]
+fn check_applies_d22_with_max_tenants() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("consultant.env");
+    std::fs::write(&env_file, "API_KEY=never-printed\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let file = dir.path().join("hub.toml");
+    let write = |scope: &str| {
+        std::fs::write(
+            &file,
+            format!(
+                "socket_dir = {:?}\n[[server]]\nname = \"consultant\"\nkind = \"resident\"\n\
+                 command = \"/bin/true\"\n{scope}env_file = {:?}\n",
+                dir.path().join("sockets").display().to_string(),
+                env_file.display().to_string()
+            ),
+        )
+        .unwrap();
+    };
+    let check = |max_tenants: &str| {
+        Command::new(env!("CARGO_BIN_EXE_stratum-hub"))
+            .arg("--config")
+            .arg(&file)
+            .args(["--check", "--max-tenants", max_tenants])
+            .output()
+            .unwrap()
+    };
+
+    write("");
+    let one = check("1");
+    assert!(one.status.success(), "{:?}", one.stderr);
+    let warning = String::from_utf8(one.stderr).unwrap();
+    assert!(
+        warning.contains("consultant") && warning.contains("declares no scope"),
+        "{warning}"
+    );
+    let two = check("2");
+    assert!(!two.status.success() && two.stdout.is_empty());
+    let error = String::from_utf8(two.stderr).unwrap();
+    assert!(
+        error.contains("D22")
+            && error.contains("membership.max_tenants")
+            && error.contains("consultant"),
+        "{error}"
+    );
+    assert!(!error.contains("never-printed"), "{error}");
+
+    write("scope = \"member\"\n");
+    let member = check("2");
+    assert!(member.status.success(), "{:?}", member.stderr);
+    assert!(member.stderr.is_empty(), "declared: no warning");
+
+    let zero = check("0");
+    assert!(!zero.status.success(), "max_tenants is at least 1");
+}
+
+/// D22: `--check --max-tenants N` refuses a node-shared server given a
+/// credential-shaped argument, and warns (without refusing) about plain ones.
+#[test]
+fn check_refuses_credential_arguments_and_warns_about_plain_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hub.toml");
+    let write = |scope: &str, args: &str| {
+        std::fs::write(
+            &file,
+            format!(
+                "socket_dir = {:?}\n[[server]]\nname = \"files\"\nkind = \"resident\"\n\
+                 command = \"/bin/true\"\n{scope}args = {args}\n",
+                dir.path().join("sockets").display().to_string(),
+            ),
+        )
+        .unwrap();
+    };
+    let check = |max_tenants: &str| {
+        Command::new(env!("CARGO_BIN_EXE_stratum-hub"))
+            .arg("--config")
+            .arg(&file)
+            .args(["--check", "--max-tenants", max_tenants])
+            .output()
+            .unwrap()
+    };
+
+    write("scope = \"node\"\n", "[\"--api-key=sk-never-printed\"]");
+    assert!(check("1").status.success(), "one tenant is unchanged");
+    let refused = check("2");
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        error.contains("D22") && error.contains("files") && error.contains("args"),
+        "{error}"
+    );
+    assert!(!error.contains("never-printed"), "{error}");
+
+    write("scope = \"node\"\n", "[\"-y\", \"/data-never-printed\"]");
+    let one = check("1");
+    assert!(
+        one.status.success() && one.stderr.is_empty(),
+        "{:?}",
+        one.stderr
+    );
+    let two = check("2");
+    assert!(two.status.success(), "{:?}", two.stderr);
+    let warning = String::from_utf8(two.stderr).unwrap();
+    assert!(
+        warning.contains("warning:")
+            && warning.contains("files")
+            && warning.contains("every member"),
+        "{warning}"
+    );
+    assert!(!warning.contains("never-printed"), "{warning}");
+
+    write("scope = \"member\"\n", "[\"-y\"]");
+    let member = check("2");
+    assert!(member.status.success() && member.stderr.is_empty());
+}

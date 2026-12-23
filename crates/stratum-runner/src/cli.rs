@@ -137,6 +137,14 @@ pub struct ServeArgs {
         value_delimiter = ','
     )]
     pub workspace_extra_hosts: Vec<String>,
+    /// Opt-in: Container Device Interface devices given to every workspace
+    /// worker, each a fully qualified name `vendor.tld/class=name` (for
+    /// example `nvidia.com/gpu=0`); repeat the flag or separate names with
+    /// commas. Empty entries are ignored, and none (the default) gives no
+    /// device. Sent as `HostConfig.DeviceRequests` with driver `cdi`; never
+    /// jobs. See [`crate::cdi`].
+    #[arg(long = "workspace-gpu", value_name = "CDI_NAME", value_delimiter = ',')]
+    pub workspace_gpus: Vec<String>,
     /// Workspace worker CPUs, whole CPUs (still capped by `--max-cpus`).
     #[arg(long, default_value_t = 4)]
     pub workspace_cpus: u32,
@@ -469,7 +477,8 @@ impl ServeArgs {
     /// # Errors
     ///
     /// When a path is not absolute, an `/etc/hosts` entry is malformed, its
-    /// address is not IPv4 loopback or a name repeats, a size is zero, or
+    /// address is not IPv4 loopback or a name repeats, a `--workspace-gpu`
+    /// entry is refused ([`crate::cdi::parse_cdi_devices`]), a size is zero, or
     /// the floor file is missing, is not a regular file, is a symlink, is
     /// empty, is over 64 KiB or is writable by group or others.
     pub fn workspace_extras(&self) -> anyhow::Result<WorkspaceExtras> {
@@ -519,6 +528,7 @@ impl ServeArgs {
             }
             extra_hosts.push(format!("{name}:{addr}"));
         }
+        let cdi_devices = crate::cdi::parse_cdi_devices(&self.workspace_gpus)?;
         let cpus_milli = self
             .workspace_cpus
             .checked_mul(1000)
@@ -556,6 +566,7 @@ impl ServeArgs {
                 &self.host_paths.workspace_member_skills_root,
             )?,
             extra_hosts,
+            cdi_devices,
             sizing: WorkspaceSizing {
                 cpus_milli,
                 memory_bytes: self.workspace_memory_bytes,
@@ -1521,6 +1532,46 @@ mod tests {
         let extras = args.workspace_extras().expect("ignored");
         assert_eq!(extras.extra_hosts, Vec::<String>::new());
         assert_eq!(extras.member_skills_root, None, "empty is off");
+    }
+
+    #[test]
+    fn workspace_gpu_is_off_by_default_and_reads_cdi_names() {
+        let off = parse(&[]).expect("no flags");
+        assert_eq!(
+            off.workspace_extras().expect("valid").cdi_devices,
+            Vec::<String>::new()
+        );
+        // Compose passes an empty value when STRATUM_WORKSPACE_GPUS is unset.
+        let empty = parse(&["--workspace-gpu="]).expect("empty value");
+        assert_eq!(
+            empty.workspace_extras().expect("valid").cdi_devices,
+            Vec::<String>::new()
+        );
+        let one = parse(&["--workspace-gpu=nvidia.com/gpu=2"]).expect("one");
+        assert_eq!(
+            one.workspace_extras().expect("valid").cdi_devices,
+            ["nvidia.com/gpu=2"]
+        );
+        let list = parse(&[
+            "--workspace-gpu=nvidia.com/gpu=0,nvidia.com/gpu=1",
+            "--workspace-gpu",
+            "nvidia.com/gpu=2",
+        ])
+        .expect("list and repeat");
+        assert_eq!(
+            list.workspace_extras().expect("valid").cdi_devices,
+            ["nvidia.com/gpu=0", "nvidia.com/gpu=1", "nvidia.com/gpu=2"]
+        );
+        for bad in [
+            "--workspace-gpu=2",
+            "--workspace-gpu=all",
+            "--workspace-gpu=/dev/nvidia0",
+            "--workspace-gpu=nvidia.com/gpu=0,nvidia.com/gpu=0",
+            "--workspace-gpu=nvidia.com/gpu=all,nvidia.com/gpu=1",
+        ] {
+            let args = parse(&[bad]).expect("parses");
+            assert!(args.workspace_extras().is_err(), "{bad} is refused");
+        }
     }
 
     #[test]

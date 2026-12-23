@@ -5,7 +5,7 @@ node: did:nostr:085fe2ca7a5758957ea811bd8e743d9cee6bc20072f1470a888c43a1091a8e8b
 version: 0.1.0-alpha.\u{1b}[31m1
 api version: 1
 revision: head 4, active 3
-restore hold: ON. Federation and memory answers are held: no relay connection is opened, no inbound wrap is taken and no federated request is answered. Release it with `stratum federation release-hold` once the original node is gone.
+restore hold: ON. Federation and memory answers are held: no relay connection is opened, no inbound wrap is taken and no federated request is answered. Release it with `stratum federation release-hold` once `stratumd verify-restore` has passed for this restore and the original node is gone.
 public config hash: none
 --- stderr ---
 

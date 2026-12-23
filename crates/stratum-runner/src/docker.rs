@@ -71,6 +71,11 @@
 //! is the one above, byte for byte. The check container that compares the
 //! daemon's view of a slot before a job mounts it never has them.
 //!
+//! **`DeviceRequests`** is sent only for a workspace worker on a runner
+//! given `--workspace-gpu` ([`crate::cdi`]): exactly one entry,
+//! `{ "Driver": "cdi", "DeviceIDs": ["<vendor.tld/class=name>", ...] }`,
+//! as `docker run --device <cdi name>` sends it. No other body ever has it.
+//!
 //! **The inspect answer** is read for `Id`, `Name` (a leading `/` is
 //! dropped), `Image`, `State.Status` (`created`; `running`, `paused`,
 //! `restarting`, `stopping`; `exited`, `stopped`, `dead`, `removing`), `State.ExitCode`,
@@ -79,7 +84,7 @@
 //! `ResolvConfPath`, `HostnamePath`, `HostsPath`, the top-level `Mounts`
 //! (`Type`, `Source`, `Destination`, `RW`) and `HostConfig`'s `ReadonlyRootfs`,
 //! `CapAdd`, `CapDrop`, `SecurityOpt`, `Privileged`, `Devices`,
-//! `NetworkMode`, `PidMode`, `IpcMode`, `CgroupnsMode`, `Mounts`, `Binds`,
+//! `DeviceRequests`, `NetworkMode`, `PidMode`, `IpcMode`, `CgroupnsMode`, `Mounts`, `Binds`,
 //! `StorageOpt`, `Tmpfs`, `Memory`, `MemorySwap`, `PidsLimit`, `NanoCpus`,
 //! `LogConfig.Type` and `RestartPolicy.Name`. `Config.Env` is dropped as
 //! soon as the answer is parsed.
@@ -101,8 +106,8 @@ use std::time::Duration;
 use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HostConfig,
-    HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountBindOptions,
+    ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, DeviceRequest,
+    HostConfig, HostConfigCgroupnsModeEnum, HostConfigLogConfig, Mount, MountBindOptions,
     MountBindOptionsPropagationEnum, MountType, ResourcesUlimits, RestartPolicy,
     RestartPolicyNameEnum,
 };
@@ -285,6 +290,16 @@ pub(crate) fn create_body(spec: &ContainerSpec) -> ContainerCreateBody {
                 .collect(),
         ),
         extra_hosts: (!spec.extra_hosts.is_empty()).then(|| spec.extra_hosts.clone()),
+        // CDI devices go through the daemon's `cdi` driver, which resolves
+        // each name against its own specification files: no host path, no
+        // `Devices` entry and no capability is sent.
+        device_requests: (!spec.cdi_devices.is_empty()).then(|| {
+            vec![DeviceRequest {
+                driver: Some(crate::cdi::CDI_DRIVER.to_owned()),
+                device_ids: Some(spec.cdi_devices.clone()),
+                ..DeviceRequest::default()
+            }]
+        }),
         ulimits: spec.nofile.map(|n| {
             vec![ResourcesUlimits {
                 name: Some("nofile".to_owned()),
@@ -756,6 +771,7 @@ mod tests {
             restart_policy: "no".to_owned(),
             extra_hosts: Vec::new(),
             nofile: None,
+            cdi_devices: Vec::new(),
         }
     }
 

@@ -146,8 +146,8 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`CliError`] if the node is unreachable, the key is missing,
-    /// confirmation is declined, the node is not held (409), or the request
-    /// is refused.
+    /// confirmation is declined, the node is not held or `verify-restore` has
+    /// not passed for this restore (both 409), or the request is refused.
     pub fn federation_release_hold(
         &self,
         op_id: Option<&str>,

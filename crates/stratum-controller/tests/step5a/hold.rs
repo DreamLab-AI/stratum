@@ -105,6 +105,15 @@ impl Held {
         restore: Restore,
         before_boot: impl FnOnce(),
     ) -> Self {
+        self.restart_with(restore, Checked::Passed, before_boot)
+    }
+
+    /// The restored node on which `verify-restore` has not passed.
+    pub(crate) fn restart_restored_unverified(self, restore: Restore) -> Self {
+        self.restart_with(restore, Checked::Never, || ())
+    }
+
+    fn restart_with(self, restore: Restore, checked: Checked, before_boot: impl FnOnce()) -> Self {
         let Self {
             node,
             volume,
@@ -119,6 +128,9 @@ impl Held {
             Restore::Earlier => store.record_restore_before_step_5(now, Actor::Operator),
         }
         .expect("a restore record");
+        if matches!(checked, Checked::Passed) {
+            record_verified(&mut store);
+        }
         drop(store);
         before_boot();
         let node = boot(&volume, &pod, ca.as_ref());
@@ -129,6 +141,22 @@ impl Held {
             ca,
         }
     }
+}
+
+/// Whether `verify-restore` has passed on the restored node.
+#[derive(Clone, Copy)]
+enum Checked {
+    Passed,
+    Never,
+}
+
+/// Records a pass of `verify-restore` for the restore that holds the node,
+/// as `stratumd verify-restore` does once its checks pass.
+pub(crate) fn record_verified(store: &mut stratum_store::Store) {
+    let restore = store.held_restore().expect("hold").expect("held");
+    store
+        .record_restore_verified(stratum_node_core::UnixTime::from_secs(real_now()), &restore)
+        .expect("a verified record");
 }
 
 pub(crate) fn boot(volume: &Volume, pod: &PodStandIn, ca: Option<&PathBuf>) -> Node {
@@ -350,28 +378,42 @@ fn fr4_a_release_resent_after_a_second_restore_is_refused_not_replayed() {
         1,
         "nothing new written"
     );
+    // The pass recorded for the first restore does not count for this one.
+    let unverified = release(&s.node, &op("release"));
+    assert_eq!(unverified.status, 409, "old pass: {}", unverified.text());
+    assert!(
+        unverified.text().contains("verify-restore"),
+        "it says why: {}",
+        unverified.text()
+    );
+    assert!(s.node.store().restore_hold().expect("hold").is_held());
+    record_verified(&mut s.node.store());
+    s.node.clock.advance(1);
     let fresh = release(&s.node, &op("release"));
     assert_eq!(fresh.status, 200, "a new release works: {}", fresh.text());
     assert!(!s.node.store().restore_hold().expect("hold").is_held());
 }
 
-/// A restore recorded before Step 5 (no `hold` key) keeps its old rule: the
-/// next apply ends it, so an upgrade never re-holds a node an apply had
-/// already released. The release ends it as well.
+/// D08: a restore recorded before Step 5 (no `hold` key) is held like any
+/// other: an apply no longer ends it, before or after a restart, and the
+/// release needs a pass of `verify-restore`.
 #[test]
-fn a_restore_from_before_step_5_is_still_ended_by_an_apply_or_a_release() {
-    let s = Held::start(Egress::On, None).restart_restored(Restore::Earlier);
-    assert!(restored(&s.node), "held until it is ended");
+fn d08_a_restore_from_before_step_5_is_ended_only_by_a_verified_release() {
+    let s = Held::start(Egress::On, None).restart_restored_unverified(Restore::Earlier);
+    assert!(restored(&s.node), "held until it is released");
     apply(
         &s.node,
         &[json!({"path": "federation.egress_enabled", "value": true})],
     );
-    assert!(!restored(&s.node), "an apply ends the earlier kind");
+    assert!(restored(&s.node), "an apply does not end it");
     let s = s.restart();
-    assert!(!restored(&s.node), "and it stays ended after a restart");
-
-    let s = s.restart_restored(Restore::Earlier);
+    assert!(restored(&s.node), "nor does an apply and a restart");
+    let refused = release(&s.node, &op("release"));
+    assert_eq!(refused.status, 409, "unverified: {}", refused.text());
     assert!(restored(&s.node));
+
+    record_verified(&mut s.node.store());
+    s.node.clock.advance(1);
     let released = release(&s.node, &op("release"));
     assert_eq!(released.status, 200, "release: {}", released.text());
     assert!(!restored(&s.node));

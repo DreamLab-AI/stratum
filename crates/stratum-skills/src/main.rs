@@ -219,6 +219,12 @@ enum Cmd {
         /// `docker build -`); OUT then holds only the small generated parts.
         #[arg(long)]
         tar: bool,
+        /// Keep the torch and CUDA Python packages that each layer's
+        /// `prune_env` would drop (about 6 GB), for an image meant for a node
+        /// whose runner gives workspaces a GPU (`--workspace-gpu`). Off by
+        /// default: the image is pruned.
+        #[arg(long, conflicts_with = "toolchain_image")]
+        keep_gpu_packages: bool,
     },
     /// Work with a workspace profile.
     Profile {
@@ -463,6 +469,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             binaries,
             etc,
             tar,
+            keep_gpu_packages,
         } => run_bundle(&bundle::Inputs {
             tools: tools.as_deref(),
             toolchain_image: toolchain_image.as_deref(),
@@ -471,6 +478,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             etc: &etc,
             template: &template,
             tar_stdout: tar,
+            keep_gpu_packages,
         }),
     };
     done.map(|()| ExitCode::SUCCESS)

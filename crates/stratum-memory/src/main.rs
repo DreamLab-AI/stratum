@@ -120,6 +120,18 @@ struct Args {
     /// Private broker-only team store. Requires an empty dedicated database and mode 600.
     #[arg(long,requires="embed_fingerprint",conflicts_with_all=["grant_socket","own_database","unsafe_shared_writes"])]
     team_space: Option<String>,
+    /// Team mode: the controller's provider attestation key (64 hex digits
+    /// or npub). With `--team-grants`, a call is accepted only with the
+    /// controller's attestation of its actor, generation, dispatch and
+    /// operation, and its role and expiry are narrowed to the member's grant.
+    #[arg(long, requires_all = ["team_space", "team_grants"])]
+    team_controller: Option<String>,
+    /// Team mode: the operator's grants file, JSON
+    /// `{"grants":[{"actor","generation","role","expires_at"}]}`, read on
+    /// every call. It and its directory must not be writable by the store's
+    /// account.
+    #[arg(long, requires_all = ["team_space", "team_controller"])]
+    team_grants: Option<PathBuf>,
     /// Unix socket path to bind (e.g. `/var/lib/stratum-memory/<owner>/memory.sock`).
     #[arg(long)]
     socket: PathBuf,
@@ -219,6 +231,8 @@ struct MemoryState {
     compact_search: bool,
     tenant_vectors: bool,
     team_space: Option<String>,
+    /// Set by `--team-controller` and `--team-grants`.
+    team_verifier: Option<team::Verifier>,
     db: Client,
     pg_db: String,
     ruvector_available: bool,
@@ -275,6 +289,14 @@ async fn main() -> anyhow::Result<()> {
     if let Some(space) = &args.team_space {
         team::validate(&args, space)?;
     }
+    let team_verifier = match (&args.team_controller, &args.team_grants) {
+        (Some(controller), Some(grants)) => {
+            // /proc/self belongs to the process's effective account.
+            let store_uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self")?);
+            Some(team::Verifier::new(controller, grants.clone(), store_uid)?)
+        }
+        _ => None,
+    };
     // Before the database is opened and before any socket path is
     // touched: a second instance must not unlink the sockets a running one
     // serves. Held to the end of `main`, past the removal of the sockets.
@@ -347,6 +369,7 @@ async fn main() -> anyhow::Result<()> {
         compact_search: args.compact_search,
         tenant_vectors: args.tenant_vectors.is_some(),
         team_space: args.team_space,
+        team_verifier,
         db: client,
         pg_db: args.pg_db,
         ruvector_available,
@@ -386,6 +409,10 @@ async fn main() -> anyhow::Result<()> {
     // keeps the default action: a stop there ends the process at once.
     let mut stop = StopSignals::install()?;
     let listener = bind_socket(&args.socket, mode)?;
+    let team_owner = match state.team_space {
+        Some(_) => Some(team::socket_owner(&args.socket)?),
+        None => None,
+    };
     let grant_listener = args
         .grant_socket
         .as_deref()
@@ -419,6 +446,12 @@ async fn main() -> anyhow::Result<()> {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        if let Some(owner) = team_owner {
+                            if let Err(err) = team::admit(&stream, owner) {
+                                tracing::warn!(error = %err, "team store connection refused");
+                                continue;
+                            }
+                        }
                         spawn_connection(stream, &state, Surface::Member, &member_slots);
                     }
                     Err(err) => {
@@ -1711,9 +1744,27 @@ mod tests {
             vec!["--grant-socket", "other"],
             vec!["--own-database"],
             vec!["--unsafe-shared-writes"],
+            // The controller key and the grants file come together.
+            vec!["--team-controller", "ab"],
+            vec!["--team-grants", "/etc/team/grants.json"],
         ] {
             assert!(Args::try_parse_from(pinned.clone().chain(extra)).is_err());
         }
+        let verified = pinned.clone().chain([
+            "--team-controller",
+            "ab",
+            "--team-grants",
+            "/etc/team/grants.json",
+        ]);
+        assert!(Args::try_parse_from(verified).is_ok());
+        // Neither is accepted outside team mode.
+        assert!(Args::try_parse_from(BASE.into_iter().chain([
+            "--team-controller",
+            "ab",
+            "--team-grants",
+            "/etc/team/grants.json",
+        ]))
+        .is_err());
     }
 
     #[test]

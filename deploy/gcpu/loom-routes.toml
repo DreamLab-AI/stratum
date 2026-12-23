@@ -17,7 +17,7 @@ data_class = "internal"
 models = [{ name = "loom", upstream = "qwen4-35b-a3b-uncensored-q8e6" }]
 max_output_tokens = 32768
 
-# NEEDS A GATEWAY BUILT AFTER 0.1.0-alpha.29 (unreleased when this was written):
+# NEEDS A GATEWAY AT 0.1.0-alpha.30 OR LATER:
 # an alpha.29 or older gateway refuses the whole file for `api = "mcp"` and
 # `tools`. Leave this route out until the gateway is upgraded, and remove it
 # before any downgrade.
@@ -34,8 +34,12 @@ base_url = "http://127.0.0.1:8084/mcp"
 api = "mcp"
 locality = "local"
 data_class = "internal"
-# `loom.sparql` is left out on purpose: the Loom runs a SPARQL query
-# synchronously on a worker with no deadline, so one member's expensive query
-# can stall the Loom for everyone, and the gateway's timeout does not stop the
-# work. Add it to this list only after the Loom bounds queries with a deadline.
+# `loom.sparql` is left out on purpose: a query's memory is not bounded. Since
+# its commit 6888e14 the Loom answers each query by a deadline (5 s by default)
+# on a thread of its own, two at a time, so an expensive query no longer stalls
+# the Loom for everyone. But a sort already under way cannot be stopped: the
+# Loom's own measurement had one sorted query peak at 10 GB with a 10 s
+# deadline and still hold its slot a minute later. A deadline is therefore not
+# enough. Add the tool here only after the Loom evaluates queries in a child
+# process with a memory limit, killed at the deadline. That is not built.
 tools = ["loom.manifest", "loom.browse", "loom.resolve", "loom.neighbours", "loom.paths"]

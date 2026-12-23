@@ -15,9 +15,12 @@
 //!   history, refuses an application key listed in `app_keys` 403
 //!   `not_member` and keeps serving members.
 //! - E3b.11a: scaled gate rate limits against real `solid-pod-rs-server` with
-//!   `SOLID_POD_NIP98_REPLAY_MAX_SIZE=1000`, counted per principal, failing
+//!   `SOLID_POD_NIP98_REPLAY_MAX_ENTRIES=1000`, counted per principal, failing
 //!   on any unexpected outcome: 15 s in the default suite, the specified
-//!   200 s as an ignored test.
+//!   200 s as an ignored test. Beside it, the pod server's replay accounting
+//!   as Stratum depends on it: members behind the gate are counted apart, a
+//!   forwarding header nobody vouches for is ignored, a full share refuses
+//!   without forgetting, and an event signed before a restart is refused.
 //! - E3b.35a: stopping real `stratum-signer` degrades `/readyz` while
 //!   `stratum-gate` keeps serving member pod traffic unaffected.
 
@@ -641,12 +644,18 @@ fn e3b_35a_signer_stop_degrades_readyz_but_gate_keeps_serving_members() {
     assert_ne!(boot1, boot2, "signer restart changes boot id");
 }
 
-/// Real `solid-pod-rs-server` launched directly with a test-only
-/// `SOLID_POD_NIP98_REPLAY_MAX_SIZE` for E3b.11a.
+/// Bounds the pod server's replay guard to 1,000 live event ids in all; the
+/// guard lowers its per-address and per-network shares to 125 to fit.
+const REPLAY_BOUND_1000: (&str, &str) = ("SOLID_POD_NIP98_REPLAY_MAX_ENTRIES", "1000");
+
+/// Real `solid-pod-rs-server` launched directly, with replay guard settings
+/// the shipped launcher never passes, for E3b.11a.
 struct ScaledPod {
     child: Child,
     addr: SocketAddr,
     admin_key: String,
+    /// Unix seconds just before the server was launched.
+    launched_at: u64,
     _dir: tempfile::TempDir,
 }
 
@@ -655,7 +664,7 @@ impl ScaledPod {
     /// this child listens on that exact port (the server moves to a
     /// neighbouring one when its own is busy, review C30); a child that
     /// exits first, or never listens there, is tried again on a fresh port.
-    fn start(replay_max_size: usize) -> Self {
+    fn start(settings: &[(&str, &str)]) -> Self {
         const ATTEMPTS: usize = 3;
         let mut failures = Vec::new();
         for attempt in 1..=ATTEMPTS {
@@ -665,7 +674,10 @@ impl ScaledPod {
             let log_file = std::fs::File::create(&log).expect("pod log");
             let port = free_port();
             let admin_key = "ab".repeat(32);
-            let mut child = Command::new(&binaries().pod_server)
+            // Before the clock is read: the first call builds the binaries.
+            let pod_server = &binaries().pod_server;
+            let launched_at = now_secs();
+            let mut child = Command::new(pod_server)
                 .env_clear()
                 .env("JSS_HOST", "127.0.0.1")
                 .env("JSS_PORT", port.to_string())
@@ -675,10 +687,7 @@ impl ScaledPod {
                 .env("SOLID_ADMIN_KEY", &admin_key)
                 .env("SOLID_ALLOWED_ORIGINS", ORIGIN)
                 .env("RUST_LOG", "warn")
-                .env(
-                    "SOLID_POD_NIP98_REPLAY_MAX_SIZE",
-                    replay_max_size.to_string(),
-                )
+                .envs(settings.iter().copied())
                 .stdin(Stdio::null())
                 .stdout(log_file.try_clone().expect("pod log"))
                 .stderr(log_file)
@@ -694,6 +703,7 @@ impl ScaledPod {
                         child,
                         addr: SocketAddr::from(([127, 0, 0, 1], port)),
                         admin_key,
+                        launched_at,
                         _dir: dir,
                     };
                 }
@@ -944,7 +954,7 @@ fn e3b_9_step3a_gate_as_built_refuses_app_key_not_member_and_keeps_serving_membe
     let owner_did = format!("did:nostr:{owner_pk}");
     let app_did = format!("did:nostr:{app_pk}");
 
-    let pod = ScaledPod::start(10_000);
+    let pod = ScaledPod::start(&[]);
     pod.provision(&owner_pk);
     let run_dir = tempfile::tempdir().expect("run dir");
     let (stop_sock, sock_thread) = start_static_gate_sock(
@@ -1081,8 +1091,9 @@ struct PrincipalOutcome {
     ok: usize,
     /// 429 from the gate with a valid `Retry-After`.
     limited: usize,
-    /// The pod server's own 401 (empty body, `WWW-Authenticate: Nostr`).
-    pod_401: usize,
+    /// 429 from the pod server itself, its replay guard holding its global
+    /// bound or this principal's share.
+    pod_full: usize,
     /// Anything else, described; the first few are kept, all are counted.
     unexpected: usize,
     examples: Vec<String>,
@@ -1097,6 +1108,32 @@ impl PrincipalOutcome {
     }
 }
 
+/// The scope of a 429 the pod server's replay guard answered (`key`,
+/// `address`, `network`, `global` or `restart`), read from its JSON body and
+/// checked to carry a usable `Retry-After`. `None` for any other response,
+/// the gate's own 429 among them.
+fn pod_refusal(resp: &http::Response) -> Option<String> {
+    if resp.status != 429 {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).ok()?;
+    let scope = body["scope"].as_str()?.to_owned();
+    let reason = if scope == "restart" {
+        "nip98_event_predates_start"
+    } else {
+        "nip98_rate_limited"
+    };
+    assert_eq!(body["reason"], reason, "{}", resp.text());
+    let secs = resp
+        .header("Retry-After")
+        .and_then(|value| value.parse::<u64>().ok());
+    assert!(
+        secs.is_some_and(|secs| (1..=122).contains(&secs)),
+        "the pod server's 429 names a wait: {secs:?}"
+    );
+    Some(scope)
+}
+
 /// Classifies one response of the load; `None` is a request that got no
 /// response at all, which is itself unexpected.
 fn classify(outcome: &mut PrincipalOutcome, resp: Option<http::Response>) {
@@ -1104,18 +1141,20 @@ fn classify(outcome: &mut PrincipalOutcome, resp: Option<http::Response>) {
         outcome.note_unexpected("no response".to_owned());
         return;
     };
+    if let Some(scope) = pod_refusal(&resp) {
+        match scope.as_str() {
+            "global" | "key" => outcome.pod_full += 1,
+            _ => outcome.note_unexpected(format!("the pod server's 429, scope {scope}")),
+        }
+        return;
+    }
     match resp.status {
         200 => outcome.ok += 1,
-        429 => match resp.header("Retry-After").map(str::parse::<u64>) {
-            Some(Ok(secs)) if secs >= 1 => outcome.limited += 1,
-            other => outcome.note_unexpected(format!("429 with Retry-After {other:?}")),
-        },
-        401 if resp.body.is_empty()
-            && resp
-                .header("WWW-Authenticate")
-                .is_some_and(|value| value.starts_with("Nostr")) =>
-        {
-            outcome.pod_401 += 1;
+        429 if resp.code().as_deref() == Some("rate_limited") => {
+            match resp.header("Retry-After").map(str::parse::<u64>) {
+                Some(Ok(secs)) if secs >= 1 => outcome.limited += 1,
+                other => outcome.note_unexpected(format!("429 with Retry-After {other:?}")),
+            }
         }
         status => outcome.note_unexpected(format!("{status} {}", resp.text())),
     }
@@ -1127,7 +1166,7 @@ fn classify(outcome: &mut PrincipalOutcome, resp: Option<http::Response>) {
 /// fail on that instead.
 const LOAD_GAP: Duration = Duration::from_millis(10);
 
-/// One E3b.11a load phase: a fresh pod server whose replay cache holds
+/// One E3b.11a load phase: a fresh pod server whose replay guard holds
 /// 1,000 entries, a gate with `limits` (none: the limits removed), and the
 /// six principals sending for `duration`. Returns each principal's outcome
 /// and the measured length of the phase.
@@ -1137,7 +1176,7 @@ fn load_phase(
     duration: Duration,
 ) -> (Vec<PrincipalOutcome>, Duration) {
     let pks: Vec<String> = keys.iter().map(|k| k.public().to_hex()).collect();
-    let pod = ScaledPod::start(1000);
+    let pod = ScaledPod::start(&[REPLAY_BOUND_1000]);
     for pk in &pks {
         pod.provision(pk);
     }
@@ -1205,22 +1244,23 @@ fn load_phase(
     (outcomes, elapsed)
 }
 
-/// One line per phase for the test output: (forwarded, 429, pod 401,
+/// One line per phase for the test output: (served, gate 429, pod 429,
 /// other) for each principal.
 fn summary(outcomes: &[PrincipalOutcome]) -> String {
     outcomes
         .iter()
-        .map(|o| format!("({} {} {} {})", o.ok, o.limited, o.pod_401, o.unexpected))
+        .map(|o| format!("({} {} {} {})", o.ok, o.limited, o.pod_full, o.unexpected))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
 /// E3b.11a's end-to-end load, both phases in one run, each `duration` long.
 ///
-/// Negative control: the limits removed, and the pod server's 401 appears
-/// for every principal, with no 429 and nothing else. With the scaled
-/// limits (per principal 1 a second, burst 2; application keys 2, burst 2;
-/// the node 4, burst 4): no 401, every principal refused 429, no other
+/// Negative control: the limits removed, and the pod server's own 429 (its
+/// replay guard full) appears for every principal, with none from the gate
+/// and nothing else. With the scaled limits (per principal 1 a second,
+/// burst 2; application keys 2, burst 2; the node 4, burst 4): no 429 from
+/// the pod server, every principal refused 429 by the gate, no other
 /// outcome, and what was forwarded within each bucket's bound for the
 /// measured time (one more token for the bucket's refill falling inside the
 /// last second).
@@ -1241,16 +1281,16 @@ fn e3b_11a_load(duration: Duration) {
         assert_eq!(
             (outcome.limited, outcome.unexpected),
             (0, 0),
-            "negative control, principal {i}: no 429 and no other outcome: {outcome:?}"
+            "negative control, principal {i}: no 429 from the gate and no other outcome: {outcome:?}"
         );
         assert!(
-            outcome.pod_401 > 0,
-            "negative control, principal {i}: the pod server's 401 appears: {outcome:?}"
+            outcome.pod_full > 0,
+            "negative control, principal {i}: the pod server's 429 appears: {outcome:?}"
         );
     }
     assert!(
         neg_ok >= 990,
-        "negative control: about 1,000 requests forwarded before the cache filled, {neg_ok} in {neg_elapsed:?}"
+        "negative control: about 1,000 requests served before the guard filled, {neg_ok} in {neg_elapsed:?}"
     );
 
     let scaled = PodRateLimits {
@@ -1267,9 +1307,9 @@ fn e3b_11a_load(duration: Duration) {
     eprintln!("E3b.11a scaled limits, {elapsed:?}: {}", summary(&positive));
     for (i, outcome) in positive.iter().enumerate() {
         assert_eq!(
-            (outcome.pod_401, outcome.unexpected),
+            (outcome.pod_full, outcome.unexpected),
             (0, 0),
-            "scaled limits, principal {i}: no 401 from the pod server and no other outcome: {outcome:?}"
+            "scaled limits, principal {i}: no 429 from the pod server and no other outcome: {outcome:?}"
         );
         assert!(
             outcome.limited > 0,
@@ -1293,8 +1333,8 @@ fn e3b_11a_load(duration: Duration) {
 /// E3b.11a, short: both phases of [`e3b_11a_load`] for 15 s each.
 ///
 /// This shows the limits hold and refuse, and that removing them fills the
-/// cache, but not that the cache never fills with them in place: a replay
-/// entry lives 122 s, so the cache reaches its steady state only after
+/// guard, but not that the guard never fills with them in place: a replay
+/// entry lives up to 121 s, so the guard reaches its steady state only after
 /// that. The specified 200 s run is
 /// [`e3b_11a_rate_limits_hold_for_the_specified_200_s`].
 #[test]
@@ -1308,6 +1348,329 @@ fn e3b_11a_rate_limits_hold_under_short_scaled_load() {
 #[ignore = "E3b.11a at the contract's length: two 200 s load phases, about seven minutes; run with --ignored"]
 fn e3b_11a_rate_limits_hold_for_the_specified_200_s() {
     e3b_11a_load(Duration::from_secs(200));
+}
+
+/// A gate without its own limits in front of a pod server started with
+/// `settings`, serving `keys` as members: what E3b.11a's partition tests
+/// drive, so that every refusal seen is the pod server's.
+struct UnlimitedGate {
+    pod: ScaledPod,
+    addr: SocketAddr,
+    gate: Option<stratum_gate::GateHandle>,
+    rt: tokio::runtime::Runtime,
+    stop_sock: Arc<std::sync::atomic::AtomicBool>,
+    sock_thread: Option<std::thread::JoinHandle<()>>,
+    _run_dir: tempfile::TempDir,
+}
+
+impl UnlimitedGate {
+    /// Starts both. Readiness is an unsigned request answered by the gate, so
+    /// it spends no replay entry.
+    fn start(settings: &[(&str, &str)], keys: &[NostrSecretKey]) -> Self {
+        let pks: Vec<String> = keys.iter().map(|k| k.public().to_hex()).collect();
+        let pod = ScaledPod::start(settings);
+        for pk in &pks {
+            pod.provision(pk);
+        }
+        let run_dir = tempfile::tempdir().expect("run dir");
+        let (stop_sock, sock_thread) = start_static_gate_sock(run_dir.path(), &pks, &[]);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let options = GateOptions::new(pod.addr.to_string(), run_dir.path())
+            .with_listen("127.0.0.1:0".parse().expect("addr"))
+            .with_pod_rate_limits(None);
+        let gate = rt
+            .block_on(stratum_gate::start(options))
+            .expect("start gate");
+        let started = Self {
+            addr: gate.local_addr(),
+            pod,
+            gate: Some(gate),
+            rt,
+            stop_sock,
+            sock_thread: Some(sock_thread),
+            _run_dir: run_dir,
+        };
+        // A stranger's signed read is 403 once the directory is loaded and
+        // 503 before; the gate refuses either itself.
+        let stranger = random_key();
+        eventually(
+            "gate loads static directory",
+            Duration::from_secs(10),
+            || {
+                let target = format!("/pods/{}/", pks[0]);
+                let resp =
+                    http::exchange(started.addr, &signed_by(&stranger, "GET", &target, None));
+                (resp.status == 403).then_some(())
+            },
+        );
+        started
+    }
+
+    /// One signed read by `member` of its own pod, through the gate.
+    fn read(&self, member: &NostrSecretKey) -> http::Response {
+        let target = format!("/pods/{}/", member.public().to_hex());
+        http::exchange(self.addr, &signed_by(member, "GET", &target, None))
+    }
+
+    /// Reads as `member` until the pod server's replay guard refuses, at
+    /// most `limit` times: how many were served, and the refusal's scope.
+    fn read_until_refused(&self, member: &NostrSecretKey, limit: usize) -> (usize, Option<String>) {
+        for served in 0..limit {
+            let resp = self.read(member);
+            if let Some(scope) = pod_refusal(&resp) {
+                return (served, Some(scope));
+            }
+            assert_eq!(resp.status, 200, "read {served}: {}", resp.text());
+        }
+        (limit, None)
+    }
+}
+
+impl Drop for UnlimitedGate {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            self.rt.block_on(gate.shutdown());
+        }
+        self.stop_sock.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.sock_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A signed read of `target` carrying a forged client address in both
+/// forwarding headers.
+fn signed_with_forged_address(secret: &NostrSecretKey, target: &str, forged: &str) -> Vec<u8> {
+    let auth = http::sign_with_tags(
+        secret,
+        "GET",
+        &format!("{ORIGIN}{target}"),
+        None,
+        now_secs(),
+        &[["nonce", &random_hex16()]],
+    );
+    http::request(
+        "GET",
+        target,
+        AUTHORITY,
+        &[
+            ("Authorization", &auth),
+            ("X-Forwarded-For", forged),
+            ("Forwarded", &format!("for={forged}")),
+        ],
+        None,
+    )
+}
+
+/// Sends `request` to `addr` from the loopback address `from`, so the server
+/// sees a peer that is not the gate's 127.0.0.1.
+fn exchange_from(from: [u8; 4], addr: SocketAddr, request: &[u8]) -> http::Response {
+    use std::io::Write as _;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let stream = rt.block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket
+            .bind(SocketAddr::from((from, 0)))
+            .expect("bind the source address");
+        socket.connect(addr).await.expect("connect")
+    });
+    let mut stream = stream.into_std().expect("std stream");
+    stream.set_nonblocking(false).expect("blocking stream");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("read timeout");
+    stream.write_all(request).expect("send");
+    http::read_response(&mut stream, Vec::new()).expect("a response")
+}
+
+/// Shares small enough to fill in a test: 50 live ids a key, 60 an address.
+/// The bound of 1,000 leaves 125 for a network.
+const SMALL_SHARES: [(&str, &str); 3] = [
+    REPLAY_BOUND_1000,
+    ("SOLID_POD_NIP98_REPLAY_MAX_PER_KEY", "50"),
+    ("SOLID_POD_NIP98_REPLAY_MAX_PER_ADDRESS", "60"),
+];
+
+/// `SMALL_SHARES` and `extra`.
+fn small_shares_and(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    SMALL_SHARES.iter().chain(extra).copied().collect()
+}
+
+/// E3b.11a: members behind the gate are counted apart, by signing key.
+///
+/// Every member reaches the pod server from the gate's one address. As the
+/// launcher starts the server (no proxy setting at all), and equally with the
+/// gate named in `JSS_NIP98_PROXY_PEERS`, one member's flood ends at its own
+/// share, 429 scope `key`, and the others are served, together well past what
+/// one address or network may hold. A full share forgets nothing: the first
+/// event it admitted is still refused as a replay.
+///
+/// Control: with `JSS_NIP98_LOCAL_CLIENTS` on and the gate unnamed, the same
+/// members collapse into the gate's one address share, and a member who has
+/// sent little is refused for the others. That is why Stratum never sets it.
+#[test]
+fn e3b_11a_members_behind_the_gate_have_partitions_of_their_own() {
+    for named in [None, Some(("JSS_NIP98_PROXY_PEERS", "127.0.0.1"))] {
+        let members: Vec<NostrSecretKey> = (0..5).map(|_| random_key()).collect();
+        let node = UnlimitedGate::start(&small_shares_and(named.as_slice()), &members);
+        let flooder = &members[0];
+
+        // The flooder's first event goes straight to the pod server: the
+        // gate's own replay cache would answer the repeat before it.
+        let target = format!("/pods/{}/", flooder.public().to_hex());
+        let first = signed_by(flooder, "GET", &target, None);
+        let admitted = http::exchange(node.pod.addr, &first);
+        assert_eq!(admitted.status, 200, "{named:?}: {}", admitted.text());
+        assert_eq!(
+            node.read_until_refused(flooder, 200),
+            (49, Some("key".to_owned())),
+            "{named:?}: the flooder is stopped by its own share of 50"
+        );
+        let replayed = http::exchange(node.pod.addr, &first);
+        assert_eq!(
+            replayed.status,
+            401,
+            "{named:?}: a full share still knows the event it admitted first: {}",
+            replayed.text()
+        );
+
+        // 160 more ids from the gate's address, where an address may hold 60
+        // and a network 125.
+        for (i, member) in members[1..].iter().enumerate() {
+            assert_eq!(
+                node.read_until_refused(member, 40),
+                (40, None),
+                "{named:?}: member {i} is served beside the flood"
+            );
+        }
+        assert_eq!(
+            pod_refusal(&node.read(flooder)).as_deref(),
+            Some("key"),
+            "{named:?}: the flooder is still refused"
+        );
+    }
+
+    let members: Vec<NostrSecretKey> = (0..2).map(|_| random_key()).collect();
+    let node = UnlimitedGate::start(
+        &small_shares_and(&[("JSS_NIP98_LOCAL_CLIENTS", "true")]),
+        &members,
+    );
+    assert_eq!(node.read_until_refused(&members[0], 40), (40, None));
+    assert_eq!(
+        node.read_until_refused(&members[1], 40),
+        (20, Some("address".to_owned())),
+        "control: an unnamed gate counted as a client is one shared address"
+    );
+}
+
+/// E3b.11a: a client cannot choose the address it is counted under.
+///
+/// A peer that is not the gate (127.0.0.2, the gate being the named proxy
+/// 127.0.0.1) sends events under fresh keys, each claiming another address in
+/// `X-Forwarded-For` and `Forwarded`. The claims are ignored: it is refused
+/// at its own address's share, and a member behind the gate is still served.
+/// A member's own forged header, sent through the gate, changes nothing.
+///
+/// Control: with `JSS_TRUST_PROXY` on the same claims are believed and no
+/// request is refused. That is why Stratum never sets it.
+#[test]
+fn e3b_11a_a_forged_forwarding_header_is_ignored() {
+    let member = random_key();
+    let pk = member.public().to_hex();
+    let target = format!("/pods/{pk}/");
+    // How many forged requests the pod server admitted, and the scope of
+    // the refusal that ended them. Strangers' reads are 403 once admitted.
+    let forge = |pod: SocketAddr| {
+        for n in 0..80_u8 {
+            let request =
+                signed_with_forged_address(&random_key(), &target, &format!("198.51.100.{n}"));
+            let resp = exchange_from([127, 0, 0, 2], pod, &request);
+            if let Some(scope) = pod_refusal(&resp) {
+                return (n, Some(scope));
+            }
+            assert_eq!(resp.status, 403, "forged request {n}: {}", resp.text());
+        }
+        (80, None)
+    };
+    let peers = [
+        ("JSS_NIP98_PROXY_PEERS", "127.0.0.1"),
+        ("JSS_NIP98_LOCAL_CLIENTS", "true"),
+    ];
+
+    let node = UnlimitedGate::start(&small_shares_and(&peers), std::slice::from_ref(&member));
+    assert_eq!(
+        forge(node.pod.addr),
+        (60, Some("address".to_owned())),
+        "the forger is counted under the address it connects from"
+    );
+    assert_eq!(node.read(&member).status, 200, "the member is unaffected");
+    for n in 1..50 {
+        let request = signed_with_forged_address(&member, &target, &format!("203.0.113.{n}"));
+        let resp = http::exchange(node.addr, &request);
+        assert_eq!(resp.status, 200, "member request {n}: {}", resp.text());
+    }
+    let request = signed_with_forged_address(&member, &target, "203.0.113.200");
+    assert_eq!(
+        pod_refusal(&http::exchange(node.addr, &request)).as_deref(),
+        Some("key"),
+        "a forged address buys the member nothing beyond its share"
+    );
+    drop(node);
+
+    let trusting = ScaledPod::start(&small_shares_and(&[
+        peers[0],
+        peers[1],
+        ("JSS_TRUST_PROXY", "true"),
+    ]));
+    trusting.provision(&pk);
+    assert_eq!(
+        forge(trusting.addr),
+        (80, None),
+        "control: a server that trusts forwarding headers believes every claim"
+    );
+}
+
+/// E3b.11a: for its first minute the pod server refuses an event dated
+/// before it started, 429 scope `restart` with `Retry-After`, because it no
+/// longer knows whether that event was spent; a new signature is served.
+#[test]
+fn e3b_11a_an_event_signed_before_a_pod_restart_is_refused_for_a_minute() {
+    let member = random_key();
+    let pk = member.public().to_hex();
+    let pod = ScaledPod::start(&[]);
+    pod.provision(&pk);
+    let target = format!("/pods/{pk}/");
+    let dated = |created_at: u64| {
+        let auth = http::sign(
+            &member,
+            "GET",
+            &format!("{ORIGIN}{target}"),
+            None,
+            created_at,
+        );
+        http::exchange(
+            pod.addr,
+            &http::request("GET", &target, AUTHORITY, &[("Authorization", &auth)], None),
+        )
+    };
+    let before = dated(pod.launched_at - 5);
+    assert_eq!(
+        pod_refusal(&before).as_deref(),
+        Some("restart"),
+        "{} {}",
+        before.status,
+        before.text()
+    );
+    let after = dated(now_secs());
+    assert_eq!(after.status, 200, "{}", after.text());
 }
 
 /// E3b.4 & E3b.30: backup, restore and verify-restore with two application

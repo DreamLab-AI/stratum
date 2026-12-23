@@ -22,7 +22,7 @@ sources:
   - crates/stratum-controller/src/api/workspace.rs
   - docs/design/ADR.md
   - deploy/README.md
-verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -30,7 +30,7 @@ A tenant's workspace is an ext4 filesystem the host mounted at `<workspace root>
 
 Authority over a slot is a marker the runner writes beside it, naming node, owner and generation. The controller holds the matching row in its store and reconciles the two against what the runner reports on `/v1/info` (`crates/stratum-controller/src/work/slots.rs:846`). The runner refuses to mount, reserve or wipe a slot whose marker disagrees with the request, so a restored store cannot hand one member's data to another (`crates/stratum-runner/src/slots/ops.rs:502`).
 
-The second half of the topic is the interactive workspace worker, one persistent container per member and generation with the slot mounted read-write at `/workspace`. `ensure_workspace` repeats the slot checks before it reuses or creates a worker, and it chooses which host directories follow the slot and which follow the owner (`crates/stratum-runner/src/workspaces.rs:406`, `crates/stratum-runner/src/workspaces.rs:649`). The egress bridge directory a job may be given is made by the runner too, and is covered last (`crates/stratum-runner/src/egress_dir.rs:129`).
+The second half of the topic is the interactive workspace worker, one persistent container per member and generation with the slot mounted read-write at `/workspace`. `ensure_workspace` repeats the slot checks before it reuses or creates a worker, and it chooses which host directories follow the slot and which follow the owner (`crates/stratum-runner/src/workspaces.rs:409`, `crates/stratum-runner/src/workspaces.rs:652`). The egress bridge directory a job may be given is made by the runner too, and is covered last (`crates/stratum-runner/src/egress_dir.rs:129`).
 
 Not covered: the job profile and the start gate (WK-03), project mounts and the stale-worker sweep with its held-worker refusals (WS-09), the store's slot table, and the PTY relay in `workspaces.rs`.
 
@@ -165,7 +165,7 @@ sequenceDiagram
 
 **Invariant:** owner turns are taken in sorted key order, so two wipes never wait on each other (`crates/stratum-runner/src/slots/ops.rs:860`, `crates/stratum-runner/src/slots/ops.rs:866`).
 
-**Invariant:** the reserve, the wipe and the worker all take a slot's member directories from one function, so the path named for the wipe is the path named for the worker (`crates/stratum-runner/src/slots/ops.rs:723`, `crates/stratum-runner/src/slots/ops.rs:909`, `crates/stratum-runner/src/workspaces.rs:659`).
+**Invariant:** the reserve, the wipe and the worker all take a slot's member directories from one function, so the path named for the wipe is the path named for the worker (`crates/stratum-runner/src/slots/ops.rs:723`, `crates/stratum-runner/src/slots/ops.rs:909`, `crates/stratum-runner/src/workspaces.rs:662`).
 
 A wipe aimed at an owner also requires the filesystem that owner's marker recorded. A quarantined wipe skips the marker check altogether, accepts an unreadable marker or another node's, and has no recorded filesystem to compare (`crates/stratum-runner/src/slots/ops.rs:271`, `crates/stratum-runner/src/slots/ops.rs:882`). Where no readable marker exists, `record_wipe_begun` writes a wipe-only marker naming nobody over whatever is at the name, so a half-finished wipe is never reserved or mounted (`crates/stratum-runner/src/slots/ops.rs:940`).
 
@@ -205,31 +205,31 @@ sequenceDiagram
     participant CT as controller
     participant RN as runner
     participant DM as tenant daemon
-    CT->>RN: POST workspaces ensure for owner, generation and slot (crates/stratum-runner/src/workspaces.rs:406)
-    RN->>RN: refuse if no workspace image is configured (crates/stratum-runner/src/workspaces.rs:410)
-    RN->>RN: take the owner's turn (crates/stratum-runner/src/workspaces.rs:416)
-    RN->>RN: check the owned slot, marker and facts (crates/stratum-runner/src/workspaces.rs:418)
-    RN->>DM: confirm the daemon's view of the slot (crates/stratum-runner/src/workspaces.rs:420)
-    RN->>DM: image present, declares no volume (crates/stratum-runner/src/workspaces.rs:422)
-    RN->>RN: build the spec from slot, sockets and ceilings (crates/stratum-runner/src/workspaces.rs:444)
-    RN->>DM: inspect the named worker (crates/stratum-runner/src/workspaces.rs:451)
+    CT->>RN: POST workspaces ensure for owner, generation and slot (crates/stratum-runner/src/workspaces.rs:409)
+    RN->>RN: refuse if no workspace image is configured (crates/stratum-runner/src/workspaces.rs:413)
+    RN->>RN: take the owner's turn (crates/stratum-runner/src/workspaces.rs:419)
+    RN->>RN: check the owned slot, marker and facts (crates/stratum-runner/src/workspaces.rs:421)
+    RN->>DM: confirm the daemon's view of the slot (crates/stratum-runner/src/workspaces.rs:423)
+    RN->>DM: image present, declares no volume (crates/stratum-runner/src/workspaces.rs:425)
+    RN->>RN: build the spec from slot, sockets and ceilings (crates/stratum-runner/src/workspaces.rs:447)
+    RN->>DM: inspect the named worker (crates/stratum-runner/src/workspaces.rs:454)
     alt identity, mounts, config and limits all agree
-        RN-->>CT: reused true (crates/stratum-runner/src/workspaces.rs:472)
+        RN-->>CT: reused true (crates/stratum-runner/src/workspaces.rs:475)
     else differs
-        RN->>DM: force remove, or hold the owner (crates/stratum-runner/src/workspaces.rs:489)
+        RN->>DM: force remove, or hold the owner (crates/stratum-runner/src/workspaces.rs:492)
     end
-    RN->>DM: create, start (crates/stratum-runner/src/workspaces.rs:551)
-    RN->>RN: read the cgroup limit files back (crates/stratum-runner/src/workspaces.rs:565)
+    RN->>DM: create, start (crates/stratum-runner/src/workspaces.rs:554)
+    RN->>RN: read the cgroup limit files back (crates/stratum-runner/src/workspaces.rs:568)
     alt limits not applied
-        RN->>DM: force remove, refuse with workspace_unavailable limits (crates/stratum-runner/src/workspaces.rs:568)
+        RN->>DM: force remove, refuse with workspace_unavailable limits (crates/stratum-runner/src/workspaces.rs:571)
     else applied
-        RN-->>CT: reused false (crates/stratum-runner/src/workspaces.rs:513)
+        RN-->>CT: reused false (crates/stratum-runner/src/workspaces.rs:516)
     end
 ```
 
-**What it shows.** Ensure repeats the slot checks of WK-04.2 under the owner's turn, then reuses the running worker or replaces it. A worker is reused only when its labels name the owner, generation, slot, role and profile version, it is running, its bind mounts and configuration (image, limits, tmpfs sizes, open-file limit) match the spec built now, and the cgroup files do not read as a mismatch (`crates/stratum-runner/src/workspaces.rs:84`, `crates/stratum-runner/src/workspaces.rs:471`). A worker made under another configuration is never reused: an operator who changes the image or tightens a limit does not leave the old worker running under the new setting (`crates/stratum-runner/src/workspaces.rs:463`, `crates/stratum-runner/src/workspaces.rs:467`).
+**What it shows.** Ensure repeats the slot checks of WK-04.2 under the owner's turn, then reuses the running worker or replaces it. A worker is reused only when its labels name the owner, generation, slot, role and profile version, it is running, its bind mounts and configuration (image, limits, tmpfs sizes, open-file limit) match the spec built now, and the cgroup files do not read as a mismatch (`crates/stratum-runner/src/workspaces.rs:87`, `crates/stratum-runner/src/workspaces.rs:474`). A worker made under another configuration is never reused: an operator who changes the image or tightens a limit does not leave the old worker running under the new setting (`crates/stratum-runner/src/workspaces.rs:466`, `crates/stratum-runner/src/workspaces.rs:470`).
 
-**Why it is this way.** A daemon without cgroup delegation drops limits without a word, and a worker that runs for days must not be the one place they are never read back, so a fresh worker whose limits do not read as applied is removed as a job is (`crates/stratum-runner/src/workspaces.rs:565`). The same read is treated differently for a worker that already exists: where the files cannot be read, an existing worker is kept and only a read that succeeds and differs recreates it, while a fresh worker in that state is removed (`crates/stratum-runner/src/workspaces.rs:469`, `crates/stratum-runner/src/workspaces.rs:592`). A create the daemon refuses because a bind source is missing becomes a 409 `mount_source_missing` naming the setting rather than a worker without the mount, since that worker would differ from the spec every later ensure computes and be rebuilt on each attach (`crates/stratum-runner/src/workspaces.rs:604`). The worker is the tenant-scoped session host that D09 adopts (`docs/design/ADR.md:32`).
+**Why it is this way.** A daemon without cgroup delegation drops limits without a word, and a worker that runs for days must not be the one place they are never read back, so a fresh worker whose limits do not read as applied is removed as a job is (`crates/stratum-runner/src/workspaces.rs:568`). The same read is treated differently for a worker that already exists: where the files cannot be read, an existing worker is kept and only a read that succeeds and differs recreates it, while a fresh worker in that state is removed (`crates/stratum-runner/src/workspaces.rs:472`, `crates/stratum-runner/src/workspaces.rs:595`). A create the daemon refuses because a bind source is missing becomes a 409 `mount_source_missing` naming the setting rather than a worker without the mount, since that worker would differ from the spec every later ensure computes and be rebuilt on each attach (`crates/stratum-runner/src/workspaces.rs:607`). The worker is the tenant-scoped session host that D09 adopts (`docs/design/ADR.md:36`).
 
 The worker's removal, the held-worker refusal and the start sweep that applies the same removal at boot belong to WS-09.
 
@@ -239,34 +239,34 @@ The worker's removal, the held-worker refusal and the start sweep that applies t
 flowchart TB
     subgraph SLOT["follows the slot, wiped with it"]
         S0["slot filesystem at /workspace<br/>crates/stratum-runner/src/workspaces.rs:6"]
-        S1["cache directory<br/>crates/stratum-runner/src/workspaces.rs:685"]
-        S2["credentials directory<br/>crates/stratum-runner/src/workspaces.rs:686"]
-        S3["member-made skills directory<br/>crates/stratum-runner/src/workspaces.rs:687"]
+        S1["cache directory<br/>crates/stratum-runner/src/workspaces.rs:688"]
+        S2["credentials directory<br/>crates/stratum-runner/src/workspaces.rs:689"]
+        S3["member-made skills directory<br/>crates/stratum-runner/src/workspaces.rs:690"]
     end
     subgraph OWNER["follows the owner, outside the slot"]
-        O1["per-owner sockets directory, with a bindings root<br/>crates/stratum-runner/src/workspaces.rs:672"]
-        O2["per-owner skills directory, with a bindings root<br/>crates/stratum-runner/src/workspaces.rs:676"]
-        O3["memory socket and gateway socket<br/>crates/stratum-runner/src/workspaces.rs:650"]
-        O4["project mounts, WS-09<br/>crates/stratum-runner/src/workspaces.rs:691"]
+        O1["per-owner sockets directory, with a bindings root<br/>crates/stratum-runner/src/workspaces.rs:675"]
+        O2["per-owner skills directory, with a bindings root<br/>crates/stratum-runner/src/workspaces.rs:679"]
+        O3["memory socket and gateway socket<br/>crates/stratum-runner/src/workspaces.rs:653"]
+        O4["project mounts, WS-09<br/>crates/stratum-runner/src/workspaces.rs:694"]
     end
     subgraph SHARED["one for the node"]
-        N1["egress socket, telemetry and sidecar directories, floor file<br/>crates/stratum-runner/src/workspaces.rs:667"]
+        N1["egress socket, telemetry and sidecar directories, floor file<br/>crates/stratum-runner/src/workspaces.rs:670"]
     end
-    SL["slot name"] --> M["member_dirs for the slot<br/>crates/stratum-runner/src/workspaces.rs:659"]
+    SL["slot name"] --> M["member_dirs for the slot<br/>crates/stratum-runner/src/workspaces.rs:662"]
     M --> S1
     M --> S2
     M --> S3
-    OW["owner key in hex"] --> OS["owner_socket: dir, owner hex, file<br/>crates/stratum-runner/src/workspaces.rs:1038"]
+    OW["owner key in hex"] --> OS["owner_socket: dir, owner hex, file<br/>crates/stratum-runner/src/workspaces.rs:1114"]
     OS --> O1
     OS --> O2
     OS --> O3
-    BR["bindings root, when configured<br/>crates/stratum-runner/src/workspaces.rs:673"] --> OS
+    BR["bindings root, when configured<br/>crates/stratum-runner/src/workspaces.rs:676"] --> OS
     WP["wipe and check containers mount the same three directories<br/>crates/stratum-runner/src/slots/ops.rs:909"] --> M
 ```
 
-**What it shows.** The mounts a worker is given fall in three groups. The cache, credentials and member-skills directories are per slot: they are found by slot name, and a wipe of the slot empties the same paths (`crates/stratum-runner/src/workspaces.rs:681`). The memory socket, the gateway socket, the sockets directory and the skills directory are per owner, found as `<dir>/<owner hex>/<file>`, so a worker is given its own owner's socket and no other (`crates/stratum-runner/src/workspaces.rs:1038`). The project mounts are keyed by the owner the ensure names, never by the slot, so a slot handed to another member brings that member's entries only (`crates/stratum-runner/src/workspaces.rs:689`).
+**What it shows.** The mounts a worker is given fall in three groups. The cache, credentials and member-skills directories are per slot: they are found by slot name, and a wipe of the slot empties the same paths (`crates/stratum-runner/src/workspaces.rs:684`). The memory socket, the gateway socket, the sockets directory and the skills directory are per owner, found as `<dir>/<owner hex>/<file>`, so a worker is given its own owner's socket and no other (`crates/stratum-runner/src/workspaces.rs:1114`). The project mounts are keyed by the owner the ensure names, never by the slot, so a slot handed to another member brings that member's entries only (`crates/stratum-runner/src/workspaces.rs:692`).
 
-**Why it is this way.** The per-owner bindings root has the layout `ROOT/<owner hex>/{skills,sockets}` and replaces the single shared skills directory: with a root configured the worker's skills directory is `<root>/<owner hex>/skills` and its member-apps directory `<root>/<owner hex>/sockets`; without one the skills directory falls back to the shared one and no member-apps directory exists (`crates/stratum-runner/src/workspaces.rs:672`, `crates/stratum-runner/src/workspaces.rs:676`). The runner refuses to start with a bindings root and a shared skills directory together, or with a root that overlaps another mounted path (`crates/stratum-runner/src/cli.rs:326`, `crates/stratum-runner/src/cli.rs:341`). A slot's isolation is therefore of data (the filesystem and the three member directories) and of reach (per-owner sockets), and the two are keyed differently.
+**Why it is this way.** The per-owner bindings root has the layout `ROOT/<owner hex>/{skills,sockets}` and replaces the single shared skills directory: with a root configured the worker's skills directory is `<root>/<owner hex>/skills` and its member-apps directory `<root>/<owner hex>/sockets`; without one the skills directory falls back to the shared one and no member-apps directory exists (`crates/stratum-runner/src/workspaces.rs:675`, `crates/stratum-runner/src/workspaces.rs:679`). The runner refuses to start with a bindings root and a shared skills directory together, or with a root that overlaps another mounted path (`crates/stratum-runner/src/cli.rs:326`, `crates/stratum-runner/src/cli.rs:341`). A slot's isolation is therefore of data (the filesystem and the three member directories) and of reach (per-owner sockets), and the two are keyed differently.
 
 ## WK-04.7 The egress bridge directory
 

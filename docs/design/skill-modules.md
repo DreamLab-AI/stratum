@@ -6,6 +6,8 @@
 
 **Asked for by the operator on 19 December 2026 and built the same day. Unreleased, and not yet mounted in a workspace on a host.** Extends D09 (the skill store), D20 (a capability is installed independently) and D13 (each Agentbox capability gets a recorded answer). No earlier written proposal was found in the Stratum or Agentbox decision packs; this page is the record.
 
+**Status re-verified 20 December 2026.** Released in `0.1.0-alpha.30` (`skills/` and `stratum-skills build --module` are in the tag); still not mounted in a workspace on a host.
+
 A Stratum node ships no skills of its own. The [migration catalogue](../../deploy/skills/catalogue.toml) names 132 Agentbox skills and carries 15 of them from an Agentbox source archive; the other names are slots that only a project's reviewed replacement may fill. One project has written 117 such replacements natively for Stratum. Some of them need nothing that project owns: a checkout and `git`, a GitHub token, Node. A node run by anyone else cannot have them, because the text sits in a private repository.
 
 **Decision.** This repository publishes skills in **modules** under [`skills/`](../../skills/README.md). A module is a directory with a `catalogue.toml` and one complete directory per skill. No module is installed by default: the node administrator names the modules to include when building a store, and that choice is the review. A skill is published only when it passes all five tests below; every other skill keeps a recorded disposition in the register, so nothing is dropped silently.

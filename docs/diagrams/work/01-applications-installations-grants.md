@@ -18,7 +18,7 @@ sources:
   - crates/stratum-store/src/installation.rs
   - crates/stratum-store/src/app_key.rs
   - crates/stratum-controller/src/convert.rs
-verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 

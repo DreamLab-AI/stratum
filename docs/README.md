@@ -21,7 +21,9 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 - [Workspace defaults](guides/workspace-defaults.md): the tools and instructions every interactive workspace ships with.
 - [Project mounts](guides/project-mounts.md): bind host project directories into a workspace.
 - [Multi-repo workspaces](guides/multi-repo-workspaces.md): several git repositories as one workspace with `meta`.
+- [Audit checkpoints](guides/audit-checkpoints.md): notice an audit log that was cut short or rewritten.
 - [Host status ledger](status.md): how far each part has run on a real host, release by release.
+- [Kanban agent responder](guides/agent-responder.md): simulation only; what a live trial would need ([decision D33](design/agent-responder.md), [crate page](crates/stratum-responder.md)).
 - [Deployment and recovery](../deploy/README.md): the host deployment guide.
 
 ## A developer changing the code

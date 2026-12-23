@@ -299,7 +299,7 @@ pub(crate) struct HeldWorker {
 /// The optional workspace-worker additions a workstation node turns on and
 /// a slimmer node leaves off: sidecar sockets, the skill store, a cache,
 /// credential and member-skill directory per slot, `/etc/hosts` entries
-/// for the sidecars, and sizes
+/// for the sidecars, CDI devices (a GPU), and sizes
 /// above the `workspace/1` defaults. The default adds nothing, so a worker
 /// is created exactly as before.
 #[derive(Debug, Clone, Default)]
@@ -323,6 +323,9 @@ pub struct WorkspaceExtras {
     pub member_skills_root: Option<String>,
     /// `name:ip` entries for the worker's `/etc/hosts`.
     pub extra_hosts: Vec<String>,
+    /// CDI device names ([`crate::cdi`]) given to every workspace worker;
+    /// empty, the default, gives none.
+    pub cdi_devices: Vec<String>,
     /// Sizes before the runner's ceilings clamp them.
     pub sizing: crate::profile::WorkspaceSizing,
 }

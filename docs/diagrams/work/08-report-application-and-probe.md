@@ -18,7 +18,7 @@ sources:
   - crates/stratum-e2e/tests/e2e/support/binaries.rs
   - deploy/Dockerfile
   - crates/stratum-work-wire/src/proxy.rs
-verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -176,4 +176,4 @@ flowchart LR
 
 **Why it is this way.** The manifest names the image by digest and approval checks that the runner holds exactly that image, so what the operator reviewed is what runs. The shipped manifests carry an all-zero `image_id` as a placeholder, to be replaced with the id of the image the tenant daemon reports before approval (`crates/stratum-report/manifests/report.json:4`, `crates/stratum-report/manifests/probe.json:4`).
 
-**Debt:** the version `0.1.0-alpha.28` is written as a literal in each shipped manifest and again in the build instructions' image tag. The files do not read it from one place (`crates/stratum-report/manifests/report.json:3`, `deploy/Dockerfile:23`).
+**Debt:** the version `0.1.0-alpha.30` is written as a literal in each shipped manifest and again in the build instructions' image tag. The files do not read it from one place (`crates/stratum-report/manifests/report.json:3`, `deploy/Dockerfile:23`).

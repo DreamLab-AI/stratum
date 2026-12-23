@@ -19,7 +19,7 @@ sources:
   - crates/stratum-controller/src/api/admin.rs
   - crates/stratum-node-cli/src/setup.rs
   - crates/stratum-node-cli/src/guide.rs
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers
@@ -66,10 +66,10 @@ classDiagram
         public_hash() document.rs:136
     }
     class Config {
-        listen_address() config.rs:186
-        backup_dir() config.rs:197
-        age_recipients() config.rs:203
-        max_tenants() config.rs:231
+        listen_address() config.rs:195
+        backup_dir() config.rs:206
+        age_recipients() config.rs:212
+        max_tenants() config.rs:240
     }
     Schema --> FieldDescriptor
     FieldDescriptor --> ApplyClass
@@ -210,4 +210,4 @@ flowchart TB
 
 **Invariant:** backup recipients must be post-quantum hybrid `age1pq` keys, checked structurally without the `age` crate; a classical `age1` recipient is refused with its own error (`crates/stratum-node-config/src/recipient.rs:101`, `crates/stratum-node-config/src/rules.rs:173`).
 
-D02's three callers are the controller (this topic), the CLI (`crates/stratum-node-cli/src/setup.rs:329`, `crates/stratum-node-cli/src/guide.rs:266`) and the setup page; the diagram shows the CLI and setup page as one route.
+D02's three callers are the controller (this topic), the CLI (`crates/stratum-node-cli/src/setup.rs:329`, `crates/stratum-node-cli/src/guide.rs:270`) and the setup page; the diagram shows the CLI and setup page as one route.

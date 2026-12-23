@@ -6,8 +6,9 @@ use super::{
     Deserialize, Extension, IntoResponse, Posted, Refusal, RequestCtx, Response, State, StatusCode,
     Store, UnixTime, WakeCause,
 };
-use stratum_node_core::{ManifestProfile, OperationId};
+use stratum_node_core::{ManifestProfile, NostrSecretKey, OperationId};
 use stratum_store::SidecarOperation;
+use stratum_work_wire::attest;
 use stratum_work_wire::proxy::{Invocation, ToolReply};
 use tokio::sync::oneshot;
 
@@ -123,22 +124,72 @@ pub(super) async fn change(State(app): State<App>, Extension(ctx): Ctx) -> Respo
 }
 
 mod provider;
+mod voice;
+pub(in crate::api) use voice::available as voice_available;
+
+#[derive(Clone, Copy)]
+enum Route {
+    Installation,
+    Voice,
+}
+
+/// Adds the controller's signed attestation of the frame's owner,
+/// generation, dispatch, tool and operation (`attest`), and of what the
+/// call does: the digest of the signed `stratum_provider.data_class`,
+/// `input_type` and the JSON value its `input` string holds
+/// ([`attest::call_digest`]), omitted when `data_class` is absent or the
+/// input is not canonical JSON. So a service behind the operator broker
+/// can check them against this key rather than believe the broker.
+/// Returns `None`, and the frame is not sent, if a field is missing or no
+/// randomness is available.
+fn attested(frame: &mut serde_json::Value, key: &NostrSecretKey, now: UnixTime) -> Option<()> {
+    let mut aux = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(aux.as_mut_slice()).ok()?;
+    let q = &frame["request"]["stratum_provider"];
+    let op = q["input_type"].as_str().map(str::to_owned);
+    let call = q["data_class"].as_str().and_then(|space| {
+        let input = serde_json::from_str(q["input"].as_str()?).ok()?;
+        attest::call_digest(space, op.as_deref(), &input)
+    });
+    let json = attest::sign(
+        key,
+        &attest::Dispatch {
+            actor: frame["owner"].as_str()?,
+            generation: frame["generation"].as_u64()?,
+            dispatch: frame["dispatch"].as_str()?,
+            tool: frame["tool"].as_str()?,
+            op: op.as_deref(),
+            call: call.as_deref(),
+        },
+        now,
+        &aux,
+    )
+    .ok()?;
+    frame["attestation"] = json.into();
+    Some(())
+}
 
 struct Wait {
+    voice: Option<voice::Kind>,
     shared: Option<serde_json::Value>,
     lease: String,
     answer: oneshot::Receiver<ToolReply>,
 }
 
-fn submit(app: &App, ctx: &RequestCtx) -> Result<Wait, Refusal> {
-    let id = installation_in_path(ctx, "/invoke")?;
+fn submit(app: &App, ctx: &RequestCtx, route: Route) -> Result<Wait, Refusal> {
     let owner = signer_of(ctx, app.clock.now())?;
     let _guard = app.owners().blocking_lock(owner);
     let mut core = app.core();
     let now = app.clock.now();
-    let Posted { mutation, request } =
-        posted::<Call>(&core.store, ctx, now, |r| r.operation_id.clone())?
+    let (id, Posted { mutation, request }, voice) = if matches!(route, Route::Voice) {
+        let (id, post, kind) = voice::prepare(app, &core.store, ctx, now)?;
+        (id, post, Some(kind))
+    } else {
+        let id = installation_in_path(ctx, "/invoke")?;
+        let post = posted::<Call>(&core.store, ctx, now, |r| r.operation_id.clone())?
             .map_err(|_| ApiError::conflict("operation already submitted"))?;
+        (id, post, None)
+    };
     let row = core
         .store
         .installation(&id)?
@@ -201,6 +252,7 @@ fn submit(app: &App, ctx: &RequestCtx) -> Result<Wait, Refusal> {
         })?
         .ok_or_else(|| ApiError::conflict("sidecar busy or offline"))?;
     Ok(Wait {
+        voice,
         shared,
         lease: lease.id().to_owned(),
         answer,
@@ -208,8 +260,21 @@ fn submit(app: &App, ctx: &RequestCtx) -> Result<Wait, Refusal> {
 }
 
 pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    dispatch(app, ctx, Route::Installation).await
+}
+
+pub(super) async fn session_voice(State(app): State<App>, Extension(ctx): Ctx) -> Response {
+    let mut response = dispatch(app, ctx, Route::Voice).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn dispatch(app: App, ctx: std::sync::Arc<RequestCtx>, route: Route) -> Response {
     let worker = app.clone();
-    let wait = match tokio::task::spawn_blocking(move || submit(&worker, &ctx)).await {
+    let wait = match tokio::task::spawn_blocking(move || submit(&worker, &ctx, route)).await {
         Ok(Ok(wait)) => wait,
         Ok(Err(e)) => return e.into_response(),
         Err(e) => return ApiError::internal(&e).into_response(),
@@ -217,7 +282,10 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
     let Ok(Ok(mut reply)) = tokio::time::timeout(crate::broker::TIMEOUT, wait.answer).await else {
         return ApiError::conflict("no answer, the operation may have run").into_response();
     };
-    if let Some(shared) = wait.shared.filter(|_| !reply.failed) {
+    if wait.voice.is_some() && (reply.failed || wait.shared.is_none()) {
+        return voice::unavailable().into_response();
+    }
+    if let Some(mut shared) = wait.shared.filter(|_| !reply.failed) {
         if reply.output != serde_json::json!({"dispatch":true}) {
             return ApiError::conflict("provider dispatch refused").into_response();
         }
@@ -233,11 +301,19 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
                     return false;
                 };
                 live(&core.store, &check, &lease, check.clock.now()).unwrap_or(false)
+                    && (wait.voice.is_none()
+                        || voice::eligible(&core.store, lease.owner(), lease.generation())
+                            .unwrap_or(false))
             })
             .await,
             Ok(true)
         ) {
             return ApiError::conflict("lease ended").into_response();
+        }
+        if let Some(key) = &app.provider_attestation {
+            if attested(&mut shared, key, app.clock.now()).is_none() {
+                return ApiError::conflict("provider unavailable").into_response();
+            }
         }
         let Some(output) = provider::request(path, &shared).await else {
             return ApiError::conflict("provider refused or unavailable").into_response();
@@ -253,7 +329,94 @@ pub(super) async fn invoke(State(app): State<App>, Extension(ctx): Ctx) -> Respo
         if !live(&core.store, app, &lease, now)? {
             return Err(ApiError::conflict("lease ended").into());
         }
+        if let Some(kind) = wait.voice {
+            if !voice::eligible(&core.store, lease.owner(), lease.generation())?
+                || !kind.valid(&reply.output)
+            {
+                return Err(voice::unavailable().into());
+            }
+            return Ok(json(StatusCode::OK, &reply.output));
+        }
         Ok(json(StatusCode::OK, &reply))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attest, attested, NostrSecretKey, UnixTime};
+
+    /// The attestation added to a provider frame names exactly the frame's
+    /// owner, generation, dispatch, tool and operation, signed by the
+    /// controller's key; the rest of the frame is untouched.
+    #[test]
+    fn a_provider_frame_carries_the_controllers_attestation_of_its_identity() {
+        let key = NostrSecretKey::from_hex(&"05".repeat(32)).expect("key");
+        let owner = "ab".repeat(32);
+        let dispatch = "cd".repeat(16);
+        let mut frame = serde_json::json!({
+            "owner":owner, "generation":6, "application":"app", "installation":"inst",
+            "lease":"l", "dispatch":dispatch, "tool":"shared_memory",
+            "request":{"stratum_provider":{"revision":1,"data_class":"team-alpha",
+                "input_type":"put","input":"{ \"value\" : \"meet at ten\" }"}},
+        });
+        let before = frame.clone();
+        let now = UnixTime::from_secs(1_800_000_000);
+        attested(&mut frame, &key, now).expect("attested");
+        let json = frame["attestation"]
+            .as_str()
+            .expect("attestation")
+            .to_owned();
+        frame.as_object_mut().expect("object").remove("attestation");
+        assert_eq!(frame, before, "nothing else changes");
+        let seen = attest::verify(&json, &key.public(), now).expect("verifies");
+        assert_eq!(
+            (
+                seen.actor,
+                seen.generation,
+                seen.dispatch,
+                seen.tool,
+                seen.op,
+                seen.call
+            ),
+            (
+                owner.clone(),
+                6,
+                dispatch.clone(),
+                "shared_memory".to_owned(),
+                Some("put".to_owned()),
+                // What the broker forwards: the parsed input, which the
+                // store re-encodes canonically.
+                attest::call_digest(
+                    "team-alpha",
+                    Some("put"),
+                    &serde_json::json!({"value":"meet at ten"})
+                )
+            )
+        );
+        // A plain-text input (a speech request) or a missing data class is
+        // signed without a call binding, not refused.
+        for request in [
+            serde_json::json!({"stratum_provider":{"data_class":"private","input":"Ready."}}),
+            serde_json::json!({"stratum_provider":{"input_type":"put","input":"{}"}}),
+        ] {
+            let mut frame = serde_json::json!({
+                "owner":owner, "generation":6, "dispatch":dispatch,
+                "tool":"shared_speech", "request":request,
+            });
+            attested(&mut frame, &key, now).expect("attested");
+            let seen = attest::verify(
+                frame["attestation"].as_str().expect("attestation"),
+                &key.public(),
+                now,
+            )
+            .expect("verifies");
+            assert_eq!(seen.call, None);
+        }
+        let mut broken = serde_json::json!({"owner":"x","generation":"six"});
+        assert!(
+            attested(&mut broken, &key, now).is_none(),
+            "a malformed frame is not signed"
+        );
+    }
 }

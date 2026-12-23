@@ -18,11 +18,16 @@ sources:
   - crates/stratum-node-core/src/memory.rs
   - docs/design/ADR.md
   - docs/guides/team-memory.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+  - docs/design/single-owner-memory-pool.md
+  - deploy/workhorse/profile.toml
+  - deploy/examples/owner-single-pool.profile.inc.toml
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
-`stratum-memory` is one process per member: an MCP server over a Unix socket, backed by a Postgres database with the RuVector extension (`crates/stratum-memory/src/main.rs:1`). D16 keeps two memories distinct. Tenant memory is this server's own table in a database of the member's own. Shared memory is an operator's existing corpus written by a governed server, which this server may read but does not write (`docs/design/ADR.md:99`, `docs/design/ADR.md:101`).
+`stratum-memory` is one process per member: an MCP server over a Unix socket, backed by a Postgres database with the RuVector extension (`crates/stratum-memory/src/main.rs:1`). D16 keeps two memories distinct. Tenant memory is this server's own table in a database of the member's own. Shared memory is an operator's existing corpus written by a governed server, which this server may read but does not write (`docs/design/ADR.md:103`, `docs/design/ADR.md:105`).
+
+D16 was amended on 19 December 2026 for single-owner nodes: there the governed server may be the workspace's only memory, and the member's `stratum-memory` is not started (`docs/design/ADR.md:99`, `docs/design/single-owner-memory-pool.md:5`). The workhorse profile declares this server in its `member-memory` feature rather than in the registry (`deploy/workhorse/profile.toml:64`), so the single-pool include's `shared-memory` feature, which `replaces` it, takes the server away from every harness (`deploy/examples/owner-single-pool.profile.inc.toml:30`, `deploy/examples/owner-single-pool.profile.inc.toml:32`). A node with more than one member keeps each member's own store.
 
 The server tells the two apart by the table's shape. With `--schema auto`, a `public.memory_entries` table that has an `embedding` column is the shared layout and anything else is this server's own (`crates/stratum-memory/src/main.rs:652`). Policy lives in `guard.rs` as pure functions so it can be tested without Postgres, and `main.rs` calls `admit` before any argument is read (`crates/stratum-memory/src/guard.rs:94`, `crates/stratum-memory/src/main.rs:953`).
 
@@ -30,9 +35,9 @@ Three optional modes widen the surface: pinned semantic recall for a tenant (`te
 
 This topic does not cover how the controller verifies a grant and signs the answer (the wire shapes are in `crates/stratum-node-core/src/memory.rs`, and the checks are the node's), or the Postgres provisioning.
 
-**Drift (D16 vs code):** D16 item 7 says the tenant schema has no vector column today and that semantic search is Step 4c work (`docs/design/ADR.md:105`), while `tenant_vectors::init` adds a vector, a pin and a digest column when the flag is set (`crates/stratum-memory/src/tenant_vectors.rs:8`).
+**Drift (D16 vs code):** D16 item 7 says the tenant schema has no vector column today and that semantic search is Step 4c work (`docs/design/ADR.md:109`), while `tenant_vectors::init` adds a vector, a pin and a digest column when the flag is set (`crates/stratum-memory/src/tenant_vectors.rs:8`).
 
-**Open:** D16 says Step 4e needs caller identity at the service socket, which neither implementation has (`docs/design/ADR.md:111`), and the member socket defaults to mode 0666 with only its directory scoping access (`crates/stratum-memory/src/main.rs:127`).
+**Open:** D16 says Step 4e needs caller identity at the service socket, which neither implementation has (`docs/design/ADR.md:115`), and the member socket defaults to mode 0666 with only its directory scoping access (`crates/stratum-memory/src/main.rs:127`).
 
 ## For the business
 
@@ -67,7 +72,7 @@ flowchart TB
 
 **What it shows.** The mode comes from the schema flag and the table's shape. Write permission is a function of the mode and one of three states: refused, owned or unsafe.
 
-**Why it is this way.** D16 puts one writer on shared memory so two writers are never live against one corpus (`docs/design/ADR.md:101`). `--own-database` is the honest escape for a database that is the member's own, and it keeps D16's one-writer rule (`crates/stratum-memory/src/guard.rs:41`).
+**Why it is this way.** D16 puts one writer on shared memory so two writers are never live against one corpus (`docs/design/ADR.md:105`). `--own-database` is the honest escape for a database that is the member's own, and it keeps D16's one-writer rule (`crates/stratum-memory/src/guard.rs:41`).
 
 **Debt:** several rules of the governed server are deliberately not reproduced here, so with the unsafe flag an upsert replaces metadata wholesale and a delete removes every row for a namespace and key whatever wrote it (`crates/stratum-memory/src/main.rs:49`).
 
@@ -96,7 +101,7 @@ sequenceDiagram
 
 **What it shows.** Policy is checked first. A refused write returns a normal tool result marked as a failure, with text that points at the governed service, and no SQL has run.
 
-**Why it is this way.** D16 item 4 requires every tool call to say whether it worked, in both modes (`docs/design/ADR.md:102`). A configured embedder that fails refuses the store and writes nothing, because a row with no vector would be invisible to semantic search (`crates/stratum-memory/src/guard.rs:488`).
+**Why it is this way.** D16 item 4 requires every tool call to say whether it worked, in both modes (`docs/design/ADR.md:106`). A configured embedder that fails refuses the store and writes nothing, because a row with no vector would be invisible to semantic search (`crates/stratum-memory/src/guard.rs:488`).
 
 **Debt:** with no embedder configured, a store proceeds and writes a row with no embedding, which the file's own header lists among the gaps it chose not to close (`crates/stratum-memory/src/main.rs:47`).
 
@@ -211,3 +216,5 @@ flowchart TB
 **Invariant:** the team request type refuses unknown fields, so a broker call carries exactly the fields it was built with (`crates/stratum-memory/src/team.rs:89`).
 
 **Open:** the broker contract lists roles of reader, contributor and curator by operation (`docs/guides/team-memory.md:22`), and where those roles are granted to a member was not read in this topic's sources.
+
+**Debt:** no broker is shipped in this repository: the team store trusts the actor, generation, role and expiry its caller supplies (`crates/stratum-memory/src/team.rs:89`), the only guard is the private socket's mode, and the guide warns that a process with that socket can assert any role (`docs/guides/team-memory.md:5`).

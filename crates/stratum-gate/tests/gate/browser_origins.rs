@@ -1713,3 +1713,30 @@ async fn d28_session_browser_origins_allows_attach_cors_and_browser_ws_ticket() 
         forwarded[1].headers
     );
 }
+
+#[tokio::test]
+async fn voice_is_an_exact_session_only_post() {
+    let h = Harness::start_with(
+        |o| o,
+        |d| {
+            d.browser_origins = Some(vec![OTHER.to_owned()]);
+            d.session_browser_origins = Some(vec![FORUM.to_owned()]);
+        },
+    )
+    .await;
+    let path = "/api/v1/sessions/voice";
+    let body = br#"{"op":"speak","voice":"jarvis","text":"hello"}"#;
+    for (origin, status) in [(OTHER, 403), (FORUM, 204)] {
+        let pre=format!("OPTIONS {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\n\r\n");
+        assert_eq!(send(h.addr, pre.as_bytes()).await.status, status);
+        let auth = sign(&h.a, "POST", path, Some(body), h.now());
+        let req=format!("POST {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nOrigin: {origin}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",body.len(),std::str::from_utf8(body).unwrap());
+        let r = send(h.addr, req.as_bytes()).await;
+        assert_eq!(r.status, if origin == FORUM { 200 } else { 403 });
+        assert_eq!(
+            r.header("access-control-allow-origin"),
+            (origin == FORUM).then_some(FORUM)
+        );
+    }
+    assert_eq!(h.controller.tenant_requests().len(), 1);
+}

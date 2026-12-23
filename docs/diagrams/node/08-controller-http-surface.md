@@ -3,7 +3,7 @@ id: ND-08
 title: The controller's HTTP surface
 area: node
 governing: [docs/design/DDD.md, docs/crates/stratum-controller.md, docs/design/ADR.md]
-adrs: [D03, D06, D08]
+adrs: [D03, D06, D08, D28]
 sources:
   - crates/stratum-controller/src/api/mod.rs
   - crates/stratum-controller/src/api/admin.rs
@@ -18,7 +18,8 @@ sources:
   - crates/stratum-controller/src/api/error.rs
   - crates/stratum-controller/src/api/policy.rs
   - crates/stratum-controller/src/api/bootstrap.rs
-verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
+  - crates/stratum-controller/src/api/sessions.rs
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers
@@ -50,7 +51,7 @@ flowchart TB
         T2["member routes merged: installations, sessions,<br/>memory, steward<br/>tenant.rs:335"]
     end
     subgraph GS["gate.sock: gate.rs"]
-        G1["GET internal directory, HEAD is 405<br/>gate.rs:315"]
+        G1["GET internal directory, HEAD is 405<br/>gate.rs:320"]
     end
     subgraph PS["proxy.sock: proxy.rs"]
         P1["leases, exchange, results, secret release<br/>proxy.rs:57"]
@@ -67,9 +68,11 @@ flowchart TB
 
 **Why it is this way.** Separating the routers by socket means that the gate and the proxy, which are the least-trusted callers, can reach only their own routes. The proxy and egress routers are wrapped in `internal_socket`, which pauses the head deadline for the long poll and adds the security headers (`crates/stratum-controller/src/api/mod.rs:153`). The proxy comment is explicit: never put these routes on the loopback or tenant router (`crates/stratum-controller/src/api/proxy.rs:9`).
 
-The loopback and tenant routers answer a wrong method as 404 (`crates/stratum-controller/src/api/mod.rs:213`, `crates/stratum-controller/src/api/tenant.rs:340`), while the gate socket answers `HEAD` on its one route as 405 with `Allow: GET`, because axum would otherwise run the `GET` handler and record a gate report (`crates/stratum-controller/src/api/gate.rs:292`, `crates/stratum-controller/src/api/gate.rs:295`), and the proxy socket answers `HEAD` on the lease route as 405 (`crates/stratum-controller/src/api/proxy.rs:57`).
+The loopback and tenant routers answer a wrong method as 404 (`crates/stratum-controller/src/api/mod.rs:213`, `crates/stratum-controller/src/api/tenant.rs:340`), while the gate socket answers `HEAD` on its one route as 405 with `Allow: GET`, because axum would otherwise run the `GET` handler and record a gate report (`crates/stratum-controller/src/api/gate.rs:297`, `crates/stratum-controller/src/api/gate.rs:300`), and the proxy socket answers `HEAD` on the lease route as 405 (`crates/stratum-controller/src/api/proxy.rs:57`).
 
 **Invariant:** the tenant socket authenticates every request itself, whatever the gate checked before forwarding it (`crates/stratum-controller/src/api/tenant.rs:5`).
+
+The browser session path (D28) is the one request on `tenant.sock` that carries no signature. `POST /api/v1/sessions/attach` is signed as before and mints a single-use ticket, recording the browser origin the gate attested in a header of its own (`crates/stratum-controller/src/api/sessions.rs:460`). A WebSocket upgrade of `/api/v1/sessions/stream` with no `Authorization` but with that origin header is authenticated by the ticket instead: the controller refuses an origin that is neither the canonical origin nor listed in `node.session_browser_origins`, takes the ticket from `Sec-WebSocket-Protocol`, and redeems it only for the origin it was minted for (`crates/stratum-controller/src/api/sessions.rs:760`, `:773`, `:790`).
 
 ## ND-08.2 Request context and authentication
 

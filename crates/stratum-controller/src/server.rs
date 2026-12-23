@@ -269,6 +269,37 @@ pub struct ServeOptions {
     memory_prune_interval: Duration,
     host_addresses: Vec<stratum_node_core::Cidr>,
     provider_socket: Option<PathBuf>,
+    provider_attestation_key: Option<PathBuf>,
+    checkpoint_dir: Option<PathBuf>,
+    checkpoint_poll: Duration,
+    pub(crate) session_voice: Option<SessionVoice>,
+}
+
+/// Operator pins for a private speech broker. Each ID names one approved application.
+#[derive(Clone, Debug)]
+pub struct SessionVoice {
+    pub(crate) revision: std::num::NonZeroU64,
+    pub(crate) speech: stratum_node_core::ApplicationId,
+    pub(crate) transcription: stratum_node_core::ApplicationId,
+}
+
+impl std::str::FromStr for SessionVoice {
+    type Err = &'static str;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let invalid = "expected revision:speech-application:transcription-application";
+        let mut parts = raw.split(':');
+        let revision = parts.next().and_then(|v| v.parse().ok()).ok_or(invalid)?;
+        let speech = parts.next().and_then(|v| v.parse().ok()).ok_or(invalid)?;
+        let transcription = parts.next().and_then(|v| v.parse().ok()).ok_or(invalid)?;
+        if parts.next().is_some() || speech == transcription {
+            return Err(invalid);
+        }
+        Ok(Self {
+            revision,
+            speech,
+            transcription,
+        })
+    }
 }
 
 impl ServeOptions {
@@ -302,13 +333,54 @@ impl ServeOptions {
             memory_prune_interval: crate::memory::MEMORY_PRUNE_INTERVAL,
             host_addresses: Vec::new(),
             provider_socket: None,
+            provider_attestation_key: None,
+            checkpoint_dir: None,
+            checkpoint_poll: crate::checkpoints::CHECKPOINT_POLL,
+            session_voice: None,
         }
+    }
+
+    /// Enable the session voice adapter. Requires a separate provider socket.
+    #[must_use]
+    pub fn with_session_voice(mut self, voice: SessionVoice) -> Self {
+        self.session_voice = Some(voice);
+        self
     }
 
     /// Enable member-signed shared tools via a private operator broker.
     #[must_use]
     pub fn with_provider_socket(mut self, path: PathBuf) -> Self {
         self.provider_socket = Some(path);
+        self
+    }
+
+    /// Sign each provider dispatch with the secret key in `path` (an
+    /// owner-only file holding 64 hex digits or an nsec), adding an
+    /// `attestation` to the frame sent over the provider socket, so that a
+    /// service behind the broker can check the actor, generation, dispatch
+    /// and operation against this key. Without it the frame is unchanged.
+    #[must_use]
+    pub fn with_provider_attestation_key(mut self, path: PathBuf) -> Self {
+        self.provider_attestation_key = Some(path);
+        self
+    }
+
+    /// Writes a signed checkpoint of the audit log's end into `dir` once a
+    /// day (UTC), as `audit-checkpoint-<YYYY-MM-DD>.json`. `dir` must
+    /// exist: a missing one is reported and not created, since it is meant
+    /// to be a mount of another machine's storage. Without it none is
+    /// written.
+    #[must_use]
+    pub fn with_audit_checkpoint_dir(mut self, dir: PathBuf) -> Self {
+        self.checkpoint_dir = Some(dir);
+        self
+    }
+
+    /// Replaces how often the node looks whether the day's checkpoint is
+    /// written, ten minutes by default. For tests.
+    #[must_use]
+    pub fn with_audit_checkpoint_poll(mut self, interval: Duration) -> Self {
+        self.checkpoint_poll = interval;
         self
     }
 
@@ -618,6 +690,9 @@ pub(crate) struct AppInner {
     pub(crate) state_dir: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) image_digests: Option<BTreeMap<String, String>>,
+    /// Where the daily audit checkpoint is written, if anywhere.
+    pub(crate) checkpoint_dir: Option<PathBuf>,
+    pub(crate) checkpoint_poll: Duration,
     pub(crate) backup_testing: BackupTesting,
     /// The names of the backups being deleted now: one deletion of a name
     /// at a time, on every kind of node (see `api::backups`).
@@ -644,6 +719,9 @@ pub(crate) struct AppInner {
     /// one when a configuration is applied. Empty when none were given.
     pub(crate) host_addresses: Vec<stratum_node_core::Cidr>,
     pub(crate) provider_socket: Option<PathBuf>,
+    /// The key that signs provider dispatch attestations, if configured.
+    pub(crate) provider_attestation: Option<Arc<stratum_node_core::NostrSecretKey>>,
+    pub(crate) session_voice: Option<SessionVoice>,
     /// The three work workers' wake-ups.
     pub(crate) work: WorkHandles,
     /// The work engine's in-memory facts for this start: leases launching
@@ -1129,6 +1207,11 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         );
     }
     let federation_tls = load_federation_tls(options.federation_ca_file.as_deref())?;
+    let provider_attestation = options
+        .provider_attestation_key
+        .as_deref()
+        .map(load_provider_attestation_key)
+        .transpose()?;
     if let Some(dir) = &options.memory_grant_dir {
         if !crate::memory::sidecar::grant_dir_fits(dir) {
             return Err(BootError::MemoryGrantDirTooLong);
@@ -1151,6 +1234,8 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         state_dir: options.state_dir,
         clock: options.clock,
         image_digests: options.image_digests,
+        checkpoint_dir: options.checkpoint_dir,
+        checkpoint_poll: options.checkpoint_poll,
         backup_testing: options.backup_testing,
         deleting: Mutex::default(),
         max_body,
@@ -1164,6 +1249,8 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         egress,
         host_addresses: options.host_addresses.clone(),
         provider_socket: options.provider_socket.clone(),
+        provider_attestation,
+        session_voice: options.session_voice.clone(),
         work: WorkHandles::default(),
         work_state: Arc::default(),
         enforce_state: Arc::new(EnforceState::failing_scans(options.enforce_scan_failures)),
@@ -1223,6 +1310,28 @@ async fn setup_pods(
     .await
     .map_err(|_| BootError::Interrupted)??;
     Ok(Some(prepared))
+}
+
+/// Reads the provider attestation key: an owner-only regular file, not a
+/// symbolic link, holding one secret key as 64 hex digits or an nsec.
+fn load_provider_attestation_key(
+    path: &Path,
+) -> Result<Arc<stratum_node_core::NostrSecretKey>, BootError> {
+    let rules = crate::fsutil::ReadRules {
+        owner_only: true,
+        max_len: 128,
+    };
+    let bytes = zeroize::Zeroizing::new(
+        crate::fsutil::read_regular(path, rules)
+            .map_err(|err| BootError::ProviderAttestationKey(err.to_string()))?,
+    );
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| BootError::ProviderAttestationKey("not text".into()))?
+        .trim();
+    stratum_node_core::NostrSecretKey::from_hex(text)
+        .or_else(|_| stratum_node_core::NostrSecretKey::from_nsec(text))
+        .map(Arc::new)
+        .map_err(|_| BootError::ProviderAttestationKey("not a secret key".into()))
 }
 
 fn load_federation_tls(
@@ -1307,6 +1416,11 @@ fn spawn_background(
     let fed_app = app.clone();
     background.push(tokio::spawn(async move {
         crate::federation::run(fed_app).await;
+        Ok(())
+    }));
+    let checkpoint_app = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::checkpoints::run(checkpoint_app).await;
         Ok(())
     }));
     let memory_app = app.clone();

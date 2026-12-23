@@ -26,10 +26,186 @@
 #    tabs, alpha, beta, gamma, delta) without disturbing existing sessions
 #    or ad-hoc user tabs on reconnect. An image without `stratum-sessions`
 #    seeds the same eight tabs imperatively, as before.
+#
+# On a worker given a GPU (the runner's opt-in --workspace-gpu), the NVIDIA
+# driver libraries CDI injected are linked into ~/.stratum-gpu-libs and that
+# directory is prepended to LD_LIBRARY_PATH; without /dev/nvidiactl nothing
+# changes.
 
 set -euo pipefail
 
+# Opt-in expiry for /cache/tmp (register row STRATUM-WORKSPACE-TMPDIR-UNBOUNDED).
+# Off unless STRATUM_CACHE_TMP_EXPIRE_DAYS (a positive whole number of days) is
+# set, in the member's $AUTH_ROOT/env file or the container environment. Unset
+# or empty: nothing runs and nothing is logged. A value that is not a positive
+# integer of at most five digits: one line is logged and nothing is removed.
+#
+# Only direct children of the directory are candidates, and a child is removed
+# only when nothing inside it (itself included) was modified or changed within
+# the period and no file inside it, other than a directory, was read within the
+# period. The change time (ctime) counts because a copy keeps the old
+# modification and access times (cp -a, rsync -a, tar -x) but cannot keep the
+# old ctime: a tree copied in a minute ago is new. For a directory this is the
+# newest ctime anywhere inside it, found by the same walk that looks for a
+# recent modification or read: the walk stops at the first recent entry, and
+# a walk cut short by the time budget counts as recent, so the cost stays
+# within the budget below.
+# Directory access times are ignored on purpose: listing a directory (this scan
+# does) can refresh them under relatime, which would let the scan keep its own
+# entries alive. A child that is a symbolic link is skipped, never followed and
+# never removed; so is a child on another filesystem. The walk never crosses
+# filesystems (find -xdev, rm --one-file-system). A child that any process
+# holds open, or uses as its working directory, is kept (read from
+# /proc/<pid>/fd and /proc/<pid>/cwd; processes of another user cannot be
+# read, and a file mapped but no longer open is not seen). The whole pass has a
+# time budget (STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS, default 600): what is not
+# reached is left for the next attach.
+# The directory is /cache/tmp. No environment variable chooses it: the member's
+# own $AUTH_ROOT/env file is sourced with `set -a`, so every variable in it
+# reaches the background pass, and one that named the directory could point the
+# expiry at /workspace.
+# The function takes the current time (Unix seconds) as its first argument and
+# the directory as an optional second one, and reads no environment variable
+# for either: the caller below passes $(date +%s) and no directory. Only a
+# harness that sources this block (between the BEGIN and END markers, as the
+# GPU test does for its block) can pass a later "now", which a test needs since
+# it cannot make a change time old, or another directory; an env file cannot.
+# What is still read from the environment is STRATUM_CACHE_TMP_EXPIRE_DAYS,
+# the setting itself, and STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS, a bound (both
+# are validated). The pass is started with a cleared environment, a fixed PATH
+# and no BASH_ENV (start_cache_tmp_expiry below), and the --expire-cache-tmp
+# branch fixes PATH and drops BASH_ENV again, so a member's wrapper cannot
+# stand in for `date`, `find` or `rm`. The pass runs as the member, so the
+# worst a member can do is to their own files; this keeps the environment from
+# being the way to do it.
+# BEGIN cache-tmp-expire (deploy/host/tests/cache-tmp-expire-test.sh sources this)
+expire_cache_tmp() {
+  local now="$1" days="${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}"
+  [ -n "$days" ] || return 0
+  stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+  case "$days" in
+    *[!0-9]* | 0* | ??????*)
+      echo "$(stamp) cache-tmp-expire: ignoring STRATUM_CACHE_TMP_EXPIRE_DAYS='${days:0:20}' (want a positive whole number of days, at most 99999); nothing removed"
+      return 0
+      ;;
+  esac
+  local dir="${2:-/cache/tmp}" base
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    echo "$(stamp) cache-tmp-expire: $dir is not a directory; nothing removed"
+    return 0
+  fi
+  base="$(readlink -f -- "$dir")"
+  local budget="${STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS:-600}"
+  case "$budget" in '' | *[!0-9]* | 0*) budget=600 ;; esac
+  local cutoff=$((now - days * 86400)) deadline=$((SECONDS + budget))
+  local root_dev entry dev left kib fresh total=0 count=0 kept=0
+  root_dev="$(stat -c %d -- "$base")"
+
+  # Succeeds when a process has $1 (or anything under it) open or as its cwd.
+  # find walks /proc itself: the open files of every process are never passed
+  # as one argument list, which on a busy host is longer than the kernel
+  # allows; the command then does not run at all and nothing looks in use.
+  # A listing that comes back empty is not believed either (this shell has a
+  # working directory, so a true listing is never empty): the entry is kept.
+  entry_in_use() {
+    local target="$1" l seen=0
+    while IFS= read -r l; do
+      seen=1
+      case "$l" in "$target" | "$target"/*) return 0 ;; esac
+    done < <(find /proc -mindepth 2 -maxdepth 3 \( -path '/proc/[0-9]*/cwd' -o -path '/proc/[0-9]*/fd/*' \) -type l -printf '%l\n' 2>/dev/null || true)
+    [ "$seen" -eq 1 ] || return 0
+    return 1
+  }
+
+  while IFS= read -r -d '' entry; do
+    left=$((deadline - SECONDS))
+    if [ "$left" -le 0 ]; then
+      echo "$(stamp) cache-tmp-expire: time budget of ${budget}s used; the rest is left for the next attach"
+      break
+    fi
+    [ -L "$entry" ] && continue
+    dev="$(stat -c %d -- "$entry" 2>/dev/null)" || continue
+    [ "$dev" = "$root_dev" ] || continue
+    # Any fresh modification or change anywhere inside, or a fresh read of a
+    # file, keeps the entry. A walk cut short by the budget counts as fresh.
+    if ! fresh="$(timeout "$left" find "$entry" -xdev \
+        \( -newermt "@$cutoff" -o -newerct "@$cutoff" \
+        -o \( ! -type d -a -newerat "@$cutoff" \) \) -print -quit 2>/dev/null)"; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [ -n "$fresh" ]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if entry_in_use "$entry"; then
+      kept=$((kept + 1))
+      echo "$(stamp) cache-tmp-expire: kept $entry (in use by a running process)"
+      continue
+    fi
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || continue
+    kib="$(timeout "$left" du -skx -- "$entry" 2>/dev/null | cut -f1)" || kib=0
+    kib="${kib:-0}"
+    # Look again just before removing: a process may have started with it.
+    if entry_in_use "$entry"; then
+      kept=$((kept + 1))
+      echo "$(stamp) cache-tmp-expire: kept $entry (in use by a running process)"
+      continue
+    fi
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || continue
+    if timeout "$left" rm -rf --one-file-system -- "$entry" 2>/dev/null && [ ! -e "$entry" ]; then
+      echo "$(stamp) cache-tmp-expire: removed $entry (${kib} KiB)"
+      total=$((total + kib))
+      count=$((count + 1))
+    else
+      echo "$(stamp) cache-tmp-expire: could not remove all of $entry"
+    fi
+  done < <(find "$base" -mindepth 1 -maxdepth 1 -print0)
+  echo "$(stamp) cache-tmp-expire: removed $count entries, freed ${total} KiB, kept $kept (older than $days days: $base)"
+}
+# END cache-tmp-expire
+
+# Starts one expiry pass in the background, as the attach does. The child gets
+# a cleared environment (`env -i`) holding only a fixed PATH, HOME, LANG and
+# the two expiry settings, never what the member's env file exported (PATH,
+# BASH_ENV, STRATUM_CACHE_TMP_DIR and the like). $1 is this script; $2 and $3
+# are the log and lock files, which only a test passes (an env file cannot).
+# The utilities, bash included, are found on the fixed PATH, which `env -i`
+# applies before it looks the command up (not "$BASH", which the env file,
+# sourced with `set -a`, could overwrite).
+# BEGIN cache-tmp-launch (deploy/host/tests/cache-tmp-expire-test.sh sources this)
+start_cache_tmp_expiry() {
+  local self="$1" log="${2:-/workspace/.stratum/cache-tmp-expire.log}"
+  local lock="${3:-/workspace/.stratum/cache-tmp-expire.lock}"
+  local fixed_path="/usr/local/bin:/usr/bin:/bin"
+  mkdir -p -- "$(dirname -- "$log")"
+  # One pass at a time: a second attach while a pass runs starts none.
+  local expire_lock=()
+  if [ -x /usr/bin/flock ] || [ -x /bin/flock ]; then
+    expire_lock=(flock -n "$lock")
+  fi
+  /usr/bin/env -i PATH="$fixed_path" HOME=/home/stratum LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    STRATUM_CACHE_TMP_EXPIRE_DAYS="${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}" \
+    STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS="${STRATUM_CACHE_TMP_EXPIRE_BUDGET_SECS:-}" \
+    nohup timeout 1800 "${expire_lock[@]}" bash "$self" --expire-cache-tmp \
+    >>"$log" 2>&1 </dev/null &
+}
+# END cache-tmp-launch
+
 SESSION="${1:-main}"
+
+# `stratum-workspace-attach --expire-cache-tmp` runs only the expiry above (the
+# attach below starts it this way, in the background) and exits.
+if [ "$SESSION" = "--expire-cache-tmp" ]; then
+  # Whatever environment this was started with (start_cache_tmp_expiry clears
+  # it, but the script can be run by hand), use the fixed search path.
+  export PATH="/usr/local/bin:/usr/bin:/bin"
+  unset BASH_ENV ENV STRATUM_CACHE_TMP_DIR
+  expire_cache_tmp "$(date +%s)"
+  exit 0
+fi
 TMUX_SOCK="/run/tmux/stratum.sock"
 TMUX_CONF="/etc/stratum/tmux.conf"
 AUTH_ROOT="/workspace/.stratum-auth"
@@ -125,6 +301,13 @@ if [ "$WORKHORSE" = 1 ]; then
     mkdir -p /cache/cargo /cache/npm /cache/npm-global /cache/uv /cache/uv-tools /cache/pip \
       /cache/xdg /cache/tmp /cache/codebase-memory
     export TMPDIR=/cache/tmp
+    # Opt-in expiry of old entries in /cache/tmp. Nothing runs unless the
+    # member or operator sets STRATUM_CACHE_TMP_EXPIRE_DAYS. In the background
+    # and time-bounded, so attach is not delayed; there is no periodic job in
+    # a workspace, so it runs at each attach.
+    if [ -n "${STRATUM_CACHE_TMP_EXPIRE_DAYS:-}" ]; then
+      start_cache_tmp_expiry "$0"
+    fi
   fi
   # codebase-memory's daemon socket wants a directory it owns under a parent
   # that is not world-writable (so not /tmp); the tmpfs home is that, and
@@ -133,6 +316,78 @@ if [ "$WORKHORSE" = 1 ]; then
   # shellcheck disable=SC2174
   mkdir -p -m 0700 "$HOME/.cbm-run"
   mkdir -p /workspace/.stratum
+fi
+
+# GPU (opt-in, the runner's --workspace-gpu): CDI bind-mounts the host's
+# NVIDIA driver libraries into the image's library directory (/usr/lib or its
+# multiarch directory), but the Nix-built programs' glibc reads neither
+# /etc/ld.so.cache nor /usr/lib. That directory also holds the image's own
+# Debian libraries, so it cannot go on LD_LIBRARY_PATH whole. Link only the
+# injected libraries into a directory of the worker's own tmpfs home and
+# prepend that. Without /dev/nvidiactl nothing changes.
+# BEGIN gpu-libs (deploy/host/tests/workspace-attach-gpu-test.sh sources this)
+#
+# gpu_lib_links MOUNTINFO FALLBACK_DIRS LINK_DIR [ROOT]
+# The driver libraries are the files bind-mounted under /usr/lib* or /lib*
+# whose name starts lib and contains .so (read from MOUNTINFO's mount
+# points), with the symlinks beside each that the CDI hooks made
+# (libcuda.so.1 -> libcuda.so.<driver version>). When MOUNTINFO names none,
+# the files and links in FALLBACK_DIRS (space-separated) matching libcuda*,
+# libnvidia*, libnvoptix* and libnvcuvid* are taken. Links each, by its own
+# name, into LINK_DIR (the first of a name wins; 32-bit directories are
+# skipped). ROOT (empty here; a test directory in the test) is prefixed to
+# every mount point. Returns 1 when there was nothing to link.
+gpu_lib_links() {
+  local mountinfo="$1" fallback="$2" link_dir="$3" root="${4:-}"
+  local -a found=()
+  local point dir base stem cand dirs
+  if [ -r "$mountinfo" ]; then
+    while read -r _ _ _ _ point _; do
+      case "$point" in *\\* | *..*) continue ;; esac
+      case "$point" in /usr/lib*/lib*.so* | /lib*/lib*.so*) ;; *) continue ;; esac
+      # 32-bit copies share the 64-bit names; they must not replace them.
+      case "$point" in /usr/lib32/* | /lib32/* | */i386-linux-gnu/*) continue ;; esac
+      point="$root$point"
+      [ -f "$point" ] || continue
+      found+=("$point")
+      dir=${point%/*}
+      base=${point##*/}
+      stem=${base%%.so*}.so
+      for cand in "$dir/$stem"*; do
+        if [ -L "$cand" ] && [ "$(readlink -f -- "$cand")" = "$(readlink -f -- "$point")" ]; then
+          found+=("$cand")
+        fi
+      done
+    done <"$mountinfo"
+  fi
+  if [ "${#found[@]}" -eq 0 ]; then
+    read -r -a dirs <<<"$fallback"
+    for dir in "${dirs[@]}"; do
+      for cand in "$dir"/libcuda*.so* "$dir"/libnvidia*.so* "$dir"/libnvoptix*.so* "$dir"/libnvcuvid*.so*; do
+        [ -e "$cand" ] && found+=("$cand")
+      done
+    done
+  fi
+  [ "${#found[@]}" -gt 0 ] || return 1
+  # $link_dir's parent exists, so -m covers the one directory made.
+  # shellcheck disable=SC2174
+  mkdir -p -m 0700 "$link_dir"
+  local seen=" "
+  for cand in "${found[@]}"; do
+    base=${cand##*/}
+    case "$seen" in *" $base "*) continue ;; esac
+    seen="$seen$base "
+    ln -sfn -- "$cand" "$link_dir/$base"
+  done
+}
+# END gpu-libs
+GPU_LIB_DIR="$HOME/.stratum-gpu-libs"
+if [ -e /dev/nvidiactl ] \
+  && gpu_lib_links /proc/self/mountinfo "/usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu" "$GPU_LIB_DIR"; then
+  case ":${LD_LIBRARY_PATH:-}:" in
+    *":$GPU_LIB_DIR:"*) ;;
+    *) export LD_LIBRARY_PATH="$GPU_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+  esac
 fi
 
 # Sidecars are reached by name through the in-container bridge, never through
@@ -303,6 +558,20 @@ JSON
   fi
 fi
 
+# Reconnect only an opted-in member, after projecting the environment and
+# before any tab can run codex resume. Codex owns locking and stale sockets.
+start_codex_daemon() {
+  local settings="${CODEX_HOME:-$HOME/.codex}/app-server-daemon/settings.json"
+  [ "$WORKHORSE" = 1 ] && [ -f "$settings" ] || return 0
+  command -v codex >/dev/null && command -v jq >/dev/null || return 0
+  jq -es 'length == 1 and .[0].remoteControlEnabled == true' "$settings" >/dev/null 2>&1 || return 0
+  # Never take over the attach terminal or require a running daemon to log in.
+  if ! timeout -k 2s 15s codex app-server daemon start </dev/null >/dev/null 2>&1; then
+    echo "Codex daemon start failed. Check codex app-server daemon version." >&2
+  fi
+}
+start_codex_daemon
+
 # Helper: choose default interactive shell (fish if installed, else bash)
 SHELL_BIN="/bin/bash"
 if [ -x /usr/bin/fish ]; then
@@ -339,6 +608,9 @@ push_tmux_environment() {
     tmux -S "$TMUX_SOCK" set-environment -g STRATUM_SKILLS_MEMBER_STORE "$STRATUM_SKILLS_MEMBER_STORE"
   fi
   tmux -S "$TMUX_SOCK" set-environment -g PATH "$PATH"
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    tmux -S "$TMUX_SOCK" set-environment -g LD_LIBRARY_PATH "$LD_LIBRARY_PATH"
+  fi
   # The projected harness configs name secrets as ${VAR}, which each harness
   # expands from its own environment: push every name in the secrets file
   # into the server, so panes see a value changed since the server started.

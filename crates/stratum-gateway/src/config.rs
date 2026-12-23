@@ -16,7 +16,8 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
+use stratum_node_core::DidNostr;
 use zeroize::Zeroizing;
 
 /// Longest path `bind(2)` and `connect(2)` accept for a Unix socket, without
@@ -459,6 +460,94 @@ impl Member {
     }
 }
 
+/// What the gateway does about a tool call that needs a signed decision and
+/// does not cite one that approves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DecisionMode {
+    /// Log what would be refused, and carry the call.
+    #[default]
+    Report,
+    /// Refuse the call.
+    Enforce,
+}
+
+impl DecisionMode {
+    /// The mode as the configuration writes it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+/// The `[tool_decisions]` table: how calls of a tool that needs a decision,
+/// or that has no class, are treated. Without the table the gateway reports.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct ToolDecisions {
+    /// Report (the default) or enforce.
+    pub mode: DecisionMode,
+    /// The public keys, 64 lower-case hex characters each, whose approval
+    /// counts. With none, no decision is accepted.
+    #[serde(deserialize_with = "read_approvers")]
+    pub approvers: BTreeSet<String>,
+    /// Seconds after it is signed that an approval may be used (default
+    /// 3600).
+    pub max_age_secs: u64,
+}
+
+impl Default for ToolDecisions {
+    fn default() -> Self {
+        Self {
+            mode: DecisionMode::Report,
+            approvers: BTreeSet::new(),
+            max_age_secs: 3600,
+        }
+    }
+}
+
+/// Reads `approvers`. What is wrong with an entry is said by its position and
+/// never by its value: the likeliest mistake is a secret key.
+fn read_approvers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let toml::Value::Array(entries) = toml::Value::deserialize(deserializer)? else {
+        return Err(de::Error::custom(
+            "tool_decisions: approvers must be a list; what is there is not shown, as it may be a \
+             secret key",
+        ));
+    };
+    let mut approvers = BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let key = entry
+            .as_str()
+            .filter(|text| DidNostr::from_hex(text).is_ok())
+            .ok_or_else(|| {
+                de::Error::custom(format!(
+                    "tool_decisions: entry {} of approvers is not a public key as 64 lower-case \
+                     hex characters; it is not shown, as it may be a secret key",
+                    index + 1
+                ))
+            })?;
+        approvers.insert(key.to_owned());
+    }
+    Ok(approvers)
+}
+
+impl ToolDecisions {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_age_secs == 0 {
+            return Err(invalid("tool_decisions: max_age_secs must be at least 1"));
+        }
+        Ok(())
+    }
+}
+
 /// A validated gateway configuration.
 ///
 /// Built only by [`Config::parse`] or [`Config::load`], so holding one means
@@ -473,6 +562,7 @@ pub struct Config {
     pub(crate) ca_file: PathBuf,
     pub(crate) consent_file: Option<PathBuf>,
     pub(crate) limits: Limits,
+    pub(crate) tool_decisions: ToolDecisions,
     pub(crate) routes: Vec<Route>,
     pub(crate) members: Vec<Member>,
     /// Set only by the tests' constructor: a `remote` route may then be plain
@@ -494,6 +584,8 @@ struct RawConfig {
     consent_file: Option<PathBuf>,
     #[serde(default)]
     limits: Limits,
+    #[serde(default)]
+    tool_decisions: ToolDecisions,
     #[serde(default)]
     route: Vec<RawRoute>,
     #[serde(default)]
@@ -625,6 +717,7 @@ impl Config {
         let raw: RawConfig =
             toml::from_str(text).map_err(|e| ConfigError::Parse(e.message().to_owned()))?;
         raw.limits.validate()?;
+        raw.tool_decisions.validate()?;
         let socket_mode = parse_mode(&raw.socket_mode)?;
         check_dir_setting("socket_dir", &raw.socket_dir)?;
         check_dir_setting("state_dir", &raw.state_dir)?;
@@ -670,8 +763,8 @@ impl Config {
 
         let mut members = Vec::with_capacity(raw.member.len());
         let mut ids = BTreeSet::new();
-        for entry in raw.member {
-            let member = validate_member(entry, &route_names)?;
+        for (index, entry) in raw.member.into_iter().enumerate() {
+            let member = validate_member(index + 1, entry, &route_names)?;
             if !ids.insert(member.id.clone()) {
                 return Err(invalid(format!("member {} is listed twice", member.id)));
             }
@@ -687,6 +780,7 @@ impl Config {
             ca_file,
             consent_file: raw.consent_file,
             limits: raw.limits,
+            tool_decisions: raw.tool_decisions,
             routes,
             members,
             loopback_remote: rules == Rules::Tests,
@@ -732,6 +826,19 @@ impl Config {
     #[must_use]
     pub fn database_path(&self) -> PathBuf {
         self.state_dir.join("usage.sqlite")
+    }
+
+    /// The decisions already used, `<state_dir>/decisions.sqlite`. The file
+    /// exists only once the gateway has run in enforce mode.
+    #[must_use]
+    pub fn decisions_path(&self) -> PathBuf {
+        self.state_dir.join("decisions.sqlite")
+    }
+
+    /// How calls that need a signed decision are treated.
+    #[must_use]
+    pub fn tool_decisions(&self) -> &ToolDecisions {
+        &self.tool_decisions
     }
 
     /// The file consent is read from, if one is configured.
@@ -1219,13 +1326,15 @@ fn read_key_file(path: &Path) -> Result<Secret, String> {
 }
 
 fn validate_member(
+    position: usize,
     raw: RawMember,
     route_names: &BTreeMap<String, usize>,
 ) -> Result<Member, ConfigError> {
     let id = raw.id;
     if !is_valid_member(&id) {
         return Err(invalid(format!(
-            "member id {id:?} must be 64 lower-case hex characters (the member's public key)"
+            "member {position}: id must be 64 lower-case hex characters (the member's public key); \
+             it is not shown, as it may be a secret key"
         )));
     }
     let short = &id[..8];

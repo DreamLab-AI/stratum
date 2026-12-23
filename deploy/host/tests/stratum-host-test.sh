@@ -995,5 +995,135 @@ printf '#!/bin/sh\necho "stratum-relay 0.1.0-alpha.24"\n' >"$CASE/realdir/stratu
 host_eval 'TU=990; RELAY_BIN='"$CASE"'/linkdir/stratum-relay; RELEASE_VERSION=0.1.0-alpha.24; check_relay; rc=$?; echo "$R_MSG"; exit "$rc"'
 expect "relay_through_a_symlinked_directory_fails_and_is_not_run" "$(rc_is 1)" "$(has 'passes through a symbolic link')"
 
+# ---------------------------------------------------------------------------
+# Item 11: D22's rule on node-shared hub credentials (check_hub). The rule
+# itself is the hub's (crates/stratum-hub, Config::check_tenancy); these cases
+# check how the script calls the hub and reports its answer. With
+# HOST_TEST_HUB_BIN set to a built stratum-hub, the five ruling cases also run
+# against the real binary.
+
+HUBDIR=$CASE/hub
+HUBBIN=$HUBDIR/stratum-hub
+HUBCONF=$HUBDIR/hub.toml
+# fake_hub BODY: a hub stand-in that runs BODY; 0755, like an install.
+fake_hub() {
+    rm -rf -- "$HUBDIR"
+    mkdir -p -- "$HUBDIR"
+    printf '#!/bin/sh\n%s\n' "$1" >"$HUBBIN"
+    chmod 0755 "$HUBBIN"
+    : >"$HUBCONF"
+}
+# hub_check MAX [SETUP]: run check_hub as the script would; RC is its status.
+hub_check() {
+    host_eval 'HUB_BIN='"$HUBBIN"'; HUB_CONFIG='"$HUBCONF"'; MAX_TENANTS='"$1"'; '"${2:-}"'
+        check_hub; rc=$?; echo "$H_MSG"; for n in "${H_NOTES[@]}"; do echo "note: $n"; done; exit "$rc"'
+}
+
+new_case
+fake_hub 'echo "$*" >'"$CASE"'/hub.args; echo /sockets/stratum-hub-9720.sock'
+hub_check 2
+expect "hub_check_passes_when_the_hub_accepts" "$(rc_is 0)" "$(has 'membership.max_tenants = 2')" \
+    "$(t grep -qxF -- "--config $HUBCONF --check --max-tenants 2" "$CASE/hub.args")"
+
+fake_hub 'echo "warning: server consultant holds a credential file (env_file) and declares no scope" >&2; exit 0'
+hub_check 1
+expect "hub_check_passes_on_warnings_from_the_hub" "$(rc_is 0)" "$(has 'note: warning: server consultant')"
+
+fake_hub 'printf "Error: configuration\n\nCaused by:\n    refused by D22: node-shared hub server consultant (scope = \"node\") holds a credential file\n" >&2; exit 1'
+hub_check 2
+expect "hub_check_fails_with_the_hubs_reason" "$(rc_is 1)" "$(has 'refused by D22')" "$(has 'consultant')" \
+    "$(has 'membership.max_tenants = 2')"
+
+# Without --hub-config, item 11 is not applicable only on a host with no hub:
+# neither the hub's configuration nor its unit is installed.
+mkdir -p -- "$CASE/nohub/units"
+host_eval 'HUB_CONFIG=; HUB_DEFAULT_CONFIG='"$CASE"'/nohub/hub.toml; UNIT_DIR='"$CASE"'/nohub/units; check_hub; rc=$?; echo "$H_MSG"; exit "$rc"'
+expect "hub_check_without_a_hub_config_or_a_hub_is_not_applicable" "$(rc_is 2)" "$(has 'no hub on this host')"
+: >"$CASE/nohub/hub.toml"
+host_eval 'HUB_CONFIG=; HUB_DEFAULT_CONFIG='"$CASE"'/nohub/hub.toml; UNIT_DIR='"$CASE"'/nohub/units; check_hub; rc=$?; echo "$H_MSG"; exit "$rc"'
+expect "hub_check_fails_when_a_hub_config_exists_and_none_was_given" "$(rc_is 1)" \
+    "$(has "$CASE/nohub/hub.toml")" "$(has "--hub-config $CASE/nohub/hub.toml --max-tenants")"
+rm -f -- "$CASE/nohub/hub.toml"
+: >"$CASE/nohub/units/stratum-hub.service"
+host_eval 'HUB_CONFIG=; HUB_DEFAULT_CONFIG='"$CASE"'/nohub/hub.toml; UNIT_DIR='"$CASE"'/nohub/units; check_hub; rc=$?; echo "$H_MSG"; exit "$rc"'
+expect "hub_check_fails_when_the_hub_unit_is_installed_and_no_config_was_given" "$(rc_is 1)" \
+    "$(has 'stratum-hub.service')" "$(has '--hub-config')"
+
+fake_hub 'exit 0'
+hub_check ''
+expect "hub_check_needs_max_tenants" "$(rc_is 1)" "$(has 'needs --max-tenants')"
+
+fake_hub 'exit 0'
+chmod 0775 "$HUBBIN"
+hub_check 2
+expect "hub_writable_by_group_fails_and_is_not_run" "$(rc_is 1)" "$(has 'writable by group or others')"
+
+fake_hub 'exit 0'
+hub_check 2 'root_owned() { return 1; }'
+expect "hub_not_owned_by_root_fails_and_is_not_run" "$(rc_is 1)" "$(has 'not root')"
+
+host_run check --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --max-tenants 0
+expect "max_tenants_below_one_is_refused" "$(rc_is 2)" "$(has 'invalid --max-tenants')"
+host_run check --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --hub-config relative/hub.toml
+expect "a_relative_hub_config_is_refused" "$(rc_is 2)" "$(has 'invalid --hub-config')"
+host_run prepare --tenant-user t --node-user n --bridge-parent "$PARENT" --project proj --max-tenants 2
+expect "hub_options_apply_only_to_check" "$(rc_is 2)" "$(has 'apply only to check')"
+
+if [[ -n ${HOST_TEST_HUB_BIN:-} ]]; then
+    # real_hub SCOPE-LINE CREDENTIALS(0 none|1 env_file|2 inline env|3 credential arg|4 plain args) MAX:
+    # write hub.toml for one server `consultant` and run check_hub with the
+    # real binary.
+    real_hub() {
+        rm -rf -- "$HUBDIR"
+        mkdir -p -- "$HUBDIR"
+        install -m 0755 -- "$HOST_TEST_HUB_BIN" "$HUBBIN" 2>/dev/null || { cp -- "$HOST_TEST_HUB_BIN" "$HUBBIN"; chmod 0755 "$HUBBIN"; }
+        {
+            printf 'socket_dir = "%s/sockets"\n[[server]]\nname = "consultant"\nkind = "resident"\ncommand = "/bin/true"\n' "$HUBDIR"
+            [[ -z $1 ]] || printf '%s\n' "$1"
+            if [[ $2 == 1 ]]; then
+                printf 'API_KEY=never-printed\n' >"$HUBDIR/consultant.env"
+                chmod 0600 "$HUBDIR/consultant.env"
+                printf 'env_file = "%s/consultant.env"\n' "$HUBDIR"
+            fi
+            [[ $2 != 2 ]] || printf 'env = { API_KEY = "never-printed" }\n'
+            [[ $2 != 3 ]] || printf 'args = ["--api-key=sk-never-printed"]\n'
+            [[ $2 != 4 ]] || printf 'args = ["-y", "/data-never-printed"]\n'
+        } >"$HUBCONF"
+        hub_check "$3"
+    }
+    real_hub 'scope = "node"' 1 1
+    expect "real_hub_node_scope_credentials_one_tenant_passes" "$(rc_is 0)"
+    real_hub 'scope = "node"' 1 2
+    expect "real_hub_node_scope_credentials_two_tenants_fails" "$(rc_is 1)" "$(has 'D22')" "$(has 'consultant')" \
+        "$(has 'membership.max_tenants')" "$(t lacks "$OUT" never-printed)"
+    real_hub 'scope = "member"' 1 2
+    expect "real_hub_member_scope_credentials_two_tenants_passes" "$(rc_is 0)"
+    real_hub 'scope = "node"' 0 2
+    expect "real_hub_node_scope_without_credentials_two_tenants_passes" "$(rc_is 0)"
+    real_hub '' 1 2
+    expect "real_hub_missing_scope_with_credentials_is_node" "$(rc_is 1)" "$(has 'declares no scope')"
+    real_hub '' 1 1
+    expect "real_hub_missing_scope_is_named_in_a_note" "$(rc_is 0)" "$(has 'note: warning: server consultant')"
+    real_hub 'scope = "node"' 2 2
+    expect "real_hub_node_scope_inline_env_two_tenants_fails" "$(rc_is 1)" "$(has 'D22')" "$(has 'consultant')" \
+        "$(t lacks "$OUT" never-printed)" "$(t lacks "$OUT" API_KEY)"
+    real_hub 'scope = "member"' 2 2
+    expect "real_hub_member_scope_inline_env_two_tenants_passes" "$(rc_is 0)"
+    real_hub 'scope = "node"' 3 2
+    expect "real_hub_node_scope_credential_arg_two_tenants_fails" "$(rc_is 1)" "$(has 'D22')" "$(has 'consultant')" \
+        "$(t lacks "$OUT" never-printed)"
+    real_hub 'scope = "node"' 3 1
+    expect "real_hub_node_scope_credential_arg_one_tenant_passes" "$(rc_is 0)"
+    real_hub 'scope = "member"' 3 2
+    expect "real_hub_member_scope_credential_arg_two_tenants_passes" "$(rc_is 0)"
+    real_hub 'scope = "node"' 4 2
+    expect "real_hub_node_scope_plain_args_two_tenants_warn_and_pass" "$(rc_is 0)" "$(has 'every member')" \
+        "$(t lacks "$OUT" never-printed)"
+    real_hub 'scope = "node"' 4 1
+    expect "real_hub_node_scope_plain_args_one_tenant_passes_quietly" "$(rc_is 0)" "$(t lacks "$OUT" 'every member')"
+    real_hub 'scope = "tenant"' 0 1
+    expect "real_hub_unknown_scope_fails" "$(rc_is 1)" "$(has 'tenant')"
+fi
+
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 ((FAILED == 0))

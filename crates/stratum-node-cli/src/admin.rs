@@ -127,9 +127,13 @@ impl Session {
         let client = self.client()?;
         let ready = readyz(&client)?;
         check_expected_node(ready.node_did, options.expect_node.as_ref())?;
-        let expires_in = match options.expires_in {
-            Some(lifetime) => lifetime.as_secs(),
-            None => configured_lifetime(&client, &key)?,
+        // The configuration is read only when the lifetime is not given;
+        // it also supplies `membership.max_tenants` for the D22 note.
+        let (expires_in, max_tenants) = if let Some(lifetime) = options.expires_in {
+            (lifetime.as_secs(), None)
+        } else {
+            let (ttl, max) = configured_membership(&client, &key)?;
+            (ttl, Some(max))
         };
         self.output().note(&format!(
             "operation id: {operation_id} (to retry after a lost response, pass --operation-id {operation_id})"
@@ -180,6 +184,9 @@ impl Session {
         self.output()
             .line("the invitee runs, with their own key in --key-file or STRATUM_KEY_FILE:")?;
         self.output().line(&format!("  {command}"))?;
+        if let Some(note) = hub_check_note(max_tenants) {
+            self.output().note(&note)?;
+        }
         Ok(exit::OK)
     }
 
@@ -322,17 +329,41 @@ impl Session {
     }
 }
 
-/// Reads `membership.invitation_ttl_secs` from the node's effective
-/// configuration.
-fn configured_lifetime(
+/// Reads `membership.invitation_ttl_secs` and `membership.max_tenants`
+/// from the node's effective configuration.
+fn configured_membership(
     client: &Client,
     key: &stratum_node_core::NostrSecretKey,
-) -> Result<u64, CliError> {
+) -> Result<(u64, u32), CliError> {
     let (config, _raw): (ConfigResponse, Json) = client.get(CONFIG, Some(key))?.into_json()?;
     let document = ConfigDocument::parse(&config.text).map_err(|_| {
         CliError::Protocol("the node's configuration text does not parse".to_owned())
     })?;
-    Ok(u64::from(document.config().invitation_ttl_secs()))
+    let config = document.config();
+    Ok((
+        u64::from(config.invitation_ttl_secs()),
+        config.max_tenants(),
+    ))
+}
+
+/// D22 (ruled 20 December 2026): a node may not admit a second member while
+/// a node-shared hub server holds credentials. The hub is a host daemon the
+/// node does not know about, so the node cannot refuse the admission; the
+/// administrator is given the exact host command that checks it, with the
+/// node's `membership.max_tenants` when it was read. Nothing when that is
+/// 1, since then the node admits no second member.
+fn hub_check_note(max_tenants: Option<u32>) -> Option<String> {
+    let max = match max_tenants {
+        Some(1) => return None,
+        Some(n) => n.to_string(),
+        None => "<membership.max_tenants>".to_owned(),
+    };
+    Some(format!(
+        "D22: the node cannot see a hub on its host. If this host runs stratum-hub, check it \
+         before the invitee joins, on the host as root (a node-shared hub server holding \
+         credentials forbids a second member; stratum-host.sh check item 11 runs the same \
+         check):\n  stratum-hub --check --config /etc/stratum/hub.toml --max-tenants {max}"
+    ))
 }
 
 /// Builds the command line the invitee runs.
@@ -385,6 +416,15 @@ fn shell_word(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that admits one tenant has no second member to refuse.
+    #[test]
+    fn the_d22_note_is_left_out_only_for_a_single_tenant_node() {
+        assert_eq!(hub_check_note(Some(1)), None);
+        assert!(hub_check_note(Some(2)).is_some_and(|n| n.ends_with("--max-tenants 2")));
+        assert!(hub_check_note(None)
+            .is_some_and(|n| n.ends_with("--max-tenants <membership.max_tenants>")));
+    }
 
     #[test]
     fn durations_parse_in_four_units_only() {

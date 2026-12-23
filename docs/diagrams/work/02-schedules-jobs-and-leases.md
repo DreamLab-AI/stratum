@@ -30,7 +30,7 @@ sources:
   - docs/crates/stratum-runner.md
   - crates/stratum-controller/tests/step3b2/work.rs
   - docs/crates/stratum-controller.md
-verified_commit: 04a35c5071231eadd8b29e8afe3378643726474c
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -108,7 +108,7 @@ stateDiagram-v2
 
 **What it shows.** A job is `pending` until a lease claims it, `running` while it holds a current lease, and ends in one of five final states. The transition `running` to `pending` is the retry: the store returns the job with a `next_eligible_at` of 30 seconds after the first attempt and 120 after the second (`crates/stratum-store/src/job.rs:564`, `crates/stratum-store/src/lease.rs:727`). After the third counted attempt it is `failed` instead (`crates/stratum-store/src/lease.rs:705`). The claim is the only way in to `running` (`crates/stratum-store/src/lease.rs:926`), and a result maps to its state in one place (`crates/stratum-store/src/job.rs:239`, `crates/stratum-store/src/lease.rs:1068`).
 
-**Why it is this way.** D06 puts every transition in a local transaction so a restart can reconcile by stable identifiers (ADR D06, `docs/design/ADR.md:26`). An attempt counts once its container has started, not at claim (`crates/stratum-store/src/lease.rs:980`). A create the runner refuses before it began (`create_expired`, `conflict`, `workspace_mismatch`) costs no attempt, and every other refusal counts (`crates/stratum-controller/src/work/launch.rs:515`). A job whose workspace is refused fails at once, because another attempt would meet the same slot (`crates/stratum-store/src/lease.rs:755`).
+**Why it is this way.** D06 puts every transition in a local transaction so a restart can reconcile by stable identifiers (ADR D06, `docs/design/ADR.md:30`). An attempt counts once its container has started, not at claim (`crates/stratum-store/src/lease.rs:980`). A create the runner refuses before it began (`create_expired`, `conflict`, `workspace_mismatch`) costs no attempt, and every other refusal counts (`crates/stratum-controller/src/work/launch.rs:515`). A job whose workspace is refused fails at once, because another attempt would meet the same slot (`crates/stratum-store/src/lease.rs:755`).
 
 **Invariant:** only a `pending` job can be claimed, and one at its attempt ceiling cannot (`crates/stratum-store/src/lease.rs:796`, `crates/stratum-store/src/lease.rs:801`).
 

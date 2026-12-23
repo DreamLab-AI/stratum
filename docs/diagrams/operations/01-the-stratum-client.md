@@ -22,7 +22,7 @@ sources:
   - crates/stratum-node-cli/src/redact.rs
   - crates/stratum-node-cli/src/resume.rs
   - crates/stratum-node-cli/src/session.rs
-verified_commit: 6c5f77fa606da742a674e976cf36ec89feaf80cd
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 
 ## For developers

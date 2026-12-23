@@ -1,6 +1,6 @@
 # stratum-e2e
 
-The end-to-end test crate for Steps 2, 3a and 3b-1. Unpublished (`publish = false`) and holding no library code: its one test target, `e2e`, runs the real programs together.
+The end-to-end test crate for Steps 2, 3a, 3b-1, 3b-2 and 3b-3, with later scenarios for Step 4f (secrets and egress), Step 5b (vault sync) and the administrator listener's bind (E1.1). Unpublished (`publish = false`) and holding no library code: its one test target, `e2e`, runs the real programs together.
 
 Diagrams: none of its own; see [Step 3b-2 end to end](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-07-step3b2-system.md), [the Step 2 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-03-step2-system.md) and [the Step 3 system](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/flows-06-step3-system.md), and, for what the compose-file scenario checks, [the container deployment](https://github.com/DreamLab-AI/VisionFlow/blob/main/docs/diagrams/stratum/deploy-01-container-deployment.md).
 
@@ -70,7 +70,7 @@ Step 3b-1 (in `step3b1`, except E3b.33 in `compose`):
 | E3b.4 and E3b.30 | Backup, restore and `verify-restore` with two application keys, restored keys installed disabled, and a search for the node key's and application keys' secret bytes in every service log, offline output and audit record |
 | E3b.8a | A direct-signing application client through the gate's proxy listener to the real pod server: container grants honoured, a read-only grant refused for writes, outside-grant and ACL and cross-pod requests refused, and each listener confined to its own role |
 | E3b.9 | A Step 3a gate as built, from the Step 3a commit, refusing an application key that is not a member and still serving members. The test takes the gate's source from this repository's history with `git archive` and builds it with `cargo build --locked` in cargo's temporary directory, or uses a prebuilt one named by `STRATUM_TEST_STEP3A_GATE`; a checkout without history fails this test with a message saying why |
-| E3b.11a | The gate's signed-pod rate limits against a pod server whose replay cache is made small: a control phase shows the cache exhausted without limits, and the limited phase shows no 401 and some 429. Two tests: `e3b_11a_rate_limits_hold_under_short_scaled_load` runs in the default suite with two 15 s phases, and `e3b_11a_rate_limits_hold_for_the_specified_200_s` is ignored by default and runs the contract's two 200 s phases with `--ignored` |
+| E3b.11a | The gate's signed-pod rate limits against a pod server whose replay guard is made small: a control phase shows the guard full without limits (the pod server's own 429), and the limited phase shows none of those and some 429 from the gate. Two tests: `e3b_11a_rate_limits_hold_under_short_scaled_load` runs in the default suite with two 15 s phases, and `e3b_11a_rate_limits_hold_for_the_specified_200_s` is ignored by default and runs the contract's two 200 s phases with `--ignored`. Three more show the pod server's replay accounting as Stratum relies on it, each with small shares: `e3b_11a_members_behind_the_gate_have_partitions_of_their_own`, `e3b_11a_a_forged_forwarding_header_is_ignored` and `e3b_11a_an_event_signed_before_a_pod_restart_is_refused_for_a_minute` |
 | E3b.33 | Now its own module, `compose`, as `e3b_33_compose_networks_mounts_and_identity_match_contract`: the compose file parsed and every service's mounts, networks, image, user and hardening compared with an exact table, `proxy-gate` internal, the signer and the offline one-offs with no network and no ports, only the signer mounting `keys` among the always-on services, the gate's proxy listener bound through its `proxy-gate` alias, the `restore` service passing both identity files, and the volumes each image declares. Further `e3b_33_check_*` tests apply one change each to the real file and require the check to refuse it |
 | E3b.35a | Stopping the real signer degrading `/readyz` while the gate keeps serving members |
 
@@ -94,3 +94,14 @@ Step 3b-2 end-to-end scenarios run against the real `stratumd`, `stratum-signer`
 | `compose` | Checks `deploy/compose.yml` and `deploy/tenant-compose.yml` against the contract (E3b.33), verifies every Dockerfile stage builds an existing binary, and confirms loopback binding for the member listener |
 
 - **The work stack** (`tests/e2e/support/work.rs`): the node stack plus `stratum-pod-proxy`, `stratum-runner` and `stratum-fake-docker`, with `stratum-report` and `stratum-probe` as job images the fake engine runs as host processes. Every process can be started, killed and restarted by name, optionally once a named point in a job's life is reached, and every log any of them wrote, killed instances included, can be read back for the secret searches. It proves routing, authorisation, recovery and enforcement with real binaries; it does not prove isolation, because jobs run as host processes of the test user.
+
+## Later scenarios
+
+Four more modules are compiled into the `e2e` target (`tests/e2e/main.rs`):
+
+| Test module | Area |
+|---|---|
+| `secrets` | Step 4f, slice 2: secrets held by the signer and released per lease, with the real binaries on the fake engine and the real client (`stratum app secret …`); the job is `stratum-probe` in plan mode with its `secret` step |
+| `egress` | Step 4f, slice 3: approved egress for jobs, adding `stratum-egress-jobs` to the work stack; the job is `stratum-probe` in plan mode with its `egress` step |
+| `vault` | Step 5b, vault sync, against the real gate and pod server: rows VS1 to VS23 of `docs/expectations/step-5.md` |
+| `listen_bind` | E1.1 (issue 123): the administrator listener is bound to one address, not every interface; two loopback addresses stand in for two container networks, and a connection to the one not bound must be refused at the TCP level |

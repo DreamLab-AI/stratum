@@ -2969,6 +2969,138 @@ fn step4b_workspace_dockerfile_is_digest_pinned_nonroot_and_volume_free() {
     );
 }
 
+/// The line that points a Debian stage's sources at the snapshot (D01: no
+/// floating `apt-get`). The security suite is rewritten first, so the second
+/// expression never sees it. `:?` stops the shell if the stage did not
+/// receive the value, under `&&` chains and `set -e` alike.
+const APT_SNAPSHOT_SOURCES: &str = r#"sed -i -e "s|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT:?}|" -e "s|http://deb.debian.org/debian|http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT:?}|" /etc/apt/sources.list.d/debian.sources"#;
+/// Fails the build if any source still names a live mirror. One command, so
+/// that it stops a `set -e` shell as well as an `&&` chain.
+const APT_SNAPSHOT_GUARD: &str =
+    r#"test -z "$(grep -rs deb.debian.org /etc/apt/sources.list /etc/apt/sources.list.d)""#;
+/// The only form of `apt-get update`: a snapshot's `Release` files are past
+/// their `Valid-Until`, while their signatures are still checked.
+const APT_SNAPSHOT_UPDATE: &str = "apt-get -o Acquire::Check-Valid-Until=false update";
+
+/// Each Dockerfile instruction as one line (continuations joined), with the
+/// stage it is in (`None` before the first `FROM`). Comment lines are dropped.
+fn dockerfile_instructions(text: &str) -> Vec<(Option<usize>, String)> {
+    let mut out = Vec::new();
+    let mut stage: Option<usize> = None;
+    let mut current = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if current.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(body) = trimmed.strip_suffix('\\') {
+            current.push_str(body);
+            current.push(' ');
+            continue;
+        }
+        current.push_str(trimmed);
+        if current.starts_with("FROM ") {
+            stage = Some(stage.map_or(0, |n| n + 1));
+        }
+        out.push((stage, std::mem::take(&mut current)));
+    }
+    out
+}
+
+/// D01, "zero floating `apt-get`": every deploy Dockerfile that installs
+/// Debian packages takes them from `snapshot.debian.org` at one timestamp,
+/// `DEBIAN_SNAPSHOT`, set once before the first `FROM` and the same in every
+/// file, so an image is rebuilt from its digest-pinned base and that
+/// timestamp alone.
+#[test]
+fn d01_apt_get_reads_a_pinned_debian_snapshot() {
+    let deploy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    let mut names: Vec<String> = std::fs::read_dir(&deploy)
+        .expect("deploy/")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("Dockerfile"))
+        .collect();
+    names.sort();
+    assert!(names.len() >= 5, "the deploy Dockerfiles: {names:?}");
+
+    let mut snapshots = std::collections::BTreeSet::new();
+    let mut apt_files = 0;
+    for name in &names {
+        let text = deploy_file(name);
+        let instructions = dockerfile_instructions(&text);
+        let apt_runs: Vec<&(Option<usize>, String)> = instructions
+            .iter()
+            .filter(|(_, line)| line.starts_with("RUN ") && line.contains("apt-get"))
+            .collect();
+        if apt_runs.is_empty() {
+            continue;
+        }
+        apt_files += 1;
+        let global = instructions
+            .iter()
+            .find_map(|(stage, line)| {
+                line.strip_prefix("ARG DEBIAN_SNAPSHOT=")
+                    .filter(|_| stage.is_none())
+            })
+            .unwrap_or_else(|| panic!("{name}: no ARG DEBIAN_SNAPSHOT=... before the first FROM"));
+        assert!(
+            global.len() == 16
+                && global.as_bytes()[8] == b'T'
+                && global.ends_with('Z')
+                && global[..8].bytes().chain(global[9..15].bytes()).all(|b| b.is_ascii_digit()),
+            "{name}: DEBIAN_SNAPSHOT is a snapshot.debian.org timestamp (YYYYMMDDTHHMMSSZ): {global}"
+        );
+        snapshots.insert(global.to_owned());
+
+        for (stage, run) in apt_runs {
+            assert!(
+                instructions
+                    .iter()
+                    .any(|(s, line)| s == stage && line == "ARG DEBIAN_SNAPSHOT"),
+                "{name}: the stage of this RUN does not declare ARG DEBIAN_SNAPSHOT: {run}"
+            );
+            let sources = run
+                .find(APT_SNAPSHOT_SOURCES)
+                .unwrap_or_else(|| panic!("{name}: apt-get without the snapshot sources: {run}"));
+            let guard = run
+                .find(APT_SNAPSHOT_GUARD)
+                .unwrap_or_else(|| panic!("{name}: apt-get without the live-mirror guard: {run}"));
+            let update = run
+                .find(APT_SNAPSHOT_UPDATE)
+                .unwrap_or_else(|| panic!("{name}: no snapshot apt-get update: {run}"));
+            assert!(
+                sources < guard && guard < update,
+                "{name}: sources, then guard, then update: {run}"
+            );
+            assert_eq!(
+                run.matches("apt-get update").count(),
+                0,
+                "{name}: a plain apt-get update reads the live mirrors: {run}"
+            );
+            let first_install = run.find("apt-get install").unwrap_or(usize::MAX);
+            assert!(
+                update < first_install,
+                "{name}: install before update: {run}"
+            );
+        }
+    }
+    assert!(apt_files >= 4, "four Dockerfiles install Debian packages");
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "one DEBIAN_SNAPSHOT across the deploy Dockerfiles: {snapshots:?}"
+    );
+}
+
 /// The value of `NAME=value` on an `ARG` or `ENV` line of a Dockerfile.
 fn dockerfile_value<'a>(dockerfile: &'a str, name: &str) -> &'a str {
     let key = format!("{name}=");

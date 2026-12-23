@@ -20,7 +20,7 @@ sources:
   - deploy/examples/hub.example.toml
   - docs/design/ADR.md
   - docs/expectations/step-4b-profile.md
-verified_commit: 131594a05271fee5127352597ceefc3213fb4328
+verified_commit: 1cef32058feffe5a6c69add38b68809b861247d9
 ---
 ## For developers
 
@@ -30,7 +30,7 @@ There are two kinds of server. A `resident` server is one long-lived child share
 
 This topic does not cover the in-workspace bridge that turns a socket name into a host name, or any individual MCP server the hub runs.
 
-**Tension (D15 scope vs deployment):** D15 says the hub is node-shared and meant for a single-operator node, with a hub per member waiting on the package contract (`docs/design/ADR.md:83`), yet a resident child is shared by every client that reaches the socket (`crates/stratum-hub/src/lib.rs:10`). On a node with several members, one member's call and another's reach the same process.
+**Tension (D15 scope vs deployment):** D15 says the hub is node-shared and meant for a single-operator node, with a hub per member waiting on the package contract (`docs/design/ADR.md:87`), yet a resident child is shared by every client that reaches the socket (`crates/stratum-hub/src/lib.rs:10`). On a node with several members, one member's call and another's reach the same process.
 
 ## For the business
 
@@ -65,7 +65,7 @@ flowchart TB
 
 **What it shows.** The workspace's only route to a tool is a socket in a shared directory. The hub reads the host-only config, starts children and answers on those sockets.
 
-**Why it is this way.** A workspace is a container with `network_mode: none` and reaches host services only through sockets in a bind-mounted directory (`crates/stratum-hub/src/lib.rs:3`). D15 chose services outside the workspace over a general plugin API so no plugin gets write access to harness configuration (`docs/design/ADR.md:81`).
+**Why it is this way.** A workspace is a container with `network_mode: none` and reaches host services only through sockets in a bind-mounted directory (`crates/stratum-hub/src/lib.rs:3`). D15 chose services outside the workspace over a general plugin API so no plugin gets write access to harness configuration (`docs/design/ADR.md:85`).
 
 **Invariant:** the workspace is untrusted, and nothing it sends selects a command, argument, environment value, working directory or target (`crates/stratum-hub/src/lib.rs:29`).
 

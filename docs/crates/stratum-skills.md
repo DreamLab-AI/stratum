@@ -19,7 +19,7 @@ A Stratum workspace is a hardened container a member attaches to. `stratum-skill
 | `remove <name> [--member-store]` | Removes a skill from the member store. It cannot touch the reviewed store. |
 | `project` | On every attach: writes the registry, the profile's features and the pinned skills into every harness. Described below. |
 | `profile check --profile <file> [--mcp <registry>]` | Validates a profile offline (schema, names, unknown keys, clashes) and prints its sha256. Exit status is non-zero on any error. |
-| `bundle (--tools <file> or --toolchain-image <reference>)` | Stages a [workhorse build context](../../deploy/README.md#workhorse-toolchain-images) from Nix tools or a toolchain image pinned by digest. |
+| `bundle (--tools <file> or --toolchain-image <reference>) [--keep-gpu-packages]` | Stages a [workhorse build context](../../deploy/README.md#workhorse-toolchain-images) from Nix tools or a toolchain image pinned by digest. `--keep-gpu-packages` (with `--tools` only) ignores every `prune_env`, keeping torch and the CUDA Python packages for a node that gives workspaces a GPU. |
 | `tool-filter --tools <file> [--grant <group>]... [--need-env <NAME>]... -- <server>` | Starts a stdio MCP server and passes a harness only the tools of the granted groups. `--check` validates the groups file and the grants; `--audit` compares the file with what the server offers. Described under [Tool filter](#tool-filter). |
 
 `project` flags: `--home`, `--mcp` (the registry), `--store`, `--sidecars`, `--state` (the ledger), and three optional ones, `--profile <file>`, `--report <file>` and `--member-store <dir>`.

@@ -303,10 +303,10 @@
 //! administrator releases the node (`POST /api/v1/restore/release`),
 //! `/readyz` reports `"restored": true` and the node is held (ADR D08, Step
 //! 5): it opens no relay connection, takes no inbound wrap and answers no
-//! federated request. A configuration apply does not end the hold (the one
-//! exception is a restore recorded by a build before Step 5, which carries no
-//! `hold` marker and keeps its earlier rule: an apply, or the release, ends
-//! it); the flag is derived from the audit log, so it survives restarts.
+//! federated request. A configuration apply does not end the hold, and the
+//! release is refused until [`verify_restore_and_record`] has recorded a pass
+//! for that same restore; both are derived from the audit log, so they
+//! survive restarts.
 //!
 //! [`restore_with_pods`] also installs a backup's pod archive into an
 //! existing, empty pod data directory (`--pod-data-dir`), run with the node,
@@ -326,7 +326,11 @@
 //! checkpoint (the restore appends records, so equality would fail).
 //! [`verify_restore_with_pods`] also checks that every `provisioned`,
 //! `active` or `suspended` member has `pods/<pk>/` and `pods/<pk>.acl` in
-//! the pod data directory.
+//! the pod data directory. [`verify_restore_and_record`], which `stratumd
+//! verify-restore` runs, also records a pass on a held node as
+//! `node.restore_verified`, naming the restore by the sequence and chain hash
+//! of its `node.restored` record; it refuses a backup other than the one that
+//! was restored.
 //!
 //! A restore takes the state directory's lock, reinstates exactly the
 //! membership the backup held, and both it and `verify-restore` report
@@ -346,6 +350,7 @@ mod backup;
 mod backups;
 mod boot;
 mod broker;
+mod checkpoints;
 mod clock;
 mod configs;
 mod control;
@@ -393,6 +398,7 @@ pub use backup::{
 };
 pub use backups::{BackupDeleteStage, DELETING_PREFIX as BACKUP_DELETING_PREFIX};
 pub use boot::{BootError, BACKUP_STAGING_PREFIX, DATABASE_FILE_NAME, DEFAULT_LISTEN};
+pub use checkpoints::{CheckpointDirReport, CheckpointFileError, SignedCheckpoint};
 #[cfg(debug_assertions)]
 pub use clock::FileClock;
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -412,15 +418,15 @@ pub use projection::{ProjectionError, CONFIG_FILE_NAME, PROJECTION_REPAIRED_ACTI
 pub use purge::{PurgeError, PurgeReport, PurgeRestsOn, PurgeRun, PurgeStage};
 pub use quota::{MEASURE_INTERVAL, SLOW_MEASUREMENT};
 pub use restore::{
-    audit_verify, restore, restore_with_pods, verify_restore, verify_restore_with_pods,
-    AuditVerifyError, FileRefusal, MemberSummary, RestoreError, RestoreReport,
-    RestoredInstallation, RestoredKeySummary, VerifyRestoreError, VerifyRestoreReport,
-    RESTORED_ACTION,
+    audit_verify, audit_verify_dir, audit_verify_signed, restore, restore_with_pods,
+    verify_restore, verify_restore_and_record, verify_restore_with_pods, AuditVerifyError,
+    FileRefusal, MemberSummary, RestoreError, RestoreReport, RestoredInstallation,
+    RestoredKeySummary, VerifyRestoreError, VerifyRestoreReport, RESTORED_ACTION,
 };
 pub use runner_client::RunnerError;
 pub use server::{
     start, AppKeyFault, PodOptions, ProvisionFault, ServeError, ServeOptions, ServerHandle,
-    WorkOptions, FREE_SPACE_INTERVAL, MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE,
+    SessionVoice, WorkOptions, FREE_SPACE_INTERVAL, MAX_SOCKET_CONNECTIONS, PROVISION_RETRY_BASE,
     PROVISION_RETRY_CAP, SIGNER_RETRY_BASE,
 };
 pub use signer_client::{SignerBridgeError, DEFAULT_SIGNER_ADMIN_SOCKET};

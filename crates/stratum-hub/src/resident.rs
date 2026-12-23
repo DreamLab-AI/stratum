@@ -936,6 +936,8 @@ mod tests {
             group: None,
             stderr: StderrMode::Count,
             idle_timeout: None,
+            scope: crate::config::Scope::Node,
+            scope_declared: false,
         }
     }
 
