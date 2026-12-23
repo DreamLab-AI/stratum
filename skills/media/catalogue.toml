@@ -1,0 +1,23 @@
+# Stratum skill module `media` (docs/design/skill-modules.md, D29).
+#
+# Local media and motion checks: FFmpeg essentials, and offline checks of
+# recorded physics motion.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/media --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "ffmpeg-processing"
+action = "keep"
+class = "toolchain"
+commands = ["ffmpeg", "ffprobe"]
+
+[[skill]]
+name = "isaac-sim"
+action = "keep"
+class = "toolchain"
+commands = ["python3"]

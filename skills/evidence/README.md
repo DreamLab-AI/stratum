@@ -1,12 +1,18 @@
 # Module: evidence
 
+Checks that a document's sources say what the document claims, two legal research workflows built on that check, and PDF signing.
+
 | Skill | Use it to | Needs |
 |---|---|---|
 | `citation-audit` | Match each citation and quotation in a draft against the source text, on local files | `node`, `pandoc`, `pdftotext` |
+| `uk-legal` | Review and draft contracts and check data protection questions under the law of England and Wales, with every authority looked up | `node`, `pandoc`, `pdftotext`; online lookups go to `caselaw.nationalarchives.gov.uk` and `www.legislation.gov.uk` |
+| `eu-ai-act` | Triage a system against the EU AI Act from the consolidated text | `node`; online lookups go to `publications.europa.eu` |
 | `pdf-signing` | Inspect PDF signatures, or sign an authorised revision with a supplied identity | `pdfsig`, `python3` with pyHanko; timestamps come from `timestamp.digicert.com` |
 
-`citation-audit` reads only local files. It names two jurisdiction skills that can fetch primary sources for it; they are not published here, and the audit works on sources you supply. No signing identity is included: `pdf-signing` uses one the member supplies, and its helper makes a throwaway test identity at run time.
+**The legal skills support a qualified lawyer and do not replace one.** Every output is a working document for the lawyer responsible. Their references record what was looked up and on which date, and mark what was not verified; the law changes, so each skill tells the reader to look an authority up again at the date of the matter. Nothing here is legal advice, and nobody has checked these references as a whole against the law as it stands after the dates they carry.
 
-One sentence of `citation-audit/references/source-delivery.md` differs from the text it was taken from: two links to unpublished skills became plain names.
+Lookups are offline unless the member asks for online mode. `uk-legal` and `eu-ai-act` import the matcher from `citation-audit`, so the three are published together. No signing identity is included: `pdf-signing` uses one the member supplies, and its helper makes a throwaway test identity at run time.
 
-**Licence.** `citation-audit` adapts work from the MIT-licensed Mike workflows of Open Legal Products and keeps that licence and its attributions in `citation-audit/LICENSE`. `pdf-signing` is `AGPL-3.0-only`, as the repository.
+**Licence.** `citation-audit`, `uk-legal` and `eu-ai-act` adapt the MIT-licensed Mike workflows of Open Legal Products and keep that licence and its attributions in their directories. Legislation and judgments are quoted under the Open Government Licence and the Open Justice Licence, as the `uk-legal` `LICENSE` records. `pdf-signing` is `AGPL-3.0-only`, as the repository.
+
+**Differences from the text these were taken from.** `uk-legal` is published without its litigation and document stress-test references, whose source repository's licence did not allow them to be republished. Corrections made on publication, each against the published source or the file's own text: one case citation, UK GDPR article 22B, Landlord and Tenant Act 1927 section 19(1)(a), the extent of Insolvency Act 1986 section 233B, and defective clauses and cross-references in the three templates. Counsel named in two quoted judgments is shown as `[counsel]`. In `citation-audit`, two links to skills in this module are plain names.
