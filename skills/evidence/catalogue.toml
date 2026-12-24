@@ -38,3 +38,9 @@ action = "keep"
 class = "toolchain"
 commands = ["node", "pandoc", "pdftotext"]
 egress_hosts = ["caselaw.nationalarchives.gov.uk", "www.legislation.gov.uk"]
+
+[[skill]]
+name = "paper-orchestra"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-papers"]
