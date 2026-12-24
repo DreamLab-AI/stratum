@@ -71,14 +71,14 @@
  *
  *   ---
  *   id: CP-03                          # <AREA-PREFIX>-<NN>, unique tree-wide
- *   title: The SCR executor
- *   area: control-plane                # = directory name; prefix must match
- *   governing: [docs/explanation/engineering-lane.md]   # repo-relative, exists
+ *   title: Request admission
+ *   area: gateway                      # = directory name; prefix must match
+ *   governing: [docs/explanation/admission.md]   # repo-relative, exists
  *   adrs: [ADR-014, ADR-023]           # design records this topic evidences
- *   sources: [control-plane/src/scr/executor.ts, ...]   # repo-relative, exists
- *   verified_commit: 8cbdb7ae6346e9d7981acac249a47f7341b35bc7
+ *   sources: [gateway/src/admit/queue.rs, ...]   # repo-relative, exists
+ *   verified_commit: 3f9a1c2e7b4d5068a1b2c3d4e5f60718293a4b5c
  *   # or, for a corpus spanning repositories:
- *   # verified_commit: {campaignbuilder: c3028b0, co-created: 4f1a9de}
+ *   # verified_commit: {storefront: 4d5e6f7, platform: 8a9b0c1}
  *   worktree: 2026-09-07               # OPTIONAL: sources were read from a
  *                                      # dirty working tree on this date
  *   ---
@@ -131,10 +131,10 @@
  *
  *   {
  *     "repoRoot": "../..",                            // from the corpus dir
- *     "defaultRepoKey": "campaignbuilder",
+ *     "defaultRepoKey": "storefront",
  *     "areas": { "business": "BL", "estate": "ES" },  // also fixes the order
  *     "skipDirs": ["legacy"],
- *     "coverageRoots": ["control-plane/src", "foreman/src"],
+ *     "coverageRoots": ["gateway/src", "storefront/src"],
  *     "adrDir": "docs/reference/adr",
  *     "genCommand": "node docs/diagrams/tools/diagram-index-gen.cjs docs/diagrams"
  *   }

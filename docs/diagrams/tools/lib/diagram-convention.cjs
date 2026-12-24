@@ -2,7 +2,7 @@
 
 /*
  * diagram-convention.cjs — the corpus repair convention and panel-ID aliases,
- * shared by scripts/diagram-index-gen.cjs (VisionFlow) and the diagrams-as-code
+ * shared by diagram-index-gen.cjs and the diagrams-as-code
  * skill's copy of the generator. The two copies of THIS file are byte-identical;
  * only the thin hooks in each generator differ.
  *
