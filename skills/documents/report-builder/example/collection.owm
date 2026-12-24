@@ -1,0 +1,13 @@
+title Collect a reservation
+anchor Reader [0.97, 0.36]
+component Collection desk [0.78, 0.46]
+component Handover [0.6, 0.32]
+component Reservation lookup [0.55, 0.7]
+component Shelf routing [0.32, 0.41]
+component Catalogue [0.22, 0.84]
+Reader->Collection desk
+Collection desk->Handover
+Collection desk->Reservation lookup
+Handover->Shelf routing
+Reservation lookup->Catalogue
+Shelf routing->Catalogue

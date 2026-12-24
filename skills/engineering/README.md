@@ -9,6 +9,7 @@ Workflows that need a checkout and public toolchains.
 | `docs-alignment` | Check documentation against the code it describes | `git` |
 | `prd2build` | Turn requirements into linked decisions, tests and a plan | nothing |
 | `rust-development` | Build, test and review Rust | `rustc`, `cargo`, `rustfmt`, `clippy-driver` |
+| `security-testing` | Review a local source snapshot for exposed secrets, insecure configuration and risky code patterns, offline | `stratum-review` ([commands/local-jobs](../../commands/local-jobs/README.md)), `semgrep`, `gitleaks`, `trivy` |
 | `skill-builder` | Write, test and release a skill | `stratum-skills` |
 | `token-audit` | Find where coding-assistant tokens go, from selected local transcripts | `stratum-usage` ([commands/usage](../../commands/usage/README.md)) |
 | `vanity-engineering-review` | Test whether a simpler design keeps the required behaviour | nothing |

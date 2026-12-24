@@ -33,3 +33,10 @@ name = "supersplat"
 action = "keep"
 class = "toolchain"
 commands = ["splat-transform"]
+
+[[skill]]
+name = "terracraft"
+action = "keep"
+class = "toolchain"
+commands = ["arnis", "curl", "stratum-terrain"]
+egress_hosts = ["esa-worldcover.s3.eu-central-1.amazonaws.com", "overpass-api.de", "s3.amazonaws.com"]

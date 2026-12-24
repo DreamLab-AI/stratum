@@ -6,6 +6,8 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 |---|---|---|---|
 | [papers](papers/README.md) | `stratum-papers` | `paper-orchestra` (module `evidence`) | Rust on Linux, source only |
 | [usage](usage/README.md) | `stratum-usage` | `token-audit` (module `engineering`) | Rust; a static Linux binary |
+| [local-jobs](local-jobs/README.md) | `stratum-review`, `stratum-terrain` | `security-testing` (module `engineering`), `terracraft` (module `media`) | Rust; Linux only (seccomp) |
+| [reports](reports/README.md) | `stratum-reports` | `report-builder`, `latex-documents`, `book-publishing`, `wardley-maps` (module `documents`) | Rust |
 | [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code` (module `diagrams`) | Node 18 or newer |
 
 ## Put a command in a workspace
@@ -22,6 +24,10 @@ stratum-skills bundle --binary commands/usage/target/release/stratum-usage ...
 ## Check a command
 
 Rust packages must also pass from the extracted archive. CI compares the bundled usage fixtures with the skill examples. CI runs every command this way in the `addons` job.
+
+`local-jobs` and `reports` are source-only for now (`publish = false`): their tests read their skills' examples and templates from `skills/`, so they are checked in this tree and are not yet packed as standalone archives. A deployment takes them at a full commit id.
+
+A test that drives an external tool (a TeX distribution, a scanner) is marked ignored, so CI reports it as not run instead of failing or passing silently. Run those where the tools are installed with `cargo test --locked -- --include-ignored`; each command's README says which tools.
 
 ```sh
 cargo test --locked --manifest-path commands/usage/Cargo.toml

@@ -1,0 +1,23 @@
+\documentclass[11pt,oneside,openany]{memoir}
+\usepackage{fontspec}
+\setmainfont{Latin Modern Roman}
+\usepackage[backend=biber,style=authoryear]{biblatex}
+\addbibresource{sources.bib}
+\setstocksize{9in}{6in}
+\settrimmedsize{9in}{6in}{*}
+\settypeblocksize{6.7in}{4.3in}{*}
+\setlrmargins{*}{*}{1}
+\setulmargins{*}{*}{1}
+\checkandfixthelayout
+\title{A Field Notebook}
+\author{Example Press}
+\date{}
+\begin{document}
+\frontmatter
+\maketitle
+\tableofcontents
+\mainmatter
+\include{observations}
+\backmatter
+\printbibliography
+\end{document}

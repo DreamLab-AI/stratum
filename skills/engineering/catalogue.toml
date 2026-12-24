@@ -43,6 +43,12 @@ class = "toolchain"
 commands = ["rustc", "cargo", "rustfmt", "clippy-driver"]
 
 [[skill]]
+name = "security-testing"
+action = "keep"
+class = "toolchain"
+commands = ["gitleaks", "semgrep", "stratum-review", "trivy"]
+
+[[skill]]
 name = "skill-builder"
 action = "keep"
 class = "toolchain"
