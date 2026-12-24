@@ -1,0 +1,36 @@
+# Stratum skill module `documents` (docs/design/skill-modules.md, D29).
+#
+# Reports, LaTeX articles and slides, books and Wardley maps, typeset and
+# checked locally. All four drive the command published in commands/reports
+# (docs/design/addons.md, D36); typesetting also needs a TeX distribution.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/documents --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "book-publishing"
+action = "keep"
+class = "toolchain"
+commands = ["biber", "latexmk", "pdffonts", "pdfinfo", "pdftoppm", "pdftotext", "stratum-reports", "xdvipdfmx", "xelatex"]
+
+[[skill]]
+name = "latex-documents"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-reports", "latexmk", "pdflatex", "bibtex", "biber", "pdfinfo", "pdftotext", "pdftoppm"]
+
+[[skill]]
+name = "report-builder"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-reports", "latexmk", "pdflatex", "biber", "makeglossaries", "makeindex", "pdfinfo", "pdftotext", "pdftoppm"]
+
+[[skill]]
+name = "wardley-maps"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-reports"]

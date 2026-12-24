@@ -1,0 +1,12 @@
+stratum-local-jobs 0.1.0 (stratum-review, stratum-terrain)
+First-party Stratum command, AGPL-3.0-only. Source-only: it is not packed
+as a standalone archive, because its tests read skill examples from the
+skills/ tree of https://github.com/DreamLab-AI/stratum.
+For corresponding source retrieve commands/local-jobs at the git revision you
+built from, with its Cargo.lock. Build on Linux with
+cargo build --release --locked. Retain the source, locked dependency
+sources and their licence notices with redistributed builds.
+
+Validation: unit and integration tests on Linux, including the tests that
+drive the external tools, in one workspace on 24 December 2026. No live
+workspace image or host deployment was tested.

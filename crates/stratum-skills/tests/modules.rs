@@ -357,8 +357,8 @@ fn sm10_a_published_module_is_complete_and_described() {
 }
 
 /// The executables that the add-ons under `commands/` provide: the package
-/// and `[[bin]]` names of each Cargo manifest, and the `bin` keys of each
-/// `package.json`.
+/// and `[[bin]]` names of each Cargo manifest, the files under its
+/// `src/bin`, and the `bin` keys of each `package.json`.
 fn published_commands() -> BTreeSet<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../commands");
     let mut names = BTreeSet::new();
@@ -384,6 +384,15 @@ fn published_commands() -> BTreeSet<String> {
             {
                 if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
                     names.insert(name.to_owned());
+                }
+            }
+        }
+        // Binaries Cargo discovers by file name.
+        for bin in fs::read_dir(dir.join("src/bin")).into_iter().flatten() {
+            let bin = bin.expect("entry").path();
+            if bin.extension().is_some_and(|e| e == "rs") {
+                if let Some(stem) = bin.file_stem() {
+                    names.insert(stem.to_string_lossy().into_owned());
                 }
             }
         }
