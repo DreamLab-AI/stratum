@@ -1,0 +1,4 @@
+{"type":"session_meta","payload":{"id":"example-codex"}}
+{"type":"event_msg","timestamp":"2026-01-01T12:00:00Z","payload":{"type":"exec_command_end","call_id":"a","command":["bash","-lc","cargo check --locked"],"status":"completed","exit_code":0,"stderr":"Finished"}}
+{"type":"assistant","sessionId":"example-claude","message":{"content":[{"type":"tool_use","name":"Bash","id":"b","input":{"command":"cargo check --locked"}}]}}
+{"type":"user","sessionId":"example-claude","timestamp":"2026-01-01T12:00:01Z","toolUseResult":{"stderr":""},"message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":false,"content":""}]}}

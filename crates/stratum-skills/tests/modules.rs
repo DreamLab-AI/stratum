@@ -356,12 +356,58 @@ fn sm10_a_published_module_is_complete_and_described() {
     }
 }
 
+/// The executables that the add-ons under `commands/` provide: the package
+/// and `[[bin]]` names of each Cargo manifest, and the `bin` keys of each
+/// `package.json`.
+fn published_commands() -> BTreeSet<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../commands");
+    let mut names = BTreeSet::new();
+    let Ok(dirs) = fs::read_dir(&root) else {
+        return names;
+    };
+    for dir in dirs {
+        let dir = dir.expect("entry").path();
+        if let Ok(raw) = fs::read_to_string(dir.join("Cargo.toml")) {
+            let manifest: toml::Value = toml::from_str(&raw).expect("parse Cargo.toml");
+            if let Some(name) = manifest
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(toml::Value::as_str)
+            {
+                names.insert(name.to_owned());
+            }
+            for bin in manifest
+                .get("bin")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(dir.join("package.json")) {
+            let package: serde_json::Value =
+                serde_json::from_str(&raw).expect("parse package.json");
+            if let Some(bins) = package.get("bin").and_then(serde_json::Value::as_object) {
+                names.extend(bins.keys().cloned());
+            }
+        }
+    }
+    names
+}
+
 /// A published skill works with what anyone can install: no member
 /// application, no sidecar, and no command of this project other than the
 /// ones this repository builds.
 #[test]
 fn sm11_a_published_skill_needs_nothing_unpublished() {
-    const BUILT_HERE: [&str; 2] = ["stratum-skills", "stratum"];
+    let mut built_here: BTreeSet<String> = ["stratum-skills", "stratum"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    built_here.extend(published_commands());
     for module in published() {
         for skill in catalogue(&module).skill {
             assert!(skill.sidecars.is_empty(), "{}: sidecars", skill.name);
@@ -374,7 +420,7 @@ fn sm11_a_published_skill_needs_nothing_unpublished() {
             }
             for command in &skill.commands {
                 assert!(
-                    !command.starts_with("stratum") || BUILT_HERE.contains(&command.as_str()),
+                    !command.starts_with("stratum") || built_here.contains(command),
                     "{}: needs {command}",
                     skill.name
                 );
@@ -393,6 +439,11 @@ fn sm12_published_text_carries_nothing_private() {
     .expect("regex");
     let link = regex::Regex::new(r"\]\(((?:\.\./)+)[^)]*\)").expect("regex");
     let local = regex::Regex::new(r"\]\(([^)#:\s]+)(?:#[^)]*)?\)").expect("regex");
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let addon_roots: Vec<PathBuf> = ["commands", "sidecars", "jobs", "providers"]
+        .iter()
+        .filter_map(|dir| repository.join(dir).canonicalize().ok())
+        .collect();
     for module in published() {
         for file in walkdir::WalkDir::new(&module) {
             let file = file.expect("walk");
@@ -430,8 +481,24 @@ fn sm12_published_text_carries_nothing_private() {
                 }
             }
             for cap in link.captures_iter(&body) {
+                // A link may climb out of the module only to an add-on
+                // published in this repository (D36).
+                let target = cap[0]
+                    .trim_start_matches("](")
+                    .trim_end_matches(')')
+                    .split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let to_addon = file
+                    .path()
+                    .parent()
+                    .and_then(|dir| dir.join(&target).canonicalize().ok())
+                    .is_some_and(|resolved| {
+                        addon_roots.iter().any(|root| resolved.starts_with(root))
+                    });
                 assert!(
-                    cap[1].len() / 3 <= depth,
+                    cap[1].len() / 3 <= depth || to_addon,
                     "{at}: {} leaves the module",
                     &cap[0]
                 );
