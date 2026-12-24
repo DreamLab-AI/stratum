@@ -2,7 +2,7 @@
 
 [Decision register](ADR.md) · [Extensions (D20, D21)](extensions.md) · [Skill modules (D29)](skill-modules.md) · [Skills crate page](../crates/stratum-skills.md)
 
-**Direction given by the operator on 24 December 2026. The layout, the gate and the order below are proposed. Nothing is moved or built by this record.** Applies D20 and D21 to the features one project built against Stratum while the extension contract was taking shape, and settles the point D29 left open: where published workspace commands live.
+**Accepted 24 December 2026.** Applies D20 and D21 to the features one project built against Stratum while the extension contract was taking shape, and settles the point D29 left open: where published workspace commands live.
 
 ## Context
 
@@ -41,13 +41,15 @@ providers/<name>/   generic operator providers
 scripts/sidecars/   one build, test and release entry point (D21)
 ```
 
+Group related binaries with the same dependencies and release cycle in one command family. Each Rust family owns an independent Cargo workspace and lock file. Use the `stratum-` prefix for package and command names.
+
 Each add-on directory owns its source, locked inputs, build recipe, manifest, fixtures, licence and operator notes, as D21 requires of a package.
 
 **Add-ons are outside the core build.** None is a member of the root Cargo workspace. `sidecars/stratum-rvf` is the model: its own workspace, lock file and supply-chain policy, and a CI job that names its manifest in every command. Core does not depend on an add-on, an add-on does not reach into core except through published crates, and removing every add-on directory leaves a node that builds, passes its tests and runs.
 
 **Add-ons have their own versions.** A node release does not release an add-on, and an add-on release does not need a node release. An add-on states the oldest node contract it works with.
 
-**Licence.** The repository is `AGPL-3.0-only`, and an add-on with no other statement is published under it. An add-on already offered under MIT or Apache-2.0 keeps that licence and carries its text. Third-party material keeps its own notice in the add-on's directory, as D29 requires of a skill.
+**Licence.** The repository is `AGPL-3.0-only`, and this default covers only verified first-party work we own. Preserve JSS attribution and all third-party notices. Hold unlicensed third-party material and uncertain sources pending evidence. An add-on already offered under MIT or Apache-2.0 keeps that licence and carries its text. Third-party material keeps its own notice in the add-on's directory, as D29 requires of a skill.
 
 ### 3. A deployment consumes add-ons by the published route
 
@@ -56,11 +58,11 @@ There is one route, and the project that wrote the add-ons uses it like anyone e
 | Add-on | How a deployment takes it |
 |---|---|
 | Skill module | `stratum-skills build --module`, with `--overlay` for the deployment's own text (D29; released) |
-| Workspace command | Built from this repository at a pinned revision and staged with `stratum-skills bundle --binary` (the flag exists; no command is published yet) |
+| Workspace command | Install released Rust families from crates.io by exact version with `--locked`. For source-only commands use a full commit ID. Stage with `stratum-skills bundle --binary` |
 | Sidecar application or job | A release pinned by image digest with its manifest, approved for the node and installed by a member (D20; the delegated skill token and automatic state upgrades are still design targets) |
 | Provider | Deployed by the operator from a pinned release, behind its broker |
 
-A deployment pins one revision of this repository. It adds nothing to an add-on's source: what it needs differently it supplies as configuration, a binding or an overlay.
+A deployment records its repository revision and each independent release pin. It adds nothing to an add-on's source: what it needs differently it supplies as configuration, a binding or an overlay.
 
 ### 4. What stays with a deployment
 
@@ -82,6 +84,8 @@ Nothing is copied here on the strength of having been published before. Each add
 3. **A build from a clean checkout** with an empty cache and no sibling repository (D21), and its own tests passing there.
 4. **Whole.** An add-on is published with what it needs: a skill with its command, a command with the skill that explains it. D29's five tests still apply to the skill.
 5. **A statement of what was not checked**, in the add-on's notes.
+
+Before registry publication verify the name and owners, review dependency licences, retain corresponding source and notices, and test the packed archive and downstream install. Require independent review and green CI on the merged source. Verify the exact registry install before switching the deployment pin.
 
 An add-on that fails is held with the reason recorded, as D29's register does for skills. A defect found in the reading is corrected here and the correction is offered back to the copy it came from.
 
@@ -116,7 +120,7 @@ Phases 1, 2 and 6 can run in any order and in parallel. Phase 5 follows each fam
 
 ## Acceptance
 
-This record is accepted when the operator has confirmed the layout in section 2, the list in section 4 for their own deployment, and the licence default. Each later phase is accepted add-on by add-on, by the gate in section 5, and phase 5 by host evidence.
+The operator approved the layout, prefix, deployment boundary and licence default. Each later phase is accepted add-on by add-on, by the gate in section 5, and phase 5 by host evidence.
 
 For the structure itself, when the first add-on lands:
 
@@ -134,6 +138,4 @@ A second publisher offering add-ons here; add-on CI passing ten minutes on an un
 
 ## Open points
 
-- Whether commands share one Cargo workspace under `commands/` or each has its own, as D21's wording suggests. One workspace is less to maintain for thirty small programs; separate ones give independent locks.
-- How a deployment obtains a built command: building at a pinned revision, as above, or release artefacts with digests published from here.
 - Who maintains the dated legal references published under D29, which this record does not settle.
