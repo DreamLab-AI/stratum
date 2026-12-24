@@ -7,7 +7,7 @@ Optional skills for a Stratum workspace, grouped into modules. Nothing here is i
 | [github](github/README.md) | Pull request review, several repositories, projects, releases, Actions | `gh`, `git`, the member's `GH_TOKEN`, `api.github.com` |
 | [engineering](engineering/README.md) | Documentation checks, skill authoring, structural code search, planning from requirements, Rust, WebAssembly, Jujutsu, complexity review | `git`; per skill: a Rust toolchain, `wasm-bindgen`, Node, `jj`, `stratum-skills`, the codebase-memory MCP server |
 | [diagrams](diagrams/README.md) | Mermaid diagrams for documentation; diagrams of a repository with checked citations | Node; `stratum-mermaid` and `stratum-diagram-index` from [`commands/diagrams`](../commands/diagrams/README.md) |
-| [evidence](evidence/README.md) | Citation audit, UK legal review, EU AI Act research, PDF signing | Node, `pandoc`, Poppler; Python with pyHanko; named public hosts for online lookups |
+| [evidence](evidence/README.md) | Manuscript checks, citation audit, UK legal review, EU AI Act research, PDF signing | `stratum-papers`, Node, `pandoc`, Poppler; Python with pyHanko; named public hosts for online lookups |
 | [media](media/README.md) | FFmpeg essentials, Manim animations, Gaussian splats, checks of recorded physics motion | `ffmpeg`, `ffprobe`, `python3`; per skill: `manim`, `splat-transform` |
 
 ## Build a store with modules

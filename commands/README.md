@@ -4,6 +4,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 
 | Command directory | Provides | Skills that need it | Runs on |
 |---|---|---|---|
+| [papers](papers/README.md) | `stratum-papers` | `paper-orchestra` (module `evidence`) | Rust on Linux, source only |
 | [usage](usage/README.md) | `stratum-usage` | `token-audit` (module `engineering`) | Rust; a static Linux binary |
 | [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code` (module `diagrams`) | Node 18 or newer |
 
