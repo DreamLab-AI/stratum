@@ -237,6 +237,61 @@ jobs:
         with:
           manifest-path: sidecars/stratum-rvf/Cargo.toml
           command: check advisories bans licenses sources
+  # First-party add-ons (docs/design/addons.md, D36). None is a member of the
+  # root workspace, so the jobs above do not build them: each command here is
+  # checked from its own manifest, as rvf-sidecar is. On a pull request the
+  # job does its work only when an add-on, the lock-free tooling it relies on
+  # or this file changed; on main and by hand it always runs.
+  addons:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          run=true
+          if [ "$EVENT" = pull_request ]; then
+            run=false
+            changed=$(git diff --name-only "$BASE...$HEAD")
+            if grep -qE '^(commands/|sidecars/|jobs/|providers/|skills/|\.github/workflows/)' <<<"$changed"; then
+              run=true
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1 (the branch carries the toolchain)
+        with:
+          components: rustfmt, clippy
+      # Every Rust command: its own manifest and lock file, with the skills
+      # tree beside it, because a command's tests read its skill's examples.
+      - if: steps.scope.outputs.run == 'true'
+        run: |
+          set -eu
+          for manifest in commands/*/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo fmt --manifest-path "$manifest" --check
+            cargo clippy --manifest-path "$manifest" --all-targets --locked -- -D warnings
+            cargo test --manifest-path "$manifest" --locked
+            echo "::endgroup::"
+          done
+      # Every Node command: its own tests, with nothing installed.
+      - if: steps.scope.outputs.run == 'true'
+        run: |
+          set -eu
+          node --version
+          for package in commands/*/package.json; do
+            dir=$(dirname "$package")
+            echo "::group::$dir"
+            (cd "$dir" && node --test)
+            echo "::endgroup::"
+          done
   # The same build and tests on a native arm64 Linux runner, the target of a
   # small ARM64 cloud VM. It proves the workspace compiles, the test suite
   # passes, the host scripts' tests pass and the node-project images build

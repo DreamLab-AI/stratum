@@ -1,0 +1,25 @@
+# Stratum skill module `diagrams` (docs/design/skill-modules.md, D29).
+#
+# Mermaid diagrams for documentation, and diagrams of a repository with their
+# citations checked. Both drive the commands published in commands/diagrams
+# (docs/design/addons.md, D36).
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/diagrams --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "diagrams-as-code"
+action = "keep"
+class = "toolchain"
+commands = ["node", "git", "stratum-diagram-index"]
+
+[[skill]]
+name = "mermaid-diagrams"
+action = "keep"
+class = "toolchain"
+tier0 = true
+commands = ["node", "stratum-mermaid"]

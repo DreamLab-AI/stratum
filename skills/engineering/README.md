@@ -10,6 +10,7 @@ Workflows that need a checkout and public toolchains.
 | `prd2build` | Turn requirements into linked decisions, tests and a plan | nothing |
 | `rust-development` | Build, test and review Rust | `rustc`, `cargo`, `rustfmt`, `clippy-driver` |
 | `skill-builder` | Write, test and release a skill | `stratum-skills` |
+| `token-audit` | Find where coding-assistant tokens go, from selected local transcripts | `stratum-usage` ([commands/usage](../../commands/usage/README.md)) |
 | `vanity-engineering-review` | Test whether a simpler design keeps the required behaviour | nothing |
 | `wasm-js` | Compile Rust to WebAssembly for a JavaScript consumer, with a geometry sample | `sh`, `rustc`, `cargo`, `wasm-bindgen`, `node` |
 

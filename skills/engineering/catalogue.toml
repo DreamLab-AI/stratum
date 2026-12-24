@@ -49,6 +49,12 @@ class = "toolchain"
 commands = ["stratum-skills"]
 
 [[skill]]
+name = "token-audit"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-usage"]
+
+[[skill]]
 name = "vanity-engineering-review"
 action = "keep"
 class = "prompt"
