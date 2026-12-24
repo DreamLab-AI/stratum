@@ -11,7 +11,7 @@ fn json(c: &mut Command) -> Value {
     assert!(!String::from_utf8_lossy(&result.stdout).contains("private-"));
     serde_json::from_slice::<Value>(&result.stdout).unwrap()["usage"].take()
 }
-const EXAMPLES: &str = "../../skills/engineering/token-audit/examples";
+const EXAMPLES: &str = "tests/fixtures";
 #[test]
 fn distinct_harness_accounting_and_boundary() {
     let r = json(usage().args([EXAMPLES, EXAMPLES]));

@@ -1,9 +1,9 @@
 # Local coding usage
 
-Build this optional Linux command with `cargo build --release --locked --target x86_64-unknown-linux-musl`. Stage the resulting `stratum-usage` into a workspace image with [`stratum-skills bundle --binary`](../../docs/crates/stratum-skills.md#optional-workspace-commands). The [token audit skill](../../skills/engineering/token-audit/SKILL.md) requires only this command. Run `cargo test --locked` from this directory with its example transcripts present.
+Build this optional Linux command with `cargo build --release --locked --target x86_64-unknown-linux-musl`. Stage the resulting `stratum-usage` into a workspace image with [`stratum-skills bundle --binary`](https://github.com/DreamLab-AI/stratum/blob/main/docs/crates/stratum-skills.md#optional-workspace-commands). The [token audit skill](https://github.com/DreamLab-AI/stratum/blob/main/skills/engineering/token-audit/SKILL.md) requires only this command. Run `cargo test --locked` from this directory using the bundled synthetic transcripts.
 
 ```sh
-stratum-usage --until 2026-01-01 --days 1 ../../skills/engineering/token-audit/examples
+stratum-usage --until 2026-01-01 --days 1 tests/fixtures
 stratum-usage --json --days 7 "$SELECTED_CLAUDE_LOGS" "$SELECTED_CODEX_LOGS"
 ```
 
@@ -25,7 +25,7 @@ Project and session keys are the first 20 hexadecimal digits of SHA-256 over the
 Version 0.2 adds a separate offline report for coding patterns. Choose one member and project at a time. A combined selection pools its evidence. Keep the report private. A pattern ID identifies a command shape across reports and can be correlated across projects.
 
 ```sh
-stratum-usage --patterns --until 2026-01-01 ../../skills/engineering/token-audit/outcomes
+stratum-usage --patterns --until 2026-01-01 "$SELECTED_LOGS"
 stratum-usage --patterns --days 30 "$SELECTED_LOGS" |
   jq '.patterns[] | select(.gate=="review")'
 ```

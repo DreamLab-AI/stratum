@@ -281,6 +281,17 @@ jobs:
             cargo test --manifest-path "$manifest" --locked
             echo "::endgroup::"
           done
+      - name: Test the standalone usage archive
+        if: steps.scope.outputs.run == 'true'
+        working-directory: commands/usage
+        run: |
+          set -eu
+          diff -r ../../skills/engineering/token-audit/examples tests/fixtures
+          cargo package --locked --no-verify --target-dir "$RUNNER_TEMP/usage"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/usage/package/*.crate -C "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP"/unpacked/stratum-usage-*
+          cargo test --locked
       # Every Node command: its own tests, with nothing installed.
       - if: steps.scope.outputs.run == 'true'
         run: |

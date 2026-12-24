@@ -9,7 +9,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 
 ## Put a command in a workspace
 
-Build it from this repository at a pinned revision, then stage the executable into the workspace image. For a Rust command:
+For a released Rust family use `cargo install --locked --version "=X.Y.Z" PACKAGE` with the approved exact version and an empty install root. For source-only families build from this repository at a pinned revision, then stage the executable into the workspace image. For a Rust command:
 
 ```sh
 cargo build --release --locked --manifest-path commands/usage/Cargo.toml
@@ -20,7 +20,7 @@ stratum-skills bundle --binary commands/usage/target/release/stratum-usage ...
 
 ## Check a command
 
-Each directory builds and tests alone, with the `skills/` tree beside it, because a command's tests read its skill's examples. CI runs every command this way in the `addons` job.
+Rust packages must also pass from the extracted archive. CI compares the bundled usage fixtures with the skill examples. CI runs every command this way in the `addons` job.
 
 ```sh
 cargo test --locked --manifest-path commands/usage/Cargo.toml
@@ -29,4 +29,4 @@ cargo test --locked --manifest-path commands/usage/Cargo.toml
 
 ## Licence
 
-A command is `AGPL-3.0-only`, as the repository, unless its directory says otherwise. `commands/diagrams/vendor/pele` is the Pele Mermaid parser (MIT), vendored at the version and digest in its `VERSION` file.
+Verified first-party commands default to `AGPL-3.0-only`. Preserve existing licences and attribution. Hold uncertain sources and unlicensed third-party material. `commands/diagrams/vendor/pele` is the Pele Mermaid parser (MIT), vendored at the version and digest in its `VERSION` file.
