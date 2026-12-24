@@ -29,4 +29,4 @@ cargo test --locked --manifest-path commands/usage/Cargo.toml
 
 ## Licence
 
-A command is `AGPL-3.0-only`, as the repository, unless its directory says otherwise. `commands/diagrams/vendor/pele` is the Pele Mermaid parser (MIT), vendored at the version and digest in its `VERSION` file.
+Verified first-party commands default to `AGPL-3.0-only`. Preserve existing licences and attribution. Hold uncertain sources and unlicensed third-party material. `commands/diagrams/vendor/pele` is the Pele Mermaid parser (MIT), vendored at the version and digest in its `VERSION` file.
