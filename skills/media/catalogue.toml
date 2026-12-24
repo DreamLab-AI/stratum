@@ -1,7 +1,7 @@
 # Stratum skill module `media` (docs/design/skill-modules.md, D29).
 #
-# Local media and motion checks: FFmpeg essentials, and offline checks of
-# recorded physics motion.
+# Local media work: FFmpeg essentials, Manim animations, Gaussian splats and
+# offline checks of recorded physics motion.
 #
 # Select it when building a store:
 #
@@ -21,3 +21,15 @@ name = "isaac-sim"
 action = "keep"
 class = "toolchain"
 commands = ["python3"]
+
+[[skill]]
+name = "manim"
+action = "keep"
+class = "toolchain"
+commands = ["ffmpeg", "ffprobe", "manim"]
+
+[[skill]]
+name = "supersplat"
+action = "keep"
+class = "toolchain"
+commands = ["splat-transform"]

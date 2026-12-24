@@ -399,6 +399,16 @@ fn sm12_published_text_carries_nothing_private() {
             if !file.file_type().is_file() {
                 continue;
             }
+            let name = file.file_name().to_string_lossy();
+            assert!(
+                !file
+                    .path()
+                    .components()
+                    .any(|c| c.as_os_str() == "__pycache__")
+                    && !name.ends_with(".pyc"),
+                "{}: a compiled Python file holds the path it was built at",
+                file.path().display()
+            );
             let Ok(body) = fs::read_to_string(file.path()) else {
                 continue;
             };
