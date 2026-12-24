@@ -78,7 +78,7 @@
  *   sources: [gateway/src/admit/queue.rs, ...]   # repo-relative, exists
  *   verified_commit: 3f9a1c2e7b4d5068a1b2c3d4e5f60718293a4b5c
  *   # or, for a corpus spanning repositories:
- *   # verified_commit: {storefront: c3028b0, platform: 4f1a9de}
+ *   # verified_commit: {storefront: 4d5e6f7, platform: 8a9b0c1}
  *   worktree: 2026-09-07               # OPTIONAL: sources were read from a
  *                                      # dirty working tree on this date
  *   ---
