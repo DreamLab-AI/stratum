@@ -5,3 +5,7 @@ target/
 
 # Local tool state (agentic-qe): never tracked.
 .agentic-qe/
+
+# Python bytecode: it embeds the path it was compiled at.
+__pycache__/
+*.pyc
