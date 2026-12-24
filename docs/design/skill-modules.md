@@ -50,6 +50,6 @@ Six Agentbox skills have no same-name replacement and are not candidates: four a
 ## What is not decided
 
 - Whether the project that wrote these skills now builds its store from the modules. Until it does, a change made in one copy is not in the other.
-- Where published workspace commands live. The largest row of the register waits on it: a skill and the tool it drives are published together or not at all.
+- Where published workspace commands live is now settled by [D36](addons.md): in this repository, under `commands/`, outside the core build. The largest row of the register waits on that work, not on a decision: a skill and the tool it drives are published together or not at all.
 - A further tranche. The skills in the *adapt* row need their references to unpublished applications, services and skills made conditional or removed, then the same five tests and a full reading. The *provenance* row needs each source's licence confirmed with its owner or the material written again.
 - Who keeps the legal references current. `uk-legal` and `eu-ai-act` carry dated statements of law; the repository has no owner for them after the dates they carry.
