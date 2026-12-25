@@ -9,13 +9,16 @@ Workflows that need a checkout and public toolchains.
 | `bhil-methodology` | Plan a feature or sprint as numbered, linked documents and check the plan's structure | `stratum-plan` ([commands/evidence](../../commands/evidence/README.md)) |
 | `codebase-memory` | Trace callers, architecture and change impact in a large checkout | `git`, the `codebase-memory-mcp` command and its MCP server |
 | `docs-alignment` | Check documentation against the code it describes | `git` |
+| `expel-lesson-extractor` | With the member's consent, keep short evidence-backed lessons from finished coding tasks in their private memory, and retire advice that later fails | `stratum-candidates` ([commands/candidates](../../commands/candidates/README.md)); the member's memory service to store or recall |
 | `prd2build` | Turn requirements into linked decisions, tests and a plan | nothing |
 | `provenance-tracking` | Bind a finished research artefact to its claims and source snapshots, and check them later | `stratum-provenance` ([commands/evidence](../../commands/evidence/README.md)) |
 | `rust-development` | Build, test and review Rust | `rustc`, `cargo`, `rustfmt`, `clippy-driver` |
 | `security-testing` | Review a local source snapshot for exposed secrets, insecure configuration and risky code patterns, offline | `stratum-review` ([commands/local-jobs](../../commands/local-jobs/README.md)), `semgrep`, `gitleaks`, `trivy` |
 | `skill-builder` | Write, test and release a skill | `stratum-skills` |
 | `token-audit` | Find where coding-assistant tokens go, from selected local transcripts | `stratum-usage` ([commands/usage](../../commands/usage/README.md)) |
+| `tree-search-coder` | Compare two to five small Python solutions against the same cases, with a review step before anything runs | `stratum-candidates` ([commands/candidates](../../commands/candidates/README.md)), `python3`; a model application (not published here) only for generated candidates |
 | `vanity-engineering-review` | Test whether a simpler design keeps the required behaviour | nothing |
+| `voyager-skill-library` | Verify small pure Python helpers against their examples and keep them in the member's private memory for reuse | `stratum-candidates` ([commands/candidates](../../commands/candidates/README.md)), `python3`, `sha256sum`; the member's memory service to store or recall |
 | `wasm-js` | Compile Rust to WebAssembly for a JavaScript consumer, with a geometry sample | `sh`, `rustc`, `cargo`, `wasm-bindgen`, `node` |
 
 The catalogue marks `codebase-memory` as pinned (`tier0`): a store that includes this module links it into each coding assistant when its server answers. `docs-alignment` mentions an optional documentation checker and `prd2build` an optional template from another skill; neither is published here, and each skill says what to use instead.
