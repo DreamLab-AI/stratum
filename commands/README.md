@@ -21,7 +21,8 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 | [sandbox](sandbox/README.md) | No command: the library that `shapes` and `electronics` confine their engines with | None directly | Rust; Linux 6.12 or newer |
 | [chain](chain/README.md) | `stratum-chain` | `stream-chain`, `lazy-fetch` (module `engineering`) | Rust, source only; `git` for sessions |
 | [tuning](tuning/README.md) | `stratum-tune` | `skill-tuning` (module `engineering`) | Rust on Linux, source only; `python3` for its tests |
-| [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code` (module `diagrams`) | Node 18 or newer |
+| [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code`, `sealmap-review` (module `diagrams`) | Node 18 or newer |
+| [sealmap-review](sealmap-review/README.md) | `stratum-sealmap-review` | `sealmap-review` (module `diagrams`) | Rust on Linux, source only; `stratum-diagram-index` for rotation over a directory |
 
 ## Put a command in a workspace
 
@@ -38,7 +39,7 @@ stratum-skills bundle --binary commands/usage/target/release/stratum-usage ...
 
 Rust packages must also pass from the extracted archive. CI compares the bundled usage fixtures with the skill examples. CI runs every command this way in the `addons` job.
 
-`candidates`, `chain`, `local-jobs` and `reports` are source-only for now (`publish = false`): their tests read their skills' examples and templates from `skills/`, so they are checked in this tree and are not yet packed as standalone archives. `slicer`, `shapes` and `electronics` are source-only too: each is useful only beside the engine its script stages. `sandbox` is a library that those two build from this tree. `ontology` is source-only too: it is useful only beside `ontomark`, which its query tests drive. `solar` is source-only for now. `schedule-review` is source-only: its tests embed the skill's example. `workspace-tools` is source-only for now. A deployment takes them at a full commit id.
+`candidates`, `chain`, `local-jobs` and `reports` are source-only for now (`publish = false`): their tests read their skills' examples and templates from `skills/`, so they are checked in this tree and are not yet packed as standalone archives. `slicer`, `shapes` and `electronics` are source-only too: each is useful only beside the engine its script stages. `sandbox` is a library that those two build from this tree. `ontology` is source-only too: it is useful only beside `ontomark`, which its query tests drive. `solar` is source-only for now. `schedule-review` is source-only: its tests embed the skill's example. `workspace-tools` is source-only for now. `sealmap-review` is source-only for now. A deployment takes them at a full commit id.
 
 A test that drives an external tool (a TeX distribution, a scanner) is marked ignored, so CI reports it as not run instead of failing or passing silently. Run those where the tools are installed with `cargo test --locked -- --include-ignored`; each command's README says which tools.
 
