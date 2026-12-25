@@ -49,6 +49,11 @@ fn om(root: &Path, args: &[&str]) -> Output {
 fn queries_and_citations_are_bound_to_observed_records() {
     let vault = fixture();
     let dir = vault.path();
+    // A term that starts with a dash is a term, not an option.
+    assert_eq!(
+        ok(invoke(dir, &["--repo", ".", "search", "-Absent"]))["grounding"],
+        "silent"
+    );
     let result = ok(invoke(dir, &["--repo", ".", "ask", "Timer"]));
     assert_eq!(result["grounding"], "answered");
     assert_eq!(result["refs"][1]["id"], "Clock");

@@ -27,8 +27,9 @@ ontomark --repo "$STAGE" build --out "$BUILD"
 `ontomark build` asks Git for the source commit, and Git runs programs named in that
 repository's configuration (fsmonitor, filters, hooks). Pass
 `--source-commit <id>` so that Git is not asked, unless the member vouches for the
-repository's Git configuration. Removing STAGE's `.git` directory is not enough when STAGE
-sits inside another repository.
+repository's Git configuration; add `--source-dirty` whenever STAGE differs from that
+commit, as a staged proposal does, or the marker records a clean build of `<id>`.
+Removing STAGE's `.git` directory is not enough when STAGE sits inside another repository.
 
 Check the generated ontology, index and publication visibility against the proposed
 change. Keep build artefacts private until reviewed. On a single-page change
