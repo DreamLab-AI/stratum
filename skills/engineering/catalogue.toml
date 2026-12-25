@@ -18,6 +18,18 @@ class = "toolchain"
 commands = ["jj", "git"]
 
 [[skill]]
+name = "autoresearch"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-experiment", "git", "timeout"]
+
+[[skill]]
+name = "bhil-methodology"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-plan"]
+
+[[skill]]
 name = "codebase-memory"
 action = "keep"
 class = "toolchain"
@@ -35,6 +47,12 @@ commands = ["git"]
 name = "prd2build"
 action = "keep"
 class = "prompt"
+
+[[skill]]
+name = "provenance-tracking"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-provenance"]
 
 [[skill]]
 name = "rust-development"

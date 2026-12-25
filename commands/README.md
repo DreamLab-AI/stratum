@@ -6,6 +6,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 |---|---|---|---|
 | [papers](papers/README.md) | `stratum-papers` | `paper-orchestra` (module `evidence`) | Rust on Linux, source only |
 | [usage](usage/README.md) | `stratum-usage` | `token-audit` (module `engineering`) | Rust; a static Linux binary |
+| [evidence](evidence/README.md) | `stratum-plan`, `stratum-experiment`, `stratum-provenance` | `bhil-methodology`, `autoresearch`, `provenance-tracking` (module `engineering`) | Rust, source only |
 | [local-jobs](local-jobs/README.md) | `stratum-review`, `stratum-terrain` | `security-testing` (module `engineering`), `terracraft` (module `media`) | Rust; Linux only (seccomp) |
 | [reports](reports/README.md) | `stratum-reports` | `report-builder`, `latex-documents`, `book-publishing`, `wardley-maps` (module `documents`) | Rust |
 | [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code` (module `diagrams`) | Node 18 or newer |

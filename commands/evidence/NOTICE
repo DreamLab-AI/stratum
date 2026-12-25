@@ -1,0 +1,14 @@
+stratum-evidence 0.1.0 (stratum-plan, stratum-experiment, stratum-provenance)
+First-party Stratum command, MIT OR Apache-2.0. Source-only: stratum-plan
+embeds the planning templates from skills/engineering/bhil-methodology at
+build time, so it builds in the Stratum tree and is not packed as a
+standalone archive.
+Those templates are the BHIL AI-First Development Toolkit's, by Barry Hurd
+(barryhurd.com), with small changes, and stay under its MIT licence,
+changes included. A built stratum-plan carries them; keep
+skills/engineering/bhil-methodology/LICENSE with redistributed builds.
+For corresponding source retrieve commands/evidence and that skill
+directory at the git revision you built from, with Cargo.lock.
+
+Validation: unit and integration tests on Linux. No live workspace image
+or host deployment was tested.
