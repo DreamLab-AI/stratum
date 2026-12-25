@@ -1,0 +1,46 @@
+TopRank references
+==================
+
+Eleven files in `references/` are taken from TopRank, the open-source SEO
+skills published by the Toprank Contributors:
+
+    https://github.com/nowork-studio/toprank
+    commit 9a489f5120dc3f69cde9d2b2c9e5ce9ed1dc4190 (14 December 2026)
+    MIT License, Copyright (c) 2026 Toprank Contributors
+
+The licence text is in `LICENSE`, unchanged. Each file and its path in that
+commit:
+
+    content-writing.md                   seo/content-writer/references/
+    ctr-and-social-reference.md          seo/meta-tags-optimizer/references/
+    meta-tag-code-templates.md           seo/meta-tags-optimizer/references/
+    meta-tag-formulas.md                 seo/meta-tags-optimizer/references/
+    example-report.md                    seo/keyword-research/references/
+    keyword-intent-taxonomy.md           seo/keyword-research/references/
+    keyword-prioritization-framework.md  seo/keyword-research/references/
+    topic-cluster-templates.md           seo/keyword-research/references/
+    schema-decision-tree.md              seo/schema-markup-generator/references/
+    schema-templates.md                  seo/schema-markup-generator/references/
+    validation-guide.md                  seo/schema-markup-generator/references/
+
+Six passages differ from that commit, in four files:
+
+- content-writing.md: "Social proof is mandatory" reads "Use verified social
+  proof when relevant".
+- content-writing.md: in the example image prompt, the colour named after
+  the publisher's product reads "brand orange".
+- content-writing.md: the link to the schema decision tree points at the copy
+  beside it.
+- keyword-prioritization-framework.md: the sentence pointing at a step of
+  TopRank's own keyword workflow points at the keyword workflow here.
+- meta-tag-formulas.md: "Refresh the year/date modifier every 3-6 months"
+  reads "Change the date only after a substantive update".
+- schema-templates.md: "Always validate schema at" two public validators
+  reads "For approved public pages only, consider validation at".
+
+Everything else here is not TopRank's: `SKILL.md`,
+`references/current-guidance.md`, `references/search-console.md` and
+`examples/snapshot.json` were written for Stratum and are under the
+repository's licence. TopRank's own skills, scripts, installer and its other
+products are not included. TopRank's authors are not affiliated with this
+project and have not reviewed this copy.
