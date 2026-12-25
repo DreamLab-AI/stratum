@@ -38,6 +38,13 @@ mcp = ["codebase-memory"]
 tier0 = true
 
 [[skill]]
+name = "codex-companion"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-companion", "codex"]
+egress_hosts = ["chatgpt.com"]
+
+[[skill]]
 name = "docs-alignment"
 action = "keep"
 class = "toolchain"
