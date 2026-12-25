@@ -1,0 +1,17 @@
+{
+  "name": "analysis",
+  "steps": [
+    {
+      "id": "structure",
+      "task": "Map components, entry points and dependencies with file evidence."
+    },
+    {
+      "id": "issues",
+      "task": "Retain the map. Identify concrete defects and attach evidence to each."
+    },
+    {
+      "id": "recommendations",
+      "task": "Rank confirmed issues by impact and suggest verifiable fixes."
+    }
+  ]
+}

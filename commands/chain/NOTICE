@@ -1,0 +1,20 @@
+stratum-chain 0.2.0
+First-party Stratum command, AGPL-3.0-only. Source-only: its tests read
+the workflow templates of the stream-chain skill under
+skills/engineering, so it builds in the Stratum tree and is not packed
+as a standalone archive.
+
+The handoff workflows take their name and the four template pipelines
+(analysis, refactor, test, optimise) from the stream-chain skill of
+claude-flow (ruvnet/ruflo, MIT). The session command takes its name,
+its five blueprint names and the general idea of sprints parsed from
+Markdown headings from Lazy-Fetch (Clemens865/Lazy-Fetch, MIT). No
+code or text from those projects is included.
+
+The handoff protocol executes no workflow text. The session command
+inspects Git and runs only the validators given on its command line,
+with the caller's permissions.
+
+Validation when published here: integration tests on Linux
+with Git, Bash and jq. No live workspace image or host deployment was
+tested.

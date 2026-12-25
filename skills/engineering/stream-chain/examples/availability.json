@@ -1,0 +1,17 @@
+{
+  "name": "availability",
+  "steps": [
+    {
+      "id": "extract",
+      "task": "Extract names and availability from a workspace check."
+    },
+    {
+      "id": "split",
+      "task": "Separate ready and unavailable names. Retain the original count."
+    },
+    {
+      "id": "verify",
+      "task": "Verify the partition and produce the availability report."
+    }
+  ]
+}

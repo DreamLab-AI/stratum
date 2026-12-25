@@ -1,0 +1,17 @@
+{
+  "name": "test",
+  "steps": [
+    {
+      "id": "coverage",
+      "task": "Map observed coverage gaps to behaviours, signatures and test commands."
+    },
+    {
+      "id": "cases",
+      "task": "Design failing examples and controls for those gaps. Retain the source context."
+    },
+    {
+      "id": "implementation",
+      "task": "Produce executable tests with assertions and report what was actually run."
+    }
+  ]
+}

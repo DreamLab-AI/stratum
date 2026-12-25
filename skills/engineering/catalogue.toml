@@ -50,6 +50,12 @@ class = "toolchain"
 commands = ["stratum-candidates"]
 
 [[skill]]
+name = "lazy-fetch"
+action = "keep"
+class = "toolchain"
+commands = ["git", "stratum-chain"]
+
+[[skill]]
 name = "prd2build"
 action = "keep"
 class = "prompt"
@@ -77,6 +83,12 @@ name = "skill-builder"
 action = "keep"
 class = "toolchain"
 commands = ["stratum-skills"]
+
+[[skill]]
+name = "stream-chain"
+action = "keep"
+class = "toolchain"
+commands = ["bash", "jq", "stratum-chain"]
 
 [[skill]]
 name = "token-audit"
