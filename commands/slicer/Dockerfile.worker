@@ -1,0 +1,5 @@
+
+# Optional offline slicing runtime. Keep the worker unprivileged.
+RUN --network=none ! command -v orca-slicer && test ! -e /opt/stratum/bin/orca-profiles
+COPY orca/ /
+RUN --network=none orca-slicer --help >/tmp/orca-version && grep -q 'OrcaSlicer-2.5.4' /tmp/orca-version && rm /tmp/orca-version
