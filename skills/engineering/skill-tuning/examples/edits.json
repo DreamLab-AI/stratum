@@ -1,0 +1,15 @@
+[
+  {
+    "id": "patch",
+    "hypothesis": "List field survey terms while retaining mapping vocabulary.",
+    "allocation": "single author",
+    "anchor": "trees.",
+    "replacement": "trees. Identify plants in botany surveys of foliage, shrubs, canopy, roots and seedlings."
+  },
+  {
+    "id": "rewrite",
+    "hypothesis": "Focus the description on botany.",
+    "allocation": "same author",
+    "replacement": "---\nname: example\ndescription: Identify plants for botany.\n---\nSurvey woodland."
+  }
+]
