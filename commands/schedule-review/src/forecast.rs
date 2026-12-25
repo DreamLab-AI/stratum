@@ -1,4 +1,4 @@
-//! Replay the Agentbox Hermes mark_run rule against the node calendar.
+//! Replay the earlier Agentbox scheduler's completion rule against the node calendar.
 //! Assume punctual starts and a fixed elapsed runtime, without executing jobs.
 use super::{as_utc, Timing};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
@@ -46,7 +46,7 @@ impl Pair {
 
     fn source_next(&self, completed: DateTime<Tz>) -> Option<DateTime<Utc>> {
         let next = match self {
-            // Hermes resolves today's wall time uniquely then adds 24 elapsed
+            // The old scheduler resolves today's wall time uniquely then adds 24 elapsed
             // hours if it has passed. This differs from tomorrow's wall time.
             Self::Daily(hour, minute, _) => {
                 let today = completed

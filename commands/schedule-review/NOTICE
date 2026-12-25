@@ -5,16 +5,19 @@ the Stratum tree and is not packed as a standalone archive.
 
 Written in the project Stratum was built for and published here with its
 package metadata and documents adapted. The code is unchanged apart from
-the path of the embedded example and, from the independent reading, a
-parse error that no longer quotes the snapshot.
+its comments, the path of the embedded example and, from the independent reading, a
+parse error that no longer quotes the snapshot and an id check that
+also refuses invisible format characters.
 
-It reads the job export of Hermes, the scheduler of Agentbox, and
-restates that scheduler's next-run rule in order to compare it with
-Stratum's. It carries no Hermes or Agentbox code. It also reads crontab
+It reads the job export of the scheduler in Agentbox, the system Stratum
+replaced, and restates that scheduler's next-run rule in order to
+compare it with Stratum's. It carries no code of that scheduler. Timed
+actions in Stratum are its own design (calendars and periods in
+stratum-node-core). It also reads crontab
 files in the form Supercronic loads and carries no Supercronic code.
 Period and calendar arithmetic comes from stratum-node-core
 0.1.0-alpha.28 on crates.io.
 
-Validation when published here, on Linux x86-64: the eleven tests, and the
+Validation when published here, on Linux x86-64: the twelve tests, and the
 skill's three example commands by hand. Not checked: a real export, a
 real supervised table, a node, a workspace image.

@@ -9,7 +9,7 @@ Translate the requested outcome into a finite approved application with specific
 
 ## Review a transfer offline
 
-This section is for jobs moved from Hermes, the scheduler of the earlier Agentbox system; skip it for a new schedule. For existing jobs use a private snapshot of its jobs.json and the actual source time zone. Give the proposed activation instant with an explicit offset. Try the synthetic example from the skill directory.
+This section is for jobs moved from the scheduler of the earlier Agentbox system; skip it for a new schedule. For existing jobs use a private snapshot of its jobs.json and the actual source time zone. Give the proposed activation instant with an explicit offset. Try the synthetic example from the skill directory.
 
 ```sh
 stratum-schedule-review examples/jobs.json --zone UTC --at 2030-01-01T00:02:00Z
@@ -39,7 +39,7 @@ Calendars default to UTC on installation. Choose `skip` when a run more than fiv
 
 ## Verify and manage
 
-Set `id` to the installation ID from the signed response.
+These too are commands the member runs on their own device: give them to the member and run none of them yourself, above all not `pause`, `resume`, `set` or `withdraw`. Set `id` to the installation ID from the signed response.
 
 ```sh
 stratum app schedule "$id" show
