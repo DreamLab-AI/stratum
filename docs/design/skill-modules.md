@@ -47,6 +47,8 @@ The triage of 19 December 2026 covers the 117 project replacements. Every name i
 
 Six Agentbox skills have no same-name replacement and are not candidates: four are retired with the old runtime and two are covered by another skill.
 
+One published skill is not from this register: [`sculta`](../../skills/shapes/README.md), in the module `shapes`, was written here on 25 December 2026. With it the modules hold 42 skills, 41 of them from the register.
+
 ## What is not decided
 
 - Whether the project that wrote these skills now builds its store from the modules. Until it does, a change made in one copy is not in the other.

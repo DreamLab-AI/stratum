@@ -11,6 +11,7 @@ Optional skills for a Stratum workspace, grouped into modules. Nothing here is i
 | [documents](documents/README.md) | Reports, LaTeX articles and slides, books, Wardley maps | `stratum-reports` from [`commands/reports`](../commands/reports/README.md); a TeX distribution and Poppler for typesetting |
 | [evidence](evidence/README.md) | Manuscript checks, citation audit, UK legal review, EU AI Act research, PDF signing | `stratum-papers`, Node, `pandoc`, Poppler; Python with pyHanko; named public hosts for online lookups |
 | [printing](printing/README.md) | Choosing presets, slicing offline for FDM printing and reviewing the result; stops before a printer | `stratum-slice` from [`commands/slicer`](../commands/slicer/README.md); OrcaSlicer 2.5.4 with its profiles |
+| [shapes](shapes/README.md) | Quick watertight 3D parts from a short script, with an optional sandboxed lit render | `sculta`; for the render `stratum-shape-render` and `bob`, all from [`commands/shapes`](../commands/shapes/README.md) |
 | [media](media/README.md) | FFmpeg essentials, Manim animations, Gaussian splats, checks of recorded physics motion | `ffmpeg`, `ffprobe`, `python3`; per skill: `manim`, `splat-transform` |
 
 ## Build a store with modules

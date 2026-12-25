@@ -1,0 +1,4 @@
+units("mm")
+_plate = box(60, 40, 5, z0=0) | bevel(vertical, 4, segs=4)
+bracket = _plate
+  | cut(cyl(2.2, 12), at=[(-22, -12, 2), (22, -12, 2), (-22, 12, 2), (22, 12, 2)])

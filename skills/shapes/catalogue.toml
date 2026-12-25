@@ -1,0 +1,16 @@
+# Stratum skill module `shapes` (docs/design/skill-modules.md, D29).
+#
+# Quick 3D parts from a short script, with an optional sandboxed renderer.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/shapes --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "sculta"
+action = "keep"
+class = "toolchain"
+commands = ["sculta"]

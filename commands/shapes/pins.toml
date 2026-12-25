@@ -1,0 +1,17 @@
+# The two upstream engines this package was checked against. `stage.sh` reads
+# this file to build Sculta and to verify Bob; `stratum-shape-render` embeds it
+# and refuses to run a Bob binary with any other digest.
+
+[sculta]
+repository = "https://github.com/wrong-nebula/sculta"
+version = "0.5.1"
+commit = "6b63c235f32a2a57ebeb0b914f04cd6b4e669208"
+licence = "GPL-3.0-or-later"
+
+[bob]
+repository = "https://github.com/Bndrwe/bob"
+version = "1.3"
+commit = "f899abce6d7add180bce23f9413791fc6e7f9896"
+licence = "MIT"
+asset = "bob-linux-x86_64"
+sha256 = "fa9dfb012445d6ab010b5dea0eb769cd670c84f156440b87eafbb2426641693a"
