@@ -44,6 +44,12 @@ class = "toolchain"
 commands = ["git"]
 
 [[skill]]
+name = "expel-lesson-extractor"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-candidates"]
+
+[[skill]]
 name = "prd2build"
 action = "keep"
 class = "prompt"
@@ -79,9 +85,21 @@ class = "toolchain"
 commands = ["stratum-usage"]
 
 [[skill]]
+name = "tree-search-coder"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-candidates", "python3"]
+
+[[skill]]
 name = "vanity-engineering-review"
 action = "keep"
 class = "prompt"
+
+[[skill]]
+name = "voyager-skill-library"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-candidates", "python3", "sha256sum"]
 
 [[skill]]
 name = "wasm-js"
