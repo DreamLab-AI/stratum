@@ -91,6 +91,10 @@ Stratum is a general node for member-owned pods and independently installed appl
 - **D31, opt-in session voice** ([page](session-voice.md)): accepted. It stays off by default and has not been run on a host.
 - D22's second-member rule, which was awaiting the choice between a declared hub `scope` and a documented operator rule, was ruled on 20 December 2026 (above).
 
+**Ruled by the owner (25 December 2026).** Both are designs only; nothing in either is built, released or switched on by the ruling.
+- **D37, a room for the objects members make** ([page](object-room.md)): accepted. A headset room, belonging to VisionClaw's client, shows the 3D objects a member's skills make and holds in the member's pod. A spoken request goes to the member's own assistant session (D31). A fast draft engine answers first, and exact tools run only on request. The page's undecided points stay open.
+- **D38, one record for things that are made, simulated and touched** ([page](physical-objects.md)): accepted. Shapes, CAD, printing, physics, the object room and the haptic arm share D37's object record, with typed representations and a stated standing (draft, engineered, simulated, measured), and keep their separate runtimes. The page's undecided points stay open.
+
 **D13 · Agentbox capability disposition.** [D22](agentbox-retirement.md) applies these choices to the running estate. Stratum makes no parity commitment, so each capability Agentbox has and Stratum would otherwise drop silently gets a recorded answer.
 
 | Agentbox capability | Disposition |
