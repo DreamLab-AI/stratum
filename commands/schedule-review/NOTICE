@@ -1,0 +1,20 @@
+stratum-schedule-review 0.3.0
+First-party Stratum command, AGPL-3.0-only. Source-only: its tests embed
+an example from skills/scheduling/hermes-scheduler, so it is checked in
+the Stratum tree and is not packed as a standalone archive.
+
+Written in the project Stratum was built for and published here with its
+package metadata and documents adapted. The code is unchanged apart from
+the path of the embedded example and, from the independent reading, a
+parse error that no longer quotes the snapshot.
+
+It reads the job export of Hermes, the scheduler of Agentbox, and
+restates that scheduler's next-run rule in order to compare it with
+Stratum's. It carries no Hermes or Agentbox code. It also reads crontab
+files in the form Supercronic loads and carries no Supercronic code.
+Period and calendar arithmetic comes from stratum-node-core
+0.1.0-alpha.28 on crates.io.
+
+Validation when published here, on Linux x86-64: the eleven tests, and the
+skill's three example commands by hand. Not checked: a real export, a
+real supervised table, a node, a workspace image.
