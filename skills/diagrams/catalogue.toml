@@ -1,8 +1,9 @@
 # Stratum skill module `diagrams` (docs/design/skill-modules.md, D29).
 #
-# Mermaid diagrams for documentation, and diagrams of a repository with their
-# citations checked. Both drive the commands published in commands/diagrams
-# (docs/design/addons.md, D36).
+# Mermaid diagrams for documentation, diagrams of a repository with their
+# citations checked, and review of such diagrams against the source. They
+# drive the commands published in commands/diagrams and
+# commands/sealmap-review (docs/design/addons.md, D36).
 #
 # Select it when building a store:
 #
@@ -23,3 +24,9 @@ action = "keep"
 class = "toolchain"
 tier0 = true
 commands = ["node", "stratum-mermaid"]
+
+[[skill]]
+name = "sealmap-review"
+action = "keep"
+class = "toolchain"
+commands = ["git", "stratum-diagram-index", "stratum-mermaid", "stratum-sealmap-review"]
