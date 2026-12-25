@@ -1,5 +1,5 @@
 ---
-name: hermes-scheduler
+name: scheduled-jobs
 description: "Schedule one-off or recurring agent tasks as approved Stratum jobs. Review timing, investigate missed runs and pause or cancel scheduled work."
 ---
 

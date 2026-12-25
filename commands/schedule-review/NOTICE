@@ -1,6 +1,6 @@
 stratum-schedule-review 0.3.0
 First-party Stratum command, AGPL-3.0-only. Source-only: its tests embed
-an example from skills/scheduling/hermes-scheduler, so it is checked in
+an example from skills/scheduling/scheduled-jobs, so it is checked in
 the Stratum tree and is not packed as a standalone archive.
 
 Written in the project Stratum was built for and published here with its

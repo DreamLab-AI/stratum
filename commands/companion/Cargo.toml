@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-companion"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 description = "Freeze approved source excerpts into a single-use plan and ask Codex, or a managed model route, for one second opinion"
