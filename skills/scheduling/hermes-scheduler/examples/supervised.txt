@@ -1,0 +1,4 @@
+# Offline schedule review example
+LANG=C
+15 2 * * * /example/nightly
+@reboot /example/on-start

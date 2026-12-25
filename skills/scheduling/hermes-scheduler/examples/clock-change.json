@@ -1,0 +1,28 @@
+{
+  "jobs": [
+    {
+      "id": "daily-report",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {"kind": "daily", "hour": 9, "minute": 0},
+      "repeat": {"times": null, "completed": 0},
+      "next_run_at": "2026-03-28T09:00:00Z"
+    },
+    {
+      "id": "cron-report",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {"kind": "cron", "expr": "0 9 * * *"},
+      "repeat": {"times": null, "completed": 0},
+      "next_run_at": "2026-03-28T09:00:00Z"
+    },
+    {
+      "id": "refresh",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {"kind": "interval", "minutes": 30},
+      "repeat": {"times": null, "completed": 0},
+      "next_run_at": "2026-03-28T09:00:00Z"
+    }
+  ]
+}

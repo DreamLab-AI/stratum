@@ -15,6 +15,7 @@ Optional skills for a Stratum workspace, grouped into modules. Nothing here is i
 | [electronics](electronics/README.md) | Circuit simulation from a SPICE netlist, checked against stated bounds, with the simulator confined | `stratum-spice` and the ngspice it stages, from [`commands/electronics`](../commands/electronics/README.md) |
 | [shapes](shapes/README.md) | Quick watertight 3D parts from a short script, with an optional sandboxed lit render | `sculta`; for the render `stratum-shape-render` and `bob`, all from [`commands/shapes`](../commands/shapes/README.md) |
 | [energy](energy/README.md) | Screening a UK ground-mounted solar site: spacing, capacity and yield offline, with optional PVGIS yield, forecast and feeder check | `solar-optimize` and `pvgis-fetch` from [`commands/solar`](../commands/solar/README.md); per option: two named public hosts, a Python environment |
+| [scheduling](scheduling/README.md) | Putting a member application on a calendar or interval, checking and pausing it, and reviewing the timing of jobs moved from an earlier scheduler | The signed `stratum` member client; `stratum-schedule-review` from [`commands/schedule-review`](../commands/schedule-review/README.md) |
 | [media](media/README.md) | FFmpeg essentials, Manim animations, Gaussian splats, checks of recorded physics motion | `ffmpeg`, `ffprobe`, `python3`; per skill: `manim`, `splat-transform` |
 
 ## Build a store with modules
