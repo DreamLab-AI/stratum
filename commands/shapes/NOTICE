@@ -1,0 +1,25 @@
+stratum-shapes 0.1.0
+First-party Stratum command, AGPL-3.0-only, written for this repository in
+December 2026. It contains no code from either engine it drives.
+
+It starts two separate programs and links neither:
+
+- Sculta, https://github.com/wrong-nebula/sculta, GPL-3.0-or-later. stage.sh
+  builds it from the commit in pins.toml and writes an archive of that
+  source tree and its locked dependencies beside the binary. Anyone who
+  passes the built binary on must also provide that complete corresponding
+  source (GPL-3.0 section 6) and Sculta's licence.
+- Bob, https://github.com/Bndrwe/bob, MIT. stage.sh downloads the release
+  binary named in pins.toml and checks its SHA-256. Bob was not rebuilt from
+  source here: that needs Bazel and the Rattle compiler. The binary is
+  therefore unverified against its source, which is why
+  stratum-shape-render runs it only inside a sandbox.
+
+Neither engine's binary or source is in this repository.
+
+Validation on 25 December 2026, Linux 7.3 x86-64, Sculta 0.5.1 and Bob 1.3:
+the unit tests; the ignored tests that drive both engines; the sandbox
+probes behind the open-jail feature;
+and the comparison recorded in skills/shapes/sculta/references/provenance.md.
+No workspace image was built from stage.sh's output and no host deployment
+was tested. aarch64 was not tested.

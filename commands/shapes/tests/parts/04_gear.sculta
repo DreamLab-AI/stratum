@@ -1,0 +1,2 @@
+units("mm")
+g = gear(18, m=2.0, h=8.0, bore=3.0)
