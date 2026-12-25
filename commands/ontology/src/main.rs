@@ -32,9 +32,11 @@ struct Options {
 enum Action {
     /// Find up to five seeds and expand authored relations one hop.
     Ask {
+        #[arg(allow_hyphen_values = true)]
         query: String,
     },
     Search {
+        #[arg(allow_hyphen_values = true)]
         query: String,
         #[arg(long)]
         fuzzy: bool,
@@ -117,7 +119,12 @@ fn load_within(path: &Path, max: u64) -> Result<Value> {
         f.metadata()?.is_file() && f.metadata()?.len() <= max,
         "expected small file"
     );
-    Ok(serde_json::from_reader(std::io::Read::take(f, max))?)
+    // Read the whole file first: parsing straight from the file costs one
+    // system call for every byte.
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, max + 1), &mut bytes)?;
+    ensure!(bytes.len() as u64 <= max, "expected small file");
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 async fn run(mut cmd: Command) -> Result<(bool, Vec<u8>)> {

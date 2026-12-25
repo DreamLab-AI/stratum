@@ -25,9 +25,10 @@ ontomark --repo "$STAGE" build --out "$BUILD"
 ```
 
 `ontomark build` asks Git for the source commit, and Git runs programs named in that
-repository's configuration (fsmonitor, filters, hooks). Make STAGE without the `.git`
-directory, or pass `--source-commit <id>`, unless the member vouches for the repository's
-Git configuration.
+repository's configuration (fsmonitor, filters, hooks). Pass
+`--source-commit <id>` so that Git is not asked, unless the member vouches for the
+repository's Git configuration. Removing STAGE's `.git` directory is not enough when STAGE
+sits inside another repository.
 
 Check the generated ontology, index and publication visibility against the proposed
 change. Keep build artefacts private until reviewed. On a single-page change
@@ -87,9 +88,9 @@ successful build is not authorisation to publish it.
    their prescribed governance decision; a page proposal does not itself update
    the vocabulary or deploy consumers.
 
-For a narrow authorised correction use `ontomark edit <id> --set key=value
+For a narrow authorised correction use `ontomark --repo "$STAGE" edit <id> --set key=value
 --expect docs=1,blocks=1 --dry-run`, review the result, then apply the guarded edit.
-Creation uses `ontomark create` (check `ontomark create --help` for the installed behaviour). Preserve
+Creation uses `ontomark --repo "$STAGE" create` (check `ontomark create --help` for the installed behaviour). Preserve
 unrelated page content and metadata, and validate the actual resulting files.
 
 ## Verification

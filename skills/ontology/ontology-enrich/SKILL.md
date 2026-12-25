@@ -27,9 +27,10 @@ ontomark --repo "$STAGE" build --out "$BUILD"
 ```
 
 `ontomark build` asks Git for the source commit, and Git runs programs named in that
-repository's configuration (fsmonitor, filters, hooks). Make STAGE without the `.git`
-directory, or pass `--source-commit <id>`, unless the member vouches for the repository's
-Git configuration.
+repository's configuration (fsmonitor, filters, hooks). Pass
+`--source-commit <id>` so that Git is not asked, unless the member vouches for the
+repository's Git configuration. Removing STAGE's `.git` directory is not enough when STAGE
+sits inside another repository.
 
 Check the generated ontology, index and publication visibility against the proposed
 change. Keep build artefacts private until reviewed. On a single-page change
@@ -59,7 +60,7 @@ The ontology-tools application (a reasoned graph, not published with this skill)
    Where `vault` is installed (it is not published with this skill), use `vault propose --help` to confirm directory support and creation rules.
    Review `--dry-run` output before any authorised forum publication (the corpus
    project's review channel). For a
-   narrow correction, inspect `ontomark edit <id> --set key=value --expect docs=1,blocks=1
+   narrow correction, inspect `ontomark --repo "$STAGE" edit <id> --set key=value --expect docs=1,blocks=1
    --dry-run`, then apply the guarded edit within the authorised scope.
 5. Validate the complete proposed corpus in an isolated repository overlay;
    check links, semantic conflicts and baseline deltas. Build a fresh generation
