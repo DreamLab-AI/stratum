@@ -16,6 +16,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 | [electronics](electronics/README.md) | `stratum-spice`, and a script that builds ngspice 47 from source | `circuit-sim` (module `electronics`) | Rust; Linux 6.12 or newer (Landlock, seccomp) |
 | [sandbox](sandbox/README.md) | No command: the library that `shapes` and `electronics` confine their engines with | None directly | Rust; Linux 6.12 or newer |
 | [chain](chain/README.md) | `stratum-chain` | `stream-chain`, `lazy-fetch` (module `engineering`) | Rust, source only; `git` for sessions |
+| [tuning](tuning/README.md) | `stratum-tune` | `skill-tuning` (module `engineering`) | Rust on Linux, source only; `python3` for its tests |
 | [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code` (module `diagrams`) | Node 18 or newer |
 
 ## Put a command in a workspace

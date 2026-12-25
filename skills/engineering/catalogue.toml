@@ -56,6 +56,12 @@ class = "toolchain"
 commands = ["git", "stratum-chain"]
 
 [[skill]]
+name = "skill-tuning"
+action = "keep"
+class = "toolchain"
+commands = ["bash", "jq", "stratum-skills", "stratum-tune"]
+
+[[skill]]
 name = "prd2build"
 action = "keep"
 class = "prompt"

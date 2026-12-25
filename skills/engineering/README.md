@@ -16,6 +16,7 @@ Workflows that need a checkout and public toolchains.
 | `rust-development` | Build, test and review Rust | `rustc`, `cargo`, `rustfmt`, `clippy-driver` |
 | `security-testing` | Review a local source snapshot for exposed secrets, insecure configuration and risky code patterns, offline | `stratum-review` ([commands/local-jobs](../../commands/local-jobs/README.md)), `semgrep`, `gitleaks`, `trivy` |
 | `skill-builder` | Write, test and release a skill | `stratum-skills` |
+| `skill-tuning` | Measure a change to a skill's description or instructions on repeated trials, choose between edits on validation cases, and confirm the choice once on held-out cases | `stratum-tune` ([commands/tuning](../../commands/tuning/README.md)); a reviewed target program to score; `bash`, `jq` and `stratum-skills` for the rehearsal |
 | `stream-chain` | Run an ordered workflow where each step receives the previous step's accepted result, and resume it after an interruption | `stratum-chain` ([commands/chain](../../commands/chain/README.md)), `jq`, `bash` |
 | `token-audit` | Find where coding-assistant tokens go, from selected local transcripts | `stratum-usage` ([commands/usage](../../commands/usage/README.md)) |
 | `tree-search-coder` | Compare two to five small Python solutions against the same cases, with a review step before anything runs | `stratum-candidates` ([commands/candidates](../../commands/candidates/README.md)), `python3`; a model application (not published here) only for generated candidates |
