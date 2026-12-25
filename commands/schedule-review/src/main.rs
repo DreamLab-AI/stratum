@@ -1,4 +1,5 @@
-//! Compare a private Hermes export to Stratum's activation and period rules.
+//! Compare a private job export of the earlier Agentbox scheduler to Stratum's
+//! activation and period rules.
 //! No subprocess, credentials, prompts, network access or activation authority.
 mod forecast;
 mod table;
@@ -106,6 +107,27 @@ fn target(source: &Timing, zone: &str, now: UnixTime) -> Option<(Value, DateTime
         }
     }
 }
+/// Control characters, line and paragraph separators, and the invisible
+/// format characters that can reorder or hide text on a terminal: the
+/// bidirectional controls, zero-width and deprecated format characters,
+/// interlinear annotation marks and tag characters. Variation selectors
+/// pass, so ordinary emoji do.
+fn unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
 fn review(
     bytes: &[u8],
     zone: &str,
@@ -133,7 +155,7 @@ fn review(
         ensure!(
             !job.id.is_empty()
                 && job.id.len() <= 128
-                && !job.id.chars().any(char::is_control)
+                && !job.id.chars().any(unprintable)
                 && seen.insert(job.id.clone()),
             "invalid or duplicate id"
         );
@@ -234,6 +256,32 @@ mod tests {
         serde_json::from_str(RAW).unwrap()
     }
     #[test]
+    fn an_id_with_invisible_format_characters_is_refused() {
+        for id in [
+            "a\u{202E}b",
+            "a\u{200B}",
+            "\u{2066}a",
+            "a\u{061C}b",
+            "a\u{2028}b",
+            "a\u{E0041}b",
+            "\u{FEFF}a",
+            "a\nb",
+        ] {
+            let mut v = demo();
+            v["jobs"][0]["id"] = id.into();
+            assert!(check(&v).is_err(), "{id:?}");
+        }
+        for id in [
+            "\u{62C}\u{62F}\u{648}\u{644}",
+            "\u{65E5}\u{7A0B}",
+            "a\u{2764}\u{FE0F}",
+        ] {
+            let mut v = demo();
+            v["jobs"][0]["id"] = id.into();
+            assert!(check(&v).is_ok(), "{id:?}");
+        }
+    }
+    #[test]
     fn a_malformed_snapshot_is_refused_without_quoting_it() {
         for body in [
             r#"{"jobs":[{"id":"a","schedule":"run /opt/private --token=SECRET daily"}]}"#,
@@ -317,7 +365,8 @@ mod tests {
 
     #[test]
     fn daily_follows_elapsed_day_across_both_clock_changes() {
-        // Reference outputs from Hermes compute_next_run at 62a4d46f2.
+        // Reference outputs from the old scheduler's next-run rule, as it stood
+        // when Stratum replaced it.
         for (first, legacy, node) in [
             (
                 "2026-03-28T09:00:00Z",
