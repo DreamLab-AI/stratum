@@ -14,6 +14,7 @@ Optional skills for a Stratum workspace, grouped into modules. Nothing here is i
 | [printing](printing/README.md) | Choosing presets, slicing offline for FDM printing and reviewing the result; stops before a printer | `stratum-slice` from [`commands/slicer`](../commands/slicer/README.md); OrcaSlicer 2.5.4 with its profiles |
 | [electronics](electronics/README.md) | Circuit simulation from a SPICE netlist, checked against stated bounds, with the simulator confined | `stratum-spice` and the ngspice it stages, from [`commands/electronics`](../commands/electronics/README.md) |
 | [shapes](shapes/README.md) | Quick watertight 3D parts from a short script, with an optional sandboxed lit render | `sculta`; for the render `stratum-shape-render` and `bob`, all from [`commands/shapes`](../commands/shapes/README.md) |
+| [energy](energy/README.md) | Screening a UK ground-mounted solar site: spacing, capacity and yield offline, with optional PVGIS yield, forecast and feeder check | `solar-optimize` and `pvgis-fetch` from [`commands/solar`](../commands/solar/README.md); per option: two named public hosts, a Python environment |
 | [media](media/README.md) | FFmpeg essentials, Manim animations, Gaussian splats, checks of recorded physics motion | `ffmpeg`, `ffprobe`, `python3`; per skill: `manim`, `splat-transform` |
 
 ## Build a store with modules
