@@ -11,7 +11,7 @@
 | Shapes (Sculta, Bob) | Makes a draft shape in milliseconds and a picture in seconds | Workspace command | Module under review |
 | CAD (six skills) | Exact geometry, drawings, stress checks, circuit boards, robot descriptions | Workspace image layer | Published, not yet run in published form |
 | Printing | Turns a mesh into a reviewed print job | Workspace image layer | Module under review |
-| Physics (Isaac Sim) | Drops, swings and drives a described body on a GPU; returns motion with a receipt | Operator provider, one short container per job | Private deployment; two fixed tests only |
+| Physics (Isaac Sim) | Drops, swings and drives a described body on a GPU; returns motion with a receipt | Operator provider, one short container per job | Motion-review skill published (module `media`); the provider is in the private deployment, with two fixed tests only |
 | Object room (D37) | Shows an object at true size in the headset; takes spoken requests | Headset client | Proposed |
 | VisionTouch | Lets a hand feel and move an object through a haptic arm | Its own host, at the arm | Stalled on force calibration |
 
