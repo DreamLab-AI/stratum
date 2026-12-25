@@ -1,0 +1,50 @@
+# Stratum skill module `workspace-tools` (docs/design/skill-modules.md, D29).
+#
+# Four small MCP servers that run inside a member's workspace (image
+# processing, page summaries, Gemini URL context, read-only Reddit) and a
+# transcript archive command. Each skill names the one executable it
+# drives, and each executable is optional.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/workspace-tools --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "imagemagick"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-imagemagick", "magick"]
+mcp = ["imagemagick"]
+
+[[skill]]
+name = "web-summary"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-web-summary"]
+mcp = ["web-summary"]
+
+[[skill]]
+name = "gemini-url-context"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-gemini-url-context"]
+mcp = ["gemini-url-context"]
+egress_hosts = ["generativelanguage.googleapis.com"]
+
+[[skill]]
+name = "reddit"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-reddit"]
+mcp = ["reddit"]
+egress_hosts = ["oauth.reddit.com", "www.reddit.com"]
+
+[[skill]]
+name = "youtube-transcript-archiver"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-transcripts"]
+egress_hosts = ["www.youtube.com", "i.ytimg.com", "*.googlevideo.com"]

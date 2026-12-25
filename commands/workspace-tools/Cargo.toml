@@ -1,0 +1,29 @@
+[workspace]
+[package]
+name="stratum-workspace-tools"
+version="0.1.0"
+edition="2021"
+license="MIT OR Apache-2.0"
+publish=false
+description="Optional workspace tools: four small MCP servers (images, page summaries, Gemini URL context, read-only Reddit) and a transcript archive command"
+repository="https://github.com/DreamLab-AI/stratum"
+[dependencies]
+rustix = { version="1", features=["process","fs"] }
+anyhow = "1.0.104"
+glob = "0.3.4"
+regex = "1.13.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmcp = { version = "3.2", features = ["server", "macros", "schemars", "transport-io"] }
+schemars = "1.2.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "process", "time", "fs", "io-std", "io-util", "sync", "net", "signal"] }
+
+tempfile="3"
+chrono="0.4"
+clap={version="4",features=["derive"]}
+html-escape="0.2"
+sha2="0.10"
+
+[dev-dependencies]
+wiremock = "0.6"
