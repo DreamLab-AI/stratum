@@ -11,7 +11,7 @@
 | Shapes (Sculta, Bob) | Makes a draft shape in milliseconds and a picture in seconds | Workspace command | Published |
 | CAD (six skills) | Exact geometry, drawings, stress checks, circuit boards, robot descriptions | Workspace image layer | Published, not yet run in published form |
 | Printing | Turns a mesh into a reviewed print job | Workspace image layer | Published; its slicer not yet run in published form |
-| Physics (Isaac Sim) | Drops, swings and drives a described body on a GPU; returns motion with a receipt | Operator provider, one short container per job | Motion-review skill published (module `media`); the provider is in the private deployment, with two fixed tests only |
+| Physics (Isaac Sim) | Runs two fixed tests (a fall and a pendulum) on a GPU; returns motion with a receipt | Operator provider, one short container per job | Motion-review skill published (module `media`); the provider is in the consuming project, not yet published here |
 | Object room (D37) | Shows an object at true size in the headset; takes spoken requests | Headset client | Proposed |
 | VisionTouch | Lets a hand feel and move an object through a haptic arm | Its own host, at the arm | Stalled on force calibration |
 
@@ -23,7 +23,7 @@ Isaac Sim here is an operator provider that runs finite jobs, not a sidecar: it 
 
 Every piece takes an object in and adds one more fact about it: a shape, an exact model, a description of its joints, how it moves, how it prints, how it looks, how it feels. Each already writes that fact as files with a note saying how far to trust it. The physics skill's motion export carries `simulated: true or false` and a receipt with hashes. The shapes command refuses a picture when two engines disagree. The CAD skills snapshot what they checked. D37's manifest lists files with digests and names the engine. These are four spellings of one idea.
 
-They do not share a runtime, and should not. A millisecond evaluator belongs in the workspace. A GPU simulator belongs to the operator, behind a queue. A headset draws at 90 frames a second. A haptic arm needs a loop near a kilohertz beside the hardware. Forcing these into one service would give the slowest one's latency and the riskiest one's authority to all of them.
+They do not share a runtime, and should not. A millisecond evaluator belongs in the workspace. A GPU simulator is run by the operator as finite jobs. A headset draws at 90 frames a second. A haptic arm needs a loop near a kilohertz beside the hardware. Forcing these into one service would give the slowest one's latency and the riskiest one's authority to all of them.
 
 ## Decision
 
@@ -50,19 +50,19 @@ They do not share a runtime, and should not. A millisecond evaluator belongs in 
    - `measured`: taken from the real thing (a scan, a force reading, a printed part's dimensions), with who measured it.
 
    A surface shows the standing. Nothing promotes itself: a draft becomes engineered only by an engineered tool rebuilding it.
-4. **One set of conventions at the boundary.** Metres, right-handed, Z up, quaternions w, x, y, z: the physics contract's existing rule. Each engine converts on the way in and out and records the conversion. This matters now: Sculta works in the model's own unit (millimetres in every example), GLB is Y up in metres, and the motion export is Z up in metres.
+4. **One set of conventions at the boundary.** Metres, right-handed, Z up, quaternions w, x, y, z: the physics contract's existing rule. Each engine converts on the way in and out and records the conversion. This matters now: Sculta is Z up in metres by default but is commonly switched to millimetres (as in its skill's example), GLB is Y up in metres, and the motion export is Z up in metres.
 5. **Engines stay where they are and join by writing a representation.** No engine calls another. The assistant, on the member's request, moves an object from one to the next.
 6. **Surfaces read the record and never write geometry.** The room and the haptic arm present an object and send requests to the member's assistant session. A surface may write `measured` facts it took itself (a pose, a force trace).
-7. **Slow and privileged engines are jobs with receipts.** Physics runs stay operator jobs. A member's object reaches a simulator only as an `articulation` or `display` representation that the operator's intake has checked, never as a script.
+7. **Slow and privileged engines are jobs with receipts.** Physics runs stay operator jobs. No member object reaches a simulator today. If a later decision allows it, it will be as a checked `articulation` or `display`, never as a script.
 
 ## What this changes for each piece
 
 - **Shapes, CAD, printing.** Each gains one step: attach what it made to an object, with its standing. The shapes command's two-engine check and the CAD snapshots become the evidence behind `draft` and `engineered`.
-- **Physics.** The provider is published as an add-on (D36) with its two fixed tests. Accepting a member's `articulation` is a later, separate decision with its own intake checks; this page does not grant it.
+- **Physics.** The provider is to be published as an add-on, after D36's gate and security review, with its two fixed tests. Accepting a member's `articulation` is a later, separate decision with its own intake checks; this page does not grant it.
 - **Object room.** Unchanged from D37, except that it can play a `motion` on the object it shows, and labels standing.
 - **VisionTouch.** This is where the convergence pays first:
   1. Describe the arm as an `articulation` (the CAD robot skill writes URDF and MuJoCo files).
-  2. Simulate it, with its spring, motor constant and encoder steps, and run the real force guard against the simulated arm in tests. Both faults found at the bench in October (a speed interlock tripping on encoder noise; a release timer cutting every move short) are of the kind this catches without anyone present.
+  2. Simulate it, with its spring, motor constant and encoder steps, and run the real force guard against the simulated arm in tests. As its record states, both faults found at the bench in October (a speed interlock tripping on encoder noise; a release timer cutting every move short) are of the kind this catches without anyone present.
   3. Reduce calibration to one attended session that confirms or corrects the simulated arm's constants, recorded as `measured`.
   4. Then the arm is a second surface on the object room: it reads the `display` mesh as a collision shape and lets a hand push the object. It runs on its own host at its own rate and shares only the record.
 - **Vehicle stacks (nixpilot was examined).** Not adopted. It is a car driver-assistance build, not general robot control, and it changes vehicle safety firmware. Its habits are adopted where they fit: recorded runs replayed through the real control code as build checks, emulated hardware in the test gate, and a safety layer tested on its own.
@@ -72,7 +72,7 @@ They do not share a runtime, and should not. A millisecond evaluator belongs in 
 1. D37 steps 1 and 2: the record and its publisher, with the standing field and the conventions from this page.
 2. Shapes, CAD and printing attach to it.
 3. The arm's `articulation` and a simulated-arm test in the VisionTouch repository. MuJoCo on a processor is enough; no GPU job is needed for a three-joint arm.
-4. The physics provider published as an add-on, fixed tests only.
+4. The physics provider published as an add-on after D36's gate and security review, fixed tests only.
 5. The room (D37 steps 3 to 5), then motion playback.
 6. The arm as a surface, after its attended session.
 
@@ -94,4 +94,4 @@ Steps 1 to 3 need no headset, no GPU and no bench.
 
 ## Evidence so far
 
-Read on 25 December 2026: the physics provider's README, its skill and motion contract in the private deployment; the six CAD skills as published; VisionTouch's recorded state from October and November (its checkout was not available on this node); nixpilot's README, notices, architecture notes and tree. Run: the shapes engines only. Nothing on this page is built.
+Read on 25 December 2026: the physics provider's README, its skill and motion contract in the consuming project; the six CAD skills as published; VisionTouch's recorded state from October and November (its checkout was not available on this node); nixpilot's README, notices, architecture notes and tree. Run: the shapes engines only. Nothing on this page is built.
