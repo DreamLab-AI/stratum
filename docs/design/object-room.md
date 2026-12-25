@@ -1,6 +1,6 @@
 # D37 · A room for the objects members make
 
-[Decision register](ADR.md) · [Add-ons (D36)](addons.md) · [Skill modules (D29)](skill-modules.md) · [Speech (D31)](session-voice.md) · [Extensions (D20, D21)](extensions.md)
+[Decision register](ADR.md) · [One record for made, simulated and touched things (D38)](physical-objects.md) · [Add-ons (D36)](addons.md) · [Skill modules (D29)](skill-modules.md) · [Speech (D31)](session-voice.md) · [Extensions (D20, D21)](extensions.md)
 
 **Proposed 25 December 2026. Not accepted and not built.** It asks for one new place in the headset where a member sees the 3D objects their skills make, starts a design by speaking, and gets a first shape back in seconds.
 
