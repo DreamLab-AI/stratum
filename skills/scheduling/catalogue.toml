@@ -12,7 +12,7 @@
 # `action = "keep"`: the directory beside this file is the whole skill.
 
 [[skill]]
-name = "hermes-scheduler"
+name = "scheduled-jobs"
 action = "keep"
 class = "toolchain"
 commands = ["stratum-schedule-review"]

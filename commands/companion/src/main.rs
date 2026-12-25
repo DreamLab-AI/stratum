@@ -34,7 +34,7 @@ enum Action {
     Status { dir: PathBuf },
     /// Prevent launch or ask the active supervisor to stop the process group.
     Cancel { dir: PathBuf },
-    /// Emit the accepted answer verbatim.
+    /// Emit the accepted answer without carriage returns or invisible format characters.
     Result {
         dir: PathBuf,
         #[arg(long)]
@@ -327,6 +327,27 @@ fn valid_answer(text: &str, limit: usize) -> bool {
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
 }
+/// Characters a terminal acts on or hides: carriage return, bidirectional
+/// controls, line and paragraph separators, zero-width and other invisible
+/// format characters, tags and the supplementary variation selectors.
+fn hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\r' | '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
 fn parse(events: &str, limit: usize) -> Result<(String, Value)> {
     let mut answer = None;
     let mut usage = None;
@@ -496,7 +517,10 @@ fn main() -> Result<()> {
                 s.phase == "complete" && s.plan == approve,
                 "no matching completed answer"
             );
-            print!("{}", s.answer.context("missing answer")?);
+            // The answer is a model's text. The stored copy and its digest
+            // are untouched; what is printed cannot rewrite or hide a line.
+            let answer = s.answer.context("missing answer")?;
+            print!("{}", answer.replace(hidden, ""));
         }
         Action::Cancel { dir } => {
             let _guard = lock(&dir)?;

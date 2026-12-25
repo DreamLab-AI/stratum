@@ -86,6 +86,29 @@ echo '{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":2}}'"#
     );
 }
 #[test]
+fn result_prints_no_carriage_returns_or_hidden_characters() {
+    let tmp = setup();
+    let d = tmp.path();
+    let id = plan(d);
+    // JSON escapes, so the shell passes them through and the client decodes them.
+    fixture(
+        d,
+        r#"while IFS= read -r line || test -n "$line"; do :; done
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"ok\r\nx\u202ey\u200b\rz"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'"#,
+    );
+    call(d, &["run", "run", "--approve", &id], true);
+    assert_eq!(
+        call(d, &["result", "run", "--approve", &id], true),
+        "ok\nxyz"
+    );
+    // The stored answer is as received: its digest is that of the raw text.
+    assert_eq!(
+        status(d)["answer_sha256"],
+        "aaee912d870844b1442d4964bae9f63ee0990681a698f0e182afbadc7655f3bc"
+    );
+}
+#[test]
 fn rejects_links_and_tampering() {
     let tmp = setup();
     let d = tmp.path();

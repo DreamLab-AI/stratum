@@ -22,6 +22,8 @@ stratum-companion run "$run" --approve "$digest" --member-key "$HOME/.config/str
 stratum-companion result "$run" --approve "$digest"
 ```
 
+`result` prints the stored answer without carriage returns, bidirectional controls and invisible format characters. The stored answer, and the `answer_sha256` that `status` reports, are as received. This also removes joiners and direction marks that some scripts and emoji sequences use; the text as received is in the run's `state.json`.
+
 The plan fixes one operation ID. The client invokes shared_chat once with the managed data class. It verifies the operation, model and SHA-256 receipt for the exact prompt. Status records those fields in usage. Token counts are unavailable on this route. Limit the prompt to 8192 UTF-8 bytes, the encoded call to 16 KiB and the answer to 15000 bytes. The upstream generation limit is 256 tokens. An incomplete response, a refusal or a timeout consumes the attempt. There is no direct provider fallback.
 
 ## Direct Codex subscription

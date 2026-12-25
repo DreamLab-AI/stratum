@@ -2,7 +2,7 @@
 
 | Skill | Use it to | Needs |
 |---|---|---|
-| `hermes-scheduler` | Put an approved member application on a calendar or an interval, check and pause it, and review the timing of jobs moved from an earlier scheduler | The signed `stratum` member client on the member's device; for the timing review `stratum-schedule-review` ([commands/schedule-review](../../commands/schedule-review/README.md)) |
+| `scheduled-jobs` (was `hermes-scheduler`) | Put an approved member application on a calendar or an interval, check and pause it, and review the timing of jobs moved from an earlier scheduler | The signed `stratum` member client on the member's device; for the timing review `stratum-schedule-review` ([commands/schedule-review](../../commands/schedule-review/README.md)) |
 
 The skill is about scheduling in Stratum and applies to any member; its name is the one it has in the migration catalogue (`deploy/skills/catalogue.toml`), kept so that the module fills that slot. The offline timing review is for members moving existing jobs from Agentbox, the system Stratum replaced: it reads the `jobs.json` export of Agentbox's job scheduler or a crontab in the form Supercronic loads, and compares what the old scheduler would have done with what Stratum will do.
 

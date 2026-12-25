@@ -250,8 +250,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const RAW: &str =
-        include_str!("../../../skills/scheduling/hermes-scheduler/examples/jobs.json");
+    const RAW: &str = include_str!("../../../skills/scheduling/scheduled-jobs/examples/jobs.json");
     fn demo() -> Value {
         serde_json::from_str(RAW).unwrap()
     }

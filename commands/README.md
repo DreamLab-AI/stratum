@@ -6,7 +6,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 |---|---|---|---|
 | [ontology](ontology/README.md) | `stratum-ontology` | `ontology-augment` (module `ontology`), optionally | Rust, source only; `ontomark` 0.15.0 and `git` at run time |
 | [solar](solar/README.md) | `solar-optimize`, `pvgis-fetch` | `uk-solar-planner` (module `energy`) | Rust, source only; `re.jrc.ec.europa.eu` for the optional PVGIS query |
-| [schedule-review](schedule-review/README.md) | `stratum-schedule-review` | `hermes-scheduler` (module `scheduling`) | Rust, source only |
+| [schedule-review](schedule-review/README.md) | `stratum-schedule-review` | `scheduled-jobs` (module `scheduling`) | Rust, source only |
 | [workspace-tools](workspace-tools/README.md) | `stratum-imagemagick`, `stratum-web-summary`, `stratum-gemini-url-context`, `stratum-reddit` (MCP servers), `stratum-transcripts` | `imagemagick`, `web-summary`, `gemini-url-context`, `reddit`, `youtube-transcript-archiver` (module `workspace-tools`) | Rust, source only; per tool: ImageMagick 7, the workspace egress and gateway sockets, `yt-dlp` and FFmpeg |
 | [papers](papers/README.md) | `stratum-papers` | `paper-orchestra` (module `evidence`) | Rust on Linux, source only |
 | [usage](usage/README.md) | `stratum-usage` | `token-audit` (module `engineering`) | Rust; a static Linux binary |

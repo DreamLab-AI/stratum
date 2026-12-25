@@ -1,11 +1,11 @@
 # Schedule review
 
-Use this optional offline command to compare an exported `jobs.json` with a proposed Stratum activation time. The export is that of the job scheduler in Agentbox, the system Stratum replaced; the command is for members moving schedules from it. Each record needs `id`, `enabled`, `state`, `schedule` (a `kind` of `daily` with `hour` and `minute`, `cron` with `expr`, `interval` with `minutes`, or `once` with `run_at`) and `repeat` (`completed`; `times` may be null or absent); `next_run_at`, `last_run_at` and `last_status` are read when present, and other fields are ignored. The [workflow](../../skills/scheduling/hermes-scheduler/SKILL.md), in the module [`scheduling`](../../skills/scheduling/README.md), covers installation, missed work and withdrawal. Only the signed member client can request a schedule change. This tool has no node connection or job execution path.
+Use this optional offline command to compare an exported `jobs.json` with a proposed Stratum activation time. The export is that of the job scheduler in Agentbox, the system Stratum replaced; the command is for members moving schedules from it. Each record needs `id`, `enabled`, `state`, `schedule` (a `kind` of `daily` with `hour` and `minute`, `cron` with `expr`, `interval` with `minutes`, or `once` with `run_at`) and `repeat` (`completed`; `times` may be null or absent); `next_run_at`, `last_run_at` and `last_status` are read when present, and other fields are ignored. The [workflow](../../skills/scheduling/scheduled-jobs/SKILL.md), in the module [`scheduling`](../../skills/scheduling/README.md), covers installation, missed work and withdrawal. Only the signed member client can request a schedule change. This tool has no node connection or job execution path.
 
-Build from this repository at a pinned revision with `cargo build --locked --release --target x86_64-unknown-linux-musl`, and stage `stratum-schedule-review` into the workspace image. `cargo test --locked` embeds the skill's [example](../../skills/scheduling/hermes-scheduler/examples/jobs.json), so it runs in this tree.
+Build from this repository at a pinned revision with `cargo build --locked --release --target x86_64-unknown-linux-musl`, and stage `stratum-schedule-review` into the workspace image. `cargo test --locked` embeds the skill's [example](../../skills/scheduling/scheduled-jobs/examples/jobs.json), so it runs in this tree.
 
 ```sh
-stratum-schedule-review ../../skills/scheduling/hermes-scheduler/examples/jobs.json \
+stratum-schedule-review ../../skills/scheduling/scheduled-jobs/examples/jobs.json \
     --zone UTC --at 2030-01-01T00:02:00Z
 ```
 
@@ -22,7 +22,7 @@ A candidate appears only when the source looks active, the next occurrence match
 Version 0.2 projects 400 elapsed days from the first matched occurrence of each eligible recurring job. It compares Stratum periods with the completion rule of the Agentbox scheduler as it stood when Stratum replaced it; Agentbox's source is private, so the rule is restated in `src/forecast.rs`. The standalone client uses the same five-field croner 4 parser settings and the supplied IANA zone. It never loads an old scheduler. Use the actual source zone and compare local time zone data before transfer.
 
 ```sh
-stratum-schedule-review ../../skills/scheduling/hermes-scheduler/examples/clock-change.json \
+stratum-schedule-review ../../skills/scheduling/scheduled-jobs/examples/clock-change.json \
     --zone Europe/London --at 2026-03-28T08:59:00Z --runtime-secs 90
 ```
 
