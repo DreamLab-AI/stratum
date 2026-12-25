@@ -80,7 +80,7 @@ A project can also split work between a member and an operator. For example, a m
 
 **Grant only the actions a task needs.** A project can give a reviewer browser snapshots, Blender viewport captures and ComfyUI queue status. Form input, Python execution and render submission each require separate grants. Service credentials for search and private mail can stay on the host.
 
-**Choose tools independently.** The [workhorse profile](../../deploy/workhorse/profile.toml) checks each optional MCP command when a workspace attaches. A missing dependency disables only the affected tool. Projects supply the binaries and reviewed skills. Members still need permission to use external services.
+**Choose tools independently.** The [workhorse profile](../../deploy/workhorse/profile.toml) checks each optional MCP command when a workspace attaches. A missing dependency disables only the affected tool. The source of these four is [commands/workspace-tools](../../commands/workspace-tools/README.md) and their skills are the module [workspace-tools](../../skills/workspace-tools/README.md); a project builds the binaries it wants into its image. Members still need permission to use external services.
 
 | Workspace command | What it does | Also needs |
 |---|---|---|
