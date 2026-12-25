@@ -1,0 +1,24 @@
+{
+  "title": "Checking a sample mean",
+  "author": "Example project",
+  "date": "2026-01-01",
+  "method": "Repeat a three-reading arithmetic calculation",
+  "confidence": "high",
+  "sources": [{
+    "id": "S1",
+    "title": "Synthetic observations",
+    "kind": "primary",
+    "location": "Local test data",
+    "snapshot": "readings.csv",
+    "accessed": "2026-01-01",
+    "status": "verified",
+    "confidence": "high"
+  }],
+  "claims": [{
+    "claim": "The mean of 2, 4 and 6 is 4",
+    "sources": ["S1"],
+    "method": "Divide the sum of 12 by three readings",
+    "status": "PASS"
+  }],
+  "limitations": "Synthetic arithmetic check only"
+}

@@ -438,6 +438,21 @@ fn sm11_a_published_skill_needs_nothing_unpublished() {
     }
 }
 
+/// The lines of a Markdown file that are not inside a fenced code block.
+fn outside_fences(body: &str) -> String {
+    let mut fenced = false;
+    let mut prose = String::new();
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            fenced = !fenced;
+        } else if !fenced {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    prose
+}
+
 /// Published text names no private address, home directory or key, every
 /// relative link resolves, and no link inside a skill leaves the module.
 #[test]
@@ -485,7 +500,9 @@ fn sm12_published_text_carries_nothing_private() {
                 - 1;
             if file.path().extension().is_some_and(|e| e == "md") {
                 let dir = file.path().parent().expect("a file has a parent");
-                for cap in local.captures_iter(&body) {
+                // Code in a fenced block is not prose: `a[i](x)` is not a link.
+                let prose = outside_fences(&body);
+                for cap in local.captures_iter(&prose) {
                     assert!(dir.join(&cap[1]).exists(), "{at}: {} is missing", &cap[0]);
                 }
             }
