@@ -2,7 +2,7 @@
 
 [Decision register](ADR.md) · [One record for made, simulated and touched things (D38)](physical-objects.md) · [Add-ons (D36)](addons.md) · [Skill modules (D29)](skill-modules.md) · [Speech (D31)](session-voice.md) · [Extensions (D20, D21)](extensions.md)
 
-**Proposed 25 December 2026. Not accepted and not built.** It asks for one new place in the headset where a member sees the 3D objects their skills make, starts a design by speaking, and gets a first shape back in seconds.
+**Accepted by the owner on 25 December 2026. Not built.** It asks for one new place in the headset where a member sees the 3D objects their skills make, starts a design by speaking, and gets a first shape back in seconds.
 
 ## What the member does
 
@@ -18,7 +18,7 @@ Nothing leaves the member's pod, and nothing is made that the member did not ask
 1. **Objects live in the member's pod, under one container.** `/pods/<owner>/objects/<object>/` holds a manifest and the files it names. The manifest is written last, so a reader never sees half an object. This follows the existing splat layout (`splats/<digest>/`, manifest last).
 2. **GLB is what the room draws.** Every engine here can write it, and the headset needs one loader. STEP, STL, 3MF, drawings and renders are kept beside it as other representations of the same object, listed in the manifest and offered for download, not drawn.
 3. **Two tiers of engine, chosen by the request and never silently.**
-   - **Draft tier:** the `sculta` skill (module `shapes`, under review and not yet published). A script evaluates in milliseconds and every part comes back with closed, holes, pieces and volume, so the assistant can check its own work before the member sees it. Bob gives a lit picture in seconds, in its sandbox.
+   - **Draft tier:** the `sculta` skill ([module `shapes`](../../skills/shapes/README.md)). A script evaluates in milliseconds and every part comes back with closed, holes, pieces and volume, so the assistant can check its own work before the member sees it. Bob gives a lit picture in seconds, in its sandbox.
    - **Refined tier:** the CAD module (exact geometry, drawings, analysis, boards, robots), Blender, and the printing module. These run only when the member asks, as ordinary workspace work or as jobs (D20) for long renders and solves.
    - The manifest records which engine made each file. A draft is never presented as an engineered part.
 4. **Speech starts a request; it does not act alone.** D31 stands: a transcript is a draft the member sends. In the room, the member's sent utterance goes to their own assistant session with the object in view as context. The assistant decides which skill to use. There is no separate voice-to-geometry path.

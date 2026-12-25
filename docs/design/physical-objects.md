@@ -2,15 +2,15 @@
 
 [Decision register](ADR.md) · [Object room (D37)](object-room.md) · [Add-ons (D36)](addons.md) · [Skill modules (D29)](skill-modules.md) · [Extensions (D20, D21)](extensions.md)
 
-**Proposed 25 December 2026. Not accepted and not built.** Six pieces of work, started separately, describe the same thing from different sides. This page proposes the one contract they share and says plainly what stays separate.
+**Accepted by the owner on 25 December 2026. Not built.** Six pieces of work, started separately, describe the same thing from different sides. This page proposes the one contract they share and says plainly what stays separate.
 
 ## The six pieces
 
 | Piece | What it does to an object | Where it runs | State |
 |---|---|---|---|
-| Shapes (Sculta, Bob) | Makes a draft shape in milliseconds and a picture in seconds | Workspace command | Module under review |
+| Shapes (Sculta, Bob) | Makes a draft shape in milliseconds and a picture in seconds | Workspace command | Published |
 | CAD (six skills) | Exact geometry, drawings, stress checks, circuit boards, robot descriptions | Workspace image layer | Published, not yet run in published form |
-| Printing | Turns a mesh into a reviewed print job | Workspace image layer | Module under review |
+| Printing | Turns a mesh into a reviewed print job | Workspace image layer | Published; its slicer not yet run in published form |
 | Physics (Isaac Sim) | Drops, swings and drives a described body on a GPU; returns motion with a receipt | Operator provider, one short container per job | Motion-review skill published (module `media`); the provider is in the private deployment, with two fixed tests only |
 | Object room (D37) | Shows an object at true size in the headset; takes spoken requests | Headset client | Proposed |
 | VisionTouch | Lets a hand feel and move an object through a haptic arm | Its own host, at the arm | Stalled on force calibration |
