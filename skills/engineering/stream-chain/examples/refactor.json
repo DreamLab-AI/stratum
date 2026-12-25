@@ -1,0 +1,17 @@
+{
+  "name": "refactor",
+  "steps": [
+    {
+      "id": "candidates",
+      "task": "List duplication and complex paths with behavioural constraints and file references."
+    },
+    {
+      "id": "priority",
+      "task": "Rank candidates by value and risk. Preserve context for the smallest useful change."
+    },
+    {
+      "id": "patch",
+      "task": "Draft a focused patch and verification steps. Do not apply it automatically."
+    }
+  ]
+}

@@ -13,6 +13,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 | [cad](cad/README.md) | `cad`, `stratum-cad` (one launcher), `stratum-cad-stage` (installer) | `cad`, `cad-drawing`, `cad-fea`, `cad-pcb`, `cad-render`, `cad-robot` (module `cad`) | Rust launcher over a pinned Python toolchain; x86-64 Linux image layer, source only |
 | [slicer](slicer/README.md) | `stratum-slice`, and a script that stages OrcaSlicer 2.5.4 | `cad-print` (module `printing`) | Rust; Linux x86-64 with OrcaSlicer's libraries |
 | [shapes](shapes/README.md) | `stratum-shape-render`, and a script that stages `sculta` and `bob` | `sculta` (module `shapes`) | Rust; Linux 6.12 or newer (Landlock, seccomp) |
+| [chain](chain/README.md) | `stratum-chain` | `stream-chain`, `lazy-fetch` (module `engineering`) | Rust, source only; `git` for sessions |
 | [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code` (module `diagrams`) | Node 18 or newer |
 
 ## Put a command in a workspace
@@ -30,7 +31,7 @@ stratum-skills bundle --binary commands/usage/target/release/stratum-usage ...
 
 Rust packages must also pass from the extracted archive. CI compares the bundled usage fixtures with the skill examples. CI runs every command this way in the `addons` job.
 
-`candidates`, `local-jobs` and `reports` are source-only for now (`publish = false`): their tests read their skills' examples and templates from `skills/`, so they are checked in this tree and are not yet packed as standalone archives. `slicer` and `shapes` are source-only too: each is useful only beside the engine its script stages. A deployment takes them at a full commit id.
+`candidates`, `chain`, `local-jobs` and `reports` are source-only for now (`publish = false`): their tests read their skills' examples and templates from `skills/`, so they are checked in this tree and are not yet packed as standalone archives. `slicer` and `shapes` are source-only too: each is useful only beside the engine its script stages. A deployment takes them at a full commit id.
 
 A test that drives an external tool (a TeX distribution, a scanner) is marked ignored, so CI reports it as not run instead of failing or passing silently. Run those where the tools are installed with `cargo test --locked -- --include-ignored`; each command's README says which tools.
 
