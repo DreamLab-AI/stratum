@@ -1,0 +1,20 @@
+# Stratum skill module `aec` (docs/design/skill-modules.md, D29).
+#
+# Guides for architecture and interiors work: site and zoning due
+# diligence, workplace programming, product and materials research,
+# furniture schedules, specifications and presentations. Adapted from
+# Alpaca Labs' MIT-licensed "Architecture Studio" (repository
+# skills-for-architects).
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/aec --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "architecture-studio"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-aec"]
