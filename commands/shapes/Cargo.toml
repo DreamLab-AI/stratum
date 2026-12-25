@@ -16,13 +16,10 @@ path = "src/bin/stratum-shape-render.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-landlock = "0.4"
-libc = "0.2"
-seccompiler = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rustix = { version = "1", features = ["process"] }
 sha2 = "0.10"
+stratum-sandbox = { path = "../sandbox" }
 tempfile = "3"
 toml = "0.8"
 wait-timeout = "0.2"

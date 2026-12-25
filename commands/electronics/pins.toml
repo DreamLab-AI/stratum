@@ -1,0 +1,8 @@
+# The simulator this package was checked against. `stage.sh` reads this file
+# to fetch, verify and build it.
+
+[ngspice]
+version = "47"
+source = "https://downloads.sourceforge.net/project/ngspice/ng-spice-rework/47/ngspice-47.tar.gz"
+sha256 = "894e649651f1838a14095e5a5439e7d3aa63e87ede14d283173fda4fcdef675f"
+licence = "BSD-3-Clause and others; see COPYING"

@@ -33,10 +33,15 @@ kicad_sch erc`), every export (`cad kicad_pcb export`, `cad kicad_sch export`) a
 and its IPC API from the pinned kicode wheel. kicode's library variables name KiCad's own libraries, never your
 variables or KiCad settings: a project's `sym-lib-table` or `fp-lib-table` row that names a stock
 library as KiCad's own tables do (`${KICAD10_SYMBOL_DIR}/Device.kicad_sym`,
-`${KICAD10_FOOTPRINT_DIR}/Resistor_SMD.pretty`, any major's spelling) reads it in the libraries of
-kicode's own KiCad: nothing to set and nothing to install. Where that KiCad carries no such library,
-ERC warns `lib_symbol_issues` that it was not found and DRC `lib_footprint_issues` that it is not
-enabled; a project that carries its libraries (`${KIPRJMOD}`) avoids both.
+`${KICAD10_FOOTPRINT_DIR}/Resistor_SMD.pretty`, any major's spelling) is looked up in
+kicode's own KiCad. The pinned kicode wheels carry no stock symbol or footprint libraries (their
+file lists were read on 25 December 2026: a settings schema and a project template, no
+`.kicad_sym` and no `.pretty`), so expect ERC to warn `lib_symbol_issues` that such a library was
+not found and DRC `lib_footprint_issues` that it is not enabled. Carry every library a design uses
+in the project (`${KIPRJMOD}`); ask the person for a library file you do not have.
+
+This skill does not simulate. To check a circuit's behaviour before layout, use the skill
+`circuit-sim` in the module `electronics`, where a store has it.
 
 kicode's KiCad is a nightly (10.99), so a board or schematic it saves is in the nightly's format, which a
 stable KiCad app refuses; snapshots still work. Tell the person the file needs KiCad 10.99 or newer.

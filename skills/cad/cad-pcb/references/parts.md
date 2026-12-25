@@ -9,8 +9,8 @@ A native board embeds its footprints. `fp-lib-table` is needed to resolve or upd
 library, not to display an existing board. A project-local footprint library is a `.pretty`
 folder containing `.kicad_mod` files, referenced with `${KIPRJMOD}`. Stock libraries use a
 KiCad major's environment variable, such as `${KICAD9_FOOTPRINT_DIR}`, which DRC, ERC and an
-edit read in kicode's own KiCad ([SKILL.md](../SKILL.md#setup)); where it carries no such library, DRC warns
-`lib_footprint_issues` for each such footprint. Preserve project-local libraries when handing off a
+edit look up in kicode's own KiCad ([SKILL.md](../SKILL.md#setup)). The pinned wheels carry no stock libraries, so DRC warns
+`lib_footprint_issues` for each such footprint: copy the footprint into the project instead. Preserve project-local libraries when handing off a
 board. Read the library footprint before placing it.
 
 Several physical pads may share one number (a shield or thermal pad). `part.pads_numbered("1")`

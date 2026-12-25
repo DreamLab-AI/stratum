@@ -89,7 +89,7 @@ against the circuit you meant.
 cannot see your global symbol and footprint library tables (it reads a project's own `sym-lib-table` and
 `fp-lib-table`, a row of them naming a stock library by KiCad's variable in kicode's own KiCad:
 [SKILL.md](../SKILL.md#setup)). `lib_symbol_issues` saying a library "was not found" at a stock path is
-such a row where kicode's KiCad carries no such library: ask the person for the library file and put it in the project.
+such a row: the pinned kicode wheels carry no stock libraries. Ask the person for the library file and put it in the project.
 
 ## Edit it
 
@@ -141,8 +141,8 @@ Then read it back (`kicad_sch.read`: the pins and their nets), draw it and check
 **Libraries.** A symbol is placed from the project's own symbol libraries: the rows of its `sym-lib-table`,
 beside the `.kicad_pro` (`${KIPRJMOD}` is that folder). The script runs KiCad with private settings, so no
 global library table is there. A row may name a stock library as KiCad's own tables do
-(`${KICAD10_SYMBOL_DIR}/Device.kicad_sym`), read in kicode's own KiCad ([SKILL.md](../SKILL.md#setup));
-for a project that opens anywhere, copy each library a design needs (its `.kicad_sym`) into the project and
+(`${KICAD10_SYMBOL_DIR}/Device.kicad_sym`), but the pinned kicode wheels carry no stock libraries
+([SKILL.md](../SKILL.md#setup)), so that row is reported as not found. Copy each library a design needs (its `.kicad_sym`) into the project and
 list it:
 
 ```

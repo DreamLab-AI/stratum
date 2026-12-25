@@ -29,7 +29,7 @@ Bob is published as a binary. Rebuilding it from source needs Bazel and the Ratt
 
 **The sandbox entry point is internal.** The command re-runs itself with a first argument of `__jail` to apply the box. That entry point starts only a file whose SHA-256 is the pinned Bob's and refuses anything else, so it is not a general way to run programs. A model file literally named `__jail` must be given as `./__jail`.
 
-If the sandbox cannot be applied in full, Bob is not started. That needs Linux 6.12 or newer with Landlock enabled, on x86-64 or aarch64.
+The box itself is the shared library [stratum-sandbox](../sandbox/README.md). If it cannot be applied in full, Bob is not started. That needs Linux 6.12 or newer with Landlock enabled, on x86-64 or aarch64.
 
 Sculta is built from source and is not confined. The command runs it with `--no-fs`, so a model cannot read local files through `load()`.
 

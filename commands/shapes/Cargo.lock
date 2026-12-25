@@ -402,18 +402,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-sandbox"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "landlock",
+ "libc",
+ "rustix",
+ "seccompiler",
+]
+
+[[package]]
 name = "stratum-shapes"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "landlock",
- "libc",
- "rustix",
- "seccompiler",
  "serde",
  "serde_json",
  "sha2",
+ "stratum-sandbox",
  "tempfile",
  "toml",
  "wait-timeout",
