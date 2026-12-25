@@ -1,0 +1,18 @@
+# Stratum skill module `statistics` (docs/design/skill-modules.md, D29).
+#
+# SPSS-style statistics on local data files with a headless build of
+# the StatCraft engine. Nothing is fetched at run time; the engine is
+# built once from a pinned upstream source archive.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/statistics --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "statcraft"
+action = "keep"
+class = "toolchain"
+commands = ["statcraft-run"]

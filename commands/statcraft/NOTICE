@@ -1,0 +1,53 @@
+statcraft-run
+A headless runner for the StatCraft statistics engine.
+MIT OR Apache-2.0, as the engine is. Source-only.
+
+This directory holds no copy of StatCraft. `make prepare` fetches the
+source archive of https://github.com/kobaltgit/StatCraft at revision
+a3ff3dde865faa6f8a32d51a4bebb9075b33bd49 (tag v0.4.3), checks its
+SHA-256 against the value in the Makefile, replaces the workspace
+manifest with one that names the four engine crates and the runner,
+adds a dependency lock and adds the statcraft_run crate. The engine's
+source is not changed. A binary built this way contains the engine
+and must be distributed with the engine's notice, which follows, and
+with LICENSE-MIT and LICENSE-APACHE from this directory (copies of the
+engine's):
+
+    StatCraft
+    Copyright (c) 2026 StatCraft Contributors
+
+    This product includes software developed as part of the ArtCraft /
+    storytold ecosystem.
+    Licensed under the Apache License, Version 2.0 or the MIT License.
+
+The runner (statcraft_run) was written in 2026 for Agentbox, the
+system Stratum succeeds, and is published here under the engine's
+licence terms. It is not part of StatCraft and its authors have not
+reviewed it.
+
+0.4.3 is the first release with full-precision procedures: before it,
+several procedures parsed the rounded display form of a value. That
+fix was written for Agentbox and merged into StatCraft as commit
+cf1725d56ad53c3b264fa08f67376dc86dea6bb2 (pull request 5, 20 November
+2026). Agentbox and the project Stratum was built for carried it as a
+patch over 0.4.2; this directory pins the release that contains it and
+carries no patch.
+
+The build links the engine's Rust dependencies from crates.io as
+pinned in Cargo.lock; each is under its own licence. The engine's
+desktop application, fonts and other assets are not built.
+
+SPSS is a trademark of IBM. The command reads a subset of SPSS syntax
+and SAV files for compatibility and is not affiliated with IBM.
+
+The command reads the files it is given and prints JSON. It starts no
+program and makes no network request. A script it runs can read and write files with the member's
+permissions: GET FILE, SAVE OUTFILE, ADD FILES and MATCH FILES take
+paths, and RUN COMMAND, RUN or CALL invokes any engine command by its
+id with JSON parameters, including those that open, import, merge and
+save files.
+
+Validation when published here, 25 December 2026, Linux 7.3 x86-64,
+from the pinned archive: the workspace's tests (497 passed),
+including the runner's two; a release build; the skill's example. Not built by this
+repository's CI.
