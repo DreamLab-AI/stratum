@@ -1,0 +1,28 @@
+stratum-ontology 0.4.0
+First-party Stratum command, MIT OR Apache-2.0, written in December 2026
+in the project Stratum was built for and published here with its package
+metadata and documents adapted. Four changes to the code came from the
+independent reading before publication: a build's generation marker may
+be as large as its index (it was refused above 1 MiB, about 1,600 pages)
+and its artefact list is no longer repeated in each reply; a search term
+that starts with a dash is searched for; resolve refuses an id holding
+control characters; and resolve accepts a reply in the CLI wrapper, as
+label does. Three tests that drive ontomark are marked ignored.
+
+It starts ontomark (https://crates.io/crates/ontomark, MIT OR Apache-2.0)
+and Git as separate programs and links neither. For the refresh and
+sharing commands it starts the stratum command-line client.
+
+The condense and refresh commands prepare or send requests to a model
+application, and the team commands to a team notebook; label reads a
+saved reply of a reasoned graph. None of those three applications is
+published in this repository. Without them condense and refresh-plan
+still print their previews, team-plan needs a completed refresh, and the
+read commands are unaffected.
+
+Validation when published here, 25 December 2026, Linux 7.3 x86-64, with
+ontomark 0.15.0: the eight tests, which use a simulated signing client;
+the published-class listing against a synthetic build of 2,500 classes;
+and the read commands of the ontology-augment skill run by hand against
+the test vault. No request was sent to a node, a model or a notebook, and
+no workspace image or host deployment was tested.
