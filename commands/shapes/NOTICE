@@ -17,6 +17,9 @@ It starts two separate programs and links neither:
 
 Neither engine's binary or source is in this repository.
 
+The sandbox is the first-party library in commands/sandbox, which began as
+this package's own module and is shared with commands/electronics.
+
 Validation on 25 December 2026, Linux 7.3 x86-64, Sculta 0.5.1 and Bob 1.3:
 the unit tests; the ignored tests that drive both engines; the sandbox
 probes behind the open-jail feature;

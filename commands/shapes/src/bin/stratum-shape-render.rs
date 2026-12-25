@@ -15,7 +15,7 @@ const CANNOT_BUILD: u8 = 2;
 /// Exit status when Bob builds a different shape from Sculta.
 const DIFFERENT_SHAPE: u8 = 3;
 /// First argument of the internal call that confines and starts Bob.
-const JAIL: &str = "__jail";
+const JAIL: &str = jail::ENTRY;
 
 #[derive(Parser)]
 #[command(
@@ -77,48 +77,23 @@ struct Refusal(u8, String);
 /// write `scratch`. Nothing else.
 fn jailed(bob: &Path, scratch: &Path, args: &[OsString], timeout: Duration) -> Result<Output> {
     let me = std::env::current_exe().context("cannot find this program's own path")?;
-    let mut command = Command::new(me);
-    command
-        .arg(JAIL)
-        .arg("--rofile")
-        .arg(bob)
-        .arg("--rw")
-        .arg(scratch)
-        .arg("--cwd")
-        .arg(scratch)
-        .arg("--")
-        .arg(bob)
-        .args(args);
-    run(command, timeout)
+    let limits = Limits {
+        read_files: vec![bob.to_path_buf()],
+        write_dirs: vec![scratch.to_path_buf()],
+        cwd: Some(scratch.to_path_buf()),
+        ..Limits::default()
+    };
+    run(jail::command(&me, &limits, bob.as_os_str(), args), timeout)
 }
 
 /// The internal call: `__jail [--ro DIR].. [--rofile FILE].. [--rw DIR].. [--cwd DIR] -- PROGRAM ARGS..`
-fn enter_jail(mut args: std::env::ArgsOs) -> ExitCode {
-    let mut limits = Limits::default();
-    let mut program = None;
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            program = args.next();
-            break;
-        }
-        let Some(value) = args.next().map(PathBuf::from) else {
-            eprintln!("stratum-shape-render: {arg:?} needs a value");
+fn enter_jail(args: std::env::ArgsOs) -> ExitCode {
+    let (limits, program, rest) = match jail::parse(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("stratum-shape-render: sandbox: {error:#}");
             return ExitCode::from(126);
-        };
-        match arg.to_str() {
-            Some("--ro") => limits.read_dirs.push(value),
-            Some("--rofile") => limits.read_files.push(value),
-            Some("--rw") => limits.write_dirs.push(value),
-            Some("--cwd") => limits.cwd = Some(value),
-            _ => {
-                eprintln!("stratum-shape-render: unknown sandbox option {arg:?}");
-                return ExitCode::from(126);
-            }
         }
-    }
-    let Some(program) = program else {
-        eprintln!("stratum-shape-render: no program to confine");
-        return ExitCode::from(126);
     };
     if !cfg!(feature = "open-jail") {
         let pinned = sha256_file(Path::new(&program)).is_ok_and(|found| found == pins().bob.sha256);
@@ -127,7 +102,6 @@ fn enter_jail(mut args: std::env::ArgsOs) -> ExitCode {
             return ExitCode::from(126);
         }
     }
-    let rest: Vec<OsString> = args.collect();
     let error = jail::enter(&limits, &program, &rest);
     eprintln!("stratum-shape-render: sandbox: {error:#}");
     ExitCode::from(126)

@@ -7,7 +7,8 @@
 //! network and limits its files, and [`differences`] compares what it built
 //! with what Sculta built before a picture is written.
 
-pub mod jail;
+/// The sandbox Bob runs in: the shared `stratum-sandbox` package.
+pub use stratum_sandbox as jail;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
