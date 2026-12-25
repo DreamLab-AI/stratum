@@ -9,6 +9,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 | [evidence](evidence/README.md) | `stratum-plan`, `stratum-experiment`, `stratum-provenance` | `bhil-methodology`, `autoresearch`, `provenance-tracking` (module `engineering`) | Rust, source only |
 | [local-jobs](local-jobs/README.md) | `stratum-review`, `stratum-terrain` | `security-testing` (module `engineering`), `terracraft` (module `media`) | Rust; Linux only (seccomp) |
 | [reports](reports/README.md) | `stratum-reports` | `report-builder`, `latex-documents`, `book-publishing`, `wardley-maps` (module `documents`) | Rust |
+| [cad](cad/README.md) | `cad`, `stratum-cad` (one launcher), `stratum-cad-stage` (installer) | `cad`, `cad-drawing`, `cad-fea`, `cad-pcb`, `cad-render`, `cad-robot` (module `cad`) | Rust launcher over a pinned Python toolchain; x86-64 Linux image layer, source only |
 | [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code` (module `diagrams`) | Node 18 or newer |
 
 ## Put a command in a workspace

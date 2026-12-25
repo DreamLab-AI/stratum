@@ -1,0 +1,48 @@
+# Stratum skill module `cad` (docs/design/skill-modules.md, D29).
+#
+# Parametric CAD as Python models, with drawings, structural analysis, PCB
+# checks, robot descriptions and rendering. All six drive one offline
+# toolchain, published in commands/cad (docs/design/addons.md, D36).
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/cad --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "cad"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-cad", "cad"]
+
+[[skill]]
+name = "cad-drawing"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-cad", "cad"]
+
+[[skill]]
+name = "cad-fea"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-cad", "cad"]
+
+[[skill]]
+name = "cad-pcb"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-cad", "cad"]
+
+[[skill]]
+name = "cad-render"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-cad", "cad"]
+
+[[skill]]
+name = "cad-robot"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-cad", "cad"]

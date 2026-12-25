@@ -6,6 +6,7 @@ Optional skills for a Stratum workspace, grouped into modules. Nothing here is i
 |---|---|---|
 | [github](github/README.md) | Pull request review, several repositories, projects, releases, Actions | `gh`, `git`, the member's `GH_TOKEN`, `api.github.com` |
 | [engineering](engineering/README.md) | Documentation checks, skill authoring, structural code search, planning from requirements, Rust, WebAssembly, Jujutsu, complexity review | `git`; per skill: a Rust toolchain, `wasm-bindgen`, Node, `jj`, `stratum-skills`, the codebase-memory MCP server |
+| [cad](cad/README.md) | Parametric CAD as Python models, drawings, structural analysis, PCB checks, robot descriptions, rendering | The offline toolchain in [`commands/cad`](../commands/cad/README.md), built into the workspace image |
 | [diagrams](diagrams/README.md) | Mermaid diagrams for documentation; diagrams of a repository with checked citations | Node; `stratum-mermaid` and `stratum-diagram-index` from [`commands/diagrams`](../commands/diagrams/README.md) |
 | [documents](documents/README.md) | Reports, LaTeX articles and slides, books, Wardley maps | `stratum-reports` from [`commands/reports`](../commands/reports/README.md); a TeX distribution and Poppler for typesetting |
 | [evidence](evidence/README.md) | Manuscript checks, citation audit, UK legal review, EU AI Act research, PDF signing | `stratum-papers`, Node, `pandoc`, Poppler; Python with pyHanko; named public hosts for online lookups |
