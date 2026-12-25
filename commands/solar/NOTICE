@@ -1,0 +1,23 @@
+stratum-solar 0.1.0 (solar-optimize, pvgis-fetch)
+First-party Stratum command, MIT OR Apache-2.0. Source-only.
+
+Written in the project Stratum was built for, where it was adapted from
+that project's earlier dual-licensed solar planning module, and
+published here with its package metadata and documents adapted. The
+command's code is unchanged.
+
+PVGIS is a service of the European Commission's Joint Research Centre.
+This command is a client of its public interface and carries none of its
+data. Results obtained from it are subject to the service's own terms.
+
+The planner skill's three Python tools use OpenDSSDirect.py,
+quartz-solar-forecast and Blender's Python interface. None of those is
+in this repository; each keeps its own licence.
+
+Validation when published here, on Linux x86-64: the fifteen tests, and
+the offline command by hand. PVGIS answered each request made with a
+redirect to a notice of temporary unavailability on 25 December 2026, so
+the two online paths were seen to stop with that status and were not
+seen to succeed. Of the three Python tools, the feeder check was run in a scratch
+environment with OpenDSSDirect.py 0.9.4 and matched a hand calculation;
+the forecast and Blender tools were read and not run.
