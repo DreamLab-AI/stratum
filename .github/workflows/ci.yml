@@ -56,7 +56,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --all-targets --locked
   # TU3: the client builds and its unit/TUI tests pass on macOS as well as Linux.
+  # On a pull request it runs only when the client can have changed (see
+  # `arm-scope`): macOS runners queue, and a run that never finds one is
+  # cancelled and leaves the pull request without a result.
   macos-client:
+    needs: arm-scope
+    if: needs.arm-scope.outputs.mac == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -326,6 +331,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.scope.outputs.run }}
+      mac: ${{ steps.scope.outputs.mac }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,8 +345,10 @@ jobs:
         run: |
           set -eu
           run=true
+          mac=true
           if [ "$EVENT" = pull_request ]; then
             run=false
+            mac=false
             # The paths whose behaviour or build can differ on arm64: the
             # host scripts and images, the crates that touch the engine,
             # cgroups or the host, the lock file, the toolchain and this file.
@@ -348,8 +356,15 @@ jobs:
             if grep -qE '^(deploy/|crates/stratum-(runner|deploy|egress)[^/]*/|Cargo\.lock$|rust-toolchain|\.github/workflows/)' <<<"$changed"; then
               run=true
             fi
+            # The paths the macOS client is built from: the client and the two
+            # libraries it depends on, the manifests and lock file, the
+            # toolchain and this file.
+            if grep -qE '^(crates/stratum-node-(cli|core|config)/|Cargo\.(toml|lock)$|rust-toolchain|\.github/workflows/)' <<<"$changed"; then
+              mac=true
+            fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
   aarch64:
     needs: arm-scope
     if: needs.arm-scope.outputs.run == 'true'
