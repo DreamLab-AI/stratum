@@ -1,0 +1,48 @@
+{
+  "name": "stratum-cyber-response",
+  "version": "0.1.0",
+  "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "profile": "sidecar",
+  "tools": [
+    "mission_status",
+    "cred_verify",
+    "snapshot_ingest",
+    "ioc_scan",
+    "injection_screen",
+    "timeline_append",
+    "evidence_seal",
+    "containment_draft",
+    "handoff_pack",
+    "shared_board_poll",
+    "shared_lease_claim",
+    "shared_snapshot_pull",
+    "shared_t2_propose",
+    "shared_t2_status"
+  ],
+  "containers": [
+    {
+      "path": "cyber-response/credentials/",
+      "modes": ["Read"],
+      "operations": ["GET", "HEAD"]
+    },
+    {
+      "path": "cyber-response/snapshots/",
+      "modes": ["Read", "Write"],
+      "operations": ["GET", "HEAD", "PUT"]
+    },
+    {
+      "path": "cyber-response/missions/",
+      "modes": ["Read", "Write"],
+      "operations": ["GET", "HEAD", "PUT"]
+    }
+  ],
+  "workspace": "none",
+  "max_body_bytes": 16777216,
+  "limits": {
+    "cpus": 2.0,
+    "memory_bytes": 536870912,
+    "pids": 64,
+    "tmp_bytes": 67108864,
+    "timeout_secs": 3600
+  }
+}
