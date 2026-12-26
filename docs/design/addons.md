@@ -136,6 +136,39 @@ Before phase 5, removing an add-on directory removes the add-on; no node depends
 
 A second publisher offering add-ons here; add-on CI passing ten minutes on an unrelated change; an add-on that needs a privilege core does not offer (D20 says to specify the contract first); or a tranche in which the gate holds back more than half of what was read.
 
+## Progress and practice at 26 December 2026
+
+**Where the work stands.** Phases 1 and 2 are under way. One command, `stratum-usage` 0.2.0, is on crates.io. No node release contains anything published under D36, nothing has been deployed or run on a host, and no deployment has switched a family (phase 5).
+
+| Kind | Here now |
+|---|---|
+| Skills | 64, in seventeen modules; 62 of the 117 in D29's register, with 16 in its "publish with its tool" row, 15 of them still waiting for a tool |
+| Workspace commands | 23 families under `commands/`, listed in [its README](../../commands/README.md); `stratum-usage` is on crates.io and the others are source only |
+| Sidecar applications | one, `stratum-rvf` |
+| Jobs, providers, engine images | as before |
+
+The CI `addons` job builds and tests every family that has a manifest at the top of its directory. One family, `statcraft`, has none and is checked by hand.
+
+**Practice settled since 24 December.** These eight points are how the gate in section 5 has been applied since 24 December; the text of section 5 is unchanged. Points 1 to 4, and the collector in point 5, answer blockers that independent readers raised. The removed subcommand in point 5 and the move to Rust in point 6 were the author's choices while preparing a tranche, point 7 repaired an overlay build that failed, and point 8 is how the author handled notes that did not block.
+
+1. **Pin the source and diff every file.** An add-on adapted from someone else's work names the upstream repository and the exact commit, keeps the licence file unchanged beside the text, and lists each passage that differs, in a `NOTICE` (`toprank`) or the module README. The diff against the pinned commit is made before the first reading, together with whatever the upstream project itself has since removed or corrected. Where upstream has corrected its text, the pin moves to the corrected commit.
+2. **The upstream's product name is disclosed or dropped.** A skill that keeps a source's product title says so and why (`architecture-studio`). A skill that kept only an idea from its source takes a plain name, and the old name is recorded where an overlay would meet it (`scheduled-jobs`, formerly `hermes-scheduler`). Brand marks, product colours and service identifiers in carried text are removed and listed as differences.
+3. **A dated fact carries its source.** Reference text that states what a third party currently does (a retired feature, a limit, a crawler's name) links the primary page for each statement, gives the date it was checked, and quotes verbatim. The author fetches each page; a research tool's summary is not a source. Two readers each found a statement in the `toprank` reference that its own linked page contradicted.
+4. **A large engine is fetched, not vendored.** A command that wraps a large upstream engine carries a pinned revision and archive digest and builds from the verified archive (`statcraft`). A patch is carried only until upstream has it. `statcraft` cannot build without the archive, so it is outside the `addons` job and its documents say so.
+5. **What needs an unpublished service is left out, and said to be.** A subcommand that drives a private application is removed from the published command, and a collector that needs an operator's credentials is replaced by a documented file format (`toprank`). The README and `NOTICE` between them state what is not here.
+6. **Glue moves to Rust when it is published.** A small script in another language that a Rust command starts is rewritten into that command where a maintained crate does the work, and compared with the original on test inputs; the differences are recorded.
+7. **A project skill with no Agentbox ancestor gets a slot.** The compatibility catalogue holds an `overlay` slot for it, added at the end of the file, so that a project overlay carrying it builds (`browser-gpu`).
+8. **A reader's notes that do not block are kept.** They are batched into a later change, because any edit after a clean reading needs another reading. From now on they are listed in the pull request that leaves them; those left so far are under open points.
+
+**What the readings cost.** Each tranche took between one and five independent readings. The longest, at five, was the one with the most third-party text.
+
 ## Open points
 
 - Who maintains the dated legal references published under D29, which this record does not settle.
+- Whether `bencium-aeo` is published under that name. Its command is published; the name is a third party's.
+- Whether to add a lesson-building skill from the Visualize project (<https://github.com/Aaryan1524/Visualize>), raised on 26 December 2026. Its README says it is MIT-licensed; it is large and by its own account needs Node 24, a local voice model and headless Chrome for its checks. Nothing else has been looked at, so the first question is whether it is wanted at all, then whether it is a module that builds from a pinned commit or a sidecar.
+- When the consuming project switches each published family (phase 5). Its copies of `toprank` and `statcraft` now differ from the published ones.
+- Seven notes from readers of `statcraft` and `toprank` did not block and were left for a later change:
+  - `statcraft`: the notice and skill should say that `RUN` and `CALL` take a quoted command id; "StatCraft's authors are not affiliated" should read "maintainers"; the licence section of `commands/README.md` names one exception to the default licence and omits `statcraft` and the other families under MIT or Apache-2.0.
+  - `toprank`: the command README's list of page-checker issues omits a JSON-LD value that is neither an object nor an array; the `llms.txt` study has a newer version of its record with the same figures; the README opens "Two commands" above three bullets; the skill notice's description of the changed keyword passage omits a dropped clause.
+- The WS-04 diagram topic counts the catalogue's slots as verified at an earlier commit and needs a re-stamp.
