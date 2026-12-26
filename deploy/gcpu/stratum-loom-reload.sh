@@ -5,17 +5,17 @@
 # /etc/stratum/loom-sidecar.env (EnvironmentFile of the unit):
 #   LOOM_SOURCE_DATA     the Loom checkout's data/ that the nightly promotion publishes
 #   LOOM_SOURCE_BUNDLES  the promotion's retained bundles (…/.local/state/loom/bundles)
+#   LOOM_SOURCE_USER     the unprivileged user that publishes both; root reads them as this user
 #   LOOM_SIDECAR_ROOT    the sidecar's host directory (holds data/ and bundles/);
 #                        it and every directory above it belong to root
 #   LOOM_SIDECAR_USER    the node user that runs the rootless daemon
 #   LOOM_SIDECAR_COMPOSE the sidecar's compose file
-# The two source directories belong to an unprivileged user (not root), who must
-# be able to read everything in them.
+# LOOM_SOURCE_USER must be able to read everything in the two source directories.
 # Needs rsync, runuser and loom-reload-published-generation (the Loom's
 # reload_published_generation binary) in /usr/local/bin.
 # Tests: tests/stratum-loom-reload-test.sh.
 set -euo pipefail
-: "${LOOM_SOURCE_DATA:?}" "${LOOM_SOURCE_BUNDLES:?}" "${LOOM_SIDECAR_ROOT:?}" \
+: "${LOOM_SOURCE_DATA:?}" "${LOOM_SOURCE_BUNDLES:?}" "${LOOM_SOURCE_USER:?}" "${LOOM_SIDECAR_ROOT:?}" \
   "${LOOM_SIDECAR_USER:?}" "${LOOM_SIDECAR_COMPOSE:?}"
 uid=$(id -u "$LOOM_SIDECAR_USER")
 LOOM_SIDECAR_ROOT=${LOOM_SIDECAR_ROOT%/}
@@ -39,47 +39,42 @@ for dest in bundles data; do
     [[ -d $LOOM_SIDECAR_ROOT/$dest ]] || refuse "$LOOM_SIDECAR_ROOT/$dest is not a directory"
     check_root "$LOOM_SIDECAR_ROOT/$dest"
 done
-# The source trees belong to an unprivileged user, who may change them at any
-# moment, so root never opens a path inside them. Everything that reads them runs
-# as their owner, and so can reach nothing that the owner could not.
-owner_of() {
-    local owner
-    owner=$(stat -L -c %U -- "$1")
-    [[ $owner != root && $owner != UNKNOWN ]] ||
-        refuse "$1 must belong to an unprivileged user"
-    echo "$owner"
-}
-data_owner=$(owner_of "$LOOM_SOURCE_DATA")
-bundles_owner=$(owner_of "$LOOM_SOURCE_BUNDLES")
+# An unprivileged user may change the source trees at any moment, so root never
+# opens a path inside them. Everything that reads them runs as LOOM_SOURCE_USER.
+# The settings name that user. The owner of the directories does not decide it: a
+# source replaced by a link would then choose whose files are read.
+source_uid=$(id -u -- "$LOOM_SOURCE_USER") || refuse "LOOM_SOURCE_USER is not a user here"
+[[ $source_uid != 0 ]] || refuse "LOOM_SOURCE_USER must be an unprivileged user"
 cd /
 # Copy only when the source data verifies complete. The copy belongs to root: the
 # sidecar mounts it read-only, so the node user only needs to read it. The modes
 # are set outright: a setuid bit kept from the source would become setuid root.
-/usr/sbin/runuser -u "$data_owner" -- \
+/usr/sbin/runuser -u "$LOOM_SOURCE_USER" -- \
     /usr/local/bin/loom-reload-published-generation verify --data-dir "$LOOM_SOURCE_DATA" >/dev/null
-# sync_dir OWNER SOURCE DESTINATION. Only ordinary files and directories arrive:
+# sync_dir SOURCE DESTINATION. Only ordinary files and directories arrive:
 # no -l or -D, so rsync skips links, devices, FIFOs and sockets. rsync's "remote
-# shell" starts its sending side as OWNER; root only receives. Hard links are not
-# kept (no -H), so each name arrives as its own file.
+# shell" starts its sending side as LOOM_SOURCE_USER; root only receives. -s sends
+# the path as it is, spaces included. Hard links are not kept (no -H), so each name
+# arrives as its own file.
 sync_dir() {
-    local owner=$1 src=$2 dest=$3 path
+    local src=$1 dest=$2 path
     # --delete keeps a destination entry whose name the source still has, even
     # one that is skipped. So first remove anything an earlier run left that is
     # not a file or directory, and whatever sits under a name that is now neither
     # in the source.
     find "$dest" -mindepth 1 ! -type f ! -type d -delete
-    /usr/sbin/runuser -u "$owner" -- find "$src/" -mindepth 1 ! -type f ! -type d -printf '%P\0' |
+    /usr/sbin/runuser -u "$LOOM_SOURCE_USER" -- find "$src/" -mindepth 1 ! -type f ! -type d -printf '%P\0' |
         while IFS= read -r -d '' path; do
             [[ /$path/ != */../* ]] || refuse "unexpected path in $src"
             rm -rf -- "${dest:?}/$path"
         done
-    SOURCE_OWNER=$owner rsync -rtpgo --delete --delay-updates --chown=root:root \
+    READER=$LOOM_SOURCE_USER rsync -s -rtpgo --delete --delay-updates --chown=root:root \
         --chmod=D0755,F0644 \
-        -e "sh -c 'shift; exec /usr/sbin/runuser -u \"\$SOURCE_OWNER\" -- \"\$@\"' sh" \
+        -e "sh -c 'shift; exec /usr/sbin/runuser -u \"\$READER\" -- \"\$@\"' sh" \
         "source:$src/" "$dest/"
 }
-sync_dir "$bundles_owner" "$LOOM_SOURCE_BUNDLES" "$LOOM_SIDECAR_ROOT/bundles"
-sync_dir "$data_owner" "$LOOM_SOURCE_DATA" "$LOOM_SIDECAR_ROOT/data"
+sync_dir "$LOOM_SOURCE_BUNDLES" "$LOOM_SIDECAR_ROOT/bundles"
+sync_dir "$LOOM_SOURCE_DATA" "$LOOM_SIDECAR_ROOT/data"
 exec /usr/local/bin/loom-reload-published-generation --data-dir "$LOOM_SIDECAR_ROOT/data" \
     --receipt /var/lib/stratum-loom/reload.json --url http://127.0.0.1:8084 -- \
     /usr/sbin/runuser -u "$LOOM_SIDECAR_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" \

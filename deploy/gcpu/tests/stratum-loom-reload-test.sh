@@ -29,13 +29,18 @@ cat >"$T/bin/stat" <<'STUB'
 case "$*" in
     "-c %u -- "*) echo "${STUB_DEST_UID:-0}" ;;
     "-c %a -- "*) echo 755 ;;
-    "-L -c %U -- "*) echo "${STUB_SOURCE_OWNER:-publisher}" ;;
+    # The version before LOOM_SOURCE_USER asked for the owner: another user's, through a link.
+    "-L -c %U -- "*) [ -L "${*: -1}" ] && echo victim || echo publisher ;;
     *) exec "$REAL_STAT" "$@" ;;
 esac
 STUB
 cat >"$T/bin/id" <<'STUB'
 #!/bin/sh
-echo 1234
+case "$*" in
+    "-u -- root") echo 0 ;;
+    "-u -- nobody-here") exit 1 ;;
+    *) echo 1234 ;;
+esac
 STUB
 cat >"$T/bin/runuser" <<'STUB'
 #!/bin/sh
@@ -58,7 +63,7 @@ chmod +x "$T/bin"/*
 sed -e "s|/usr/local/bin/|$T/bin/|g" -e "s|/usr/sbin/runuser|$T/bin/runuser|g" \
     "$SCRIPT" >"$T/script.sh"
 REAL_STAT=$(command -v stat)
-S=$T/source D=$T/sidecar OUT=$T/outside
+S="$T/a source" D=$T/sidecar OUT=$T/outside
 export REAL_STAT OUT LOG=$T/log
 # fixture: published data and bundles holding ordinary files, links that lead out
 # of the tree, a FIFO and a pair of hard links.
@@ -84,6 +89,7 @@ RC=0
 run() {
     RC=0
     env PATH="$T/bin:$PATH" LOOM_SOURCE_DATA="$S/data" LOOM_SOURCE_BUNDLES="$S/bundles" \
+        LOOM_SOURCE_USER="${SOURCE_USER-publisher}" \
         LOOM_SIDECAR_ROOT="$D" LOOM_SIDECAR_USER=node LOOM_SIDECAR_COMPOSE="$T/compose.yml" \
         timeout 60 bash "$T/script.sh" >"$T/out" 2>&1 </dev/null || RC=$?
 }
@@ -97,9 +103,9 @@ check published_files_arrive cmp -s "$S/data/graph/full.bin" "$D/data/graph/full
 check retained_bundles_arrive cmp -s "$S/bundles/abc/data/index.json" "$D/bundles/abc/data/index.json"
 check modes_are_set_outright test "$("$REAL_STAT" -c %a "$D/data/index.json" "$D/data/graph" | tr '\n' ' ')" = "644 755 "
 check hard_links_arrive_as_separate_files test "$("$REAL_STAT" -c %h "$D/data/index.json" "$D/data/index-again.json" | tr '\n' ' ')" = "1 1 "
-# Every command that opens the source runs as the source's owner.
-check source_is_verified_as_its_owner grep -q "^-u publisher -- $T/bin/loom-reload-published-generation verify " "$LOG/runuser"
-check source_is_sent_as_its_owner test "$(grep -c '^-u publisher -- rsync --server --sender ' "$LOG/runuser")" = 2
+# Every command that opens the source runs as the user that the settings name.
+check source_is_verified_as_its_user grep -q "^-u publisher -- $T/bin/loom-reload-published-generation verify " "$LOG/runuser"
+check source_is_sent_as_its_user test "$(grep -c '^-u publisher -- rsync --server --sender ' "$LOG/runuser")" = 2
 
 # What an earlier run left: links and a FIFO under names the source still has, or
 # no longer has, and a plain file under a name that is now a link in the source.
@@ -126,9 +132,18 @@ fixture
 STUB_VANISH=1 run
 check a_failed_copy_does_not_reload test "$RC" != 0 -a ! -s "$D/data/index.json" -a "$(grep -cv '^verify ' "$LOG/loom")" = 0
 
+# A source replaced by a link to another user's directory does not choose the reader.
 fixture
-STUB_SOURCE_OWNER=root run
-check root_owned_source_is_refused test "$RC" = 1 -a -z "$(find "$D" -type f)" -a ! -e "$LOG/loom"
+mv -T -- "$S/bundles" "$T/victims" && ln -s -- "$T/victims" "$S/bundles"
+run
+rm -rf -- "$T/victims"
+check a_linked_source_does_not_choose_the_reader test "$(grep -av '^-u node ' "$LOG/runuser" | cut -d' ' -f2 | sort -u)" = publisher
+
+for user in root nobody-here ""; do
+    fixture
+    SOURCE_USER=$user run
+    check "source_user_'$user'_is_refused" test "$RC" = 1 -a -z "$(find "$D" -type f)" -a ! -e "$LOG/loom"
+done
 
 fixture
 STUB_DEST_UID=1000 run
