@@ -26,6 +26,19 @@ Press **1** for federation, **2** for the capybara, **V** for the next pose, **3
 
 **Rust** · **AGPL-3.0-only** · [Alpha.30 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.30) · [Host results](#maturity)
 
+## Choose the work your node supports
+
+One team can review pull requests while another prepares manufacturing drawings. Each uses the same workspace controls. The operator chooses the software, and members grant applications access to the files they need.
+
+| Task | Optional skills and tools |
+|---|---|
+| Review software | Trace calls, compare diagrams with source, check documentation and prepare a GitHub release |
+| Test a design | Model a part, produce drawings, inspect a print slice offline or run a SPICE circuit against stated limits |
+| Analyse evidence | Query an ontology, run statistical syntax on local data, check citations and sign a PDF |
+| Publish and maintain | Prepare a book or animation, inspect search performance and schedule a recurring application |
+
+The [source catalogue](https://github.com/DreamLab-AI/stratum/tree/main/skills) as of 26 December 2026 contains **64 skills in 17 optional modules**. Alpha.30 packages 12 across GitHub, engineering and evidence. Members can search the installed catalogue with `skills_search`. A procedure only works with the commands, services and permissions available in that workspace.
+
 ## At a glance
 
 [Your pod](#your-pod-under-your-key) · [Vault sync](#notes-that-follow-you) · [Sealed jobs](#applications-as-sealed-jobs) · [AI workspaces](#ai-coding-workspaces) · [Skills and extensions](#skills-and-extensions) · [Federation](#nodes-that-talk-to-each-other) · [Operations](#operations-you-can-account-for)
@@ -190,7 +203,7 @@ A coding assistant can learn a workflow from a skill, call a tool in a sidecar o
 
 **Check what is installed.** Run `stratum app capabilities` with your member identity. Inside a coding workspace, run `stratum-skills check` to find missing commands, services and credentials. A skill teaches a procedure. It cannot give itself permission to run a tool.
 
-**Published skills.** Seventeen optional [skill modules](skills/README.md) hold 64 skills: GitHub workflows, engineering, CAD, circuit simulation, ontology authoring and queries, solar site screening, architecture and interiors guides, statistics, search reviews, scheduling, workspace image, web summary, Gemini, Reddit and transcript tools, quick 3D shapes, 3D print preparation, diagrams, documents, manuscript, citation and legal research checks with PDF signing, and media. Forty of them need [workspace commands](commands/README.md) published here, and one more, `ontology-augment`, uses one where it is installed. These are the first add-ons under D36. None is installed by default. Choose modules when building a store with `stratum-skills build --module`. Three modules of 12 skills were released in `0.1.0-alpha.30`; the source tree adds fifty-two skills. The usage command is available on crates.io. Diagrams, papers, reports, the planning and experiment tools, the candidate comparison, handoff and skill tuning tools, the local review and terrain jobs, the CAD toolchain, the print slicer's selector, the shape renderer, the circuit simulator's runner, the ontology reader, the solar planner, the schedule reviewer, the workspace tools, the diagram review tool, the Codex companion, the architecture tools, the statistics runner and the search report tools build from source. None has been mounted in a workspace on a host. [The decision](docs/design/skill-modules.md) records which skills were considered and why the rest are not published.
+**Build a skill store.** Choose [modules](skills/README.md) with `stratum-skills build --module`. Review the generated egress list and install the [workspace commands](commands/README.md) your selection needs. Project overlays can replace individual skills.
 
 [Explore project extensions](docs/guides/extension-examples.md) for coding reviews, private browser sessions, model routing, maps, CAD, publishing and scheduled improvement proposals. Projects supply these separately. The [catalogue builder](docs/crates/stratum-skills.md#named-applications) binds each workflow to the member’s installation.
 
