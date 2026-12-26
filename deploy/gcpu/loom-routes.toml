@@ -5,7 +5,7 @@ base_url = "http://127.0.0.1:8085/v1"
 api = "openai"
 locality = "local"
 data_class = "internal"
-models = [{ name = "default", upstream = "qwen4-35b-a3b-uncensored-q8e6" }]
+models = [{ name = "default", upstream = "muse-glimmer-1.5-30b-uncensored-q8_0" }]
 max_output_tokens = 32768
 
 [[route]]
@@ -14,7 +14,7 @@ base_url = "http://127.0.0.1:8084/v1"
 api = "openai"
 locality = "local"
 data_class = "internal"
-models = [{ name = "loom", upstream = "qwen4-35b-a3b-uncensored-q8e6" }]
+models = [{ name = "loom", upstream = "muse-glimmer-1.5-30b-uncensored-q8_0" }]
 max_output_tokens = 32768
 
 # NEEDS A GATEWAY AT 0.1.0-alpha.30 OR LATER:

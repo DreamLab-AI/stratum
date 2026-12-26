@@ -1,0 +1,152 @@
+# Stratum sidecar: Loom inference on the HP (2026-12-21). See README.md, "The Loom sidecar".
+# Runs in the stratum user's rootless Docker as project "stratum-loom".
+#   model   llama.cpp llama-server, Muse Glimmer 1.5 30B Uncensored Q8_0 + vision (mmproj BF16)
+#           + DFlash-2 drafter (n=8), 262K f16 KV, one slot. one GPU only, named by
+#           STRATUM_LOOM_GPU (a CDI device, by UUID) in .env beside this file;
+#           GPU 0 is kept for X and the VR headset.
+#   facade  Loom façade (ontology scaffolding) in front of the model.
+# Published on 8085 (raw OpenAI API) and 8084 (Loom). Reachability is enforced by UFW:
+# loopback, the federation peer on the direct link, and the local Open WebUI bridge. No API key (operator decision).
+# Consumers on this host: stratum-gateway routes "house" (:8085) and "loom" (:8084).
+# Data: /srv/stratum-loom/{models,data,bundles}; data/bundles are synced from the Loom
+# promotion pipeline by stratum-loom-reload.timer (root, stratum-loom-reload.sh).
+#   docker compose -f loom-sidecar.compose.yml up -d   (as the node user, on its rootless daemon)
+name: stratum-loom
+
+x-hardening: &hardening
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  tmpfs:
+    - /tmp:mode=1777,size=1g
+
+services:
+  model:
+    <<: *hardening
+    image: loom-model:llamacpp-muse-5617839-sm89
+    entrypoint: ["/usr/local/bin/llama-server"]
+    command:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8085"
+      - -a
+      - muse-glimmer-1.5-30b-uncensored-q8_0
+      - -m
+      - /models/muse-glimmer-1.5-30B-uncensored/Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf
+      - --mmproj
+      - /models/muse-glimmer-1.5-30B-uncensored/mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf
+      - --image-max-tokens
+      - "4096"
+      - -md
+      - /models/muse-glimmer-1.5-30B-unsloth/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+      - -ngld
+      - "99"
+      - --spec-type
+      - "draft-dflash"
+      - --spec-draft-n-max
+      - "8"
+      - -ngl
+      - "99"
+      - -c
+      - "262144"
+      - -ctk
+      - "f16"
+      - -ctv
+      - "f16"
+      - -fa
+      - "on"
+      - --parallel
+      - "1"
+      - --cont-batching
+      - -kvu
+      - -ub
+      - "1024"
+      - -b
+      - "4096"
+      - --jinja
+      - --metrics
+      - --slots
+      - --temp
+      - "1.0"
+      - --top-p
+      - "0.95"
+      - --top-k
+      - "64"
+      - --min-p
+      - "0.0"
+      - --reasoning-budget
+      - "-1"
+      - --chat-template-kwargs
+      - '{"reasoning_effort":"high"}'
+    devices:
+      - ${STRATUM_LOOM_GPU:?set STRATUM_LOOM_GPU to a CDI device such as nvidia.com/gpu=GPU-<uuid>}
+    volumes:
+      - /srv/stratum-loom/models:/models:ro
+    ports:
+      - "8085:8085"
+    networks: [loom-net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8085/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 300s
+      retries: 5
+
+  facade:
+    <<: *hardening
+    image: loom:rust
+    depends_on:
+      model:
+        condition: service_healthy
+    environment:
+      LOOM_FACADE_PORT: "8084"
+      LOOM_LEDGER_PATH: "/var/lib/loom/ledger.jsonl"
+      LOOM_DEPLOY_PROFILE: "a"
+      LOOM_JEV: "1"
+      LOOM_JEV_GATE: "1"
+      LOOM_JEV_RANK: "1"
+      LOOM_JEV_SUPPORT: "1"
+      LOOM_JEV_ENDPOINT: ""
+      LOOM_JEV_MODEL: "laya-typed-decisions"
+      LOOM_JEV_LOCAL: "1"
+      LOOM_JEV_ALLOW_CLOUD: "0"
+      LOOM_JEV_TIMEOUT_MS: "4000"
+      DISTILL_BACKEND_URL: "http://model:8085/v1"
+      LOOM_SEMANTIC_FALLBACK: "0"
+      LOOM_MIN_MAX_TOKENS: "1536"
+      ONTOLOGY_BUDGET: "1500"
+      LOOM_CONFIDENCE_INJECTION: "1"
+      LOOM_STRONG_MATCH_SCORE: "8.0"
+      LOOM_MIN_INJECT_SCORE: "2.0"
+      LOOM_MIN_INJECT_FRACTION: "0.4"
+      LOOM_VERBATIM_MODE: "1"
+      LOOM_VERBATIM_THRESHOLD: "8.0"
+      LOOM_BACKEND_NO_THINK: "1"
+      LOOM_THINK_TOKEN_FLOOR: "1536"
+      LOOM_RETAINED_BUNDLES_DIR: "/app/retained-bundles"
+      RUST_LOG: "info"
+    volumes:
+      - /srv/stratum-loom/data:/app/data:ro
+      - /srv/stratum-loom/bundles:/app/retained-bundles:ro
+      - loom-ledger:/var/lib/loom
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+      - /run/loom:mode=0750,uid=65532,gid=65532
+    ports:
+      - "8084:8084"
+    networks: [loom-net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8084/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
+
+volumes:
+  loom-ledger:
+
+networks:
+  loom-net: {}

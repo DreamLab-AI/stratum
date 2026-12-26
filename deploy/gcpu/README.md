@@ -25,10 +25,11 @@ socket settings, consent file and ledger. Check the complete file with
 | `default` | llama.cpp on 8085 | OpenCode and streaming tool calls |
 | `loom` | Loom on 8084 | Ontology scaffolding, whole JSON replies |
 
-Both serve the same GGUF: Qwen4 since 16 December 2026, after DeepSeek V4.1
-Flash served them from 15 to 16 December (see
-[below](#deepseek-v41-flash-on-the-hp)). Qwen4's context on the HP is currently
-262,144 tokens (DeepSeek's was 131,072), and either takes OpenCode's
+Both serve the same GGUF: Muse Glimmer 1.5 30B Uncensored since 21 December 2026,
+served by the [Loom sidecar](#the-loom-sidecar) on GPU 1. Qwen4 served them from 16 to
+21 December, and DeepSeek V4.1 Flash from 15 to 16 December (see
+[below](#deepseek-v41-flash-on-the-hp)). The context on the HP is 262,144 tokens
+(DeepSeek's was 131,072), and either takes OpenCode's
 32,000-token request at a 32,768 output limit. The gateway refuses a request whose `max_tokens`
 exceeds the route's limit, so the limit cannot be cut below what a client asks
 for. Loom's scaffold mode returned whole JSON even
@@ -54,7 +55,8 @@ header, so nothing breaks in between. The `house` route goes to llama.cpp on 808
 and is not affected. Not run on the HP.
 
 GCPU executes tools independently. Its documented [Qwen4 setup](https://github.com/Generated-Computers/GCPU/blob/ef6cfbfdf996985dfa1f06dc0793df7989f6329b/docs/QWEN4_SETUP.md)
-uses a 60 GB FP8 checkpoint. The HP has two 24 GiB cards and serves GGUF with llama.cpp.
+uses a 60 GB FP8 checkpoint. The HP has two 48 GiB RTX 6000 Ada cards (two 24 GiB Quadro
+RTX 6000 cards until 21 December 2026) and serves GGUF with llama.cpp.
 
 ## The Loom's tools for members' agents
 
@@ -84,7 +86,8 @@ the deadline. That is not built. A Loom older than `6888e14` has no deadline eit
 
 **Run the Loom on loopback.** Its default bind is all interfaces. On the HP set
 `LOOM_FACADE_BIND=127.0.0.1`, or turn caller tokens on, so that the gateway's grants
-and budgets cannot be bypassed from elsewhere on the network.
+and budgets cannot be bypassed from elsewhere on the network. The HP's
+[Loom sidecar](#the-loom-sidecar) is an exception that rests on the firewall alone.
 
 **Budget the tool calls.** `initialize`, `ping` and `tools/list` are not charged,
 and a member with no budget covering `loom-tools` has unlimited tool calls. Give
@@ -121,7 +124,7 @@ the route, and the Loom itself has not answered through it.
 ## DeepSeek V4.1 Flash on the HP
 
 Verified 15 and 16 December 2026. It served from the 15th to the 16th and is now
-kept on disk only; Qwen4 is live (see [Back to Qwen4](#back-to-qwen4) below).
+kept on disk only; Qwen4 replaced it (see [Back to Qwen4](#back-to-qwen4) below).
 The model is
 [AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF)
 (MIT), build `IQ2_XXS-Engram-Q3_K`, 222.7 GB in 7 shards, checked against the
@@ -216,9 +219,11 @@ profile is an untracked copy of `compose.model-qwen4-uncensored.yml` named
 `LOOM_MODEL_PROFILE: qwen4-uncensored-c256` and `CTX_SIZE: "262144"` (instead of
 409,600). It leaves about 2.8 GiB free on GPU 0 and 5 GiB on GPU 1 and ran the
 full hard set with no restart. Closing the desktop session should allow the
-standard profile again. Both gateway upstreams name Qwen4's alias.
+standard profile again. Both gateway upstreams named Qwen4's
+alias until 21 December.
 
-To bring DeepSeek back: run `deploy/model-swap.sh dsv41-flash` from the Loom
+To bring DeepSeek back: take the [Loom sidecar](#the-loom-sidecar) down as its rollback
+describes, run `deploy/model-swap.sh dsv41-flash` from the Loom
 checkout (the profile file is untracked and stays on the HP beside the 223 GB of
 weights), set both upstreams in the gateway file to
 `dsv41-flash-iq2xxs-engram-q3k`, check it and restart `stratum-gateway`. The
@@ -226,6 +231,109 @@ gateway file as it stood with DeepSeek live is saved on the HP at
 `/var/lib/stratum-rollback/gateway-dsv41-live-20261216.toml`, and the Qwen4
 version at `/var/lib/stratum-rollback/gateway-pre-dsv41-20261215.toml`. Gateway
 requests fail while the model and the upstream name disagree.
+
+## The Loom sidecar
+
+Since 21 December 2026, the HP's model and Loom façade run in the node user's rootless
+Docker, as the Compose project `stratum-loom` ([loom-sidecar.compose.yml](loom-sidecar.compose.yml),
+installed as `~stratum/sidecars/loom/compose.yml`). The operator's own Docker no longer runs
+them. Each service runs as 65532 with a read-only root, every capability dropped and
+`no-new-privileges`. The model and the façade share a private network. The façade reaches the
+model at `http://model:8085/v1`.
+
+| Service | What | Port |
+|---|---|---|
+| `model` | llama.cpp (`loom-model:llamacpp-muse-5617839-sm89`) serving Muse Glimmer 1.5 30B Uncensored Q8_0, with the vision projector and the DFlash-2 drafter (`--spec-draft-n-max 8`), 262,144 tokens of f16 KV and one slot. Alias `muse-glimmer-1.5-30b-uncensored-q8_0` | 8085 |
+| `facade` | The Loom (`loom:rust`), profile `a`, its ledger in the volume `loom-ledger` | 8084 |
+
+**One GPU.** The model gets one card through CDI. `STRATUM_LOOM_GPU`, in a `.env` beside the
+Compose file, names it by UUID: `nvidia.com/gpu=GPU-<uuid>` (list the UUIDs with
+`nvidia-smi -L`). On the HP that is GPU 1 (C1:00.0), which keeps GPU 0 for the desktop and a VR
+headset. The model takes 38.4 GiB, the GCPU sandbox (same card) about 0.7 GiB per connection,
+and about 9 GiB is left. Weights, data and retained bundles are read-only binds from
+`/srv/stratum-loom/{models,data,bundles}`. The weights are btrfs reflinks of the operator's
+downloads. `/srv/stratum-loom` itself must be `root:root` and mode `0755`: root copies into it,
+and a node user who could write there could point that copy at a system directory. The reload
+script refuses to run otherwise, and the same holds for `data` and `bundles` inside it.
+
+To move an installation whose `data` and `bundles` belong to the node user (not yet done on the HP
+with this script), as root, in bash, from the root of a checkout containing this version:
+1. `systemctl disable --now stratum-loom-reload.timer`, and wait for a running reload to end.
+2. `chown root:root /srv/stratum-loom && chmod 0755 /srv/stratum-loom`.
+3. Install the new script, then move the old directories aside and create empty ones. Go straight on
+   to step 4: a façade restarted in between would find no data.
+
+   ```bash
+   install -o root -g root -m 0755 deploy/gcpu/stratum-loom-reload.sh /usr/local/sbin/ &&
+     cd /srv/stratum-loom &&
+     mv -T data data.old && mv -T bundles bundles.old &&
+     install -d -o root -g root -m 0755 data bundles
+   ```
+4. `systemctl start stratum-loom-reload.service`. **If it fails, do not go on to step 5.** Read
+   `journalctl -u stratum-loom-reload.service`, then repeat this step only, or roll back as below.
+5. Recreate the façade, whose mounts still point at the old directories:
+
+   ```bash
+   uid=$(id -u stratum)
+   runuser -u stratum -- env XDG_RUNTIME_DIR=/run/user/$uid \
+     DOCKER_HOST=unix:///run/user/$uid/docker.sock \
+     docker compose -f /home/stratum/sidecars/loom/compose.yml up -d --no-deps --force-recreate facade
+   ```
+
+   When it is healthy, start the service once more; its journal must say `current`. If the façade does
+   not come up, roll back as below.
+6. `systemctl enable --now stratum-loom-reload.timer`. Delete `data.old` and `bundles.old` once the
+   sidecar has served a new generation.
+
+To roll back from step 4 or 5, put the old directories back, then run step 5's command to
+recreate the façade on them, even if it still seems to be running:
+
+```bash
+cd /srv/stratum-loom &&
+  mv -T data data.failed && mv -T bundles bundles.failed &&
+  mv -T data.old data && mv -T bundles.old bundles
+```
+
+Leave the timer off: the new script refuses directories that belong to the node user, so no new
+generation arrives until the migration succeeds. Remove `data.failed` and `bundles.failed`
+before trying again from step 3. If step 3 itself stops partway, look at which directories have
+moved before continuing: the rollback assumes that all of step 3 completed.
+
+**Who reaches it.** Both ports are published on all addresses. The host firewall decides who
+gets through: loopback (the model gateway's `house` and `loom` routes), the federation peer on
+the direct link (`ufw allow in on <link> from <peer> to <host> port 8084,8085 proto tcp`), and the
+bridge of a local Open WebUI on 8085. A narrower bind would fail at boot if its address were not
+up yet. Neither port asks for a key. Whoever the firewall admits, and every local account on the
+host, therefore reaches the model and every Loom route, `loom.sparql` and `POST /loom/attest`
+included, without the gateway's grants, budgets or metering. The Compose file sets neither caller
+tokens nor a memory limit.
+
+**New Loom generations.** The nightly promotion still builds in the operator's Loom checkout.
+[stratum-loom-reload.sh](stratum-loom-reload.sh), run as root every five minutes by
+[stratum-loom-reload.timer](stratum-loom-reload.timer), does three things. When the
+new `data` verifies complete, it copies `data` and the retained bundles into `/srv/stratum-loom`
+(the bundles themselves are not verified). It hands the result to the Loom's
+`reload_published_generation` (installed as `/usr/local/bin/loom-reload-published-generation`).
+That binary recreates the `facade` service, through the node user's daemon, when the generation
+changed. Its settings live in `/etc/stratum/loom-sidecar.env`; see
+[loom-sidecar.example.env](loom-sidecar.example.env). Disable the operator's own
+`loom-generation-reload.timer`, or it will start a second façade on 8084.
+
+**Measured on the HP** (2026-12-21, Loom repository
+`docs/research/evidence/muse-glimmer-1.5-ada-2026-12-21/`):
+- **Generation:** 120 to 148 tokens/s on code, tool calls and image requests, and about 60 on
+  prose. Without the drafter it was 29.
+- **Prefill:** 1,875 tokens/s at 64K.
+- **Function:** tool calls, thinking off, images and a 64K-token recall all answered correctly
+  through the raw port. Both gateway routes answered through a member socket, metered.
+- **Untested:** a request from the federation peer itself.
+
+**Rollback.**
+- Run `systemctl disable --now stratum-loom-reload.timer`. Left on, it can start the façade again.
+- Run `docker compose down` on the sidecar as the node user.
+- Restore `/var/lib/stratum-rollback/gateway-pre-muse-20261221.toml`, check it and restart
+  `stratum-gateway`.
+- Re-enable the operator's reload timer and Loom containers.
 
 ## Install the sandbox on the HP
 
@@ -239,7 +347,7 @@ files=$PWD/deploy/gcpu
 git clone https://github.com/Generated-Computers/GCPU.git
 cd GCPU
 git checkout --detach ef6cfbfdf996985dfa1f06dc0793df7989f6329b
-NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-15" make -j6 ARCH=sm_75 sandbox-gpu
+NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-15" make -j6 ARCH=sm_89 sandbox-gpu   # sm_75 for the old Turing cards
 getent passwd stratum-gcpu || sudo useradd --system --no-create-home \
   --home-dir /nonexistent --shell /usr/bin/nologin stratum-gcpu
 for f in LICENSE sandbox/csrc/libsbx_sandbox_gpu.so sandbox/py/{gcpu_mcp_server,cc_attest,gpu_diff,frontend/sandbox_api}.py; do
@@ -268,7 +376,7 @@ tools it calls. No model automatically gains execution rights.
 
 ## Boundaries and acceptance
 
-The two Quadro RTX 6000 cards lack MIG and hardware confidential computing.
+The two RTX 6000 Ada cards lack MIG and hardware confidential computing.
 Use only within one trust domain. The operator and the model service share
 GPU memory capacity. An idle connected child used 702 MiB in one observation.
 The connection limit does not cap VRAM or sandboxes inside that connection.
