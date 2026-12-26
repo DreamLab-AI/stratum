@@ -125,6 +125,7 @@ jobs:
       - run: deploy/host/tests/workspace-bundle-test.sh
       - run: deploy/host/tests/cache-tmp-expire-test.sh
       - run: deploy/host/tests/workspace-attach-gpu-test.sh
+      - run: bash deploy/workhorse/options/test.sh
   # Workflow lint. actionlint checks the syntax, expressions and the shell in
   # every `run:` step (it runs shellcheck itself when one is on the PATH, as it
   # is on the runner). zizmor audits for security faults: credential

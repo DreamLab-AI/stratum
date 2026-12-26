@@ -1,0 +1,7 @@
+USER root
+RUN set -eu; . /etc/stratum/toolchain.env; \
+    export CARGO_HOME=/tmp/cargo-deny-home; \
+    cargo install --locked --root /usr/local --version =0.22.3 cargo-deny; \
+    rm -rf /tmp/cargo-deny-home
+USER 65532:65532
+RUN cargo deny --version
