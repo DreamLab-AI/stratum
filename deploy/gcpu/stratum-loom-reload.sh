@@ -15,14 +15,15 @@ set -euo pipefail
 : "${LOOM_SOURCE_DATA:?}" "${LOOM_SOURCE_BUNDLES:?}" "${LOOM_SIDECAR_ROOT:?}" \
   "${LOOM_SIDECAR_USER:?}" "${LOOM_SIDECAR_COMPOSE:?}"
 uid=$(id -u "$LOOM_SIDECAR_USER")
+LOOM_SIDECAR_ROOT=${LOOM_SIDECAR_ROOT%/}
 # Root writes and deletes below LOOM_SIDECAR_ROOT, so nobody else may be able to
-# put a link there: every directory on the path is root's and only root's to
-# write, and neither destination is a link.
+# put a link there: both destinations, and every directory above them, are real
+# directories that belong to root and that only root can write.
 refuse() { echo "stratum-loom-reload: refusing: $1" >&2; exit 1; }
 check_root() {
     local dir=$1 mode
     [[ $dir == /* && $(realpath -e -- "$dir") == "$dir" ]] ||
-        refuse "$dir is not an absolute path free of links"
+        refuse "$dir is missing, or is not an absolute path free of links"
     while :; do
         [[ $(stat -c %u -- "$dir") == 0 ]] || refuse "$dir does not belong to root"
         mode=$(stat -c %a -- "$dir")
@@ -31,17 +32,17 @@ check_root() {
         dir=$(dirname -- "$dir")
     done
 }
-check_root "$LOOM_SIDECAR_ROOT"
 for dest in bundles data; do
-    [[ -d $LOOM_SIDECAR_ROOT/$dest && ! -L $LOOM_SIDECAR_ROOT/$dest ]] ||
-        refuse "$LOOM_SIDECAR_ROOT/$dest is not a directory"
+    [[ -d $LOOM_SIDECAR_ROOT/$dest ]] || refuse "$LOOM_SIDECAR_ROOT/$dest is not a directory"
+    check_root "$LOOM_SIDECAR_ROOT/$dest"
 done
 # Copy only when the source data verifies complete. The copy belongs to root: the
-# sidecar mounts it read-only, so the node user only needs to read it.
+# sidecar mounts it read-only, so the node user only needs to read it. The modes
+# are set outright: a setuid bit kept from the source would become setuid root.
 /usr/local/bin/loom-reload-published-generation verify --data-dir "$LOOM_SOURCE_DATA" >/dev/null
 sync_dir() {
     rsync -a --delete --delay-updates --chown=root:root \
-        --chmod=Da+rx,Fa+r "$1/" "$2/"
+        --chmod=D0755,F0644 "$1/" "$2/"
 }
 sync_dir "$LOOM_SOURCE_BUNDLES" "$LOOM_SIDECAR_ROOT/bundles"
 sync_dir "$LOOM_SOURCE_DATA" "$LOOM_SIDECAR_ROOT/data"

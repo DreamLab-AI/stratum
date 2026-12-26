@@ -254,7 +254,18 @@ and about 9 GiB is left. Weights, data and retained bundles are read-only binds 
 `/srv/stratum-loom/{models,data,bundles}`. The weights are btrfs reflinks of the operator's
 downloads. `/srv/stratum-loom` itself must be `root:root` and mode `0755`: root copies into it,
 and a node user who could write there could point that copy at a system directory. The reload
-script refuses to run otherwise, and gives `data` and `bundles` to root.
+script refuses to run otherwise, and the same holds for `data` and `bundles` inside it.
+
+To move an installation whose `data` and `bundles` belong to the node user (not yet done on the HP
+with this script), as root:
+1. `systemctl disable --now stratum-loom-reload.timer`, and wait for a running reload to end.
+2. `chown root:root /srv/stratum-loom && chmod 0755 /srv/stratum-loom`.
+3. Move the old `data` and `bundles` aside, and create empty ones with
+   `install -d -o root -g root -m 0755 /srv/stratum-loom/{data,bundles}`. A new installation starts here.
+4. Install the new script and run `systemctl start stratum-loom-reload.service` once.
+5. As the node user, run `docker compose up -d --no-deps --force-recreate facade` on the sidecar: its
+   mounts still point at the old directories. Check that 8084 answers.
+6. `systemctl enable --now stratum-loom-reload.timer`.
 
 **Who reaches it.** Both ports are published on all addresses. The host firewall decides who
 gets through: loopback (the model gateway's `house` and `loom` routes), the federation peer on
