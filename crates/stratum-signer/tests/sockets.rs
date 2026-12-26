@@ -17,12 +17,13 @@ use stratum_node_core::{
 };
 use stratum_signer::client::{decode_ciphertext, ClientError};
 use stratum_signer::wire::{
-    codes, ArchiveManifest, BackupManifest, ChallengeKey, CreateKeyRequest, KeyState, ManifestFile,
-    NodeSignRequest, RestoreProofContent,
+    codes, ArchiveManifest, AuditCheckpoint, BackupManifest, ChallengeKey, CreateKeyRequest,
+    KeyState, ManifestFile, NodeSignRequest, RestoreProofContent,
 };
 use stratum_signer::{
-    import_keystore, set_recipients, verify_archive_manifest, verify_backup_manifest,
-    verify_restore_proof, Custody, ImportError, KeysError, VerifyEventError,
+    import_keystore, set_recipients, verify_archive_manifest, verify_audit_checkpoint,
+    verify_backup_manifest, verify_restore_proof, Custody, ImportError, KeysError,
+    VerifyEventError,
 };
 
 fn refused_code(result: Result<String, ClientError>) -> String {
@@ -988,6 +989,47 @@ fn s07_the_backup_manifest_signs_the_export_recipients() {
     assert!(
         SignedEvent::from_json(tampered.as_bytes()).is_err(),
         "a changed recipient breaks the signature"
+    );
+}
+
+#[test]
+fn an_audit_checkpoint_is_signed_for_its_own_purpose_and_node_only() {
+    let harness = Harness::start();
+    let node = harness.custody.node_did();
+    let checkpoint = |node_did| {
+        NodeSignRequest::AuditCheckpoint(AuditCheckpoint {
+            format: "stratum-audit-checkpoint".to_owned(),
+            format_version: 1,
+            node_did,
+            created_at: UnixTime::from_secs(T0),
+            checkpoint: format!("1:{}", "ab".repeat(32)),
+            number: 1,
+            previous: None,
+        })
+    };
+    let signed = harness
+        .admin
+        .sign_node(&checkpoint(node))
+        .expect("checkpoint signed");
+    let content = verify_audit_checkpoint(&signed, &node).expect("verifies");
+    assert!(content.contains("\"checkpoint\":\"1:abab"), "{content}");
+    assert_eq!(
+        verify_backup_manifest(&signed, &node).err(),
+        Some(VerifyEventError::WrongPurpose),
+        "a checkpoint is not a backup"
+    );
+    let backup = harness
+        .admin
+        .sign_node(&NodeSignRequest::BackupManifest(backup_manifest(node)))
+        .expect("backup manifest signed");
+    assert_eq!(
+        verify_audit_checkpoint(&backup, &node).err(),
+        Some(VerifyEventError::WrongPurpose),
+        "a backup is not a checkpoint"
+    );
+    assert!(
+        harness.admin.sign_node(&checkpoint(owner(1))).is_err(),
+        "another node's log is not this key's to vouch for"
     );
 }
 

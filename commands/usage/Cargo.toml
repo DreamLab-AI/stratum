@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "stratum-usage"
+version = "0.2.0"
+edition = "2021"
+description = "Offline token accounting and shell pattern reports for selected Claude Code and Codex logs"
+repository = "https://github.com/DreamLab-AI/stratum"
+include = ["src/**", "tests/**", "README.md", "LICENSE", "NOTICE", "Cargo.lock"]
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+rustix = { version = "1", features = ["fs","process"] }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

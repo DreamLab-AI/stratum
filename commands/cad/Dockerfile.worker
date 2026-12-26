@@ -1,0 +1,14 @@
+
+# The installer and wheel sources are temporary inputs to this offline layer.
+USER 0:0
+COPY cad/store/ /nix/store/
+RUN --network=none --mount=type=bind,source=cad,target=/run/build-cad \
+    set -eu; umask 022; \
+    for name in cad stratum-cad; do ! command -v "$name" || exit 1; done; \
+    UV_CACHE_DIR=/tmp/cad-install /run/build-cad/bin/stratum-cad-stage \
+        /opt/stratum/cad "$(cat /run/build-cad/python)" /run/build-cad/wheels; \
+    rm -rf /tmp/cad-install; \
+    install -m 0755 /run/build-cad/launch /usr/local/bin/stratum-cad; \
+    ln -s stratum-cad /usr/local/bin/cad
+USER 65532:65532
+RUN --network=none stratum-cad stratum-info && cad stratum-info

@@ -1,0 +1,17 @@
+# Stratum skill module `printing` (docs/design/skill-modules.md, D29).
+#
+# Preparing a 3D print: choosing presets, slicing offline and reviewing the
+# result. It stops before a printer: nothing here uploads or starts a job.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/printing --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "cad-print"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-slice", "orca-slicer"]

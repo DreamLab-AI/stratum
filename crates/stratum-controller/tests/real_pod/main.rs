@@ -397,3 +397,105 @@ fn e2_25_real_pod_repair() {
         "owner reads after widening"
     );
 }
+
+/// Every path under `dir` whose name or contents hold `needle`.
+fn naming(dir: &Path, needle: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("list") {
+            let path = entry.expect("entry").path();
+            let shown = path.strip_prefix(dir).expect("below").to_string_lossy();
+            let is_dir = path.symlink_metadata().expect("metadata").is_dir();
+            let held = !is_dir
+                && std::fs::read(&path)
+                    .expect("read")
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+            if held || shown.contains(needle) {
+                found.push(shown.into_owned());
+            }
+            if is_dir {
+                pending.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// E3a.18 against the real server: after a member's pod is provisioned,
+/// used and purged, nothing in the pod volume names the member, in a file
+/// name or in a file, whatever the pinned server writes and wherever it
+/// writes it. Another member's pod is untouched.
+#[test]
+fn e3a_18_real_pod_purge_leaves_nothing_naming_the_member() {
+    let (volume, node, pod) = real_node();
+    let (a, b) = (tenant_a(), common::tenant_b());
+    for key in [&a, &b] {
+        admit(&node, key);
+        wait_for_state(&node, &key.public(), "provisioned");
+        let pk = key.public().to_hex();
+        for (method, path, body) in [
+            (
+                "PUT",
+                format!("/pods/{pk}/private/x.txt"),
+                Some(("text/plain", b"x".to_vec())),
+            ),
+            (
+                "PUT",
+                format!("/pods/{pk}.acl"),
+                Some(("text/turtle", acl(&pk, "acl:Read, acl:Write, acl:Control"))),
+            ),
+            (
+                "POST",
+                format!("/pods/{pk}/private/"),
+                Some(("text/plain", b"y".to_vec())),
+            ),
+            ("GET", format!("/pods/{pk}/private/x.txt"), None),
+            ("DELETE", format!("/pods/{pk}/private/x.txt"), None),
+        ] {
+            let body = body.as_ref().map(|(ct, bytes)| (*ct, bytes.as_slice()));
+            let done = pod_request(&pod, key, method, &path, body);
+            assert!(
+                matches!(done.status, 200 | 201 | 204),
+                "{method} {path}: {} {}",
+                done.status,
+                done.text()
+            );
+        }
+    }
+    let member = |action: &str, extra: serde_json::Value| {
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&operation_body(&node, action)).expect("body");
+        for (name, value) in extra.as_object().expect("object") {
+            body[name] = value.clone();
+        }
+        let path = format!("/api/v1/members/{}/{action}", a.public().to_hex());
+        let done = node.admin_post(&admin(), &path, body.to_string().as_bytes());
+        assert_eq!(done.status, 200, "{action}: {}", done.text());
+        done.json()
+    };
+    member("suspend", json!({}));
+    let removed = member("remove", json!({"require_archive": false}));
+    let allowed = removed["purge_not_before"]
+        .as_u64()
+        .expect("purge_not_before");
+    node.stop();
+    drop(pod);
+
+    let (pk_a, pk_b) = (a.public().to_hex(), b.public().to_hex());
+    let before = naming(&volume.pods, &pk_a);
+    assert!(
+        before.iter().any(|path| path.starts_with(".server/")),
+        "the pinned server records the owner outside the pod: {before:?}"
+    );
+    let others = naming(&volume.pods, &pk_b);
+    let now = stratum_node_core::UnixTime::from_secs(allowed);
+    stratum_controller::PurgeRun::begin(&volume.state, &volume.pods, &a.public(), now)
+        .expect("begin")
+        .finish(now)
+        .expect("finish");
+    assert_eq!(naming(&volume.pods, &pk_a), Vec::<String>::new(), "purged");
+    assert_eq!(naming(&volume.pods, &pk_b), others, "the other member");
+}

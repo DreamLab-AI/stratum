@@ -1,0 +1,16 @@
+# Stratum skill module `electronics` (docs/design/skill-modules.md, D29).
+#
+# Circuit simulation, run confined. Board layout is in the module `cad`.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/electronics --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "circuit-sim"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-spice"]

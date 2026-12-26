@@ -1,0 +1,6 @@
+A transient far too long to finish
+V1 in 0 pulse(0 1 0 1n 1n 1u 2u)
+R1 in out 1k
+C1 out 0 100n
+.tran 1n 100
+.end

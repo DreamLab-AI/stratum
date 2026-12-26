@@ -270,6 +270,8 @@ pub struct ServeOptions {
     host_addresses: Vec<stratum_node_core::Cidr>,
     provider_socket: Option<PathBuf>,
     provider_attestation_key: Option<PathBuf>,
+    checkpoint_dir: Option<PathBuf>,
+    checkpoint_poll: Duration,
     pub(crate) session_voice: Option<SessionVoice>,
 }
 
@@ -332,6 +334,8 @@ impl ServeOptions {
             host_addresses: Vec::new(),
             provider_socket: None,
             provider_attestation_key: None,
+            checkpoint_dir: None,
+            checkpoint_poll: crate::checkpoints::CHECKPOINT_POLL,
             session_voice: None,
         }
     }
@@ -358,6 +362,25 @@ impl ServeOptions {
     #[must_use]
     pub fn with_provider_attestation_key(mut self, path: PathBuf) -> Self {
         self.provider_attestation_key = Some(path);
+        self
+    }
+
+    /// Writes a signed checkpoint of the audit log's end into `dir` once a
+    /// day (UTC), as `audit-checkpoint-<YYYY-MM-DD>.json`. `dir` must
+    /// exist: a missing one is reported and not created, since it is meant
+    /// to be a mount of another machine's storage. Without it none is
+    /// written.
+    #[must_use]
+    pub fn with_audit_checkpoint_dir(mut self, dir: PathBuf) -> Self {
+        self.checkpoint_dir = Some(dir);
+        self
+    }
+
+    /// Replaces how often the node looks whether the day's checkpoint is
+    /// written, ten minutes by default. For tests.
+    #[must_use]
+    pub fn with_audit_checkpoint_poll(mut self, interval: Duration) -> Self {
+        self.checkpoint_poll = interval;
         self
     }
 
@@ -667,6 +690,9 @@ pub(crate) struct AppInner {
     pub(crate) state_dir: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) image_digests: Option<BTreeMap<String, String>>,
+    /// Where the daily audit checkpoint is written, if anywhere.
+    pub(crate) checkpoint_dir: Option<PathBuf>,
+    pub(crate) checkpoint_poll: Duration,
     pub(crate) backup_testing: BackupTesting,
     /// The names of the backups being deleted now: one deletion of a name
     /// at a time, on every kind of node (see `api::backups`).
@@ -1208,6 +1234,8 @@ pub async fn start(options: ServeOptions) -> Result<ServerHandle, BootError> {
         state_dir: options.state_dir,
         clock: options.clock,
         image_digests: options.image_digests,
+        checkpoint_dir: options.checkpoint_dir,
+        checkpoint_poll: options.checkpoint_poll,
         backup_testing: options.backup_testing,
         deleting: Mutex::default(),
         max_body,
@@ -1388,6 +1416,11 @@ fn spawn_background(
     let fed_app = app.clone();
     background.push(tokio::spawn(async move {
         crate::federation::run(fed_app).await;
+        Ok(())
+    }));
+    let checkpoint_app = app.clone();
+    background.push(tokio::spawn(async move {
+        crate::checkpoints::run(checkpoint_app).await;
         Ok(())
     }));
     let memory_app = app.clone();

@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "stratum-aec"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Workplace area estimates from planning ratios, and a checker for furniture and product schedules in CSV"
+repository = "https://github.com/DreamLab-AI/stratum"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+csv = "1.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "deny"

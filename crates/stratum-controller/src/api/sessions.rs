@@ -11,6 +11,14 @@
 //! [`AppInner::session_revocations`](crate::server::AppInner) before consuming
 //! the ticket, so suspending, removing, or cancelling the owner closes active
 //! attachments immediately.
+//!
+//! The two log lines of a session, `issued workspace attach ticket` and
+//! `workspace session stream closed`, name the member, slot and session, and as
+//! `event` the ID of the signed attach that minted the ticket, so that an
+//! operator can match them to the event the member's client signed. They hold
+//! nothing else of it. An event ID is a digest of the whole event, so whoever
+//! holds the log can check a guess at what was signed; an attach says no more
+//! than which session was opened, at what size and when.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -93,6 +101,9 @@ type Ctx = Extension<Arc<RequestCtx>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AttachTicket {
     owner: DidNostr,
+    /// The ID of the signed attach event that minted the ticket, for the log:
+    /// a browser's stream upgrade carries no signature of its own.
+    event: EventId,
     generation: u64,
     suspension: u64,
     slot: String,
@@ -668,6 +679,7 @@ fn attach(
     let expires_at = UnixTime::from_secs(now.as_secs().saturating_add(TICKET_TTL_SECS));
     let ticket = AttachTicket {
         owner: signer,
+        event: verified.event_id(),
         generation,
         suspension: susp_after,
         slot: slot.clone(),
@@ -684,7 +696,7 @@ fn attach(
             "too many pending attach tickets; try again",
         ));
     }
-    tracing::info!(member = %signer, slot = %slot, session = %request.session, "issued workspace attach ticket");
+    tracing::info!(member = %signer, slot = %slot, session = %request.session, event = %verified.event_id(), "issued workspace attach ticket");
     let voice = super::installations::voice_available(app, signer, generation, app.clock.now())
         .unwrap_or(false)
         .then_some(true);
@@ -904,6 +916,7 @@ async fn stream_handshake(
     let owner = ticket.owner;
     let slot = ticket.slot;
     let session = ticket.session;
+    let event = ticket.event;
     tokio::spawn(async move {
         let reason = bridge_session(
             on_upgrade,
@@ -917,7 +930,7 @@ async fn stream_handshake(
             },
         )
         .await;
-        log_stream_closed(&owner, &slot, &session, reason);
+        log_stream_closed(&owner, &slot, &session, event, reason);
     });
 
     let accept = ws::accept_key(&ws_key);
@@ -1039,10 +1052,16 @@ async fn write_pty_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> st
     stream.flush().await
 }
 
-/// The one line logged when a stream ends: who, which slot and session, and
-/// why.
-fn log_stream_closed(owner: &DidNostr, slot: &str, session: &str, reason: EndReason) {
-    tracing::info!(member = %owner, slot = %slot, session = %session, reason = reason.as_str(), "workspace session stream closed");
+/// The one line logged when a stream ends: who, which slot and session, the
+/// attach event that opened it, and why.
+fn log_stream_closed(
+    owner: &DidNostr,
+    slot: &str,
+    session: &str,
+    attach: EventId,
+    reason: EndReason,
+) {
+    tracing::info!(member = %owner, slot = %slot, session = %session, event = %attach, reason = reason.as_str(), "workspace session stream closed");
 }
 
 /// Why a workspace session stream ended, logged as the closing line's
@@ -1545,6 +1564,7 @@ mod tests {
     fn make_ticket(owner: DidNostr, expires_at: u64) -> AttachTicket {
         AttachTicket {
             owner,
+            event: EventId::from_bytes([0xee; 32]),
             generation: 1,
             suspension: 0,
             slot: "slot0".to_owned(),
@@ -2349,12 +2369,17 @@ mod tests {
                 &test_did(3),
                 "slot0",
                 "main",
+                EventId::from_bytes([0x5a; 32]),
                 super::EndReason::ClientWriteTimeout,
             );
         });
         let text = String::from_utf8(log.0.lock().expect("log").clone()).expect("utf-8");
         assert!(text.contains("workspace session stream closed"), "{text}");
         assert!(text.contains("reason=\"client_write_timeout\""), "{text}");
+        assert!(
+            text.contains(&format!("event={}", "5a".repeat(32))),
+            "{text}"
+        );
         assert!(
             text.contains("slot=slot0") && text.contains("session=main"),
             "{text}"

@@ -1,0 +1,30 @@
+stratum-sealmap-review 0.2.0
+First-party Stratum command, MIT. Source-only.
+
+Written in December 2026 in the project Stratum was built for and
+published here with its package metadata and documents adapted. One
+change to the code came from the independent reading before
+publication: a malformed finding in a model's reply is reported without
+repeating text from the reply, and a test holds that.
+
+"Sealmap" is the name of an earlier first-party project (MIT OR
+Apache-2.0) and of the Agentbox skill this one replaces (published with
+Agentbox under AGPL-3.0-only). This command shares their purpose and
+the idea of two review lenses, a critical reading and a premortem. It
+carries no code from that project or from that skill's scripts, and its
+review prompts are its own short text, not the skill's lens files.
+
+It starts two programs and links neither: stratum-diagram-index (in
+commands/diagrams) when the rotation is given a directory, and the
+stratum command-line client for `send`.
+
+`prepare`, `check` and `queue` send nothing. `send` asks the signed
+member client to invoke a model application on the member's node, once
+per approved call. That application is not published in this
+repository. The command holds no provider credential and refuses an
+origin that is not HTTPS.
+
+Validation when published here, 25 December 2026, Linux 7.3 x86-64:
+the eight tests, which use a saved index and a simulated member client.
+No request was sent to a node or a model, and no workspace image or
+host deployment was tested.

@@ -1,0 +1,15 @@
+{
+  "task": "Return the non-negative remainder modulo five for a signed integer.",
+  "timeout_seconds": 5,
+  "cap_microusd": 0,
+  "cases": [
+    {"input": -1, "expected": 4},
+    {"input": 0, "expected": 0},
+    {"input": 17, "expected": 2}
+  ],
+  "local": [
+    "def solve(x): return abs(x) % 5",
+    "def solve(x):\n    residue = x % 5\n    return residue",
+    "def solve(x): return x % 5"
+  ]
+}

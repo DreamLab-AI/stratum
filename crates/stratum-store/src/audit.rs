@@ -232,10 +232,16 @@ pub mod action {
     /// A node was restored from a backup. Reserved: only
     /// [`Store::record_restore`](crate::Store::record_restore) writes it, so
     /// the `hold` marker cannot be left off.
-    /// A record that carries `hold = until_release` keeps the node held
-    /// until [`NODE_RESTORE_RELEASED`]; one without it (a restore before
-    /// Step 5) is released by the next configuration apply instead.
+    /// It keeps the node held until [`NODE_RESTORE_RELEASED`], which needs a
+    /// [`NODE_RESTORE_VERIFIED`] record for this same restore first.
     pub const NODE_RESTORED: &str = "node.restored";
+    /// `stratumd verify-restore` passed for the restore that holds the node:
+    /// `restore_sequence` and `restore_hash` (the sequence number and chain
+    /// hash of that [`NODE_RESTORED`] record) and `manifest_event` (the
+    /// backup it was checked against). Reserved: only
+    /// [`Store::record_restore_verified`](crate::Store::record_restore_verified)
+    /// writes it.
+    pub const NODE_RESTORE_VERIFIED: &str = "node.restore_verified";
     /// The administrator released the restore hold: the node may open
     /// relay connections and answer federated requests again.
     pub const NODE_RESTORE_RELEASED: &str = "node.restore_released";
@@ -268,11 +274,12 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 83] = [
+    pub(crate) const RESERVED: [&str; 84] = [
         GENESIS,
         BACKUP_DELETED,
         NODE_DID_RECORDED,
         NODE_RESTORED,
+        NODE_RESTORE_VERIFIED,
         NODE_RESTORE_RELEASED,
         BOOTSTRAP_TOKEN_INSTALLED,
         ADMINISTRATOR_BOUND,

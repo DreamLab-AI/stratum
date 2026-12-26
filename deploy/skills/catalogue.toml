@@ -515,10 +515,10 @@ class = "prompt"
 notes = "The project game-dev workflow includes focused Godot patterns and headless checks."
 
 [[skill]]
-name = "hermes-scheduler"
+name = "scheduled-jobs"
 action = "overlay"
 class = "toolchain"
-notes = "Project reviews timing and cursors locally and schedules approved applications through the member client."
+notes = "Project reviews timing and cursors locally and schedules approved applications through the member client. Named hermes-scheduler in Agentbox and here until 25 December 2026."
 
 [[skill]]
 name = "hive-mind-advanced"
@@ -1058,3 +1058,11 @@ name = "unsloth"
 action = "overlay"
 class = "toolchain"
 notes = "Use the project adapter image through reviewed private jobs. The member verifies returned weights without a shared token or host exchange directory."
+
+# Not an Agentbox skill: a slot for a project workflow that Agentbox never
+# had, so that a project overlay carrying it builds.
+[[skill]]
+name = "browser-gpu"
+action = "overlay"
+class = "sidecar"
+notes = "Project workflow for a dedicated GPU browser sidecar. Not in Agentbox."

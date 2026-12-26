@@ -13,7 +13,7 @@ five-minute idle timeout. No TCP listener, workspace mount or pod grant is added
 `/v1/models` endpoints before using it or swapping models. Back up the
 current configuration. Replace the old test route with the fragment and grant
 `routes = ["house", "loom", "loom-tools"]` to the intended members (the third
-only once the gateway is newer than alpha.29). The third
+needs alpha.30 or later). The third
 route carries the Loom's ontology tools (see [below](#the-looms-tools-for-members-agents)),
 and a member needs its grant separately from `loom`'s. Keep their budgets,
 socket settings, consent file and ledger. Check the complete file with
@@ -60,8 +60,7 @@ RTX 6000 cards until 21 December 2026) and serves GGUF with llama.cpp.
 
 ## The Loom's tools for members' agents
 
-**The route needs a gateway built after `0.1.0-alpha.29`** (unreleased when this
-was written). An alpha.29 or older gateway refuses the whole configuration file
+**The route needs a gateway at `0.1.0-alpha.30` or later.** An alpha.29 or older gateway refuses the whole configuration file
 for `api = "mcp"` and `tools`, so leave the `loom-tools` table out of the file
 until the gateway is upgraded, and remove it before any downgrade.
 
@@ -74,12 +73,16 @@ the only per-member record of tool use. The behaviour, limits and charges are on
 the [gateway page](../../docs/crates/stratum-gateway.md#tool-routes) and in
 [D27](../../docs/design/gateway-tools.md).
 
-**`loom.sparql` is not in the allowlist, on purpose.** The Loom runs a SPARQL
-query synchronously on a worker with no deadline, so one member's expensive query
-can stall the Loom for everyone, and the gateway's timeout frees the member's slot
-without stopping the work. To add it back, put `"loom.sparql"` in the route's
-`tools` list and restart the gateway; do that only once the Loom bounds queries
-with a deadline.
+**`loom.sparql` is not in the allowlist, on purpose.** The memory a query can use
+is not bounded. Since its commit `6888e14` the Loom answers each query by a
+deadline (5 seconds by default), on a thread of its own and two at a time, so an
+expensive query no longer stalls the Loom for everyone. A sort already under way
+cannot be stopped, though: the Loom's own measurement had one sorted query peak at
+10 GB with a 10 second deadline and still hold its slot a minute later. A deadline
+alone is therefore not the condition for adding the tool. To add it, put
+`"loom.sparql"` in the route's `tools` list and restart the gateway; do that only
+once the Loom evaluates queries in a child process with a memory limit, killed at
+the deadline. That is not built. A Loom older than `6888e14` has no deadline either.
 
 **Run the Loom on loopback.** Its default bind is all interfaces. On the HP set
 `LOOM_FACADE_BIND=127.0.0.1`, or turn caller tokens on, so that the gateway's grants

@@ -256,7 +256,7 @@ sequenceDiagram
 
 **Debt:** the chat endpoints do not check `Origin`, which only a tool route does: `forward` never calls the refusal that `tools` does (`docs/design/gateway-tools.md:43`, `crates/stratum-gateway/src/server.rs:867`, `crates/stratum-gateway/src/server.rs:687`).
 
-**Open:** nothing records when the Loom will bound a SPARQL query with a deadline, which is the stated condition for adding `loom.sparql` to the HP allowlist (`docs/design/gateway-tools.md:41`, `deploy/gcpu/loom-routes.toml:37`).
+**Open:** nothing records when the Loom will evaluate a SPARQL query in a memory-limited child process, which is the stated condition for adding `loom.sparql` to the HP allowlist; its deadline, the earlier condition, exists (`docs/design/gateway-tools.md:43`, `deploy/gcpu/loom-routes.toml:37`).
 
 ## WS-07.7 What a tool route refuses, and what it charges
 

@@ -7,8 +7,11 @@
 //!    shared by `operation` and `confirm`, which a joining client polls.
 //! 2. The signed pod-request token buckets (E3b.11a): per principal (10/s,
 //!    burst 20), all application keys together (20/s, burst 20), and the
-//!    whole node (40/s, burst 40), keeping the pod server's 10,000-entry
-//!    replay cache from filling.
+//!    whole node (40/s, burst 40). They keep the pod server's NIP-98 replay
+//!    guard from filling: it holds 65,536 live ids, each for at most 121 s,
+//!    so at most 40 + 40 × 121 = 4,880 come through this gate. To the pod
+//!    server the gate is one unforwarded peer, so of its shares only the one
+//!    per signing key (1,024 ids) applies to a member.
 //! 3. The tenant-route token buckets ([`TENANT_RATE_LIMITS`]): per verified
 //!    member and for the whole node, taken once the signature has been
 //!    verified and before anything is forwarded to the controller.

@@ -1,0 +1,25 @@
+stratum-aec 0.1.0
+First-party Stratum command, MIT. Source-only.
+
+Written in December 2026 in the project Stratum was built for and
+published here with its package metadata and documents adapted. The
+command's code is unchanged except for the paths of the two files it
+embeds.
+
+It embeds two data files from the architecture-studio skill
+(skills/aec/architecture-studio): the header row of the product
+schedule (products.csv, written for the skill from the source's
+product schema) and the workplace profiles (archetypes.json, the
+source's). The source is "Architecture Studio" by Alpaca Labs
+(https://github.com/AlpacaLabsLLC/skills-for-architects), MIT licence,
+whose LICENSE file is kept with the skill. Alpaca Labs is not
+affiliated with this project.
+
+The workplace figures are planning ratios from that suite. The command
+multiplies them; it does not establish occupancy limits, approval or
+code compliance.
+
+It starts no program and makes no network request.
+
+Validation when published here, 25 December 2026, Linux 7.3 x86-64:
+the two tests, and the README's four examples by hand.

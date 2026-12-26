@@ -1,0 +1,12 @@
+{
+  "name": "stratum-diagrams",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "engines": {"node": ">=18"},
+  "bin": {
+    "stratum-mermaid": "mermaid.cjs",
+    "stratum-diagram-index": "diagram-index-gen.cjs"
+  },
+  "scripts": {"test": "node --test *.test.cjs"}
+}

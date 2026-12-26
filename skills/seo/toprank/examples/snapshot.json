@@ -1,0 +1,146 @@
+{
+  "site": "sc-domain:example.org",
+  "end": "2026-03-01",
+  "days": 90,
+  "summary": [
+    {
+      "keys": [],
+      "clicks": 17,
+      "impressions": 100,
+      "ctr": 0.17,
+      "position": 7
+    }
+  ],
+  "devices": [
+    {
+      "keys": [
+        "MOBILE"
+      ],
+      "clicks": 17,
+      "impressions": 100,
+      "ctr": 0.17,
+      "position": 7
+    }
+  ],
+  "query_pages": [
+    {
+      "keys": [
+        "tutorial",
+        "https://example.org/a"
+      ],
+      "clicks": 9,
+      "impressions": 100,
+      "ctr": 0.09,
+      "position": 3
+    },
+    {
+      "keys": [
+        "tutorial",
+        "https://example.org/b"
+      ],
+      "clicks": 8,
+      "impressions": 100,
+      "ctr": 0.08,
+      "position": 11
+    }
+  ],
+  "overall": {
+    "queries": [
+      {
+        "keys": [
+          "tutorial"
+        ],
+        "clicks": 17,
+        "impressions": 100,
+        "ctr": 0.17,
+        "position": 7
+      }
+    ],
+    "pages": [
+      {
+        "keys": [
+          "https://example.org/a"
+        ],
+        "clicks": 9,
+        "impressions": 100,
+        "ctr": 0.09,
+        "position": 3
+      },
+      {
+        "keys": [
+          "https://example.org/b"
+        ],
+        "clicks": 8,
+        "impressions": 100,
+        "ctr": 0.08,
+        "position": 11
+      }
+    ]
+  },
+  "recent": {
+    "queries": [
+      {
+        "keys": [
+          "tutorial"
+        ],
+        "clicks": 4,
+        "impressions": 100,
+        "ctr": 0.04,
+        "position": 10
+      }
+    ],
+    "pages": [
+      {
+        "keys": [
+          "https://example.org/a"
+        ],
+        "clicks": 4,
+        "impressions": 100,
+        "ctr": 0.04,
+        "position": 10
+      }
+    ]
+  },
+  "previous": {
+    "queries": [
+      {
+        "keys": [
+          "tutorial"
+        ],
+        "clicks": 10,
+        "impressions": 100,
+        "ctr": 0.1,
+        "position": 4
+      },
+      {
+        "keys": [
+          "guide"
+        ],
+        "clicks": 1,
+        "impressions": 100,
+        "ctr": 0.01,
+        "position": 20
+      }
+    ],
+    "pages": [
+      {
+        "keys": [
+          "https://example.org/a"
+        ],
+        "clicks": 10,
+        "impressions": 100,
+        "ctr": 0.1,
+        "position": 4
+      },
+      {
+        "keys": [
+          "https://example.org/b"
+        ],
+        "clicks": 1,
+        "impressions": 100,
+        "ctr": 0.01,
+        "position": 20
+      }
+    ]
+  }
+}

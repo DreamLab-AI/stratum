@@ -1,0 +1,2 @@
+units("mm")
+flange = cyl(40,6,segs=64,z0=0) | cut(cyl(12,20)) | bevel(top_rim,1,segs=2)

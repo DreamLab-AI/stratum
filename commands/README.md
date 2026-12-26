@@ -1,0 +1,57 @@
+# Workspace commands
+
+Small programs that a skill drives inside a workspace. They are first-party add-ons ([D36](../docs/design/addons.md)): none is part of the core build, each has its own manifest, lock file and version, and each is published together with the skill that explains it.
+
+| Command directory | Provides | Skills that need it | Runs on |
+|---|---|---|---|
+| [ontology](ontology/README.md) | `stratum-ontology` | `ontology-augment` (module `ontology`), optionally | Rust, source only; `ontomark` 0.15.0 and `git` at run time |
+| [solar](solar/README.md) | `solar-optimize`, `pvgis-fetch` | `uk-solar-planner` (module `energy`) | Rust, source only; `re.jrc.ec.europa.eu` for the optional PVGIS query |
+| [schedule-review](schedule-review/README.md) | `stratum-schedule-review` | `scheduled-jobs` (module `scheduling`) | Rust, source only |
+| [workspace-tools](workspace-tools/README.md) | `stratum-imagemagick`, `stratum-web-summary`, `stratum-gemini-url-context`, `stratum-reddit` (MCP servers), `stratum-transcripts` | `imagemagick`, `web-summary`, `gemini-url-context`, `reddit`, `youtube-transcript-archiver` (module `workspace-tools`) | Rust, source only; per tool: ImageMagick 7, the workspace egress and gateway sockets, `yt-dlp` and FFmpeg |
+| [papers](papers/README.md) | `stratum-papers` | `paper-orchestra` (module `evidence`) | Rust on Linux, source only |
+| [usage](usage/README.md) | `stratum-usage` | `token-audit` (module `engineering`) | Rust; a static Linux binary |
+| [candidates](candidates/README.md) | `stratum-candidates` | `tree-search-coder`, `voyager-skill-library`, `expel-lesson-extractor` (module `engineering`) | Rust, source only; `python3` to score |
+| [evidence](evidence/README.md) | `stratum-plan`, `stratum-experiment`, `stratum-provenance` | `bhil-methodology`, `autoresearch`, `provenance-tracking` (module `engineering`) | Rust, source only |
+| [local-jobs](local-jobs/README.md) | `stratum-review`, `stratum-terrain` | `security-testing` (module `engineering`), `terracraft` (module `media`) | Rust; Linux only (seccomp) |
+| [reports](reports/README.md) | `stratum-reports` | `report-builder`, `latex-documents`, `book-publishing`, `wardley-maps` (module `documents`) | Rust |
+| [cad](cad/README.md) | `cad`, `stratum-cad` (one launcher), `stratum-cad-stage` (installer) | `cad`, `cad-drawing`, `cad-fea`, `cad-pcb`, `cad-render`, `cad-robot` (module `cad`) | Rust launcher over a pinned Python toolchain; x86-64 Linux image layer, source only |
+| [slicer](slicer/README.md) | `stratum-slice`, and a script that stages OrcaSlicer 2.5.4 | `cad-print` (module `printing`) | Rust; Linux x86-64 with OrcaSlicer's libraries |
+| [shapes](shapes/README.md) | `stratum-shape-render`, and a script that stages `sculta` and `bob` | `sculta` (module `shapes`) | Rust; Linux 6.12 or newer (Landlock, seccomp) |
+| [electronics](electronics/README.md) | `stratum-spice`, and a script that builds ngspice 47 from source | `circuit-sim` (module `electronics`) | Rust; Linux 6.12 or newer (Landlock, seccomp) |
+| [sandbox](sandbox/README.md) | No command: the library that `shapes` and `electronics` confine their engines with | None directly | Rust; Linux 6.12 or newer |
+| [chain](chain/README.md) | `stratum-chain` | `stream-chain`, `lazy-fetch` (module `engineering`) | Rust, source only; `git` for sessions |
+| [tuning](tuning/README.md) | `stratum-tune` | `skill-tuning` (module `engineering`) | Rust on Linux, source only; `python3` for its tests |
+| [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code`, `sealmap-review` (module `diagrams`) | Node 18 or newer |
+| [aec](aec/README.md) | `stratum-aec` | `architecture-studio` (module `aec`) | Rust, source only |
+| [statcraft](statcraft/README.md) | `statcraft-run` | `statcraft` (module `statistics`) | Rust and Make, source only; fetches one pinned, checksummed archive of the StatCraft engine and its locked crates at build time; not built by CI |
+| [toprank](toprank/README.md) | `stratum-toprank`, `stratum-page-evidence` | `toprank` (module `seo`) | Rust on Linux, source only |
+| [companion](companion/README.md) | `stratum-companion` | `codex-companion` (module `engineering`) | Rust on Linux, source only; the `codex` CLI for the direct route |
+| [sealmap-review](sealmap-review/README.md) | `stratum-sealmap-review` | `sealmap-review` (module `diagrams`) | Rust on Linux, source only; `stratum-diagram-index` for rotation over a directory |
+
+## Put a command in a workspace
+
+For a released Rust family use `cargo install --locked --version "=X.Y.Z" PACKAGE` with the approved exact version and an empty install root. For source-only families build from this repository at a pinned revision, then stage the executable into the workspace image. For a Rust command:
+
+```sh
+cargo build --release --locked --manifest-path commands/usage/Cargo.toml
+stratum-skills bundle --binary commands/usage/target/release/stratum-usage ...
+```
+
+[The builder page](../docs/crates/stratum-skills.md#optional-workspace-commands) has the rest of the `bundle` command. A skill in the store is not a command on the `PATH`: `stratum-skills check` in the workspace reports which commands are missing.
+
+## Check a command
+
+Rust packages must also pass from the extracted archive. CI compares the bundled usage fixtures with the skill examples. CI runs every command that has a manifest at the top of its directory this way in the `addons` job.
+
+`candidates`, `chain`, `local-jobs` and `reports` are source-only for now (`publish = false`): their tests read their skills' examples and templates from `skills/`, so they are checked in this tree and are not yet packed as standalone archives. `slicer`, `shapes` and `electronics` are source-only too: each is useful only beside the engine its script stages. `sandbox` is a library that those two build from this tree. `ontology` is source-only too: it is useful only beside `ontomark`, which its query tests drive. `solar` is source-only for now. `schedule-review` is source-only: its tests embed the skill's example. `workspace-tools` is source-only for now. `sealmap-review` is source-only for now. `companion` is source-only for now. `aec` is source-only: it embeds two of its skill's data files. `statcraft` is source-only and has no manifest of its own at the top of its directory: its Makefile assembles a workspace from a pinned upstream archive and the runner crate. `toprank` is source-only: its tests read the skill's example snapshot. A deployment takes them at a full commit id.
+
+A test that drives an external tool (a TeX distribution, a scanner) is marked ignored, so CI reports it as not run instead of failing or passing silently. Run those where the tools are installed with `cargo test --locked -- --include-ignored`; each command's README says which tools.
+
+```sh
+cargo test --locked --manifest-path commands/usage/Cargo.toml
+(cd commands/diagrams && node --test)
+```
+
+## Licence
+
+Verified first-party commands default to `AGPL-3.0-only`. Preserve existing licences and attribution. Hold uncertain sources and unlicensed third-party material. `commands/diagrams/vendor/pele` is the Pele Mermaid parser (MIT), vendored at the version and digest in its `VERSION` file.

@@ -21,7 +21,9 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 - [Workspace defaults](guides/workspace-defaults.md): the tools and instructions every interactive workspace ships with.
 - [Project mounts](guides/project-mounts.md): bind host project directories into a workspace.
 - [Multi-repo workspaces](guides/multi-repo-workspaces.md): several git repositories as one workspace with `meta`.
+- [Audit checkpoints](guides/audit-checkpoints.md): notice an audit log that was cut short or rewritten.
 - [Host status ledger](status.md): how far each part has run on a real host, release by release.
+- [Kanban agent responder](guides/agent-responder.md): simulation only; what a live trial would need ([decision D33](design/agent-responder.md), [crate page](crates/stratum-responder.md)).
 - [Deployment and recovery](../deploy/README.md): the host deployment guide.
 
 ## A developer changing the code
@@ -35,6 +37,7 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 - [Agentbox retirement](design/agentbox-retirement.md): the plan for replacing the running fleet.
 - [Host services for a member](design/host-reconciler.md): a draft decision for one host command per member.
 - [A departed member's host services](design/member-retirement.md): a draft decision for retiring them after a purge.
+- [D34, a browser for each member](design/member-browser.md): a draft proposal for one runner-owned browser container per member.
 - [Agent runtime](design/agent-runtime.md): tenants, agents, harnesses and model providers.
 - [Knowledge and history](design/knowledge-and-history.md): DID ownership, pod history and the governed graph.
 - [Design archive](design/archive/): superseded notes, kept for history.

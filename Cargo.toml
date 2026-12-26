@@ -35,6 +35,8 @@ stratum-web-core = { version = "=0.1.0-alpha.30", path = "crates/stratum-web-cor
 # (`age::pq`); the X25519 and SSH APIs sit behind `legacy` and are left off.
 age = { version = "0.13", default-features = false }
 anyhow = "1"
+# Only to implement the forum kit's `Signer` trait, which is declared with it.
+async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23"
 # The Docker API client of `stratum-runner` alone (E3b.34). `pipe` is the
@@ -110,6 +112,8 @@ getrandom-wasm = { package = "getrandom", version = "0.4", features = ["wasm_js"
 crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
 gemini-engine = { version = "=1.2.1", default-features = false, features = ["3D"] }
 nix = { version = "0.31.3", default-features = false, features = ["signal"] }
+# The forum's published reading of its governance events (kinds 31402, 31403).
+nostr-bbs-core = "=1.0.0-beta.26"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 # Flags for SIGTERM, SIGHUP and SIGQUIT, so the TUI restores the terminal (S3).
 signal-hook = { version = "0.3.18", default-features = false }

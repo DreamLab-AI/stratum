@@ -117,7 +117,7 @@ fn server_path() -> PathBuf {
     let Some(path) = std::env::var_os(SERVER_VAR) else {
         panic!(
             "{SERVER_VAR} is not set. This test needs the real pod server: set it to the absolute \
-             path of a solid-pod-rs-server 0.5.0-alpha.28 binary and run again."
+             path of a solid-pod-rs-server 0.5.0-alpha.30 binary and run again."
         );
     };
     let path = PathBuf::from(path);
@@ -169,6 +169,7 @@ fn start(server: &Path, control: &Path, pod_root: &Path, port: u16, log: PathBuf
         .env("JSS_CONFIG", "/x")
         .env("SOLID_ADMIN_KEY", "wrong")
         .env("JSS_TRUST_PROXY", "true")
+        .env("JSS_NIP98_LOCAL_CLIENTS", "true")
         .env("JSS_MCP", "true")
         .env("HOME", "/home/someone")
         .stdin(Stdio::null())

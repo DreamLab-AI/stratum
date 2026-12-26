@@ -35,9 +35,9 @@ jobs:
         id: pod-server
         with:
           path: ~/.cargo/bin/solid-pod-rs-server
-          key: solid-pod-rs-server-0.5.0-alpha.28-${{ runner.os }}
+          key: solid-pod-rs-server-0.5.0-alpha.30-${{ runner.os }}
       - if: steps.pod-server.outputs.cache-hit != 'true'
-        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.28 --locked
+        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.30 --locked
       - run: echo "STRATUM_TEST_POD_SERVER=$HOME/.cargo/bin/solid-pod-rs-server" >> "$GITHUB_ENV"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -154,6 +154,20 @@ jobs:
       # Offline: no token is handed to the audit, so it skips the checks that
       # query the GitHub API (they cover action refs, which are SHA-pinned).
       - run: zizmor --offline --min-severity medium .github/workflows
+  # The decision-record checker other repositories download from here by commit
+  # and SHA-256 (scripts/README.md). A changed script with an unchanged digest
+  # in that page fails. Its own cases run it on fixture ledgers; this
+  # repository's register (docs/design/ADR.md) is not in the layout it reads.
+  adr-checker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: grep -E '^[0-9a-f]{64}  scripts/adr-index-gen\.js$' scripts/README.md | sha256sum --check --strict
+      - run: node scripts/tests/adr-index-check.test.mjs
+      - run: node scripts/tests/adr-ledger-config.test.mjs
+      - run: node scripts/tests/adr-guard.test.mjs
   supply-chain:
     runs-on: ubuntu-latest
     steps:
@@ -223,6 +237,72 @@ jobs:
         with:
           manifest-path: sidecars/stratum-rvf/Cargo.toml
           command: check advisories bans licenses sources
+  # First-party add-ons (docs/design/addons.md, D36). None is a member of the
+  # root workspace, so the jobs above do not build them: each command here is
+  # checked from its own manifest, as rvf-sidecar is. On a pull request the
+  # job does its work only when an add-on, the lock-free tooling it relies on
+  # or this file changed; on main and by hand it always runs.
+  addons:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          run=true
+          if [ "$EVENT" = pull_request ]; then
+            run=false
+            changed=$(git diff --name-only "$BASE...$HEAD")
+            if grep -qE '^(commands/|sidecars/|jobs/|providers/|skills/|\.github/workflows/)' <<<"$changed"; then
+              run=true
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1 (the branch carries the toolchain)
+        with:
+          components: rustfmt, clippy
+      # Every Rust command: its own manifest and lock file, with the skills
+      # tree beside it, because a command's tests read its skill's examples.
+      - if: steps.scope.outputs.run == 'true'
+        run: |
+          set -eu
+          for manifest in commands/*/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo fmt --manifest-path "$manifest" --check
+            cargo clippy --manifest-path "$manifest" --all-targets --locked -- -D warnings
+            cargo test --manifest-path "$manifest" --locked
+            echo "::endgroup::"
+          done
+      - name: Test the standalone usage archive
+        if: steps.scope.outputs.run == 'true'
+        working-directory: commands/usage
+        run: |
+          set -eu
+          diff -r ../../skills/engineering/token-audit/examples tests/fixtures
+          cargo package --locked --no-verify --target-dir "$RUNNER_TEMP/usage"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/usage/package/*.crate -C "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP"/unpacked/stratum-usage-*
+          cargo test --locked
+      # Every Node command: its own tests, with nothing installed.
+      - if: steps.scope.outputs.run == 'true'
+        run: |
+          set -eu
+          node --version
+          for package in commands/*/package.json; do
+            dir=$(dirname "$package")
+            echo "::group::$dir"
+            (cd "$dir" && node --test)
+            echo "::endgroup::"
+          done
   # The same build and tests on a native arm64 Linux runner, the target of a
   # small ARM64 cloud VM. It proves the workspace compiles, the test suite
   # passes, the host scripts' tests pass and the node-project images build
@@ -293,9 +373,9 @@ jobs:
         id: pod-server
         with:
           path: ~/.cargo/bin/solid-pod-rs-server
-          key: solid-pod-rs-server-0.5.0-alpha.28-${{ runner.os }}-${{ runner.arch }}
+          key: solid-pod-rs-server-0.5.0-alpha.30-${{ runner.os }}-${{ runner.arch }}
       - if: steps.pod-server.outputs.cache-hit != 'true'
-        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.28 --locked
+        run: cargo install solid-pod-rs-server --version =0.5.0-alpha.30 --locked
       - run: echo "STRATUM_TEST_POD_SERVER=$HOME/.cargo/bin/solid-pod-rs-server" >> "$GITHUB_ENV"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

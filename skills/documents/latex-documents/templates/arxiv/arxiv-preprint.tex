@@ -1,0 +1,62 @@
+% arXiv preprint template. pdfLaTeX, article class, natbib + BibTeX.
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[british]{babel}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs,array,tabularx}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\captionsetup{font=small,labelfont=bf}
+
+
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}[proposition]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newtheorem{assumption}{Assumption}
+
+\title{\bfseries A reproducible check on three measurements}
+\author{Example project}
+% A fixed date. arXiv rebuilds PDFs, so \today would change.
+\date{1 January 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A small synthetic series provides a repeatable check on an analysis notebook
+and its typeset report. The calculated mean agrees with a direct sum.
+\end{abstract}
+
+\section{Method}
+We compare the arithmetic mean computed by the Python standard
+library~\citep{pythonstats} with the sum of the readings divided by their count.
+For a nonempty sample of size $n$, the reference calculation is
+\[
+  \bar{x} = \frac{1}{n}\sum_{i=1}^{n} x_i.
+\]
+
+\section{Results}
+The three observations $2, 4, 6$ sum to $12$. Both methods return $4$.
+
+\section{Limitations}
+These synthetic observations test one calculation. They give no evidence
+about the distribution of observations in a real population.
+
+\section*{Data and code availability}
+All inputs appear above. The notebook example evaluates
+\texttt{statistics.mean([2, 4, 6])} and checks the result against $4$.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}

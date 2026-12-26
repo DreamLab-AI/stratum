@@ -1,0 +1,174 @@
+# D36 · First-party add-ons live in this repository
+
+[Decision register](ADR.md) · [Extensions (D20, D21)](extensions.md) · [Skill modules (D29)](skill-modules.md) · [Skills crate page](../crates/stratum-skills.md)
+
+**Accepted 24 December 2026.** Applies D20 and D21 to the features one project built against Stratum while the extension contract was taking shape, and settles the point D29 left open: where published workspace commands live.
+
+## Context
+
+Stratum separates a node's core from what a node may add. D20 says a fresh node works with an empty optional catalogue. D21 says "keep reusable SDK examples and first-party packages in Stratum" and that a separate extension repository holds an estate's "private integrations and host configuration".
+
+The first half has not happened. Core is here. The add-ons were written in one consuming project's repository, so that work on them could continue while core was being cut out of the system that came before it. That repository now holds, by its own manifests:
+
+| Kind | What it is | There | Here |
+|---|---|---|---|
+| Skills | Instructions an assistant can discover | 118 | 21, in four modules (D29) |
+| Workspace commands | Small programs a skill drives, staged into a workspace image | 35 directories | none |
+| Sidecar applications | Supervised per-installation tools behind the member surface (D20) | 16 | one, `stratum-rvf` |
+| Scheduled jobs | Finite work on a calendar (D20) | 2 | the report job |
+| Operator providers | Infrastructure behind a policy-enforcing broker | 16 | none |
+| Engine images | Third-party engines packaged for a provider | 7 | none |
+
+Two things follow. A node run by anyone else cannot have these features, although most of them are general: diagrams, CAD, reports, notebooks, browser automation, research. And D29 cannot finish: 57 skills in its register wait on a command that is not in this repository, and 19 on an application that is not.
+
+Most of this material was public before, in the system Stratum replaces. That establishes prior publication. It does not establish provenance: the reading done for D29 found, in that same published material, text that followed an unlicensed source and references under a licence that forbids derivatives. Nine of the twenty-three skills read for D29 were held back.
+
+## Decision
+
+### 1. This repository is the home of first-party add-ons
+
+Skills, workspace commands, sidecar applications, scheduled jobs and generic operator providers that are useful on a node other than their author's are published here. The consuming project keeps its deployment: which add-ons it selects, at which versions, with which bindings, credentials and host configuration, and the few features that are only its own (section 4).
+
+### 2. Layout
+
+```
+crates/             core: what every node enforces
+skills/<module>/    skill modules (D29)
+commands/<name>/    workspace commands
+sidecars/<name>/    sidecar applications (D21)
+jobs/<name>/        scheduled jobs
+providers/<name>/   generic operator providers
+scripts/sidecars/   one build, test and release entry point (D21)
+```
+
+Group related binaries with the same dependencies and release cycle in one command family. Each Rust family owns an independent Cargo workspace and lock file. Use the `stratum-` prefix for package and command names.
+
+Each add-on directory owns its source, locked inputs, build recipe, manifest, fixtures, licence and operator notes, as D21 requires of a package.
+
+**Add-ons are outside the core build.** None is a member of the root Cargo workspace. `sidecars/stratum-rvf` is the model: its own workspace, lock file and supply-chain policy, and a CI job that names its manifest in every command. Core does not depend on an add-on, an add-on does not reach into core except through published crates, and removing every add-on directory leaves a node that builds, passes its tests and runs.
+
+**Add-ons have their own versions.** A node release does not release an add-on, and an add-on release does not need a node release. An add-on states the oldest node contract it works with.
+
+**Licence.** The repository is `AGPL-3.0-only`, and this default covers only verified first-party work we own. Preserve JSS attribution and all third-party notices. Hold unlicensed third-party material and uncertain sources pending evidence. An add-on already offered under MIT or Apache-2.0 keeps that licence and carries its text. Third-party material keeps its own notice in the add-on's directory, as D29 requires of a skill.
+
+### 3. A deployment consumes add-ons by the published route
+
+There is one route, and the project that wrote the add-ons uses it like anyone else:
+
+| Add-on | How a deployment takes it |
+|---|---|
+| Skill module | `stratum-skills build --module`, with `--overlay` for the deployment's own text (D29; released) |
+| Workspace command | Install released Rust families from crates.io by exact version with `--locked`. For source-only commands use a full commit ID. Stage with `stratum-skills bundle --binary` |
+| Sidecar application or job | A release pinned by image digest with its manifest, approved for the node and installed by a member (D20; the delegated skill token and automatic state upgrades are still design targets) |
+| Provider | Deployed by the operator from a pinned release, behind its broker |
+
+A deployment records its repository revision and each independent release pin. It adds nothing to an add-on's source: what it needs differently it supplies as configuration, a binding or an overlay.
+
+### 4. What stays with a deployment
+
+An add-on stays out of this repository when it:
+
+- describes one operator's own services, accounts or estate (in the D29 register: `dream-machine`, `payment-router`, `gcloud`, `unreal-engine`);
+- exists to connect two things only that operator runs;
+- carries credentials, host paths, schedules or member lists, which are configuration and never source here;
+- fails the gate in section 5 and is not worth repairing for general use.
+
+The author keeps such an add-on in its own repository in the same layout, and installs it by the same route.
+
+### 5. The gate
+
+Nothing is copied here on the strength of having been published before. Each add-on passes, before its first commit to this repository:
+
+1. **A full independent reading** of every file, by someone who did not prepare it, for secrets, private hosts and names, estate-specific behaviour, and text or code that follows a source whose licence does not allow it. D29 records why a mechanical screen is not enough.
+2. **Provenance.** Where it came from is written down beside it. "Adapted from" a named source means that source's licence was read.
+3. **A build from a clean checkout** with an empty cache and no sibling repository (D21), and its own tests passing there.
+4. **Whole.** An add-on is published with what it needs: a skill with its command, a command with the skill that explains it. D29's five tests still apply to the skill.
+5. **A statement of what was not checked**, in the add-on's notes.
+
+Before registry publication verify the name and owners, review dependency licences, retain corresponding source and notices, and test the packed archive and downstream install. Require independent review and green CI on the merged source. Verify the exact registry install before switching the deployment pin.
+
+An add-on that fails is held with the reason recorded, as D29's register does for skills. A defect found in the reading is corrected here and the correction is offered back to the copy it came from.
+
+### 6. Order of work
+
+| Phase | Work | Changes a running node? |
+|---|---|---|
+| 0 | This record. | No |
+| 1 | The commands that unlock the most skills for the least code: diagrams, security review, CAD, reports, usage audit, notebooks. With each, its skills. The add-on CI job arrives with the first one. | No |
+| 2 | The remaining commands, by family. | No |
+| 3 | Sidecar applications and the skills that ship with them. | No |
+| 4 | Generic providers and engine images, one at a time. They hold upstream credentials and broker policy; each gets a security review as well as the gate. | No |
+| 5 | The consuming project takes each family by the route in section 3 and deletes its own copy once the published one is in use. | Yes: its workspace image is rebuilt. Each switch needs a host run recorded under `docs/evidence/`. |
+| 6 | The skills D29 still lists as needing adaptation or confirmed provenance. | No |
+
+Phases 1, 2 and 6 can run in any order and in parallel. Phase 5 follows each family, not the whole of phases 1 to 4.
+
+## Alternatives considered
+
+- **A separate public repository for add-ons.** It keeps core's CI and releases untouched and suits mixed licences. D21 already allows it for another author. For first-party add-ons it would put a skill and the command it drives in two repositories, and a change to both in two reviews. Keeping add-ons outside the core workspace gives the same isolation without the split.
+- **Each command as a crate on crates.io.** A publish cannot be withdrawn, it fits only the Rust commands, and it is some thirty names to keep current. It remains open, later, for a command that proves worth a name of its own.
+- **Leave them where they are.** The register in D29 stays at about a fifth of the estate, and "a general node" means a node without most of what makes one useful.
+- **Copy everything at once, since it was public before.** The D29 readings are the argument against: a public repository cannot take back what it published.
+
+## Consequences
+
+- This repository gains many small packages. CI for them must be scoped by path, or every documentation change pays for every add-on.
+- Until phase 5 reaches a family, that family has two copies, and a fix made in one is not in the other. The published copy is canonical from the day it lands.
+- Each tranche costs readings. The three D29 tranches took between one and four independent readings each.
+- Phase 3 can publish sidecars before the D20 installation contract is complete, but "the published route" for them is not finished until it is.
+- The `stratum-` prefix on a command now means what it says: first-party, in this repository.
+
+## Acceptance
+
+The operator approved the layout, prefix, deployment boundary and licence default. Each later phase is accepted add-on by add-on, by the gate in section 5, and phase 5 by host evidence.
+
+For the structure itself, when the first add-on lands:
+
+- the root workspace builds and passes its tests with the add-on directory removed;
+- a change under `commands/`, `sidecars/`, `jobs/` or `providers/` runs the add-on job and a change elsewhere does not;
+- the add-on builds from a clean checkout with no network beyond its locked inputs.
+
+## Rollback
+
+Before phase 5, removing an add-on directory removes the add-on; no node depends on it. After a deployment has switched a family, rollback is that deployment pinning the previous revision, which is why the private copy is deleted only after the published one has run.
+
+## Review trigger
+
+A second publisher offering add-ons here; add-on CI passing ten minutes on an unrelated change; an add-on that needs a privilege core does not offer (D20 says to specify the contract first); or a tranche in which the gate holds back more than half of what was read.
+
+## Progress and practice at 26 December 2026
+
+**Where the work stands.** Phases 1 and 2 are under way. One command, `stratum-usage` 0.2.0, is on crates.io. No node release contains anything published under D36, nothing has been deployed or run on a host, and no deployment has switched a family (phase 5).
+
+| Kind | Here now |
+|---|---|
+| Skills | 64, in seventeen modules; 62 of the 117 in D29's register, with 16 in its "publish with its tool" row, 15 of them still waiting for a tool |
+| Workspace commands | 23 families under `commands/`, listed in [its README](../../commands/README.md); `stratum-usage` is on crates.io and the others are source only |
+| Sidecar applications | one, `stratum-rvf` |
+| Jobs, providers, engine images | as before |
+
+The CI `addons` job builds and tests every family that has a manifest at the top of its directory. One family, `statcraft`, has none and is checked by hand.
+
+**Practice settled since 24 December.** These eight points are how the gate in section 5 has been applied since 24 December; the text of section 5 is unchanged. Points 1 to 4, and the collector in point 5, answer blockers that independent readers raised. The removed subcommand in point 5 and the move to Rust in point 6 were the author's choices while preparing a tranche, point 7 repaired an overlay build that failed, and point 8 is how the author handled notes that did not block.
+
+1. **Pin the source and diff every file.** An add-on adapted from someone else's work names the upstream repository and the exact commit, keeps the licence file unchanged beside the text, and lists each passage that differs, in a `NOTICE` (`toprank`) or the module README. The diff against the pinned commit is made before the first reading, together with whatever the upstream project itself has since removed or corrected. Where upstream has corrected its text, the pin moves to the corrected commit.
+2. **The upstream's product name is disclosed or dropped.** A skill that keeps a source's product title says so and why (`architecture-studio`). A skill that kept only an idea from its source takes a plain name, and the old name is recorded where an overlay would meet it (`scheduled-jobs`, formerly `hermes-scheduler`). Brand marks, product colours and service identifiers in carried text are removed and listed as differences.
+3. **A dated fact carries its source.** Reference text that states what a third party currently does (a retired feature, a limit, a crawler's name) links the primary page for each statement, gives the date it was checked, and quotes verbatim. The author fetches each page; a research tool's summary is not a source. Two readers each found a statement in the `toprank` reference that its own linked page contradicted.
+4. **A large engine is fetched, not vendored.** A command that wraps a large upstream engine carries a pinned revision and archive digest and builds from the verified archive (`statcraft`). A patch is carried only until upstream has it. `statcraft` cannot build without the archive, so it is outside the `addons` job and its documents say so.
+5. **What needs an unpublished service is left out, and said to be.** A subcommand that drives a private application is removed from the published command, and a collector that needs an operator's credentials is replaced by a documented file format (`toprank`). The README and `NOTICE` between them state what is not here.
+6. **Glue moves to Rust when it is published.** A small script in another language that a Rust command starts is rewritten into that command where a maintained crate does the work, and compared with the original on test inputs; the differences are recorded.
+7. **A project skill with no Agentbox ancestor gets a slot.** The compatibility catalogue holds an `overlay` slot for it, added at the end of the file, so that a project overlay carrying it builds (`browser-gpu`).
+8. **A reader's notes that do not block are kept.** They are batched into a later change, because any edit after a clean reading needs another reading. From now on they are listed in the pull request that leaves them; those left so far are under open points.
+
+**What the readings cost.** Each tranche took between one and five independent readings. The longest, at five, was the one with the most third-party text.
+
+## Open points
+
+- Who maintains the dated legal references published under D29, which this record does not settle.
+- Whether `bencium-aeo` is published under that name. Its command is published; the name is a third party's.
+- Whether to add a lesson-building skill from the Visualize project (<https://github.com/Aaryan1524/Visualize>), raised on 26 December 2026. Its README says it is MIT-licensed; it is large and by its own account needs Node 24, a local voice model and headless Chrome for its checks. Nothing else has been looked at, so the first question is whether it is wanted at all, then whether it is a module that builds from a pinned commit or a sidecar.
+- When the consuming project switches each published family (phase 5). Its copies of `toprank` and `statcraft` now differ from the published ones.
+- Seven notes from readers of `statcraft` and `toprank` did not block and were left for a later change:
+  - `statcraft`: the notice and skill should say that `RUN` and `CALL` take a quoted command id; "StatCraft's authors are not affiliated" should read "maintainers"; the licence section of `commands/README.md` names one exception to the default licence and omits `statcraft` and the other families under MIT or Apache-2.0.
+  - `toprank`: the command README's list of page-checker issues omits a JSON-LD value that is neither an object nor an array; the `llms.txt` study has a newer version of its record with the same figures; the README opens "Two commands" above three bullets; the skill notice's description of the changed keyword passage omits a dropped clause.
+- The WS-04 diagram topic counts the catalogue's slots as verified at an earlier commit and needs a re-stamp.

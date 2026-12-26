@@ -14,6 +14,14 @@ ignore = [
     # Reviewed 2026-12-12; review again by 2027-03-12 (and at every `age`
     # update), and drop the entry as soon as `cargo deny check` no longer needs it.
     { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained; build-time only via age's i18n-config, and no Stratum input reaches it" },
+    # instant is unmaintained and has no fixed release. It is in the lock file
+    # only as a WebAssembly-only dependency of `nostr`, which the forum's
+    # `nostr-bbs-core` uses; no Stratum target compiles it (`cargo tree -i
+    # instant` prints nothing, `--target all` finds it). Drop this entry when
+    # `nostr` drops the crate.
+    # Reviewed 2026-12-21; review again by 2027-03-21 (and at every
+    # `nostr-bbs-core` update).
+    { id = "RUSTSEC-2024-0384", reason = "instant is unmaintained; a WebAssembly-only dependency of nostr that no Stratum target compiles" },
 ]
 
 [licenses]

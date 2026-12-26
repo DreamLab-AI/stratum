@@ -127,12 +127,6 @@ pub(super) fn apply(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Respon
         .map_err(apply_error)?;
     match outcome {
         Outcome::Fresh { value, response } => {
-            // A restore from Step 5 on stays held until released; only a
-            // restore recorded before then ends with an apply.
-            if runtime.restored_until_apply {
-                runtime.restored = false;
-                runtime.restored_until_apply = false;
-            }
             project(app, runtime, doc.text());
             // Held first, whatever follows: a removal from the browser
             // origins or the stewards counts at once, even when the revision

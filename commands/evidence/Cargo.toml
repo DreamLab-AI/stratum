@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "stratum-evidence"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = {version="1",features=["float_roundtrip"]}
+serde_yaml_ng = "0.10"
+serde = {version="1",features=["derive"]}
+chrono = { version = "0.4", features = ["serde"] }
+regex="1"
+sha2="0.10"
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"

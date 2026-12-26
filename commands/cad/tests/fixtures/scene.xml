@@ -1,0 +1,1 @@
+<mujoco model="fixture"><worldbody><body name="link"><joint name="hinge" type="hinge" axis="0 1 0"/><geom type="box" size=".2 .1 .04" mass="1"/></body></worldbody></mujoco>

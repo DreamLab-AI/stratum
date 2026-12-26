@@ -1,0 +1,17 @@
+{
+  "name": "optimise",
+  "steps": [
+    {
+      "id": "profile",
+      "task": "Record reproducible timings, inputs, bottlenecks and relevant code."
+    },
+    {
+      "id": "strategy",
+      "task": "Choose one measurable change. Preserve the benchmark and correctness constraints."
+    },
+    {
+      "id": "implementation",
+      "task": "Draft the change and compare repeated measurements where authorised."
+    }
+  ]
+}

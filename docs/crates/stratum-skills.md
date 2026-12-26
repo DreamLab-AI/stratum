@@ -84,7 +84,7 @@ Where each thing goes:
 Hook events are a closed list per harness, because a misspelt event would never fire:
 
 - **Claude Code:** `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Notification`, `Stop`, `SubagentStop`, `PreCompact`, `SessionStart` and `SessionEnd`.
-- **Codex:** `SessionStart`, `UserPromptSubmit`, `Stop`, `SubagentStart`, `SubagentStop`, `PreToolUse`, `PostToolUse` and `PermissionRequest`. These are the events whose hook input and output schemas Codex 0.172 carries.
+- **Codex:** `SessionStart`, `UserPromptSubmit`, `Stop`, `SubagentStart`, `SubagentStop`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `PreCompact` and `PostCompact`. Each is an event whose hook input and output schemas Codex 0.179 carries; the last two were added to this list for 0.179. Codex 0.179 also carries `Interrupt` (input and output) and `SessionEnd` (input only), which a profile may not name yet.
 - **Antigravity:** `PreInvocation` and `Stop` only, the keys seen in a working hook file. Antigravity has other hook kinds whose keys have not been seen working.
 
 An Antigravity hook takes no `matcher`, and `opencode` has no hook file. A settings key may not reach into a harness's MCP section or Claude Code's `hooks`; those are accounted for through `[feature.mcp]` and `[[feature.hook]]`.

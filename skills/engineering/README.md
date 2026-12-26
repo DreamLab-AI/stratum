@@ -1,15 +1,34 @@
 # Module: engineering
 
-Workflows that need a checkout and public tools.
+Workflows that need a checkout and public toolchains.
 
 | Skill | Use it to | Needs |
 |---|---|---|
 | `agentic-jujutsu` | Restructure a branch's commit history with Jujutsu, colocated with Git | `jj`, `git` |
+| `autoresearch` | Run controlled benchmark experiments on code: change one thing, measure, keep a journal | `stratum-experiment` ([commands/evidence](../../commands/evidence/README.md)), `git`, `timeout` |
+| `bhil-methodology` | Plan a feature or sprint as numbered, linked documents and check the plan's structure | `stratum-plan` ([commands/evidence](../../commands/evidence/README.md)) |
 | `codebase-memory` | Trace callers, architecture and change impact in a large checkout | `git`, the `codebase-memory-mcp` command and its MCP server |
+| `codex-companion` | Ask OpenAI Codex for one second opinion on approved source excerpts, through a frozen plan the member approves by its digest | `stratum-companion` ([commands/companion](../../commands/companion/README.md)), the `codex` CLI with the member's own login, `chatgpt.com` |
 | `docs-alignment` | Check documentation against the code it describes | `git` |
+| `expel-lesson-extractor` | With the member's consent, keep short evidence-backed lessons from finished coding tasks in their private memory, and retire advice that later fails | `stratum-candidates` ([commands/candidates](../../commands/candidates/README.md)); the member's memory service to store or recall |
+| `lazy-fetch` | Start or resume one assistant's phased plan in a Git checkout, with a checkpoint that survives interruption and advances a sprint only after tests and a security check pass on the same tree | `stratum-chain` ([commands/chain](../../commands/chain/README.md)), `git` |
 | `prd2build` | Turn requirements into linked decisions, tests and a plan | nothing |
+| `provenance-tracking` | Bind a finished research artefact to its claims and source snapshots, and check them later | `stratum-provenance` ([commands/evidence](../../commands/evidence/README.md)) |
+| `rust-development` | Build, test and review Rust | `rustc`, `cargo`, `rustfmt`, `clippy-driver` |
+| `security-testing` | Review a local source snapshot for exposed secrets, insecure configuration and risky code patterns, offline | `stratum-review` ([commands/local-jobs](../../commands/local-jobs/README.md)), `semgrep`, `gitleaks`, `trivy` |
 | `skill-builder` | Write, test and release a skill | `stratum-skills` |
+| `skill-tuning` | Measure a change to a skill's description or instructions on repeated trials, choose between edits on validation cases, and confirm the choice once on held-out cases | `stratum-tune` ([commands/tuning](../../commands/tuning/README.md)); a reviewed target program to score; `bash`, `jq` and `stratum-skills` for the rehearsal |
+| `stream-chain` | Run an ordered workflow where each step receives the previous step's accepted result, and resume it after an interruption | `stratum-chain` ([commands/chain](../../commands/chain/README.md)), `jq`, `bash` |
+| `token-audit` | Find where coding-assistant tokens go, from selected local transcripts | `stratum-usage` ([commands/usage](../../commands/usage/README.md)) |
+| `tree-search-coder` | Compare two to five small Python solutions against the same cases, with a review step before anything runs | `stratum-candidates` ([commands/candidates](../../commands/candidates/README.md)), `python3`; a model application (not published here) only for generated candidates |
+| `vanity-engineering-review` | Test whether a simpler design keeps the required behaviour | nothing |
+| `voyager-skill-library` | Verify small pure Python helpers against their examples and keep them in the member's private memory for reuse | `stratum-candidates` ([commands/candidates](../../commands/candidates/README.md)), `python3`, `sha256sum`; the member's memory service to store or recall |
+| `wasm-js` | Compile Rust to WebAssembly for a JavaScript consumer, with a geometry sample | `sh`, `rustc`, `cargo`, `wasm-bindgen`, `node` |
 
 The catalogue marks `codebase-memory` as pinned (`tier0`): a store that includes this module links it into each coding assistant when its server answers. `docs-alignment` mentions an optional documentation checker and `prd2build` an optional template from another skill; neither is published here, and each skill says what to use instead.
 
-**Licence.** `AGPL-3.0-only`, as the repository. `codebase-memory-mcp` is a separate project maintained by DeusData and is not included.
+**`codex-companion` sends source code to a provider.** What the command supplies is the frozen prompt, which the member can read in full in `plan.json` before approving: the selected lines, each file's relative path and line numbers, the question, the mode, and fixed instructions. Nothing else from the source tree is supplied. The `codex` client adds instructions and metadata of its own, which this command does not control. The command starts the client once per plan; how many requests the client then makes is the client's affair. The direct route uses the member's own Codex subscription and login, and the client and that login choose the hosts, not this command. The catalogue names `chatgpt.com`, the host for a ChatGPT subscription login, and `stratum-skills build` writes it into the store's `egress-allowlist.txt`. Removing that line does not withhold the host: `chatgpt.com` and `*.openai.com` are in the egress proxy's default allowlist, so where this is not approved run the proxy with `--no-defaults` and a list without them, or leave `codex` out of the image. The command passes no proxy settings to the client, so the direct route is meant for a workspace where the client has direct provider access. In a workspace whose only way out is the egress proxy the client is expected to fail, but this was not tested with the real client, and a client that finds proxy settings elsewhere, for example in its own login directory, could still reach the provider through the proxy: do not rely on this to withhold the host. The managed route needs a model application and a credential broker that are not published here. The model name in the direct example, `gpt-6.3-astra`, is a real model identifier that Codex CLI 0.179.0 listed on 25 December 2026, and running the example sends to it: use one the member's subscription offers.
+
+**Licence.** `AGPL-3.0-only`, as the repository, with one exception: the `voronoi-graphics` template in `wasm-js` is MIT, so that it can be copied into a project under any licence; its `LICENSE` is beside it. `codebase-memory-mcp` is a separate project maintained by DeusData and is not included. `bhil-methodology` carries the templates of the *BHIL AI-First Development Toolkit by Barry Hurd (barryhurd.com)*, MIT, with small changes, and keeps that licence in its directory. Codex is OpenAI's product; `codex-companion` and its command are not affiliated with or endorsed by OpenAI, and a member's use of Codex is under their own agreement with OpenAI.
+
+**Differences from the text these were taken from.** `rust-development` and `vanity-engineering-review` no longer direct the reader to skills and a helper that are not published here. `codex-companion` names the unpublished model application and broker as such.

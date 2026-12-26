@@ -1,0 +1,6 @@
+version: 1
+namespace: "urn:ngm:class:"
+types:
+  Class: { owl: "owl:Class", required: [resource, status] }
+relations:
+  is-a: { owl: "rdfs:subClassOf" }

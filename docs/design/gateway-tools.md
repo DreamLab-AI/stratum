@@ -36,11 +36,17 @@ The operator agreed the decision above and asked for it to be built. These point
 - There is no listing endpoint for tool routes.
 - Per-member identity at the Loom is not provided. It is not needed while the corpus is shared by the node.
 
+### Tool classes and decisions (21 December 2026)
+
+*Added after the decision, as a recommendation; the owner may reverse it.* Every tool the gateway offers has a class in one table: read-only, write, or needs a decision (it publishes, spends, deletes, sends or changes access). A tool with no class counts as the last. By default the gateway only reports a call that would need a decision. An operator can set it to refuse one that does not cite a kind-31403 approval, by a key the operator lists and not the calling member's own, of a kind-31402 request the calling member signed for exactly that call; each request allows one call.
+
+This is the first step of an idea from the retired workspace's records: that a dangerous action needs a signed human decision. The binding is a digest of the canonical call, provisional and private to Stratum until the forum's events have a field for it. What is left: something that makes the request, puts it before a person and gives the harness the answer; the same rule for tools served by `stratum-hub` and for tools a model provider runs, which this does not reach; and the owner's ruling on whether enforce becomes the default. Details: [crate page](../crates/stratum-gateway.md#tool-classes); cases G56 to G60 in the [contract](../expectations/step-4c-gateway.md#tool-classes).
+
 ### Known limits
 
 - The scan for a leaked key reads the raw bytes, so a JSON-escaped copy of the key in an answer is not caught.
 - There is no cap across members on one route: a route's in-flight limit is each member's own.
-- `loom.sparql` is not in the shipped HP allowlist. The Loom evaluates a SPARQL query synchronously with no deadline, so one member's expensive query can stall the Loom for every member, and the gateway's timeout frees the member's slot but does not stop the work. The Loom's own limits are not a backstop for this. It should be added only after the Loom bounds queries with a deadline.
+- `loom.sparql` is not in the shipped HP allowlist. *Corrected 21 December 2026:* the reason first given here, that the Loom had no deadline, no longer holds. Since its commit `6888e14` the Loom answers each query by a deadline (5 seconds by default), off its async workers and two at a time. What is still missing is a bound on memory: a sort already under way cannot be stopped, and the Loom's own measurement had one sorted query peak at 10 GB with a 10 second deadline and still hold its slot a minute later. The tool stays withheld until the Loom evaluates queries in a child process with a memory limit, killed at the deadline, which is not built.
 - A member with no budget covering the tool route has unlimited tool calls.
 - A request that names an `Origin`, or is not `application/json`, is refused on tool routes only. The chat endpoints do not check `Origin`.
 

@@ -13,12 +13,13 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use stratum_node_core::{ExpectedRequest, NostrSecretKey, UnixTime};
 
 use stratum_controller::ManualClock;
 
-use crate::common::{tenant_a, tenant_b, Node, Start, ORIGIN};
+use crate::common::{captured, init_capture, tenant_a, tenant_b, Node, Start, ORIGIN};
 use crate::slots::{approved, installed_on, member_action, slot, slot_node};
 use crate::support::{pods_with_work, WorkNode};
 
@@ -641,4 +642,232 @@ fn sessions_a_runner_that_takes_no_input_ends_the_stream_when_the_write_times_ou
     typing
         .join()
         .expect("the typing thread ends with the connection");
+}
+
+// ------------------------------------------------- receipts in the log
+
+/// What `stratumd` has logged in this test binary, from the harness's
+/// process-wide capture (the lines come from the node's own threads): the
+/// levels `stratumd` writes, INFO and above, without colour codes. The
+/// harness captures down to TRACE, with the test clients in the same process.
+/// [`init_capture`] must have run before the node started.
+fn logged() -> String {
+    let raw = String::from_utf8(captured()).expect("utf-8");
+    let mut plain = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.by_ref().find(|&c| c == 'm');
+        } else {
+            plain.push(c);
+        }
+    }
+    let written: Vec<&str> = plain
+        .lines()
+        .filter(|line| {
+            [" INFO ", " WARN ", " ERROR "]
+                .iter()
+                .any(|level| line.contains(level))
+        })
+        .collect();
+    written.join("\n")
+}
+
+/// The logged lines that hold `message` and name `event`.
+fn logged_lines(message: &str, event: &str) -> Vec<String> {
+    let field = format!("event={event}");
+    logged()
+        .lines()
+        .filter(|line| line.contains(message) && line.contains(&field))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Waits for the one logged line that holds `message` and names `event`.
+fn logged_line(message: &str, event: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = logged_lines(message, event);
+        if let [line] = found.as_slice() {
+            return line.clone();
+        }
+        assert!(
+            found.is_empty() && Instant::now() < deadline,
+            "one '{message}' line naming {event}: {found:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const ISSUED: &str = "issued workspace attach ticket";
+const CLOSED: &str = "workspace session stream closed";
+const BROWSER_ORIGIN_HEADER: &str = "x-stratum-browser-session-origin";
+
+/// The signed event in the `Authorization` value `request` carries.
+fn event_of(request: &Raw) -> Value {
+    let text = String::from_utf8_lossy(&request.0);
+    let token = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Authorization: Nostr "))
+        .expect("a signed request");
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .expect("base64");
+    serde_json::from_slice(&json).expect("event")
+}
+
+fn id_of(event: &Value) -> String {
+    event["id"].as_str().expect("an ID").to_owned()
+}
+
+/// The log holds neither the signature of `event` nor any of its tag values.
+/// The `method` tag is left out: the request line logs the method itself.
+/// (A session request's content is empty.)
+fn assert_holds_no_part_of(text: &str, event: &Value) {
+    let sig = event["sig"].as_str().expect("a signature");
+    assert!(!text.contains(sig), "no signature in the log");
+    for tag in event["tags"].as_array().expect("tags") {
+        if tag[0] == "method" {
+            continue;
+        }
+        let value = tag[1].as_str().expect("a value");
+        assert!(!text.contains(value), "no {} tag in the log", tag[0]);
+    }
+}
+
+/// The names of the fields after `message` on a session line. No value on
+/// these lines holds a space.
+fn fields<'a>(line: &'a str, message: &str) -> Vec<&'a str> {
+    let (_, after) = line.split_once(message).expect("the message");
+    after
+        .split_whitespace()
+        .map(|field| field.split_once('=').map_or(field, |(name, _)| name))
+        .collect()
+}
+
+/// Tenant A's attach as the gate forwards one from a browser on `origin`
+/// (`None`: from the CLI): its ticket, event ID and event.
+fn attached(node: &Node, origin: Option<&str>) -> (String, String, Value) {
+    let request = attach_request(node, &tenant_a(), "main");
+    let event = event_of(&request);
+    let request = match origin {
+        Some(origin) => {
+            let text = String::from_utf8(request.0).expect("utf-8");
+            Raw(text
+                .replacen(
+                    "\r\n\r\n",
+                    &format!("\r\n{BROWSER_ORIGIN_HEADER}: {origin}\r\n\r\n"),
+                    1,
+                )
+                .into_bytes())
+        }
+        None => request,
+    };
+    let mut answer = send(node, &request);
+    assert_eq!(answer.status, 200, "attach: {}", answer.head);
+    let ticket = answer.body_json()["ticket"]
+        .as_str()
+        .expect("a ticket")
+        .to_owned();
+    (ticket, id_of(&event), event)
+}
+
+/// The browser's upgrade: the ticket in the subprotocol, no `Authorization`.
+fn browser_stream_request(origin: &str, ticket: &str) -> Raw {
+    Raw(format!(
+        "GET {STREAM} HTTP/1.1\r\nHost: stratum.example\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {WS_KEY}\r\n\
+         Sec-WebSocket-Protocol: stratum.attach.v1, stratum.ticket.{ticket}\r\n\
+         {BROWSER_ORIGIN_HEADER}: {origin}\r\n\r\n"
+    )
+    .into_bytes())
+}
+
+#[test]
+fn sessions_the_browser_stream_lines_name_the_attach_event() {
+    init_capture();
+    let work = attachable();
+    let node = &work.node;
+    let member = format!("member=did:nostr:{}", tenant_a().public().to_hex());
+
+    let (token, id, event) = attached(node, Some(ORIGIN));
+    let issued = logged_line(ISSUED, &id);
+    assert!(issued.contains(&member), "{issued}");
+    assert_eq!(
+        fields(&issued, ISSUED),
+        ["member", "slot", "session", "event"],
+        "{issued}"
+    );
+
+    let accepted = send(node, &browser_stream_request(ORIGIN, &token));
+    assert_eq!(accepted.status, 101, "{}", accepted.head);
+    drop(accepted);
+    let closed = logged_line(CLOSED, &id);
+    assert!(closed.contains(&member), "{closed}");
+    assert_eq!(
+        fields(&closed, CLOSED),
+        ["member", "slot", "session", "event", "reason"],
+        "{closed}"
+    );
+
+    let text = logged();
+    assert!(!text.contains(&token), "no ticket in the log");
+    assert_holds_no_part_of(&text, &event);
+    assert!(!text.contains("Nostr "), "no Authorization value");
+}
+
+/// The CLI signs its upgrade too. The closing line still names the attach,
+/// which is the event that chose the session.
+#[test]
+fn sessions_the_signed_stream_closes_naming_the_attach_event() {
+    init_capture();
+    let work = attachable();
+    let node = &work.node;
+
+    let (token, id, _) = attached(node, None);
+    let request = stream_request(node, &tenant_a(), &token);
+    let stream_event = event_of(&request);
+    let accepted = send(node, &request);
+    assert_eq!(accepted.status, 101, "{}", accepted.head);
+    drop(accepted);
+    logged_line(CLOSED, &id);
+
+    let text = logged();
+    assert!(
+        !text.contains(&id_of(&stream_event)),
+        "the line names the attach, not the upgrade"
+    );
+    assert_holds_no_part_of(&text, &stream_event);
+    assert!(!text.contains(&token), "no ticket in the log");
+}
+
+#[test]
+fn sessions_a_refused_stream_writes_no_stream_line() {
+    init_capture();
+    let work = attachable();
+    let node = &work.node;
+
+    // An origin the node does not list.
+    let (token, id, _) = attached(node, Some(ORIGIN));
+    let refused = send(
+        node,
+        &browser_stream_request("https://other.example", &token),
+    );
+    assert_eq!(refused.status, 403, "{}", refused.head);
+    assert!(logged_lines(CLOSED, &id).is_empty(), "no stream, no line");
+
+    // A used ticket: the one line is the accepted stream's.
+    let accepted = send(node, &browser_stream_request(ORIGIN, &token));
+    assert_eq!(accepted.status, 101, "{}", accepted.head);
+    let again = send(node, &browser_stream_request(ORIGIN, &token));
+    assert_eq!(again.status, 401, "{}", again.head);
+    drop(accepted);
+    logged_line(CLOSED, &id);
+
+    // A ticket the CLI minted, on the browser path.
+    let (token, id, _) = attached(node, None);
+    let refused = send(node, &browser_stream_request(ORIGIN, &token));
+    assert_eq!(refused.status, 403, "{}", refused.head);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(logged_lines(CLOSED, &id).is_empty(), "no stream, no line");
 }

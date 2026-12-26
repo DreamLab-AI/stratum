@@ -19,6 +19,8 @@
 //!    route in the path instead, and a miss is `404 route_not_found`.
 //! 3. **Consent.** A `remote` route needs a record in the consent file that
 //!    names this member, the route, its data class and its upstream host.
+//!    A tool call is then held to its tool's class: see [`TOOL_CLASSES`] and
+//!    [`ToolDecisions`].
 //! 4. **Budget.** Every budget of the member that covers the route is
 //!    checked, and the request's worst case reserved, in one step.
 //! 5. **Upstream.** The gateway connects to the route's host (TLS 1.3 by
@@ -135,17 +137,22 @@
 
 mod config;
 mod consent;
+mod decision;
 mod gateway;
 mod ledger;
 mod lock;
 mod meter;
 mod server;
 mod socket;
+mod tool_class;
 mod upstream;
 
-pub use config::{Api, Config, ConfigError, Limits, Locality, Member, Period, Route};
+pub use config::{
+    Api, Config, ConfigError, DecisionMode, Limits, Locality, Member, Period, Route, ToolDecisions,
+};
 pub use gateway::{describe, Gateway, StartError};
 pub use ledger::{Clock, LedgerError};
 pub use lock::LockError;
 pub use socket::SocketError;
+pub use tool_class::{tool_class, ToolClass, TOOL_CLASSES};
 pub use upstream::TlsError;

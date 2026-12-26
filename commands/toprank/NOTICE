@@ -1,0 +1,32 @@
+stratum-toprank 0.5.0
+First-party Stratum command, MIT. Source-only.
+
+Two programs: stratum-toprank (report, watch) and stratum-page-evidence.
+
+Written in 2026 in the project Stratum was built for and published here
+on 25 December 2026 with these changes:
+
+- The page checker was a Node script using the parse5 package. It is
+  rewritten in Rust on the scraper crate (html5ever) and built from this
+  package, so nothing here needs Node. On ten of eleven comparison pages
+  the two gave byte-identical output; on the eleventh, a page with no
+  body element, the script failed and this one reports.
+- The watch calls the checker in-process. It used to start the script.
+- The browser comparison is removed. It drove a private browser
+  application that is not published.
+- A site with no /llms.txt gets a low finding where it got a high one,
+  and an llms.txt with no links a low one where it got a medium one. No
+  search operator requires the file.
+
+The report follows the outline of the analysis script in TopRank
+(https://github.com/nowork-studio/toprank, MIT, Copyright (c) 2026
+Toprank Contributors), as Agentbox carried it (changelog to 0.6.0): totals,
+top queries and pages, position groups at 3, 10 and 20, a device split
+and a comparison of two 28-day windows. No TopRank code is included, and
+this command reads a file where that script called Google. TopRank's
+authors are not affiliated with this project.
+
+It starts no program and makes no network request.
+
+Validation when published here, 25 December 2026, Linux 7.3 x86-64: the
+fourteen tests, and the README's examples by hand.

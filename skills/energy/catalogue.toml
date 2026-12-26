@@ -1,0 +1,19 @@
+# Stratum skill module `energy` (docs/design/skill-modules.md, D29).
+#
+# Screening a site for ground-mounted solar in the United Kingdom. The
+# sizing is offline. A yield estimate from PVGIS and a weather forecast
+# are optional and each names the host it needs.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/energy --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "uk-solar-planner"
+action = "keep"
+class = "toolchain"
+commands = ["solar-optimize", "pvgis-fetch"]
+egress_hosts = ["re.jrc.ec.europa.eu", "api.open-meteo.com"]

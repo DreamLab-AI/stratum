@@ -661,7 +661,8 @@ impl Stack {
             .env("JSS_OPEN_REGISTRATION", "true")
             .env("JSS_INVITE_ONLY", "false")
             .env("JSS_CONFIG", self.dirs.work.join("hostile-config.json"))
-            .env("JSS_TRUST_PROXY", "true");
+            .env("JSS_TRUST_PROXY", "true")
+            .env("JSS_NIP98_LOCAL_CLIENTS", "true");
         write_file(
             &self.dirs.work.join("hostile-config.json"),
             br#"{"openRegistrations":true,"inviteOnly":false}"#,

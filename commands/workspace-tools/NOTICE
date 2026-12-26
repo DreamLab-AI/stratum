@@ -1,0 +1,59 @@
+stratum-workspace-tools 0.1.0 (stratum-imagemagick, stratum-web-summary,
+stratum-gemini-url-context, stratum-reddit, stratum-transcripts)
+First-party Stratum commands, MIT OR Apache-2.0. Source-only.
+
+Written in the project Stratum was built for and published here with
+the package metadata and documents adapted. Two things changed in the
+code: the one test that needs ImageMagick is marked ignored, and one
+comment no longer cites a private revision.
+
+Where the parts come from:
+
+- The image, summary and Gemini servers are adapted from the tool
+  server of Agentbox, the system Stratum replaced, a package under MIT
+  OR Apache-2.0. That package was a Rust port of three Python servers
+  kept in the same repository; the headers of those servers, read in
+  that repository's history, name no other origin. The
+  parameter schemas, argument builders, parsers and tests come from it.
+  The entry points, process limits, gateway client and network client
+  were written for Stratum.
+- Caption retrieval in the summary server reads YouTube's public watch
+  page and caption track itself. The Python server it replaced used the
+  youtube-transcript-api package; the source comment records a
+  reimplementation, and that package is not a dependency.
+- The Reddit server was written for Stratum. It took the place of a
+  third-party server, reddit-mcp-buddy (MIT, copyright 2025 Karan
+  Bansal, https://github.com/karanb192/reddit-mcp-buddy), and keeps
+  that server's interface names where existing instructions used them:
+  the five tool names browse_subreddit, search_reddit,
+  get_post_details, user_analysis and reddit_explain, and the
+  parameter names subreddit, sort, limit, query, url, comment_sort,
+  comment_depth (default 3), username and term. The other parameter
+  names (time_filter, include_top_posts, include_subreddit_breakdown)
+  follow the examples in Agentbox's own Reddit skill, which drove that
+  server. No code or text of reddit-mcp-buddy is included: the tool
+  descriptions, the glossary wording and the reply shapes were compared
+  with that server's (commit 5c042eb) on 25 December 2026 and differ;
+  the glossary shares three of its ten terms (karma, op, ama). It is a
+  separate implementation in another language with application-only
+  access.
+- The transcript archive adapts two more dual-licensed Agentbox
+  services: the backfill from its operations tool and the candidate
+  source matching from its podcast ingest.
+
+Programs started, none linked: ImageMagick 7 (`magick`) by the image
+server; GNU timeout, yt-dlp and FFmpeg by the transcript archive's
+channel backfill. Each keeps its own licence.
+
+Services reached only when a member has set them up and the node allows
+the host: Google's Gemini API, Reddit's Data API, YouTube, and whatever
+pages the member asks the summary server to read. Each has its own
+terms, and Reddit requires prior approval of the application. This
+package carries no credential and no data from any of them.
+
+Validation when published here, 25 December 2026, Linux 7.3 x86-64:
+77 tests pass and one is ignored on a plain run; with ImageMagick 7.1.2
+on PATH and `-- --include-ignored`, 78 pass.
+They use synthetic files and loopback fixtures. No request was made to
+Gemini, Reddit, YouTube or a model gateway, and no workspace image or
+host deployment was tested.

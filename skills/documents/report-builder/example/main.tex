@@ -1,0 +1,43 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[british]{babel}
+\usepackage[T1]{fontenc}
+\usepackage[margin=22mm]{geometry}
+\usepackage{graphicx,tikz}
+\usepackage[backend=biber,style=numeric]{biblatex}
+\addbibresource{sources.bib}
+\usepackage{makeidx}
+\makeindex
+\usepackage{glossaries}
+\makeglossaries
+\newglossaryentry{pilot}{name=pilot,description={A limited trial with an agreed decision point}}
+\definecolor{harbour}{HTML}{17324C}
+\definecolor{rust}{HTML}{A23D18}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\begin{document}
+{\sffamily\bfseries\color{rust} DESIGN STUDY \hfill ILLUSTRATIVE DATA}
+
+{\sffamily\bfseries\huge\color{harbour} The library collection desk}
+
+A reader wants to collect a reserved book without waiting for a staff
+member to locate it. In this fictional \gls{pilot}, we propose testing
+the handover before replacing the catalogue.\index{Handover}
+The positions in Figure~\ref{fig:collection} are hypotheses from the
+sample brief~\cite{brief}, not survey results.
+
+\begin{figure}[ht]
+\centering
+\input{figures/collection/map.tex}
+\caption{The reader is the orange anchor. Arrows lead to the capabilities each step needs.}
+\label{fig:collection}
+\end{figure}
+
+{\sffamily\bfseries\large\color{harbour} What would change the decision?}
+
+Record the time between arrival and collection, then separate time spent
+finding the reservation from time spent retrieving the book. If catalogue
+lookups account for most of the delay, revisit the integration first.
+\printbibliography
+\printglossaries
+\printindex
+\end{document}
