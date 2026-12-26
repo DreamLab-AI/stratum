@@ -319,6 +319,16 @@ changed. Its settings live in `/etc/stratum/loom-sidecar.env`; see
 [loom-sidecar.example.env](loom-sidecar.example.env). Disable the operator's own
 `loom-generation-reload.timer`, or it will start a second façade on 8084.
 
+**What the copy takes.** Only ordinary files and directories arrive. Links, devices, FIFOs and
+sockets in the source are skipped (the journal names each), and any left in the destination by
+an earlier run are removed. Hard-linked files arrive as separate files. The script verifies and
+reads each source directory as the user who owns it, and root only writes the copy. So both
+source directories must belong to an unprivileged user with a passwd entry, and that user must
+be able to read everything in them, or the run fails. A change to the script takes effect once it is
+installed again in `/usr/local/sbin/`. Test it without root, on throwaway directories, with
+`bash deploy/gcpu/tests/stratum-loom-reload-test.sh`. The test stands in for `runuser`, so the
+change of user itself has not been run on the HP.
+
 **Measured on the HP** (2026-12-21, Loom repository
 `docs/research/evidence/muse-glimmer-1.5-ada-2026-12-21/`):
 - **Generation:** 120 to 148 tokens/s on code, tool calls and image requests, and about 60 on
