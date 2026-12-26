@@ -9,7 +9,7 @@ Two Compose projects on two Docker daemons:
 
 Only the host it runs on can reach the node's own listeners: the gate's member port and the administrative API are published on the host's loopback address, and each listener is bound on one network of its container, not on every network (the administrator listener on `node-edge`, so the pod server on `node-pod` cannot reach it). The public name and its TLS are served by a tunnel or reverse proxy in front of the gate; the client opens TLS 1.3 to that name (see the [public origin contract](../docs/expectations/public-origin.md)).
 
-All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.30 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
+All commands run from the repository root. `stratum` is the client: install it with `cargo install stratum-node-cli --version 0.1.0-alpha.31 --locked`, or copy it out of the node image (see [Claim the node](#claim-the-node)).
 
 ## What runs
 
@@ -326,7 +326,22 @@ Any `true` here means that mount will change. After replacement, expect `false` 
 
 ## Upgrading from `0.1.0-alpha.30`
 
-Not released yet; these are the changes on `main` that need an action.
+`0.1.0-alpha.31` collects the work on `main` since 19 December 2026. **There is no store schema change**: `DB_SCHEMA_VERSION` is still 11. **Nothing new in alpha.31 has been run on a host**, except that the window views (D30) ran in disposable Docker containers ([record](../docs/evidence/d30-docker.md)).
+
+**What you must do.**
+
+1. Take `stratum backup` first, as at every release, and keep the image IDs and Compose inputs you run now: they are the way back.
+2. Choose a quiet time. Recreating the runner and the workspaces ends the tmux sessions in them. The slots and the persistent caches stay.
+3. Rebuild the images at `0.1.0-alpha.31`, all of them together (the pod server moves too, below), and recreate the runner before the node project. Update the client with `cargo install stratum-node-cli --version 0.1.0-alpha.31 --locked`.
+4. Rebuild and reinstall the host services checked against `deploy/host/RELEASE_VERSION`, such as `stratum-relay`, then run `stratum-host.sh check`.
+5. A workspace image needs Bash 5.1 or newer, `mkfifo` and a tmux with the `ignore-size` and `active-pane` client flags (3.3a was tested): every attached terminal now runs under the window supervisor, also when no client asks for the list of windows.
+6. If the node is held after a restore, read the first point below before you upgrade.
+
+**What is new and off until you turn it on:** spoken input and replies in a session (`--session-voice`, [D31](../docs/design/session-voice.md)); a GPU in a workspace through CDI (`--workspace-gpu`); verified callers for team memory (`--provider-attestation-key`, [guide](../docs/guides/team-memory.md)); a daily signed audit checkpoint (`--audit-checkpoint-dir`, [guide](../docs/guides/audit-checkpoints.md)); the simulated board responder ([D33](../docs/design/ADR.md)); and the skill modules and commands under `skills/` and `commands/` ([D36](../docs/design/addons.md)). Gateway tool classes report and refuse nothing until you say so ([tool classes](../docs/crates/stratum-gateway.md#tool-classes)).
+
+**Library changes.** `stratum-node-core`, `stratum-node-config` and `stratum-animation` have no source change and are republished because the four crates pin each other's exact version. `stratum-node-cli` prints, with a new invitation, the host command that checks the hub's credentials before a second member joins (D22); its help says that a held node waits for `verify-restore`. `stratum-hub` stays at `0.1.0-alpha.23`.
+
+**What changes for everybody:**
 
 - **A node held after a restore needs a recorded `verify-restore`.** `stratum federation release-hold` is refused with 409 until `stratumd verify-restore`, run with this build, has passed for the restore that holds the node. A pass by an older build was not recorded, so a node that is still held when you upgrade must run it again, with the backup it was restored from ([Restore](#restore)). A node that is not held is not affected.
 - **A configuration apply no longer ends any hold**, including one from a restore recorded before `0.1.0-alpha.25`.
