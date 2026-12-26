@@ -257,15 +257,34 @@ and a node user who could write there could point that copy at a system director
 script refuses to run otherwise, and the same holds for `data` and `bundles` inside it.
 
 To move an installation whose `data` and `bundles` belong to the node user (not yet done on the HP
-with this script), as root:
+with this script), as root, in bash, from a checkout of this repository:
 1. `systemctl disable --now stratum-loom-reload.timer`, and wait for a running reload to end.
 2. `chown root:root /srv/stratum-loom && chmod 0755 /srv/stratum-loom`.
-3. Move the old `data` and `bundles` aside, and create empty ones with
-   `install -d -o root -g root -m 0755 /srv/stratum-loom/{data,bundles}`. A new installation starts here.
-4. Install the new script and run `systemctl start stratum-loom-reload.service` once.
-5. As the node user, run `docker compose up -d --no-deps --force-recreate facade` on the sidecar: its
-   mounts still point at the old directories. Check that 8084 answers.
-6. `systemctl enable --now stratum-loom-reload.timer`.
+3. Install the new script, then move the old directories aside and create empty ones. Go straight on
+   to step 4: a façade restarted in between would find no data.
+
+   ```bash
+   install -o root -g root -m 0755 deploy/gcpu/stratum-loom-reload.sh /usr/local/sbin/
+   cd /srv/stratum-loom && mv data data.old && mv bundles bundles.old
+   install -d -o root -g root -m 0755 /srv/stratum-loom/{data,bundles}
+   ```
+4. `systemctl start stratum-loom-reload.service`. **If it fails, do not go on:** the running façade
+   still serves the old directories, and step 5 would replace it with one that has no data. Read
+   `journalctl -u stratum-loom-reload.service`, then retry, or remove the new directories and move
+   the old ones back.
+5. Recreate the façade, whose mounts still point at the old directories:
+
+   ```bash
+   uid=$(id -u stratum)
+   runuser -u stratum -- env XDG_RUNTIME_DIR=/run/user/$uid \
+     DOCKER_HOST=unix:///run/user/$uid/docker.sock \
+     docker compose -f /home/stratum/sidecars/loom/compose.yml up -d --no-deps --force-recreate facade
+   ```
+
+   When it is healthy, start the service once more; its journal must say `current`. If the façade does
+   not come up, move the old directories back and recreate it again.
+6. `systemctl enable --now stratum-loom-reload.timer`. Delete `data.old` and `bundles.old` once the
+   sidecar has served a new generation.
 
 **Who reaches it.** Both ports are published on all addresses. The host firewall decides who
 gets through: loopback (the model gateway's `house` and `loom` routes), the federation peer on
