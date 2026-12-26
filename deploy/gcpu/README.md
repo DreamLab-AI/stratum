@@ -257,21 +257,20 @@ and a node user who could write there could point that copy at a system director
 script refuses to run otherwise, and the same holds for `data` and `bundles` inside it.
 
 To move an installation whose `data` and `bundles` belong to the node user (not yet done on the HP
-with this script), as root, in bash, from a checkout of this repository:
+with this script), as root, in bash, from the root of a checkout containing this version:
 1. `systemctl disable --now stratum-loom-reload.timer`, and wait for a running reload to end.
 2. `chown root:root /srv/stratum-loom && chmod 0755 /srv/stratum-loom`.
 3. Install the new script, then move the old directories aside and create empty ones. Go straight on
    to step 4: a façade restarted in between would find no data.
 
    ```bash
-   install -o root -g root -m 0755 deploy/gcpu/stratum-loom-reload.sh /usr/local/sbin/
-   cd /srv/stratum-loom && mv data data.old && mv bundles bundles.old
-   install -d -o root -g root -m 0755 /srv/stratum-loom/{data,bundles}
+   install -o root -g root -m 0755 deploy/gcpu/stratum-loom-reload.sh /usr/local/sbin/ &&
+     cd /srv/stratum-loom &&
+     mv -T data data.old && mv -T bundles bundles.old &&
+     install -d -o root -g root -m 0755 data bundles
    ```
-4. `systemctl start stratum-loom-reload.service`. **If it fails, do not go on:** the running façade
-   still serves the old directories, and step 5 would replace it with one that has no data. Read
-   `journalctl -u stratum-loom-reload.service`, then retry, or remove the new directories and move
-   the old ones back.
+4. `systemctl start stratum-loom-reload.service`. **If it fails, do not go on to step 5.** Read
+   `journalctl -u stratum-loom-reload.service`, then repeat this step only, or roll back as below.
 5. Recreate the façade, whose mounts still point at the old directories:
 
    ```bash
@@ -282,9 +281,23 @@ with this script), as root, in bash, from a checkout of this repository:
    ```
 
    When it is healthy, start the service once more; its journal must say `current`. If the façade does
-   not come up, move the old directories back and recreate it again.
+   not come up, roll back as below.
 6. `systemctl enable --now stratum-loom-reload.timer`. Delete `data.old` and `bundles.old` once the
    sidecar has served a new generation.
+
+To roll back from step 4 or 5, put the old directories back, then run step 5's command to
+recreate the façade on them, even if it still seems to be running:
+
+```bash
+cd /srv/stratum-loom &&
+  mv -T data data.failed && mv -T bundles bundles.failed &&
+  mv -T data.old data && mv -T bundles.old bundles
+```
+
+Leave the timer off: the new script refuses directories that belong to the node user, so no new
+generation arrives until the migration succeeds. Remove `data.failed` and `bundles.failed`
+before trying again from step 3. If step 3 itself stops partway, look at which directories have
+moved before continuing: the rollback assumes that all of step 3 completed.
 
 **Who reaches it.** Both ports are published on all addresses. The host firewall decides who
 gets through: loopback (the model gateway's `house` and `loom` routes), the federation peer on
