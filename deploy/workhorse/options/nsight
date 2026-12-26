@@ -1,0 +1,4 @@
+USER root
+RUN export PATH=/usr/sbin:/sbin:$PATH; apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends cuda-nsight-systems-13-4=13.4.3-1 && rm -rf /var/lib/apt/lists/*
+USER 65532:65532
+RUN nsys --version
