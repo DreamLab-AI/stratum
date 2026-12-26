@@ -1,0 +1,15 @@
+USER root
+RUN export PATH=/usr/sbin:/sbin:$PATH; set -eu; \
+    test "$(dpkg --print-architecture)" = amd64; \
+    curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda.deb; \
+    echo 'e7f219eab6fe4819cdb5c15b98233dc3420302d9c00883219cd3d896857cf48d  /tmp/cuda.deb' | sha256sum -c -; \
+    dpkg -i /tmp/cuda.deb; rm /tmp/cuda.deb; \
+    apt-get -o Acquire::Check-Valid-Until=false update; apt-get install -y --no-install-recommends g++ cuda-minimal-build-13-4=13.4.3-1 libcurand-dev-13-4=10.4.4.72-1 cuda-sanitizer-13-4=13.4.92-1; \
+    rm -rf /var/lib/apt/lists/*; \
+    echo 'export PATH="/usr/local/cuda-13.4/bin:$PATH"' >> /etc/stratum/toolchain.env
+ENV NVCC_CCBIN=/usr/bin/g++ CUDA_HOME=/usr/local/cuda-13.4 CUDA_PATH=/usr/local/cuda-13.4 PATH=/usr/local/cuda-13.4/bin:${PATH}
+USER 65532:65532
+RUN set -eu; . /etc/stratum/toolchain.env; \
+    nvcc --version | grep 'release 13[.]4'; ptxas --version; compute-sanitizer --version; \
+    printf '%s\n' '#include <curand_kernel.h>' '__global__ void probe(curandState *s) { curand_init(1,0,0,s); }' 'int main() { return 0; }' >/tmp/probe.cu; \
+    nvcc -arch=sm_86 /tmp/probe.cu -lcurand -o /tmp/probe; test -x /tmp/probe; rm /tmp/probe /tmp/probe.cu

@@ -260,7 +260,8 @@ To move an installation whose `data` and `bundles` belong to the node user (not 
 with this script), as root, in bash, from the root of a checkout containing this version:
 1. `systemctl disable --now stratum-loom-reload.timer`, and wait for a running reload to end.
 2. `chown root:root /srv/stratum-loom && chmod 0755 /srv/stratum-loom`.
-3. Install the new script, then move the old directories aside and create empty ones. Go straight on
+3. Add `LOOM_SOURCE_USER=<operator>` to `/etc/stratum/loom-sidecar.env`: without it the new script
+   stops before it copies anything. Install the new script, then move the old directories aside and create empty ones. Go straight on
    to step 4: a façade restarted in between would find no data.
 
    ```bash
@@ -318,6 +319,17 @@ That binary recreates the `facade` service, through the node user's daemon, when
 changed. Its settings live in `/etc/stratum/loom-sidecar.env`; see
 [loom-sidecar.example.env](loom-sidecar.example.env). Disable the operator's own
 `loom-generation-reload.timer`, or it will start a second façade on 8084.
+
+**What the copy takes.** Only ordinary files and directories arrive. Links, devices, FIFOs and
+sockets in the source are skipped (the journal names each), and any left in the destination by
+an earlier run are removed. Hard-linked files arrive as separate files. The script verifies and
+reads both source directories as `LOOM_SOURCE_USER`, and root only writes the copy. That setting
+must name an unprivileged user with a passwd entry who can read everything in them, or the run
+fails. The owner of the directories does not decide it, because a source replaced by a link would
+then choose whose files are read. A change to the script takes effect once it is
+installed again in `/usr/local/sbin/`. Test it without root, on throwaway directories, with
+`bash deploy/gcpu/tests/stratum-loom-reload-test.sh`. The test stands in for `runuser`, so the
+change of user itself has not been run on the HP.
 
 **Measured on the HP** (2026-12-21, Loom repository
 `docs/research/evidence/muse-glimmer-1.5-ada-2026-12-21/`):
