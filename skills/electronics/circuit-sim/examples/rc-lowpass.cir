@@ -1,0 +1,8 @@
+RC low-pass, 1 kilohm and 100 nF: corner at 1.59 kHz
+V1 in 0 dc 0 ac 1
+R1 in out 1k
+C1 out 0 100n
+.ac dec 20 10 100k
+.measure ac corner when vm(out)=0.7071
+.measure ac gain1k find vdb(out) at=1k
+.end

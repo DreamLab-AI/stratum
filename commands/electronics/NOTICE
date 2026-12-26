@@ -1,0 +1,31 @@
+stratum-electronics 0.1.0
+First-party Stratum command, AGPL-3.0-only, written for this repository in
+December 2026. It contains no code from ngspice.
+
+It starts one separate program and links nothing from it:
+
+- ngspice, https://ngspice.sourceforge.io/. Its COPYING file lists a
+  modified BSD licence for most of the program and other licences for
+  parts, among them LGPL-2.1 for the KLU solver and LGPL-2.0 for numparam.
+  stage.sh downloads the release named in pins.toml, checks its SHA-256,
+  builds it and writes the archive as fetched, COPYING and a build note
+  beside the binary. Anyone who passes the built binary on should pass
+  those on with it.
+
+tmpfile-shim.c in this directory is first-party, AGPL-3.0-only as this
+package. stage.sh links it into the ngspice it builds, through the linker
+option --wrap=tmpfile, so that the simulator's temporary file follows
+$TMPDIR. The ngspice sources are not changed. The built binary is
+therefore ngspice 47 plus that one object; stage.sh installs the shim's
+source beside it.
+
+Neither ngspice's binary nor its source is in this repository.
+
+Validation on 25 December 2026, Linux 7.3 x86-64, ngspice 47 as built by
+stage.sh on that day: the unit tests; the ignored tests that simulate the
+circuits in tests/circuits; and the sandbox probes behind the open-jail
+feature. The expected figures in those tests are the textbook values for
+the circuits (an RC corner, a 10 to 90 per cent rise, a divider), not
+figures taken from ngspice. No workspace image was built from stage.sh's
+output and no host deployment was tested. aarch64 was not tested. No
+vendor model library was simulated.

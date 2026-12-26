@@ -18,8 +18,8 @@ Revision 1 (19 December 2026), written with the build. Every case marked **tests
 | SM8 | A module entry with an action other than `keep` is refused. | tests |
 | SM9 | Each module under `skills/` builds alone with `--strict`, its index holding exactly its catalogue's names; all of them build together with `--strict`. | tests |
 | SM10 | Each published module has a `README.md`; its catalogue entries and its skill directories are the same set, and every entry is `keep`. | tests |
-| SM11 | No published skill declares a sidecar, an `app:` requirement, or a command beginning `stratum` other than `stratum-skills` and `stratum`. | tests |
-| SM12 | No published file holds a private-range address, a home directory path, private key material or a token of a known shape, and no relative link climbs out of its module. | tests |
+| SM11 | No published skill declares a sidecar, an `app:` requirement, or a command beginning `stratum` other than `stratum-skills`, `stratum` and the executables that an add-on under `commands/` provides. | tests |
+| SM12 | No published file holds a private-range address, a home directory path, private key material or a token of a known shape; no relative link climbs out of its module, except to an add-on published under `commands/`, `sidecars/`, `jobs/` or `providers/`; and no module holds compiled Python (`__pycache__`, `.pyc`), which embeds the path it was built at. | tests |
 | SM13 | In a workspace whose store was built with a module, `stratum-skills check` lists the module's skills with their missing commands, and `skills_search` finds one by its description. | host |
 
 SM12 is a net for accidents. It cannot tell that text is fit to publish: that is the reading recorded in the decision.

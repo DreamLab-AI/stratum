@@ -1,0 +1,18 @@
+{
+  "task": "Return the non-negative remainder modulo five for a signed integer.",
+  "timeout_seconds": 30,
+  "cap_microusd": 500000,
+  "cases": [
+    {"input": -1, "expected": 4},
+    {"input": 0, "expected": 0},
+    {"input": 17, "expected": 2}
+  ],
+  "model": {
+    "origin": "https://node.invalid",
+    "installation": "0123456789abcdef0123456789abcdef",
+    "revision": 2,
+    "data_class": "public",
+    "cost_bound_microusd": 200000,
+    "branches": 3
+  }
+}

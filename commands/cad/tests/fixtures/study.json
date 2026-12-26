@@ -1,0 +1,1 @@
+{"material":{"name":"example","E_MPa":70000,"nu":0.33,"yield_MPa":240},"fixtures":[{"faces":["plate/f:plate.part_make_box1.1"],"type":"fixed"}],"loads":[{"faces":["plate/f:plate.part_make_box1.2"],"type":"force","vector_N":[1,0,0]}],"mesh":{"size_mm":2.5}}

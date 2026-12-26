@@ -1,0 +1,20 @@
+# Stratum skill module `seo` (docs/design/skill-modules.md, D29).
+#
+# Search and answer-engine reviews of a site from local evidence: a
+# Search Console snapshot report, a watch over a static build, keyword
+# and content planning, metadata and structured data checks. The
+# reference material is from the MIT-licensed TopRank skills
+# (nowork-studio/toprank). Nothing is fetched at run time.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/seo --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "toprank"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-page-evidence", "stratum-toprank"]

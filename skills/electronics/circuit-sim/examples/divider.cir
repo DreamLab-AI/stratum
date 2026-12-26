@@ -1,0 +1,6 @@
+Divider: 5 V across two 10 kilohm resistors
+V1 in 0 5
+R1 in out 10k
+R2 out 0 10k
+.op
+.end

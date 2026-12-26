@@ -1,0 +1,22 @@
+stratum-slice 0.1.0
+First-party Stratum command, MIT OR Apache-2.0. Source-only: it installs
+into a workspace image beside an OrcaSlicer layer and is not packed as a
+standalone archive.
+
+The selector and runner are this project's own. Their workflow and
+profile-resolution rules derive from the print skill of text-to-cad
+v0.11.8 (Thompson Labs LLC, MIT); that notice is in LICENSE-UPSTREAM.
+
+OrcaSlicer (AGPL-3.0) and its vendor profiles are separate build inputs
+and are not in this repository. stage-worker.sh accepts only the 2.5.4
+Linux release, by digest. Keep OrcaSlicer's licence and source offer,
+and the notices of the runtime libraries you add, with any image you
+distribute.
+
+Validation when published here: the profile tests on Linux. The test
+that drives OrcaSlicer (tests/release.rs, ignored by default) and
+stage-worker.sh need the 2.5.4 release and were not run for this
+publication. In the private project this came from, the OrcaSlicer test
+and the same staging steps (then part of that project's image build)
+passed on 17 December 2026; stage-worker.sh has not been run as the
+standalone script published here.

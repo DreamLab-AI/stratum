@@ -1,0 +1,9 @@
+{
+  "name": "slot_index",
+  "version": 1,
+  "description": "Wrap a signed event offset into one of five rotating slots.",
+  "example": {
+    "input": -6,
+    "expected": 4
+  }
+}

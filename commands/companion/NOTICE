@@ -1,0 +1,44 @@
+stratum-companion 0.1.1
+First-party Stratum command, AGPL-3.0-only. Source-only.
+
+Written in December 2026 in the project Stratum was built for and
+published here with its package metadata and documents adapted. The
+command's code was unchanged in 0.1.0; two timing margins in its tests
+were widened after they failed intermittently on a loaded machine; the
+skill's direct example names a newer model.
+
+0.1.1 changes one thing: `result` prints the answer without carriage
+returns, bidirectional controls and invisible format characters. The
+stored answer and the digest `status` reports are not changed.
+
+The Agentbox skill of the same name, which this replaces, was an
+adaptation of OpenAI's Codex plugin for Claude Code (Apache-2.0). This
+command and skill share that name and some of its command names
+(status, result and cancel as subcommands; review and rescue as modes)
+and carry no code or text from the plugin.
+
+It starts one of two programs and links neither: OpenAI's `codex`
+command-line client for the direct route, or the stratum command-line
+client for the managed route. Neither is included. Codex is OpenAI's
+product and a member's use of it is under their own agreement with
+OpenAI; this command is not affiliated with or endorsed by OpenAI.
+
+`plan`, `status`, `result` and `cancel` send nothing. `run` starts one
+client once per approved plan and gives it the frozen prompt: the
+selected source lines with their relative paths and line numbers, the
+question, the mode and fixed instructions. What the client adds, and
+how many requests it makes, is outside this command.
+
+On the direct route the prompt goes to the provider through the member's own
+Codex login. On the managed route it goes through the signed member
+client to a model application and a credential broker on the member's
+node; neither of those is published in this repository.
+
+The command holds no credential, API key or endpoint.
+
+Validation when published here, 25 December 2026, Linux 7.3 x86-64:
+the seven tests (six when first published, one added in 0.1.1),
+which use shell fixtures in place of both clients. No
+request was sent to OpenAI, a node or a model; the real `codex` client
+was run only to print its version and model list and was never started
+by this command; no workspace image or host deployment was tested.

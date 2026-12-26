@@ -9,7 +9,11 @@ Stratum is a general node for member-owned pods and independently installed appl
 | Question | Decisions |
 |---|---|
 | What must every node enforce? | D01–D04 deployment and authority, D06–D08 recovery and federation ([D25 host services for a member](host-reconciler.md) and [D26 their retirement](member-retirement.md), both drafts), D10–D12 identity and trust, D14 cryptography, [D27 the gateway's tool routes](gateway-tools.md) (agreed, released in `0.1.0-alpha.30`, not run on a host) |
+<<<<<<< HEAD
 | How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D28 the browser client and voice](browser-client.md) (draft; its browser attach core released in `0.1.0-alpha.30`), [D20 extension boundaries and D21 builds](extensions.md), [D29 published skill modules](skill-modules.md) (released in `0.1.0-alpha.30`, not mounted on a host), [D30 private window views](window-views.md) (accepted; built on `main` after `0.1.0-alpha.30`, unreleased), [D31 opt-in session voice](session-voice.md) (accepted; built on `main` after `0.1.0-alpha.30`, off by default, unreleased), [D32 optional hook modules](hook-modules.md) (proposed; not built), [D33 the kanban agent responder](agent-responder.md) (proposed; built as a library, simulation only, nothing starts it), [D35 federated cyber-response sidecar](cyber-response-sidecar.md) (proposed; contract scaffold only) |
+=======
+| How do I add a capability? | D05 package model, D09 sessions, D15 profiles, D16 memory, D17 mounts, [D28 the browser client and voice](browser-client.md) (draft; its browser attach core released in `0.1.0-alpha.30`), [D20 extension boundaries and D21 builds](extensions.md), [D29 published skill modules](skill-modules.md) (released in `0.1.0-alpha.30`, not mounted on a host), [D30 private window views](window-views.md) (accepted; built on `main` after `0.1.0-alpha.30`, unreleased), [D31 opt-in session voice](session-voice.md) (accepted; built on `main` after `0.1.0-alpha.30`, off by default, unreleased), [D32 optional hook modules](hook-modules.md) (proposed; not built), [D33 the kanban agent responder](agent-responder.md) (proposed; built as a library, simulation only, nothing starts it), [D36 first-party add-ons](addons.md) (accepted; usage and diagrams in tree) |
+>>>>>>> origin/main
 | How does the existing estate move? | D13 capability choices, [D22 transfer and D23 fleet retirement](agentbox-retirement.md) |
 
 **Amendment of 16 December 2026.** D20 and D21 apply to general Stratum. D22 and D23 apply only to the Agentbox deployment. D07 now uses two Stratum nodes for acceptance. Earlier inventories, host reports and handoffs describe their recorded revisions.
@@ -61,6 +65,8 @@ Stratum is a general node for member-owned pods and independently installed appl
 - **D26** (draft; none). The host script and its README said a member's directories go with their purge. No purge removes them, or the member's memory database; both now say so.
 - **D31** (accepted 23 December 2026; complete; inactive). Built on `main` after `0.1.0-alpha.30`, off by default, unreleased and not run on a host.
 
+**Amendment of 24 December 2026 (D36, first-party add-ons).** The operator directed that the add-ons one project built against Stratum (skills, workspace commands, sidecar applications, jobs and generic providers) are published in this repository, outside the core build, and that the project then consumes them by the published route like any other deployment. [D36](addons.md) defines the layout, the gate each add-on passes before it is copied here and the order of work. It settles where published workspace commands live, which [D29](skill-modules.md) left open. By 26 December 2026 phases 1 and 2 had published 23 command families and brought the modules to seventeen with 64 skills; [the record](addons.md#progress-and-practice-at-26-december-2026) lists what was published, the practice settled since and what is still open. Apart from `stratum-usage` 0.2.0 on crates.io, nothing published under D36 has been released, and none of it has run on a host.
+
 ## Node decisions
 
 | Decision | Choice and reason | Alternative considered, consequence and review trigger |
@@ -88,6 +94,10 @@ Stratum is a general node for member-owned pods and independently installed appl
 - **D30, private window views** ([page](window-views.md)): accepted, after its Docker test was run again on a host ([evidence](../evidence/d30-docker.md)). It may ship in the next release. The host cases on its page, through the gate and with the deployed image, are still to run before a client offers it.
 - **D31, opt-in session voice** ([page](session-voice.md)): accepted. It stays off by default and has not been run on a host.
 - D22's second-member rule, which was awaiting the choice between a declared hub `scope` and a documented operator rule, was ruled on 20 December 2026 (above).
+
+**Ruled by the owner (25 December 2026).** Both are designs only; nothing in either is built, released or switched on by the ruling.
+- **D37, a room for the objects members make** ([page](object-room.md)): accepted. A headset room, belonging to VisionClaw's client, shows the 3D objects a member's skills make and holds in the member's pod. A spoken request goes to the member's own assistant session (D31). A fast draft engine answers first, and exact tools run only on request. The page's undecided points stay open.
+- **D38, one record for things that are made, simulated and touched** ([page](physical-objects.md)): accepted. Shapes, CAD, printing, physics, the object room and the haptic arm share D37's object record, with typed representations and a stated standing (draft, engineered, simulated, measured), and keep their separate runtimes. The page's undecided points stay open.
 
 **D13 · Agentbox capability disposition.** [D22](agentbox-retirement.md) applies these choices to the running estate. Stratum makes no parity commitment, so each capability Agentbox has and Stratum would otherwise drop silently gets a recorded answer.
 

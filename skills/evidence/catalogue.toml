@@ -1,7 +1,8 @@
 # Stratum skill module `evidence` (docs/design/skill-modules.md, D29).
 #
-# Citation checks on local files, and PDF signing. Third-party text keeps its
-# licence beside it.
+# Citation checks on local files, UK and EU legal research built on them, and
+# PDF signing. The legal adapters go online only when asked, to the hosts
+# listed. Third-party text keeps its licence beside it.
 #
 # Select it when building a store:
 #
@@ -17,9 +18,29 @@ class = "toolchain"
 commands = ["node", "pandoc", "pdftotext"]
 
 [[skill]]
+name = "eu-ai-act"
+action = "keep"
+class = "toolchain"
+commands = ["node"]
+egress_hosts = ["publications.europa.eu"]
+
+[[skill]]
 name = "pdf-signing"
 action = "keep"
 class = "toolchain"
 commands = ["pdfsig", "python3"]
 egress_hosts = ["timestamp.digicert.com"]
 python = ["pyhanko", "cryptography", "requests", "PIL", "asn1crypto", "pyhanko_certvalidator"]
+
+[[skill]]
+name = "uk-legal"
+action = "keep"
+class = "toolchain"
+commands = ["node", "pandoc", "pdftotext"]
+egress_hosts = ["caselaw.nationalarchives.gov.uk", "www.legislation.gov.uk"]
+
+[[skill]]
+name = "paper-orchestra"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-papers"]

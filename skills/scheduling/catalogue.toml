@@ -1,0 +1,18 @@
+# Stratum skill module `scheduling` (docs/design/skill-modules.md, D29).
+#
+# Putting a member application on a schedule: choosing a calendar or an
+# interval, checking it, pausing and withdrawing it, and reviewing the
+# timing of jobs moved from an earlier scheduler.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/scheduling --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "scheduled-jobs"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-schedule-review"]

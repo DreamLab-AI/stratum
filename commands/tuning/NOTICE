@@ -1,0 +1,27 @@
+stratum-tune 0.1.0
+First-party Stratum command, AGPL-3.0-only, written in December 2026 in
+the project Stratum was built for. Published here with its package
+metadata and documents adapted and one change to the code: it refuses to
+start a phase when its temporary storage is mounted noexec, where before
+every call faulted and the phase was spent.
+
+A comparison is decided by the exact one-sided paired sign test and the
+win, loss, tie and fault tally of the crate pairwise-gate 0.1.0, MIT OR
+Apache-2.0, which this command depends on at an exact version. The veto
+on any lost task and the blocking of a comparison by a fault are applied
+by this command on that tally.
+
+The run file and the report carry objects for a separate review
+application that is not published here. Nothing in this command contacts
+it.
+
+The target program a trial scores runs with the caller's permissions. A
+temporary working directory and HOME do not confine it, and a process it
+leaves behind is not stopped: run a trial only on a reviewed target, in a
+worker with suitable limits.
+
+Validation when published here, 25 December 2026, Linux 7.3 x86-64: the
+four integration tests, and the skill's offline rehearsal run as written
+with the stratum-skills 0.1.0-alpha.30 installed in that workspace. No
+workspace image or host deployment was tested, and no trial was run
+against a model.

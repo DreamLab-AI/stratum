@@ -1,0 +1,15 @@
+references/spss-syntax.md is the output of `syntax-help` from StatCraft
+0.4.3 (https://github.com/kobaltgit/StatCraft, revision
+a3ff3dde865faa6f8a32d51a4bebb9075b33bd49), less two trailing blank lines.
+It is under the Apache License, Version 2.0 or the MIT License; both
+texts are beside this file. StatCraft's notice follows:
+
+    StatCraft
+    Copyright (c) 2026 StatCraft Contributors
+
+    This product includes software developed as part of the ArtCraft /
+    storytold ecosystem.
+    Licensed under the Apache License, Version 2.0 or the MIT License.
+
+SKILL.md was written for Stratum and is AGPL-3.0-only.
+SPSS is a trademark of IBM; StatCraft and this skill are not affiliated with IBM.

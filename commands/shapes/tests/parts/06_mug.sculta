@@ -1,0 +1,3 @@
+_b = cyl(0.5,1.0,segs=32,z0=0) | shell(0.08, open_top=true)
+_h = arc_tube(center=(0.48,0,0.5), rx=0.26, rz=0.28, start=-85, end=85, r=0.065)
+mug = _b | add(_h)

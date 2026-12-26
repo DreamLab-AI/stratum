@@ -1,0 +1,47 @@
+MIT License
+
+Copyright (c) 2026 Mike (open-legal-products/mike-workflows), including work by
+  Open Legal Products, Victor Wang, Anna Guo, Lee Czocher, Polina Chtchelok and
+  Wiesław Mazur / MateMatic Solutions
+Copyright (c) 2026 DreamLab AI (England and Wales adaptation, scripts/)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+Also adapted
+
+references/contract-review.md adapts the playbook reviewer of
+open-legal-products/mike (MIT, Copyright (c) 2026 Open Legal Products, Inc.).
+
+references/review-checklists.md and references/uk-gdpr.md draw, through the
+Mike workflows named above, on Wiesław Mazur's adaptations, one of which he
+describes as a clean-room adaptation of gregmos/memoforge (MIT).
+
+--------------------------------------------------------------------------------
+Sources quoted
+
+Legislation and its annotations are quoted from legislation.gov.uk and contain
+public sector information licensed under the Open Government Licence v3.0
+(https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
+Judgments are quoted from Find Case Law under the Open Justice Licence
+(https://caselaw.nationalarchives.gov.uk/open-justice-licence). Court rules,
+practice directions and court guides are Crown copyright and are quoted under
+the Open Government Licence. Short passages of regulators' guidance are quoted
+with their source beside them, for comment and review; they remain the
+copyright of their publishers.

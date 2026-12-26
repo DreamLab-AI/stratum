@@ -1,0 +1,2 @@
+units("mm")
+plate = box(100,100,4,z0=0) | cut(cyl(1.5,10), at=[(x*8-44, y*8-44, 2) for x in range(12) for y in range(12)])

@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "stratum-sandbox"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Confine an untrusted program with Landlock and seccomp before starting it"
+repository = "https://github.com/DreamLab-AI/stratum"
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+landlock = "0.4"
+libc = "0.2"
+rustix = { version = "1", features = ["process"] }
+seccompiler = "0.5"
+
+[lints.rust]
+unsafe_code = "forbid"

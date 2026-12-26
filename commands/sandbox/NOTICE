@@ -1,0 +1,13 @@
+stratum-sandbox 0.1.0
+First-party Stratum library, AGPL-3.0-only, written for this repository in
+December 2026. It began as the sandbox module of commands/shapes and was
+moved here unchanged in behaviour so that a second command could share it;
+read-only directories, a file size limit and named environment variables
+were added at the same time.
+
+It uses the landlock, seccompiler and rustix crates and contains no code
+from them.
+
+Validation on 25 December 2026, Linux 7.3 x86-64: its own unit and
+documentation tests, and the sandbox probes of commands/shapes and
+commands/electronics behind their open-jail feature. aarch64 was not tested.

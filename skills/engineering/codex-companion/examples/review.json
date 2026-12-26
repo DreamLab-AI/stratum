@@ -1,0 +1,11 @@
+{
+  "mode": "review",
+  "question": "Does this return enough slots for a final partial group? Identify invalid inputs and suggest tests.",
+  "model": "gpt-6.3-astra",
+  "timeout_seconds": 120,
+  "input_bytes": 8192,
+  "answer_bytes": 4096,
+  "files": [
+    {"path": "slots.rs", "first": 2, "last": 4}
+  ]
+}

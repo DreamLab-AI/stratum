@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "stratum-companion"
+version = "0.1.1"
+edition = "2021"
+publish = false
+description = "Freeze approved source excerpts into a single-use plan and ask Codex, or a managed model route, for one second opinion"
+repository = "https://github.com/DreamLab-AI/stratum"
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rustix = { version = "1", features = ["fs","process"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"

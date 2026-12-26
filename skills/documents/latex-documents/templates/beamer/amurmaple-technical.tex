@@ -1,0 +1,29 @@
+\documentclass{beamer}
+\usetheme[rule,leftframetitle]{Amurmaple}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single}
+\title{Checking a sample mean}
+\author{Example project}
+\date{}
+\begin{document}
+\begin{frame}
+\titlepage
+\end{frame}
+\begin{frame}[fragile]{Check a notebook result}
+\begin{lstlisting}[language=Python]
+from statistics import mean
+
+readings = [2, 4, 6]
+assert mean(readings) == 4
+\end{lstlisting}
+The assertion fails when the reported value differs from the calculation.
+\end{frame}
+\begin{frame}[fragile]{Cross-check with SQL}
+\begin{lstlisting}[language=SQL]
+WITH readings(x) AS (VALUES (2), (4), (6))
+SELECT count(*), avg(x)
+FROM readings;
+\end{lstlisting}
+Expect three readings with a mean of four.
+\end{frame}
+\end{document}

@@ -1,8 +1,8 @@
 # Stratum skill module `engineering` (docs/design/skill-modules.md, D29).
 #
-# Engineering workflows that need only a checkout and public tools:
+# Engineering workflows that need only a checkout and public toolchains:
 # documentation checks, skill authoring, structural code search, planning from
-# requirements and Jujutsu.
+# requirements, Rust, WebAssembly, Jujutsu and a complexity review.
 #
 # Select it when building a store:
 #
@@ -18,6 +18,18 @@ class = "toolchain"
 commands = ["jj", "git"]
 
 [[skill]]
+name = "autoresearch"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-experiment", "git", "timeout"]
+
+[[skill]]
+name = "bhil-methodology"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-plan"]
+
+[[skill]]
 name = "codebase-memory"
 action = "keep"
 class = "toolchain"
@@ -26,10 +38,35 @@ mcp = ["codebase-memory"]
 tier0 = true
 
 [[skill]]
+name = "codex-companion"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-companion", "codex"]
+egress_hosts = ["chatgpt.com"]
+
+[[skill]]
 name = "docs-alignment"
 action = "keep"
 class = "toolchain"
 commands = ["git"]
+
+[[skill]]
+name = "expel-lesson-extractor"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-candidates"]
+
+[[skill]]
+name = "lazy-fetch"
+action = "keep"
+class = "toolchain"
+commands = ["git", "stratum-chain"]
+
+[[skill]]
+name = "skill-tuning"
+action = "keep"
+class = "toolchain"
+commands = ["bash", "jq", "stratum-skills", "stratum-tune"]
 
 [[skill]]
 name = "prd2build"
@@ -37,7 +74,60 @@ action = "keep"
 class = "prompt"
 
 [[skill]]
+name = "provenance-tracking"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-provenance"]
+
+[[skill]]
+name = "rust-development"
+action = "keep"
+class = "toolchain"
+commands = ["rustc", "cargo", "rustfmt", "clippy-driver"]
+
+[[skill]]
+name = "security-testing"
+action = "keep"
+class = "toolchain"
+commands = ["gitleaks", "semgrep", "stratum-review", "trivy"]
+
+[[skill]]
 name = "skill-builder"
 action = "keep"
 class = "toolchain"
 commands = ["stratum-skills"]
+
+[[skill]]
+name = "stream-chain"
+action = "keep"
+class = "toolchain"
+commands = ["bash", "jq", "stratum-chain"]
+
+[[skill]]
+name = "token-audit"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-usage"]
+
+[[skill]]
+name = "tree-search-coder"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-candidates", "python3"]
+
+[[skill]]
+name = "vanity-engineering-review"
+action = "keep"
+class = "prompt"
+
+[[skill]]
+name = "voyager-skill-library"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-candidates", "python3", "sha256sum"]
+
+[[skill]]
+name = "wasm-js"
+action = "keep"
+class = "toolchain"
+commands = ["sh", "rustc", "cargo", "wasm-bindgen", "node"]

@@ -1,0 +1,2 @@
+* A small-signal diode for the include test.
+.model dsmall d(is=2.5n n=1.8 rs=0.6 cjo=4p)

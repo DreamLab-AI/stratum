@@ -1,0 +1,30 @@
+# Stratum skill module `ontology` (docs/design/skill-modules.md, D29).
+#
+# Authoring, enriching and querying an ontology kept as Obsidian Markdown,
+# through the ontomark command. The optional reader is in
+# commands/ontology (docs/design/addons.md, D36).
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/ontology --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "ontology-core"
+action = "keep"
+class = "toolchain"
+commands = ["ontomark"]
+
+[[skill]]
+name = "ontology-enrich"
+action = "keep"
+class = "toolchain"
+commands = ["ontomark"]
+
+[[skill]]
+name = "ontology-augment"
+action = "keep"
+class = "toolchain"
+commands = ["ontomark"]

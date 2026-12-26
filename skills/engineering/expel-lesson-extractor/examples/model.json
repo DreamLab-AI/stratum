@@ -1,0 +1,8 @@
+{
+  "origin": "https://node.invalid",
+  "installation": "0123456789abcdef0123456789abcdef",
+  "revision": 2,
+  "data_class": "public",
+  "cost_bound_microusd": 200000,
+  "branches": 1
+}

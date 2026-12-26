@@ -1,0 +1,12 @@
+rules:
+  - id: review-auth-logging
+    languages: [python]
+    severity: WARNING
+    message: Review whether this log exposes an authentication value.
+    patterns:
+      - pattern-either:
+          - pattern: print(..., $VALUE, ...)
+          - pattern: logging.$METHOD(..., $VALUE, ...)
+      - metavariable-regex:
+          metavariable: $VALUE
+          regex: '^(password|access_token|api_key)$'

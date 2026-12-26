@@ -1,0 +1,19 @@
+stratum-candidates 0.1.0
+First-party Stratum command, AGPL-3.0-only. Source-only: its tests read
+the examples of three skills under skills/engineering, so it builds in
+the Stratum tree and is not packed as a standalone archive.
+
+The three workflows take their names and general ideas from published
+research: best-of-N tree search over candidate programs, the skill
+library of Voyager (Wang et al., 2023) and the insight extraction of
+ExpeL (Zhao et al., 2023). No code or text from those projects is
+included.
+
+The command runs reviewed Python in fresh interpreter processes with
+resource limits. That is not a security sandbox; its README says what
+it does not isolate.
+
+Validation when published here: the offline tests on Linux with Python 3.
+Not run: the two tests that need a pair of disposable member memory
+servers, and generation through a model application, which this
+repository does not publish.

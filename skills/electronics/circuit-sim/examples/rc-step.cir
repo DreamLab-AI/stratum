@@ -1,0 +1,7 @@
+RC step response: 10 to 90 per cent rise is 2.2 RC = 220 us
+V1 in 0 pulse(0 1 0 1n 1n 5m 10m)
+R1 in out 1k
+C1 out 0 100n
+.tran 5u 2m
+.measure tran trise trig v(out) val=0.1 rise=1 targ v(out) val=0.9 rise=1
+.end

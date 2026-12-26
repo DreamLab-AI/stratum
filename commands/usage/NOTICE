@@ -1,0 +1,10 @@
+stratum-usage 0.2.0
+First-party Stratum command, AGPL-3.0-only. Source and synthetic examples
+were reviewed in https://github.com/DreamLab-AI/stratum/pull/208.
+The scoring defaults follow Agentbox as described in README.md.
+For corresponding source use this package and its Cargo.lock, or retrieve
+commands/usage at the git revision in .cargo_vcs_info.json. Build on Linux
+with cargo build --release --locked. Retain the source, locked dependency
+sources and their licence notices with redistributed builds.
+
+Validation covers synthetic logs on Linux. No live workspace or host deployment was tested.

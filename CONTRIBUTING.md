@@ -26,6 +26,10 @@ Shell scripts under `deploy/`, `scripts/` and `crates/` are checked with `shellc
 - [`docs/expectations/`](docs/expectations/) holds the acceptance contracts. Each step is built and checked against its contract, and the contracts cite review findings by ID.
 - [`docs/evidence/`](docs/evidence/) holds dated records of host runs. Do not edit them after the fact.
 
+## Add-ons
+
+Skills, workspace commands, sidecar applications, jobs and providers are add-ons, not core. [D36](docs/design/addons.md) says where each lives, that none joins the root Cargo workspace, and what an add-on must pass before its first commit here: a full independent reading, recorded provenance, a build from a clean checkout and a statement of what was not checked.
+
 ## Security
 
 Report vulnerabilities as described in [`SECURITY.md`](SECURITY.md), not in public issues.

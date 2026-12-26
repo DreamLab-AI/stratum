@@ -1,0 +1,39 @@
+\documentclass{beamer}
+\usetheme[sidebar,leftframetitle]{Amurmaple}
+\usepackage{algorithmic,booktabs}
+\usepackage[backend=biber,style=numeric]{biblatex}
+\addbibresource{references.bib}
+\title{Checking a sample mean}
+\author{Example project}
+\date{}
+\begin{document}
+\begin{frame}
+\titlepage
+\end{frame}
+\begin{frame}{Method}
+We check the arithmetic mean against a standard library implementation~\cite{pythonstats}.
+\begin{algorithmic}[1]
+\STATE Set $s=0$ for a nonempty series of $n$ readings
+\FOR{$i=1$ to $n$}
+\STATE $s \leftarrow s + x_i$
+\ENDFOR
+\RETURN $s/n$
+\end{algorithmic}
+\end{frame}
+\begin{frame}{Validation}
+\centering
+\begin{tabular}{lrr}
+\toprule
+Sample & Sum & Mean \\
+\midrule
+$2, 4, 6$ & 12 & 4 \\
+$2, 4, 9$ & 15 & 5 \\
+\bottomrule
+\end{tabular}
+\par\medskip
+Synthetic examples test arithmetic only.
+\end{frame}
+\begin{frame}[allowframebreaks]{References}
+\printbibliography
+\end{frame}
+\end{document}

@@ -1,0 +1,24 @@
+{
+  "run_sha256": "e4336defbb69a8d97a5ccd4359a3598d7e7a3ea3b337b40c38bc7bf72b1e6eee",
+  "summary": {
+    "scope": "rust",
+    "success": true,
+    "events": [
+      {
+        "step": 1,
+        "tool": "compile",
+        "status": "pass"
+      },
+      {
+        "step": 2,
+        "tool": "test",
+        "status": "wrong"
+      },
+      {
+        "step": 3,
+        "tool": "test",
+        "status": "pass"
+      }
+    ]
+  }
+}

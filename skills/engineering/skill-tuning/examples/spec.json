@@ -1,0 +1,90 @@
+{
+  "series": "woodland",
+  "seed": "---\nname: example\ndescription: Map trees.\n---\nSurvey woodland.",
+  "replicates": 3,
+  "timeout_seconds": 5,
+  "max_calls": 87,
+  "train": [
+    {
+      "id": "a0",
+      "input": "woodland",
+      "expected": {
+        "found": true
+      }
+    },
+    {
+      "id": "a1",
+      "input": "plants",
+      "expected": {
+        "found": true
+      }
+    }
+  ],
+  "validation": [
+    {
+      "id": "b0",
+      "input": "botany",
+      "expected": {
+        "found": true
+      }
+    },
+    {
+      "id": "b1",
+      "input": "accounting",
+      "expected": {
+        "found": false
+      }
+    }
+  ],
+  "test": [
+    {
+      "id": "c0",
+      "input": "foliage",
+      "expected": {
+        "found": true
+      }
+    },
+    {
+      "id": "c1",
+      "input": "shrubs",
+      "expected": {
+        "found": true
+      }
+    },
+    {
+      "id": "c2",
+      "input": "canopy",
+      "expected": {
+        "found": true
+      }
+    },
+    {
+      "id": "c3",
+      "input": "roots",
+      "expected": {
+        "found": true
+      }
+    },
+    {
+      "id": "c4",
+      "input": "seedlings",
+      "expected": {
+        "found": true
+      }
+    },
+    {
+      "id": "c5",
+      "input": "map",
+      "expected": {
+        "found": true
+      }
+    },
+    {
+      "id": "c6",
+      "input": "trees",
+      "expected": {
+        "found": true
+      }
+    }
+  ]
+}
