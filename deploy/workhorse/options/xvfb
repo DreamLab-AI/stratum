@@ -1,4 +1,4 @@
 USER root
-RUN export PATH=/usr/sbin:/sbin:$PATH; apt-get update && apt-get install -y --no-install-recommends xvfb xauth && rm -rf /var/lib/apt/lists/*
+RUN export PATH=/usr/sbin:/sbin:$PATH; apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends xvfb xauth && rm -rf /var/lib/apt/lists/*
 USER 65532:65532
 RUN xvfb-run -a true

@@ -1,9 +1,9 @@
 USER root
 RUN export PATH=/usr/sbin:/sbin:$PATH; set -eu; test "$(dpkg --print-architecture)" = amd64; \
-    apt-get update; apt-get install -y --no-install-recommends adb openjdk-17-jdk-headless; \
+    apt-get -o Acquire::Check-Valid-Until=false update; apt-get install -y --no-install-recommends adb openjdk-17-jdk-headless; \
     rm -rf /var/lib/apt/lists/*; \
     curl -fsSL https://dl.google.com/android/repository/android-ndk-r27d-linux.zip -o /tmp/ndk.zip; \
-    echo '22105e410cf29afcf163760cc95522b9fb981121  /tmp/ndk.zip' | sha1sum -c -; \
+    echo '601246087a682d1944e1e16dd85bc6e49560fe8b6d61255be2829178c8ed15d9  /tmp/ndk.zip' | sha256sum -c -; \
     unzip -q /tmp/ndk.zip -d /opt; rm /tmp/ndk.zip
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 ANDROID_NDK_HOME=/opt/android-ndk-r27d ANDROID_NDK_ROOT=/opt/android-ndk-r27d
 RUN set -eu; . /etc/stratum/toolchain.env; \

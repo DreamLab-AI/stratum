@@ -13,3 +13,5 @@ bash deploy/workhorse/options/append.sh "$release/context/Dockerfile" cuda nsigh
 * `cargo-deny` adds Cargo dependency policy checks.
 
 Build with network access to the selected upstream package repositories and review NVIDIA and Android distribution terms before sharing images. These options grant no GPU, profiling or USB permissions. Run hardware checks after deployment on an authorized node.
+
+Debian packages come from the image's own dated snapshot. NVIDIA has no such snapshot: the four packages named here are pinned to a version, but what they depend on is the newest of the 13.4 line in NVIDIA's index on the day of the build. So two builds of one revision can differ there, an exception to D01. The Android archive, cargo-ndk and cargo-deny are pinned. Naming an option twice in separate runs is refused.
