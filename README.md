@@ -26,6 +26,20 @@ Press **1** for federation, **2** for the capybara, **V** for the next pose, **3
 
 **Rust** · **AGPL-3.0-only** · [Alpha.31 release](https://github.com/DreamLab-AI/stratum/releases/tag/v0.1.0-alpha.31) · [Host results](#maturity)
 
+**What changed in alpha.31.** The optional catalogue grew from 12 to 64 skills. The [module list](skills/README.md) shows what an operator can build. Check the workspace commands as well as the skills before planning a session. The [host results](#maturity) cover earlier releases.
+
+## Hand a review to another member
+
+Suppose a build finishes after you disconnect. Attach again, save the report in a pod folder and grant the review application access to that folder. Keep the source checkout and unrelated notes outside the grant. Give the reviewer access through an authorised client. They can read the exported evidence without attaching to your terminal.
+
+| If the reviewer can… | Check next |
+|---|---|
+| Sign in but cannot open the report | Which identity holds the grant, which folder it covers and whether the application is approved |
+| Read the report but cannot repeat the check | The revision, command, tool versions and optional modules on the second node |
+| See host activity but cannot find the result | The job output and its destination. Telemetry shows resource use and cannot tell you whether the test passed. |
+
+[SystemScape](https://github.com/DreamLab-AI/systemscape) can read a mounted federation feed. The [forum kit](https://github.com/DreamLab-AI/nostr-rust-forum) can collect a signed review. Each needs its own configuration.
+
 ## At a glance
 
 [Your pod](#your-pod-under-your-key) · [Vault sync](#notes-that-follow-you) · [Sealed jobs](#applications-as-sealed-jobs) · [AI workspaces](#ai-coding-workspaces) · [Skills and extensions](#skills-and-extensions) · [Federation](#nodes-that-talk-to-each-other) · [Operations](#operations-you-can-account-for)
