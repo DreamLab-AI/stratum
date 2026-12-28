@@ -92,6 +92,45 @@ Steps 1 to 3 need no headset, no GPU and no bench.
 - **Universal Scene Description as the record.** It can hold all of this, but only the simulator reads it here, and it would put a large dependency in the headset and the workspace for no gain today. A `usd` representation can be added later as one more kind.
 - **Letting the fastest engine's output stand in for the exact one.** The standing field exists to prevent this.
 
+## Proposed amendment of 28 December 2026: a lesson as a representation
+
+**Proposed. Not accepted and not built.** The owner asked on 28 December 2026 that guided lessons feed the object room. The representation list above is closed until extended by decision, so this section states the extension and what it would need; it changes nothing above.
+
+**What exists.** The [`visualize`](../../skills/visualize/README.md) module (D36) builds a lesson with a third party's tool. A lesson is three files in one folder: a page (one offline HTML file with a Three.js scene, steps, controls and an evidence panel), its specification (JSON: the model, the steps, the claims and their sources) and, for a custom picture, its scene (JavaScript). The scene is redrawn by hand from the object's source and measurements. The tool loads no mesh and cannot export its scene as GLB, so a lesson's picture is not the object's `display`.
+
+**The proposal.** One more kind:
+
+| Kind | Typical file | Made by |
+|---|---|---|
+| `lesson` | The page (HTML), its specification (JSON) and its scene (JavaScript): how the thing works, step by step | The `visualize` skill |
+
+Its standing is `draft` and stays `draft`: a lesson is written and self-checked, and a second reader's review of it is recorded in the lesson's own review file, not as a standing. A lesson about a draft shape says the shape is a draft.
+
+**What a surface can do with one today.** A browser opens the page. The room cannot: it draws a GLB (D37), and a lesson has none.
+
+**What the room would need from a lesson** to walk a member round the object it already shows. The first four are in the specification now; the rest are not:
+
+| Field | In the specification today | Missing |
+|---|---|---|
+| Steps in order, each with a short title and its caption | `steps[].tab`, `title`, `narration` | Nothing |
+| What to highlight at each step | `steps[].focus`, a list of entity ids | A map from each entity id to a node of the object's `display` GLB. No engine names its nodes after a lesson's entities |
+| Labels to place | `steps[].callouts[]`, each a target entity and a label | The same map |
+| Controls the member may move, with ranges, and the readouts that follow | `parameters[]`, `model.equations[]` as expressions | An evaluator in the room for those expressions, or readouts computed ahead for a set of values |
+| A viewpoint at each step | A camera name that the scene's code defines | A position and a target in this page's convention (metres, Z up). Scenes use units of their own |
+| Narration audio | None: the module publishes no narration | Recorded audio per step, if narration is ever published |
+| What the lesson is about | Nothing | The object, the version and the SHA-256 of the `display` file the lesson's ids refer to |
+
+**Until this is decided** the skill writes nothing to a pod and invents no manifest. It keeps a lesson's files together and lists each with its path, media type, size and SHA-256, the four facts D37 asks of a file.
+
+**Not decided, in addition to the list above.**
+
+- Whether the list is extended at all, or a lesson stays outside the record as a document about an object.
+- Whether a lesson belongs to one object. Many lessons explain an idea and have no object.
+- Whether the room should instead show the page on a panel beside the object, which needs a web view in the headset client and none of the fields above.
+- Who writes the map from entities to nodes: the modelling skill when it names parts, or the lesson's author afterwards.
+
+*Evidence for this section.* Read and run on 28 December 2026: the tool at its pinned commit, one lesson built from a hand-written specification, and the page read for what it embeds. Not run: any page in a browser or a headset. Read, not run: the `cad`, `cad-render` and `cad-print` skills as published. Run with a Sculta older than the one the `shapes` module pins: the `sculta` skill's example, for its report and exports.
+
 ## Evidence so far
 
 Read on 25 December 2026: the physics provider's README, its skill and motion contract in the consuming project; the six CAD skills as published; VisionTouch's recorded state from October and November (its checkout was not available on this node); nixpilot's README, notices, architecture notes and tree. Run: the shapes engines only. Nothing on this page is built.

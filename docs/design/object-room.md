@@ -82,6 +82,10 @@ Steps 1 and 2 are testable in this repository. Steps 3 and 4 are VisionClaw work
 - **Bob.** Its binary is not verified against its source. It stays optional, and the room works without it.
 - **Deleting.** Whether withdrawing an object removes its files or only its manifest.
 
+## Proposed amendment of 28 December 2026: guided lessons
+
+**Proposed. Not accepted and not built.** The owner asked that guided lessons from the [`visualize`](../../skills/visualize/README.md) module feed this room. [D38](physical-objects.md#proposed-amendment-of-28-december-2026-a-lesson-as-a-representation) states the proposal: a `lesson` as one more representation of an object, listed in `files[]` like the others and never the one marked `display`, with the fields the room would need to step a member round the object it shows. This room draws a GLB and a lesson is an HTML page with no GLB, so nothing in the decision above changes and the room does not show a lesson. No manifest schema, publisher or reader exists yet for any representation; the lesson skill writes nothing to a pod.
+
 ## Rejected
 
 - **A voice-to-mesh service of its own.** It would be a second assistant with its own authority and no memory of the member's work. The member already has one.

@@ -1,0 +1,19 @@
+# The upstream tool this package was checked against. `stage.sh` reads this
+# file to fetch and verify the source archive and the tree it makes of it;
+# `stratum-visualize` embeds it and refuses a staged tree whose files do not
+# add up to `tree_sha256`.
+#
+# `tree_sha256` is the SHA-256 of the manifest `stage.sh` writes: every file
+# of the staged tree with its SHA-256, and every symbolic link with its
+# target. It is of the tree npm makes on Linux x86-64 from the archive and
+# lock file pinned here; change either and it must be taken again.
+
+[visualize]
+repository = "https://github.com/Aaryan1524/Visualize"
+version = "5.0.0"
+commit = "7acb74bc8aa800a1290f4f4fcf1f7b352c13e29b"
+licence = "MIT"
+archive_sha256 = "7be68e1756c3e67281d87e846259ee9720f6696ba2b5dc7a94fabea12263eb8c"
+lock_sha256 = "287133041adc985fe3504fbb2abe06095db88b34e4457c8d5c8dda0d5546e09b"
+tree_sha256 = "605aba88ae24342c59bd15f5e1b6be82c8ad8332e71f9e48dce10df1ddb9b6e2"
+node_major = "24"

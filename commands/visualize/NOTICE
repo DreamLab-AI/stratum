@@ -1,0 +1,58 @@
+stratum-visualize 0.1.0
+First-party Stratum command, AGPL-3.0-only, written for this repository in
+December 2026. It contains no code and no text from the tool it starts.
+
+It starts one separate program and links nothing of it:
+
+- Visualize 5.0.0, https://github.com/Aaryan1524/Visualize, MIT,
+  Copyright (c) 2026 Aaryan. stage.sh fetches the source archive of commit
+  7acb74bc8aa800a1290f4f4fcf1f7b352c13e29b (tag v5.0.0), checks its
+  SHA-256 against pins.toml, unpacks it without gallery/ and .github/ (but for two
+  pictures under gallery/previews that a tool reads) and
+  runs npm ci --ignore-scripts --omit=dev against the tool's own
+  package-lock.json, whose SHA-256 is also pinned. It then lists every
+  file of the tree with its SHA-256 and compares the digest of that list
+  with pins.toml; the command does the same before every run. npm's own
+  node_modules/.package-lock.json is removed; no other file is changed.
+
+  The 32 installed packages are MIT, ISC, BSD-3-Clause or Apache-2.0.
+  Twenty-nine hold their licence file. Three do not: puppeteer-core
+  25.19.0 and @puppeteer/browsers 3.3.0 (Apache-2.0, Copyright 2017
+  Google Inc.) and @esbuild/linux-x64 0.28.2 (MIT; the esbuild package
+  beside it holds the text). puppeteer-core also contains rxjs
+  (Apache-2.0), mitt, parsel-js and urlpattern-polyfill (MIT) in
+  lib/third_party, each file beginning with its own licence and copyright
+  lines. third-party/ in this directory holds the texts the packages
+  lack, fetched from each project's own publication (third-party/README.md
+  says where from); stage.sh puts them beside the tree and
+  `stratum-visualize notices tree` prints them. Anyone who passes the
+  staged tree on must keep its LICENSE, the licence files under
+  node_modules, and those texts. Among them is the licence of Go
+  1.26.5 (BSD-3-Clause, Copyright 2009 The Go Authors), whose runtime
+  is inside the esbuild program and whose notice esbuild's packages do
+  not carry.
+
+Neither the tool nor any package it installs is in this repository.
+
+A lesson the tool builds is one HTML file that embeds the tool's player
+and styles (MIT), Three.js (MIT), KaTeX where mathematics is set (MIT) and up to five fonts the
+tool bundles (Manrope, IBM Plex Mono, Playfair Display SC, Instrument
+Serif, Ballet; SIL Open Font License 1.1). The page carries none of their
+notices. `stratum-visualize notices` prints them from the staged tree, to
+be passed on with a lesson.
+
+Not staged and not started: the tool's narrator (kokoro-js, the
+Kokoro-82M ONNX model it downloads from huggingface.co at run time, and
+phonemizer, which is a build of eSpeak NG, GPL-3.0-or-later, under an
+Apache-2.0 label); any browser; the tool's gallery; its setup, publishing,
+live-server, MCP and usage-receipt scripts. README.md says why.
+
+Visualize's maintainer is not affiliated with this project and has not
+reviewed this command.
+
+Validation on 28 December 2026, Linux 7.3 x86-64, Node 22.23.3 with
+VISUALIZE_UNSUPPORTED_NODE=1 and no browser: staging twice to the same
+tree; the unit tests; the ignored tests that drive the staged tool; the tool's own tests (1,320 of 1,322
+passed; two need a browser); one hand-written lesson built to a single
+1,034,727-byte page with no outside reference. Node 24, a browser, a
+workspace image and aarch64 were not tested.

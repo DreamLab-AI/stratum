@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "stratum-visualize"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Start the tools of a staged, pinned Visualize 5.0.0 inside a workspace, and list a lesson's files"
+repository = "https://github.com/DreamLab-AI/stratum"
+license = "AGPL-3.0-only"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

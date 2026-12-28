@@ -6,7 +6,7 @@
 
 This is the first skill of a 3D printing bundle. It prepares a job and stops there: it never uploads a file to a printer or starts a print, and the workspace it runs in should have no route to one.
 
-**Not here yet.** Print orientation and support advice, material selection, resin printing, checking a part for printability before slicing, printer farm queues and monitoring a running print. A part's shape and its manufacturability checks belong to a modelling skill; this module starts from a finished mesh.
+**Not here yet.** Print orientation and support advice, material selection, resin printing, checking a part for printability before slicing, printer farm queues and monitoring a running print. A part's shape and its manufacturability checks belong to a modelling skill; this module starts from a finished mesh. A lesson that explains how a part works belongs to the `visualize` skill, in the module of that name; `cad-print` says so in a closing paragraph added here on 28 December 2026 and not in text-to-cad.
 
 **Needs.** OrcaSlicer is a native desktop application with a large library set. It is not in this repository: [commands/slicer](../../commands/slicer/README.md) stages one exact release, checked by digest, into a workspace image layer.
 

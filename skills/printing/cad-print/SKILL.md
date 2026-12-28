@@ -34,3 +34,5 @@ stratum-slice --printer 'Prusa MK4S 0.4 nozzle' \
 Read settings.json for the effective configuration and result.json, which OrcaSlicer writes, for what it reports about the run. Confirm material mapping, nozzle, temperatures, scale and usable bed area. Preview the actual toolpaths including supports, initial layer, tool changes, travel and custom start and end instructions. Automatic arrangement may move parts. State what remains unchecked when no preview is available. A successful slice does not establish physical suitability.
 
 Hand the member the local paths to model.gcode.3mf and each plate_N.gcode. For a Bambu workflow, hand over the archive for review in the member’s compatible application. Leave device selection and submission to the operator. Keep configuration files and logs private.
+
+A lesson that explains how the part works is the `visualize` skill's (module `visualize`). It is drawn from the model's dimensions, not from the mesh or the sliced job.

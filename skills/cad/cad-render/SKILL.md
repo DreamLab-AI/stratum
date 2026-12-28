@@ -178,6 +178,10 @@ minutes a frame, so keep draft samples low. EEVEE and Cycles disagree on translu
   `model.play`.
 - A render proves a picture, not a dimension: geometry is checked with `cad model snapshot`.
 
+A render can be the reference picture for a step-through lesson about the model, built by the
+`visualize` skill (module `visualize`). That skill redraws the model from its dimensions and
+loads neither the GLB nor the render.
+
 ## Resource use
 
 Run each final render separately to release memory. Record resolution, samples, device and elapsed time for the next estimate.

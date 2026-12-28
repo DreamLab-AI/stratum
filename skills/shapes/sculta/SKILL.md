@@ -110,4 +110,9 @@ Give the output paths, each part's closed/pieces/volume line, any warning or lin
 printed, and which renderer made the picture. On failure, quote the engine's message and the script
 line.
 
+To explain a part to someone, the `visualize` skill (module `visualize`) builds a step-through
+lesson as one HTML file. It does not load the GLB: it redraws the part from this script's
+dimensions with the preview PNG as its reference, and the lesson says what this page says of the
+part: a mesh model, not a toleranced or stress-checked one.
+
 Versions, licences and the comparison behind these notes: [references/provenance.md](references/provenance.md).
