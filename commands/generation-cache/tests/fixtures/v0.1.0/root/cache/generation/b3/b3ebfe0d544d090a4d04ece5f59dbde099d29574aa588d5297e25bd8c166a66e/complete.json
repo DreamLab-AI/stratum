@@ -1,0 +1,34 @@
+{
+  "outputs": {
+    "speech.txt": "176ca52906b001daa816562988464d2af4e18590a85bc7090e28ad3faccb7f8c",
+    "speech.wav": "254031a112cc2a80f1f4c031473318fd9884d3bce2345381e7979794ba64566f"
+  },
+  "request": [
+    "generation-request/1",
+    "comfyui",
+    {
+      "model": "sdxl-1.0",
+      "weights": [
+        "9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c",
+        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+      ]
+    },
+    {
+      "graph": {
+        "a": [
+          2.5,
+          null,
+          "é"
+        ],
+        "b": 1
+      },
+      "seed": 7
+    },
+    [
+      "a7b6e1c7554bd2d69eb0b0cd7a60905ad98b53a149856e85352e9b7e2684b0b6"
+    ],
+    "a prompt"
+  ],
+  "request_sha256": "b3ebfe0d544d090a4d04ece5f59dbde099d29574aa588d5297e25bd8c166a66e",
+  "schema": "generation-complete/1"
+}

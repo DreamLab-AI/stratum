@@ -1,0 +1,2 @@
+{"request_sha256":"4904c336ff1f57fc863c82a66db1b852783857656257c5c8d76e4e87c1319b42","provider":"pocket","model":"m","tier":"local","cache":"miss","cost_usd":0.0,"gpu_seconds":null,"output_sha256":"254031a112cc2a80f1f4c031473318fd9884d3bce2345381e7979794ba64566f","data_classes":[]}
+{"request_sha256":"b3ebfe0d544d090a4d04ece5f59dbde099d29574aa588d5297e25bd8c166a66e","provider":"comfyui","model":"sdxl-1.0","tier":"local","cache":"miss","cost_usd":0.25,"gpu_seconds":1.5,"output_sha256":"176ca52906b001daa816562988464d2af4e18590a85bc7090e28ad3faccb7f8c","data_classes":[]}

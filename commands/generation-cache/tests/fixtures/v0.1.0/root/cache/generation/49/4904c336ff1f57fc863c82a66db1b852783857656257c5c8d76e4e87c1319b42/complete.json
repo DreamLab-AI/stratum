@@ -1,0 +1,18 @@
+{
+  "outputs": {
+    "speech.wav": "254031a112cc2a80f1f4c031473318fd9884d3bce2345381e7979794ba64566f"
+  },
+  "request": [
+    "generation-request/1",
+    "pocket",
+    {
+      "model": "m",
+      "weights": []
+    },
+    {},
+    [],
+    "hi"
+  ],
+  "request_sha256": "4904c336ff1f57fc863c82a66db1b852783857656257c5c8d76e4e87c1319b42",
+  "schema": "generation-complete/1"
+}

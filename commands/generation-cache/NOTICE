@@ -1,0 +1,44 @@
+generation-cache 0.2.0
+First-party library with a command-line entry, Apache-2.0 (LICENSE, beside
+this file). It keeps that licence inside the Stratum repository, whose default
+is AGPL-3.0-only: docs/design/addons.md (D36, section 2) says an add-on
+already offered under Apache-2.0 keeps it and carries its text.
+
+Where it came from. Version 0.1.0 was published to crates.io on 29 November
+2026 from the repository Stratum's add-ons were first written in, which is now
+private. That history is not carried here. This directory starts from the
+0.1.0 package itself, which anyone can download from crates.io and compare:
+LICENSE, src/args.rs and the unit tests at the end of src/lib.rs and
+src/root.rs are byte for byte the package's. Everything else differs from it
+as CHANGELOG.md describes. No third-party text or code is carried.
+
+tests/fixtures/v0.1.0 was written for the compatibility tests by the 0.1.0
+program, built from that package, from made-up inputs: the files named .wav,
+.png and .bin there are a few bytes of text, not media or model weights.
+
+It is not a workspace command and does not take the stratum- prefix: the name
+is the crate's published name, and stratum-video (commands/video) offers the
+same command line to a workspace as `stratum-video generation-cache`.
+
+For corresponding source use this package and its Cargo.lock, or retrieve
+commands/generation-cache at the git revision in .cargo_vcs_info.json. Retain
+the source, locked dependency sources and their licence notices with
+redistributed builds.
+
+Read before publication. An independent reader read 0.2.0 twice on 28
+December 2026, attacked its confinement on Linux, where it held, and compared
+it with 0.1.0 in both directions, byte for byte. The first reading found that
+the crate did not compile for Windows, and three faults: a first store failed when several
+started on an absent ledger at once; a ledger named inside the cache could be
+removed as a stale entry with its line; and the documents left out the one
+spelling of a path that is followed. This version carries the corrections,
+with a test for each of the three faults, and CHANGELOG.md states them. The
+second reading, of those corrections, found no fault.
+
+Not checked. Developed and tested on Linux with Rust 1.99.1. For Windows
+(x86_64-pc-windows-gnu) and macOS (aarch64-apple-darwin) the library, the
+program and the tests type-check against rust-std 1.99.1; the crate has not
+been run on either, and its symbolic link tests are Unix-only. It declares
+Rust 1.85 and has not been compiled with it. No test in the package replaces
+a path with a link while a command runs; that protection rests on opening
+every level through a held directory handle.
