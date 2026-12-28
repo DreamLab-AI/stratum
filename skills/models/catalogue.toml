@@ -1,0 +1,21 @@
+# Stratum skill module `models` (docs/design/skill-modules.md, D29).
+#
+# Model weight files (GGUF and safetensors) as files: what a file holds,
+# whether it is the file that was recorded, and which revision is approved.
+# Its first skill drives Selvedge, a separately published program
+# (crates.io, MIT OR Apache-2.0). The module carries none of that program
+# and nothing here installs it. No skill here loads or runs a model, and
+# none needs a GPU or a network host.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/models --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "selvedge"
+action = "keep"
+class = "toolchain"
+commands = ["selvedge"]

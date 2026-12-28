@@ -1,0 +1,51 @@
+SKILL.md is adapted from skills/selvedge/SKILL.md of Selvedge
+(https://github.com/DreamLab-AI/selvedge), as it stands at the tag v0.1.1,
+commit bdac89ed31a3cadd1fad16e61d0d2bed8f525426 (git blob
+6de4b85907e322f907224bf15cc89fb045a05f1e; the file is the same at
+bc0469af4ca76a563f3cf8b8dcaaa792feba0340, the commit the selvedge 0.1.1
+package on crates.io records, and at cfbc6f30c00b77f7becd59836e685b0cb024de87,
+the head of main on 28 December 2026). Selvedge is under the MIT License or
+the Apache License, Version 2.0, at your option; both texts are beside this
+file, unchanged, as LICENSE-MIT and LICENSE-APACHE. The upstream repository
+has no NOTICE file. Its copyright line is:
+
+    Copyright (c) 2026 DreamLab-AI and Selvedge contributors
+
+SKILL.md, the upstream text and the changes to it, is under those two
+licences and not under this repository's AGPL-3.0-only. So is the rest of
+this directory.
+
+What differs from the upstream file:
+
+  - The front matter: the description is rewritten, and `license`,
+    `upstream` and `upstream_version` are added.
+  - Added: the paragraph under the title about the workspace's command,
+    granted files and where records are kept.
+  - Replaced: the upstream sentence on installing the command (from
+    crates.io or from a clone) by the paragraph that begins "Check
+    `command -v selvedge` first", which leaves installing to the host
+    operator and pins 0.1.1; and added after it the paragraph on the
+    version this text was checked against.
+  - Added: in "Record a file when it arrives", step 3, the sentence on a
+    digest that does not match the publisher's.
+  - Added: in "Check before serving", the paragraph on `file_sha256` and
+    `root_sha256`.
+  - Added: in "Find what changed between two files", the two paragraphs on
+    files that share few tensor names, where `selvedge ls` shows each
+    tensor's type, and on a key absent from both.
+  - Added whole: the sections "Record a fine-tune, conversion or
+    quantisation" and "Keep a revision record".
+  - Added: in "Describe a file", the paragraph on a question about trust.
+
+Everything else is the upstream text.
+
+evals/evals.json is not from Selvedge. It comes unchanged from the same
+project's copy of this skill and is published here under the same terms as
+the text, MIT OR Apache-2.0.
+
+No code of Selvedge is in this repository. The skill drives the `selvedge`
+program, which is installed separately (crates.io, selvedge 0.1.1).
+
+GGUF, llama.cpp, safetensors and Hugging Face are other projects' names,
+used only to identify the two file formats, a loader and a site. None of
+those projects is affiliated with Selvedge or with this skill.
