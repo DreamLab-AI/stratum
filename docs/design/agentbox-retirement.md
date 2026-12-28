@@ -1,6 +1,6 @@
 # Retiring the Agentbox fleet
 
-[Decision register](ADR.md) · [General plugin contract](extensions.md) · [Original inventory](archive/inventory.md) · [Cutover checks](../expectations/agentbox-retirement.md)
+[Decision register](ADR.md) · [General plugin contract](extensions.md) · [Original inventory](archive/inventory.md) · [Cutover checks](../expectations/agentbox-retirement.md) · [State at 28 December 2026](#state-at-28-december-2026)
 
 **Deployment plan, 16 December 2026.** The operator has chosen native Stratum extensions and full retirement of the running fleet. The proposed sequence and directory names below await host trials. R20 applies only to this migration. A Stratum installation elsewhere can skip this document.
 
@@ -97,3 +97,7 @@ This note amends the D22 argument rule recorded above; the original text stands.
 - Single-letter options are not read by name (`-p` is as often a port). Only `-u`, `-U`, `--user` and `--proxy-user` followed by `user:secret` count (a colon with text on both sides, not two numbers, so `-u 1000:1000` passes and `-u node:node` is refused), plus any option followed by an element that announces itself by a known prefix or `Authorization:`.
 
 Not detected: a bare positional secret, `-p hunter2`, an unlabelled base64 or hex blob, `-uuser:pass`. Implementation: complete, with a table test that includes every argument list this repository's examples and docs configure; not run on a host.
+
+## State at 28 December 2026
+
+*Note of 28 December 2026.* Agentbox is retired, on the statement of the estate's owner, and its repository is private at this date. On 28 December 2026 the owner directed that references to it be retired from this repository. This page is kept as the record of decisions D22 and D23 and of the plan as it was written on 16 December 2026; the text above this section is not rewritten. The outcome of the [cutover checks](../expectations/agentbox-retirement.md) AB01 to AB08 is not recorded in this repository, which names those checks only in their contract, in requirement R20, in the roadmap and in the status ledger. Each check is therefore open here until its result is recorded, and R20 stays unticked. The work listed under [Interim](#interim-hub-servers-with-file-credentials-outstanding) is still marked outstanding. Nothing on this page asks a reader to install, start or consult Agentbox.

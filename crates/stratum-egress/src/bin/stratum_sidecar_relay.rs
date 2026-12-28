@@ -608,7 +608,7 @@ mod tests {
             Ok(Target::Tcp(_))
         ));
         assert!(matches!(
-            sc(None, Some("agentbox"), Some(9720)).target(),
+            sc(None, Some("sidecar"), Some(9720)).target(),
             Ok(Target::Netns { .. })
         ));
         assert!(sc(Some("a:1"), Some("b"), Some(2)).target().is_err());
@@ -722,7 +722,7 @@ mod tests {
             let (_held, _) = listener.accept().await.expect("accept");
             std::future::pending::<()>().await;
         });
-        let err = inspect("agentbox", &sock).await.expect_err("times out");
+        let err = inspect("sidecar", &sock).await.expect_err("times out");
         assert!(
             format!("{err:#}").contains("did not answer in time"),
             "{err:#}"
@@ -744,7 +744,7 @@ mod tests {
             let _ = c.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
             let _ = c.write_all(&big).await;
         });
-        let err = inspect("agentbox", &sock).await.expect_err("too large");
+        let err = inspect("sidecar", &sock).await.expect_err("too large");
         assert!(format!("{err:#}").contains("over"), "{err:#}");
         server.abort();
     }

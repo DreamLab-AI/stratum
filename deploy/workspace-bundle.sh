@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage pinned Agentbox/Nix coding harnesses, monitoring TUIs, minimal Nix
+# Stage pinned coding harnesses, monitoring TUIs, minimal Nix
 # runtime libraries, and stratum-ws-bridge into a Docker build context for
 # `deploy/Dockerfile.workspace.harnesses`.
 #

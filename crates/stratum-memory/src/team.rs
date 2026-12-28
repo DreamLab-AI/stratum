@@ -1,5 +1,5 @@
 //! Dedicated team database. The broker alone holds the socket capability.
-//! Member sockets and the Agentbox corpus never participate in this path.
+//! Member sockets and the shared governed corpus never participate in this path.
 //!
 //! What is trusted, and by whom it can be reached. The store verifies its
 //! peer: [`admit`] refuses a connection from any account other than the one

@@ -1,11 +1,12 @@
 # What the workhorse workspace image carries, read by `stratum-skills bundle`.
 #
-# Each tool is an executable name resolved on the bundling host's PATH (an
-# Agentbox container, whose tools are Nix store paths). The bundler copies the
-# runtime closure of every tool into the image's /nix/store and links the
-# tool into /opt/stratum/bin. Layers go bottom to top, and a store path lands
-# in the first layer that needs it, so a change to the harnesses (top layer,
-# the most frequent) rebuilds one small layer and leaves the toolchains alone.
+# Each tool is an executable name resolved on the bundling host's PATH (the
+# earlier deployment's container, whose tools are Nix store paths). The
+# bundler copies the runtime closure of every tool into the image's
+# /nix/store and links the tool into /opt/stratum/bin. Layers go bottom to
+# top, and a store path lands in the first layer that needs it, so a change
+# to the harnesses (top layer, the most frequent) rebuilds one small layer
+# and leaves the toolchains alone.
 #
 # The skills catalogue (deploy/skills/catalogue.toml) names the commands each
 # skill needs; `stratum-skills check` inside the workspace says which skills
@@ -23,8 +24,8 @@ tools = ["cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "c
 name = "node"
 tools = ["node", "npm", "npx", "bun"]
 
-# Agentbox's Python environment without torch, triton and the CUDA libraries:
-# by default the workspace has no GPU (GPU work goes to separately
+# The bundling host's Python environment without torch, triton and the CUDA
+# libraries: by default the workspace has no GPU (GPU work goes to separately
 # authorised providers), and those packages are about 6 GB of its 10.
 # A GPU is opt-in: on a node whose runner sets STRATUM_WORKSPACE_GPUS
 # (--workspace-gpu), run `stratum-skills bundle --keep-gpu-packages` to keep

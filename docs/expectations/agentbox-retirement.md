@@ -2,7 +2,7 @@
 
 [Deployment requirement R20](../design/PRD.md) · [D22 and D23](../design/agentbox-retirement.md) · [Roadmap](../design/roadmap.md)
 
-**Plan only.** Keep a private record for each host and workload. Include the owner, consumers, criticality, disposition, old and new revisions, configuration and image digests, state checkpoint, schedule cursor, accepted recovery limits, observation time and evidence location. Use redacted identifiers. Record pass, failure, unrun or an explicit reason a case does not apply. A missing essential check blocks that transfer.
+**Agentbox is retired (the estate's owner's statement) and its repository is private as of 28 December 2026. No outcome of AB01 to AB08 is recorded in this repository, so every case below is open here.** Whether any case was run is not something this repository shows: the record described next is kept privately. Keep a private record for each host and workload. Include the owner, consumers, criticality, disposition, old and new revisions, configuration and image digests, state checkpoint, schedule cursor, accepted recovery limits, observation time and evidence location. Use redacted identifiers. Record pass, failure, unrun or an explicit reason a case does not apply. A missing essential check blocks that transfer.
 
 | Case | Exercise | Required observation and control |
 |---|---|---|
