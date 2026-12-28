@@ -155,16 +155,20 @@ here, each with a test:
 - A symbolic link inside the root took reads and writes outside it. A
   path is now followed through its links as far as it exists and refused
   if that leaves the root.
-- generation-cache is the published crate's command and has the last two
-  faults: it follows a link out of the root, in the paths it is given
-  and at every level of its cache, and store appends its receipt line
-  to whatever file --receipt names. Before the crate runs, for key,
-  lookup and store alike, the paths on its command line and its ledger
-  are resolved like every other path, and its cache is walked and
-  refused if it holds a symbolic link at any level: the directory, a
-  bucket, an entry or a file in one, pointing inside the root or out of
-  it. store refuses to append to an existing file that is not a ledger.
-  The crate is not changed.
+- generation-cache is the published crate's command, and version 0.1.0
+  of the crate had the last two faults: it followed a link out of the
+  root, in the paths it was given and at every level of its cache, and
+  store appended its receipt line to whatever file --receipt named.
+  They were first answered here, by checks made before the crate ran,
+  and are now corrected in the crate itself, in version 0.2.0, which
+  this program pins (below). Two of the checks made here are kept, for
+  key, lookup and store alike: the paths on the command line and the
+  ledger are resolved like every other path, and the cache is walked
+  and refused if it holds a symbolic link at any level: the directory,
+  a bucket, an entry or a file in one, pointing inside the root or out
+  of it. The crate looks only where the request in hand reaches (its
+  bucket, its entry and the files that entry lists), so the walk
+  refuses more than the crate does.
 - A plan could name a playlist, a concat list or an image sequence as a
   clip. FFmpeg then read the files the list named, inside the root or
   outside it, and the receipt held the digest of the list alone.
@@ -203,16 +207,48 @@ here, each with a test:
   write to, or that belongs to a third user, is refused.
 - generation-cache store appended its receipt line to a ledger that was
   a second hard link to a ledger elsewhere, and so to that file too. A
-  ledger with more than one link is refused.
+  ledger with more than one link is refused: at first by a check here,
+  and since the move to version 0.2.0 by the crate.
 
 - One program, stratum-video, with the ten tools as its first argument,
   in place of ten programs with unprefixed names. Usage texts name the
   new form. Arguments, outputs and exit statuses are otherwise as they
   were, except that guide-check prints its error as plain text.
 - generation-cache was already a thin command over the published
-  generation-cache crate (0.1.0, Apache-2.0, by this project's owner) and
-  still is; the dependency is now pinned to that exact version. The
-  crate's manifest gives a private repository as its address.
+  generation-cache crate (Apache-2.0, by this project's owner) and
+  still is. The dependency is pinned to one exact version: 0.1.0 at
+  first, whose manifest gave a private repository as its address, and
+  0.2.0 since 28 December 2026, whose source is commands/generation-cache
+  in this repository. With 0.2.0 the check of the ledger that this
+  program made before the crate ran was removed: the crate makes it on
+  the file it has open, and refuses everything that check refused. The
+  messages for a refused ledger are now the crate's; the exit status is
+  2 as before. Two things differ for a caller. A file given to this
+  tool through a symbolic link that stays inside the root, which 0.1.0
+  followed, is refused. And a line of an existing ledger must be a
+  whole receipt line, where the check here asked only for an object
+  with a request_sha256; no writer ever produced such a short line,
+  only a hand-made row in a test, so that refusal breaks no ledger
+  that exists. Five more things differ with 0.2.0, each an exit status
+  of 2 where there was another, or a repair, and each in the crate's
+  changelog: a bucket of the cache that is a regular file is an error
+  for key and lookup, which exited 0 and 1; a FIFO named as --input or
+  --output is refused at once, where the command waited on it for
+  ever; a ledger whose last line has no newline is given one before
+  the new line, where 0.1.0 ran the two together; a ledger whose last
+  line is unterminated and does not parse is refused after about a
+  second; and the crate's messages name a path with the absolute root
+  in front of it.
+- The walk of the cache is kept by the owner's decision of 28 December
+  2026, and was corrected for other writers. It listed a bucket while
+  another store renamed its staging directory into place, and took the
+  directory that had gone for an error: with 40 stores of different
+  requests at once, about one in 120 failed with exit status 2 (102 of
+  12,000, in 84 of 300 rounds, on the machine this was tested on; none
+  of 40,000 since). The fault was there before the move to 0.2.0. A
+  name that was listed and is gone when the walk reaches it is now
+  passed over; a link that is seen is refused as before, and a cache
+  directory that is itself gone is an error.
 - The 29 unit tests that drive FFmpeg are marked ignored; they used to
   fail without it. The unit tests are built as tests/unit.rs, a test of
   the package, so that cargo builds the program they start FFmpeg
@@ -220,6 +256,14 @@ here, each with a test:
 - New: tests/cli.rs, eighteen tests of the program as a whole. One
   runs the skill's walkthrough; nine are the tests of the corrections
   above.
+- New with the move to 0.2.0: tests/crate_contract.rs, five tests that
+  call the crate with none of this program's checks in front of it.
+  Four show what it refuses by itself and fail with 0.1.0; one shows
+  where it does not look, for which the walk is kept.
+- New with the move to 0.2.0, in tests/cli.rs: a nineteenth test, of 40
+  stores at once for up to 40 rounds; and in the test of the ledger, a
+  ledger that leaves the root is refused for key and lookup, which is
+  the one thing the resolution of the ledger here adds to the crate.
 - New: tests/sandbox.rs, thirteen tests of the box around FFmpeg and of
   the internal entry (fifteen with the open-jail feature, which is for
   tests only).
@@ -248,9 +292,19 @@ Dependencies. From this repository, by path: stratum-sandbox
 generation-cache (Apache-2.0), goblin (MIT, to read the name of the
 loader from the FFmpeg executable), serde, serde_json, sha2, tempfile
 rustix (to ask which user is running) and what they and the sandbox
-need: 48 packages in the lock file, each
+need: 60 packages in the lock file, each
 MIT or Apache-2.0 or both (seccompiler Apache-2.0 or BSD-3-Clause;
-unicode-ident also Unicode-3.0; memchr Unlicense or MIT).
+unicode-ident also Unicode-3.0; memchr Unlicense or MIT), but for one:
+winx, Apache-2.0 WITH LLVM-exception, which is built for Windows only.
+Twelve of the 60 came with generation-cache 0.2.0, which opens files
+through cap-std: ambient-authority, cap-fs-ext, cap-primitives, cap-std,
+fs-set-times, io-extras, io-lifetimes (2.0.4 and 3.0.2), ipnet,
+maybe-owned, rustix-linux-procfs and winx. All but ipnet and
+maybe-owned (MIT or Apache-2.0) are offered under Apache-2.0 WITH
+LLVM-exception, Apache-2.0 or MIT, at the taker's choice (winx as
+above). cargo-deny 0.22.3 passed the lock file on advisories, bans,
+licences and sources under the repository's deny.toml, run by hand on
+28 December 2026; no CI job runs it for this package.
 Programs started, none linked: ffmpeg and ffprobe, each only inside the
 sandbox.
 
@@ -306,8 +360,27 @@ Not checked
 - Any FFmpeg other than 9.0.2, any platform other than Linux x86-64, a
   workspace image, and a host.
 - A full reading by someone who did not prepare this (D36, section 5).
+- The move to generation-cache 0.2.0 was read once by someone else, on
+  28 December 2026. That reading found one blocker: the resolution of
+  the ledger that was kept had no test. The answers to it, and the
+  correction of the walk for other writers, were read again the same day; the second
+  reading found nothing to stop the change.
+  That 0.2.0 on crates.io is this repository's commands/generation-cache
+  was checked by comparing the downloaded package with that directory,
+  file by file, when the pin moved: they were the same byte for byte.
+  The date in that directory's changelog was set afterwards, so the
+  published 0.2.0 package carries "unreleased" on that line. Who
+  published it was not checked.
 
 Validation when published here, 28 December 2026, Linux 7.3 x86-64, Rust
 1.99.1, FFmpeg 9.0.2: 183 tests with --include-ignored, 141 without,
 185 with the open-jail feature;
 fmt, clippy with warnings denied, and rustdoc without warnings.
+
+Validation at the move to generation-cache 0.2.0, 28 December 2026, same
+host and versions: 189 tests with --include-ignored, 147 without, 191
+with the open-jail feature, each with cargo's build directory apart
+from its target directory and the same; 147 with no ffmpeg on PATH; fmt,
+clippy with warnings denied, and rustdoc without warnings. The skill's
+walkthrough wrote the same 38 files, byte for byte, with the program
+built before the move and after it.
