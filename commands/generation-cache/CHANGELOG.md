@@ -5,7 +5,7 @@ All notable changes to `generation-cache` are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); while the version is `0.x`, a
 change of the minor number may break callers.
 
-## [0.2.0] - unreleased
+## [0.2.0] - 2026-12-28
 
 ### Security
 

@@ -1138,8 +1138,10 @@ fn media_paths_shaped_like_urls_or_options_are_read_as_local_files() {
     assert!(!dir.path("seams-away.receipt.json").exists());
 }
 
-/// `generation-cache` is the published crate's command. What that crate does
-/// not check is checked before it runs.
+/// `generation-cache` is the published crate's command. A path that leaves
+/// the root is refused by this program before the crate runs; what may be
+/// appended to as a ledger is the crate's rule (0.2.0), and the messages for
+/// it are the crate's.
 #[cfg(unix)]
 #[test]
 fn the_cache_stays_in_the_root_and_appends_only_to_a_ledger() {
@@ -1149,8 +1151,11 @@ fn the_cache_stays_in_the_root_and_appends_only_to_a_ledger() {
     let root = Scratch(dir.path("root"));
     root.write("params.json", "{}\n");
     root.write("clip.bin", "stands for a clip\n");
+    root.write("notes.txt", "not a ledger\n");
+    root.write("kept/weights.bin", "stands for weights\n");
     fs::write(outside.path("other.bin"), "elsewhere\n").unwrap();
     std::os::unix::fs::symlink(&outside.0, root.path("away")).unwrap();
+    std::os::unix::fs::symlink(root.path("kept"), root.path("near")).unwrap();
     let clip = root.sha("clip.bin");
     let store = |extra: &[&str]| {
         let mut args = vec![
@@ -1167,11 +1172,15 @@ fn the_cache_stays_in_the_root_and_appends_only_to_a_ledger() {
     for (extra, wants) in [
         (
             vec!["--output", "clip.bin", "--receipt", "clip.bin"],
-            "not a generation ledger",
+            "the ledger clip.bin is also given as --output",
         ),
         (
             vec!["--output", "clip.bin", "--receipt", "params.json"],
-            "not a generation ledger",
+            "the ledger params.json is also given as --params",
+        ),
+        (
+            vec!["--output", "clip.bin", "--receipt", "notes.txt"],
+            "is not a receipt ledger; refusing to append to it",
         ),
         (
             vec!["--output", "clip.bin", "--receipt", "away/ledger.jsonl"],
@@ -1186,6 +1195,12 @@ fn the_cache_stays_in_the_root_and_appends_only_to_a_ledger() {
             vec!["--output", "clip.bin", "--weight", "away/other.bin"],
             "symbolic link",
         ),
+        // For this tool alone a link that stays inside the root is refused
+        // too, by the crate, which follows no link below the root.
+        (
+            vec!["--output", "clip.bin", "--weight", "near/weights.bin"],
+            "near is a symbolic link; refusing to follow it",
+        ),
     ] {
         let out = store(&extra);
         assert_eq!(code(&out), 2, "{extra:?}: {}", stderr(&out));
@@ -1196,8 +1211,38 @@ fn the_cache_stays_in_the_root_and_appends_only_to_a_ledger() {
         fs::read_to_string(root.path("params.json")).unwrap(),
         "{}\n"
     );
+    assert_eq!(
+        fs::read_to_string(root.path("notes.txt")).unwrap(),
+        "not a ledger\n"
+    );
     assert!(!root.path("cache").exists());
     assert!(!root.path("generation-receipt.jsonl").exists());
+    assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 1);
+
+    // `key` and `lookup` open no ledger, so the crate does not look at one
+    // that leaves the root. This program's own resolution refuses it, for
+    // the default ledger and for one named with `--receipt`.
+    std::os::unix::fs::symlink(
+        outside.path("other.bin"),
+        root.path("generation-receipt.jsonl"),
+    )
+    .unwrap();
+    for verb in ["key", "lookup"] {
+        for receipt in [vec![], vec!["--receipt", "away/ledger.jsonl"]] {
+            let mut args = vec!["generation-cache", verb, "--provider", "local"];
+            args.extend(["--params", "params.json"]);
+            args.extend(receipt);
+            let out = run(&root.0, &args);
+            assert_eq!(code(&out), 2, "{verb}: {}", stderr(&out));
+            assert!(
+                stderr(&out).contains("leaves the production root through a symbolic link"),
+                "{verb}: {}",
+                stderr(&out)
+            );
+            assert!(stdout(&out).is_empty(), "{verb}: {}", stdout(&out));
+        }
+    }
+    fs::remove_file(root.path("generation-receipt.jsonl")).unwrap();
     assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 1);
 
     // A cache directory that is a link out of the root is refused as well.
@@ -1220,7 +1265,7 @@ fn the_cache_stays_in_the_root_and_appends_only_to_a_ledger() {
         let out = store(&extra);
         assert_eq!(code(&out), 2, "{}", stderr(&out));
         assert!(
-            stderr(&out).contains("more than one hard link"),
+            stderr(&out).contains("has 2 hard links, so it is also a file somewhere else"),
             "{}",
             stderr(&out)
         );
@@ -1321,6 +1366,67 @@ fn a_link_anywhere_in_the_cache_is_refused_by_every_subcommand() {
         let out = call(verb);
         assert_eq!(code(&out), 2, "{verb}: {}", stderr(&out));
         assert!(stderr(&out).contains("symbolic link"), "{}", stderr(&out));
+    }
+}
+
+/// Many `store` commands at once, each for a different request, all succeed.
+///
+/// The walk of the cache that every call makes lists a bucket while other
+/// writers rename their staging directories into place. A directory that was
+/// listed and is gone when the walk reaches it must be passed over; taking it
+/// for an error made about one store in 120 fail on the machine this was
+/// written on (84 of 300 rounds of 40), so the rounds below would have missed
+/// it about once in half a million runs there. The rounds stop early after a
+/// minute on a slow machine.
+#[test]
+fn stores_of_different_requests_at_once_all_succeed() {
+    const WRITERS: usize = 40;
+    const ROUNDS: usize = 40;
+    let dir = Scratch::new("cache-at-once");
+    let started = std::time::Instant::now();
+    for round in 0..ROUNDS {
+        if round > 0 && started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        let root = dir.path(&format!("round-{round}"));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("clip.bin"), "stands for a clip\n").unwrap();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                Command::new(env!("CARGO_BIN_EXE_stratum-video"))
+                    .args(["generation-cache", "store", "--provider", "local"])
+                    .args(["--output", "clip.bin", "--text"])
+                    .arg(format!("request {writer}"))
+                    .current_dir(&root)
+                    .env_remove("STRATUM_VIDEO_ROOT")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut entries = Vec::new();
+        for (writer, child) in writers.into_iter().enumerate() {
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(
+                code(&out),
+                0,
+                "round {round}, writer {writer}: {}",
+                stderr(&out)
+            );
+            entries.push(stdout(&out).trim().to_owned());
+        }
+        // Every request has its own entry and its own line in the ledger.
+        entries.sort();
+        entries.dedup();
+        assert_eq!(entries.len(), WRITERS, "round {round}");
+        for entry in &entries {
+            assert!(root.join(entry).join("complete.json").is_file(), "{entry}");
+        }
+        let ledger = fs::read_to_string(root.join("generation-receipt.jsonl")).unwrap();
+        assert_eq!(ledger.lines().count(), WRITERS, "round {round}");
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 
