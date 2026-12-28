@@ -26,6 +26,7 @@
 //! file as `audio.source`.
 use crate::{
     clock::RationalRate,
+    jail::{self, Program},
     media::{self, Colour, PixelFormat},
     paths::{Root, sha256_file, take_root_option},
 };
@@ -38,7 +39,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
 };
 
@@ -254,7 +255,7 @@ fn compose(
 
 /// Delivery colour facts read back from the encoded file.
 fn colour_tags(path: &Path) -> Result<Value> {
-    let out = Command::new("ffprobe")
+    let out = jail::ffprobe(&[path])?
         .args([
             "-v",
             "error",
@@ -269,7 +270,7 @@ fn colour_tags(path: &Path) -> Result<Value> {
         .arg(media::input_arg(path))
         .output()?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        return Err(jail::failure(Program::Ffprobe, out.status, &out.stderr));
     }
     Ok(serde_json::from_slice::<Value>(&out.stdout)?["streams"][0].clone())
 }
@@ -344,7 +345,11 @@ fn encode(
     audio: Option<&Path>,
     dest: &Path,
 ) -> Result<u64> {
-    let mut command = Command::new("ffmpeg");
+    // The encoder reads its frames from this process. It may read the audio
+    // source, if there is one, and write into the delivery's directory.
+    let out_dir = dest.parent().ok_or("the delivery has no directory")?;
+    let reads: Vec<&Path> = audio.into_iter().collect();
+    let mut command = jail::ffmpeg(&reads, Some(out_dir))?;
     command
         .args(["-v", "error", "-n", "-f", "rawvideo", "-pix_fmt", "rgb24"])
         .args(["-s", &format!("{}x{}", size.0, size.1)])
@@ -396,9 +401,11 @@ fn encode(
     drop(stdin);
     let finished = child.wait_with_output()?;
     if !finished.status.success() {
-        return Err(String::from_utf8_lossy(&finished.stderr)
-            .into_owned()
-            .into());
+        return Err(jail::failure(
+            Program::Ffmpeg,
+            finished.status,
+            &finished.stderr,
+        ));
     }
     composed
 }

@@ -6,7 +6,7 @@
 | `manim` | Make a precise explanatory animation with Manim Community, with a worked scene | `manim`, `ffmpeg`, `ffprobe` |
 | `supersplat` | Convert, crop and compress Gaussian splats, and check a scene in the SuperSplat editor | `splat-transform`; a SuperSplat editor for the review step |
 | `terracraft` | Build a Minecraft world from OpenStreetMap data for a bounded area, with optional elevation | `stratum-terrain` ([commands/local-jobs](../../commands/local-jobs/README.md)), `arnis`, `curl`; map and elevation hosts when online |
-| `video-production` | Check the plans, clips and joins of a local edit, assemble frame-exact cuts and scoped retakes, and keep hash-backed receipts | `stratum-video` ([commands/video](../../commands/video/README.md)), `ffmpeg`, `ffprobe`; `sha256sum` for its walkthrough |
+| `video-production` | Check the plans, clips and joins of a local edit, assemble frame-exact cuts and scoped retakes, and keep hash-backed receipts | `stratum-video` ([commands/video](../../commands/video/README.md)), `ffmpeg`, `ffprobe`; Linux 6.12 or newer for the four tools that start them; `sha256sum` for its walkthrough |
 | `isaac-sim` | Inspect recorded physics motion, compare repeated runs and bake validated motion into Blender | `python3`; Blender for the import step |
 
 `isaac-sim` checks motion files that a simulator has already written. It does not include or start a simulator, and running one needs its vendor's licence.

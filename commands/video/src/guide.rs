@@ -1,15 +1,8 @@
 //! Validate the decoded clock and held padding of conditioning video.
 use crate::clock::RationalRate;
+use crate::jail::{self, Program};
 use serde_json::{Value, json};
-use std::{error::Error, path::Path, process::Command};
-
-fn output(command: &mut Command) -> Result<Vec<u8>, Box<dyn Error>> {
-    let result = command.output()?;
-    if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
-    }
-    Ok(result.stdout)
-}
+use std::{error::Error, path::Path};
 
 /// Decode a guide, check its frame count/rate, and require all padding to repeat
 /// the last delivery frame. This detects a next-shot frame accidentally read
@@ -25,8 +18,9 @@ pub fn check_video_padding(
         return Err("invalid delivery/model count or frame rate".into());
     }
     crate::media::require_single_file(path)?;
-    let bytes = output(
-        Command::new("ffprobe")
+    let bytes = jail::output(
+        Program::Ffprobe,
+        jail::ffprobe(&[path])?
             .args([
                 "-v",
                 "error",
@@ -53,8 +47,9 @@ pub fn check_video_padding(
         return Err("guide decoded clock/frame count differs".into());
     }
     crate::media::probe(path)?.require_upright_square()?;
-    let hash_bytes = output(
-        Command::new("ffmpeg")
+    let hash_bytes = jail::output(
+        Program::Ffmpeg,
+        jail::ffmpeg(&[path], None)?
             .args(["-nostdin", "-v", "error"])
             .args(crate::media::SAFE_INPUT)
             .arg("-i")
@@ -84,6 +79,7 @@ pub fn check_video_padding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::testutil::{Command, output};
     #[test]
     #[ignore = "needs ffmpeg and ffprobe on PATH"]
     fn real_next_shot_frames_are_rejected_then_trimmed_padding_passes() {

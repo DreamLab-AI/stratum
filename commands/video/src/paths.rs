@@ -14,11 +14,13 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     error::Error,
     ffi::OsString,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 /// Environment variable naming the production root.
@@ -98,12 +100,22 @@ impl Root {
     /// ```
     pub fn resolve(&self, path: &Path) -> Result<PathBuf, Box<dyn Error>> {
         let full = self.dir.join(self.rel(path)?);
-        self.contain(&full, path)?;
+        let real = self.contain(&full, path)?;
+        // The path is returned as it was given, so a receipt records the
+        // name the plan used. The real path that was just checked is kept
+        // beside it for the sandbox, which must not follow the name again.
+        checked()
+            .lock()
+            .map_err(|_| "the table of checked paths is unusable")?
+            .insert(full.clone(), real);
         Ok(full)
     }
 
     /// Refuse `full` when the part of it that exists leads outside the root.
-    fn contain(&self, full: &Path, shown: &Path) -> Result<(), Box<dyn Error>> {
+    /// Returns its real path: that part with its links followed, and the
+    /// rest as written.
+    fn contain(&self, full: &Path, shown: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        let mut rest = Vec::new();
         let mut probe = full;
         loop {
             match fs::symlink_metadata(probe) {
@@ -125,7 +137,7 @@ impl Root {
                         )
                         .into());
                     }
-                    return Ok(());
+                    return Ok(rest.iter().rev().fold(real, |path, part| path.join(part)));
                 }
                 Err(e)
                     if matches!(
@@ -133,9 +145,9 @@ impl Root {
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                     ) =>
                 {
-                    probe = probe
-                        .parent()
-                        .ok_or_else(|| format!("{}: no existing parent", shown.display()))?;
+                    let missing = || format!("{}: no existing parent", shown.display());
+                    rest.push(probe.file_name().ok_or_else(missing)?);
+                    probe = probe.parent().ok_or_else(missing)?;
                 }
                 Err(e) => return Err(format!("{}: {e}", shown.display()).into()),
             }
@@ -285,6 +297,47 @@ impl Root {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Every path [`Root::resolve`] has returned in this process, with the real
+/// path it was checked as.
+fn checked() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
+    static CHECKED: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    CHECKED.get_or_init(Mutex::default)
+}
+
+/// The real path that the latest [`Root::resolve`] returning `path` checked
+/// to lie inside its root. `None` for a path no root has resolved.
+pub fn checked_real(path: &Path) -> Option<PathBuf> {
+    checked().lock().ok()?.get(path).cloned()
+}
+
+/// The real path of a `path` that was made by joining plain names onto a
+/// path [`Root::resolve`] returned, such as a file in an output directory
+/// that a tool has just created: the checked real path of the nearest such
+/// ancestor, with the names after it as written. `None` when no ancestor
+/// was resolved, or when what follows it is anything but plain names.
+///
+/// The names after the ancestor are not followed here; whoever uses the
+/// result must refuse it if it is not itself a real path.
+pub fn checked_real_below(path: &Path) -> Option<PathBuf> {
+    let table = checked().lock().ok()?;
+    let mut rest = Vec::new();
+    let mut probe = path;
+    loop {
+        if let Some(real) = table.get(probe) {
+            return Some(
+                rest.iter()
+                    .rev()
+                    .fold(real.clone(), |full, part| full.join(part)),
+            );
+        }
+        match probe.components().next_back()? {
+            Component::Normal(name) => rest.push(name),
+            _ => return None,
+        }
+        probe = probe.parent()?;
     }
 }
 
@@ -560,6 +613,43 @@ mod tests {
             root.relativise(&mut serde_json::json!({"p": "/etc/passwd"}))
                 .is_err()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_link_keeps_its_name_and_its_real_path_is_kept_beside_it() {
+        let dir = temp();
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+        std::fs::write(dir.join("clips/a.mkv"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("clips"), dir.join("clipdir")).unwrap();
+        let root = Root::new(&dir).unwrap();
+        let named = root.resolve(Path::new("clipdir/a.mkv")).unwrap();
+        // The name a receipt records is the one that was given.
+        assert_eq!(named, root.dir().join("clipdir/a.mkv"));
+        assert_eq!(root.rel(&named).unwrap(), "clipdir/a.mkv");
+        // What the sandbox is given is the file that was checked.
+        assert_eq!(
+            checked_real(&named).unwrap(),
+            root.dir().join("clips/a.mkv")
+        );
+        // An output that does not exist yet: its parent is followed.
+        let new = root.resolve(Path::new("clipdir/new/out.mkv")).unwrap();
+        assert_eq!(
+            checked_real(&new).unwrap(),
+            root.dir().join("clips/new/out.mkv")
+        );
+        assert!(checked_real(&root.dir().join("clips/never-resolved.mkv")).is_none());
+        // A file a tool makes inside a directory it resolved takes the
+        // directory's real path; plain names only, and only below something
+        // that was resolved.
+        let dir_named = root.resolve(Path::new("clipdir/new")).unwrap();
+        assert_eq!(
+            checked_real_below(&dir_named.join("cut.mp4")).unwrap(),
+            root.dir().join("clips/new/cut.mp4")
+        );
+        assert!(checked_real_below(&dir_named.join("../x")).is_none());
+        assert!(checked_real_below(Path::new("/never/resolved/x")).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

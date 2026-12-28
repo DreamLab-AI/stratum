@@ -42,6 +42,13 @@ impl Drop for Scratch {
 
 /// The skill's examples: in a built store when `STRATUM_STORE` names one,
 /// otherwise in whichever module of this repository holds the skill.
+/// The audio packet hashes of a clip, read by the library. This test program
+/// has no sandbox entry of its own, so it names the built one as its launcher.
+fn packet_hashes(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    stratum_video::jail::set_launcher(Path::new(env!("CARGO_BIN_EXE_stratum-video")));
+    stratum_video::media::audio_packet_hashes(path)
+}
+
 fn examples() -> PathBuf {
     let name = "video-production/examples";
     if let Some(store) = std::env::var_os("STRATUM_STORE") {
@@ -966,7 +973,7 @@ fn media_paths_shaped_like_urls_or_options_are_read_as_local_files() {
         fs::write(dir.path(name), &bytes).unwrap();
     }
     let sha = dir.sha("clip.mp4");
-    let hashes = stratum_video::media::audio_packet_hashes(&dir.path("clip.mp4")).unwrap();
+    let hashes = packet_hashes(&dir.path("clip.mp4")).unwrap();
     let packets = stratum_video::stitch::packets_digest(&hashes);
     for (n, name) in [url.as_str(), "-report", "-i"].into_iter().enumerate() {
         let asset = json!({"path": name, "sha256": sha});
@@ -1200,6 +1207,28 @@ fn the_cache_stays_in_the_root_and_appends_only_to_a_ledger() {
     assert!(stderr(&out).contains("symbolic link"), "{}", stderr(&out));
     fs::remove_file(root.path("cache")).unwrap();
     assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 1);
+
+    // A ledger that is a second name for a ledger elsewhere is refused: the
+    // line would be appended to that file too.
+    let elsewhere = outside.path("their-ledger.jsonl");
+    let row = format!("{{\"request_sha256\":\"{}\"}}\n", hex('b'));
+    fs::write(&elsewhere, &row).unwrap();
+    fs::hard_link(&elsewhere, root.path("generation-receipt.jsonl")).unwrap();
+    for receipt in [vec![], vec!["--receipt", "generation-receipt.jsonl"]] {
+        let mut extra = vec!["--output", "clip.bin"];
+        extra.extend(receipt);
+        let out = store(&extra);
+        assert_eq!(code(&out), 2, "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("more than one hard link"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), row);
+        assert!(!root.path("cache").exists());
+    }
+    fs::remove_file(root.path("generation-receipt.jsonl")).unwrap();
+    fs::remove_file(&elsewhere).unwrap();
 
     // The ordinary case still works, twice: the ledger is appended to, and a
     // weight given as a digest is not taken for a path.
@@ -1483,7 +1512,7 @@ fn a_list_of_other_files_is_refused_and_what_it_names_is_never_opened() {
 
     let good = json!({"path": "clips/a.mp4", "sha256": root.sha("clips/a.mp4")});
     let retake = json!({"path": "clips/retake.mkv", "sha256": root.sha("clips/retake.mkv")});
-    let hashes = stratum_video::media::audio_packet_hashes(&root.path("clips/a.mp4")).unwrap();
+    let hashes = packet_hashes(&root.path("clips/a.mp4")).unwrap();
     let packets = stratum_video::stitch::packets_digest(&hashes);
     let before = tree(&root.0).len();
     let mut plans = 0;
@@ -1577,4 +1606,140 @@ fn a_list_of_other_files_is_refused_and_what_it_names_is_never_opened() {
     );
     let out = run_watching(&root.0, &["stitch", "assemble", "plan.json", "out"], &fifos);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
+}
+
+/// A clip named through a link that stays in the root is read, in the
+/// sandbox, as the file the link leads to, and the receipt records the name
+/// that was given.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs ffmpeg and ffprobe on PATH"]
+fn a_clip_named_through_a_link_in_the_root_is_recorded_by_that_name() {
+    let root = Scratch::new("named-by-link");
+    fs::create_dir(root.path("clips")).unwrap();
+    fs::create_dir(root.path("review")).unwrap();
+    std::os::unix::fs::symlink("clips", root.path("clipdir")).unwrap();
+    std::os::unix::fs::symlink("review", root.path("reviewdir")).unwrap();
+    ffmpeg(
+        &root.0,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:size=64x64:rate=25:duration=1",
+            "-c:v",
+            "ffv1",
+            "clips/guide.mkv",
+        ],
+    );
+    let out = run(
+        &root.0,
+        &[
+            "guide-check",
+            "clipdir/guide.mkv",
+            "10",
+            "25",
+            "25",
+            "reviewdir/guide.json",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let receipt = fs::read_to_string(root.path("review/guide.json")).unwrap();
+    assert!(receipt.contains("\"clipdir/guide.mkv\""), "{receipt}");
+    assert!(!receipt.contains("clips/guide.mkv"), "{receipt}");
+}
+
+/// An output directory named through a link that stays in the root: the
+/// three tools that hand FFmpeg a file inside the directory they have just
+/// made succeed, the receipt records the name as it was given, and a
+/// stitch that fails after the encode removes its directory as it does
+/// without a link.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs ffmpeg, ffprobe, sh and sha256sum on PATH"]
+fn an_output_directory_named_through_a_link_in_the_root_works_as_named() {
+    let dir = Scratch::new("out-by-link");
+    let bin = Path::new(env!("CARGO_BIN_EXE_stratum-video"))
+        .parent()
+        .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = Command::new("sh")
+        .arg(examples().join("walkthrough.sh"))
+        .arg(dir.path("production"))
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let root = Scratch(dir.path("production"));
+    fs::create_dir(root.path("outs")).unwrap();
+    std::os::unix::fs::symlink("outs", root.path("outlink")).unwrap();
+
+    for (tool, plan, name, file) in [
+        (
+            vec!["stitch", "assemble"],
+            "plans/stitch.json",
+            "x",
+            "stitched.mp4",
+        ),
+        (
+            vec!["stitch", "retake"],
+            "plans/retake.json",
+            "rt",
+            "stitched.mp4",
+        ),
+        (
+            vec!["review-cut"],
+            "plans/review-cut.json",
+            "rc",
+            "provisional-master.mp4",
+        ),
+    ] {
+        // Once through the link and once by the directory's own name.
+        let mut receipts = Vec::new();
+        for parent in ["outlink", "outs/direct"] {
+            fs::create_dir_all(root.path(parent)).unwrap();
+            let wanted = format!("{parent}/{name}");
+            let mut args = tool.clone();
+            args.extend([plan, wanted.as_str()]);
+            let out = run(&root.0, &args);
+            assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+            let receipt =
+                fs::read_to_string(root.path(&format!("{wanted}/complete.json"))).unwrap();
+            assert!(
+                receipt.contains(&format!("\"{wanted}/{file}\"")),
+                "{args:?}: {receipt}"
+            );
+            receipts.push(receipt.replace(parent, "PARENT"));
+        }
+        // The same receipt, but for the name that was given.
+        assert_eq!(receipts[0], receipts[1], "{tool:?}");
+        assert!(root.path(&format!("outs/{name}/{file}")).is_file());
+        assert!(!receipts[0].contains("outs/"), "{}", receipts[0]);
+    }
+
+    // A retake that cannot meet its threshold fails after the encode, and
+    // leaves nothing, through the link as without it.
+    let mut plan: Value = root.json("plans/retake.json");
+    plan["thresholds"] = json!({"min_unchanged_psnr_db": 500.0, "provenance": "test"});
+    root.write("plans/retake-fails.json", &plan.to_string());
+    for parent in ["outlink", "outs/direct"] {
+        let wanted = format!("{parent}/fails");
+        let out = run(
+            &root.0,
+            &["stitch", "retake", "plans/retake-fails.json", &wanted],
+        );
+        assert_eq!(code(&out), 1, "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("unchanged frames drifted"),
+            "{}",
+            stderr(&out)
+        );
+        // The whole output directory is gone, by either name.
+        assert!(!root.path(&wanted).exists(), "{wanted} was left behind");
+        assert!(!root.path("outs/fails").exists());
+    }
 }

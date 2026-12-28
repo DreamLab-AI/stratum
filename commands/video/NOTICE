@@ -182,6 +182,28 @@ here, each with a test:
   blocks.
 - --help printed the usage with status 1 for five tools; all ten now
   print it with status 0.
+- ffmpeg and ffprobe were started directly, with the caller's
+  environment and the caller's access to the file system and the
+  network. FFREPORT in that environment made FFmpeg write a log wherever
+  the variable said, and each of the faults above that concerns FFmpeg
+  was one more way for it to reach outside the production. Both programs
+  are now started in one place (src/jail.rs) and only inside the
+  repository's sandbox (commands/sandbox: Landlock, seccomp, a cleared
+  environment). For each call FFmpeg can read the files named for that
+  call and what it needs to load, write into that call's one new
+  directory or nowhere, and open no socket. Where the kernel cannot
+  apply that in full, FFmpeg is not started and the tool fails; there is
+  no option to run it unconfined. The path and option checks above are
+  kept: they decide which file a call names and what a receipt's digest
+  covers, and the box bounds FFmpeg if they are wrong. The internal
+  call that builds the box accepts a program name, files to read, one
+  directory to write to and FFmpeg's arguments, and no description of
+  the box. The ffmpeg and ffprobe started are the first in the absolute
+  directories of PATH; one in a directory or file that every user can
+  write to, or that belongs to a third user, is refused.
+- generation-cache store appended its receipt line to a ledger that was
+  a second hard link to a ledger elsewhere, and so to that file too. A
+  ledger with more than one link is refused.
 
 - One program, stratum-video, with the ten tools as its first argument,
   in place of ten programs with unprefixed names. Usage texts name the
@@ -191,10 +213,16 @@ here, each with a test:
   generation-cache crate (0.1.0, Apache-2.0, by this project's owner) and
   still is; the dependency is now pinned to that exact version. The
   crate's manifest gives a private repository as its address.
-- The 28 unit tests that drive FFmpeg are marked ignored; they used to
-  fail without it.
-- New: tests/cli.rs, sixteen tests of the program as a whole. One runs
-  the skill's walkthrough; seven are the tests of the corrections above.
+- The 29 unit tests that drive FFmpeg are marked ignored; they used to
+  fail without it. The unit tests are built as tests/unit.rs, a test of
+  the package, so that cargo builds the program they start FFmpeg
+  through.
+- New: tests/cli.rs, eighteen tests of the program as a whole. One
+  runs the skill's walkthrough; nine are the tests of the corrections
+  above.
+- New: tests/sandbox.rs, thirteen tests of the box around FFmpeg and of
+  the internal entry (fifteen with the open-jail feature, which is for
+  tests only).
 - Removed from comments, messages and one test fixture: the number of a
   private decision record, the names of a private node pack and of one
   of its nodes, the name of a workflow application in a comment and in
@@ -209,13 +237,22 @@ of those names, and the grids Kinoloom states for them (above). They are
 arithmetic only: no model is loaded, fetched or named anywhere else.
 Neither grid was checked against its model's documentation. Kinoloom's
 README says that the model it calls MiniMax H3 is licensed for use only
-outside certain territories, the United Kingdom among them; that
-statement was not checked against the licence itself.
+outside certain territories, the United Kingdom among them. The licence
+was read on 28 December 2026 and says so: the MiniMax H3 Community
+License Agreement excludes the European Union, the United Kingdom, the
+Republic of Korea and the United States. It concerns the model's
+weights and outputs; this program carries none and computes a grid.
 
-Dependencies, all from crates.io by the lock file: generation-cache
-(Apache-2.0), serde, serde_json, sha2 and what they need (MIT or
-Apache-2.0; unicode-ident also Unicode-3.0; memchr Unlicense or MIT).
-Programs started, none linked: ffmpeg and ffprobe.
+Dependencies. From this repository, by path: stratum-sandbox
+(commands/sandbox, AGPL-3.0-only). From crates.io by the lock file:
+generation-cache (Apache-2.0), goblin (MIT, to read the name of the
+loader from the FFmpeg executable), serde, serde_json, sha2, tempfile
+rustix (to ask which user is running) and what they and the sandbox
+need: 48 packages in the lock file, each
+MIT or Apache-2.0 or both (seccompiler Apache-2.0 or BSD-3-Clause;
+unicode-ident also Unicode-3.0; memchr Unlicense or MIT).
+Programs started, none linked: ffmpeg and ffprobe, each only inside the
+sandbox.
 
 Not checked
 
@@ -236,13 +273,31 @@ Not checked
   tried: by default FFmpeg logs "Skipped opening external track" and
   does not open the file, and with -enable_drefs 1 it does; a test
   keeps that case, with a FIFO as the second file. The help lists no
-  option for the Matroska demuxer; a Matroska file with linked segments
-  was not made, and the demuxer's source was not read, so that FFmpeg
-  opens no second file for one rests on that help alone. Another
-  FFmpeg version may differ.
-- Races. A path is checked and then opened by name, by this program or by
-  ffmpeg, so a link or a file put in place between the two is not
-  caught; the tools are for a directory that nothing else is writing to.
+  option for the Matroska demuxer. The third reader of this package
+  made a Matroska file whose NextFilename and PrevFilename name a FIFO:
+  FFmpeg 9.0.2 logs "Unknown entry 0x3E83BB" and "0x3C83AB", never
+  opens the FIFO, and decodes the same frames. Ordered chapters that
+  name another segment by its identifier were not made, and the
+  demuxer's source was not read. Another FFmpeg version may differ.
+  None of this is what keeps FFmpeg to one file any longer: the sandbox
+  gives each call the files named for it and no others, by the kernel,
+  whatever a demuxer would open.
+- Races. A path is checked and then opened by name. For ffmpeg and
+  ffprobe the sandbox is built from the file that was opened and
+  checked, so a link put in place afterwards cannot send them to
+  another file, in the production or outside it; a file replaced by
+  other bytes under the same name is decoded. For the files this
+  program opens itself nothing bounds a swap. The tools are for a
+  directory that nothing else is writing to.
+- That a file named ffmpeg on PATH is FFmpeg. Whoever sets PATH chooses
+  the program; it gets the box and no more. The refusal of a program
+  owned by a third user was not tried, for want of a second account.
+- The sandbox on any kernel but Linux 7.3 x86-64. That FFmpeg is not
+  started where the box cannot be applied was read in the sandbox's
+  code and tested only as far as the message this program prints; no
+  older kernel and no other system was tried. What FFmpeg may read
+  beside the named files is the system's library directories, the whole
+  of /nix/store where there is one.
 - scene-exchange and contract-check take plain paths and are not held to
   a root; contract-check writes nothing and scene-exchange compile
   creates its one output new.
@@ -253,5 +308,6 @@ Not checked
 - A full reading by someone who did not prepare this (D36, section 5).
 
 Validation when published here, 28 December 2026, Linux 7.3 x86-64, Rust
-1.99.1, FFmpeg 9.0.2: 161 tests with --include-ignored, 130 without;
+1.99.1, FFmpeg 9.0.2: 183 tests with --include-ignored, 141 without,
+185 with the open-jail feature;
 fmt, clippy with warnings denied, and rustdoc without warnings.
