@@ -1,0 +1,45 @@
+[workspace]
+
+[package]
+name = "leptos-reference-examples"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+description = "The code shown in the leptos skill's references, kept in a crate so that it is compiled"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# `cbor` enables the Cbor codec in server.rs; `islands` enables #[island].
+leptos = { version = "0.8", features = ["cbor", "islands"] }
+leptos_router = "0.8"
+reactive_stores = "0.4"
+serde = { version = "1", features = ["derive"] }
+server_fn = "0.8"
+
+# Server only: enabled by `ssr`.
+axum = { version = "0.8", optional = true }
+leptos_axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"], optional = true }
+
+# Browser only: enabled by `hydrate` or `csr`.
+wasm-bindgen = { version = "=0.2.129", optional = true }
+
+[dev-dependencies]
+any_spawner = { version = "0.3", features = ["tokio"] }
+wasm-bindgen-test = "0.3"
+web-sys = { version = "0.3", features = ["HtmlElement"] }
+
+[features]
+default = []
+csr = ["leptos/csr", "dep:wasm-bindgen"]
+hydrate = ["leptos/hydrate", "dep:wasm-bindgen"]
+ssr = [
+    "dep:axum",
+    "dep:leptos_axum",
+    "dep:tokio",
+    "leptos/ssr",
+    "leptos_router/ssr",
+]
