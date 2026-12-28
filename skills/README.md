@@ -24,6 +24,7 @@ Optional skills for a Stratum workspace, grouped into modules. Nothing here is i
 | [scheduling](scheduling/README.md) | Putting a member application on a calendar or interval, checking and pausing it, and reviewing the timing of jobs moved from an earlier scheduler | The signed `stratum` member client; `stratum-schedule-review` from [`commands/schedule-review`](../commands/schedule-review/README.md) |
 | [workspace-tools](workspace-tools/README.md) | Image processing, page summaries, Gemini URL questions, read-only Reddit, and a transcript archive | One optional executable each from [`commands/workspace-tools`](../commands/workspace-tools/README.md); per skill: ImageMagick 7, a gateway model, the member's Gemini key, an approved Reddit application, `yt-dlp` and named hosts |
 | [media](media/README.md) | FFmpeg essentials, checks and frame-exact assembly for a local video edit, Manim animations, Gaussian splats, checks of recorded physics motion | `ffmpeg`, `ffprobe`, `python3`; per skill: `manim`, `splat-transform`, `stratum-video` from [`commands/video`](../commands/video/README.md) |
+| [models](models/README.md) | Recording what a GGUF or safetensors model file is, checking a copy before it is served, naming what differs between two files, and an unsigned ledger of approved revisions; runs no model | `selvedge` 0.1.1, a separately published program installed with `cargo install --locked selvedge@0.1.1`; nothing from this repository |
 
 ## Build a store with modules
 
