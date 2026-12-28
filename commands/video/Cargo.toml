@@ -12,6 +12,9 @@ license = "AGPL-3.0-only AND MIT"
 
 [lib]
 name = "stratum_video"
+# The unit tests are built as tests/unit.rs instead, so that cargo builds the
+# program they start FFmpeg through and tells them where it is.
+test = false
 
 [[bin]]
 name = "stratum-video"
@@ -19,9 +22,18 @@ path = "src/main.rs"
 
 [dependencies]
 generation-cache = "=0.1.0"
+goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+stratum-sandbox = { path = "../sandbox" }
+tempfile = "3"
+
+[features]
+# Lets the internal sandbox entry point start any program, for the tests that
+# probe the sandbox with a shell. Never enable it in a build that is installed.
+open-jail = []
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -11,6 +11,7 @@
 //! has been checked.
 use crate::{
     clock::{FrameInterval, RationalRate},
+    jail::{self, Program},
     media::{SAFE_INPUT, input_arg},
     paths::{Root, read_named, sha256_file, take_root_option},
 };
@@ -21,7 +22,6 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Deserialize)]
@@ -77,17 +77,11 @@ fn checked(root: &Root, a: &Asset) -> Result<PathBuf> {
     }
     Ok(path)
 }
-fn call(c: &mut Command) -> Result<Vec<u8>> {
-    let o = c.output()?;
-    if !o.status.success() {
-        return Err(String::from_utf8_lossy(&o.stderr).into_owned().into());
-    }
-    Ok(o.stdout)
-}
 fn probe(path: &Path) -> Result<Value> {
     crate::media::require_single_file(path)?;
-    Ok(serde_json::from_slice::<Value>(&call(
-        Command::new("ffprobe")
+    Ok(serde_json::from_slice::<Value>(&jail::output(
+        Program::Ffprobe,
+        jail::ffprobe(&[path])?
             .args([
                 "-v",
                 "error",
@@ -222,7 +216,10 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
     let (frames, rate) = (p.clock.frames, p.clock.rate);
     let out = &root.create_new_dir(wanted)?;
     let dest = out.join("provisional-master.mp4");
-    let mut c = Command::new("ffmpeg");
+    // The encoder may read the clips of this plan and write into the new
+    // directory, where it also stands; nothing else of the production.
+    let clips: Vec<&Path> = media.iter().map(PathBuf::as_path).collect();
+    let mut c = jail::ffmpeg(&clips, Some(out))?;
     c.args(["-nostdin", "-v", "error", "-n"]);
     c.args(["-filter_complex_threads", "2"]);
     let mut filters = Vec::new();
@@ -239,7 +236,8 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
     ));
     let graph = filters.join(";");
     root.write_new(&out.join("cut.ffgraph"), graph.as_bytes())?;
-    call(
+    jail::output(
+        Program::Ffmpeg,
         c.args([
             "-filter_complex",
             &graph,

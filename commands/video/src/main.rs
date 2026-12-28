@@ -3,7 +3,7 @@
 //! statuses; `stratum-video TOOL --help` or the README has them.
 use std::{ffi::OsString, process::ExitCode};
 use stratum_video::{
-    cli, contract_check, render_cache, review_cut, scene_exchange, stitch, windows,
+    cli, contract_check, jail, render_cache, review_cut, scene_exchange, stitch, windows,
 };
 
 const USAGE: &str = "usage: stratum-video TOOL [ARGUMENTS]
@@ -37,6 +37,14 @@ fn failed<E: std::fmt::Display>(result: Result<(), E>) -> u8 {
 
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The internal call that confines this process and becomes ffmpeg or
+    // ffprobe. It is checked before anything else and starts nothing else.
+    if args
+        .first()
+        .is_some_and(|first| first == stratum_sandbox::ENTRY)
+    {
+        return jail::enter(args.into_iter().skip(1));
+    }
     if args.is_empty() {
         eprintln!("{USAGE}");
         return ExitCode::from(2);

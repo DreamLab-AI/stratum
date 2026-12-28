@@ -297,8 +297,9 @@ fn is_sha256(value: &OsStr) -> bool {
         .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Refuse to append to a file that exists and is not a generation ledger:
-/// every line of a ledger is a JSON object with a `request_sha256`.
+/// Refuse to append to a file that exists and is not a generation ledger
+/// (every line of a ledger is a JSON object with a `request_sha256`), or that
+/// has a second hard link.
 fn ledger_or_absent(full: &Path, shown: &Path) -> Result<(), Box<dyn Error>> {
     let refuse = || {
         format!(
@@ -312,6 +313,17 @@ fn ledger_or_absent(full: &Path, shown: &Path) -> Result<(), Box<dyn Error>> {
     };
     if !meta.is_file() {
         return Err(refuse().into());
+    }
+    // A second name for the same file may lie anywhere on the file system:
+    // appending here would append there too.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+        return Err(format!(
+            "{} has more than one hard link, so it is also a file somewhere else; \
+             refusing to append to it",
+            shown.display()
+        )
+        .into());
     }
     for line in BufReader::new(fs::File::open(full)?).split(b'\n') {
         let line = line?;
@@ -412,7 +424,8 @@ fn generation_cache_guard(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 /// [`Root::resolve`], so none can leave the root through a symbolic link; the
 /// cache directory is walked and refused if it holds a symbolic link at any
 /// level (the directory, a bucket, an entry, a file); and `store` refuses to
-/// append its receipt line to an existing file that is not a ledger. The ledger is the
+/// append its receipt line to an existing file that is not a ledger or that
+/// has a second hard link. The ledger is the
 /// one output that is appended to; a cached file is never replaced.
 /// Exit status 0 on a hit or a completed command, 1 on a cache miss (`miss ...`
 /// on standard error), 2 on an error.

@@ -22,11 +22,13 @@
 //! * [`clock`]: exact rational frame-clock arithmetic and duration policy.
 //! * [`paths`]: production-root resolution and root-relative receipt paths.
 //! * [`media`]: decoded frames, PCM and frame/packet hashes via ffmpeg raw pipes.
+//! * [`jail`]: the one place ffmpeg and ffprobe are started, inside a sandbox.
 pub mod acceptance;
 pub mod cli;
 pub mod clock;
 pub mod contract_check;
 pub mod guide;
+pub mod jail;
 pub mod media;
 pub mod paths;
 pub mod prompt_lint;

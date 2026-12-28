@@ -1,6 +1,6 @@
 # stratum-sandbox
 
-A small library that confines a program before starting it. The add-on commands that run somebody else's program use it: [shapes](../shapes/README.md) for Bob and [electronics](../electronics/README.md) for ngspice. It provides no command of its own.
+A small library that confines a program before starting it. The add-on commands that run somebody else's program use it: [shapes](../shapes/README.md) for Bob, [electronics](../electronics/README.md) for ngspice and [video](../video/README.md) for `ffmpeg` and `ffprobe`. It provides no command of its own.
 
 A command that uses it re-runs itself with a hidden first argument, `__jail`. That second process applies the box to itself and then becomes the program, so the box is in place before the program's first instruction, and no `unsafe` code is needed.
 
@@ -33,11 +33,12 @@ The crate documentation has a complete example. In short: check for `stratum_san
 cargo test --locked --manifest-path commands/sandbox/Cargo.toml
 ```
 
-These tests cover the argument format only. The box itself is tested by the two commands that use it, behind their `open-jail` feature, with a shell as the confined program:
+These tests cover the argument format only. The box itself is tested by the three commands that use it, behind their `open-jail` feature, with a shell as the confined program; `video` also tests it with FFmpeg itself, without that feature:
 
 ```sh
 cargo test --locked --features open-jail --manifest-path commands/shapes/Cargo.toml -- --include-ignored
 cargo test --locked --features open-jail --manifest-path commands/electronics/Cargo.toml -- --include-ignored
+cargo test --locked --features open-jail --manifest-path commands/video/Cargo.toml -- --include-ignored
 ```
 
 ## Licence

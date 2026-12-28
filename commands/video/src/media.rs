@@ -6,13 +6,14 @@
 //! the hash helpers hash decoded video frames or copied (undecoded) audio
 //! packets, so an audio remux with `-c copy` keeps its packet hashes.
 use crate::clock::RationalRate;
+use crate::jail::{self, Program};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     error::Error,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 /// Boxed error used by the media helpers.
@@ -58,12 +59,19 @@ pub fn require_single_file(path: &Path) -> Result<()> {
         )
         .into()
     };
-    let result = Command::new("ffprobe")
+    let result = jail::ffprobe(&[path])?
         .args(["-v", "error", "-show_entries", "format=format_name"])
         .args(["-of", "json"])
         .args(SAFE_INPUT)
         .arg(input_arg(path))
         .output()?;
+    if result.status.code() == Some(i32::from(jail::NO_SANDBOX)) {
+        return Err(jail::failure(
+            Program::Ffprobe,
+            result.status,
+            &result.stderr,
+        ));
+    }
     if !result.status.success() {
         let said = String::from_utf8_lossy(&result.stderr);
         let said = said.lines().last().unwrap_or("").trim();
@@ -118,14 +126,6 @@ pub fn frame_len(width: u32, height: u32, channels: usize) -> Result<usize> {
         .into());
     }
     Ok(pixels as usize * channels)
-}
-
-fn output(command: &mut Command) -> Result<Vec<u8>> {
-    let result = command.output()?;
-    if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
-    }
-    Ok(result.stdout)
 }
 
 /// Decoded facts about a file's first video stream and first audio stream.
@@ -314,8 +314,9 @@ fn parse_rate(text: &str) -> Option<RationalRate> {
 /// Probe a file, decoding every video frame to count it.
 pub fn probe(path: &Path) -> Result<Probe> {
     require_single_file(path)?;
-    let video: Value = serde_json::from_slice(&output(
-        Command::new("ffprobe")
+    let video: Value = serde_json::from_slice(&jail::output(
+        Program::Ffprobe,
+        jail::ffprobe(&[path])?
             .args([
                 "-v",
                 "error",
@@ -360,8 +361,9 @@ pub fn probe(path: &Path) -> Result<Probe> {
         .as_str()
         .and_then(|t| t.parse::<f64>().ok());
     let rotation = side.or(legacy).unwrap_or(0.0).round() as i32;
-    let audio: Value = serde_json::from_slice(&output(
-        Command::new("ffprobe")
+    let audio: Value = serde_json::from_slice(&jail::output(
+        Program::Ffprobe,
+        jail::ffprobe(&[path])?
             .args([
                 "-v",
                 "error",
@@ -465,7 +467,7 @@ pub fn for_each_frame_as(
     if width == 0 || height == 0 {
         return Err("frame size must be non-zero".into());
     }
-    let mut command = Command::new("ffmpeg");
+    let mut command = jail::ffmpeg(&[path], None)?;
     command
         .args(["-nostdin", "-v", "error"])
         .args(SAFE_INPUT)
@@ -521,7 +523,11 @@ pub fn for_each_frame_as(
         return Err(error);
     }
     if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
+        return Err(jail::failure(
+            Program::Ffmpeg,
+            result.status,
+            &result.stderr,
+        ));
     }
     Ok(index)
 }
@@ -544,8 +550,9 @@ pub fn decode_audio_s16(path: &Path, sample_rate: u32, channels: u32) -> Result<
     if probe(path)?.audio_rate.is_none() {
         return Ok(Vec::new());
     }
-    let bytes = output(
-        Command::new("ffmpeg")
+    let bytes = jail::output(
+        Program::Ffmpeg,
+        jail::ffmpeg(&[path], None)?
             .args(["-nostdin", "-v", "error"])
             .args(SAFE_INPUT)
             .arg("-i")
@@ -582,8 +589,9 @@ fn framehash_lines(text: &str) -> Vec<String> {
 /// SHA-256 of every decoded video frame, in decode order.
 pub fn video_frame_hashes(path: &Path) -> Result<Vec<String>> {
     probe(path)?.require_upright_square()?;
-    let text = String::from_utf8(output(
-        Command::new("ffmpeg")
+    let text = String::from_utf8(jail::output(
+        Program::Ffmpeg,
+        jail::ffmpeg(&[path], None)?
             .args(["-nostdin", "-v", "error"])
             .args(SAFE_INPUT)
             .arg("-i")
@@ -600,8 +608,9 @@ pub fn audio_packet_hashes(path: &Path) -> Result<Vec<String>> {
     if probe(path)?.audio_rate.is_none() {
         return Ok(Vec::new());
     }
-    let text = String::from_utf8(output(
-        Command::new("ffmpeg")
+    let text = String::from_utf8(jail::output(
+        Program::Ffmpeg,
+        jail::ffmpeg(&[path], None)?
             .args(["-nostdin", "-v", "error"])
             .args(SAFE_INPUT)
             .arg("-i")
@@ -626,6 +635,18 @@ pub fn audio_packet_hashes(path: &Path) -> Result<Vec<String>> {
 pub mod testutil {
     use super::*;
     use std::path::PathBuf;
+    pub use std::process::Command;
+
+    /// Run a program that makes a fixture, unconfined, and return what it
+    /// printed. Fixtures are made by the tests; the code under test starts
+    /// its programs through [`crate::jail`].
+    pub fn output(command: &mut Command) -> Result<Vec<u8>> {
+        let result = command.output()?;
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
+        }
+        Ok(result.stdout)
+    }
 
     /// A unique scratch directory removed on drop.
     pub struct Scratch(pub PathBuf);
