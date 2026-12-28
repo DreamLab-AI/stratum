@@ -96,7 +96,9 @@ Steps 1 to 3 need no headset, no GPU and no bench.
 
 **Proposed. Not accepted and not built.** The owner asked on 28 December 2026 that guided lessons feed the object room. The representation list above is closed until extended by decision, so this section states the extension and what it would need; it changes nothing above.
 
-**What exists.** The [`visualize`](../../skills/visualize/README.md) module (D36) builds a lesson with a third party's tool. A lesson is three files in one folder: a page (one offline HTML file with a Three.js scene, steps, controls and an evidence panel), its specification (JSON: the model, the steps, the claims and their sources) and, for a custom picture, its scene (JavaScript). The scene is redrawn by hand from the object's source and measurements. The tool loads no mesh and cannot export its scene as GLB, so a lesson's picture is not the object's `display`.
+**What exists.** The [`visualize`](../../skills/visualize/README.md) module (D36) builds a lesson with a third party's tool. A lesson is three files in one folder: a page (one offline HTML file with a Three.js scene, steps, controls and an evidence panel), its specification (JSON: the model, the steps, the claims and their sources) and, for a custom picture, its scene (JavaScript). The tool loads no mesh and cannot export its scene as GLB.
+
+*Added later on 28 December 2026.* The module's command now reads one: `stratum-visualize glb convert` turns a self-contained GLB, as the `cad` and `sculta` skills export one, into a JavaScript module of geometry that the lesson's scene imports ([the command's README](../../commands/visualize/README.md#a-part-from-a-glb)). A lesson can therefore show the same mesh an object's `display` file holds, where before the scene was redrawn by hand from the object's source and measurements; a part with no GLB is still redrawn. The direction is one way. The page holds a copy of the triangles in its own script, with base colours and without textures, material extensions or motion, and is not itself a `display`. The module records the GLB's name, length and SHA-256 and, for each mesh, the number and name of the node it came from. It converts to metres with Y up, which is glTF's convention and not this page's Z up. Nothing of the record below is built, and the command writes nothing to a pod.
 
 **The proposal.** One more kind:
 
@@ -106,19 +108,19 @@ Steps 1 to 3 need no headset, no GPU and no bench.
 
 Its standing is `draft` and stays `draft`: a lesson is written and self-checked, and a second reader's review of it is recorded in the lesson's own review file, not as a standing. A lesson about a draft shape says the shape is a draft.
 
-**What a surface can do with one today.** A browser opens the page. The room cannot: it draws a GLB (D37), and a lesson has none.
+**What a surface can do with one today.** A browser opens the page. The room cannot: it draws a GLB (D37), and a lesson is not one. A lesson built from a converted part has that GLB beside it in its folder, which is the file the room would draw, without the lesson's steps.
 
 **What the room would need from a lesson** to walk a member round the object it already shows. The first four are in the specification now; the rest are not:
 
 | Field | In the specification today | Missing |
 |---|---|---|
 | Steps in order, each with a short title and its caption | `steps[].tab`, `title`, `narration` | Nothing |
-| What to highlight at each step | `steps[].focus`, a list of entity ids | A map from each entity id to a node of the object's `display` GLB. No engine names its nodes after a lesson's entities |
+| What to highlight at each step | `steps[].focus`, a list of entity ids | A map from each entity id to a node of the object's `display` GLB, as data. For a lesson built from a converted GLB the map exists only as code: the scene registers an entity on a mesh it finds by node name. An entity id may hold letters, digits, `_` and `-`, so a node name such as `arm/head/pin_1` cannot serve as one unchanged |
 | Labels to place | `steps[].callouts[]`, each a target entity and a label | The same map |
 | Controls the member may move, with ranges, and the readouts that follow | `parameters[]`, `model.equations[]` as expressions | An evaluator in the room for those expressions, or readouts computed ahead for a set of values |
 | A viewpoint at each step | A camera name that the scene's code defines | A position and a target in this page's convention (metres, Z up). Scenes use units of their own |
 | Narration audio | None: the module publishes no narration | Recorded audio per step, if narration is ever published |
-| What the lesson is about | Nothing | The object, the version and the SHA-256 of the `display` file the lesson's ids refer to |
+| What the lesson is about | Nothing in the specification. A lesson built from a converted GLB has that file's SHA-256 in its geometry module and in the built page | The object and the version; and the digest stated where a reader of the record would look, not inside a script |
 
 **Until this is decided** the skill writes nothing to a pod and invents no manifest. It keeps a lesson's files together and lists each with its path, media type, size and SHA-256, the four facts D37 asks of a file.
 
@@ -127,9 +129,10 @@ Its standing is `draft` and stays `draft`: a lesson is written and self-checked,
 - Whether the list is extended at all, or a lesson stays outside the record as a document about an object.
 - Whether a lesson belongs to one object. Many lessons explain an idea and have no object.
 - Whether the room should instead show the page on a panel beside the object, which needs a web view in the headset client and none of the fields above.
-- Who writes the map from entities to nodes: the modelling skill when it names parts, or the lesson's author afterwards.
+- Who writes the map from entities to nodes: the modelling skill when it names parts, or the lesson's author afterwards. The converter could write it beside the module if the specification gained a field for it; the tool's schema is upstream's.
+- Whether a lesson built from a GLB must name the exact `display` file of an object version, so that the room can refuse to pair a lesson with a mesh it was not made from.
 
-*Evidence for this section.* Read and run on 28 December 2026: the tool at its pinned commit, one lesson built from a hand-written specification, and the page read for what it embeds. Not run: any page in a browser or a headset. Read, not run: the `cad`, `cad-render` and `cad-print` skills as published. Run with a Sculta older than the one the `shapes` module pins: the `sculta` skill's example, for its report and exports.
+*Evidence for this section.* Read and run on 28 December 2026: the tool at its pinned commit, one lesson built from a hand-written specification, and the page read for what it embeds. For the paragraph added later that day: the converter's tests, its module run under Node with the tool's Three.js, and one draft lesson built round a Sculta bracket; no CAD export was available to convert. Not run: any page in a browser or a headset. Read, not run: the `cad`, `cad-render` and `cad-print` skills as published. Run with a Sculta older than the one the `shapes` module pins: the `sculta` skill's example, for its report and exports.
 
 ## Evidence so far
 

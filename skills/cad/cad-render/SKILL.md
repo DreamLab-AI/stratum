@@ -179,8 +179,11 @@ minutes a frame, so keep draft samples low. EEVEE and Cycles disagree on translu
 - A render proves a picture, not a dimension: geometry is checked with `cad model snapshot`.
 
 A render can be the reference picture for a step-through lesson about the model, built by the
-`visualize` skill (module `visualize`). That skill redraws the model from its dimensions and
-loads neither the GLB nor the render.
+`visualize` skill (module `visualize`). That skill shows the model from a GLB of its own: export
+one at the default mesh for it (`cad model export "$ID" GLB/part.glb`), because the `scene.glb`
+meshed above for a close camera is many times the triangles a lesson page should hold. It carries
+base colours only, so glass, clear coat and emission are not in the lesson, and it does not load
+the render.
 
 ## Resource use
 

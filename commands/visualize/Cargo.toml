@@ -2,14 +2,24 @@
 
 [package]
 name = "stratum-visualize"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
-description = "Start the tools of a staged, pinned Visualize 5.0.0 inside a workspace, and list a lesson's files"
+description = "Start the tools of a staged, pinned Visualize 5.0.0 inside a workspace, turn a GLB into geometry a lesson's scene imports, and list a lesson's files"
 repository = "https://github.com/DreamLab-AI/stratum"
 license = "AGPL-3.0-only"
 
 [dependencies]
+base64 = "0.23"
+# No `import` feature: nothing is read from a URI, and no image is decoded.
+# `extras` so that a file whose `extras` is a string or a list, which the
+# format allows, is read; the text is kept unparsed and never used. The same
+# feature makes the crate accept custom vertex attributes whose names start
+# with `_`; they are not carried, and are reported as "other vertex
+# attributes".
+gltf = { version = "1.4.1", default-features = false, features = ["extras", "names"] }
+# For the walk that counts a file's JSON before anything is built from it.
+serde = "1"
 serde_json = "1"
 sha2 = "0.10"
 
