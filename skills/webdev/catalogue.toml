@@ -23,3 +23,12 @@ action = "keep"
 class = "toolchain"
 commands = ["git", "node"]
 egress_hosts = ["github.com"]
+
+# A local snapshot of a third party's guides to native CSS, HTML and browser
+# APIs, read by a launcher over one pinned npm package (Apache-2.0) that the
+# image build installs. Nothing is fetched at run time, so no host is named.
+[[skill]]
+name = "modern-web-guidance"
+action = "keep"
+class = "toolchain"
+commands = ["node", "stratum-web-guidance"]

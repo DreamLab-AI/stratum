@@ -1,0 +1,25 @@
+{
+  "package": "modern-web-guidance",
+  "version": "1.0.0",
+  "integrity": "sha512-vafIZwC8AS6QjM2yyoflZbnc7n3/TVOMLbEMRdPTwcFy0f9/Tq8s5rJQ8UIqRt2KPl9ixravyaMR4nTGuUrcmg==",
+  "licence": "Apache-2.0",
+  "source": {
+    "repository": "https://github.com/GoogleChrome/modern-web-guidance-src",
+    "tag": "v1.0.0",
+    "commit": "544c250575f7811d87fef8b1c064bc9571cbfb80"
+  },
+  "distribution": {
+    "repository": "https://github.com/GoogleChrome/modern-web-guidance",
+    "tag": "v1.0.0",
+    "commit": "4dd968349e54ca45a05dd5c818fb035c9054b022"
+  },
+  "index": "skills/modern-web-guidance/gen/guides.json",
+  "guides": "skills/modern-web-guidance/guides/",
+  "search": "skills/modern-web-guidance/search.mjs",
+  "scan": "skills/modern-web-guidance/legacy-scan.mjs",
+  "files": {
+    "skills/modern-web-guidance/gen/guides.json": "c735c165775daea030a87f039adfddbaad43845231884b5fb010a58077752e1c",
+    "skills/modern-web-guidance/search.mjs": "685f62b4e150bd7ae445027667a2cd7713b6f23d3e13c0134f6ee8955d06b6ee",
+    "skills/modern-web-guidance/legacy-scan.mjs": "d752acf0c5a723a8d9cdf89b3187fdb594ab17947c60770a9f871b00119903df"
+  }
+}
