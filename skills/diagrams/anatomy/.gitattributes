@@ -1,0 +1,5 @@
+# These three files are the upstream commit's, byte for byte (see NOTICE).
+# Their trailing whitespace is upstream's and is not to be "fixed" here.
+examples/test-rig/view.ts -whitespace
+references/webgl.md -whitespace
+scripts/turn-fidelity.mjs -whitespace

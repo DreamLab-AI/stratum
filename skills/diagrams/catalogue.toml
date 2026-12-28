@@ -3,7 +3,9 @@
 # Mermaid diagrams for documentation, diagrams of a repository with their
 # citations checked, and review of such diagrams against the source. They
 # drive the commands published in commands/diagrams and
-# commands/sealmap-review (docs/design/addons.md, D36).
+# commands/sealmap-review (docs/design/addons.md, D36). A fourth skill,
+# `anatomy`, draws interactive isometric figures of a mechanism with the
+# Anatomy kit it carries (MIT, pinned; see its NOTICE) and needs Node only.
 #
 # Select it when building a store:
 #
@@ -30,3 +32,9 @@ name = "sealmap-review"
 action = "keep"
 class = "toolchain"
 commands = ["git", "stratum-diagram-index", "stratum-mermaid", "stratum-sealmap-review"]
+
+[[skill]]
+name = "anatomy"
+action = "keep"
+class = "toolchain"
+commands = ["node"]
