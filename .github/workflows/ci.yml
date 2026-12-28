@@ -58,12 +58,12 @@ jobs:
   # TU3: the client builds and its unit/TUI tests pass on macOS as well as Linux.
   # Switched off on 28 December 2026: macOS runners queue, a run that never
   # finds one is cancelled, and that had left most runs on main marked failed
-  # with no result. To bring it back, restore the condition
-  # `needs.arm-scope.outputs.mac == 'true'`, which runs it on a pull request
-  # only when the client can have changed (see `arm-scope`).
+  # with no result. To bring it back, set the repository variable
+  # `MACOS_CLIENT` to `true`; it then runs on a pull request only when the
+  # client can have changed (see `arm-scope`).
   macos-client:
     needs: arm-scope
-    if: false
+    if: vars.MACOS_CLIENT == 'true' && needs.arm-scope.outputs.mac == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
