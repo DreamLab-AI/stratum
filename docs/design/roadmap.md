@@ -5,7 +5,7 @@ Each step ends with an acceptance run on the target host, and is ticked only aft
 ## Independent extensions and deployment work
 
 - [ ] **R19 · General plugin support.** [D20–D21](extensions.md). Start with the [local source build](../guides/pod-applications.md). Exercise an independent package on a clean node, then upgrade, revoke and remove it under [EX01–EX07](../expectations/extensions.md).
-- [ ] **R20 · Agentbox estate only.** [D22–D23](agentbox-retirement.md). Inventory each host, extract essential capabilities, transfer state and schedules, restore both recovery sets, retire the old launcher and verify the fleet stays off under [AB01–AB08](../expectations/agentbox-retirement.md). Each host can finish independently of optional package work.
+- [ ] **R20 · Agentbox estate only.** [D22–D23](agentbox-retirement.md). Agentbox is retired (the estate's owner's statement) and its repository is private as of 28 December 2026. The box stays open because no outcome of [AB01–AB08](../expectations/agentbox-retirement.md) is recorded in this repository: the inventory of each host, the extraction of essential capabilities, the transfer of state and schedules, the restore of both recovery sets, the retirement of the old launcher and the check that the fleet stays off. Each host can finish independently of optional package work.
 
 The former Step 4a-live is superseded by D23. The existing Step 4a trial remains evidence for its original scope.
 

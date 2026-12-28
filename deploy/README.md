@@ -1301,7 +1301,7 @@ A wipe of many files can take minutes; the client waits up to 40. If the answer 
 
 ## Workhorse profile (single-operator workstation)
 
-A node whose one operator works in their workspace all day (the machine an Agentbox ran on, say) can give its workspace worker the full toolset, the node's sidecars and the approved skills, while a multi-tenant node keeps the slim worker. Every part below is optional and off by default: a node that sets none of it creates exactly the `workspace/1` worker described above.
+A node whose one operator works in their workspace all day can give its workspace worker the full toolset, the node's sidecars and the approved skills, while a multi-tenant node keeps the slim worker. Every part below is optional and off by default: a node that sets none of it creates exactly the `workspace/1` worker described above.
 
 | Part | What it is | Where |
 |---|---|---|
@@ -1356,7 +1356,7 @@ See [member stores](../docs/guides/pod-applications.md#per-member-workhorse-stor
 
 #### Workhorse toolchain images
 
-For routine workspace builds set `TOOLCHAIN_IMAGE` to a trusted, architecture-matched registry reference ending in `@sha256:` and the 64 lowercase hex digits of its manifest digest. The staging machine needs only the binaries and deployment files. It can run without a Nix store or Agentbox checkout. The Docker builder needs access to the registry. Pinning fixes the content. Obtain the reference from a trusted release because the workspace executes these tools and sources their environment.
+For routine workspace builds set `TOOLCHAIN_IMAGE` to a trusted, architecture-matched registry reference ending in `@sha256:` and the 64 lowercase hex digits of its manifest digest. The staging machine needs only the binaries and deployment files. It can run without a Nix store or the legacy checkout. The Docker builder needs access to the registry. Pinning fixes the content. Obtain the reference from a trusted release because the workspace executes these tools and sources their environment.
 
 ```sh
 "$B/stratum-skills" bundle --toolchain-image "$TOOLCHAIN_IMAGE" \

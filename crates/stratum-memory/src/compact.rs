@@ -20,7 +20,7 @@ pub(super) async fn validate(tx: &tokio_postgres::Transaction<'_>) -> Result<()>
 }
 
 pub(super) fn tools() -> Value {
-    let mut tools = tool_definitions(SchemaMode::AgentBox);
+    let mut tools = tool_definitions(SchemaMode::Shared);
     if let Some(list) = tools.as_array_mut() {
         list.retain(|t| {
             matches!(
@@ -261,7 +261,7 @@ impl Options {
     }
 }
 
-// Agentbox expands "*" only on search. List and retrieve are exact.
+// The governed memory server expands "*" only on search. List and retrieve are exact.
 pub(super) fn lookup(state: &MemoryState, ns: Option<&str>) -> super::guard::NamespaceBind {
     if state.compact_search {
         super::guard::NamespaceBind {

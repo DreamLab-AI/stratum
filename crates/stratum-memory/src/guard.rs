@@ -23,7 +23,7 @@ pub(crate) enum SchemaMode {
     /// This server's own per-tenant `memory_entries` table.
     Stratum,
     /// The table shared with the governed memory server.
-    AgentBox,
+    Shared,
 }
 
 impl SchemaMode {
@@ -31,7 +31,7 @@ impl SchemaMode {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Stratum => "stratum",
-            Self::AgentBox => "agentbox",
+            Self::Shared => "agentbox",
         }
     }
 }
@@ -82,7 +82,7 @@ pub(crate) fn is_write_tool(tool: &str) -> bool {
 pub(crate) const fn writes_enabled(mode: SchemaMode, shared: SharedWrites) -> bool {
     match mode {
         SchemaMode::Stratum => true,
-        SchemaMode::AgentBox => matches!(shared, SharedWrites::Unsafe | SharedWrites::Owned),
+        SchemaMode::Shared => matches!(shared, SharedWrites::Unsafe | SharedWrites::Owned),
     }
 }
 
@@ -245,7 +245,7 @@ pub(crate) fn admit_grant(tool: &str, args: &Value) -> Result<GrantCall, GrantRe
 /// A message for the operator when the schema is `agentbox` and the
 /// database was not declared the server's own.
 pub(crate) fn grant_socket_permitted(mode: SchemaMode, shared: SharedWrites) -> Result<(), String> {
-    if mode == SchemaMode::AgentBox && shared != SharedWrites::Owned {
+    if mode == SchemaMode::Shared && shared != SharedWrites::Owned {
         return Err(
             "--grant-socket refused: the schema is agentbox and --own-database is not set. \
              A shared corpus is not one member's to grant (decision D16). Start with \
@@ -601,16 +601,16 @@ mod tests {
     }
 
     #[test]
-    fn agentbox_refuses_store_and_delete_by_default() {
+    fn shared_schema_refuses_store_and_delete_by_default() {
         for tool in ["memory_store", "memory_delete"] {
             let refusal =
-                admit(SchemaMode::AgentBox, SharedWrites::Refused, tool).expect_err("must refuse");
+                admit(SchemaMode::Shared, SharedWrites::Refused, tool).expect_err("must refuse");
             assert_eq!(refusal.tool, tool, "refusal names the tool");
         }
     }
 
     #[test]
-    fn agentbox_reads_are_admitted() {
+    fn shared_schema_reads_are_admitted() {
         for tool in [
             "memory_search",
             "memory_retrieve",
@@ -618,34 +618,34 @@ mod tests {
             "memory_health",
         ] {
             assert!(
-                admit(SchemaMode::AgentBox, SharedWrites::Refused, tool).is_ok(),
+                admit(SchemaMode::Shared, SharedWrites::Refused, tool).is_ok(),
                 "{tool} must stay readable"
             );
         }
     }
 
     #[test]
-    fn unsafe_flag_admits_agentbox_writes() {
+    fn unsafe_flag_admits_shared_schema_writes() {
         for tool in ["memory_store", "memory_delete"] {
             assert!(
-                admit(SchemaMode::AgentBox, SharedWrites::Unsafe, tool).is_ok(),
+                admit(SchemaMode::Shared, SharedWrites::Unsafe, tool).is_ok(),
                 "{tool} admitted with the flag"
             );
         }
         assert!(
-            writes_enabled(SchemaMode::AgentBox, SharedWrites::Unsafe),
+            writes_enabled(SchemaMode::Shared, SharedWrites::Unsafe),
             "flag enables"
         );
         assert!(
-            writes_enabled(SchemaMode::AgentBox, SharedWrites::Owned),
+            writes_enabled(SchemaMode::Shared, SharedWrites::Owned),
             "a database declared the server's own takes writes"
         );
         assert!(
-            admit(SchemaMode::AgentBox, SharedWrites::Owned, "memory_store").is_ok(),
+            admit(SchemaMode::Shared, SharedWrites::Owned, "memory_store").is_ok(),
             "and a store is admitted there"
         );
         assert!(
-            !writes_enabled(SchemaMode::AgentBox, SharedWrites::Refused),
+            !writes_enabled(SchemaMode::Shared, SharedWrites::Refused),
             "default off"
         );
     }
@@ -668,8 +668,8 @@ mod tests {
 
     #[test]
     fn refusal_result_is_success_false_and_is_error() {
-        let refusal = admit(SchemaMode::AgentBox, SharedWrites::Refused, "memory_store")
-            .expect_err("refused");
+        let refusal =
+            admit(SchemaMode::Shared, SharedWrites::Refused, "memory_store").expect_err("refused");
         let result = tool_result(Err(refusal.into()));
         assert_eq!(result["isError"], json!(true), "isError set");
         assert_eq!(result["structuredContent"]["success"], json!(false));
@@ -1106,10 +1106,10 @@ mod tests {
 
     /// MG27: a shared corpus is not one member's to grant.
     #[test]
-    fn mg27_grant_socket_is_refused_on_a_shared_agentbox_schema() {
+    fn mg27_grant_socket_is_refused_on_a_shared_schema() {
         for shared in [SharedWrites::Refused, SharedWrites::Unsafe] {
-            let message = grant_socket_permitted(SchemaMode::AgentBox, shared)
-                .expect_err("agentbox without --own-database must refuse");
+            let message = grant_socket_permitted(SchemaMode::Shared, shared)
+                .expect_err("a shared schema without --own-database must refuse");
             assert!(
                 message.contains("--own-database"),
                 "names the flag: {message}"
@@ -1117,7 +1117,7 @@ mod tests {
             assert!(message.contains("D16"), "names the decision: {message}");
         }
         assert!(
-            grant_socket_permitted(SchemaMode::AgentBox, SharedWrites::Owned).is_ok(),
+            grant_socket_permitted(SchemaMode::Shared, SharedWrites::Owned).is_ok(),
             "a database declared the member's own may be granted from"
         );
         for shared in [

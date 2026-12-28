@@ -130,8 +130,8 @@ event = "Stop"
 command = "/usr/local/bin/stratum-recall hook Stop"
 timeout = 10
 
-# Memory carried across from an earlier deployment (on the original node, the
-# Agentbox store, served read-only by stratum-memory-agentbox on the host).
+# Memory carried across from an earlier deployment, served read-only on the
+# host.
 # Present only where an operator mounted /run/memory/legacy.sock, so not
 # essential: on every other node it is left out with the reason in the report.
 # stratum-recall searches it whenever the socket is there.

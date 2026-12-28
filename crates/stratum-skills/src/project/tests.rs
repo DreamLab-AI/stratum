@@ -2724,7 +2724,7 @@ fn tools_of_an_absent_server_in_the_owners_instructions_are_reported() {
          Also mcp__mine__x, mcp__skills__skills_search, mcp__ide__getDiagnostics and \
          mcp__claude_ai_Gmail__search.\n",
     );
-    fx.put(".gemini/GEMINI.md", "Call mcp__agentbox-memory__*.\n");
+    fx.put(".gemini/GEMINI.md", "Call mcp__former-memory__*.\n");
     let out = fx.run(None, &[]);
     assert_eq!(
         out.report.stale_tools,
@@ -2736,7 +2736,7 @@ fn tools_of_an_absent_server_in_the_owners_instructions_are_reported() {
             },
             StaleTools {
                 file: "~/.gemini/GEMINI.md".into(),
-                server: "agentbox-memory".into(),
+                server: "former-memory".into(),
                 tools: vec!["*".into()],
             },
         ],

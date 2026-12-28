@@ -1,7 +1,7 @@
 # Default Interactive Workspace Environment (Step 4b/4c)
 
-Every interactive Stratum workspace (`stratum attach`) now ships with the full
-Agentbox-derived daily-driver coding environment inside the hardened
+Every interactive Stratum workspace (`stratum attach`) ships with the full
+daily-driver coding environment inside the hardened
 `workspace/1` tenant container boundary (`--read-only`, `--cap-drop=ALL`,
 `no-new-privileges`, `network_mode: none`, private IPC/cgroup namespaces,
 UID/GID `65532:65532`, fixed-size ext4 slot mounted at `/workspace`).
@@ -285,9 +285,10 @@ and per-tenant MCP bridges:
   [optional tenant vectors](../crates/stratum-memory.md#optional-tenant-semantic-search)
   enabled, a failed embedding also refuses the tenant write or search.
 - **Shared existing RuVector Postgres & local embeddings:** For single-user
-  hosts already running an `AgentBox` `ruvector-postgres` sidecar (with
-  `public.memory_entries` using `jsonb` values and `ruvector(384)` HNSW
-  embeddings), `stratum-memory` auto-detects the schema (`--schema auto|agentbox`)
+  hosts already running the `ruvector-postgres` sidecar of an older, governed
+  memory server (with `public.memory_entries` using `jsonb` values and
+  `ruvector(384)` HNSW embeddings), `stratum-memory` auto-detects the schema
+  (`--schema auto|agentbox`)
   and accepts `--embed-url <http://.../v1/embeddings>` + `--embed-model <name>`
   (e.g. local Xinference `bge-small-en-v1.5`) to enable live HNSW cosine search
   while keeping the workspace container `network_mode: none`. The governed
@@ -312,7 +313,7 @@ and per-tenant MCP bridges:
   "missing in this workspace" notice in `CLAUDE.md` and `AGENTS.md`. The
   projector also warns when the member's own instruction files name
   `mcp__<server>__` tools that no server on the node provides, such as an
-  instruction file carried over from Agentbox that still names
+  instruction file carried over from an earlier deployment that still names
   `mcp__claude-flow__*`
   ([details](../crates/stratum-skills.md#essential-features-and-missing-tools)).
   The projector doesn't edit the member's text: replace those names with the

@@ -2,8 +2,8 @@
 //! backed by `RuVector` Postgres (Step 4c / R13).
 //!
 //! Supports both Stratum's standalone per-tenant `memory_entries` schema and
-//! shared `AgentBox` `ruvector-postgres` databases (`id`, `value jsonb`,
-//! `metadata jsonb`, `embedding ruvector(384)`), with optional OpenAI-compatible
+//! shared `ruvector-postgres` databases in the governed memory server's layout
+//! (`id`, `value jsonb`, `metadata jsonb`, `embedding ruvector(384)`), with optional OpenAI-compatible
 //! `/v1/embeddings` (e.g. local Xinference `bge-small-en-v1.5`) for HNSW vector
 //! search.
 //!
@@ -390,7 +390,7 @@ async fn main() -> anyhow::Result<()> {
     if args.tenant_vectors == Some(TenantVectors::Backfill) {
         tenant_vectors::backfill(&state).await?;
     }
-    if state.schema_mode == SchemaMode::AgentBox && state.shared_writes == SharedWrites::Unsafe {
+    if state.schema_mode == SchemaMode::Shared && state.shared_writes == SharedWrites::Unsafe {
         tracing::warn!(
             "--unsafe-shared-writes: writes to the shared table are enabled; unsupported"
         );
@@ -668,7 +668,7 @@ async fn init_schema(
         .await
         .is_ok_and(|row| row.get(0));
 
-    let has_agentbox_embedding: bool = db
+    let has_embedding_column: bool = db
         .query_one(
             "SELECT EXISTS (
                 SELECT 1 FROM information_schema.columns
@@ -683,17 +683,17 @@ async fn init_schema(
 
     let mode = match requested {
         SchemaArg::Auto => {
-            if has_agentbox_embedding {
-                SchemaMode::AgentBox
+            if has_embedding_column {
+                SchemaMode::Shared
             } else {
                 SchemaMode::Stratum
             }
         }
-        SchemaArg::Stratum if has_agentbox_embedding => {
+        SchemaArg::Stratum if has_embedding_column => {
             anyhow::bail!("refusing tenant schema changes on an agentbox table")
         }
         SchemaArg::Stratum => SchemaMode::Stratum,
-        SchemaArg::Agentbox => SchemaMode::AgentBox,
+        SchemaArg::Agentbox => SchemaMode::Shared,
     };
 
     if mode == SchemaMode::Stratum {
@@ -1053,7 +1053,7 @@ async fn tool_store(state: &MemoryState, args: &Value) -> anyhow::Result<Value> 
             }
             Ok(json!({ "stored": true, "namespace": ns, "key": key }))
         }
-        SchemaMode::AgentBox => {
+        SchemaMode::Shared => {
             let id = format!("{}:{ns}:{key}", state.source_type);
             let value_json = encode_jsonb_value(value);
             let metadata_json = if tags.is_empty() {
@@ -1132,7 +1132,7 @@ async fn tool_retrieve(state: &MemoryState, args: &Value) -> anyhow::Result<Valu
                 None => json!({ "found": false, "namespace": ns, "key": key }),
             })
         }
-        SchemaMode::AgentBox => {
+        SchemaMode::Shared => {
             let bind = compact::lookup(state, Some(ns));
             let sql = format!(
                 "SELECT namespace, key, value::text, COALESCE(metadata::text, '{{}}'), COALESCE(source_type, '') \
@@ -1173,7 +1173,7 @@ async fn tool_search(state: &MemoryState, args: &Value) -> anyhow::Result<Value>
     let query = req_str(args, "query")?;
     if state.compact_search {
         let opts = compact::Options::read(args)?;
-        let raw = tool_search_agentbox(
+        let raw = tool_search_shared(
             state,
             query,
             Some(&opts.namespace),
@@ -1196,7 +1196,7 @@ async fn tool_search(state: &MemoryState, args: &Value) -> anyhow::Result<Value>
 
     match state.schema_mode {
         SchemaMode::Stratum => tool_search_stratum(state, query, ns, limit).await,
-        SchemaMode::AgentBox => tool_search_agentbox(state, query, ns, limit, None).await,
+        SchemaMode::Shared => tool_search_shared(state, query, ns, limit, None).await,
     }
 }
 
@@ -1255,7 +1255,7 @@ async fn tool_search_stratum(
     Ok(json!({ "count": results.len(), "mode": mode, "results": results }))
 }
 
-async fn tool_search_agentbox(
+async fn tool_search_shared(
     state: &MemoryState,
     query: &str,
     ns: Option<&str>,
@@ -1364,7 +1364,7 @@ async fn tool_list(state: &MemoryState, args: &Value) -> anyhow::Result<Value> {
                 .collect();
             Ok(json!({ "count": entries.len(), "entries": entries }))
         }
-        SchemaMode::AgentBox => {
+        SchemaMode::Shared => {
             let bind = compact::lookup(state, ns);
             let order = if state.compact_search {
                 "created_at"
@@ -1424,7 +1424,7 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         SchemaMode::Stratum => {
             "SELECT count(*) FROM memory_entries WHERE expires_at IS NULL OR expires_at > now()"
         }
-        SchemaMode::AgentBox => "SELECT count(*) FROM memory_entries",
+        SchemaMode::Shared => "SELECT count(*) FROM memory_entries",
     };
     let count: i64 = state.db.query_one(count_sql, &[]).await?.get(0);
     // Asked, not assumed: a configured endpoint that does not answer is
@@ -1461,7 +1461,7 @@ async fn tool_health(state: &MemoryState) -> anyhow::Result<Value> {
         "read_only": !writes_enabled(state.schema_mode, state.shared_writes),
         "unsafe_shared_writes": state.shared_writes == SharedWrites::Unsafe,
         "own_database": state.shared_writes == SharedWrites::Owned,
-        "protected_namespaces": if state.schema_mode == SchemaMode::AgentBox {
+        "protected_namespaces": if state.schema_mode == SchemaMode::Shared {
             json!(state.protected_namespaces)
         } else {
             Value::Null
@@ -1705,13 +1705,13 @@ mod tests {
             }
         }
         assert!(store_ttl(mode, &json!({"ttl":1,"ttl_seconds":2})).is_err());
-        assert!(store_ttl(SchemaMode::AgentBox, &json!({"ttl":42})).is_err());
+        assert!(store_ttl(SchemaMode::Shared, &json!({"ttl":42})).is_err());
         assert_eq!(
             tool_definitions(mode)[0]["inputSchema"]["properties"]["ttl"]["minimum"],
             1
         );
         assert!(
-            tool_definitions(SchemaMode::AgentBox)[0]["inputSchema"]["properties"]
+            tool_definitions(SchemaMode::Shared)[0]["inputSchema"]["properties"]
                 .get("ttl")
                 .is_none()
         );
