@@ -1,0 +1,214 @@
+stratum-uiux 0.1.0
+First-party Stratum command, AGPL-3.0-only, written for this repository
+in December 2026. Source-only. It embeds third-party data under the MIT
+licence.
+
+The data
+--------
+
+The 33 CSV files under data/ are from UI/UX Pro Max, the open-source
+design skill published by Next Level Builder:
+
+    https://github.com/nextlevelbuilder/ui-ux-pro-max-skill
+    commit 336a501bafa5d34c3d91f39b45d35636d410252b (27 December 2026, UTC)
+    version 2.15.0 in that commit's skill.json
+    paths  src/ui-ux-pro-max/data/ and src/ui-ux-pro-max/data/stacks/
+    MIT License, Copyright (c) 2024 Next Level Builder
+
+data/LICENSE is that project's licence file, unchanged. No file is
+altered: data/SOURCE gives the SHA-256 of each as it is at that commit,
+and a test compares them. The executable contains the files, so the
+licence travels with it: `stratum-uiux source` prints it.
+
+Not carried from the same directory of that commit:
+
+- google-fonts.csv and google-font-licenses.json, a snapshot of the
+  Google Fonts catalogue and of each family's licence, and
+  phosphor-icons-upstream.json, a snapshot of the Phosphor icon catalogue.
+  They are other publishers' catalogues, taken by that project from those
+  publishers' services and repositories, and nothing here needs them.
+- react-performance.csv. 42 of its 44 rows are those of that project's
+  commit bf0b627 of 15 January 2026, "feat: integrate Vercel React and
+  Web interface guidelines. (#78)". The React guidelines' own skill file
+  states the MIT licence, but the UI/UX Pro Max repository carries no
+  notice from their publisher, so the origin of the rows is not recorded
+  well enough to carry them.
+
+  The other half of that commit created web-interface.csv, the ancestor
+  of app-interface.csv, which is carried. The file was renamed and
+  rewritten for iOS, Android and React Native on 10 March 2026 (commit
+  5cbdb0a). Of the 32 rows carried, three have an issue title that the
+  January file had ("Icon Button Labels", "Form Control Labels",
+  "Decorative Icons"), one has the same description sentence, and no
+  row is the same as a January row.
+- ui-reasoning.csv, which only that project's design-system generator
+  reads; catalog-summary.json and data-provenance.json, which describe
+  the whole directory including the files above. data-provenance.json
+  lists, for some rows, the public pages that project checked them
+  against; a reader who needs that should read it at the commit above.
+
+What the rows say is that project's: recommendations, hex values, code
+fragments, version statements and citations of standards. None of it was
+checked here.
+
+Third parties named in the data
+-------------------------------
+
+The rows name other people's companies, products and design systems, and
+some show code that fetches from other people's servers. D36 says that
+brand marks and service identifiers in carried text are removed and
+listed. That was NOT done to these tables: they are carried byte for
+byte so that the digests in data/SOURCE prove what they are, and a table
+with rows edited or removed would be a different catalogue from the one
+named. docs/design/addons.md records this as open. What a sweep of all
+33 tables on 28 December 2026 found follows. The sweep read every
+capitalised word outside the code columns, every keyword of products.csv
+and every URL, and then searched every column, in any case, for some
+seventy company and product names. It may still have missed a name that
+is in lower case and not among those. Numbers are the rows' own `No`
+values.
+
+Rows named for another company's design system, all in styles.csv:
+
+    14  Liquid Glass (alias "Apple Liquid Glass")
+    76  Material 3 Expressive (Mobile) (aliases "Material You", "Material
+        Design 3 Expressive"; names Google and Android)
+    86  Fluent 2 (aliases "Fluent UI", "Microsoft Fluent 2"; names
+        Microsoft 365, Copilot and Windows)
+    87  Shopify Polaris (alias "Polaris Web Components")
+    88  Adobe Spectrum (alias "Adobe Spectrum Design System")
+    89  Spectrum 2 (alias "Adobe Spectrum 2"; supplemental)
+    90  Apple Native Experience (names Apple's Human Interface
+        Guidelines, SF Pro, SF Symbols, iOS, iPad, macOS and visionOS)
+
+Rows that describe themselves by another company's name:
+
+    styles.csv      13 (iOS of 2007 to 2012), 36 (Excel), 37 (Mapbox,
+                    Google), 38 ("Figma-style", "Notion-style"), 39 and
+                    53 ("Apple-style"; 53 also Linear), 55 ("Spatial UI
+                    (VisionOS)", keywords "apple" and "vision-pro"),
+                    75 (iOS, Android)
+    products.csv    4, 33 and 38 recommend "Liquid Glass"; 29 and 186
+                    (LinkedIn), 85, 87 and 89 recommend "Spatial UI
+                    (VisionOS)", 100 (FaceID), 140 (Garmin), 142 (Apple
+                    Health), 193 (Mapbox)
+    ux-guidelines.csv  94 and 95 (visionOS)
+    landing.csv     28 ("apple-style")
+    typography.csv  65 ("Material You MD3"); 64, 65 and 72 name iOS and
+                    Android; 74 names Apple's SF Pro
+    icons.csv       48 (keyword "stripe"), 100 (the GitHub logo)
+    app-interface.csv  all 32 rows are for iOS, Android and React Native
+
+products.csv also uses some eighty product and service names as search
+keywords, in lower case, among them gmail, superhuman, uber-eats,
+doordash, lyft, tiktok, whatsapp, telegram, notion, obsidian, asana,
+hubspot, typeform, docusign, strava, headspace, myfitnesspal,
+kickstarter, eventbrite, yelp, trustpilot, wikipedia and wordle.
+
+Libraries, tools and data sources named as recommendations:
+
+    charts.csv      in its library column: ApexCharts, CanvasJS,
+                    Chart.js, Cytoscape.js, D3.js and its d3-cloud,
+                    d3-force, d3-hierarchy and d3-sankey modules,
+                    Deck.gl (row 22), Highcharts, Leaflet, Lightweight
+                    Charts (TradingView), Mapbox, Nivo, Plotly, Power BI
+                    (row 21), React-Flow, React-Waffle (row 19),
+                    Recharts, Three.js and Vis.js (row 16); elsewhere
+                    in row 6, Deck.gl, ColorBrewer and Viridis
+    ux-guidelines.csv  rows 121 to 130: OpenStreetMap, Mapbox, MapLibre,
+                    Leaflet, OpenLayers, Cesium, Deck.gl (row 130),
+                    PMTiles, ColorBrewer, Viridis; GSAP ScrollTrigger in
+                    row 99
+    icons.csv       Phosphor in every row; Heroicons in row 105
+    motion.csv      GSAP in every snippet, with its ScrollTrigger and
+                    SplitText plugins
+    styles.csv      Tailwind, Bootstrap, MUI and Chakra in the framework
+                    column; framer-motion, GSAP, Three.js, Babylon,
+                    Lucide, D3
+    typography.csv  font family names in every row, among them IBM Plex,
+                    JetBrains Mono, Roboto and Inter; Expo in row 73
+    stacks/         each table is about the framework it is named for
+                    and names that framework's libraries and vendor;
+                    several also name Microsoft, Windows, Apple
+                    platforms, Android, Fluent, Material 3, Tailwind,
+                    Radix, TanStack, Recharts, Iconify, Vercel, Docker
+                    and GitHub
+
+Standards and rules are named too: WCAG, GDPR, HIPAA and SOC2.
+
+Hosts that a row's code would fetch from, if copied into a product:
+
+    fonts.googleapis.com   typography.csv, all 74 rows, in the columns
+                           "Google Fonts URL" and "CSS Import"; also
+                           stacks/nextjs.csv row 22, as the example to
+                           avoid, beside `next/font/google`, which
+                           downloads from Google Fonts at build time
+    cdnjs.cloudflare.com   stacks/threejs.csv rows 1, 5 and 51 (script
+                           tags for three.js r128, each as the example
+                           to avoid) and row 35 (a script tag for GSAP
+                           3.12.2, as the example to follow)
+    cdn.jsdelivr.net       stacks/threejs.csv row 5 (an import map for
+                           three 0.185.1, as the example to follow)
+
+Other URLs in the tables are not fetched by a page: the "Docs URL"
+column of the stack tables links documentation on 49 hosts; XML
+namespace names (github.com/avaloniaui, javafx.com/fxml,
+schemas.microsoft.com); the placeholders example.com, api.example.com
+and cdn.example.com; and `http://localhost:8080` in stacks/javafx.csv
+row 71.
+
+None of these parties' fonts, icons, libraries, logos or guidelines is
+included. The names are their owners', and each thing named has its own
+terms. The rows are the source project's descriptions and are not
+endorsed by anyone they name.
+
+The code
+--------
+
+Written here in Rust. It contains no code of that project. Three things
+were taken from its search script (src/ui-ux-pro-max/scripts/core.py,
+MIT, at the commit above) so that a plain query ranks rows as that
+script's scorer does: which columns of each table are searched, the BM25
+parameters (k1 1.5, b 0.75) with its word splitting, and its list of 22
+stop words. The default of searching only rows marked active follows it
+too.
+
+It is not a port of that script. Left out: the synonym and spelling
+table, which also maps British spellings and terms in Arabic, Chinese
+and other languages to the tables' words; guessing the table from the
+query; matching a style or landing pattern by its name; the confidence
+thresholds below which that script returns nothing; its suggestions for
+a failed query; the filter by right-to-left support; the rule that a
+query naming an old framework version searches deprecated stack rows;
+its per-table rewriting of query words (in its `ux` table `ux`,
+`usability` and `wcag` become `accessibility`; in `web`, `aria` becomes
+`accessibility`; in `gsap`, `gsap` becomes `animation`; some words are
+dropped); its refusal of any icon query that names `lucide`; its rule
+that a stack query of one identifier of six or more characters, found in
+exactly one row, returns that row; and the whole of its design-system
+generator, its saved files, design tokens and preview page. It prints at
+most 20 rows; this command prints up to 50.
+
+Three tables have other names here: `colour` (its `color`, which is also
+accepted), `motion` (its `gsap`) and `app` (its `web`, whose rows at
+this commit are about iOS, Android and React Native applications). Rows
+are printed with every non-empty column, where that script prints a
+chosen few and shortens some.
+
+Compared with that script on 28 December 2026, on 45 plain queries (33
+over the ten tables, 12 over ten stacks), three rows each: the first row
+was the same in 41 and the first three, in order, in 41. The four that
+differ are two style queries where that script returned the one style
+named in the query ("glassmorphism dark", "minimal clean dashboard") and
+this command ranked other rows above it, and two queries ("playful
+colourful kids" in styles, "settings navigation" in icons) where that
+script returned nothing, by its thresholds, and this command printed its
+best rows.
+
+It reads no file, writes none, starts no program and makes no network
+request. Its dependencies are anyhow, clap, csv and serde_json.
+
+Validation on 28 December 2026, Linux 7.3 x86-64, Rust 1.99.1: the
+fourteen tests, and the README's and the skill's examples by hand. Not
+checked: a workspace image, a node, the executable staged with
+`stratum-skills bundle`, another platform.

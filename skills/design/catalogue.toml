@@ -1,0 +1,20 @@
+# Stratum skill module `design` (docs/design/skill-modules.md, D29).
+#
+# Interface design references looked up offline: styles, colour palettes,
+# font pairings, UX guidelines, chart types and per-stack implementation
+# notes. The data tables and two reference files are from the MIT-licensed
+# UI/UX Pro Max skill (nextlevelbuilder/ui-ux-pro-max-skill). Nothing is
+# fetched at run time.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/design --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "ui-ux-reference"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-uiux"]

@@ -27,6 +27,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 | [toprank](toprank/README.md) | `stratum-toprank`, `stratum-page-evidence` | `toprank`, `answer-engine-review` (module `seo`) | Rust on Linux, source only |
 | [companion](companion/README.md) | `stratum-companion` | `codex-companion` (module `engineering`) | Rust on Linux, source only; the `codex` CLI for the direct route |
 | [sealmap-review](sealmap-review/README.md) | `stratum-sealmap-review` | `sealmap-review` (module `diagrams`) | Rust on Linux, source only; `stratum-diagram-index` for rotation over a directory |
+| [uiux](uiux/README.md) | `stratum-uiux` | `ui-ux-reference` (module `design`) | Rust, source only; embeds 33 data tables from a pinned upstream commit under that project's MIT licence |
 
 ## Put a command in a workspace
 
@@ -43,7 +44,7 @@ stratum-skills bundle --binary commands/usage/target/release/stratum-usage ...
 
 Rust packages must also pass from the extracted archive. CI compares the bundled usage fixtures with the skill examples. CI runs every command that has a manifest at the top of its directory this way in the `addons` job.
 
-`candidates`, `chain`, `local-jobs` and `reports` are source-only for now (`publish = false`): their tests read their skills' examples and templates from `skills/`, so they are checked in this tree and are not yet packed as standalone archives. `slicer`, `shapes` and `electronics` are source-only too: each is useful only beside the engine its script stages. `sandbox` is a library that those two build from this tree. `ontology` is source-only too: it is useful only beside `ontomark`, which its query tests drive. `solar` is source-only for now. `schedule-review` is source-only: its tests embed the skill's example. `workspace-tools` is source-only for now. `sealmap-review` is source-only for now. `companion` is source-only for now. `aec` is source-only: it embeds two of its skill's data files. `statcraft` is source-only and has no manifest of its own at the top of its directory: its Makefile assembles a workspace from a pinned upstream archive and the runner crate. `toprank` is source-only: its tests read the skill's example snapshot. A deployment takes them at a full commit id.
+`candidates`, `chain`, `local-jobs` and `reports` are source-only for now (`publish = false`): their tests read their skills' examples and templates from `skills/`, so they are checked in this tree and are not yet packed as standalone archives. `slicer`, `shapes` and `electronics` are source-only too: each is useful only beside the engine its script stages. `sandbox` is a library that those two build from this tree. `ontology` is source-only too: it is useful only beside `ontomark`, which its query tests drive. `solar` is source-only for now. `schedule-review` is source-only: its tests embed the skill's example. `workspace-tools` is source-only for now. `sealmap-review` is source-only for now. `companion` is source-only for now. `aec` is source-only: it embeds two of its skill's data files. `statcraft` is source-only and has no manifest of its own at the top of its directory: its Makefile assembles a workspace from a pinned upstream archive and the runner crate. `toprank` is source-only: its tests read the skill's example snapshot. `uiux` is source-only for now: it carries its data in its own directory and reads nothing from `skills/`. A deployment takes them at a full commit id.
 
 A test that drives an external tool (a TeX distribution, a scanner) is marked ignored, so CI reports it as not run instead of failing or passing silently. Run those where the tools are installed with `cargo test --locked -- --include-ignored`; each command's README says which tools.
 
@@ -54,4 +55,4 @@ cargo test --locked --manifest-path commands/usage/Cargo.toml
 
 ## Licence
 
-Verified first-party commands default to `AGPL-3.0-only`. Preserve existing licences and attribution. Hold uncertain sources and unlicensed third-party material. `commands/diagrams/vendor/pele` is the Pele Mermaid parser (MIT), vendored at the version and digest in its `VERSION` file.
+Verified first-party commands default to `AGPL-3.0-only`. Preserve existing licences and attribution. Hold uncertain sources and unlicensed third-party material. `commands/diagrams/vendor/pele` is the Pele Mermaid parser (MIT), vendored at the version and digest in its `VERSION` file. `commands/uiux/data` holds the UI/UX Pro Max data tables (MIT), unchanged, at the commit and digests in its `SOURCE` file.
