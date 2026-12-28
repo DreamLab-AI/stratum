@@ -1,0 +1,63 @@
+UI/UX Pro Max references
+========================
+
+Two files in `references/` are taken from UI/UX Pro Max, the open-source
+design skill published by Next Level Builder:
+
+    https://github.com/nextlevelbuilder/ui-ux-pro-max-skill
+    commit 336a501bafa5d34c3d91f39b45d35636d410252b (27 December 2026, UTC)
+    version 2.15.0 in that commit's skill.json
+    MIT License, Copyright (c) 2024 Next Level Builder
+
+The licence text is in `LICENSE`, unchanged. Each file and its path in
+that commit:
+
+    quick-reference.md   .claude/skills/ui-ux-pro-max/references/
+    pro-rules.md         .claude/skills/ui-ux-pro-max/references/
+
+Four passages differ from that commit, two in each file. Each named a
+command line or a file of the source project's own search script:
+
+- quick-reference.md, opening paragraph: "for a category beyond the
+  priority table in SKILL.md. Each rule is also present verbatim in
+  `data/ux-guidelines.csv` / `data/app-interface.csv` and is reachable via
+  `--domain ux` / `--domain web` search" reads "for a category. The data
+  tables hold rows on the same subjects, reachable with `stratum-uiux
+  search --domain ux` and `--domain app`". The claim that each rule is in
+  the tables word for word was not checked and is not repeated.
+- quick-reference.md, `style-match`: "(use `--design-system` for
+  recommendations)" reads "(search `--domain product` for
+  recommendations)". The command here has no such option.
+- pro-rules.md, opening paragraph: "isn't obvious from the priority table
+  in SKILL.md" reads "isn't obvious from the Quick Reference". The guide
+  here has no priority table.
+- pro-rules.md, first item of the checklist: the example search
+  `"keyboard focus modal" --domain ux` is written out as a
+  `stratum-uiux search` command.
+
+Everything else in the two files is as that commit has it, including its
+American spelling and the sources it tags rules with: WCAG and other W3C
+accessibility guidance, Apple's Human Interface Guidelines, Material
+Design, Vercel, GOV.UK, Baymard and NN/g. None of those attributions was
+checked here.
+
+`SKILL.md` was written for Stratum and is under the repository's
+licence. It replaces the source project's own guide, which describes a
+Python search script and a design-system generator that are not
+published here.
+
+The data that the skill's command searches is the source project's too.
+It is not in this directory: it is carried, unchanged, with the command,
+and `commands/uiux/NOTICE` and `commands/uiux/data/SOURCE` record it.
+
+The earlier copy of this skill in the project Stratum was built for
+followed the source project's guide as it stood from 19 January 2026
+(commit 5fe9624) until March 2026, split into a guide and three
+references, with its command lines rewritten for a search program that
+was never published. None of that text is here: the references are the
+pinned commit's, which replaced it upstream.
+
+"UI/UX Pro Max" is the source project's product name, used here only to
+say what was adapted. This skill was named `ui-ux-pro-max-skill`, after
+that project's repository, until 28 December 2026. Next Level Builder
+is not affiliated with this project and has not reviewed this copy.

@@ -45,7 +45,7 @@ Press **1** for federation, **2** for the capybara, **V** for the next pose, **3
 | Code on an existing node | [AI coding workspaces](#ai-coding-workspaces) | List installed services (`stratum app capabilities`) and attach to a private session |
 | Monitor a host and its peers | [Operator TUI](#operator-tui) | Verify the node DID and open **System** (`9`) or **Activity** (`0`) |
 | Run my own node | [Get started](#get-started) | Claim the Linux host and run the bundled report job |
-| Add tools and skills for a team | [Skills and extensions](#skills-and-extensions) | Build a store from the 17 optional skill modules or register a supervised sidecar |
+| Add tools and skills for a team | [Skills and extensions](#skills-and-extensions) | Build a store from the optional skill modules or register a supervised sidecar |
 
 <a id="where-it-stands"></a>
 
@@ -175,7 +175,7 @@ Extend a node cleanly without rebuilding its core. Every member installation get
 | Run bounded work on a schedule | [Calendar job](docs/guides/scheduled-jobs.md) | Nightly review queues or weekly corpus verification |
 | Share a local GPU or speech service | [Operator broker](docs/design/extensions.md) | Meter model or speech calls per installation |
 
-**64 optional skills across 17 modules (new in `alpha.31`).** Nothing is installed by default — operators pick modules with `stratum-skills build --module` and verify bindings with `stratum-skills check`. The published catalogue spans GitHub workflows, engineering, CAD, circuit simulation, ontology authoring/queries, solar screening, architecture/interiors, statistics, SEO reviews, scheduling, workspace MCP/transcript tools, 3D shapes, 3D print prep, diagrams, documents, manuscript/citation/legal research with PDF signing, and media ([module list](skills/README.md) · [workspace commands](commands/README.md) · [selection decision](docs/design/skill-modules.md)). Projects can supply private overlays separately ([extension examples](docs/guides/extension-examples.md)).
+**64 optional skills across 17 modules (new in `alpha.31`).** Nothing is installed by default — operators pick modules with `stratum-skills build --module` and verify bindings with `stratum-skills check`. The published catalogue spans GitHub workflows, engineering, CAD, circuit simulation, ontology authoring/queries, solar screening, architecture/interiors, statistics, SEO reviews, scheduling, workspace MCP/transcript tools, 3D shapes, 3D print prep, diagrams, documents, manuscript/citation/legal research with PDF signing, and media ([module list](skills/README.md) · [workspace commands](commands/README.md) · [selection decision](docs/design/skill-modules.md)). The source tree has one module more than that release: `design`, an offline lookup of interface design references. Projects can supply private overlays separately ([extension examples](docs/guides/extension-examples.md)).
 
 ### Nodes that talk to each other
 

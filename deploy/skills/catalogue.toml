@@ -931,10 +931,10 @@ class = "prompt"
 notes = "Use the project web and design workflow."
 
 [[skill]]
-name = "ui-ux-pro-max-skill"
+name = "ui-ux-reference"
 action = "overlay"
 class = "toolchain"
-notes = "Use the project web and design workflow."
+notes = "Use the project web and design workflow. Named ui-ux-pro-max-skill in Agentbox and here until 28 December 2026."
 
 [[skill]]
 name = "uk-legal"
