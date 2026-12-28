@@ -1,0 +1,18 @@
+# Stratum skill module `visualize` (docs/design/skill-modules.md, D29).
+#
+# Step-through visual lessons as single offline HTML files, built with the
+# Visualize tool staged from a pinned upstream archive. Nothing is fetched
+# at run time. Lessons are silent: narration is not published.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/visualize --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "visualize"
+action = "keep"
+class = "toolchain"
+commands = ["node", "stratum-visualize"]

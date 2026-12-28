@@ -525,3 +525,7 @@ the exported file's path. Review your own work with `cad <type> snapshot` as wel
 
 Exact references and measurements need a model's document, an `.xbf` or a STEP; a mesh file
 (STL, 3MF, GLB) holds triangles only.
+
+To explain how a part or mechanism works, the `visualize` skill (module `visualize`) builds a
+step-through lesson as one HTML file. It loads no STEP or GLB: it redraws the part from this
+model's dimensions, with a `cad model snapshot` as the reference picture.
