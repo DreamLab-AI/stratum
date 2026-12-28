@@ -13,10 +13,15 @@ In a checkout that contains `crates/stratum-responder`:
 cargo test --locked -j 4 -p stratum-responder
 ```
 
-On 22 December 2026, with a separate `CARGO_TARGET_DIR`, this command exited 0:
-87 tests passed, none failed and none was ignored, across the library's unit
-tests and `after_work`, `agent_board`, `intent`, `once` and `round_trip`. There
-are no documentation tests.
+On 28 December 2026, with a separate `CARGO_TARGET_DIR` and the forum kit
+pinned at `1.0.0-beta.29`, this command exited 0: 110 tests passed, none failed
+and none was ignored, across the library's unit tests and `after_work`,
+`agent_board`, `intent`, `kit`, `once` and `round_trip`. There are no
+documentation tests. (On 22 December 2026, at kit `1.0.0-beta.26`, it was 87.)
+
+`kit` is the suite to read first after the kit's pin moves: it hands the
+responder the kit's own intent, and reads the responder's request back with the
+kit's own readers.
 
 The tests use synthetic keys and stand-ins for the forum, the prompt source, the
 worker and the signer. They reach no forum, relay or signer. A pass says nothing
@@ -38,8 +43,9 @@ anyone writes one.
 
 The agent needs read access to the card's zone, because it reads the board and
 card as any reader does. The intent reaches it as the event's `p`, on an
-authenticated connection. The rest of the contract's list is below, and none of
-it is met.
+authenticated connection. The rest of the contract's list is below. The four
+ticked boxes were met on 28 December 2026, each shown by the test it names in
+`crates/stratum-responder/tests/kit.rs`. None of the others is met.
 
 - [ ] The owner has accepted forum ADR-2035.
 - [ ] The prompt fetcher has its own host rules.
@@ -47,13 +53,17 @@ it is met.
       missing one, limits a worker's time and number, and reports stopped intents.
 - [ ] Both relay gates (panel binding and kanban approval) run at `enforce`, and
       the relay advertises both.
-- [ ] The forum kit carries the `agent_col`, `prompt`, `result`, `run` and
-      `card_version` tags.
-- [ ] The kit's approval request names the card's text (`card_text`), so that an
-      approval covers that text only.
-- [ ] The responder is pinned to that kit and folds the board's own card
-      versions with it.
-- [ ] The kit gives each intent its own `d`.
+- [x] The forum kit carries the `agent_col`, `prompt`, `result`, `run` and
+      `card_version` tags (`kit_carries_the_five_tags`).
+- [x] The kit's approval request names the card's text (`card_text`), so that an
+      approval covers that text only
+      (`kit_an_approval_covers_the_cards_text_only`).
+- [x] The responder is pinned to that kit (`=1.0.0-beta.29`) and folds the
+      board's own card versions with it
+      (`kit_the_card_is_folded_from_the_boards_own_versions`).
+- [x] The kit gives each intent its own `d`
+      (`kit_the_intent_is_the_kits_with_its_own_d`,
+      `kit_an_intent_without_its_own_d_is_refused`).
 - [ ] The forum's agent signer (forum ADR-2053, merged in forum PR 216) has a
       policy that allows this request. Its defaults refuse it.
 - [ ] The responder uses a signer entry separate from any that serves a forum

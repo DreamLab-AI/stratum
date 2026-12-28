@@ -1,5 +1,7 @@
 //! Synthetic keys, a synthetic forum, prompt source, worker and signer. Every
-//! event is built by the kit's builders where the kit has one.
+//! event is built by the kit's builders, the person's intent included. The one
+//! exception is the intent for a deleted card, which the kit's builder
+//! refuses to write: [`handmade_intent_by`].
 #![allow(
     dead_code,
     unreachable_pub,
@@ -16,8 +18,10 @@ use async_trait::async_trait;
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
 use nostr_bbs_core::keys::{Keypair, SecretKey};
 use nostr_bbs_core::{
-    board_coord, card_coord, create_board_signer, create_card_signer, CardInput, KanbanCard,
-    PrfSigner, Signer, SignerError, KIND_AGENT_INTENT,
+    agent_intent_d, board_coord, card_coord, create_agent_prompt_intent_signer,
+    create_board_signer, create_card_signer, CardInput, IntentReaders, KanbanCard, PinnedRef,
+    PrfSigner, Signer, SignerError, AGENT_COL_TAG, AGENT_INTENT_TTL_SECS, CARD_VERSION_TAG,
+    KIND_AGENT_INTENT, PROMPT_TAG,
 };
 use sha2::{Digest as _, Sha256};
 use stratum_responder::{
@@ -58,7 +62,7 @@ pub fn prompt_ref() -> String {
 }
 
 /// The kit's `Signer` with a chosen date, which changes what a builder made
-/// before it is signed: how a test writes the tags the kit does not.
+/// before it is signed: how a test writes what the kit's builders would not.
 pub struct Editing<'a> {
     inner: PrfSigner,
     at: u64,
@@ -122,7 +126,7 @@ pub async fn board_by(author: u8, at: u64, edit: &dyn Fn(&mut UnsignedEvent)) ->
         .collect();
     let with_agent = |unsigned: &mut UnsignedEvent| {
         unsigned.tags.push(vec![
-            "agent_col".to_owned(),
+            AGENT_COL_TAG.to_owned(),
             "agent".to_owned(),
             pubkey(AGENT),
             prompt_ref(),
@@ -182,10 +186,34 @@ pub fn parsed(event: &NostrEvent) -> KanbanCard {
     KanbanCard::from_event(event).expect("a card event")
 }
 
-/// The person's intent for the version `card`. **Provisional**, like the
-/// request's `result`, `run` and `card_version` tags: `nostr-bbs-core`
-/// beta.26 has no builder for an agent column's intent, so it is made by hand.
-pub async fn intent_by(
+/// The first value of the tag `name`.
+fn first_value(unsigned: &UnsignedEvent, name: &str) -> Option<String> {
+    let tag = unsigned.tags.iter().find(|tag| tag[0] == name)?;
+    tag.get(1).cloned()
+}
+
+/// Gives an edited intent the `d` the kit derives from what it now says, as a
+/// client that had written those values would. Without a card version or an
+/// agent there is nothing to derive it from, and the `d` is left as it was.
+pub fn readdress(unsigned: &mut UnsignedEvent) {
+    let (Some(version), Some(agent)) = (
+        first_value(unsigned, CARD_VERSION_TAG),
+        first_value(unsigned, "p"),
+    ) else {
+        return;
+    };
+    let prompt = first_value(unsigned, PROMPT_TAG);
+    let d = agent_intent_d(&version, &agent, prompt.as_deref(), &unsigned.content);
+    for tag in unsigned.tags.iter_mut().filter(|tag| tag[0] == "d") {
+        tag.truncate(1);
+        tag.push(d.clone());
+    }
+}
+
+/// The intent of [`intent_by`] written by hand, tag for tag as the kit's
+/// builder writes it. The kit's builder refuses a deleted card, so this is how
+/// a test hands the responder an intent that a careless client could send.
+pub async fn handmade_intent_by(
     signer: u8,
     at: u64,
     card: &NostrEvent,
@@ -193,35 +221,100 @@ pub async fn intent_by(
 ) -> NostrEvent {
     let version = parsed(card);
     let agent = pubkey(AGENT);
+    let content = r#"{"instructions":"Be brief","type":"kanban_card_task"}"#.to_owned();
     let mut tags = [
+        [
+            "d",
+            &agent_intent_d(&version.id, &agent, Some(&prompt_ref()), &content),
+        ],
         ["p", &agent],
         ["actor", &agent],
         ["a", &card_coord(&version.pubkey, &version.d_tag)],
         ["board", &version.board],
         ["card_d", &version.d_tag],
-        ["card_version", &version.id],
-        ["prompt", &prompt_ref()],
+        [CARD_VERSION_TAG, &version.id],
     ]
     .map(|tag| tag.map(str::to_owned).to_vec())
     .to_vec();
     if let Some(zone) = &version.zone {
         tags.push(vec!["zone".to_owned(), zone.clone()]);
     }
+    tags.push(vec![PROMPT_TAG.to_owned(), prompt_ref()]);
+    tags.push(vec![
+        "expiration".to_owned(),
+        (at + AGENT_INTENT_TTL_SECS).to_string(),
+    ]);
     let unsigned = UnsignedEvent {
         pubkey: pubkey(signer),
         created_at: at,
         kind: KIND_AGENT_INTENT,
         tags,
-        content: serde_json::json!({
-            "type": "kanban_card_task",
-            "instructions": "Be brief",
-        })
-        .to_string(),
+        content,
     };
-    editing(signer, at, edit)
+    let edited = |unsigned: &mut UnsignedEvent| {
+        edit(unsigned);
+        readdress(unsigned);
+    };
+    editing(signer, at, &edited)
         .sign_event(unsigned)
         .await
         .expect("an intent")
+}
+
+/// The kit's intent for the version `card`, dated `at`, after `edit`.
+async fn kit_intent(
+    signer: u8,
+    at: u64,
+    card: &NostrEvent,
+    edit: &dyn Fn(&mut UnsignedEvent),
+) -> NostrEvent {
+    let dated = |unsigned: &mut UnsignedEvent| {
+        // The kit dates the expiry from the system clock. The tests' clock
+        // is synthetic, so the tag is set to what the kit would write at `at`.
+        let expiry = (at + AGENT_INTENT_TTL_SECS).to_string();
+        retag(unsigned, "expiration", &[&[&expiry]]);
+        edit(unsigned);
+    };
+    create_agent_prompt_intent_signer(
+        &editing(signer, at, &dated),
+        card,
+        &pubkey(AGENT),
+        &PinnedRef::parse(&prompt_ref()).expect("a prompt reference"),
+        IntentReaders::WithinCardReaders,
+        "Be brief",
+    )
+    .await
+    .expect("an intent")
+}
+
+/// The person's intent for the version `card`, built by the kit's own builder
+/// (`create_agent_prompt_intent_signer`). After `edit` the intent is given the
+/// `d` that belongs to what it then says ([`readdress`]), so that a test of
+/// one fault is not refused for a stale `d` instead.
+pub async fn intent_by(
+    signer: u8,
+    at: u64,
+    card: &NostrEvent,
+    edit: &dyn Fn(&mut UnsignedEvent),
+) -> NostrEvent {
+    if parsed(card).deleted {
+        return handmade_intent_by(signer, at, card, edit).await;
+    }
+    let edited = |unsigned: &mut UnsignedEvent| {
+        edit(unsigned);
+        readdress(unsigned);
+    };
+    kit_intent(signer, at, card, &edited).await
+}
+
+/// [`intent_by`] signed exactly as `edit` leaves it, stale `d` and all.
+pub async fn intent_as_edited(
+    signer: u8,
+    at: u64,
+    card: &NostrEvent,
+    edit: &dyn Fn(&mut UnsignedEvent),
+) -> NostrEvent {
+    kit_intent(signer, at, card, edit).await
 }
 
 pub async fn intent_for(card: &NostrEvent) -> NostrEvent {

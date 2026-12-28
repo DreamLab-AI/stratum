@@ -13,9 +13,13 @@
 //! carries the result. The agent signs no card: a person's client writes
 //! `pending_move` and the move. The responder never signs a decision.
 //!
-//! Event kinds, builders, validation and signatures are those of
-//! `nostr-bbs-core`. Nothing here is cryptography beyond a SHA-256 digest of
-//! the prompt bytes.
+//! Event kinds, tag names, builders, readers, validation and signatures are
+//! those of `nostr-bbs-core`, pinned at `1.0.0-beta.29`: the intent is read by
+//! the kit's `parse_agent_intent`, the card is folded by its
+//! `fold_board_cards`, the agent column is read by its `agent_column`, and the
+//! request is built by its `create_card_result_approval_request_signer`. The
+//! responder's own rules run beside the kit's, and the stricter decides.
+//! Nothing here is cryptography beyond a SHA-256 digest of the prompt bytes.
 //!
 //! # Limits of this version
 //!
@@ -42,7 +46,6 @@
 mod bridge;
 mod checks;
 mod config;
-pub mod provisional;
 mod refusal;
 mod responder;
 mod state;

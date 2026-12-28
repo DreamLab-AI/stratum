@@ -62,6 +62,99 @@ async fn ar14_a_finished_intent_gets_the_same_event_again() {
     assert_eq!(world.signatures(), 1, "signed again");
 }
 
+/// Puts `request` in the place of the stored request of every finished
+/// intent, as a state file written by another version would hold it.
+fn store(world: &World, request: &nostr_bbs_core::event::NostrEvent) {
+    let file = rusqlite::Connection::open(world.state_file()).expect("the state file");
+    let changed = file
+        .execute(
+            "UPDATE dispatch SET request = ?1 WHERE request IS NOT NULL",
+            [serde_json::to_string(request).expect("json")],
+        )
+        .expect("an update");
+    assert_eq!(changed, 1, "one finished intent");
+}
+
+/// A state file from before the kit's result request holds a request in the
+/// form the responder then wrote: the kit's plain request, a sentence of the
+/// responder's own, and three tags added to it. The kit's reader shows no
+/// result from it, so a repeat is not answered with it.
+#[tokio::test]
+async fn ar14_a_stored_request_of_another_form_is_not_handed_out() {
+    let world = World::new().await;
+    let intent = world.intent().await;
+    let stored = world
+        .responder()
+        .respond(&intent, NOW)
+        .await
+        .expect("a proposal")
+        .request;
+    assert!(matches!(
+        nostr_bbs_core::read_card_result(&stored),
+        Ok(Some(_))
+    ));
+
+    let card = world.card();
+    let added = |u: &mut nostr_bbs_core::event::UnsignedEvent| {
+        for (name, value) in [
+            ("result", &result_ref()),
+            ("run", &RUN.to_owned()),
+            ("card_version", &card.id),
+        ] {
+            u.tags.push(vec![name.to_owned(), value.clone()]);
+        }
+    };
+    let sentence = format!("SIMULATION. Result: {}. Run record: {RUN}", result_ref());
+    let old = nostr_bbs_core::create_card_approval_request_signer(
+        &editing(AGENT, NOW, &added),
+        &parsed(&card),
+        "review",
+        &sentence,
+    )
+    .await
+    .expect("a request in the old form");
+    // A request with the note and the kit's form whose tags name no result,
+    // and an event of another kind with the stored request's tags and text.
+    let mut no_result = stored.clone();
+    no_result.tags.retain(|tag| tag[0] != "result");
+    let mut other_kind = stored.clone();
+    other_kind.kind = 1;
+
+    for (case, request) in [
+        ("old form", &old),
+        ("no result", &no_result),
+        ("kind 1", &other_kind),
+    ] {
+        store(&world, request);
+        let error = world
+            .responder()
+            .respond(&intent, NOW)
+            .await
+            .expect_err(case);
+        assert_eq!(error.code(), "signer_refused", "{case}");
+        assert_eq!(
+            error.to_string(),
+            "the signer refused: the request is not a result request with the simulation note",
+            "{case}"
+        );
+        assert!(
+            error.spent && error.stored && !error.is_retryable(),
+            "{case}"
+        );
+    }
+    assert_eq!(world.work.count(), 1, "ran again");
+    assert_eq!(world.signatures(), 1, "signed again");
+
+    // The request the responder wrote is still answered with.
+    store(&world, &stored);
+    let again = world
+        .responder()
+        .respond(&intent, NOW)
+        .await
+        .expect("again");
+    assert_eq!(again.request.id, stored.id);
+}
+
 #[tokio::test]
 async fn ar14_a_repeat_checks_the_gates_and_the_agent_first() {
     type Disturb = fn(&mut ForumState);

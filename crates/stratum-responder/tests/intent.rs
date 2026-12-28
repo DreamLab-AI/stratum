@@ -274,6 +274,68 @@ async fn ar03_exactly_one_card_version() {
     let id = card().await.id;
     let two = code_of_edited(&|u| retag(u, "card_version", &[&[&id], &[&id]])).await;
     assert_eq!(two, Some("bad_intent"), "two");
+    // The kit's reader takes an event id only.
+    let short = code_of_edited(&|u| retag(u, "card_version", &[&[&id[1..]]])).await;
+    assert_eq!(short, Some("bad_intent"), "not an event id");
+    for other in [
+        id.to_uppercase(),
+        format!("{id} "),
+        format!("{id}0"),
+        "g".repeat(64),
+    ] {
+        let code = code_of_edited(&|u| retag(u, "card_version", &[&[&other]])).await;
+        assert_eq!(code, Some("bad_intent"), "{other:?}");
+    }
+    // An event id that is no version of the card is one for AR11.
+    let unknown = code_of_edited(&|u| retag(u, "card_version", &[&[&"a".repeat(64)]])).await;
+    assert_eq!(unknown, Some("card_changed"), "an unknown version");
+}
+
+/// The kit's reader takes a tag it reads only with its name and one value.
+#[tokio::test]
+async fn ar03_a_tag_with_a_third_element_is_refused() {
+    for name in [
+        "p",
+        "actor",
+        "a",
+        "board",
+        "card_d",
+        "card_version",
+        "zone",
+        "prompt",
+        "expiration",
+    ] {
+        for third in ["wss://relay.example", ""] {
+            let code = code_of_edited(&|u| {
+                for tag in u.tags.iter_mut().filter(|tag| tag[0] == name) {
+                    tag.push(third.to_owned());
+                }
+            })
+            .await;
+            assert_eq!(code, Some("bad_intent"), "{name} with {third:?}");
+        }
+    }
+    // The `d` keeps its value, so nothing but the third element is at fault.
+    let world = World::new().await;
+    let intent = intent_as_edited(DISPATCHER, NOW - 10, &world.card(), &|u| {
+        for tag in u.tags.iter_mut().filter(|tag| tag[0] == "d") {
+            tag.push("wss://relay.example".to_owned());
+        }
+    })
+    .await;
+    let error = world.refused_unclaimed(&world.responder(), &intent).await;
+    assert_eq!(error.code(), "bad_intent", "d");
+    // A tag the kit does not read may be there, with any number of elements.
+    let code = code_of_edited(&|u| {
+        u.tags.push(vec!["client".to_owned()]);
+        u.tags.push(
+            ["e", &"ab".repeat(32), "wss://relay.example"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+    })
+    .await;
+    assert_eq!(code, None, "other tags");
 }
 
 #[tokio::test]

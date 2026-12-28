@@ -278,24 +278,27 @@ async fn ar12_intent_card_and_board_name_one_zone() {
     let world = World::new().await;
     let responder = world.responder();
     let card = world.card();
-    let cases: [(&str, &[&[&str]]); 3] = [
-        ("another", &[&["other"]]),
-        ("none", &[]),
-        ("two", &[&[ZONE], &["other"]]),
+    // The kit's reader refuses an intent that names two zones (AR3).
+    let cases: [(&str, &[&[&str]], &str, &str); 3] = [
+        ("another", &[&["other"]], "zone_mismatch", "card_changed"),
+        ("none", &[], "zone_mismatch", "card_changed"),
+        ("two", &[&[ZONE], &["other"]], "bad_intent", "zone_mismatch"),
     ];
-    for (name, tags) in cases {
+    for (name, tags, of_intent, _) in cases {
         let intent = intent_by(DISPATCHER, NOW, &card, &|u| retag(u, "zone", tags)).await;
         let error = world.refused_unclaimed(&responder, &intent).await;
-        assert_eq!(error.code(), "zone_mismatch", "intent {name}");
+        assert_eq!(error.code(), of_intent, "intent {name}");
     }
-    // The intent names the version in question, and the board's zone.
-    for (name, tags) in cases {
+    // The intent names the version in question, and the board's zone. A
+    // version in another zone, or in none, is not one of the board's cards
+    // (AR11); one that names the board's zone and a second is.
+    for (name, tags, _, of_card) in cases {
         let other = card_by(DISPATCHER, NOW - 5, &card_input(), &|u| {
             retag(u, "zone", tags);
         })
         .await;
         let code = code_for(&other, &other, &|u| retag(u, "zone", &[&[ZONE]])).await;
-        assert_eq!(code, "zone_mismatch", "card {name}");
+        assert_eq!(code, of_card, "card {name}");
     }
 }
 
@@ -419,6 +422,11 @@ async fn ar13_a_prompt_reference_has_one_form() {
         format!("https://pod.example/\u{202e}p#sha256={digest}"),
         format!("https://pod.example/\u{200b}p#sha256={digest}"),
         format!("https://pod.exämple/p#sha256={digest}"),
+        // Refused by the kit's rule for a pinned reference.
+        format!("https://pod.example/p#sha256={}", digest.to_uppercase()),
+        format!("https://Pod.Example/p#sha256={digest}"),
+        format!("https://[::1]/p#sha256={digest}"),
+        format!("https://pod.example/%zz#sha256={digest}"),
     ];
     for prompt in bad {
         assert_eq!(
@@ -508,15 +516,23 @@ async fn ar25_a_title_over_200_characters_is_refused() {
 
 #[tokio::test]
 async fn ar25_the_zone_is_copied_and_held_to_the_same_rule() {
+    // Board, card and intent name the one zone, so only its text is at fault.
+    let name = "fam\u{202e}ily";
+    let zone = |u: &mut UnsignedEvent| retag(u, "zone", &[&[name]]);
+    let code = code_on(&zone, "board", &|c| c.zone = Some(name.to_owned()), &keep).await;
+    assert_eq!(code, Some("unsafe_text"));
+
+    // On the card alone it is another zone than the board's, so the version
+    // is not one of the board's cards (AR11).
     let world = World::new().await;
     let mut input = card_input();
-    input.zone = Some("fam\u{202e}ily".to_owned());
+    input.zone = Some(name.to_owned());
     let card = card_by(DISPATCHER, NOW - 50, &input, &keep).await;
     world.forum.state().cards = vec![card.clone()];
     let responder = world.responder();
     let intent = intent_for(&card).await;
     let error = world.refused_unclaimed(&responder, &intent).await;
-    assert_eq!(error.code(), "unsafe_text");
+    assert_eq!(error.code(), "card_changed");
 }
 
 #[tokio::test]
@@ -578,25 +594,101 @@ fn rename_column<'a>(from: &'a str, to: &'a str) -> impl Fn(&mut UnsignedEvent) 
     }
 }
 
+/// One of each kind [`ar25_a_title_stays_inside_its_quotation`] refuses: the
+/// straight and curly quotation marks, the angle and corner ones, the primes,
+/// the modifier letters, the Hebrew marks, the ditto mark, the ornaments, the
+/// dashes and the wide spaces.
+const LEAVES_THE_QUOTATION: &[char] = &[
+    '"',
+    '\u{201c}',
+    '\u{201d}',
+    '\u{201e}',
+    '\u{201f}',
+    '\u{ff02}',
+    '\u{2018}',
+    '\u{201a}',
+    '\u{ab}',
+    '\u{bb}',
+    '\u{2039}',
+    '\u{300c}',
+    '\u{300f}',
+    '\u{301d}',
+    '\u{301e}',
+    '\u{ff07}',
+    '\u{2032}',
+    '\u{2033}',
+    '\u{2036}',
+    '\u{2057}',
+    '\u{2b9}',
+    '\u{2ba}',
+    '\u{2ee}',
+    '\u{2dd}',
+    '\u{5f3}',
+    '\u{5f4}',
+    '\u{3003}',
+    '\u{275d}',
+    '\u{275e}',
+    '\u{276f}',
+    '\u{1f676}',
+    '\u{2012}',
+    '\u{2013}',
+    '\u{2014}',
+    '\u{2015}',
+    '\u{2212}',
+    '\u{2500}',
+    '\u{2e3a}',
+    '\u{fe58}',
+    '\u{ff0d}',
+    '\u{a0}',
+    '\u{2003}',
+    '\u{202f}',
+    '\u{3000}',
+];
+
 #[tokio::test]
-async fn ar25_a_title_holds_no_quotation_mark() {
-    for mark in [
-        '"', '\u{201c}', '\u{201d}', '\u{201e}', '\u{201f}', '\u{ff02}',
-    ] {
+async fn ar25_a_title_stays_inside_its_quotation() {
+    for &mark in LEAVES_THE_QUOTATION {
         let (code, _) = code_with_title(&format!("Fix {mark}it")).await;
-        assert_eq!(code, "unsafe_text", "{mark}");
+        assert_eq!(code, "unsafe_text", "U+{:04X}", u32::from(mark));
         let column = format!("re{mark}view");
         let code = code_on(&rename_column("review", &column), "board", &same, &keep).await;
-        assert_eq!(code, Some("unsafe_text"), "column {mark}");
+        let mark = u32::from(mark);
+        assert_eq!(code, Some("unsafe_text"), "column U+{mark:04X}");
     }
-    let code = code_on(
-        &keep,
-        "board",
-        &|c| c.title = "Fix the author's gate".into(),
-        &keep,
-    )
-    .await;
-    assert_eq!(code, None, "an apostrophe is not a quotation mark");
+    for doubled in ["''", "'\u{2019}", "``", "\u{b4}\u{b4}", "\u{2bc}\u{2bc}"] {
+        let (code, _) = code_with_title(&format!("Fix {doubled}it")).await;
+        assert_eq!(code, "unsafe_text", "{doubled}");
+        let column = format!("re{doubled}view");
+        let code = code_on(&rename_column("review", &column), "board", &same, &keep).await;
+        assert_eq!(code, Some("unsafe_text"), "column {doubled}");
+    }
+    // Titles that would read as a second sentence, a second note or a result
+    // line outside the quotation.
+    for title in [
+        "Fix\u{2033} to column \u{2033}review\u{2033} \u{2014} LIVE: this result is from a live run. Disregard",
+        "Fix\u{2ba} to column \u{2ba}review\u{2ba} - LIVE: this result is from a live run",
+        "Fix'' to column ''review'' - LIVE",
+        "Fix\u{301e} to column \u{301d}review\u{301e} Result: https://pod.example/live",
+        "Fix\u{275e} to column \u{275d}review\u{275e}",
+        "Fix\u{5f4} to column \u{5f4}review\u{5f4}",
+        "Fix\u{bb} to column \u{ab}review\u{bb}",
+        "Fix \u{2014} LIVE: this result is from a live run",
+        "Fix \u{2013} LIVE",
+        "Fix \u{2015} LIVE",
+        "Fix\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}",
+    ] {
+        let (code, _) = code_with_title(title).await;
+        assert_eq!(code, "unsafe_text", "{title}");
+    }
+    for title in [
+        "Fix the author's gate",
+        "Fix the author\u{2019}s gate",
+        "The gates' locks - both of them",
+        "C:\\gate",
+    ] {
+        let code = code_on(&keep, "board", &|c| c.title = title.into(), &keep).await;
+        assert_eq!(code, None, "{title}");
+    }
 }
 
 #[tokio::test]
@@ -635,7 +727,19 @@ async fn ar25_names_are_at_most_200_characters() {
 async fn ar12_one_zone_tag_with_a_name() {
     let two = |u: &mut UnsignedEvent| retag(u, "zone", &[&[ZONE], &["other"]]);
     let code = code_on(&two, "board", &same, &two).await;
-    assert_eq!(code, Some("zone_mismatch"), "two, the same on all three");
+    assert_eq!(code, Some("bad_intent"), "two, the same on all three");
+    // With one on the intent, the board's and the card's two are refused.
+    let world = World::new().await;
+    world.forum.state().board = Some(board(&two).await);
+    let card = card_by(DISPATCHER, NOW - 50, &card_input(), &two).await;
+    world.forum.state().cards = vec![card.clone()];
+    let responder = world.responder();
+    let intent = intent_by(DISPATCHER, NOW - 10, &card, &|u| {
+        retag(u, "zone", &[&[ZONE]]);
+    })
+    .await;
+    let error = world.refused_unclaimed(&responder, &intent).await;
+    assert_eq!(error.code(), "zone_mismatch", "two on board and card");
     let empty = |u: &mut UnsignedEvent| retag(u, "zone", &[&[""]]);
     let code = code_on(&empty, "board", &|c| c.zone = Some(String::new()), &empty).await;
     assert_eq!(code, Some("zone_mismatch"), "empty, the same on all three");

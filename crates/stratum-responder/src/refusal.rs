@@ -40,6 +40,10 @@ pub enum Refusal {
     /// AR11.
     #[error("the card is not the one the person signed for")]
     CardChanged,
+    /// The card is encrypted to its zone, and the kit writes no request for
+    /// such a card.
+    #[error("the card is encrypted to its zone")]
+    EncryptedCard,
     /// AR12.
     #[error("intent, card and board do not name one zone")]
     ZoneMismatch,
@@ -100,6 +104,7 @@ impl Refusal {
             Self::BoardNotBinding => "board_not_binding",
             Self::NoApprovalColumn => "no_approval_column",
             Self::CardChanged => "card_changed",
+            Self::EncryptedCard => "encrypted_card",
             Self::ZoneMismatch => "zone_mismatch",
             Self::PromptMismatch => "prompt_mismatch",
             Self::UnsafeText => "unsafe_text",

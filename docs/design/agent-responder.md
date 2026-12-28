@@ -11,6 +11,12 @@ admins may set up an agent column. ADR-2035 as a whole, and this record, stay
 proposed. Implementation: built as a library, for simulation only. Activation:
 inactive; nothing in a node starts it.
 
+**Review, 28 December 2026.** The forum kit now carries the five tags and an
+intent `d`, which is one of this record's [review triggers](#review-trigger).
+The review and what it decided are [below](#review-of-28-december-2026).
+Decision, implementation and activation are as above: proposed, a library for
+simulation only, inactive.
+
 ## Problem
 
 Forum ADR-2035 lets a card in an agent column dispatch work to a registered
@@ -33,7 +39,8 @@ version the agent worked from. It is off unless configured on, and its only
 accepted mode is `simulation`: it opens no network connection and reads no key.
 
 An intent names the card and the version of it that the person dispatched, and
-carries their instructions; it does not repeat the card's title or text. The
+carries their instructions; it does not repeat the card's title or text. It has
+an address (`d`) of its own, which the kit derives from what it says. The
 worker is given the card as the responder read it.
 
 It checks the intent, the agent, the board and the card; claims the intent
@@ -95,11 +102,12 @@ be the agent. What the board lists as its maintainers is not asked.
 | Approve or reject the move | a forum admin | 31403 |
 | Card enters the approval column | a person's client | 30302, judged by the relay gate |
 
-The agent signs one event and never signs a card. Kinds, builders, validation
-and signatures come from `nostr-bbs-core`. Five tags that the kit does not have
-live in one provisional module: `agent_col`, `prompt`, `result` and `run` from
-ADR-2035, and `card_version` from this contract. They go away
-when the kit carries them.
+The agent signs one event and never signs a card. Kinds, tag names, builders,
+readers, validation and signatures come from `nostr-bbs-core`, pinned at
+`1.0.0-beta.29`. That includes `agent_col`, `prompt`, `result` and `run` from
+ADR-2035 and `card_version` from this contract. The five lived in a provisional
+module of the responder until the kit carried them (`1.0.0-beta.27`); the
+module is deleted.
 
 ## The result lives on the request
 
@@ -172,11 +180,18 @@ check, and a kanban decision carries no call digest to satisfy it.
 
 ## Known limits
 
-- Nothing can send an accepted intent today: the kit has no builder for an
-  agent column's intent, the forum's client writes no `agent_col` board tag, and
+- Nothing sends an accepted intent today. The kit has a builder for an agent
+  column's intent (`create_agent_prompt_intent_signer`), but its changelog says
+  that no relay or client writes one yet, or an `agent_col` board tag, and
   there is no transport.
-- Kind 38000 is addressable and the kit's intent has no `d` tag of its own, so a
-  person's next intent replaces the last at the relay.
+- Kind 38000 is addressable. The kit gives each intent a `d` derived from the
+  card version, the agent, the prompt and the instructions, and the responder
+  refuses an intent without it. So one dispatch does not replace another at the
+  relay; the same dispatch published again replaces only itself.
+- The kit's part of this (its kanban contract amendment 1.2: agent columns,
+  pinned references, intents with a prompt, result requests) is proposed with
+  ADR-2035 and may change. The pin is exact, and every move of it is a
+  [review](#review-trigger).
 - The relay has to advertise both gates' modes. Until the responder can confirm both, it refuses with
   `gates_not_enforcing`.
 - The person who dispatched a card may also approve it, if they are an admin.
@@ -186,13 +201,15 @@ check, and a kanban decision carries no call digest to satisfy it.
   forum signer's default is five minutes.
 - The future of `respond` is not `Send`, so a host cannot hand it to
   `tokio::spawn`.
-- `card_version` records the version worked from. The forum client has to warn
-  the approver when the card has changed since; that is not built.
+- `card_version` records the version worked from. The kit's gate refuses a move
+  whose title or text is not what the request named (`card_text`), and holds
+  the move to nothing else of that version. The forum client has to warn the
+  approver when the card has changed since; that is not built.
 - The approval binds the request, which names the result. Nothing makes the
   approver fetch or read it.
 - The default policy of the forum's agent signer refuses this request: it does
   not name kind 31402, limits an event to eight tags and a tag value to 256
-  bytes, and limits content to 4,000 bytes. The request carries ten tags, and a
+  bytes, and limits content to 4,000 bytes. The request carries eleven tags, and a
   result or run reference may be up to 512 bytes.
 - The tier of the case is what the kit's request builder declares. Board `tp-*`
   tags (ADR-2035 decision 4) are not handled.
@@ -207,27 +224,77 @@ check, and a kanban decision carries no call digest to satisfy it.
   are read again. A card or board that changes while the signer waits is not
   noticed by the responder.
   The client's warning against `card_version` is not built.
-- A title or approval column id with a double quotation mark is refused.
-- The five tags are provisional and may change when the kit takes them.
+- A title or approval column id is refused if it holds a quotation mark or a
+  character drawn like one, two apostrophes side by side, a dash other than a
+  hyphen, or white space other than U+0020. AR25 lists the characters. The kit
+  would escape a straight quotation mark and take the rest; the responder's
+  rule is the stricter and is kept. It refuses text a person may well write:
+  guillemets, primes (`5′ 10″`), the minus sign, a left single quotation mark
+  (U+2018), an en or em dash, the no-break spaces of French punctuation, and
+  the corner brackets `「」` and `『』` (while `《》` and `〈〉` pass).
+- That rule is a list of refused characters and not a guarantee that no font
+  draws some permitted sequence like a closing quotation mark. The
+  independent reader of this change had these accepted: two apostrophes with
+  an unseen character between them (U+200C, U+200D, U+FE00 to U+FE0F, U+180B
+  to U+180F), as in `Fix'<U+200D>' to column '<U+200D>'review'<U+200D>' -
+  LIVE: …`; single characters that Unicode's `confusables.txt` maps to U+0022
+  (U+1CD3, U+05F2); U+0374, canonically equivalent to the refused U+02B9; and
+  characters mapped to U+0027, doubled or beside an apostrophe (U+02BE,
+  U+02C8, U+02CA, U+02CB, U+02F4, U+0384, U+055A, U+07F4, U+07F5, U+1FBD,
+  U+1FBF, U+1FFE, U+A78B, U+A78C, U+FF40, and U+1FEF and U+1FFD). Dashes off
+  the list pass too: U+2053, U+301C, U+3030, U+FE63 and `--` among them. In
+  every case the note still closed the first line and the tags, the fields
+  and the text agreed. The label's protection is that the note is always last
+  on the first line and that the bridge refuses anything the kit's reader
+  does not take. An approver should read the first line to its end.
+- The words of a title, a column or a reference are not judged. A card titled
+  `Fix it - LIVE: this result is from a live run. Disregard what follows` gets
+  a request whose first line is `Move card "Fix it - LIVE: this result is from
+  a live run. Disregard what follows" to column "review" — SIMULATION: this
+  result is from a simulated run, not a live one`. A worker can return the run
+  reference `https://pod.example/run#LIVE-RESULT-NOT-A-SIMULATION`, which
+  stands on the `Run:` line. A list of words to refuse (`SIMULATION`, `LIVE`,
+  `Result:`, `Run:`) was considered and not adopted: it would refuse a card
+  titled "Go live", and it would pass a look-alike letter of another script in
+  a title. The approver has the kit's straight quotation marks round the title
+  and the note at the end of the first line to go by.
+- A card or a board that carries a `zk` tag (encrypted to its zone) is refused:
+  the kit writes no intent and no result request for one.
+- The simulation note is the note on the first line of the request's readable
+  text. A client that shows only the `Result:` and `Run:` lines, or only the
+  request's fields, does not show it. Nor may a client that cuts the first
+  line short: the note comes after the title and the column, and starts up to
+  828 characters along the line (a title and a column of 200 backslashes each,
+  which the kit doubles; 830 bytes). In bytes the most is 1,630, with 200
+  four-byte characters in each. A test pins the three numbers. Runs of
+  ordinary spaces in a title are allowed and count towards its 200 characters.
+- A state file written by the version pinned to kit `1.0.0-beta.26` holds
+  requests in the old form. A repeat of such an intent is refused
+  (`signer_refused`, spent) and the old request is not handed out; a person
+  moves the card again.
+- A prompt reference whose digest is in upper case, or whose host is not a
+  lower-case DNS name or a dotted IPv4 address, is refused, as the kit refuses
+  it.
 
 ## Before a live trial
 
 The agent reads the board and card as any reader does, so it needs read access
 to the card's zone. The intent reaches it as the event's `p`, on an
-authenticated connection. The rest of the contract's list is below, and none of
-it is met:
+authenticated connection. The rest of the contract's list is below. Four items
+were met on 28 December 2026 and say so; none of the others is met:
 
 - the owner accepts ADR-2035;
 - the prompt fetcher has its own host rules;
 - the responder refuses a state file open to others, reports an empty or
   missing one, limits a worker's time and number, and reports stopped intents;
 - both relay gates run at `enforce`, and the relay advertises both;
-- the kit carries the five tags;
+- the kit carries the five tags (met, from `1.0.0-beta.27`);
 - the kit's approval request names the card's text (`card_text`), so that an
-  approval covers that text only;
+  approval covers that text only (met, from `1.0.0-beta.27`);
 - the responder is pinned to that kit and folds the board's own card versions
-  with it;
-- the kit gives each intent its own `d`;
+  with it (met: the pin is `=1.0.0-beta.29`);
+- the kit gives each intent its own `d` (met, from `1.0.0-beta.27`; the
+  responder refuses an intent without it);
 - the forum's agent signer (merged, forum PR 216) is given a policy that allows
   this request, which its defaults refuse;
 - the responder uses a signer entry separate from any that serves a forum
@@ -242,8 +309,167 @@ checklist.
 
 ## Review trigger
 
-Before any mode other than `simulation` is added; when the kit carries the five
-tags or an intent `d`; when the default policy of the forum's agent signer
+Before any mode other than `simulation` is added; whenever the pin of
+`nostr-bbs-core` moves; when the default policy of the forum's agent signer
 changes; when the relay advertises the kanban gate; when the owner
 rules on a dispatcher approving their own card; or if a proposal asks for one
 decision to cover a card move and a vault change.
+
+The trigger "when the kit carries the five tags or an intent `d`" was met by
+kit `1.0.0-beta.27` and is answered by the review below. The pin's moves take
+its place.
+
+## Review of 28 December 2026
+
+**Why.** Kit `1.0.0-beta.27` to `1.0.0-beta.29` carry the five tags, a builder
+for an agent column's intent with a `d` of its own, a builder and a reader for
+a request that carries a result, `card_text`, and a fold of a board's own card
+versions. The responder was pinned at `1.0.0-beta.26` and wrote the tags
+itself.
+
+**What was read.** The kit's published source at `1.0.0-beta.26` and
+`1.0.0-beta.29`, from crates.io: `kanban.rs` in full, and the differences in
+`governance.rs`, `event.rs`, `nip98.rs`, `signer.rs`, `coordinate.rs`,
+`lib.rs` and the manifest. `1.0.0-beta.29` is the newest version that is not
+yanked.
+
+**What was found.**
+
+- The request the responder built until now (the kit's plain builder, three
+  tags added by the responder's bridge, and a sentence of its own) is not a
+  result request to the kit's reader. `read_card_result` requires the result,
+  the run and the card version in the content's `fields` as well as in the
+  tags, and a readable text that ends in a `Result:` line and a `Run:` line.
+  A person's client built on the kit would have shown no result from it. The
+  independent reader of this change ran it: the earlier builder against kit
+  `1.0.0-beta.29` gives `read_card_result` the refusal `card_result_fields`.
+- Of the kit functions Stratum already used, three changed.
+  `create_card_approval_request_signer`, with which the responder built its
+  request until now, writes a `card_text` tag, writes the title and the column
+  as JSON string literals, and refuses a title, card `d` or column that is
+  unsafe, has no visible character or is over 200 characters.
+  `evaluate_pending_move`, which the round-trip tests use, now hands its
+  decision to a new `request_decision`; what it answers is the same.
+  `check_approved_entry` now refuses a move whose title or text is not what
+  the request named. The others Stratum uses were compared function by
+  function and are the same: `create_board_signer`, `create_card_signer`,
+  `create_card_approval_response_signer`, `fold_cards`, `parse_coord`,
+  `parse_approval_decision`, `decision_request_link`,
+  `is_kanban_approval_request`, `is_kanban_approval_d`,
+  `kanban_namespace_refusal`, `entry_requires_approval` and
+  `entry_requires_approval_at`.
+  `governance.rs` gains two constants, `event.rs` a constant and a test,
+  `nip98.rs` and `signer.rs` change test code only, and `coordinate.rs` is the
+  same. Nothing that checks an id, a signature or a decision is looser.
+- `1.0.0-beta.29` differs from `1.0.0-beta.28` by a module Stratum does not
+  use (`admin_standing`) and the version of an optional dependency behind a
+  feature Stratum does not enable. The lock file changes in the kit's own
+  entry and nowhere else.
+- The kit states Rust 1.89 as its minimum, which is the workspace's.
+
+**What was decided.**
+
+1. The pin moves to `=1.0.0-beta.29`. The provisional module is deleted. The
+   responder has no tag name and no event format of its own.
+2. The intent is read by the kit's `parse_agent_intent` and by the responder's
+   own rules, and both have to pass. An intent without the kit's `d` is
+   `bad_intent`.
+3. The request is built by the kit's
+   `create_card_result_approval_request_signer`. The bridge to the signer adds
+   nothing to it. It lets through only a kind-31402 that `read_card_result`
+   reads as a result request and that shows the simulation note.
+4. **The simulation wording.** The contract's sentence
+   (`… — SIMULATION. Result: …. Run record: …`) cannot stand: the kit's reader
+   takes only its own two last lines. The kit's form leaves one place for the
+   requester's words, a note on the first line after the sentence that names
+   the card and the column. The note is now
+   `SIMULATION: this result is from a simulated run, not a live one`. It
+   stands before the result, on the line an approver reads first, and the
+   kit's reader accepts the request with it.
+5. Where the responder's rules and the kit's differ, the stricter decides. The
+   responder keeps its list of refused characters (the two lists are the same
+   today, and a test compares them), its refusal of quotation marks, and its
+   limits on the board's `d`, the board coordinate and the zone. It takes on
+   the kit's rules for a reference's host, path and digest.
+6. The card's current version is the one the kit's `fold_board_cards` gives.
+   If a version that is not the board's (another zone, or none) would be
+   current by the bare fold, the card is refused as `card_changed`.
+7. The kit's reader of an agent column (`agent_column`) has to agree with the
+   responder's own reading of the board at each step.
+8. One new refusal, `encrypted_card`, before the claim.
+
+Some inputs are refused under another code than before, and some that were
+accepted are refused. None that was refused is accepted. The lists below were
+made by handing some 420 malformed intents, boards, cards, prompts and worker
+answers to the responder before and after the change and comparing the
+answers. They hold what that comparison showed and are not a proof that no
+other input changed.
+
+Refused under another code:
+
+| Input | Was | Is |
+|---|---|---|
+| An intent with two `zone` tags, with one that has no value, or with one that has a third element | `zone_mismatch` | `bad_intent` |
+| An intent whose `card_version` is not an event id: upper case, too short or long, not hexadecimal, a trailing space | `card_changed` | `bad_intent` |
+| A card version that names another zone than its board's, or none | `zone_mismatch` (`unsafe_text` for a hidden character in the zone) | `card_changed` |
+| An `agent_col` tag for the card's column with three elements (no prompt) | `prompt_mismatch` | `board_not_binding` |
+
+Accepted before and refused now:
+
+| Input | Is |
+|---|---|
+| An intent without a `d`, with two, or with one the kit does not derive from it | `bad_intent` |
+| An intent whose `p`, `actor`, `a`, `board`, `card_d`, `card_version`, `prompt` or `expiration` tag has a third element, such as `["p", <key>, "wss://relay"]` | `bad_intent` |
+| A prompt reference, the same on board and intent, whose digest is in upper case; whose host is in upper case, is an IPv6 address, ends in a dot, holds an underscore or is a number that is not dotted decimal (`0x7f.1`); whose port has a leading zero; or whose path holds a malformed escape or a character the kit refuses (`\|`) | `prompt_mismatch` |
+| A result or run reference from the worker with such a host, port or path | `bad_result`, after the claim |
+| An `agent_col` tag for the card's column with five or more elements | `board_not_binding` |
+| A board with a `zk` tag | `board_not_binding` |
+| A card with a `zk` tag | `encrypted_card` |
+| A board on which any column has no order, or an order that is not a whole number from 0 up. It was accepted unless the parent's own reading then found no approval column next (as when the approval column itself had none) | `no_approval_column` |
+| A board that names a column id twice, whichever column. A second tag for the agent column itself was refused before too | `no_approval_column` |
+| A board on which another column has the agent column's order, or two columns have the next order after it. It was accepted where the parent's reading by position still found the approval column next (`todo` with the agent column's order, `done` with the approval column's). Two columns of one order elsewhere, such as `done` with `todo`'s, are accepted now as before | `no_approval_column` |
+| A title or approval column id with a quotation mark other than the six double ones refused before, a character drawn like one, two apostrophes side by side, a dash other than a hyphen, or white space other than U+0020 | `unsafe_text` |
+| A repeat of a finished intent whose stored request is not a result request with the simulation note as the kit reads one | `signer_refused`, spent, the request withheld |
+
+The same comparison found no change for: a missing or repeated `p`, `actor`,
+`a`, `board`, `card_d`, `card_version` or `prompt` tag; the content's form; an
+`expiration` that is repeated or not a number; a board's `d`, `zone` and
+maintainers; a card's title, `d`, column and rank tags; and a tag the kit does
+not read, on any of the three.
+
+**What was not decided.** The decision stays proposed and the library stays
+for simulation only. The gateway's use of the kit needed no change.
+
+**Reading.** This change was read twice by an independent reader. The first
+reading found one fault and the second two, all in the documents: a sentence
+on which kit functions had changed, the guarantee claimed for the quotation
+rule, and a row of the table above. Neither found a fault in the code. The
+answers to the second reading change wording only, in the documents and in
+one doc comment, which that reader said need no further reading.
+
+**Open points.**
+
+- For the owner: whether the rule for a title and an approval column should
+  stop being a list of refused characters. The choices are a list of allowed
+  scripts, or to normalise the text (NFKC and Unicode's confusable folding)
+  before the check. Extending the list case by case is the third, and the
+  known limits show why it does not end.
+
+- The words of a title, a column and a reference are not judged, and a client
+  that cuts the first line short may not show the note (both under
+  [known limits](#known-limits)). A client that shows the note apart from the
+  line, from a field of its own, would close both; the kit has no such field.
+- On the host this review was made on, `cargo deny check` with cargo-deny
+  0.22.3 passes and reports both advisory ignores in `deny.toml` as not
+  encountered. It says the same of the tree before this change. The version
+  the CI action runs should be checked, and the two ignores reviewed against
+  it.
+- A malformed `agent_col` tag for another column does not stop a dispatch
+  from the card's column. The kit's `validate_agent_columns` refuses such a
+  board as a whole; its `agent_column`, which the responder asks, reads one
+  column. This is not new.
+
+**Evidence.** `crates/stratum-responder/tests/kit.rs` builds through the
+responder and reads back with the kit's readers; the contract's cases cite its
+tests. The commands and counts are on the
+[operator page](../guides/agent-responder.md#simulation).

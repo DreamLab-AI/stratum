@@ -2243,9 +2243,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-core"
-version = "1.0.0-beta.26"
+version = "1.0.0-beta.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "705ae6a5da468bae1d2fd79f7b53ddbb7b2cc5ff481317dbb92411f18a489809"
+checksum = "65f19ddec1b719b01dda2709540347f8ceadfc38efb92dbbe49e7f447ffc07d9"
 dependencies = [
  "aes",
  "async-trait",

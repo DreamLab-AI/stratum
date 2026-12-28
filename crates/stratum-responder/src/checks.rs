@@ -5,20 +5,29 @@ use nostr_bbs_core::coordinate::parse_coordinate;
 use nostr_bbs_core::event::{verify_event_strict, NostrEvent};
 use nostr_bbs_core::governance::KIND_PANEL_DEFINITION;
 use nostr_bbs_core::{
-    fold_cards, parse_coord, KanbanBoard, KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD,
-    KIND_KANBAN_CARD,
+    agent_column, fold_board_cards, fold_cards, parse_agent_intent, parse_coord,
+    quoted_request_text, AgentColumn, AgentColumnRefusal, IntentRefusal, KanbanBoard, KanbanCard,
+    AGENT_COL_TAG, CARD_VERSION_TAG, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
+    MAX_REQUEST_TEXT_CHARS, PROMPT_TAG,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::provisional::{AGENT_COL_TAG, CARD_VERSION_TAG, PROMPT_TAG};
 use crate::refusal::Refusal;
-use crate::text::{digest_of, has_visible_text, is_plain, is_refused_request_char};
+use crate::text::{
+    digest_of, has_visible_text, is_plain, is_refused_request_char, keeps_to_its_quotation,
+};
 use crate::traits::{ForumView, Gate, LookupError};
 
 /// The longest card title, `d` tag, column id or zone, in Unicode scalar
 /// values (AR25).
 const MAX_NAME_CHARS: usize = 200;
+// The kit's builder holds the title, the card id and the column to its own
+// limit. A longer one here would be refused only after the claim.
+const _: () = assert!(
+    MAX_NAME_CHARS <= MAX_REQUEST_TEXT_CHARS,
+    "the kit's request builder takes less text than AR25 allows"
+);
 /// The longest card text given to the worker, in bytes.
 const MAX_DESCRIPTION_BYTES: usize = 65_536;
 /// The longest instructions a worker is given.
@@ -44,6 +53,9 @@ pub(crate) struct Intent {
     pub(crate) prompt: String,
     zones: Vec<Vec<String>>,
     pub(crate) signed: Signed,
+    /// What the kit's reader found wrong with the agent (AR4) or the prompt
+    /// (AR13). Each is refused in its own place, under its own code.
+    left: Option<IntentRefusal>,
 }
 
 /// An intent's content: a `kanban_card_task` object with the person's
@@ -75,6 +87,8 @@ fn read_content(content: &str) -> Result<Signed, Refusal> {
 pub(crate) struct Snapshot {
     pub(crate) board_id: String,
     pub(crate) card: KanbanCard,
+    /// The event `card` was read from, which the kit's request builder takes.
+    pub(crate) card_event: NostrEvent,
     pub(crate) approval_column: String,
 }
 
@@ -119,11 +133,26 @@ fn expiration(event: &NostrEvent) -> Result<Option<u64>, Refusal> {
     value.parse().map(Some).map_err(|_| Refusal::BadIntent)
 }
 
-/// AR3.
+/// AR3. The kit's reader ([`parse_agent_intent`]) and the responder's own
+/// rules both have to pass.
+///
+/// The kit's reader stops at the first thing it refuses. When that is the
+/// agent or the prompt, the contract refuses the intent later and under
+/// another code (AR4, AR13), so it is noted here and the responder's own rules
+/// still run. Such an intent is refused at the latest in that later place: the
+/// kit has not read its `d`, and it never reaches the claim.
 pub(crate) fn read_intent(event: &NostrEvent) -> Result<Intent, Refusal> {
     if event.kind != KIND_AGENT_INTENT || verify_event_strict(event).is_err() {
         return Err(Refusal::BadIntent);
     }
+    let left = match parse_agent_intent(event) {
+        // Each dispatch has an address of its own: an intent without the `d`
+        // the kit derives would be replaced at the relay by the person's next.
+        Ok(read) if read.d_tag.is_none() => return Err(Refusal::BadIntent),
+        Ok(_) => None,
+        Err(refusal @ (IntentRefusal::Agent | IntentRefusal::Prompt)) => Some(refusal),
+        Err(_) => return Err(Refusal::BadIntent),
+    };
     let card_d = only(event, "card_d")?;
     let board = only(event, "board")?;
     if parse_coord(board).is_none_or(|(kind, _, _)| kind != KIND_KANBAN_BOARD) {
@@ -147,6 +176,7 @@ pub(crate) fn read_intent(event: &NostrEvent) -> Result<Intent, Refusal> {
         prompt: only(event, PROMPT_TAG)?.to_owned(),
         zones: zone_tags(event),
         signed: read_content(&event.content)?,
+        left,
     })
 }
 
@@ -165,7 +195,11 @@ pub(crate) async fn gates_enforce(forum: &impl ForumView) -> Result<(), Refusal>
 
 /// AR4.
 pub(crate) fn targets(intent: &Intent, agent: &str, signer_key: &str) -> Result<(), Refusal> {
-    if intent.p != agent || intent.actor != agent || signer_key != agent {
+    if intent.p != agent
+        || intent.actor != agent
+        || signer_key != agent
+        || intent.left == Some(IntentRefusal::Agent)
+    {
         return Err(Refusal::WrongTarget);
     }
     Ok(())
@@ -254,25 +288,73 @@ fn column_after<'a>(board: &'a KanbanBoard, column: &str) -> Option<&'a str> {
     (next != column && board.column_needs_approval(next)).then_some(next.as_str())
 }
 
+/// What the kit's reader of an agent column ([`agent_column`]) says of the
+/// card's column, asked with what AR8 and AR9 have just established: the
+/// agent is registered and is no admin, and the board's author is one. Of any
+/// other key it is told nothing, which it reads as a refusal.
+fn kit_column(
+    board_event: &NostrEvent,
+    board: &KanbanBoard,
+    column: &str,
+    agent: &str,
+) -> Result<Option<AgentColumn>, AgentColumnRefusal> {
+    let is_admin = |key: &str| {
+        if key == board.pubkey {
+            Some(true)
+        } else if key == agent {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    agent_column(board_event, column, true, |key| key == agent, is_admin)
+}
+
+/// AR9 by the kit's reader: whether it finds no agent column for this agent.
+/// What it says of the next column and of the prompt is AR10's and AR13's.
+fn kit_binds_another(kit: &Result<Option<AgentColumn>, AgentColumnRefusal>, agent: &str) -> bool {
+    match kit {
+        Ok(Some(found)) => found.agent != agent,
+        Err(
+            AgentColumnRefusal::AmbiguousColumns
+            | AgentColumnRefusal::NoApprovalColumn
+            | AgentColumnRefusal::Prompt,
+        ) => false,
+        Ok(None) | Err(_) => true,
+    }
+}
+
 /// The card as its verified versions have it.
 struct Versions {
     current_event: NostrEvent,
-    /// The kit's fold over the versions that verify.
+    /// The kit's fold over the board's own versions that verify.
     current: KanbanCard,
     /// The column of the version the person dispatched, if it is one of them.
     dispatched_column: Option<String>,
 }
 
-fn read_versions(events: Vec<NostrEvent>, intent: &Intent) -> Option<Versions> {
+/// The card's current version, by the kit's fold of the versions the board
+/// holds ([`fold_board_cards`]): those that name the board and carry its zone.
+///
+/// A version that names the board with another zone, or none, is not one of
+/// the board's cards. If one of those would be current by the bare fold, the
+/// card is not what a reader of the board is shown and there is no answer.
+fn read_versions(
+    events: Vec<NostrEvent>,
+    board: &KanbanBoard,
+    intent: &Intent,
+) -> Option<Versions> {
     let verified: Vec<(NostrEvent, KanbanCard)> = events
         .into_iter()
         .filter(|event| verify_event_strict(event).is_ok())
         .filter_map(|event| KanbanCard::from_event(&event).map(|card| (event, card)))
         .filter(|(_, card)| card.board == intent.board && card.d_tag == intent.card_d)
         .collect();
-    let id = fold_cards(verified.iter().map(|(_, card)| card.clone()))
-        .pop()?
-        .id;
+    let cards = || verified.iter().map(|(_, card)| card.clone());
+    let id = fold_board_cards(board, cards()).pop()?.id;
+    if fold_cards(cards()).pop()?.id != id {
+        return None;
+    }
     let dispatched_column = verified
         .iter()
         .find(|(_, card)| card.id == intent.card_version)
@@ -326,13 +408,24 @@ pub(crate) async fn inspect(
         current_event: card_event,
         current: card,
         dispatched_column,
-    } = read_versions(versions, intent).ok_or(Refusal::CardChanged)?;
+    } = read_versions(versions, &board, intent).ok_or(Refusal::CardChanged)?;
     let column = dispatched_column.as_deref().unwrap_or(&card.column);
     let prompt = binding(&board_event, column, agent).ok_or(Refusal::BoardNotBinding)?;
+    // The kit's own reader of the column has to agree at each step: a
+    // person's client takes a result only from a column that reader accepts.
+    let kit = kit_column(&board_event, &board, column, agent);
+    if kit_binds_another(&kit, agent) {
+        return Err(Refusal::BoardNotBinding);
+    }
     // AR10.
     let approval_column = column_after(&board, column)
         .ok_or(Refusal::NoApprovalColumn)?
         .to_owned();
+    if !matches!(&kit, Ok(Some(found)) if found.approval_column == approval_column)
+        && !matches!(kit, Err(AgentColumnRefusal::Prompt))
+    {
+        return Err(Refusal::NoApprovalColumn);
+    }
     // AR11.
     if card.deleted
         || card.pending_move.is_some()
@@ -340,6 +433,14 @@ pub(crate) async fn inspect(
         || card.id != intent.card_version
     {
         return Err(Refusal::CardChanged);
+    }
+    // The kit writes no request for a card encrypted to its zone.
+    if card_event
+        .tags
+        .iter()
+        .any(|tag| tag.first().is_some_and(|n| n == "zk"))
+    {
+        return Err(Refusal::EncryptedCard);
     }
     // AR25.
     readable(&board, &card, &approval_column)?;
@@ -355,27 +456,31 @@ pub(crate) async fn inspect(
     {
         return Err(Refusal::ZoneMismatch);
     }
-    // AR13, but for the bytes.
-    if prompt != intent.prompt || digest_of(&intent.prompt).is_none() {
+    // AR13, but for the bytes. The last condition is a second check today:
+    // of the kit's refusals of a column, those of its place and of its next
+    // column were answered at AR9 and AR10, and the one of its prompt is a
+    // reference `digest_of` refuses too. It is here for a kit that comes to
+    // refuse a column for a reason the responder does not know.
+    if prompt != intent.prompt
+        || digest_of(&intent.prompt).is_none()
+        || intent.left == Some(IntentRefusal::Prompt)
+        || kit.is_err()
+    {
         return Err(Refusal::PromptMismatch);
     }
     Ok(Snapshot {
         board_id: board_event.id,
         card,
+        card_event,
         approval_column,
     })
 }
 
-/// A double quotation mark, straight or curly.
-fn quotes(text: &str) -> bool {
-    text.contains([
-        '"', '\u{201c}', '\u{201d}', '\u{201e}', '\u{201f}', '\u{ff02}',
-    ])
-}
-
 /// AR25: the title, the card and column ids, and the other text the kit's
 /// request copies into what the approver reads. The references are held to
-/// AR13's limits instead.
+/// AR13's limits instead. The kit's own rule for the three texts its builder
+/// quotes ([`quoted_request_text`]) is asked last, so that what the builder
+/// would refuse after the claim is refused before it.
 fn readable(board: &KanbanBoard, card: &KanbanCard, approval_column: &str) -> Result<(), Refusal> {
     let zone = card.zone.as_deref().unwrap_or_default();
     let names: Vec<&str> = [card.title.as_str(), &card.d_tag]
@@ -394,8 +499,14 @@ fn readable(board: &KanbanBoard, card: &KanbanCard, approval_column: &str) -> Re
         || ![card.board.as_str(), zone]
             .iter()
             .all(|text| is_plain(text))
-        || quotes(&card.title)
-        || quotes(approval_column)
+        || !keeps_to_its_quotation(&card.title)
+        || !keeps_to_its_quotation(approval_column)
+        // A second check today: no text that reaches this line fails the
+        // kit's rule, since the lists above are the kit's and stricter. It is
+        // here for a kit that comes to refuse more.
+        || [card.title.as_str(), &card.d_tag, approval_column]
+            .iter()
+            .any(|text| quoted_request_text(text).is_err())
     {
         return Err(Refusal::UnsafeText);
     }
