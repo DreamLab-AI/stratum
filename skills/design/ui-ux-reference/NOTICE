@@ -51,6 +51,10 @@ is first-party and describes this command only.
 The data that the skill's command searches is the source project's too.
 It is not in this directory: it is carried, unchanged, with the command,
 and `commands/uiux/NOTICE` and `commands/uiux/data/SOURCE` record it.
+The rows of one of its tables, the React performance rules, follow
+Vercel's React Best Practices (MIT) and, for two rows, the React
+documentation (CC BY 4.0): `commands/uiux/data/react-performance.NOTICE`
+credits them, and `stratum-uiux source` prints it.
 
 The earlier copy of this skill in the project Stratum was built for
 followed the source project's guide as it stood from 19 January 2026

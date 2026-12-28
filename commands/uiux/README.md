@@ -27,7 +27,10 @@ Put the install directory's `bin` folder on PATH. The executable is complete by 
 | `landing` | `landing.csv` | 34 | Pattern ID, Pattern Name, Aliases, Keywords, Conversion Optimization, Section Order |
 | `icons` | `icons.csv` | 105 | Category, Icon Name, Keywords, Best For, Library |
 | `motion` | `motion.csv` | 20 | Category, Intensity Tier, Keywords, Trigger |
+| `react` | `react-performance.csv` | 44 | Category, Issue, Keywords, Description |
 | `app` | `app-interface.csv` | 32 | Category, Issue, Keywords, Description |
+
+`react` names two tables. `--domain react` is the table of React and Next.js performance rules, under the name the source project's own script gives it; `--stack react`, below, is the table of implementation notes for React, as before. The rules' rows follow other publishers' guidelines: [The data](#the-data) says whose.
 
 `--stack NAME` takes one of 23 names, each a file under `data/stacks/`: `angular`, `astro`, `avalonia`, `flutter`, `html-tailwind`, `javafx`, `jetpack-compose`, `laravel`, `nextjs`, `nuxt-ui`, `nuxtjs`, `pyside6-qss`, `react`, `react-native`, `shadcn`, `svelte`, `swiftui`, `threejs`, `uno`, `uwp`, `vue`, `winui`, `wpf`. Together they hold 1,355 rows, 71 of them deprecated, and are searched in Category, Guideline, Description, Do, Don't, Code Good and Code Bad.
 
@@ -36,6 +39,7 @@ Put the install directory's `bin` folder on PATH. The executable is complete by 
 ```sh
 stratum-uiux search "keyboard focus modal" --domain ux
 stratum-uiux search "memo props" --stack react -n 5
+stratum-uiux search "barrel import bundle" --domain react
 stratum-uiux search "elegant luxury serif" --domain typography --json
 stratum-uiux search "#2563EB" --domain colour -n 50
 ```
@@ -106,10 +110,12 @@ A page file holds what the page's name and the query bring up in the style, UX a
 
 ## The data
 
-`stratum-uiux source` prints where the tables come from and their licence. They are 34 files of one commit of UI/UX Pro Max, unchanged, in [`data/`](data/SOURCE), with that project's [MIT licence](data/LICENSE): the 33 tables above and `ui-reasoning.csv`, 194 rows of rules, one for each product type, which only `design-system` reads. A test checks every file against the digest recorded in `data/SOURCE`. To move to a later commit, replace the files, the commit and the digests together, then run the tests: the row counts and the expected first rows in them are those of this commit and will need reading again. [NOTICE](NOTICE) lists what was not carried from the source, how this command differs from its search script, and what `design-system` takes from its generator.
+`stratum-uiux source` prints where the tables come from, their licence, and the notice for the one table whose rows began elsewhere. They are 35 files of one commit of UI/UX Pro Max, unchanged, in [`data/`](data/SOURCE), with that project's [MIT licence](data/LICENSE): the 34 tables above and `ui-reasoning.csv`, 194 rows of rules, one for each product type, which only `design-system` reads. A test checks every file against the digest recorded in `data/SOURCE`. To move to a later commit, replace the files, the commit and the digests together, then run the tests: the row counts and the expected first rows in them are those of this commit and will need reading again. [NOTICE](NOTICE) lists what was not carried from the source, how this command differs from its search script, and what `design-system` takes from its generator.
 
-Anyone who passes the built executable on should pass on `data/LICENSE` with it, or point at `stratum-uiux source`, which prints it.
+**The React performance table.** `react-performance.csv` was held back until version 0.3.0, because the source project's repository does not say where its rows come from. They were traced: rows 1 to 42 are that project's one-line shortenings of 42 rules of Vercel's React Best Practices (<https://github.com/vercel-labs/agent-skills>), which its publisher states is under the MIT licence, with no licence file and no copyright line, and rows 43 and 44 were rewritten later against three pages of the React documentation, which is under CC BY 4.0. [`data/react-performance.NOTICE`](data/react-performance.NOTICE) records that, quotes the publisher's licence statements, credits both and carries the MIT permission notice; the file itself is unchanged, like the others. The rows are not Vercel's or the React team's text as published, and neither has endorsed them. `design-system` does not read this table, as the source project's generator does not.
+
+Anyone who passes the built executable on should pass on `data/LICENSE` and `data/react-performance.NOTICE` with it, or point at `stratum-uiux source`, which prints both.
 
 ## Licence
 
-The command's code is AGPL-3.0-only ([LICENSE](LICENSE)). The tables it embeds are MIT ([data/LICENSE](data/LICENSE)), and so is the generator that `design-system` follows: its method, its fixed values and the wording of its templates are that project's, used under the same licence. See [NOTICE](NOTICE). Source only: the package is not published to crates.io.
+The command's code is AGPL-3.0-only ([LICENSE](LICENSE)). The tables it embeds are MIT ([data/LICENSE](data/LICENSE)); in one of them rows 1 to 42 follow another publisher's rules, used under MIT as that publisher names it, and rows 43 and 44 are credited to the React documentation (CC BY 4.0) in case they are an adaptation of it, which is open for the repository's owner; [data/react-performance.NOTICE](data/react-performance.NOTICE) has both, and the package's licence expression is unchanged. MIT too is the generator that `design-system` follows: its method, its fixed values and the wording of its templates are that project's, used under the same licence. See [NOTICE](NOTICE). Source only: the package is not published to crates.io.

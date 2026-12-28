@@ -85,8 +85,8 @@ fn the_carried_files_are_the_pinned_ones() {
         }
     }
     assert_eq!(listed, present, "SOURCE and data/ name different files");
-    // 33 tables that are searched, and the rules table of `design-system`.
-    assert_eq!(listed.len(), 34);
+    // 34 tables that are searched, and the rules table of `design-system`.
+    assert_eq!(listed.len(), 35);
     assert!(listed.contains("ui-reasoning.csv"));
     let licence = fs::read(data.join("LICENSE")).expect("LICENSE");
     let digest: String = Sha256::digest(&licence)
@@ -127,6 +127,7 @@ fn list_reports_the_row_counts_of_the_pinned_tables() {
         ("landing", 34),
         ("icons", 105),
         ("motion", 20),
+        ("react", 44),
         ("app", 32),
     ]
     .map(|(name, count)| (name.to_owned(), count));
@@ -200,6 +201,10 @@ fn each_kind_of_table_answers_a_plain_query() {
         "Scroll Reveal"
     );
     assert_eq!(
+        top(&["barrel import bundle", "--domain", "react"], "Issue"),
+        "Barrel Imports"
+    );
+    assert_eq!(
         top(&["safe area insets", "--domain", "app"], "Category"),
         "Safe Areas"
     );
@@ -210,6 +215,67 @@ fn each_kind_of_table_answers_a_plain_query() {
     assert_eq!(
         top(&["data binding", "--stack", "wpf"], "Category"),
         "Data Binding"
+    );
+}
+
+/// `react` is two tables: the performance rules as a domain, under the
+/// source project's own name for them, and the stack notes as before.
+#[test]
+fn the_react_domain_and_the_react_stack_are_different_tables() {
+    let rules = found(&["suspense streaming", "--domain", "react", "-n", "50"]);
+    assert_eq!(rules["kind"], "domain");
+    assert_eq!(rules["table"], "react");
+    assert_eq!(rules["file"], "react-performance.csv");
+    assert_eq!(rules["rows_searched"], 44);
+    assert_eq!(rules["matched"], 1);
+    let row = &rules["results"][0]["row"];
+    assert_eq!(row["No"], "5");
+    assert_eq!(row["Category"], "Async Waterfall");
+    assert_eq!(row["Issue"], "Suspense Boundaries");
+    assert_eq!(row["Severity"], "High");
+    // The columns that are not searched are printed all the same.
+    assert_eq!(
+        row["Code Example Good"],
+        "<Suspense fallback={<Skeleton />}><DataDisplay /></Suspense>"
+    );
+    // Every row of one category, best first, and the last row of the file.
+    let waterfall = found(&["waterfall", "--domain", "react", "-n", "50"]);
+    let numbers: Vec<&str> = waterfall["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|result| result["row"]["No"].as_str().expect("No"))
+        .collect();
+    assert_eq!(numbers, ["4", "5", "2", "3", "1"]);
+    assert_eq!(
+        found(&["latest value refs", "--domain", "react"])["results"][0]["row"]["No"],
+        "44"
+    );
+    // The table has no Status column, so --any-status searches the same rows.
+    let every = found(&["waterfall", "--domain", "react", "--any-status"]);
+    assert_eq!(every["rows_searched"], 44);
+    assert_eq!(every["matched"], 5);
+    // The plain form names the table as the option does.
+    let plain = stdout(&run(&["search", "suspense streaming", "--domain", "react"]));
+    assert!(
+        plain.starts_with("1. domain react row 5 (score "),
+        "{plain}"
+    );
+    // --stack react is still the stack table.
+    let stack = found(&["memo props", "--stack", "react"]);
+    assert_eq!(stack["kind"], "stack");
+    assert_eq!(stack["table"], "react");
+    assert_eq!(stack["file"], "stacks/react.csv");
+    assert_eq!(stack["rows_searched"], 64);
+    assert!(stack["results"][0]["row"]["Guideline"].is_string());
+    assert!(stack["results"][0]["row"]["Issue"].is_null());
+    // Neither of the names the source file might suggest is a table.
+    for name in ["react-performance", "performance", "React"] {
+        refused(&["search", "memo", "--domain", name], "unknown domain");
+    }
+    refused(
+        &["search", "memo", "--domain", "react", "--stack", "react"],
+        "cannot be used with",
     );
 }
 
@@ -316,6 +382,11 @@ fn bad_requests_are_refused_with_a_reason() {
         "--design-system",
     );
     refused(&["search", "modal", "--domain", "../ux"], "unknown domain");
+    // The refusal names every table, in the order `list` prints them.
+    refused(
+        &["search", "modal", "--domain", "fonts"],
+        "choose one of: product, style, colour, typography, ux, chart, landing, icons, motion, react, app\n",
+    );
 }
 
 #[test]
@@ -422,4 +493,44 @@ fn source_prints_the_pin_and_the_licence() {
     assert!(text.contains("336a501bafa5d34c3d91f39b45d35636d410252b"));
     assert!(text.contains("Copyright (c) 2024 Next Level Builder"));
     assert!(text.contains("Permission is hereby granted, free of charge"));
+    // The rows of one table follow other publishers' guidelines. Their
+    // credit and licence notice are printed too, after the project's own.
+    let origin = text
+        .split_once("react-performance.csv: where its rows come from")
+        .expect("the notice for react-performance.csv")
+        .1;
+    assert!(origin.contains("https://github.com/vercel-labs/agent-skills"));
+    // The publisher's own statements of the licence, quoted. It wrote no
+    // copyright notice, so none is printed for it and the notice says so.
+    assert!(origin.contains("## License\n"));
+    assert!(origin.contains("license: MIT\n"));
+    assert!(origin.contains("author: vercel\n"));
+    assert!(origin.contains("\"organization\": \"Vercel Engineering\"\n"));
+    assert!(origin.contains(
+        "    MIT License\n\n    [No copyright line: the publisher's repository has none.]\n\n    Permission is hereby granted"
+    ));
+    assert!(!origin.contains("Copyright (c)"));
+    assert!(!origin.contains("Vercel, Inc"));
+    assert!(origin.contains("Permission is hereby granted, free of charge"));
+    assert!(origin.contains("The above copyright notice and this permission notice"));
+    assert!(origin.contains("https://react.dev/reference/react/useEffectEvent"));
+    assert!(origin.contains("https://creativecommons.org/licenses/by/4.0/"));
+    // The licence text is the same grant as the tables' own, apart from
+    // the line naming the holder.
+    let licence = include_str!("../data/LICENSE");
+    let grant = licence
+        .split_once("Next Level Builder\n\n")
+        .expect("the copyright line")
+        .1;
+    let indented: String = grant
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                "\n".to_owned()
+            } else {
+                format!("    {line}\n")
+            }
+        })
+        .collect();
+    assert!(origin.contains(&indented), "the permission notice differs");
 }

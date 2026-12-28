@@ -1,0 +1,139 @@
+react-performance.csv: where its rows come from
+===============================================
+
+react-performance.csv is a file of UI/UX Pro Max at the commit named in
+SOURCE, unchanged, under that project's MIT licence (LICENSE, beside
+this file). Its rows were not first written by that project, and that
+project's repository carries no notice from the publishers below. This
+file is that notice. It was written for Stratum on 28 December 2026 from
+the public repositories named, and is printed by `stratum-uiux source`.
+
+Rows 1 to 42
+------------
+
+Each follows one rule of Vercel's React Best Practices:
+
+    https://github.com/vercel-labs/agent-skills
+    path     skills/react-best-practices/rules/
+    as read  commit 1f0c31b5121cd42f1b2e6da8b7f62ef332e88d58
+             (15 January 2026, UTC), the last before the rows were made
+    credit   "React and Next.js performance optimization guidelines from
+             Vercel Engineering"; "Originally created by @shuding at
+             Vercel", its two links left out (that skill's SKILL.md
+             and README.md)
+    licence  MIT, as that repository states it
+
+The rows entered UI/UX Pro Max in its commit bf0b627 of 15 January 2026,
+"feat: integrate Vercel React and Web interface guidelines. (#78)", and
+hold the same fields at the pinned commit (only the quoting of 35 lines
+has changed). They are that project's shortening of the rules into one
+line each. The eight categories are the rules' eight sections, and each
+row's subject is one rule's (42 of the 45 rules of that day). Three
+descriptions are a sentence of the rule word for word (rows 9, 27 and
+33) and one is the end of a sentence apart from a capital letter (17).
+Seven rows hold a whole code field that is found unchanged in the rule
+(6, 7, 8, 13, 21, 23 and 24), and in three a code field matches the rule apart from spacing and
+line breaks (5, 20 and 42). They are not Vercel's text as published and
+are not endorsed by Vercel.
+
+How the licence is stated. The vercel-labs/agent-skills repository has
+never held a licence file of its own, and no file of the skill has a
+copyright line. What the publisher states, quoted exactly:
+
+    README.md, since 8 December 2025:       ## License
+                                            MIT
+    skills/react-best-practices/SKILL.md,   license: MIT
+    since commit 42ecbef (15 January 2026)  metadata:
+    and still at 18e8440f8e9eebe072fe1617     author: vercel
+    bf19af957e942a97 (11 December 2026):
+    skills/react-best-practices/            "organization": "Vercel Engineering"
+    metadata.json:
+
+The MIT licence asks that its copyright notice and permission notice go
+with every copy. The publisher supplies no copyright notice, so none is
+reproduced and none has been written for it. The text below is the
+standard permission notice of the MIT licence, the licence the publisher
+names. It is not a file copied from that repository.
+
+    MIT License
+
+    [No copyright line: the publisher's repository has none.]
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Rows 43 and 44
+--------------
+
+In January 2026 these two rows followed two more of the same rules,
+"Store Event Handlers in Refs" and "useLatest for Stable Callback
+Refs", and they keep those rules' subjects: an Effect that calls the
+latest handler, and a ref that holds the latest value. UI/UX Pro Max
+rewrote them in its commit a38d04c of 13 August 2026, and its
+data-provenance.json gives the pages it checked them against:
+
+    https://react.dev/reference/react/useEffectEvent
+    https://react.dev/learn/referencing-values-with-refs
+    https://react.dev/reference/react/useEffect
+
+Those pages are part of the React documentation
+(https://github.com/reactjs/react.dev). At the commit read below its
+README says "Content submitted to react.dev is CC-BY-4.0 licensed, as
+found in the LICENSE-DOCS.md file" (its two links are left out here),
+and the site's footer says
+"Copyright © React a Series of LF Projects, LLC and its contributors."
+When the rows were rewritten, on 13 August 2026, the footer said
+"Copyright © Meta Platforms, Inc". Licence: Creative Commons Attribution
+4.0 International, https://creativecommons.org/licenses/by/4.0/, which
+disclaims warranties.
+
+The two rows are UI/UX Pro Max's own sentences. As read here at
+react.dev commit 3d9862bce9612a3aefb110d6e1f623e907e8bce2 (7 December
+2026), no sentence of those pages is in them; row 43's code fragment
+uses the names of the documentation's chat-room example (`onConnected`,
+`connection.on('connected', ...)`, `roomId`, `theme`). They are a
+shortened adaptation at most, and are not endorsed by the React team.
+
+Names in the rows
+-----------------
+
+All 44 rows give "React/Next.js" as their platform. By row, and in any
+column:
+
+     3  better-all, in the keywords, the description and the advice, and
+        its `all` call in the code
+     6  lucide-react, in both code fragments
+     7  next/dynamic in the description and its `dynamic()` in the
+        advice and the code; the Monaco editor in both code fragments
+     8  @vercel/analytics in both code fragments, loaded with `dynamic()`
+    12  an LRU cache in the title, the description and the advice, and
+        `LRUCache` in the code
+    15  Next.js by name and its `after()`, in the keywords, the
+        description, the advice and the code
+    16  SWR in the title, the keywords, the description and the advice,
+        and `useSWR` in the code
+    17  SWR's `useSWRSubscription`, in the advice and the code
+    18  `useSearchParams`, a Next.js hook in the rule the row follows,
+        in the code
+    25  Tailwind's class `animate-spin`, in both code fragments
+    27  Tailwind's class `animate-pulse`, in both code fragments
+
+React's own `cache` (row 11), `Suspense` (5), `memo` (19),
+`startTransition` (24), `Activity` (30) and `useEffectEvent` (43) are
+named too, and rows 13 and 14 say "RSC". None of those libraries is
+included, each has its own terms, and no row holds a URL.

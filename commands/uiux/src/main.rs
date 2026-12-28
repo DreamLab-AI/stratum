@@ -100,7 +100,8 @@ enum Command {
         #[arg(long, requires = "output_dir")]
         replace: bool,
     },
-    /// Print where the tables come from and the licence they are under.
+    /// Print where the tables come from, the licence they are under and
+    /// whose guidelines the rows of the `react` table follow.
     Source,
 }
 
@@ -703,7 +704,12 @@ fn run(command: Command) -> Result<Reply> {
             page: page.as_deref(),
             replace,
         }),
-        Command::Source => Ok(whole(format!("{}\n{}", tables::SOURCE, tables::LICENCE))),
+        Command::Source => Ok(whole(format!(
+            "{}\n{}\n{}",
+            tables::SOURCE,
+            tables::LICENCE,
+            tables::REACT_ORIGIN
+        ))),
     }
 }
 
