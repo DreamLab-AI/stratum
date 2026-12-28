@@ -150,3 +150,24 @@ fn usage_and_unreadable_input_exit_two() {
         assert!(!out.stderr.is_empty());
     }
 }
+
+/// The example page of the `answer-engine-review` skill reports what its
+/// guide says it does.
+#[test]
+fn the_answer_review_example_page_has_no_issues() {
+    let store = std::env::var_os("STRATUM_STORE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "../../skills/seo".into());
+    let out = Command::new(BIN)
+        .arg(store.join("answer-engine-review/examples/help.html"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["questions"], 1);
+    assert_eq!(report["blocks"], 1);
+    assert_eq!(report["issues"], json!([]));
+    assert_eq!(report["noindex"], false);
+    assert_eq!(report["language"], "en-GB");
+    assert_eq!(report["canonical"], "https://example.org/help/exports");
+}

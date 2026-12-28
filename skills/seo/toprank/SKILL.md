@@ -42,7 +42,7 @@ Markup describes content. Whether a search engine shows anything for it is a sep
 
 ## 6. Prepare answers for citation
 
-Put the question, the direct answer, its source, its date and its limits together, so that an extract stays true. Attribute factual claims to primary sources close to the text. Remove invented rankings, reviews and guarantees. Review extracts for lost qualifications and verify any FAQ markup against the final text with `stratum-page-evidence`.
+Put the question, the direct answer, its source, its date and its limits together, so that an extract stays true. Attribute factual claims to primary sources close to the text. Remove invented rankings, reviews and guarantees. Review extracts for lost qualifications and verify any FAQ markup against the final text with `stratum-page-evidence`. The `answer-engine-review` skill in this module is the page-by-page procedure for this paragraph; use it for each page, and this workflow for the site's policy.
 
 Decide crawler access per purpose. The operators of answer engines publish separate robots.txt tokens for search, for model training and for fetches a person triggers; [the current table](references/current-guidance.md#crawler-tokens) lists them with their documentation. `stratum-toprank watch --agent TOKEN` checks a local build's robots.txt for each token you name. State which surfaces the owner wants and keep training preferences as they are.
 

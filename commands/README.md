@@ -24,7 +24,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 | [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code`, `sealmap-review` (module `diagrams`) | Node 18 or newer |
 | [aec](aec/README.md) | `stratum-aec` | `architecture-studio` (module `aec`) | Rust, source only |
 | [statcraft](statcraft/README.md) | `statcraft-run` | `statcraft` (module `statistics`) | Rust and Make, source only; fetches one pinned, checksummed archive of the StatCraft engine and its locked crates at build time; not built by CI |
-| [toprank](toprank/README.md) | `stratum-toprank`, `stratum-page-evidence` | `toprank` (module `seo`) | Rust on Linux, source only |
+| [toprank](toprank/README.md) | `stratum-toprank`, `stratum-page-evidence` | `toprank`, `answer-engine-review` (module `seo`) | Rust on Linux, source only |
 | [companion](companion/README.md) | `stratum-companion` | `codex-companion` (module `engineering`) | Rust on Linux, source only; the `codex` CLI for the direct route |
 | [sealmap-review](sealmap-review/README.md) | `stratum-sealmap-review` | `sealmap-review` (module `diagrams`) | Rust on Linux, source only; `stratum-diagram-index` for rotation over a directory |
 
