@@ -1,0 +1,23 @@
+{
+  "schema": "video-scene/1",
+  "id": "bench",
+  "revision": "1",
+  "units": "metres",
+  "up_axis": "Z",
+  "fps": 25,
+  "delivery_frames": 85,
+  "style": "overcast daylight, 35 mm, static camera",
+  "constraints": ["the bench stays in frame"],
+  "assets": [],
+  "objects": [
+    {"id": "camera-a", "label": "Camera A", "kind": "camera", "parent": null,
+     "transform": {"translation": [0, -4, 1.5], "rotation_xyz": [1.5, 0, 0], "scale": [1, 1, 1]},
+     "dimensions": null, "asset": null, "appearance": "", "constraints": [], "prompt_enabled": false},
+    {"id": "bench", "label": "Park bench", "kind": "box", "parent": null,
+     "transform": {"translation": [0, 0, 0.25], "rotation_xyz": [0, 0, 0], "scale": [1, 1, 1]},
+     "dimensions": [1.6, 0.5, 0.5], "asset": null, "appearance": "weathered green slats",
+     "constraints": ["never moves"], "prompt_enabled": true}
+  ],
+  "relationships": [{"subject": "camera-a", "predicate": "faces", "object": "bench"}],
+  "views": [{"id": "wide", "camera": "camera-a", "frame": 0, "purpose": "establishing"}]
+}

@@ -1,0 +1,257 @@
+stratum-video 0.1.0
+First-party Stratum command, AGPL-3.0-only, with two modules adapted from
+an MIT project (below). Source-only: it is not packed as a standalone
+archive, because its tests read the skill's examples from the skills/ tree
+of https://github.com/DreamLab-AI/stratum.
+For corresponding source retrieve commands/video at the git revision you
+built from, with its Cargo.lock. Build with cargo build --release --locked.
+Retain the source, locked dependency sources and their licence notices,
+and LICENSE-MIT, with redistributed builds.
+
+Where it comes from
+
+Written in 2026 for the video-production runtime of Agentbox, the system
+Stratum replaced. Agentbox was published under AGPL-3.0-only and its
+repository has since been made private. The package was carried into the
+project Stratum was built for on 17 December 2026, and published here on
+28 December 2026. Ten of that package's twenty-one programs are
+here, as the ten tools of one program.
+
+Third-party source: Kinoloom
+
+  https://github.com/harlixay7/Kinoloom
+  commit 139c8dd886a25800cbaa6c47cae5c8bff121b5f4 (29 October 2026)
+  MIT, Copyright (c) 2026 Kinoloom contributors; LICENSE-MIT is that
+  repository's LICENSE file, unchanged (SHA-256
+  40787a7550a2a7972483bdf350b9dd9e30132d251a276773eacecf5631da5bf9).
+
+Kinoloom is a Python program. None of its files is carried. Two Rust
+modules here follow three of its files, and the source this came from
+said so without naming a repository or a commit. The repository and commit
+above were found on 28 December 2026 and the three files read at that
+commit. tool/seam_qa.py is unchanged since the repository's first commit.
+tool/linter.py changed once after it: the emotion table, the emotion-jump
+function and the scene and location cases named below are the same before
+and after. A second public repository of the same name holds the same ten
+commits followed by two commits by another account: the first changes the
+README and deletes the issue and pull-request templates and both
+workflows under .github, the second changes the README again. The address
+above is the account that authored the ten.
+
+src/seam_qa.rs follows tool/seam_qa.py:
+
+- video_metrics follows seam_metrics: the frame difference at the seam
+  over the median of the differences up to twelve frames either side; the
+  steps in saturation, L* and L* standard deviation between the six
+  frames before and after; the Laplacian-variance ratio of the four
+  frames after to the four before; and the same steps measured at the
+  offsets -24, -18, -12, 12, 18 and 24.
+- judge_video follows judge_seam: a look step fails above both its gate
+  and 2.5 times the local step, and the detail band widens by the local
+  ratio raised to 2.5.
+- judge_audio follows the audio clauses of judge_seam: a level step is
+  judged only above the floor and away from an onset, and fails above
+  both its gate and twice the local step; a click fails above its gate.
+- psnr follows psnr, with 99 dB for identical frames.
+- audio_metrics follows audio_seam: 100 ms RMS windows, reference steps
+  two to four windows away, the largest sample jump within 5 ms of the
+  seam over the 99.9th percentile jump of the take, and the onset rule
+  at -60 dBFS.
+- Thresholds::kinoloom_uncalibrated carries the GATES values: pop 1.30,
+  saturation 2.0, lightness 1.5, contrast 1.5, detail 0.85 to 1.15, audio
+  step 1.5 dB, click 3.0, overlap PSNR 32 dB; and the -45 dBFS floor
+  below which an audio step is not judged.
+
+What differs from that file: the statistics are computed here in Rust on
+a decode at most 480 pixels wide, where the source uses OpenCV at 960 by
+544 and a 480 by 272 thumbnail for differences, so the same clip does not
+give the same numbers; the pop ratio is also held to the local baseline;
+three absolute floors judge a static picture, a featureless picture and
+digital silence, where the source has no ratio and passes; an untagged
+clip is refused, not decoded on a guess; the overlap check reads a
+hashed reference clip, or the cut's own frames before the seam, at full
+size; a seam that cannot be measured is BLOCKED; and every receipt is
+provisional. Not taken: the drift over a whole take, the
+dissolve window (window_pop), the optical-flow profile, the carry-end
+check, the steps in Laplacian, high-frequency energy and the a and b
+colour channels (d_lap, d_hf, d_a, d_b), the audio overlap fidelity
+(audio_overlap_fidelity), the seam strip pictures and the report writer.
+
+src/prompt_lint.rs follows tool/linter.py and tool/prompt_check.py:
+
+- The default emotion table is EMOTION_INTENSITY, its 25 words and
+  levels unchanged, with EMOTION_JUMP_MIN of 3, and the emotion-jump rule
+  follows _lint_emotion_jumps.
+- continuity-scene-change follows the scene and location cases of
+  _lint_continuity_order.
+- look-missing is the test of _check_clip_looks in prompt_check.py: the
+  look on a person's card, normalised, must appear in the normalised
+  prompt. The normalisation, flat, is _flat of the same file (lower case,
+  every run of other characters to one space), with two differences: a
+  space is added at each end so that a phrase matches whole words only,
+  and an underscore separates words here.
+- ref-budget follows the idea of the reference budget in linter.py
+  (lint_shot) and of the image cap in prompt_check.py (_unused). The
+  limit of three references is this package's; Kinoloom's is five or six
+  by model family.
+- That is four rules. look-contradiction uses the same normalised text
+  but is this package's own test: Kinoloom has no check of a prompt
+  against a list of mutually exclusive looks. The ten-second take cap is
+  this package's too.
+- The source's own headers attribute nothing else to Kinoloom.
+  prompt_check.py also warns of references the model does not get
+  (ref_unused) and plans start images; this package's ref-unused and
+  start-unwired rules test different things (an asset no segment names;
+  a declared reference mode with nothing to receive it) and share no
+  wording with them. The remaining seven rules were not compared.
+
+src/windows.rs states two frame grids that Kinoloom also states, under
+the same two names. At the commit above:
+
+- tool/chain_engine.py, line 579: a clip is refused when it is "off the
+  H3 17k+5 grid"; lines 277 and 618 use "ltx" and "h3" as the keys of its
+  two model families.
+- tool/chain_graphs.py, lines 54 to 61: LTX_CARRY_FRAMES = 25, "1 + 3*8",
+  and H3_CARRY_FRAMES = 39, "17*2 + 5"; clips of 17k+5 frames.
+- ComfyUI_LTX/custom_nodes/ComfyUI-LTX25-Studio/studio_chain_core.py,
+  lines 6 to 15: "A clip of 17k+5 frames" and "LTX-2.5: 1 + 8k pixel
+  frames".
+- videolab/configs/h3.proven.json, line 14: "(frames - 5) % 17 == 0".
+
+The presets ltx (windows of 8n+1 frames) and h3 (17n+5) are those grids
+under those names. The source this came from attributes nothing in
+windows.rs to Kinoloom, and whether the presets were taken from it or
+from the models' own descriptions is not known. A search of the whole
+tree at that commit found none of the rest of the planner there: not the
+history grid 17k+1, the repeated first frame (discard_head), the padded
+last window (tail_padding), the plan hash or the chained keys.
+
+Kinoloom's name is kept in two strings, kinoloom-seam-qa-uncalibrated
+and kinoloom-prompt-lint-uncalibrated, and one function name. They are
+the provenance a receipt records for these default numbers, which is
+what they are for. Kinoloom's authors are not affiliated with this
+project and have not reviewed it.
+
+Changes made for publication here
+
+The published program is stricter than the source it came from in what
+it reads and writes. These faults were in that source and are corrected
+here, each with a test:
+
+- review-cut handed the media paths of a plan to ffprobe and ffmpeg as
+  written, without -protocol_whitelist. A path shaped like a URL was
+  fetched and a path beginning with a dash was taken as an option. Every
+  path is now resolved to an absolute path inside the root before it is
+  hashed or opened, in every tool, and every input is restricted to
+  local files.
+- seam-qa replaced an existing file named as its receipt, an input
+  included. Every file and directory that any tool writes is now created
+  new or refused, and an output that exists or lies outside the root is
+  refused before any work is done. stitch also tells ffmpeg not to
+  replace a file (-n where the source had -y).
+- prompt-lint --out and the output directory of review-cut were not held
+  to the root: an absolute path or one with .. was written to. Both are
+  now resolved like every other path.
+- A symbolic link inside the root took reads and writes outside it. A
+  path is now followed through its links as far as it exists and refused
+  if that leaves the root.
+- generation-cache is the published crate's command and has the last two
+  faults: it follows a link out of the root, in the paths it is given
+  and at every level of its cache, and store appends its receipt line
+  to whatever file --receipt names. Before the crate runs, for key,
+  lookup and store alike, the paths on its command line and its ledger
+  are resolved like every other path, and its cache is walked and
+  refused if it holds a symbolic link at any level: the directory, a
+  bucket, an entry or a file in one, pointing inside the root or out of
+  it. store refuses to append to an existing file that is not a ledger.
+  The crate is not changed.
+- A plan could name a playlist, a concat list or an image sequence as a
+  clip. FFmpeg then read the files the list named, inside the root or
+  outside it, and the receipt held the digest of the list alone.
+  -protocol_whitelist file stops a fetch from a network and nothing
+  else. A production file must now be one Matroska, WebM, MP4 or
+  QuickTime file: every ffmpeg and ffprobe call that reads one carries
+  -format_whitelist matroska,webm,mov,mp4,m4a,3gp,3g2,mj2, so FFmpeg
+  refuses anything else when it recognises the format and before it
+  opens what a list names, and the container name ffprobe reports is
+  checked against the same list before FFmpeg reads the file again.
+- A seam frame, a retake roll or a grid offset near the largest integer
+  stopped the program with an arithmetic panic, or in a release build
+  printed wrapped numbers. They are refused or reported as BLOCKED.
+- Files were read whole into memory to be hashed; they are now read in
+  blocks.
+- --help printed the usage with status 1 for five tools; all ten now
+  print it with status 0.
+
+- One program, stratum-video, with the ten tools as its first argument,
+  in place of ten programs with unprefixed names. Usage texts name the
+  new form. Arguments, outputs and exit statuses are otherwise as they
+  were, except that guide-check prints its error as plain text.
+- generation-cache was already a thin command over the published
+  generation-cache crate (0.1.0, Apache-2.0, by this project's owner) and
+  still is; the dependency is now pinned to that exact version. The
+  crate's manifest gives a private repository as its address.
+- The 28 unit tests that drive FFmpeg are marked ignored; they used to
+  fail without it.
+- New: tests/cli.rs, sixteen tests of the program as a whole. One runs
+  the skill's walkthrough; seven are the tests of the corrections above.
+- Removed from comments, messages and one test fixture: the number of a
+  private decision record, the names of a private node pack and of one
+  of its nodes, the name of a workflow application in a comment and in
+  one limitation string that compile writes, and the words for one
+  project's own machines and services. No check was changed.
+- Not carried: eleven programs and the modules only they use. The README
+  lists them.
+
+Model names. window-plan has two presets named ltx and h3 beside the
+generic grid. They are the frame grids the source used with video models
+of those names, and the grids Kinoloom states for them (above). They are
+arithmetic only: no model is loaded, fetched or named anywhere else.
+Neither grid was checked against its model's documentation. Kinoloom's
+README says that the model it calls MiniMax H3 is licensed for use only
+outside certain territories, the United Kingdom among them; that
+statement was not checked against the licence itself.
+
+Dependencies, all from crates.io by the lock file: generation-cache
+(Apache-2.0), serde, serde_json, sha2 and what they need (MIT or
+Apache-2.0; unicode-ident also Unicode-3.0; memchr Unlicense or MIT).
+Programs started, none linked: ffmpeg and ffprobe.
+
+Not checked
+
+- Agentbox's history of these files. Its repository is private and was
+  not read for this publication, so when the Kinoloom passages were
+  adapted, and from which commit, is not known; the comparison above is
+  with the commit named.
+- The other Kinoloom files, beyond the search for the window planner's
+  terms described above. They were searched, not read.
+- FFmpeg's two demuxers, beyond this, with FFmpeg 9.0.2. The options
+  are as its own help prints them (ffmpeg -h full): -format_whitelist,
+  "List of demuxers that are allowed to be used"; for the QuickTime
+  demuxer -enable_drefs, "Enable external track support. (default
+  false)", and -use_absolute_path, default false. ffmpeg stops with
+  "Option enable_drefs not found" when that option is given for a
+  Matroska input, so it is left at its default and never set. An MP4
+  whose data reference was rewritten into an alias for a second file was
+  tried: by default FFmpeg logs "Skipped opening external track" and
+  does not open the file, and with -enable_drefs 1 it does; a test
+  keeps that case, with a FIFO as the second file. The help lists no
+  option for the Matroska demuxer; a Matroska file with linked segments
+  was not made, and the demuxer's source was not read, so that FFmpeg
+  opens no second file for one rests on that help alone. Another
+  FFmpeg version may differ.
+- Races. A path is checked and then opened by name, by this program or by
+  ffmpeg, so a link or a file put in place between the two is not
+  caught; the tools are for a directory that nothing else is writing to.
+- scene-exchange and contract-check take plain paths and are not held to
+  a root; contract-check writes nothing and scene-exchange compile
+  creates its one output new.
+- The measurements against any real footage. Every clip in the tests is
+  drawn by FFmpeg's test sources.
+- Any FFmpeg other than 9.0.2, any platform other than Linux x86-64, a
+  workspace image, and a host.
+- A full reading by someone who did not prepare this (D36, section 5).
+
+Validation when published here, 28 December 2026, Linux 7.3 x86-64, Rust
+1.99.1, FFmpeg 9.0.2: 161 tests with --include-ignored, 130 without;
+fmt, clippy with warnings denied, and rustdoc without warnings.
