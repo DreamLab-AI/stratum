@@ -15,7 +15,10 @@ const USAGE: &str = "usage: stratum-visualize info
        stratum-visualize manual [NAME]      list the upstream manuals, or print one
        stratum-visualize notices            print the licence notices that go with a lesson
        stratum-visualize notices tree       print the notices the staged tree's packages lack
-       stratum-visualize files FOLDER       list a lesson folder's files with media type, size and SHA-256";
+       stratum-visualize files FOLDER       list a lesson folder's files with media type, size and SHA-256
+       stratum-visualize glb inspect FILE.glb            say what a binary glTF file holds
+       stratum-visualize glb convert FILE.glb --out FOLDER/NAME.part.mjs
+                                            write its triangles as a module a lesson's scene imports";
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -65,6 +68,17 @@ fn run(first: &str, rest: &[OsString]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "manual" => manual(rest),
+        "glb" => {
+            // The tree is not needed and not checked: nothing of it is run.
+            // When there is one, the module is still kept out of it.
+            let home = stratum_visualize::home().ok();
+            let cwd = env::current_dir().map_err(|e| format!("the current directory: {e}"))?;
+            println!(
+                "{}",
+                stratum_visualize::glb::command(rest, home.as_deref(), &cwd)?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         name => tool(name, rest),
     }
 }
@@ -116,6 +130,7 @@ fn info() -> Result<ExitCode, String> {
         ),
     }
     println!("narration: not published here. Lessons are silent, with captions");
+    println!("glb: `glb inspect` and `glb convert` are part of this command and need neither the tree nor Node");
     println!("tools:");
     for tool in TOOLS {
         println!(

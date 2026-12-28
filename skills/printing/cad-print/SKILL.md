@@ -35,4 +35,4 @@ Read settings.json for the effective configuration and result.json, which OrcaSl
 
 Hand the member the local paths to model.gcode.3mf and each plate_N.gcode. For a Bambu workflow, hand over the archive for review in the member’s compatible application. Leave device selection and submission to the operator. Keep configuration files and logs private.
 
-A lesson that explains how the part works is the `visualize` skill's (module `visualize`). It is drawn from the model's dimensions, not from the mesh or the sliced job.
+A lesson that explains how the part works is the `visualize` skill's (module `visualize`). It shows the part from a GLB, which this skill does not write: take one from the skill that made the model, and the dimensions from that model. It reads no STL or 3MF and nothing of the sliced job.

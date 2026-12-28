@@ -10,7 +10,7 @@ This module is small on purpose: one 7 MB program with no Python and no GPU. It 
 
 **Bob's binary is not verified against its source**, so the skill reaches it only through `stratum-shape-render`, which removes its network, keeps it off `PATH`, confines it to one private directory and writes no picture unless both engines report the same parts with the same measurements. Sculta alone is enough for everything except the lit render.
 
-A step-through lesson about a part is the `visualize` skill, in the module of that name. It redraws the part from the script and loads no GLB; `sculta` points at it in one paragraph.
+A step-through lesson about a part is the `visualize` skill, in the module of that name. It shows the part from the GLB that `sculta eval --out` writes, converted by `stratum-visualize glb convert`; `sculta` points at it in one paragraph. That was tried on the example bracket with Sculta 0.4.8-dev, older than the one pinned here, and the unit and axis of the file it writes rest on that one trial, not on the skill's text.
 
 `sculta` was written for this repository in December 2026 and is not one of the 117 project skills that D29's register triages. Every command in it was run on 25 December 2026; [its provenance page](sculta/references/provenance.md) records the versions, the comparison of the two engines and what was not checked.
 

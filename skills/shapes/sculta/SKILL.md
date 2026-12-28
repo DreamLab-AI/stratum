@@ -111,8 +111,13 @@ printed, and which renderer made the picture. On failure, quote the engine's mes
 line.
 
 To explain a part to someone, the `visualize` skill (module `visualize`) builds a step-through
-lesson as one HTML file. It does not load the GLB: it redraws the part from this script's
-dimensions with the preview PNG as its reference, and the lesson says what this page says of the
-part: a mesh model, not a toleranced or stress-checked one.
+lesson as one HTML file that shows the part itself. Give it the GLB from step 6
+(`sculta eval --scene --out part.glb part.sculta`) and the preview PNG as its reference: its
+`stratum-visualize glb convert` carries each part's triangles and name into the lesson. It takes
+the file to be in metres with Y up, as glTF has it. This page does not say what unit or axis
+Sculta's GLB is in; one bracket written in millimetres with Z up, exported by Sculta 0.4.8-dev
+(older than the build pinned here), came out so. Compare the `size_mm` that converter prints with
+the part's bounds before going on. The lesson says what this page says of the part: a mesh model,
+not a toleranced or stress-checked one.
 
 Versions, licences and the comparison behind these notes: [references/provenance.md](references/provenance.md).
