@@ -40,7 +40,7 @@ flowchart TB
     subgraph PAR["Independent jobs, no needs"]
         CHK["check: fmt, clippy, test, doc<br/>.github/workflows/ci.yml:42"]
         MSRV["msrv: declared rust-version<br/>.github/workflows/ci.yml:49"]
-        MAC["macos-client: node-cli lib tests<br/>.github/workflows/ci.yml:68"]
+        MAC["macos-client: node-cli lib tests, switched off<br/>.github/workflows/ci.yml:70"]
         WEB["web-dist: rebuild bundle, git diff must be empty<br/>.github/workflows/ci.yml:101"]
         DEP["deploy-scripts: shellcheck and host tests<br/>.github/workflows/ci.yml:119"]
         WFL["workflow-lint: actionlint and zizmor<br/>.github/workflows/ci.yml:151"]

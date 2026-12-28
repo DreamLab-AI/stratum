@@ -56,12 +56,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --all-targets --locked
   # TU3: the client builds and its unit/TUI tests pass on macOS as well as Linux.
-  # On a pull request it runs only when the client can have changed (see
-  # `arm-scope`): macOS runners queue, and a run that never finds one is
-  # cancelled and leaves the pull request without a result.
+  # Switched off on 28 December 2026: macOS runners queue, a run that never
+  # finds one is cancelled, and that had left most runs on main marked failed
+  # with no result. To bring it back, set the repository variable
+  # `MACOS_CLIENT` to `true`; it then runs on a pull request only when the
+  # client can have changed (see `arm-scope`).
   macos-client:
     needs: arm-scope
-    if: needs.arm-scope.outputs.mac == 'true'
+    if: vars.MACOS_CLIENT == 'true' && needs.arm-scope.outputs.mac == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
