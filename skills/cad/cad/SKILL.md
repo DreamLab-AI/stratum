@@ -527,5 +527,8 @@ Exact references and measurements need a model's document, an `.xbf` or a STEP; 
 (STL, 3MF, GLB) holds triangles only.
 
 To explain how a part or mechanism works, the `visualize` skill (module `visualize`) builds a
-step-through lesson as one HTML file. It loads no STEP or GLB: it redraws the part from this
-model's dimensions, with a `cad model snapshot` as the reference picture.
+step-through lesson as one HTML file that shows the part itself. Give it a GLB at the default mesh,
+`cad model export "$ID" GLB/part.glb` with no `--tolerance` or `--angle`, and a `cad model snapshot`
+as the reference picture. Its `stratum-visualize glb convert` carries the triangles, each part's
+placement and name and each look's base colour into the lesson; the motions, the animations and
+the material extensions stay behind, and it reads no STEP, STL or 3MF.

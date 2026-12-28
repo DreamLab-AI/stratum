@@ -1,6 +1,27 @@
-stratum-visualize 0.1.0
+stratum-visualize 0.2.0
 First-party Stratum command, AGPL-3.0-only, written for this repository in
 December 2026. It contains no code and no text from the tool it starts.
+
+It is built with these crates, by Cargo.lock. MIT OR Apache-2.0: base64
+0.23.1, block-buffer 0.10.4, cfg-if 1.0.5, cpufeatures 0.2.17,
+crypto-common 0.1.7, digest 0.10.7, gltf, gltf-derive and gltf-json 1.4.1,
+itoa 1.0.19, lazy_static 1.5.1, proc-macro2 1.0.113, quote 1.0.47, serde,
+serde_core and serde_derive 1.0.230, serde_json 1.0.157, sha2 0.10.9, syn
+2.0.119 and 3.0.12, typenum 1.20.1 and version_check 0.9.5. Unlicense OR
+MIT: byteorder 1.5.1 and memchr 2.8.4. MIT: generic-array 0.14.7,
+inflections 1.1.1 and zmij 1.0.23. (MIT OR Apache-2.0) AND Unicode-3.0:
+unicode-ident 1.0.27. That is every crate `cargo tree --locked -e
+normal,build --format "{p} {l}"` prints; the tests add tempfile and what it
+needs. The gltf crate is built without its `import` feature: it reads no
+address and decodes no image. No audit such as `cargo deny` runs over this
+list in CI.
+
+`stratum-visualize glb convert` writes a JavaScript module that holds the
+geometry of the GLB it was given and a short function that makes Three.js
+objects of it. That function is this command's own text and holds nothing of
+Visualize or Three.js. The geometry is the member's: whatever licence the
+GLB was under goes with the module and with any lesson built from it. Names
+from the GLB enter the module in letters, digits, spaces and `-_./` only.
 
 It starts one separate program and links nothing of it:
 
@@ -56,3 +77,11 @@ tree; the unit tests; the ignored tests that drive the staged tool; the tool's o
 passed; two need a browser); one hand-written lesson built to a single
 1,034,727-byte page with no outside reference. Node 24, a browser, a
 workspace image and aarch64 were not tested.
+
+For the GLB reading, the same day and machine: its tests; the written
+module run under Node with the staged Three.js 0.187.0; a draft lesson
+built round a Sculta bracket (0.4.8-dev) to one 1,095,050-byte page. No
+converted part was seen rendered, and no GLB from the published CAD
+toolchain was tried. It was read twice by someone else that day: the
+first reading found two faults in how a bad file is survived, both since
+answered, and the second found none.

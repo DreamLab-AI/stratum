@@ -13,6 +13,12 @@
 //! lesson's scene and model are code that runs with the member's
 //! permissions: a tree the member can write can still be changed. Keep it
 //! read-only.
+//!
+//! One thing here is not the tool's: [`glb`] reads a binary glTF file and
+//! writes its triangles as a module a lesson's scene imports, because the
+//! tool loads no mesh. It runs no script and needs neither the tree nor Node.
+
+pub mod glb;
 
 use sha2::{Digest, Sha256};
 use std::env;
@@ -704,6 +710,7 @@ pub fn media_type(path: &Path) -> &'static str {
         Some("json") => "application/json",
         Some("mjs" | "js") => "text/javascript",
         Some("png") => "image/png",
+        Some("glb") => "model/gltf-binary",
         Some("txt" | "md") => "text/plain",
         _ => "application/octet-stream",
     }
@@ -1226,8 +1233,9 @@ mod tests {
         assert_eq!(media_type(Path::new("lesson.html")), "text/html");
         assert_eq!(media_type(Path::new("a.spec.json")), "application/json");
         assert_eq!(media_type(Path::new("a.scene.mjs")), "text/javascript");
+        assert_eq!(media_type(Path::new("part.glb")), "model/gltf-binary");
         assert_eq!(
-            media_type(Path::new("part.glb")),
+            media_type(Path::new("part.step")),
             "application/octet-stream"
         );
     }
