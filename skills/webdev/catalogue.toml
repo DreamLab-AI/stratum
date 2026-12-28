@@ -1,0 +1,25 @@
+# Stratum skill module `webdev` (docs/design/skill-modules.md, D29).
+#
+# Web development on sites the operator owns. Its first skill is a guide
+# to running a third-party decoy and canary server (TokenMire, MIT) in
+# front of or beside such a site, from a pinned upstream commit. The
+# module carries none of that project's code and nothing here starts it.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/webdev --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+
+# `docker` is not declared: it is one of two ways to run the program, and a
+# declared command would mark the guide unusable where it is absent. The
+# README says what the Docker path needs (Engine 28.0.0 or later, and Docker
+# Hub for the digest-pinned base image).
+
+[[skill]]
+name = "web-decoy-tarpit"
+action = "keep"
+class = "toolchain"
+commands = ["git", "node"]
+egress_hosts = ["github.com"]

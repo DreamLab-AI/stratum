@@ -1,0 +1,43 @@
+web-decoy-tarpit
+================
+
+This skill is a guide to a third-party program. It was written for Stratum
+on 28 December 2026 and is under this repository's licence, AGPL-3.0-only.
+
+The program it describes:
+
+    TokenMire
+    https://github.com/jmckinley/tokenmire
+    commit 7f01a6f36df3da9a36c98347e89d337725216916 (27 December 2026 UTC;
+    named by the release tag v1.4.0 on 28 December 2026)
+    MIT License, Copyright (c) 2026 TokenMire Contributors, with an
+    additional disclaimer in the same file
+
+Nothing of TokenMire's is carried here except its licence file:
+
+- `LICENSE-TOKENMIRE` is that commit's `LICENSE`, byte for byte (SHA-256
+  073764540779e57b5aea7d64aa555777a741ac46155ec6f842e6bb91da310557). It is
+  kept so that an operator can read the terms, and the disclaimer in
+  particular, before fetching the program. It is the licence of TokenMire,
+  not of this skill.
+- `SKILL.md` quotes one sentence of that disclaimer, marked as a quotation.
+  It is the only quotation of the project's prose in this skill.
+- `references/assessment.md` reports, in its own words, the figures the
+  project's trial documents give. Those are facts about what the project
+  says; none of its wording is reproduced.
+
+No source code, test, configuration file, image, document or presentation
+from the TokenMire repository is included, and none of its prose is
+adapted. The names of its settings, commands and files appear because a
+guide to a program must use them. The skill does not install, start or
+bundle the program: the operator fetches it from its own repository at the
+commit above.
+
+"TokenMire" is its authors' name for their project. It is used here only to
+identify the program, and the skill has a descriptive name of its own. The
+authors of TokenMire are not affiliated with this project and have not
+reviewed this guide.
+
+Statements about the program's behaviour were read from the source at that
+commit, with file and line given in `references/settings.md` and
+`references/assessment.md`. They are not statements about any other commit.
