@@ -1,12 +1,13 @@
-stratum-video 0.1.0
+stratum-video 0.2.0
 First-party Stratum command, AGPL-3.0-only, with two modules adapted from
-an MIT project (below). Source-only: it is not packed as a standalone
+an MIT project and five carried from a first-party Apache-2.0 package
+(both below). Source-only: it is not packed as a standalone
 archive, because its tests read the skill's examples from the skills/ tree
 of https://github.com/DreamLab-AI/stratum.
 For corresponding source retrieve commands/video at the git revision you
 built from, with its Cargo.lock. Build with cargo build --release --locked.
 Retain the source, locked dependency sources and their licence notices,
-and LICENSE-MIT, with redistributed builds.
+LICENSE-MIT and LICENSE-APACHE, with redistributed builds.
 
 Where it comes from
 
@@ -14,8 +15,9 @@ Written in 2026 for the video-production runtime of Agentbox, the system
 Stratum replaced. Agentbox was published under AGPL-3.0-only and its
 repository has since been made private. The package was carried into the
 project Stratum was built for on 17 December 2026, and published here on
-28 December 2026. Ten of that package's twenty-one programs are
-here, as the ten tools of one program.
+28 December 2026. Ten of that package's twenty-one programs were
+published then, as the ten tools of one program, and five more the same
+day with version 0.2.0 (The walkthrough tools, below). Six are not here.
 
 Third-party source: Kinoloom
 
@@ -131,6 +133,196 @@ and kinoloom-prompt-lint-uncalibrated, and one function name. They are
 the provenance a receipt records for these default numbers, which is
 what they are for. Kinoloom's authors are not affiliated with this
 project and have not reviewed it.
+
+The walkthrough tools (version 0.2.0)
+
+explainer-narrate, programme-mix, explainer-captions, explainer-compose
+and render-gate are five programs of the same private package, published
+for the codebase-video skill. All five are first-party. Their history was
+read in the two private repositories on 28 December 2026, by commit
+titles, dates and the files as they stood, not line by line:
+
+- The compositor began as a Python program in Agentbox on 8 September
+  2026. A script that refuses a picture of a failing page followed on
+  11 September; render-gate's failure words (a status code that arrives
+  as a status, "failed", "error", a loading placeholder, an empty-state
+  phrase) and its --allow-text option follow that script. Neither file
+  carries a licence header or names another project.
+- Both were written again in Rust in Agentbox on 29 November 2026, with
+  the narration, mix and caption programs, and the mix, caption, timing,
+  WAV and plan modules were published the same day as a package.
+- The package was carried into the project Stratum was built for on
+  17 December 2026 (above). The skill's text was written for that
+  project then and is 38 lines; the text published here was adapted from
+  it (below).
+
+Carried package: programme-mix 0.1.0
+
+  https://crates.io/crates/programme-mix, version 0.1.0
+  Apache-2.0, authors "DreamLab AI"; the .crate file's SHA-256 is
+  eb2e8ad0bc7219d0b05b3080e002400b29a90db4deb736a9cd407044d2c28b75.
+  LICENSE-APACHE is that package's LICENSE file, unchanged (SHA-256
+  62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a).
+
+The package is this project's own, published from Agentbox; its metadata
+names Agentbox's repository, which is private, and commit
+9173bc96e048095dd657e02a5cfe62dbe89344a9 there. The private package's
+README names another commit as the origin, and that commit was not found
+in the repository on 28 December 2026. The registry's public record
+(the crates.io API, read on 28 December 2026) gives the package one
+owner, who also published version 0.1.0 on 29 November 2026: this
+project's own account. stratum-video does not depend on it, because
+its library starts ffmpeg and ffprobe directly and that cannot be changed
+from outside. Five of its source files are carried instead, as
+src/explainer/captions.rs, timing.rs, wav.rs, audio_plan.rs (its plan.rs)
+and mix.rs. What was changed in them:
+
+- mix.rs: every ffmpeg and ffprobe start goes through src/jail.rs with
+  the files that call reads and the one scratch directory it writes to;
+  inputs carry the protocol and format lists of this program (a segment
+  is WAV; a bed is WAV, FLAC, Matroska, WebM or MP4-family); -y is gone
+  and -n is given; the scratch directory is made by the production root
+  beside the output and the finished file is moved to its name with a
+  rename that does not replace; the receipt is stamped by
+  src/acceptance.rs and created new. The package's option to add fields
+  of the caller's to the receipt is not carried.
+- captions.rs, audio_plan.rs: files are read with a size limit through
+  the production root; outputs are created new. The measurements, limits
+  and wording of cues are unchanged.
+- timing.rs, wav.rs: unchanged but for module paths and documentation.
+- Not carried: its paths.rs, hash.rs and args.rs (this program has its
+  own root, hashing and, from the private package, the same argument
+  reader), its two commands' main functions and its tests, which were
+  rewritten as tests of stratum-video (tests/explainer.rs).
+
+What follows the private programs. A comparison was run on 28 December
+2026: the five private programs, built from an export of the private
+repository and started in a sandbox with no network (stratum-sandbox;
+for the private render-gate a copy of it that permits chmod, which that
+program calls on its review directory), against stratum-video 0.2.0, on
+the same generated inputs, with FFmpeg 9.0.2 and Tesseract 5.5.3. Two
+productions were used: the skill's two-scene example with tone takes, a
+pronunciation and a looped music bed, through all five tools; and a plan
+with all five kinds of scene (a still, a clip and a capture drawn by
+FFmpeg), through validate, compose and the gate with a deny list. In
+both, every output file was the same byte for byte (the segment WAVs,
+retimed plan, timing and both receipts of the audio tools, the mix, the
+captions, explainer.mp4, the poster, transcript, chapters and delivered
+plan, the review frames, contact sheet, frames.json and render-gate.json)
+except receipt.json of the compositor, which differs in the two ways
+named next: 47 of the 49 files of the first production directory and 30
+of the 31 of the second, inputs included. The verdicts and what each tool printed were the same but for
+paths. That is one run on synthetic input, not a proof for other plans.
+
+What differs from the private programs, and how each is known (RAN: seen
+in that comparison or in this package's tests; READ: from the source):
+
+- RAN. The compositor does not start git. The private one asked git for
+  the commit and state of repo_root; in the comparison it recorded
+  "repo_root is not a git work tree". Here the caller states the commit
+  (--source-commit, --source-dirty) and the receipt says who stated it.
+- RAN. Text is drawn from one font file copied into the scratch
+  directory, and the receipt records the digest of that copy. The
+  private one let FFmpeg ask fontconfig, which wrote its cache into the
+  directory it was given as home in the comparison. On the test host
+  both chose DejaVu Sans and drew the same frames. Being given a file
+  does not stop FFmpeg choosing: one built with fontconfig answers a
+  font file it cannot load by drawing with another font, which it finds
+  through its own libraries, in the box as outside it, and says so only
+  in its verbose log. The first reading showed a receipt naming a file
+  that was not a font while the title was drawn with a font from
+  /nix/store. There are now two lines against that. The font is read
+  here with the skrifa crate, whatever FFmpeg would say: its first face
+  must have a directory whose tables lie inside the file, head, hhea,
+  maxp and hmtx must read, with units per em in range and at least one
+  glyph, and the letter a must have an outline that draws. Then compose
+  draws that letter with the copy in the box and stops if FFmpeg fails,
+  if its log names a font configuration error or a font of its own
+  choosing, or if the frame has no bright pixel or its brightness is
+  not reported. What remains: the first line does not show that
+  FreeType will load the file; the test for FFmpeg's own choice rests
+  on its log wording, seen with 9.0.2 only; the brightness test shows
+  that something was drawn, not with which font. An FFmpeg that fell
+  back silently for a font that passes the first line would not be
+  caught. The second reader tried FONTCONFIG_FILE=/dev/null in the box
+  and it did not stop the fallback.
+- RAN. Every output must be new, for all five tools, and the messages
+  are this program's ("NAME exists; an output must be new"). The private
+  render-gate ran a second time into an existing review directory and
+  replaced its report; this one refuses.
+- RAN. render-gate exits 2 for an error and 1 for a failed check; the
+  private one exits 1 for both.
+- RAN. The tools print root-relative paths where the private ones
+  printed absolute paths (compose's output, the gate's contact sheet).
+- RAN in tests here, READ for the private side. ffmpeg, ffprobe and
+  tesseract start only in the sandbox, each call with the files it reads
+  and at most one directory to write to. The private programs start
+  them directly with the caller's environment. A tesseract that is a
+  wrapper script is not started here.
+- RAN in tests here, READ for the private side. Inputs are held to one
+  file each: a clip or capture to the container list, a picture to PNG
+  or JPEG read as one image with pattern matching off, a mix to WAV.
+  The private compositor gave FFmpeg whatever the plan named. Files
+  read by this program have size limits and must be regular files.
+- RAN in tests here, READ for the private side. Every path, on the
+  command line and in a plan, is resolved by the production root of this
+  program and refused if it leaves it through a link; the private
+  programs have their own check of the same intent. Assets, events
+  files, narration audio and a plan's font are covered.
+- RAN in tests here, READ for the private side. render-gate limits a
+  video to a declared hour and 600 review frames, bounds the frames it
+  reads for text by its own count and time (3,600 of each) whatever the
+  container declares, removes those frames when it ends, and removes
+  its review directory when it cannot finish. A profile or budget it
+  cannot apply is an error (exit 2), where the size check was silently
+  not run. The bound was tested with small figures on a file that
+  understates its length, not with an hour of video.
+- RAN in tests here, READ for the private side. The walkthrough tools
+  stop a program that does not end (ffmpeg after 3,600 s, ffprobe and a
+  tesseract frame after 120 s, the gate's whole text stage after
+  3,600 s), keep the last 256 KiB of its standard error, and end at
+  once one that prints over 16 MiB on standard output or whose output
+  cannot be read; every ffmpeg call
+  carries -xerror; a picture is decoded once by validate; tesseract is
+  held to one thread and its language data to the ownership rule of
+  its program. The private programs wait and keep everything. The ten
+  tools of the first version here still do, too, but for the one
+  ffprobe call that names a file's container (media.rs,
+  require_single_file), which all fifteen share and which is bounded
+  the same way since the second reading. The five tools reach neither
+  of the two other places that start a program and wait without a
+  bound, the frame decoder in media.rs and the encoder in stitch.rs.
+  A file that holds more picture than its container declares fails the
+  gate's streams check, by a count of packets.
+- RAN in tests here, READ for the private side. A plan has at most 400
+  scenes and beats and 1,800 seconds, and the recording script holds
+  it to the same 400. repo_root may not be the filesystem root, and
+  outside the production root must be a checkout (.git a directory
+  holding HEAD, or a file beginning "gitdir:"); evidence must be
+  relative and not inside .git. Only fields that are paths are held
+  to the rule against host paths, and by validate; a title may begin
+  with a slash. Missing parent directories of an output are not
+  created. explainer-narrate has no --speed option: the private one
+  takes it and refuses every value but 1.0, and the receipt still
+  records speed 1.0. Narration audio and a bed are also checked by the
+  container name ffprobe reports.
+- READ. Fields the private narration program parsed and never used were
+  removed, and one example host name in tests was replaced with
+  example.org.
+
+Not taken: the private skill's paragraph on a speech-synthesis
+application of that project, which is not published; nothing here
+synthesises speech and the published text says so. The six other
+programs. No font, model, sample media or template is carried: none was
+found in the private sources of these five programs, and every clip,
+tone and picture in the tests is generated by the test.
+
+The skill's text follows the private text paragraph for paragraph, with
+every command changed to the published one, the speech paragraph
+replaced, and sentences added on the sandbox, the stated commit, the
+font and what happens without a usable one, the repo_root exception to
+the path rule, the gate's exit statuses and Tesseract. Its example plan is the
+private one, unchanged, 14 lines.
 
 Changes made for publication here
 
@@ -272,7 +464,7 @@ here, each with a test:
   of its nodes, the name of a workflow application in a comment and in
   one limitation string that compile writes, and the words for one
   project's own machines and services. No check was changed.
-- Not carried: eleven programs and the modules only they use. The README
+- Not carried: six programs and the modules only they use. The README
   lists them.
 
 Model names. window-plan has two presets named ltx and h3 beside the
@@ -290,9 +482,11 @@ weights and outputs; this program carries none and computes a grid.
 Dependencies. From this repository, by path: stratum-sandbox
 (commands/sandbox, AGPL-3.0-only). From crates.io by the lock file:
 generation-cache (Apache-2.0), goblin (MIT, to read the name of the
-loader from the FFmpeg executable), serde, serde_json, sha2, tempfile
+loader from the FFmpeg executable), serde, serde_json, sha2, tempfile,
+skrifa (to read a font before FFmpeg is given it),
 rustix (to ask which user is running) and what they and the sandbox
-need: 60 packages in the lock file, each
+need: 73 packages in the lock file. The 60 that were there before
+skrifa (below) are each
 MIT or Apache-2.0 or both (seccompiler Apache-2.0 or BSD-3-Clause;
 unicode-ident also Unicode-3.0; memchr Unlicense or MIT), but for one:
 winx, Apache-2.0 WITH LLVM-exception, which is built for Windows only.
@@ -305,8 +499,23 @@ LLVM-exception, Apache-2.0 or MIT, at the taker's choice (winx as
 above). cargo-deny 0.22.3 passed the lock file on advisories, bans,
 licences and sources under the repository's deny.toml, run by hand on
 28 December 2026; no CI job runs it for this package.
-Programs started, none linked: ffmpeg and ffprobe, each only inside the
-sandbox.
+Version 0.2.0 adds one dependency, skrifa 0.50.0 (MIT or Apache-2.0,
+from the Google Fonts fontations project), pinned exactly and without
+its default features but std, to read a font before FFmpeg is given it.
+With it come twelve packages: read-fonts and font-types of the same
+project, bytemuck and bytemuck_derive (Zlib or Apache-2.0 or MIT),
+foldhash (Zlib), smallvec and stable_deref_trait (MIT or Apache-2.0),
+synstructure (MIT), and yoke, yoke-derive, zerofrom and zerofrom-derive
+(Unicode-3.0). The second reader named ttf-parser 0.25.1 for this; it
+was tried first and cargo-deny refused it under the repository's
+policy, as unmaintained (RUSTSEC-2026-0192, which names skrifa as the
+maintained alternative), so it is not used. cargo-deny 0.22.3 passed
+the lock file with skrifa by hand on 29 December 2026. The feature "fs" of rustix, already in the
+lock, is used for a rename that does not replace.
+Programs started, none linked: ffmpeg and ffprobe, and for render-gate
+tesseract, each only inside the sandbox. Tesseract is Apache-2.0 and its
+English language data is read where the system has it; neither is
+carried.
 
 Not checked
 
@@ -360,6 +569,19 @@ Not checked
 - Any FFmpeg other than 9.0.2, any platform other than Linux x86-64, a
   workspace image, and a host.
 - A full reading by someone who did not prepare this (D36, section 5).
+- For the walkthrough tools: the Python compositor of September 2026
+  and the decision record of the Rust rewrite, which were searched for
+  other projects' names and licence text and not read; the
+  font check with any FFmpeg but 9.0.2, or one built without
+  fontconfig, and with an OpenType font with CFF outlines, of which the
+  host had none; whether a boxed program outlives a tool that is
+  killed; the gate's bounds with an hour of video; Tesseract in any
+  layout but a Nix store (the fixed data directories under /usr are
+  from the packages' documentation and were not run); Tesseract other
+  than 5.5.3; a font other than DejaVu Sans; a real recording, a real
+  capture or a real repository (every input in the tests and in the
+  comparison is generated); a production longer than nine seconds; the
+  journey scene against a recorder, since none is published.
 - The move to generation-cache 0.2.0 was read once by someone else, on
   28 December 2026. That reading found one blocker: the resolution of
   the ledger that was kept had no test. The answers to it, and the
@@ -384,3 +606,32 @@ from its target directory and the same; 147 with no ffmpeg on PATH; fmt,
 clippy with warnings denied, and rustdoc without warnings. The skill's
 walkthrough wrote the same 38 files, byte for byte, with the program
 built before the move and after it.
+
+Reading of the walkthrough tools: read three times by someone else on
+28 and 29 December 2026. The first reading found four blockers (an
+undecodable picture that never ended, a duration limit resting on the
+container's own word, a receipt that could name a font not used, and
+two private names); the second found one unbounded ffprobe call and a
+font check that failed open without FFmpeg's wording; the third found
+nothing to stop the change. One older ignored test,
+stitch::tests::retake_keeps_frame_count_and_unchanged_frames, draws a
+source FFmpeg 9.0.2 renders differently on every run and fails about
+one run in a hundred on a PSNR threshold, on the parent commit as well
+(the reader measured 1 of 240 on the parent and 3 of 240 here, with the
+same message); it is not changed here.
+
+Validation at version 0.2.0, the walkthrough tools, 28 December 2026,
+same host and versions, Tesseract 5.5.3, on 29 December 2026 after the
+answers to the second reading: 274 tests and 42 documentation examples
+with --include-ignored, 212 and 42 without, 276 and 42 with the
+open-jail feature, each with cargo's build directory apart from its
+target directory and the same; 212 and 42 with no ffmpeg, ffprobe or
+tesseract on PATH; fmt, clippy
+with warnings denied with and without that feature, and rustdoc without
+warnings. stratum-skills built the media module with --strict (7 skills)
+and all twenty-one modules (74, following the anatomy,
+modern-web-guidance and leptos additions). The comparison with the private
+programs, described above, was run again with this version and gave the
+same result. At the first reading the figures were 252 and 42, 201 and
+42, and 254 and 42; at the second 267 and 42, 208 and 42, and 269 and
+42.

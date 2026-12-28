@@ -59,20 +59,27 @@ pub fn require_single_file(path: &Path) -> Result<()> {
         )
         .into()
     };
-    let result = jail::ffprobe(&[path])?
-        .args(["-v", "error", "-show_entries", "format=format_name"])
-        .args(["-of", "json"])
-        .args(SAFE_INPUT)
-        .arg(input_arg(path))
-        .output()?;
-    if result.status.code() == Some(i32::from(jail::NO_SANDBOX)) {
-        return Err(jail::failure(
-            Program::Ffprobe,
-            result.status,
-            &result.stderr,
-        ));
+    // Bounded in time and in what is kept of its output, for every tool: the
+    // walkthrough tools promise that of each program they start, and this
+    // is the one call they share with the others.
+    let jail::Ended {
+        status,
+        printed: result,
+    } = jail::run_within(
+        Program::Ffprobe,
+        jail::ffprobe(&[path])?
+            .args(["-v", "error", "-show_entries", "format=format_name"])
+            .args(["-of", "json"])
+            .args(SAFE_INPUT)
+            .arg(input_arg(path)),
+        std::time::Duration::from_secs(crate::explainer::PROBE_SECONDS),
+        crate::explainer::STDOUT_MAX,
+        crate::explainer::STDERR_KEEP,
+    )?;
+    if status.code() == Some(i32::from(jail::NO_SANDBOX)) {
+        return Err(jail::failure(Program::Ffprobe, status, &result.stderr));
     }
-    if !result.status.success() {
+    if !status.success() {
         let said = String::from_utf8_lossy(&result.stderr);
         let said = said.lines().last().unwrap_or("").trim();
         let said = said.rsplit(": ").next().unwrap_or(said);

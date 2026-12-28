@@ -1,4 +1,4 @@
-//! The box around ffmpeg and ffprobe, probed with the checks of this program
+//! The box around ffmpeg, ffprobe and tesseract, probed with the checks of this program
 //! out of the way: each test calls the one function that builds a confined
 //! command, hands FFmpeg something the tools would have refused, and shows
 //! that the kernel refuses it. Each also runs the same thing with the limit
@@ -79,10 +79,10 @@ fn refused(out: &Output, wants: &str, what: &str) {
 }
 
 /// The internal entry is not a way to start a program of the caller's choice:
-/// the program is named `ffmpeg` or `ffprobe` and found by the entry, never
-/// given as a path.
+/// the program is named `ffmpeg`, `ffprobe` or `tesseract` and found by the
+/// entry, never given as a path.
 #[test]
-fn the_sandbox_entry_starts_nothing_but_ffmpeg_and_ffprobe() {
+fn the_sandbox_entry_starts_nothing_but_the_three_programs() {
     let (_keep, dir) = scratch();
     let started = dir.join("started");
     let script = format!("echo started > {}", started.display());
@@ -103,12 +103,16 @@ fn the_sandbox_entry_starts_nothing_but_ffmpeg_and_ffprobe() {
         let out = entry(&[program, "--", "-c", &script]);
         refused(
             &out,
-            "only ffmpeg and ffprobe, as found on PATH, are started here",
+            "only ffmpeg, ffprobe and tesseract, as found on PATH, are started here",
             program,
         );
         assert!(!started.exists());
     }
-    refused(&entry(&[]), "only ffmpeg and ffprobe", "no arguments");
+    refused(
+        &entry(&[]),
+        "only ffmpeg, ffprobe and tesseract",
+        "no arguments",
+    );
 }
 
 /// The box is not described on the command line. Every option of the
@@ -163,13 +167,17 @@ fn the_sandbox_entry_takes_no_limit_and_no_variable() {
             program,
             "-version",
         ]);
-        refused(&out, "only ffmpeg and ffprobe", "limits before a program");
+        refused(
+            &out,
+            "only ffmpeg, ffprobe and tesseract",
+            "limits before a program",
+        );
     }
     if !cfg!(feature = "open-jail") {
         let out = entry(&["--open", "--ro", "/", "--", "/bin/sh", "-c", "echo started"]);
         refused(
             &out,
-            "only ffmpeg and ffprobe",
+            "only ffmpeg, ffprobe and tesseract",
             "--open without the test feature",
         );
     }
@@ -186,12 +194,12 @@ fn the_sandbox_entry_takes_no_limit_and_no_variable() {
     );
     refused(
         &entry(&["ffmpeg", "--read"]),
-        "expected ffmpeg or ffprobe",
+        "expected ffmpeg, ffprobe or tesseract",
         "no value",
     );
     refused(
         &entry(&["ffmpeg", "--read", "/etc/passwd"]),
-        "expected ffmpeg or ffprobe",
+        "expected ffmpeg, ffprobe or tesseract",
         "no --",
     );
     assert!(fs::read_dir(&dir).unwrap().next().is_none());
@@ -285,6 +293,7 @@ fn a_program_passed_off_as_ffmpeg_is_still_in_the_box() {
     let shell = Path::new("/bin/sh").canonicalize().unwrap();
     fs::copy(&shell, bin.join("ffmpeg")).unwrap();
     std::os::unix::fs::symlink(&shell, bin.join("ffprobe")).unwrap();
+    std::os::unix::fs::symlink(&shell, bin.join("tesseract")).unwrap();
     let script = format!(
         "echo in; read a < {0}/secret; read b < /etc/passwd; echo x > {0}/new; echo x > {1}/beside; \
          echo \"read=$a$b preload=$LD_PRELOAD proof=$PROOF\"; echo kept > kept",
@@ -308,6 +317,7 @@ fn a_program_passed_off_as_ffmpeg_is_still_in_the_box() {
         ("ffmpeg", vec!["--write", out_dir.to_str().unwrap()]),
         ("ffmpeg", vec![]),
         ("ffprobe", vec![]),
+        ("tesseract", vec![]),
     ] {
         let out = run(program, &extra);
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -330,6 +340,16 @@ fn a_program_passed_off_as_ffmpeg_is_still_in_the_box() {
             "{program}"
         );
         let _ = fs::remove_file(out_dir.join("kept"));
+    }
+    // Only ffmpeg is ever given a directory to write to.
+    for program in ["ffprobe", "tesseract"] {
+        let out = run(program, &["--write", out_dir.to_str().unwrap()]);
+        refused(
+            &out,
+            "writes nothing and is given no output directory",
+            program,
+        );
+        assert!(!out_dir.join("kept").exists());
     }
 }
 
@@ -368,10 +388,27 @@ fn no_program_is_started_outside_the_choke_point() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut seen = 0;
     let mut built = Vec::new();
-    for entry in fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
+    // Every source file, in `src` and in the directories below it.
+    let mut files = Vec::new();
+    let mut pending = vec![src.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    for path in files {
         let text = fs::read_to_string(&path).unwrap();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         // What follows the first `#[cfg(test)]` of a file is its tests.
         let shipped = text.split("#[cfg(test)]").next().unwrap();
         for (n, line) in shipped.lines().enumerate() {
@@ -395,8 +432,62 @@ fn no_program_is_started_outside_the_choke_point() {
         }
         seen += 1;
     }
-    assert!(seen >= 15, "only {seen} source files were read");
+    assert!(seen >= 28, "only {seen} source files were read");
     assert_eq!(built, ["let mut command = Command::new(launcher);"]);
+}
+
+/// A second tripwire, as much a reading of text as the first: the five
+/// walkthrough tools wait for a program only through the bounded runner.
+/// Their modules name no other way to run a command, and the one function
+/// they share with the older tools, `media::require_single_file`, uses it.
+#[test]
+fn the_walkthrough_tools_wait_for_a_program_only_within_bounds() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut seen = 0;
+    for entry in fs::read_dir(src.join("explainer")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        let shipped = text.split("#[cfg(test)]").next().unwrap();
+        for (n, line) in shipped.lines().enumerate() {
+            let code = line.split("//").next().unwrap();
+            for unbounded in [
+                ".output()",
+                ".spawn()",
+                ".status()",
+                "wait_with_output",
+                "jail::output(",
+                "crate::stitch",
+                "decode_frames",
+                "media::probe",
+            ] {
+                assert!(
+                    !code.contains(unbounded),
+                    "{}:{}: {unbounded}: {line}",
+                    path.display(),
+                    n + 1
+                );
+            }
+        }
+        // What a module takes from `media` is on its `media::{...}` line.
+        for line in shipped.lines().filter(|line| line.contains("media::{")) {
+            let taken = line.split('{').nth(1).unwrap().split('}').next().unwrap();
+            for name in taken.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                assert!(
+                    ["SAFE_INPUT", "input_arg", "require_single_file"].contains(&name),
+                    "{}: takes {name} from media",
+                    path.display()
+                );
+            }
+        }
+        seen += 1;
+    }
+    assert!(seen >= 13, "only {seen} modules were read");
+    let media = fs::read_to_string(src.join("media.rs")).unwrap();
+    let from = media.find("pub fn require_single_file").unwrap();
+    let body = &media[from..from + media[from..].find("\n}\n").unwrap()];
+    assert!(body.contains("jail::run_within("), "{body}");
+    assert!(body.contains("PROBE_SECONDS") && body.contains("STDOUT_MAX"));
+    assert!(!body.contains(".output()") && !body.contains(".spawn()"));
 }
 
 /// With no ffmpeg on PATH, the tools that need it say so and stop.

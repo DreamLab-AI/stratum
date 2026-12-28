@@ -2,13 +2,13 @@
 
 [package]
 name = "stratum-video"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
-description = "Local checks for a video edit: scene and plan validation, generation windows and cache, guide clock, frame-exact stitching and retakes, seam measurements and hash-backed evidence"
+description = "Local checks for a video edit (scene and plan validation, generation windows and cache, guide clock, frame-exact stitching and retakes, seam measurements, hash-backed evidence) and a narrated walkthrough from a plan and reviewed recordings (takes, programme mix, captions, compositor, render gate)"
 repository = "https://github.com/DreamLab-AI/stratum"
-license = "AGPL-3.0-only AND MIT"
+license = "AGPL-3.0-only AND MIT AND Apache-2.0"
 
 [lib]
 name = "stratum_video"
@@ -23,12 +23,14 @@ path = "src/main.rs"
 [dependencies]
 generation-cache = "=0.2.0"
 goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 stratum-sandbox = { path = "../sandbox" }
 tempfile = "3"
+# Reads a font's tables and one glyph's outline before FFmpeg is given the file; no hinting is needed.
+skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 
 [features]
 # Lets the internal sandbox entry point start any program, for the tests that
