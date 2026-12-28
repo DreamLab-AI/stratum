@@ -2,9 +2,10 @@
 #
 # Search and answer-engine reviews of a site from local evidence: a
 # Search Console snapshot report, a watch over a static build, keyword
-# and content planning, metadata and structured data checks. The
-# reference material is from the MIT-licensed TopRank skills
-# (nowork-studio/toprank). Nothing is fetched at run time.
+# and content planning, metadata and structured data checks, and a
+# review of one page's answers. The reference material in `toprank` is
+# from the MIT-licensed TopRank skills (nowork-studio/toprank). Nothing
+# is fetched at run time.
 #
 # Select it when building a store:
 #
@@ -18,3 +19,11 @@ name = "toprank"
 action = "keep"
 class = "toolchain"
 commands = ["stratum-page-evidence", "stratum-toprank"]
+
+# Named bencium-aeo in Agentbox and in deploy/skills/catalogue.toml until
+# 28 December 2026.
+[[skill]]
+name = "answer-engine-review"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-page-evidence"]

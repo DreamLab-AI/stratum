@@ -4,7 +4,7 @@ Two commands for the [`toprank` skill](../../skills/seo/README.md). Both read lo
 
 - `stratum-toprank report` analyses a saved Search Console snapshot.
 - `stratum-toprank watch` audits a static site build on disk and rotates through its pages from one run to the next.
-- `stratum-page-evidence` reports what one static HTML file says about itself.
+- `stratum-page-evidence` reports what one static HTML file says about itself. The [`answer-engine-review` skill](../../skills/seo/answer-engine-review/SKILL.md) is its guide for one page.
 
 ```sh
 cargo test --locked

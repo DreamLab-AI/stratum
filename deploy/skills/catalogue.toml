@@ -95,10 +95,10 @@ class = "toolchain"
 notes = "Measure scoped changes with the project experiment command."
 
 [[skill]]
-name = "bencium-aeo"
+name = "answer-engine-review"
 action = "overlay"
 class = "toolchain"
-notes = "Use the project web and design workflow."
+notes = "Use the project web and design workflow. Named bencium-aeo in Agentbox and here until 28 December 2026."
 
 [[skill]]
 name = "bencium-code-conventions"
