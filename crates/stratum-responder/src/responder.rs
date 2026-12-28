@@ -2,24 +2,28 @@
 
 use std::path::Path;
 
-use nostr_bbs_core::create_card_approval_request_signer;
 use nostr_bbs_core::event::NostrEvent;
+use nostr_bbs_core::{create_card_result_approval_request_signer, KanbanError, PinnedRef, RunRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::bridge::Bridge;
+use crate::bridge::{is_labelled_result, Bridge, NOT_LABELLED};
 use crate::checks::{self, unavailable, Intent, Snapshot};
 use crate::config::{ActivationError, Config, Mode};
-use crate::provisional::{CARD_VERSION_TAG, RESULT_TAG, RUN_TAG};
 use crate::refusal::{Error, Refusal};
 use crate::state::{Claim, Entry, Store};
-use crate::text::{digest_of, is_result_reference, is_run_reference};
-use crate::traits::{ForumView, PromptSource, ProposalSigner, Task, WorkResult, Worker};
+use crate::text::{digest_of, result_reference, run_reference};
+use crate::traits::{ForumView, PromptSource, ProposalSigner, Task, Worker};
 
 /// The longest prompt given to the worker, in bytes.
 const MAX_PROMPT_BYTES: usize = 262_144;
 /// The longest reason kept from a worker or a signer, in characters.
 const MAX_REASON_CHARS: usize = 500;
+/// The note of every request in [`Mode::Simulation`]. The kit's builder puts
+/// it on the first line of the readable text, after the sentence that names
+/// the card and the column and before the lines that name the result and the
+/// run. It holds no character the builder would turn into a space.
+const SIMULATION_NOTE: &str = "SIMULATION: this result is from a simulated run, not a live one";
 
 /// The signed event of one dispatch. It has not been published.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,8 +103,9 @@ where
     /// The gates, the intent's own form and its target are checked, then the
     /// state file is asked about this intent. A finished one is answered with
     /// the same event, however old the intent is by now or whatever the card
-    /// has become, provided the agent still passes AR8 and the board's author
-    /// is still a forum admin. Otherwise the remaining
+    /// has become, provided the agent still passes AR8, the board's author
+    /// is still a forum admin, and the stored event is a result request with
+    /// the simulation note as the kit reads one today. Otherwise the remaining
     /// checks run, the intent is claimed, the worker runs, the forum is read
     /// again and the request is signed.
     ///
@@ -177,6 +182,12 @@ where
                 // AR14: a stored request is not handed out once the agent or
                 // the board's author no longer stands.
                 self.parties_stand(board).await.map_err(withheld)?;
+                // Nor is one handed out that the bridge would not let through
+                // today: a state file written by a version that built the
+                // request in another form keeps it, and the intent is spent.
+                if !is_labelled_result(&proposal.request, SIMULATION_NOTE) {
+                    return Err(withheld(Refusal::SignerRefused(NOT_LABELLED.to_owned())));
+                }
                 return Ok(*proposal);
             }
             Entry::Live => Refusal::InProgress,
@@ -197,7 +208,7 @@ where
             return Err(Refusal::PromptTooLarge);
         }
         let actual = hex::encode(Sha256::digest(&bytes));
-        if !digest_of(address).is_some_and(|named| named.eq_ignore_ascii_case(&actual)) {
+        if digest_of(address) != Some(actual.as_str()) {
             return Err(Refusal::PromptMismatch);
         }
         Ok(bytes)
@@ -225,9 +236,10 @@ where
             .run(&task)
             .await
             .map_err(|failed| Refusal::WorkerFailed(cut(failed.0)))?;
-        if !is_result_reference(&done.result) || !is_run_reference(&done.run) {
+        let (Some(result), Some(run)) = (result_reference(&done.result), run_reference(&done.run))
+        else {
             return Err(Refusal::BadResult);
-        }
+        };
 
         // AR18: everything that could have changed is read again.
         checks::gates_enforce(&self.forum).await?;
@@ -236,41 +248,48 @@ where
         if after.board_id != before.board_id {
             return Err(Refusal::BoardChanged);
         }
-        self.sign(&after, &done, now).await
+        self.sign(&after, &result, &run, now).await
     }
 
-    /// The one signature (AR22).
+    /// The one signature (AR22): the kit's result request for the card as it
+    /// was read after the work, with the simulation note.
     async fn sign(
         &self,
         snapshot: &Snapshot,
-        done: &WorkResult,
+        result: &PinnedRef,
+        run: &RunRef,
         now: u64,
     ) -> Result<Proposal, Refusal> {
-        let bridge = Bridge::new(
-            &self.signer,
-            self.agent.clone(),
-            now,
-            vec![
-                vec![RESULT_TAG.to_owned(), done.result.clone()],
-                vec![RUN_TAG.to_owned(), done.run.clone()],
-                vec![CARD_VERSION_TAG.to_owned(), snapshot.card.id.clone()],
-            ],
-        );
-        let note = format!(
-            "SIMULATION. Result: {}. Run record: {}",
-            done.result, done.run
-        );
-        let request = create_card_approval_request_signer(
+        let bridge = Bridge::new(&self.signer, self.agent.clone(), now, SIMULATION_NOTE);
+        let request = create_card_result_approval_request_signer(
             &bridge,
-            &snapshot.card,
+            &snapshot.card_event,
             &snapshot.approval_column,
-            &note,
+            result,
+            run,
+            SIMULATION_NOTE,
         )
         .await
-        .map_err(|error| {
-            Refusal::SignerRefused(cut(bridge.refusal().unwrap_or_else(|| error.to_string())))
+        .map_err(|error| match bridge.refusal() {
+            Some(reason) => Refusal::SignerRefused(cut(reason)),
+            None => unbuilt(&error),
         })?;
         Ok(Proposal { request })
+    }
+}
+
+/// Why the kit's builder made no request although no signer was asked. The
+/// checks before the claim are at least as strict as the builder, so each of
+/// these says that the kit and the responder have parted.
+fn unbuilt(error: &KanbanError) -> Refusal {
+    match error {
+        KanbanError::NotALiveCard => Refusal::CardChanged,
+        KanbanError::EncryptedCard => Refusal::EncryptedCard,
+        KanbanError::UnsafeText(_) | KanbanError::NoVisibleText | KanbanError::TextTooLong => {
+            Refusal::UnsafeText
+        }
+        KanbanError::ResultReferenceTooLong => Refusal::BadResult,
+        _ => Refusal::SignerRefused(cut(error.to_string())),
     }
 }
 
@@ -288,5 +307,31 @@ fn withheld(refusal: Refusal) -> Error {
         refusal,
         spent: true,
         stored: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_the_kit_does_not_build_is_refused_under_the_contracts_code() {
+        for (error, code) in [
+            (KanbanError::NotALiveCard, "card_changed"),
+            (KanbanError::EncryptedCard, "encrypted_card"),
+            (KanbanError::UnsafeText('\u{202e}'), "unsafe_text"),
+            (KanbanError::NoVisibleText, "unsafe_text"),
+            (KanbanError::TextTooLong, "unsafe_text"),
+            (KanbanError::ResultReferenceTooLong, "bad_result"),
+            (KanbanError::EmptyTitle, "signer_refused"),
+        ] {
+            assert_eq!(unbuilt(&error).code(), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn the_simulation_note_is_kept_whole_by_the_kit() {
+        assert!(SIMULATION_NOTE.starts_with("SIMULATION"));
+        assert!(!SIMULATION_NOTE.contains(nostr_bbs_core::is_refused_request_char));
     }
 }

@@ -19,7 +19,9 @@ ignore = [
     # `nostr-bbs-core` uses; no Stratum target compiles it (`cargo tree -i
     # instant` prints nothing, `--target all` finds it). Drop this entry when
     # `nostr` drops the crate.
-    # Reviewed 2026-12-21; review again by 2027-03-21 (and at every
+    # Reviewed 2026-12-28, at the update to `nostr-bbs-core` 1.0.0-beta.29: both
+    # commands still answer so, and the one WebAssembly build (`stratum-web`)
+    # does not depend on the kit; review again by 2027-03-21 (and at every
     # `nostr-bbs-core` update).
     { id = "RUSTSEC-2024-0384", reason = "instant is unmaintained; a WebAssembly-only dependency of nostr that no Stratum target compiles" },
 ]
