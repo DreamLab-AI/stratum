@@ -1,0 +1,12 @@
+{
+  "schema": "prompt-lint-annotations/1",
+  "cast": [{"actor": "ana", "look": "black hair", "exclusive_groups": [["black hair", "blonde hair"]]}],
+  "appearances": [
+    {"segment": "s1", "actor": "ana", "emotion": "calm"},
+    {"segment": "s2", "actor": "ana", "emotion": "worried"}
+  ],
+  "places": [
+    {"segment": "s1", "scene": "1", "location": "park"},
+    {"segment": "s2", "scene": "1", "location": "park"}
+  ]
+}

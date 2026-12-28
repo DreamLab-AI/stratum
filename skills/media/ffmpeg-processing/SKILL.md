@@ -147,3 +147,5 @@ ffmpeg -v error -xerror -i output.mp4 -map "0:v?" -map "0:a?" -f null -
 The first shows whether the streams are what was asked for. The second decodes the whole file and stops at the first error. Then watch the start, a cut and the end: sync, subtitles and fades fail in ways no probe reports.
 
 When something is wrong: a file that will not open may be repaired by rewriting it (`-c copy` into a new container, with `-fflags +genpts` for broken timestamps); audio that drifts needs the source frame rate checked for variability (`-fps_mode cfr` on a re-encode); a picture that is green or blank on one player needs `-pix_fmt yuv420p`.
+
+For an edit whose joins must be exact to the frame, with each join measured and a receipt for every file, the sibling [video-production](../video-production/SKILL.md) skill drives `stratum-video`, where that command is installed.

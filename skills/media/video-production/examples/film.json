@@ -1,0 +1,10 @@
+{
+  "clock": {"rate": 25},
+  "assets": {},
+  "segments": [
+    {"id": "s1", "frames": [0, 45], "transition": "start", "actors": ["ana"], "references": [],
+     "video_prompt": "Ana, black hair, sits on the bench", "anchor_prompt": {}},
+    {"id": "s2", "frames": [45, 85], "transition": "continuous", "actors": ["ana"], "references": [],
+     "video_prompt": "Ana, black hair, looks up, worried", "anchor_prompt": {}}
+  ]
+}
