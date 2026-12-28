@@ -16,6 +16,7 @@ sha256  88aa8720e061d22494695aa7dbdc0c5bafcef999c86eba7084daeaaaae78c5f0  produc
 sha256  9a2edd3bb676c2a58f00ade7a062e285222d4297bfd847c8d5b056f0dbbf52d0  landing.csv
 sha256  50816c6012030178195a16ee481ebf58b47bd985d70e8ec58886cc83f6eddafc  icons.csv
 sha256  f3fde3b915b2d9eeb7aed034ca728fc0a9cf497421b28ded07154dea69e66933  motion.csv
+sha256  3d925802539abac5afeb63ae8aa1960b7229ad271b3a47caed40ab2d97ad0734  react-performance.csv
 sha256  331e7cf2c0b222d80c566c5f255c63cb339f65bfd02e471a720f28e4864a9f08  app-interface.csv
 sha256  704be83f2bad30c7e6de01afb113ffa01e0c458762f48b7102f31ba2367b5553  stacks/angular.csv
 sha256  2c2f55fadaafc05e04cc321c8194a1a28b656e6757fe2ba316f41b16428299c6  stacks/astro.csv
@@ -42,10 +43,17 @@ sha256  e676dc1c13ee6c205c40b0746f1335150a346c7a49a0616d2545bc3d2c930c85  stacks
 sha256  9781a9950b20333637b30a02e498b7efca21b618a3eeb8665836f3ac6e974da7  stacks/wpf.csv
 sha256  60b8b1a0fc426d65c8d536fbd348e89e6c6484ab9cb54ddbcfe85b4339d960f9  ui-reasoning.csv
 
-The 33 files above ui-reasoning.csv are the tables that `search` and `list`
+The 34 files above ui-reasoning.csv are the tables that `search` and `list`
 offer. ui-reasoning.csv is read by `design-system` only: one row of rules
 for each product type.
 
+react-performance.csv is that project's file like the others, but its rows
+follow other publishers' guidelines: Vercel's React Best Practices (MIT) for
+rows 1 to 42, and for rows 43 and 44 pages of the React documentation
+(CC BY 4.0). react-performance.NOTICE, beside this file and printed below
+the licence by `stratum-uiux source`, credits them and carries the licence
+notice; it was written here and is not a file of that commit.
+
 Not carried from that directory: google-fonts.csv, google-font-licenses.json,
-phosphor-icons-upstream.json, react-performance.csv, catalog-summary.json
-and data-provenance.json. NOTICE one level up says why.
+phosphor-icons-upstream.json, catalog-summary.json and data-provenance.json.
+NOTICE one level up says why.

@@ -1,13 +1,15 @@
-stratum-uiux 0.2.0
+stratum-uiux 0.3.0
 First-party Stratum command, AGPL-3.0-only, written for this repository
 in December 2026. Source-only. It embeds third-party data under the MIT
 licence, and its `design-system` subcommand is a port of a third-party
-program under the same licence: see "The design-system generator".
+program under the same licence: see "The design-system generator". The
+rows of one table follow two further publishers' guidelines: see "The
+React performance table".
 
 The data
 --------
 
-The 34 CSV files under data/ are from UI/UX Pro Max, the open-source
+The 35 CSV files under data/ are from UI/UX Pro Max, the open-source
 design skill published by Next Level Builder:
 
     https://github.com/nextlevelbuilder/ui-ux-pro-max-skill
@@ -28,20 +30,6 @@ Not carried from the same directory of that commit:
   phosphor-icons-upstream.json, a snapshot of the Phosphor icon catalogue.
   They are other publishers' catalogues, taken by that project from those
   publishers' services and repositories, and nothing here needs them.
-- react-performance.csv. 42 of its 44 rows are those of that project's
-  commit bf0b627 of 15 January 2026, "feat: integrate Vercel React and
-  Web interface guidelines. (#78)". The React guidelines' own skill file
-  states the MIT licence, but the UI/UX Pro Max repository carries no
-  notice from their publisher, so the origin of the rows is not recorded
-  well enough to carry them.
-
-  The other half of that commit created web-interface.csv, the ancestor
-  of app-interface.csv, which is carried. The file was renamed and
-  rewritten for iOS, Android and React Native on 10 March 2026 (commit
-  5cbdb0a). Of the 32 rows carried, three have an issue title that the
-  January file had ("Icon Button Labels", "Form Control Labels",
-  "Decorative Icons"), one has the same description sentence, and no
-  row is the same as a January row.
 - catalog-summary.json and data-provenance.json, which describe the
   whole directory including the files above. data-provenance.json
   lists, for some rows, the public pages that project checked them
@@ -61,6 +49,88 @@ What the rows say is that project's: recommendations, hex values, code
 fragments, version statements and citations of standards. None of it was
 checked here.
 
+The React performance table
+---------------------------
+
+react-performance.csv was not carried in versions 0.1.0 and 0.2.0. This
+file said why:
+
+    42 of its 44 rows are those of that project's commit bf0b627 of 15
+    January 2026, "feat: integrate Vercel React and Web interface
+    guidelines. (#78)". The React guidelines' own skill file states the
+    MIT licence, but the UI/UX Pro Max repository carries no notice from
+    their publisher, so the origin of the rows is not recorded well
+    enough to carry them.
+
+On 28 December 2026 the repository's owner decided that it is
+published. The reason it was held was not a doubt about the licence but
+a missing record, so the record was made first. It is
+data/react-performance.NOTICE, which travels with the file and is
+printed by `stratum-uiux source`. What was established, from the three
+public repositories and nothing else:
+
+- Rows 1 to 42. Each follows one rule of Vercel's React Best Practices
+  (github.com/vercel-labs/agent-skills, skills/react-best-practices), as
+  that repository stood on 15 January 2026 with 45 rules. The table's
+  eight categories are the rules' eight sections. The rows are UI/UX
+  Pro Max's shortenings, one line for a rule of a page. Three
+  descriptions are a sentence of the rule word for word (rows 9, 27 and
+  33) and one is the end of a sentence apart from a capital letter
+  (17); seven rows hold a whole code field that is found unchanged in
+  the rule (6, 7, 8, 13, 21, 23 and 24), and in three a code field matches apart from spacing and
+  line breaks (5, 20 and 42). Their fields are unchanged since January;
+  the quoting of 35 lines changed.
+- The licence of those rules. The repository's README.md has said
+  "## License" and "MIT" since 8 December 2025, and the skill's SKILL.md
+  has said `license: MIT`, with `author: vercel` under `metadata`, since
+  commit 42ecbef, later on the day the rows were made; both still did on
+  11 December 2026. The repository has never held a licence file of its
+  own, and the skill has no copyright line. So the grant is the
+  publisher's own statement in two places. The MIT licence asks for its
+  copyright notice and its permission notice with every copy. The
+  publisher supplies no copyright notice, so none is reproduced and none
+  was written for it: the notice beside the table quotes the publisher's
+  statements exactly, says in a bracketed line that there is no
+  copyright line, and gives the licence's standard permission notice,
+  which is not a file of that repository.
+- UI/UX Pro Max carries no notice from Vercel, at the pin or in the
+  commit that added the rows; the commit's title is the only
+  acknowledgement. Its MIT licence covers its own shortening. What the
+  rows take from the rules is used here under the rules' MIT licence,
+  with the notice that licence asks for.
+- Rows 43 and 44 followed two more of those rules until UI/UX Pro Max
+  rewrote them on 13 August 2026 (commit a38d04c), and keep those rules'
+  subjects. Its data-provenance.json names three pages of react.dev
+  that it checked them against. The React documentation's README says
+  its content is CC-BY-4.0 licensed; its footer named Meta Platforms,
+  Inc as copyright holder when the rows were rewritten and names "React
+  a Series of LF Projects, LLC and its contributors" at the commit read,
+  and the notice quotes both. No sentence of those pages is in the two
+  rows; row 43's code fragment uses the identifiers of the
+  documentation's chat-room example. They are credited in case they are
+  an adaptation; the package's licence expression does not name CC BY
+  4.0, and whether it should is for the owner.
+
+What remains uncertain is for the owner: the grant rests on a one-word
+statement with no licence file; no copyright notice exists upstream to
+carry, and the publisher could be asked for a licence file; nobody at
+Vercel, at Next Level Builder or on the React team was asked; and the
+comparison of rows with rules was made by matching words and reading,
+by this change's author, and checked once by a reader.
+
+The other half of commit bf0b627 created web-interface.csv, the ancestor
+of app-interface.csv, which has been carried since 0.1.0. The file was
+renamed and rewritten for iOS, Android and React Native on 10 March 2026
+(commit 5cbdb0a). Of the 32 rows carried, three have an issue title that
+the January file had ("Icon Button Labels", "Form Control Labels",
+"Decorative Icons"), one has the same description sentence, and no row
+is the same as a January row.
+
+The table is searched as `--domain react`, that project's own name for
+it, in the four columns its script searches. `--stack react` is the
+stack table, as before. `design-system` does not read it: that project's
+generator does not.
+
 Third parties named in the data
 -------------------------------
 
@@ -70,8 +140,10 @@ brand marks and service identifiers in carried text are removed and
 listed. That was NOT done to these tables: they are carried byte for
 byte so that the digests in data/SOURCE prove what they are, and a table
 with rows edited or removed would be a different catalogue from the one
-named. docs/design/addons.md records this as open. What a sweep of the
-33 searched tables on 28 December 2026 found follows. The sweep read every
+named. docs/design/addons.md records this as open. What a sweep of 33 of the
+34 searched tables on 28 December 2026 found follows; the 34th,
+react-performance.csv, was read whole when it was added, and is the
+last entry of each list it belongs in. The sweep read every
 capitalised word outside the code columns, every keyword of products.csv
 and every URL, and then searched every column, in any case, for some
 seventy company and product names. It may still have missed a name that
@@ -108,6 +180,9 @@ Rows that describe themselves by another company's name:
                     Android; 74 names Apple's SF Pro
     icons.csv       48 (keyword "stripe"), 100 (the GitHub logo)
     app-interface.csv  all 32 rows are for iOS, Android and React Native
+    react-performance.csv  all 44 rows give "React/Next.js" as their
+                    platform; the rows follow Vercel's rules and the
+                    React documentation, as the section above says
 
 products.csv also uses some eighty product and service names as search
 keywords, in lower case, among them gmail, superhuman, uber-eats,
@@ -143,6 +218,15 @@ Libraries, tools and data sources named as recommendations:
                     platforms, Android, Fluent, Material 3, Tailwind,
                     Radix, TanStack, Recharts, Iconify, Vercel, Docker
                     and GitHub
+    react-performance.csv  better-all (row 3: keywords, description,
+                    advice and code), lucide-react (6), next/dynamic
+                    and the Monaco editor (7), @vercel/analytics (8),
+                    an LRU cache (12: title, description, advice and
+                    code), Next.js `after()` (15), SWR (16 and 17:
+                    title, keywords, description, advice and code),
+                    Next.js `useSearchParams` (18), Tailwind's classes
+                    `animate-spin` (25) and `animate-pulse` (27); it
+                    holds no URL
 
 Standards and rules are named too: WCAG, GDPR, HIPAA and SOC2.
 
@@ -192,16 +276,20 @@ a failed query; the filter by right-to-left support; the rule that a
 query naming an old framework version searches deprecated stack rows;
 its per-table rewriting of query words (in its `ux` table `ux`,
 `usability` and `wcag` become `accessibility`; in `web`, `aria` becomes
-`accessibility`; in `gsap`, `gsap` becomes `animation`; some words are
-dropped); its refusal of any icon query that names `lucide`; its rule
-that a stack query of one identifier of six or more characters, found in
-exactly one row, returns that row. It prints at most 20 rows; this
+`accessibility`; in `gsap`, `gsap` becomes `animation`; in `react`,
+`nextjs` becomes `react`, `usecallback` becomes `memoization` and
+`useeffect` becomes `effects`; some words are dropped); its refusal of
+any icon query that names `lucide`; its rule that a stack query of one
+identifier of six or more characters, found in exactly one row, returns
+that row. It prints at most 20 rows; this
 command prints up to 50. Version 0.1.0 left out its design-system
 generator too; the next section is about that.
 
 Three tables have other names here: `colour` (its `color`, which is also
 accepted), `motion` (its `gsap`) and `app` (its `web`, whose rows at
-this commit are about iOS, Android and React Native applications). Rows
+this commit are about iOS, Android and React Native applications). The
+React performance table keeps that script's name, `react`, as a domain;
+the stack table of the same name is reached with `--stack`, as there. Rows
 are printed with every non-empty column, where that script prints a
 chosen few and shortens some.
 
@@ -214,6 +302,16 @@ this command ranked other rows above it, and two queries ("playful
 colourful kids" in styles, "settings navigation" in icons) where that
 script returned nothing, by its thresholds, and this command printed its
 best rows.
+
+The `react` domain was compared separately when it was added, on 40
+plain queries of one to four words, three rows each: the three rows
+were the same, in order, in 36, counting two queries where neither
+found a row. In two ("waterfall", "server") that script returned
+nothing, by its thresholds, and this command printed its best rows; in
+two ("nextjs dynamic", "useeffect dependencies") that script's
+rewriting of `nextjs` and `useeffect` brought in a row that this
+command does not find. The queries were written by this change's
+author.
 
 The design-system generator
 ---------------------------
@@ -444,12 +542,20 @@ It reads no file, starts no program and makes no network request.
 anyhow, clap, csv, serde_json and unicode-width (MIT OR Apache-2.0,
 which measures the box).
 
-Read twice by someone else on 28 December 2026: the first reading
-found two blockers, both in the provenance text of this file, and the
-second none.
+Version 0.2.0 was read twice by someone else on 28 December 2026: the
+first reading found two blockers, both in the provenance text of this
+file, and the second none. Version 0.3.0, which adds the React
+performance table, its notice and the section about it above, was read
+once by someone else on 28 December 2026. That reading found three
+blockers, all in the notice text and none in the data or the code: a
+copyright line written here for the rules' publisher, a creator named
+for the React documentation that its licensor does not name, and a
+condition attributed to the owner's decision. The answers are above and
+in the notice, and were read again the same day; the second reading found nothing to
+  stop the change.
 
-Validation on 28 December 2026, Linux 7.3 x86-64, Rust 1.99.1: the 47
-tests, the comparison above, and the README's and the skill's examples
+Validation on 28 December 2026, Linux 7.3 x86-64, Rust 1.99.1: the 48
+tests, the comparisons above, and the README's and the skill's examples
 by hand. Not checked: a workspace image, a node, the executable staged
 with `stratum-skills bundle`, another platform; saving on a file system
 that is not POSIX, or on Windows, where the tests of symbolic links and

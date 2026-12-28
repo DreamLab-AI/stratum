@@ -143,6 +143,12 @@ pub const DOMAINS: &[Table] = &[
         ["Category", "Intensity Tier", "Keywords", "Trigger"]
     ),
     domain!(
+        "react",
+        "react-performance.csv",
+        "React and Next.js performance rules: what to do, what to avoid, two code fragments and a severity",
+        ["Category", "Issue", "Keywords", "Description"]
+    ),
+    domain!(
         "app",
         "app-interface.csv",
         "Interface guidelines for iOS, Android and React Native applications",
@@ -192,3 +198,6 @@ pub const RULES: Table = Table {
 pub const SOURCE: &str = include_str!("../data/SOURCE");
 /// The licence the tables are carried under.
 pub const LICENCE: &str = include_str!("../data/LICENSE");
+/// Whose guidelines the rows of the `react` table follow, and under what
+/// licence: the notice those publishers' terms ask to travel with the rows.
+pub const REACT_ORIGIN: &str = include_str!("../data/react-performance.NOTICE");

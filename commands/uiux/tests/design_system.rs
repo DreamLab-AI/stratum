@@ -900,12 +900,11 @@ fn a_closed_pipe_is_quiet_and_a_failed_write_is_reported() {
     }
 }
 
-/// The search subcommands are as they were: `list` still offers 33 tables
-/// and does not offer the rules table.
+/// `list` offers the 34 search tables and does not offer the rules table.
 #[test]
 fn the_rules_table_is_not_a_search_table() {
     let listed: Value = serde_json::from_str(&stdout(&run(&["list", "--json"]))).expect("JSON");
-    assert_eq!(listed["domains"].as_array().expect("domains").len(), 10);
+    assert_eq!(listed["domains"].as_array().expect("domains").len(), 11);
     assert_eq!(listed["stacks"].as_array().expect("stacks").len(), 23);
     assert!(!stdout(&run(&["list"])).contains("reasoning"));
     for name in ["rules", "reasoning", "ui-reasoning"] {
