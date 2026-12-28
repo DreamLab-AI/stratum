@@ -1,0 +1,210 @@
+Anatomy kit, examples, scripts and references
+=============================================
+
+Sixty-one files in this directory are taken from Anatomy, the open-source
+skill for isometric technical figures:
+
+    https://github.com/wheresryan22/anatomy
+    commit 0aa194eb40b0e87661031ab83c8900293f1860cf (9 October 2026)
+    "MIT License", "Copyright (c) 2026 Ryan" (that commit's LICENSE)
+
+The licence text is in `LICENSE`, unchanged. The commit is one day
+earlier than the tag v1.0.0 of that repository and carries no tag itself.
+
+How the commit was found. The project this skill came from kept a copy
+with no commit recorded: it named the repository, an archive on the
+project's website fetched on 12 October 2026, and that archive's
+SHA-256. The archive the website served on 28 December 2026 has another
+digest, so that record cannot be reproduced. The repository was cloned
+on 28 December 2026 and each of its 155 commits (153 of them on the
+main branch) scored by how many of the copy's files it holds byte for
+byte. Forty-eight of the copy's 62
+files are identical in 21 commits, from this one to one of 11 October.
+The copy's `references/upstream-skill.md` settles which: it is the
+`SKILL.md` of this commit with two passages changed, and every later
+commit's `SKILL.md` also lists an example the copy does not have.
+
+What follows that commit, byte for byte
+---------------------------------------
+
+Each file below has the git blob id it has in that commit, checked on
+28 December 2026. Each is at the same path there, with one exception.
+
+    LICENSE
+    kit/                 15 files: audit.mjs, canvas-painter.mjs,
+                         gl-shared.mjs, gl.mjs, iso-kit.mjs, iso-kit.ts,
+                         iso.css, lathe.mjs, tube.mjs, turn-audit.mjs,
+                         turn-build.mjs, turn-fixed.mjs, turn.mjs,
+                         react/draw.tsx, react/live.tsx
+    scripts/             8 files: capture.mjs, drive.mjs, inline-kit.mjs,
+                         line-ends.mjs, lines.mjs, turn-bench.mjs,
+                         turn-check.mjs, turn-fidelity.mjs
+    references/          8 files: 3d.md, craft.md, kit.md, motion.md,
+                         react.md, verify.md, walkthrough.md, webgl.md
+    references/upstream-skill.md
+                         that commit's SKILL.md, under another name
+    examples/            28 files, the sources of six examples:
+                         dial-indicator (1), raptor-engine (3),
+                         ripple-tank (4), turning-dial (4),
+                         spot-plate (8), test-rig (8)
+
+Three of them end lines with spaces or the file with a blank line, as
+that commit has them (`examples/test-rig/view.ts`, `references/webgl.md`,
+`scripts/turn-fidelity.mjs`). A `.gitattributes` beside this file keeps
+this repository's whitespace check off those three; they are not tidied.
+
+What differs
+------------
+
+No passage of a carried file differs from that commit. One file has
+another name: the project's `SKILL.md` is `references/upstream-skill.md`,
+because `SKILL.md` here is the Stratum guide. Its paths are therefore
+relative to the skill's root and not to the file.
+
+What is not that project's
+--------------------------
+
+`SKILL.md`, this file and `.gitattributes` were written for Stratum and
+are under this repository's licence, AGPL-3.0-only.
+
+`examples/gallery.tsx` and `examples/gallery.html` were written in the
+project this skill came from, to mount the two React examples on one
+page, and are here unchanged from that project's copy. Beside the
+source's `LICENSE` file, that copy's only licence marking was the line `license: MIT` in the front matter of its
+`SKILL.md`, for the whole skill. So the two files are published under
+the MIT licence, like the examples beside them, on the terms of the text
+in `LICENSE`. That file's copyright line is the Anatomy project's and
+does not name their author; the two files carry no copyright line of
+their own and none is written for them here.
+
+What is not taken
+-----------------
+
+- `examples/desk-computer/`. That example draws another company's
+  logo on its screen and names the company in its caption and legend
+  ("the Anthropic mark"). A logo is not something the MIT licence of
+  the drawing program can grant, and this repository's practice is that
+  brand marks are not carried. The example is left out whole, not edited.
+  The project's guide still lists it, and `references/craft.md` names
+  it at lines 23 and 317, the second time as the model for screens
+  drawn on a face.
+- The built pages. That commit holds twelve `.html` files beside the
+  example sources; the builders write them again. Eleven were rebuilt
+  here for comparison: nine (the dial indicator, the desk computer, the
+  ripple tank and the turning dial, each dark and light, and the
+  turning dial's light `--verify` page) are byte for byte that
+  commit's, and the two of the engine differ in 30,481 bytes of about
+  1.6 million and are one byte longer. Why was not established. The
+  twelfth, `turning-stress-light.html`, was rebuilt by the second
+  reader of this change, who reports the same length and 16 bytes that
+  differ; that was not repeated here.
+- `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
+  `SECURITY.md`, `evals/evals.json`, `.gitattributes`, `.gitignore` and
+  `.github/`, with its five screenshots.
+- Everything that project added after this commit. On its main branch
+  at 1482e84 (18 October 2026), 62 later commits that are not merges
+  touch one of the 61 paths carried here, counted with
+  `git log --no-merges --format=%h 0aa194eb..1482e84 -- <the 61 paths>`
+  (`SKILL.md` for the guide). The repository has since gained
+  release tags, two more examples, printable sheets, a script that
+  publishes a figure to the project's gallery, and tests. None of that
+  was read. Among the later commits are corrections to files carried
+  here, by their own titles: the browser scripts now fail on a
+  timed-out wait, an unknown action, a failed navigation and an error
+  in evaluated script; `capture.mjs` and `drive.mjs` wait for the page
+  to load; and the audit, the fidelity check and the line-end check
+  each have several fixes. `SKILL.md` describes how the carried scripts
+  behave, as run here.
+- A nearer commit, as the second reader of this change reports it from
+  a sweep, not a reading: the fault in `drive.mjs` that `SKILL.md`
+  warns of is corrected by the source's commits 2561487 and af47018 of
+  11 October 2026, and the first commit on its main branch that holds
+  both is 240a9bf, 55 commits past this one (29 of them not merges, 46
+  files changed). That range adds an `arcade-cabinet` example,
+  `scripts/chrome-port.mjs` and tests, and the reader's search of it
+  found no use of a network; the script that publishes to the gallery
+  arrives the next day, in 140360b. The counts and the two ancestries
+  were repeated here; the range was not read by anyone here, which is
+  why the commit carried is still the one the earlier copy matched.
+
+What differs from the earlier copy
+----------------------------------
+
+The project's copy had replaced that commit's four browser scripts
+(`capture.mjs`, `drive.mjs`, `lines.mjs`, `line-ends.mjs`) and all of
+`turn-check.mjs` but its Node check with calls to a browser service of
+its own, and had rewritten `references/verify.md` and passages of
+`3d.md`, `craft.md`, `kit.md`, `react.md`, `webgl.md` and the guide to
+match. None
+of that is here: the scripts and references are that commit's. It had
+also removed trailing whitespace from three files and carried the
+desk-computer example; see above for both.
+
+Third parties named in the carried files
+----------------------------------------
+
+- `examples/raptor-engine/` is a drawing of SpaceX's Raptor 2 rocket
+  engine. Its page title, description and caption name the engine and
+  the company and state figures for it (mixture ratio, chamber
+  pressure, thrust, mass), and its readout shows such figures. The
+  references call it "the Raptor" throughout and use it as the model
+  for pipework, exploded views and shaders. The figures have no source
+  in that project and were not checked here. No logo is drawn. The
+  name "RAPTOR 2" is lettered on the stand's label plate, in the kit's
+  own type (`build.mjs`, line 347); the page title is "Raptor 2", and
+  the accessible label and the caption name the engine and the company.
+- The guide's description offers a "Linear-style" drawing.
+- The scripts name Google Chrome, Chromium and Chrome for Testing in
+  the paths they search, and a Playwright cache directory; the
+  references name Chrome, SwiftShader, React and Next.js.
+- The kit's styles name fonts as fallbacks: `"SF Mono"`, Menlo and
+  Consolas in `kit/iso.css` and the same stack in `kit/iso-kit.mjs` and
+  `kit/iso-kit.ts`, whose page template also names `-apple-system` and
+  "Segoe UI". No font is carried and none is fetched: a page uses what
+  the reader's system has.
+- `references/webgl.md` and `references/craft.md` describe figures that
+  are in no public file of that project (a foundry pour, a tokamak, a
+  plasma cutter, a forge, a blind-test bench, "the isometrics site") and
+  quote identifiers from them.
+
+Nobody named has endorsed this copy. Ryan is not affiliated with this
+project and has not reviewed it.
+
+What was checked, and what was not
+----------------------------------
+
+Checked. Every carried `.mjs`, `.js`, `.ts`, `.tsx` and `.css` file was
+swept for imports, for `fetch`, `WebSocket`, `XMLHttpRequest`, `eval`,
+`Function`, storage and `process` use, and for addresses: the kit
+imports only itself; the builders add `node:fs`, `node:path` and
+`node:url` and write only beside themselves; the one address in kit,
+examples and built pages is the SVG namespace. The three scripts that
+start a browser (`capture.mjs`, `drive.mjs`, `turn-check.mjs`) were read
+whole, with `lines.mjs`: they start the browser named by `CHROME_PATH`
+or found at a fixed path, with a temporary profile, and speak to it on
+127.0.0.1. All eight reference files and the guide were read whole.
+The commands in `SKILL.md` were run on Node 22.23.3, the browser ones
+with a Chrome for Testing headless shell 148.0.7778.96.
+
+Not as shipped. Those browser runs used a scratch copy of that shell,
+patched to load its libraries, behind a wrapper that added
+`--no-sandbox`, because the container offered no usable sandbox. The
+scripts pass no such option. The second reader had no sandboxed browser
+and ran none of them. So nobody here has run the browser scripts as
+they are shipped, in a sandboxed browser.
+
+Not checked. The kit and the example sources, about 1.1 MB of program
+text, were swept as above and run, not read line by line. The
+references' measurements, timings and counts were not reproduced beyond
+what `SKILL.md` states. Read against the code at this commit, the
+references hold slips that are left as they are: `craft.md` names a
+`data-clip` attribute that the kit does not have and a `free` option on
+a function that takes none; `3d.md` says there is no canvas painter,
+while `kit/canvas-painter.mjs` and `kit/turn-fixed.mjs` are carried and
+undocumented, and cites `3d/engine/plants.mjs` and "the skill's build
+notes", which are not in the repository; `webgl.md` counts two examples
+with a shader where three use one. Full orbit audits (`--audit` without
+`--quick` on the turning dial) were not run. That project's README
+carries a badge that reads "Node 20.10 or later"; nothing older than
+Node 22.23.3 was tried. No figure was
+designed with this skill from nothing.
