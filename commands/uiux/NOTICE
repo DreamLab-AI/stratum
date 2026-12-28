@@ -1,12 +1,13 @@
-stratum-uiux 0.1.0
+stratum-uiux 0.2.0
 First-party Stratum command, AGPL-3.0-only, written for this repository
 in December 2026. Source-only. It embeds third-party data under the MIT
-licence.
+licence, and its `design-system` subcommand is a port of a third-party
+program under the same licence: see "The design-system generator".
 
 The data
 --------
 
-The 33 CSV files under data/ are from UI/UX Pro Max, the open-source
+The 34 CSV files under data/ are from UI/UX Pro Max, the open-source
 design skill published by Next Level Builder:
 
     https://github.com/nextlevelbuilder/ui-ux-pro-max-skill
@@ -41,11 +42,20 @@ Not carried from the same directory of that commit:
   January file had ("Icon Button Labels", "Form Control Labels",
   "Decorative Icons"), one has the same description sentence, and no
   row is the same as a January row.
-- ui-reasoning.csv, which only that project's design-system generator
-  reads; catalog-summary.json and data-provenance.json, which describe
-  the whole directory including the files above. data-provenance.json
+- catalog-summary.json and data-provenance.json, which describe the
+  whole directory including the files above. data-provenance.json
   lists, for some rows, the public pages that project checked them
   against; a reader who needs that should read it at the commit above.
+
+ui-reasoning.csv was not carried in version 0.1.0, because nothing here
+read it: only that project's design-system generator does. It was added
+in 0.2.0 with the generator, from the same commit, with its digest in
+data/SOURCE. It is not one of the tables that `search` and `list` offer.
+It has 194 rows, one for each product type, and no URL. It names what
+the tables already carried name: "Liquid Glass" as the first style of
+rows 4, 33 and 38, "Spatial UI (VisionOS)" of row 89, and the standard
+WCAG. A sweep on 28 December 2026 for the names listed below found no
+other.
 
 What the rows say is that project's: recommendations, hex values, code
 fragments, version statements and citations of standards. None of it was
@@ -60,8 +70,8 @@ brand marks and service identifiers in carried text are removed and
 listed. That was NOT done to these tables: they are carried byte for
 byte so that the digests in data/SOURCE prove what they are, and a table
 with rows edited or removed would be a different catalogue from the one
-named. docs/design/addons.md records this as open. What a sweep of all
-33 tables on 28 December 2026 found follows. The sweep read every
+named. docs/design/addons.md records this as open. What a sweep of the
+33 searched tables on 28 December 2026 found follows. The sweep read every
 capitalised word outside the code columns, every keyword of products.csv
 and every URL, and then searched every column, in any case, for some
 seventy company and product names. It may still have missed a name that
@@ -185,9 +195,9 @@ its per-table rewriting of query words (in its `ux` table `ux`,
 `accessibility`; in `gsap`, `gsap` becomes `animation`; some words are
 dropped); its refusal of any icon query that names `lucide`; its rule
 that a stack query of one identifier of six or more characters, found in
-exactly one row, returns that row; and the whole of its design-system
-generator, its saved files, design tokens and preview page. It prints at
-most 20 rows; this command prints up to 50.
+exactly one row, returns that row. It prints at most 20 rows; this
+command prints up to 50. Version 0.1.0 left out its design-system
+generator too; the next section is about that.
 
 Three tables have other names here: `colour` (its `color`, which is also
 accepted), `motion` (its `gsap`) and `app` (its `web`, whose rows at
@@ -205,10 +215,243 @@ colourful kids" in styles, "settings navigation" in icons) where that
 script returned nothing, by its thresholds, and this command printed its
 best rows.
 
-It reads no file, writes none, starts no program and makes no network
-request. Its dependencies are anyhow, clap, csv and serde_json.
+The design-system generator
+---------------------------
 
-Validation on 28 December 2026, Linux 7.3 x86-64, Rust 1.99.1: the
-fourteen tests, and the README's and the skill's examples by hand. Not
-checked: a workspace image, a node, the executable staged with
-`stratum-skills bundle`, another platform.
+`stratum-uiux design-system` is a port to Rust of that project's
+generator, added in version 0.2.0:
+
+    src/ui-ux-pro-max/scripts/design_system.py       2,292 lines
+    src/ui-ux-pro-max/scripts/reasoning_contract.py    123 lines
+    at commit 336a501bafa5d34c3d91f39b45d35636d410252b
+    MIT License, Copyright (c) 2024 Next Level Builder (data/LICENSE)
+
+src/design.rs, src/render.rs and src/persist.rs are derived from those
+two files, and say so at their head; the copyright and permission notice
+in data/LICENSE applies to what they take, and the package's licence is
+"AGPL-3.0-only AND MIT". The licence text is kept once, as data/LICENSE,
+unchanged; there is no second copy named LICENSE-MIT. No Python is
+included. The project's licence has been MIT since its commit 363cd89 of
+5 December 2025, before any version of the generator that was read for
+this port.
+
+What follows the source:
+
+- The method. Find the product type by search; take that type's row of
+  ui-reasoning.csv by exact name; apply the row's decision rules to the
+  query; order the styles (those a rule names, then the row's own);
+  choose the first that the style table has; decide light or dark;
+  choose a palette that agrees, deriving surfaces where it does not;
+  take one font pairing and the page pattern the row names; drop advice
+  that contradicts the mode.
+- When no product type is found. That script takes a search as a match
+  only above a score for each table (`_DOMAIN_SCORE_FLOORS` in core.py:
+  6.0 for product types, 4.3 for styles, 4.0 for page patterns, where
+  half of the query's words must also be in the table). The same
+  numbers are applied here to this command's scores, in the searches
+  `design-system` makes and in no other.
+- The grammar of decision rules, from reasoning_contract.py: the 35
+  conditions and the query words that set each, `must_have`, and the
+  four actions (a constraint, a style, a page pattern, a mode).
+- Its fixed values: the 16 colour roles and their CSS variable names;
+  the phrases that ask for dark or light and the form of a negated
+  request; the words that mean an internal tool and those that mean a
+  marketing page; the styles counted as blur-heavy and as dense; the
+  application-shell pattern that replaces a marketing pattern for an
+  internal tool, with its five lines of text; the luminance of 0.18
+  below which a background counts as dark and the surface colours of a
+  derived dark or light palette; the contrast of 3:1 that a focus ring
+  must have against the background, with `#60A5FA` when no colour of
+  the palette reaches it; the scores of 10, 3 and 1 by which a style
+  candidate is preferred (its name, its keywords, anywhere in its row);
+  the number of candidates taken from each table (3 styles, 5 palettes,
+  2 page patterns); the fallback style; the words "but avoid for this
+  product" beside a style's dark mode when the rules advise against
+  one; the words that give a page its type and the layout notes for
+  each type.
+- Its templates, with their wording: the box (width, section titles and
+  labels), the Markdown form, MASTER.md and the page file. MASTER.md is
+  that project's template line for line, apart from the differences
+  below: its tables of spacing and shadow tokens, its CSS for buttons,
+  cards, inputs and modals, its style guidelines, its list of
+  anti-patterns and its pre-delivery checklist are carried verbatim.
+  The pre-delivery checklist of the box and the Markdown form is
+  carried too. The three files under tests/golden/ are output of this
+  command and so hold that template text: some 200 of the 229 lines of
+  saas-dashboard.master.txt are lines the Python prints for the same
+  query.
+- Saving (`persist_design_system`, `safe_slug` and
+  `_write_persisted_file` in design_system.py): the layout
+  `design-system/<project>/MASTER.md` with `pages/<page>.md`; names in
+  lower case; the limit of 80 bytes on a name (`MAX_SLUG_LENGTH`); that
+  an existing file is not overwritten unless an option says so (that
+  script's `--force`, here `--replace`), with a message that follows
+  that script's ("already exists and was not modified. Read it first
+  ... then re-run with ... --force to overwrite"); that an existing
+  MASTER.md is kept when a page is added without that option; and,
+  when a file is replaced, writing the whole text to a temporary file
+  beside the destination, named `.<name>.….tmp`, which then takes the
+  name. A new file is not written that way here: see below.
+
+What differs:
+
+- Every search is this command's own ranking, described above, not that
+  script's. That script first rewrites a query and the tables through
+  its table of synonyms and spellings ("darkmode" becomes "dark", "q&a"
+  becomes "question answer", "sign-up" becomes "signup"); this command
+  does not, so a query with such a word can score differently, fall on
+  the other side of a floor, or bring up another font pairing. That
+  script also returns the one style whose name a query contains, even
+  a supplemental one, before it ranks; this command only ranks.
+- When no product type is found, that script falls back to a default
+  design for a product type it calls "General". This command makes
+  nothing: it exits with status 1, names the nearest row, and points
+  at `search --domain product`. A query that is only a theme ("dark
+  mode") is refused. First-party, and so is one rule that goes the
+  other way: a query that is a product type's own name is that type,
+  whatever its score.
+- Added to every form: a line for the product type, the mode and the
+  constraints; a list of the table and row each part came from; and,
+  beside a font URL or import line, a sentence saying that a page which
+  uses it makes each visitor's browser fetch from that host.
+- Changed in the templates: the label "Google Fonts" is "Font URL";
+  the names of three icon sets (Heroicons, Lucide, Simple Icons) are
+  removed from three lines that recommended them; emoji markers before
+  the warning and before each thing to avoid are removed; the box
+  prints the font note where that script prints a shortened import
+  line, and is padded by display width, so that wide characters in a
+  project name do not move its right edge.
+- Two paths in the saved files. That script's MASTER.md says to look
+  for `design-system/pages/[page-name].md` and its page file names
+  `design-system/MASTER.md`; neither has the project's folder in it,
+  so neither is where the files are. Here they are written relative to
+  the file that holds them: `pages/[page-name].md` and `../MASTER.md`.
+  The earlier private port, described below, makes the same two
+  corrections in the same words.
+- No date or time is written, so one query gives the same bytes on
+  every run. No ANSI colour is printed.
+- Saving, where this command is stricter than that script. That script
+  saves under the current directory when none is given; here nothing
+  is saved without --output-dir, and the folder must exist. That script
+  rewrites a project or page name into a usable one, replacing other
+  characters with hyphens and cutting a long name to a hash; here a
+  name that is not one plain file name is refused (README.md has the
+  rule), dots are allowed inside a name, and Windows device names, a
+  leading hyphen and a trailing dot are refused. That script makes
+  folders and files without looking for symbolic links; here no link
+  below the folder named is followed. That script reports "skipped"
+  with status 0 when everything was already there; here it is a
+  refusal with status 2. With its `--force` that script rewrites
+  MASTER.md whenever it writes a page; here a page never rewrites the
+  master file. A replaced file keeps its permissions, a read-only file
+  is not replaced, every check is made before anything is created, and
+  a write that fails takes back what the call created. These rules are
+  first-party; tests hold each.
+- A new file. That script writes every file, new or not, to a
+  temporary file and publishes a new one with a hard link, which fails
+  if another writer got there first, so a file appears whole or not at
+  all. This command writes a new file straight to its final name,
+  created exclusively. Another writer is refused in the same way, but
+  the file is not whole from the first moment: a reader can see half
+  of a new file while it is written, and a process killed part-way
+  leaves a cut-off file, which later runs then refuse as existing.
+  Only a replacement goes through a temporary file.
+- A query, a project name or a page name with a character that is not
+  seen (zero-width, direction marks and overrides, line separators) is
+  refused, because it would be printed into a document a person reads.
+
+Not taken:
+
+- The three "design dials" (variance, motion, density) and everything
+  they drive. That script's own comment says they are inspired by the
+  knobs of another project, "taste-skill"; nothing of them is here.
+- Design tokens exported as JSON and CSS, and the preview page in HTML.
+- Language and direction: the choice of fonts for Chinese, Arabic and
+  other scripts, and right-to-left handling.
+- Colour swatches for a terminal, the timestamp, and the default design
+  for a query that names no product.
+
+Compared with that script on 28 December 2026, in twelve fields
+(product type, style, mode, palette, background, primary colour, whether
+the palette was derived, font pairing, page pattern, what to avoid,
+constraints and the rules that fired), on three samples:
+
+    194 product types' own names   194 made by both, 194 the same
+     56 queries by this change's   52 made by both, 52 the same; 4 where
+        author, for dark and light,   neither found a product type
+        negation, internal tools
+        and the decision rules
+    134 queries by an independent  110 made by both, 109 the same; 22
+        reader, broader and           where neither found a product
+        shorter                        type; 2 that this command refuses
+                                       ("dark mode", "the of and")
+     90 everyday product phrases,  73 made by both, 69 the same; 15
+        written afterwards, eleven    where neither found a product
+        of them with a word from      type; 2 where only the Python
+        that script's synonym table   found one
+
+Whether a product type is found is the same in 472 of the 474 queries,
+and the 429 results made by both are the same in 424. Each of the
+seven differences comes from that script's synonym table, which
+rewrites a word of the query or, for the third, the "e-commerce" of the
+tables: "darkmode crm", "darkmode fintech wallet" and "ecommerce
+fashion store" get another font pairing; "nav heavy documentation
+portal" and "q&a forum" get another product type; "sign-up flow for
+bank" and "organisation chart software" are matched by the Python (to
+Non-profit/Charity and Church/Religious Organization) and not here. Before the floors were
+applied, in the first version of this change, this command matched a
+product type, often a poor one, wherever the Python found none: 19 of
+the reader's 134. The samples are small and were not drawn at random.
+The page file was compared for twelve queries: apart from the two
+paths and the marker it was the same in eleven, and differed in one
+("financial dashboard", page "settings"), where the Python returned the
+supplemental style named in the query and this command ranked. The
+comparison harness is not in the repository.
+
+An earlier port exists in the project this command was written for. It
+is not public. As read for this change it is a Rust port of the same
+project's scripts as they stood about 22 January 2026 (commit b2a05ec,
+a generator of 1,067 lines), before that project's rewrite of 15 March
+2026 (commit e3102cb), over an older snapshot of the tables with other
+column names. It was read to see what it offered and how it saved
+files, and its two tests of saving were the model for tests here. It
+cannot run on the pinned tables, and this port was made from the pinned
+files: no code of it is carried. Two things coincide with it and are
+first-party in both: the two relative paths listed above, and the rule
+that a page added later leaves an edited master file alone. Its
+history names no other source.
+
+What the generator's output reproduces from the data: the URL and the
+import line for fonts.googleapis.com from the font row, always, with
+the sentence described above; font family names; and whatever the
+chosen style row says in its name, keywords, "best for" and effects.
+For the product types E-commerce Luxury, Luxury/Premium Brand and
+Hotel/Hospitality the style is "Liquid Glass", whose row says
+"Apple-platform navigation" and "aligned to Apple platform behavior";
+for Spatial Computing OS / App it is "Spatial UI (VisionOS)", with the
+keywords "apple, vision-pro"; for Review Platform and Testimonial &
+Social Proof Widget it is "Bento Box Grid", whose row says
+"Apple-style" twice. The output states that it is a suggestion from a
+general catalogue. It is not those companies' guidance.
+
+What it reads and writes
+------------------------
+
+It reads no file, starts no program and makes no network request.
+`list`, `search` and `source` write nothing but their output.
+`design-system` writes one or two Markdown files, only when
+--output-dir is given and only below that folder. Its dependencies are
+anyhow, clap, csv, serde_json and unicode-width (MIT OR Apache-2.0,
+which measures the box).
+
+Read twice by someone else on 28 December 2026: the first reading
+found two blockers, both in the provenance text of this file, and the
+second none.
+
+Validation on 28 December 2026, Linux 7.3 x86-64, Rust 1.99.1: the 47
+tests, the comparison above, and the README's and the skill's examples
+by hand. Not checked: a workspace image, a node, the executable staged
+with `stratum-skills bundle`, another platform; saving on a file system
+that is not POSIX, or on Windows, where the tests of symbolic links and
+of permissions do not run and the refusal of device names was not
+tried; contrast of any palette, derived or not.

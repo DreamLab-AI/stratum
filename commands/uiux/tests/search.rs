@@ -85,7 +85,9 @@ fn the_carried_files_are_the_pinned_ones() {
         }
     }
     assert_eq!(listed, present, "SOURCE and data/ name different files");
-    assert_eq!(listed.len(), 33);
+    // 33 tables that are searched, and the rules table of `design-system`.
+    assert_eq!(listed.len(), 34);
+    assert!(listed.contains("ui-reasoning.csv"));
     let licence = fs::read(data.join("LICENSE")).expect("LICENSE");
     let digest: String = Sha256::digest(&licence)
         .iter()

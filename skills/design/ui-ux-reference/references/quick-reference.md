@@ -89,7 +89,7 @@ Load this file when doing a UI review/audit pass, or when you need the full chec
 
 ### 4. Style Selection (HIGH)
 
-- `style-match` - Match style to product type (search `--domain product` for recommendations)
+- `style-match` - Match style to product type (use `stratum-uiux design-system` for recommendations)
 - `consistency` - Use same style across all pages
 - `no-emoji-icons` - Use SVG icons (Heroicons, Lucide), not emojis
 - `color-palette-from-product` - Choose palette from product/industry (search `--domain color`)

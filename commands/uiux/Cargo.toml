@@ -2,11 +2,11 @@
 
 [package]
 name = "stratum-uiux"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 publish = false
-description = "Offline search over pinned UI and UX reference tables: styles, palettes, font pairings, guidelines, chart types and per-stack notes"
+description = "Offline search over pinned UI and UX reference tables (styles, palettes, font pairings, guidelines, chart types, per-stack notes) and a design system generated from them"
 repository = "https://github.com/DreamLab-AI/stratum"
 license = "AGPL-3.0-only AND MIT"
 
@@ -15,6 +15,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 csv = "1.4"
 serde_json = { version = "1", features = ["preserve_order"] }
+unicode-width = "0.2"
 
 [dev-dependencies]
 sha2 = "0.10"

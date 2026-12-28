@@ -177,6 +177,17 @@ pub const STACKS: &[Table] = &[
     stack!("wpf"),
 ];
 
+/// The rules `design-system` applies to a product type: one row for each
+/// row of the product table. It is read by that subcommand only and is not
+/// a table that `search` or `list` offers.
+pub const RULES: Table = Table {
+    name: "rules",
+    file: "ui-reasoning.csv",
+    text: include_str!("../data/ui-reasoning.csv"),
+    about: "Design rules by product type: page pattern, style priorities, moods, effects and what to avoid",
+    search: &["UI_Category"],
+};
+
 /// Where the tables come from, as recorded beside them.
 pub const SOURCE: &str = include_str!("../data/SOURCE");
 /// The licence the tables are carried under.
