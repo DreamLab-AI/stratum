@@ -1,0 +1,55 @@
+[package]
+name = "generation-cache"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["DreamLab AI"]
+license = "Apache-2.0"
+description = "Content-addressed cache and receipt ledger for paid or non-deterministic generative model outputs"
+# The source is in the public Stratum repository, as commands/generation-cache
+# (docs/design/addons.md, D36). 0.1.0 named a repository that is now private.
+repository = "https://github.com/DreamLab-AI/stratum"
+homepage = "https://github.com/DreamLab-AI/stratum/tree/main/commands/generation-cache"
+documentation = "https://docs.rs/generation-cache"
+readme = "README.md"
+keywords = ["cache", "content-addressed", "generative", "sha256", "receipt"]
+categories = ["caching", "filesystem", "command-line-utilities"]
+include = [
+    "src/**/*.rs",
+    "tests/**/*",
+    "Cargo.toml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE",
+]
+
+[lib]
+name = "generation_cache"
+
+[[bin]]
+name = "generation-cache"
+path = "src/bin/generation-cache.rs"
+# The binary shares the library's documentation name; its usage is documented on `run_cli`.
+doc = false
+
+[dependencies]
+# Handle-relative, no-follow file access (openat with O_NOFOLLOW on Unix, the equivalent on
+# Windows; type-checked for Windows and macOS, run only on Linux). The two crates are
+# released together and must share a version.
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+# The O_NONBLOCK constant for opening a file without waiting on a FIFO or a device. cap-std
+# already depends on this crate at this version.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Standalone: keep this crate out of any enclosing workspace.
+[workspace]
