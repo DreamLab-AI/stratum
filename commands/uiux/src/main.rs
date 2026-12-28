@@ -1,31 +1,39 @@
-//! Search pinned UI and UX reference tables, offline.
+//! Search pinned UI and UX reference tables, offline, and combine their
+//! rows into one design recommendation.
 //!
-//! The tables are compiled in. The command reads no file, writes only to
-//! standard output and standard error, starts no program and makes no
-//! network request.
+//! The tables are compiled in. The command reads no file, starts no program
+//! and makes no network request. It writes to standard output and standard
+//! error, and `design-system --output-dir DIR` also writes Markdown files
+//! under the folder it is given.
+mod design;
+mod persist;
 mod rank;
+mod render;
 mod tables;
 
 use anyhow::{bail, ensure, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
     io::{self, ErrorKind},
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 use tables::{Table, DOMAINS, STACKS};
 
 /// The longest query accepted, in characters.
 const QUERY_LIMIT: usize = 200;
+/// The longest project or page name accepted, in characters.
+const NAME_LIMIT: usize = 80;
 /// The colour table's name; a hex value given to it is matched exactly.
 const COLOUR: &str = "colour";
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Search pinned UI and UX reference tables offline: styles, palettes, font pairings, guidelines, chart types and per-stack notes"
+    about = "Search pinned UI and UX reference tables offline: styles, palettes, font pairings, guidelines, chart types and per-stack notes; or combine them into one design system for a product"
 )]
 struct Args {
     #[command(subcommand)]
@@ -63,8 +71,47 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Combine the tables into one design recommendation for a product:
+    /// page pattern, style, palette, font pairing, effects and what to avoid.
+    DesignSystem {
+        /// The product, its industry and its tone, in plain words.
+        query: String,
+        /// The name printed in the heading, and the folder name when saving.
+        /// Without it the query in capitals is used.
+        #[arg(short = 'p', long, value_name = "NAME")]
+        project_name: Option<String>,
+        /// How the recommendation is printed.
+        #[arg(short = 'f', long, value_enum, default_value_t = Format::Box,
+              conflicts_with = "json")]
+        format: Format,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// Also save it as DIR/design-system/PROJECT/MASTER.md. DIR must
+        /// exist. Nothing is saved without this option.
+        #[arg(short = 'o', long, value_name = "DIR")]
+        output_dir: Option<PathBuf>,
+        /// With --output-dir: write pages/PAGE.md, the notes for one page,
+        /// and leave an existing MASTER.md as it is.
+        #[arg(long, value_name = "NAME", requires = "output_dir")]
+        page: Option<String>,
+        /// With --output-dir: write the file again when it already exists.
+        /// Without this an existing file is never changed.
+        #[arg(long, requires = "output_dir")]
+        replace: bool,
+    },
     /// Print where the tables come from and the licence they are under.
     Source,
+}
+
+/// The text forms of a design recommendation.
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    /// A fixed-width box for a terminal.
+    #[value(alias = "ascii")]
+    Box,
+    /// Markdown headings, lists and one table.
+    Markdown,
 }
 
 /// A parsed table: its header and its rows, each as long as the header.
@@ -105,6 +152,11 @@ impl Rows {
     fn status<'a>(&self, row: &'a [String]) -> &'a str {
         self.column("Status")
             .map_or("active", |status| &row[status])
+    }
+
+    /// One field of a row, or nothing when the table has no such column.
+    fn value<'a>(&self, row: &'a [String], name: &str) -> &'a str {
+        self.column(name).map_or("", |column| &row[column])
     }
 
     /// The non-empty fields of a row, in column order.
@@ -166,7 +218,7 @@ fn hex_colour(query: &str) -> Option<String> {
 
 /// What a search found: row positions with a score, or none for an exact
 /// colour match.
-struct Found {
+pub(crate) struct Found {
     searched: usize,
     hits: Vec<(usize, Option<f64>)>,
     /// Query terms that no searched row holds.
@@ -317,11 +369,9 @@ struct Reply {
     matched: bool,
 }
 
-/// Rank and format the best rows. No match is a reply, not an error.
-fn run_search(request: &Request) -> Result<Reply> {
-    let mut out = String::new();
-    let (kind, table) = find(request.domain, request.stack)?;
-    let query = request.query.trim();
+/// A query as every subcommand accepts it: trimmed, bounded, printable.
+fn checked_query(query: &str) -> Result<&str> {
+    let query = query.trim();
     ensure!(!query.is_empty(), "the query is empty");
     ensure!(
         query.chars().count() <= QUERY_LIMIT,
@@ -331,6 +381,14 @@ fn run_search(request: &Request) -> Result<Reply> {
         !query.chars().any(char::is_control),
         "the query holds a control character"
     );
+    Ok(query)
+}
+
+/// Rank and format the best rows. No match is a reply, not an error.
+fn run_search(request: &Request) -> Result<Reply> {
+    let mut out = String::new();
+    let (kind, table) = find(request.domain, request.stack)?;
+    let query = checked_query(request.query)?;
     let rows = Rows::read(table)?;
     let found = search(table, &rows, query, request.any_status)?;
     let shown = &found.hits[..found.hits.len().min(request.max)];
@@ -426,6 +484,185 @@ fn run_search(request: &Request) -> Result<Reply> {
     })
 }
 
+/// Options of one design recommendation, as given on the command line.
+struct DesignRequest<'a> {
+    query: &'a str,
+    project_name: Option<&'a str>,
+    format: Format,
+    as_json: bool,
+    output_dir: Option<&'a Path>,
+    page: Option<&'a str>,
+    replace: bool,
+}
+
+/// A project or page name: trimmed, bounded, printable.
+fn checked_name<'a>(name: &'a str, option: &str) -> Result<&'a str> {
+    let name = name.trim();
+    ensure!(!name.is_empty(), "{option} is empty");
+    ensure!(
+        name.chars().count() <= NAME_LIMIT,
+        "{option} is longer than {NAME_LIMIT} characters"
+    );
+    ensure!(
+        !name.chars().any(char::is_control),
+        "{option} holds a control character"
+    );
+    Ok(name)
+}
+
+/// Whether a character is one a reader cannot see and that can hide or
+/// reorder the text around it: zero-width characters, the marks and
+/// overrides of text direction, line and paragraph separators, and tags.
+/// `design-system` prints the query and the names it is given into a
+/// document that a person reads, so it takes none of these.
+fn is_hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Refuse text with a character that [`is_hidden`].
+fn shown<'a>(text: &'a str, what: &str) -> Result<&'a str> {
+    if let Some(hidden) = text.chars().find(|&c| is_hidden(c)) {
+        bail!(
+            "{what} holds U+{:04X}, a character that is not seen and can hide or reorder text",
+            u32::from(hidden)
+        );
+    }
+    Ok(text)
+}
+
+/// Build a design recommendation, save it if asked, and format it. A query
+/// that names no product type is a reply, not an error, and saves nothing.
+fn run_design(request: &DesignRequest) -> Result<Reply> {
+    let query = shown(checked_query(request.query)?, "the query")?;
+    let project_name = request
+        .project_name
+        .map(|name| shown(checked_name(name, "--project-name")?, "--project-name"))
+        .transpose()?;
+    let page = request
+        .page
+        .map(|name| shown(checked_name(name, "--page")?, "--page"))
+        .transpose()?;
+    // Names are checked before anything is generated, so that a refusal
+    // costs nothing and leaves nothing behind.
+    let folder = match request.output_dir {
+        Some(_) => {
+            let (name, origin) = match project_name {
+                Some(name) => (name.to_owned(), "--project-name"),
+                None => (query.to_uppercase(), "the query, used as the project name,"),
+            };
+            Some(persist::slug(&name, origin)?)
+        }
+        None => None,
+    };
+    let page_file = match (request.output_dir, page) {
+        (Some(_), Some(name)) => Some(persist::slug(name, "--page")?),
+        _ => None,
+    };
+    let data = design::Data::load()?;
+    let design = match data.generate(query, project_name)? {
+        design::Outcome::Made(design) => *design,
+        design::Outcome::NoProduct {
+            searched,
+            unknown,
+            nearest,
+        } => {
+            let mut message = match &nearest {
+                Some((name, _)) => format!(
+                    "no product type matches {query:?} well enough to build on ({searched} rows \
+                     searched; the nearest, {name:?}, shares too little with the query)"
+                ),
+                None => format!("no product type matches {query:?} ({searched} rows searched)"),
+            };
+            if !unknown.is_empty() {
+                message.push_str(&format!(
+                    "; not in the product table: {}",
+                    unknown.join(", ")
+                ));
+            }
+            message.push_str(
+                "\nname the kind of product in other words, or find its type with \
+                 `stratum-uiux search QUERY --domain product` and give that type's name",
+            );
+            let mut out = String::new();
+            if request.as_json {
+                let report = json!({
+                    "query": query,
+                    "category": Value::Null,
+                    "unknown_terms": unknown,
+                    "nearest": nearest.map(|(name, score)| json!({
+                        "product_type": name,
+                        "score": rounded(score),
+                    })),
+                });
+                out.push_str(&serde_json::to_string_pretty(&report)?);
+                out.push('\n');
+            }
+            return Ok(Reply {
+                out,
+                remark: Some(message),
+                matched: false,
+            });
+        }
+    };
+    let saved = match (request.output_dir, folder) {
+        (Some(root), Some(folder)) => {
+            let master = render::master(&design);
+            let page_text = match (page, &page_file) {
+                (Some(name), Some(file)) => Some((
+                    file.as_str(),
+                    render::page(&design, name, &data.page_notes(name, query)?),
+                )),
+                _ => None,
+            };
+            Some(persist::save(&persist::Job {
+                root,
+                project: &folder,
+                master: &master,
+                page: page_text
+                    .as_ref()
+                    .map(|(file, text)| (*file, text.as_str())),
+                replace: request.replace,
+            })?)
+        }
+        _ => None,
+    };
+    let mut out = if request.as_json {
+        let mut text = serde_json::to_string_pretty(&render::json(&design, saved.as_ref()))?;
+        text.push('\n');
+        text
+    } else {
+        match request.format {
+            Format::Box => render::boxed(&design),
+            Format::Markdown => render::markdown(&design),
+        }
+    };
+    if let (false, Some(saved)) = (request.as_json, &saved) {
+        let _ = writeln!(out, "\nSaved under {}", saved.directory.display());
+        for path in &saved.written {
+            let _ = writeln!(out, "  wrote {}", path.display());
+        }
+        for path in &saved.kept {
+            let _ = writeln!(out, "  kept  {} (it was already there)", path.display());
+        }
+    }
+    Ok(Reply {
+        out,
+        remark: None,
+        matched: true,
+    })
+}
+
 fn run(command: Command) -> Result<Reply> {
     let whole = |out| Reply {
         out,
@@ -449,6 +686,23 @@ fn run(command: Command) -> Result<Reply> {
             any_status,
             as_json: json,
         }),
+        Command::DesignSystem {
+            query,
+            project_name,
+            format,
+            json,
+            output_dir,
+            page,
+            replace,
+        } => run_design(&DesignRequest {
+            query: &query,
+            project_name: project_name.as_deref(),
+            format,
+            as_json: json,
+            output_dir: output_dir.as_deref(),
+            page: page.as_deref(),
+            replace,
+        }),
         Command::Source => Ok(whole(format!("{}\n{}", tables::SOURCE, tables::LICENCE))),
     }
 }
@@ -465,10 +719,28 @@ fn emit(mut stream: impl io::Write, text: &str) -> io::Result<()> {
     }
 }
 
-/// 0: done. 1: the search matched no row. 2: the request was refused, or
-/// the output could not be written.
+/// 0: done. 1: the search matched no row, or the query named no product
+/// type. 2: the request was refused, or the output could not be written.
 fn main() -> ExitCode {
-    let (reply, code) = match run(Args::parse().command) {
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        // A usage error: printed to standard error, status 2, as before.
+        Err(error) if error.use_stderr() => error.exit(),
+        // Help: held to the same rule as every other output.
+        Err(help) => {
+            return match help.print() {
+                Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+                    let _ = emit(
+                        io::stderr().lock(),
+                        &format!("error: cannot write the output: {error}\n"),
+                    );
+                    ExitCode::from(2)
+                }
+                _ => ExitCode::SUCCESS,
+            };
+        }
+    };
+    let (reply, code) = match run(args.command) {
         Ok(reply) => {
             let code = if reply.matched { 0 } else { 1 };
             (reply, code)

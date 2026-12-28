@@ -1,12 +1,13 @@
 # stratum-uiux
 
-One command for the [`ui-ux-reference` skill](../../skills/design/README.md). It searches interface design reference tables that are compiled into it. It reads no file, writes only to standard output and standard error, starts no program and makes no network request.
+One command for the [`ui-ux-reference` skill](../../skills/design/README.md). It searches interface design reference tables that are compiled into it, and `design-system` combines rows of them into one recommendation for a product. It reads no file, starts no program and makes no network request. It writes to standard output and standard error only, unless `design-system` is given `--output-dir`: then it also writes one or two Markdown files under the folder named.
 
 ```sh
 cargo test --locked
 cargo install --locked --path . --root "$HOME/.local"
 stratum-uiux list
 stratum-uiux search "beauty spa wellness" --domain product
+stratum-uiux design-system "veterinary clinic appointments" -p "Harbour Vets"
 ```
 
 Put the install directory's `bin` folder on PATH. The executable is complete by itself: the tables are inside it.
@@ -49,14 +50,66 @@ stratum-uiux search "#2563EB" --domain colour -n 50
 
 **Refused, with exit status 2:** an unknown table (the message lists the names), both or neither of `--domain` and `--stack`, an empty query, a query over 200 characters or holding a control character, a query with no word of two or more letters or digits, a malformed colour, and `-n` outside 1 to 50.
 
-**Exit status.** 0 when rows were printed, 1 when the search ran and nothing matched (the reason is on standard error; with `--json` the report is still printed, with no rows), 2 when the request was refused. A reader that closes the pipe early, as `| head -2` does, is not an error: the command stops quietly with the status it would have had. Any other failure to write, such as a full disk behind a redirect, prints `error: cannot write the output` with the reason and exits with status 2.
+**Exit status.** 0 when rows were printed, 1 when the search ran and nothing matched (the reason is on standard error; with `--json` the report is still printed, with no rows), 2 when the request was refused. A reader that closes the pipe early, as `| head -2` does, is not an error: the command stops quietly with the status it would have had. Any other failure to write, such as a full disk behind a redirect, prints `error: cannot write the output` with the reason and exits with status 2; since version 0.2.0 that holds for `--help` too.
+
+## Design system
+
+```sh
+stratum-uiux design-system "SaaS dashboard"
+stratum-uiux design-system "veterinary clinic appointments" -p "Harbour Vets" -f markdown
+stratum-uiux design-system "financial dashboard light mode" --json
+stratum-uiux design-system "SaaS dashboard" -p "Field Notes" -o . --page "Team Dashboard"
+```
+
+`design-system QUERY` takes the product, its industry and its tone in plain words and prints one recommendation: a page pattern with its sections, a style, a palette of 16 colour roles with CSS variable names, a font pairing, effects, what to avoid, a short checklist, and the table and row number each part came from. `-p NAME` sets the name in the heading; without it the query in capitals is used. `-f box` (the default; `ascii` is accepted for it) prints a box 91 columns wide, `-f markdown` prints Markdown, and `--json` prints a report with the same parts, the decision rules that fired and the rows used. A recommendation is at most some 10 KiB: the largest at this pin is the box for "Testimonial & Social Proof Widget", 10,086 bytes under its own name and 10,278 under a project name of the full 80 characters, and a test holds every product type under 24 KiB. The box is padded by display width, so a project name in CJK or with emoji keeps its right edge.
+
+**Method.** It follows the source project's generator; [NOTICE](NOTICE) has the detail.
+
+1. The query is searched in the product table, without its theme words when it asks for light and without a negated request for dark ("without dark mode"). The first row is the product type, if it scores above 6.0, the source script's floor for this table; a query that is a product type's own name is always that type. Otherwise the command exits with status 1 and makes nothing: it names the nearest row, points at `search --domain product`, and does not fall back to a default design. A weak match is refused because everything else follows from the product type: before the floor, "sneaker shop" was given the design of a florist.
+2. The product type's row of `ui-reasoning.csv`, a table that `search` does not offer, gives a page pattern, styles in order of preference, colour and type moods, effects, what to avoid, and decision rules. A rule fires when the query holds one of the words for its condition (`if_ux_focused` for "ux", "usability", "accessibility" or "accessible", and 34 more); `must_have` rules always fire. A rule adds a constraint, a style to prefer, a page pattern or a mode.
+3. The style is the first preferred style that the style table has, else the best match in the table that scores above 4.3. A query for an internal tool ("admin", "console", "back office", "dispatch" and the like), when it does not say "landing", "marketing" or "homepage", drops blur-heavy styles, prefers dense ones, and replaces a marketing page pattern with an application shell.
+4. The mode is light if the query asks for light; else what a rule sets; else dark if the query asks for dark or the style is a dark one; else light. "without dark mode" and "no dark theme" are read as negations.
+5. The palette is the best match in the colour table for the rule's colour mood and the query. Where it does not agree with the mode, its surface colours are replaced with a fixed dark or light set and the brand colours kept, and the output says the palette was derived. Advice against the mode chosen ("Dark mode by default") is dropped from what to avoid.
+6. The font pairing is the best match for the rule's typography mood and the query; the page pattern is the row of the landing table the rule names.
+
+The source script's table of synonyms is not here, so `darkmode`, `q&a`, `sign-up` and British spellings are not rewritten: write `dark mode`, and the words the tables use. On 474 queries compared with that script, whether a product type was found agreed in 472, and 424 of the 429 results both made were the same in every field compared; NOTICE has the samples and the seven differences.
+
+The same query prints the same bytes on every run: nothing depends on the clock, the terminal or the environment, and there are no colours or escape sequences in the output.
+
+**What it is.** A starting point assembled from a general catalogue by word matching. It measures no contrast, knows nothing of the project's brand, and a query that shares enough words with the wrong product type gets that type's rules: "SaaS dashboard dark mode" is matched to "Smart Home/IoT Dashboard", because "dashboard" and "dark mode" outweigh "SaaS" there. Read the `Type` line of the output first. The font rows give a URL and an import line for `fonts.googleapis.com`; the output repeats them and says that a page using them makes each visitor's browser fetch from that host. Three product types are given the style "Liquid Glass" and one "Spatial UI (VisionOS)", whose rows speak of Apple platforms, and two "Bento Box Grid", whose row says "Apple-style". These are the source's descriptions and not Apple's guidance.
+
+### Saving
+
+Nothing is saved unless `-o DIR` (`--output-dir DIR`) is given. With it the recommendation is also written, in a longer form with spacing, shadow and component specifications, to
+
+```text
+DIR/design-system/<project>/MASTER.md
+DIR/design-system/<project>/pages/<page>.md     with --page NAME
+```
+
+and the command prints which files it wrote and which it kept. The rules:
+
+- `DIR` must already be a folder. It is used as given, so it may be reached through a symbolic link: the caller named it. There is no default; `-o .` saves under the current folder.
+- `<project>` is the project name, or the query without one, and `<page>` the page name, each in lower case with spaces turned into hyphens. The result must be one plain file name: letters, digits, `-`, `_` and `.`, not starting with `.` or `-`, not ending with `.`, and at most 80 bytes. A name with `/`, `\`, `..`, a leading `.` or any other character is refused, not repaired, so a name can never point outside the folder, at a hidden file, or be read as an option by another program. A name Windows keeps for a device (`con`, `prn`, `aux`, `nul`, `com0` to `com9`, `lpt0` to `lpt9`, with or without an extension) is refused on every system, because a project folder travels.
+- Below `DIR` no symbolic link is followed. If `design-system`, the project folder, `pages`, `MASTER.md` or the page file is a link, the command refuses, with or without `--replace`.
+- An existing file is never changed: the command refuses and says which file. `--replace` writes it again, as a new file that is given the old one's permissions and then takes its name, so a reader never sees half of a replaced file and a hard link elsewhere is not written through. A new file is different: it is written straight to its final name, so a reader can see half of it while it is written, and a run killed part-way leaves a cut-off file, which later runs refuse as existing until it is removed or `--replace` is given. A file with no write permission is not replaced, `--replace` or not: its owner marked it, and a rename would get round the mark. Make it writable first.
+- With `--page`, only the page file is written when `MASTER.md` is already there; the master file is kept as it is, `--replace` or not, so hand edits survive. Without `--page`, `--replace` rewrites `MASTER.md` and no page.
+- Every check is made before anything is created. A refusal leaves the folder exactly as it was. That is true of refusals. If a write then fails, for a full disk or a permission, the command removes the files and folders this call created and reports the failure with status 2; a file it had already replaced stays replaced, which can only be the last file written. A failure while removing is not reported.
+
+The layout, the lower-case names, the 80-byte limit, the refusal to overwrite without an option and the temporary file for a replacement follow the source project's generator, which writes new files through a temporary file too; the rest of these rules are this command's ([NOTICE](NOTICE)).
+
+The checks and the write are separate steps. A process that can write to `DIR` and swaps a folder for a link between them is not defended against: do not save into a folder that something untrusted is writing to at the same time. Files and folders are created with the process's umask.
+
+A page file holds what the page's name and the query bring up in the style, UX and landing tables: layout, sections and a few recommendations as overrides of the master file. It is thin; treat it as a place to write the page's real decisions.
+
+**Refused, with exit status 2:** the rules for a query under Search; a query that is only a theme ("light mode", "dark mode"); a project name that is empty, over 80 characters or holds a control character; a query, project name or page name with a character that is not seen and can hide or reorder text (zero-width characters, direction marks and overrides, line and paragraph separators, tag characters), whether or not anything is saved; `--page` or `--replace` without `--output-dir`; `--format` with `--json`; and every case under Saving. **Exit status 1:** no product type matched well enough; the reason, the nearest row and the query words the product table does not contain are on standard error, and `--json` prints a small report with `"category": null` and the nearest row with its score. Nothing is saved. A closed pipe is treated as it is for `search`; the files, written before the report is printed, are kept.
 
 ## The data
 
-`stratum-uiux source` prints where the tables come from and their licence. They are the files of one commit of UI/UX Pro Max, unchanged, in [`data/`](data/SOURCE), with that project's [MIT licence](data/LICENSE). A test checks every file against the digest recorded in `data/SOURCE`. To move to a later commit, replace the files, the commit and the digests together, then run the tests: the row counts and the expected first rows in them are those of this commit and will need reading again. [NOTICE](NOTICE) lists what was not carried from the source and how this command differs from its search script.
+`stratum-uiux source` prints where the tables come from and their licence. They are 34 files of one commit of UI/UX Pro Max, unchanged, in [`data/`](data/SOURCE), with that project's [MIT licence](data/LICENSE): the 33 tables above and `ui-reasoning.csv`, 194 rows of rules, one for each product type, which only `design-system` reads. A test checks every file against the digest recorded in `data/SOURCE`. To move to a later commit, replace the files, the commit and the digests together, then run the tests: the row counts and the expected first rows in them are those of this commit and will need reading again. [NOTICE](NOTICE) lists what was not carried from the source, how this command differs from its search script, and what `design-system` takes from its generator.
 
 Anyone who passes the built executable on should pass on `data/LICENSE` with it, or point at `stratum-uiux source`, which prints it.
 
 ## Licence
 
-The command's code is AGPL-3.0-only ([LICENSE](LICENSE)). The tables it embeds are MIT ([data/LICENSE](data/LICENSE)); see [NOTICE](NOTICE). Source only: the package is not published to crates.io.
+The command's code is AGPL-3.0-only ([LICENSE](LICENSE)). The tables it embeds are MIT ([data/LICENSE](data/LICENSE)), and so is the generator that `design-system` follows: its method, its fixed values and the wording of its templates are that project's, used under the same licence. See [NOTICE](NOTICE). Source only: the package is not published to crates.io.

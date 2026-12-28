@@ -2,7 +2,8 @@
 #
 # Interface design references looked up offline: styles, colour palettes,
 # font pairings, UX guidelines, chart types and per-stack implementation
-# notes. The data tables and two reference files are from the MIT-licensed
+# notes, and a starting design system generated from them. The data tables,
+# the generator's method and two reference files are from the MIT-licensed
 # UI/UX Pro Max skill (nextlevelbuilder/ui-ux-pro-max-skill). Nothing is
 # fetched at run time.
 #

@@ -40,7 +40,12 @@ sha256  c409f08c1fbba1f1029f1acaa554e7b4471cc85517a5751c9f2e62465badcd5c  stacks
 sha256  b655f1ebb9dff2652d15981f31b1784c8a6d4759efd2815a14f3088257569f95  stacks/vue.csv
 sha256  e676dc1c13ee6c205c40b0746f1335150a346c7a49a0616d2545bc3d2c930c85  stacks/winui.csv
 sha256  9781a9950b20333637b30a02e498b7efca21b618a3eeb8665836f3ac6e974da7  stacks/wpf.csv
+sha256  60b8b1a0fc426d65c8d536fbd348e89e6c6484ab9cb54ddbcfe85b4339d960f9  ui-reasoning.csv
+
+The 33 files above ui-reasoning.csv are the tables that `search` and `list`
+offer. ui-reasoning.csv is read by `design-system` only: one row of rules
+for each product type.
 
 Not carried from that directory: google-fonts.csv, google-font-licenses.json,
-phosphor-icons-upstream.json, react-performance.csv, ui-reasoning.csv,
-catalog-summary.json and data-provenance.json. NOTICE one level up says why.
+phosphor-icons-upstream.json, react-performance.csv, catalog-summary.json
+and data-provenance.json. NOTICE one level up says why.
