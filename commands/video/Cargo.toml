@@ -21,7 +21,7 @@ name = "stratum-video"
 path = "src/main.rs"
 
 [dependencies]
-generation-cache = "=0.1.0"
+generation-cache = "=0.2.0"
 goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }

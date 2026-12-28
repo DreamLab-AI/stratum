@@ -19,7 +19,7 @@ use std::{
     error::Error,
     ffi::{OsStr, OsString},
     fs,
-    io::{BufRead, BufReader},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -297,52 +297,21 @@ fn is_sha256(value: &OsStr) -> bool {
         .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Refuse to append to a file that exists and is not a generation ledger
-/// (every line of a ledger is a JSON object with a `request_sha256`), or that
-/// has a second hard link.
-fn ledger_or_absent(full: &Path, shown: &Path) -> Result<(), Box<dyn Error>> {
-    let refuse = || {
-        format!(
-            "{} exists and is not a generation ledger; refusing to append to it",
-            shown.display()
-        )
-    };
-    let meta = match full.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
-    };
-    if !meta.is_file() {
-        return Err(refuse().into());
-    }
-    // A second name for the same file may lie anywhere on the file system:
-    // appending here would append there too.
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
-        return Err(format!(
-            "{} has more than one hard link, so it is also a file somewhere else; \
-             refusing to append to it",
-            shown.display()
-        )
-        .into());
-    }
-    for line in BufReader::new(fs::File::open(full)?).split(b'\n') {
-        let line = line?;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let ok = serde_json::from_slice::<Value>(&line)
-            .is_ok_and(|row| row["request_sha256"].is_string());
-        if !ok {
-            return Err(refuse().into());
-        }
-    }
-    Ok(())
-}
-
 /// Refuse a cache that holds a symbolic link anywhere: the directory itself,
-/// a bucket, an entry or a file in one. The crate reads and writes
-/// `cache/generation/<aa>/<key>/` by name, so a link at any level would take
-/// it somewhere no check here has seen, inside the root or outside it.
+/// a bucket, an entry or a file in one, wherever the link points.
+///
+/// This is wider than the crate's own rule. From 0.2.0 the crate opens
+/// `cache/generation/<aa>/<key>/` one component at a time without following
+/// links, and so refuses a link on the way to the entry of the request in
+/// hand, at `complete.json` and at a listed output. It does not look at
+/// another bucket, another entry or a file its `complete.json` does not
+/// list; this walk refuses those too, for `key`, `lookup` and `store` alike,
+/// at the cost of reading every directory of the cache on every call.
+///
+/// The walk is one pass over a cache that other commands may be writing to.
+/// A staging directory or stale entry that was listed and is gone when it
+/// is read is passed over; what a writer adds after its bucket was read is
+/// not seen by this call.
 fn cache_without_links(root: &Root) -> Result<(), Box<dyn Error>> {
     let refuse = |path: &Path| -> Box<dyn Error> {
         format!(
@@ -357,42 +326,70 @@ fn cache_without_links(root: &Root) -> Result<(), Box<dyn Error>> {
     for level in ["cache", CACHE_DIR] {
         let path = root.dir().join(level);
         match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("{level}: {e}").into()),
             Ok(meta) if meta.file_type().is_symlink() => return Err(refuse(&path)),
             Ok(meta) if !meta.is_dir() => {
                 return Err(format!("{level} is not a directory").into());
             }
-            Ok(_) if level == CACHE_DIR => pending.push(path),
+            // The cache directory was seen by its own name, not in a listing.
+            Ok(_) if level == CACHE_DIR => pending.push((path, false)),
             Ok(_) => {}
         }
     }
-    while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+    // Other writers may be at work: a `store` writes into a staging directory
+    // in the bucket and renames it into place, and removes a stale entry. A
+    // name that a listing gave a moment ago and that is no longer there has
+    // vanished in that way and holds nothing to refuse, so it is passed
+    // over. Nothing else is: any other error stops the command, a link that
+    // is seen is refused, and a cache directory that is itself gone between
+    // the check above and its listing is an error.
+    while let Some((dir, listed)) = pending.pop() {
+        let shown = |e: std::io::Error| format!("{}: {e}", dir.display());
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if listed && e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(shown(e).into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // The directory went while it was being read.
+                Err(e) if listed && e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(shown(e).into()),
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", entry.path().display()).into()),
+            };
             if kind.is_symlink() {
                 return Err(refuse(&entry.path()));
             }
             if kind.is_dir() {
-                pending.push(entry.path());
+                pending.push((entry.path(), true));
             }
         }
     }
     Ok(())
 }
 
-/// What the `generation-cache` crate does not check, checked before it runs,
-/// for every subcommand: no file it is given and no ledger may leave the root
-/// through a symbolic link, its cache holds no symbolic link at any level,
-/// and the ledger `store` appends to must be a ledger.
+/// What `stratum-video` asks of every `generation-cache` call beyond what
+/// the crate asks, checked before the crate runs, for `key`, `lookup` and
+/// `store` alike: the files it is given and its ledger pass
+/// [`Root::resolve`], like every other path of this program, and its cache
+/// holds no symbolic link at any level ([`cache_without_links`]).
+///
+/// Whether the ledger is one is left to the crate, which from 0.2.0 checks
+/// the file it has open: absent, or a regular file with one hard link whose
+/// lines are all receipt lines, not an input of the same call and not inside
+/// the cache.
 fn generation_cache_guard(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let mut rest = args.to_vec();
     if rest.iter().any(|a| a == "--help" || a == "-h") || rest.is_empty() {
         return Ok(());
     }
     let root = Root::new(&take_root_option(&mut rest)?)?;
-    let store = rest.first().is_some_and(|command| command == "store");
     let mut ledger = PathBuf::from(DEFAULT_LEDGER);
     let mut flags = rest.iter().skip(1);
     while let (Some(flag), Some(value)) = (flags.next(), flags.next()) {
@@ -408,27 +405,30 @@ fn generation_cache_guard(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         }
     }
     cache_without_links(&root)?;
-    let ledger_path = root.resolve(&ledger)?;
-    if store {
-        ledger_or_absent(&ledger_path, &ledger)?;
-    }
+    root.resolve(&ledger)?;
     Ok(())
 }
 
 /// `generation-cache`: key, look up and store generated assets by request hash.
 ///
 /// The work and the usage text are those of the published `generation-cache`
-/// crate ([`generation_cache::run_cli`]), with this package's root variable.
-/// Before the crate runs, for `key`, `lookup` and `store` alike, every file
-/// named on the command line and the ledger are resolved with
-/// [`Root::resolve`], so none can leave the root through a symbolic link; the
-/// cache directory is walked and refused if it holds a symbolic link at any
-/// level (the directory, a bucket, an entry, a file); and `store` refuses to
-/// append its receipt line to an existing file that is not a ledger or that
-/// has a second hard link. The ledger is the
-/// one output that is appended to; a cached file is never replaced.
-/// Exit status 0 on a hit or a completed command, 1 on a cache miss (`miss ...`
-/// on standard error), 2 on an error.
+/// crate ([`generation_cache::run_cli`], version 0.2.0), with this package's
+/// root variable. That crate opens the cache, every file named on the command
+/// line and the ledger one path component at a time below the root, without
+/// following a symbolic link, and appends its receipt line only to a file it
+/// has checked to be a ledger with a single hard link.
+///
+/// Two checks of this program run first, for `key`, `lookup` and `store`
+/// alike. Every file named on the command line and the ledger are resolved
+/// with [`Root::resolve`], so the refusal of a path that leaves the root is
+/// this program's own, as for every other tool. And the cache directory is
+/// walked and refused if it holds a symbolic link at any level (the
+/// directory, a bucket, an entry, a file), which is wider than the crate's
+/// rule: the crate looks only at the levels the request in hand reaches.
+///
+/// The ledger is the one output that is appended to; a cached file is never
+/// replaced. Exit status 0 on a hit or a completed command, 1 on a cache miss
+/// (`miss ...` on standard error), 2 on an error.
 pub fn generation_cache(args: Vec<OsString>) -> u8 {
     if let Err(error) = generation_cache_guard(&args) {
         eprintln!("generation-cache: {error}");
