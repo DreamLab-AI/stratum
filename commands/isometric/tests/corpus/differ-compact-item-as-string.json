@@ -1,0 +1,1 @@
+{"t":"Bakery orders","i":[["Till","cardterminal","Takes the order"],["Order service","server","Keeps the queue"],"abc",["Ticket printer","printer",""]],"v":[[[[0,0,0],[1,4,0],[2,8,0],[3,4,4]],[[0,1],[1,2],[1,3]]]],"_":{"f":"compact","v":"1.0"}}

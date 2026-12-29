@@ -1,0 +1,11 @@
+# Files of ../corpus on which the command and the library disagree, and why.
+# file	here	library	why
+differ-compact-connection-as-string.json	reject	accept	The library indexes whatever a connection is, so the string "12" joins item 1 to item 2. Here a connection is an array of two indices.
+differ-compact-description-false.json	reject	accept	The library takes any value JavaScript counts as false for an item's description and stores an empty one. Here a description is a string or is left out.
+differ-compact-description-null.json	reject	accept	As for `false`: `null` is such a value.
+differ-compact-description-zero.json	reject	accept	As for `false`: the number 0 is such a value.
+differ-compact-index-as-array.json	reject	accept	As for an index as a string: the array [0] becomes the text "0". Here an index is a whole number.
+differ-compact-index-as-string.json	reject	accept	The library builds an id from the index as text, so "0" names item 0. Here an index is a whole number.
+differ-compact-item-as-object.json	reject	accept	The library indexes whatever an item is, so an object with the keys "0" and "1" is read as name and icon. Here an item is an array.
+differ-compact-item-as-string.json	reject	accept	The library indexes whatever an item is, so the string "abc" becomes an item named "a" with the icon "b". Here an item is an array.
+differ-number-too-large.json	reject	accept	JavaScript reads 1e999 as infinity and the schema takes it as a number. The JSON parser used here refuses a number that no 64-bit float holds.

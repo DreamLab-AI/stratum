@@ -6,6 +6,8 @@
 # commands/sealmap-review (docs/design/addons.md, D36). A fourth skill,
 # `anatomy`, draws interactive isometric figures of a mechanism with the
 # Anatomy kit it carries (MIT, pinned; see its NOTICE) and needs Node only.
+# A fifth, `fossflow`, writes isometric diagram files for the FossFLOW
+# editor and checks them with the command published in commands/isometric.
 #
 # Select it when building a store:
 #
@@ -38,3 +40,9 @@ name = "anatomy"
 action = "keep"
 class = "toolchain"
 commands = ["node"]
+
+[[skill]]
+name = "fossflow"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-isometric"]

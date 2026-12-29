@@ -1,0 +1,215 @@
+{
+  "title": "Bakery orders",
+  "version": "1.0",
+  "description": "How an order reaches the oven. A made-up example.",
+  "icons": [
+    {
+      "id": "crate",
+      "name": "crate",
+      "url": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj48cGF0aCBkPSJNNTAgMTAgOTAgMzAgNTAgNTAgMTAgMzBaIiBmaWxsPSIjZDlhNDQxIi8+PHBhdGggZD0iTTEwIDMwIDUwIDUwIDUwIDkwIDEwIDcwWiIgZmlsbD0iI2IwN2QxZiIvPjxwYXRoIGQ9Ik05MCAzMCA1MCA1MCA1MCA5MCA5MCA3MFoiIGZpbGw9IiM4YTYwMTYiLz48L3N2Zz4=",
+      "collection": "imported",
+      "isIsometric": true,
+      "scale": 1
+    }
+  ],
+  "colors": [
+    {
+      "id": "shop",
+      "value": "#f4b942"
+    },
+    {
+      "id": "kitchen",
+      "value": "#7fb7be"
+    }
+  ],
+  "items": [
+    {
+      "id": "till",
+      "name": "Till",
+      "description": "Takes the order and the payment",
+      "icon": "crate"
+    },
+    {
+      "id": "orders",
+      "name": "Order service",
+      "description": "Keeps the queue of open orders",
+      "icon": "crate"
+    },
+    {
+      "id": "store",
+      "name": "Order store",
+      "icon": "crate"
+    },
+    {
+      "id": "tickets",
+      "name": "Ticket printer",
+      "icon": "crate"
+    }
+  ],
+  "views": [
+    {
+      "id": "main",
+      "name": "Shop and kitchen",
+      "items": [
+        {
+          "id": "till",
+          "tile": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "id": "orders",
+          "tile": {
+            "x": 4,
+            "y": 0
+          }
+        },
+        {
+          "id": "store",
+          "tile": {
+            "x": 8,
+            "y": 0
+          }
+        },
+        {
+          "id": "tickets",
+          "tile": {
+            "x": 4,
+            "y": 5
+          }
+        }
+      ],
+      "connectors": [
+        {
+          "id": "till-orders",
+          "color": "shop",
+          "style": "SOLID",
+          "showArrow": true,
+          "labels": [
+            {
+              "id": "till-orders-label",
+              "text": "new order",
+              "position": 50
+            }
+          ],
+          "anchors": [
+            {
+              "id": "till-orders-a",
+              "ref": {
+                "item": "till"
+              }
+            },
+            {
+              "id": "till-orders-b",
+              "ref": {
+                "item": "orders"
+              }
+            }
+          ]
+        },
+        {
+          "id": "orders-store",
+          "color": "shop",
+          "lineType": "DOUBLE",
+          "anchors": [
+            {
+              "id": "orders-store-a",
+              "ref": {
+                "item": "orders"
+              }
+            },
+            {
+              "id": "orders-store-b",
+              "ref": {
+                "item": "store"
+              }
+            }
+          ]
+        },
+        {
+          "id": "orders-tickets",
+          "color": "kitchen",
+          "style": "DASHED",
+          "labels": [
+            {
+              "id": "orders-tickets-label",
+              "text": "ticket",
+              "position": 60
+            }
+          ],
+          "anchors": [
+            {
+              "id": "orders-tickets-a",
+              "ref": {
+                "item": "orders"
+              }
+            },
+            {
+              "id": "orders-tickets-bend",
+              "ref": {
+                "tile": {
+                  "x": 6,
+                  "y": 3
+                }
+              }
+            },
+            {
+              "id": "orders-tickets-b",
+              "ref": {
+                "item": "tickets"
+              }
+            }
+          ]
+        }
+      ],
+      "rectangles": [
+        {
+          "id": "shop-floor",
+          "color": "shop",
+          "from": {
+            "x": -1,
+            "y": -1
+          },
+          "to": {
+            "x": 9,
+            "y": 1
+          }
+        },
+        {
+          "id": "kitchen-floor",
+          "color": "kitchen",
+          "from": {
+            "x": 3,
+            "y": 4
+          },
+          "to": {
+            "x": 6,
+            "y": 6
+          }
+        }
+      ],
+      "textBoxes": [
+        {
+          "id": "shop-title",
+          "tile": {
+            "x": -1,
+            "y": -2
+          },
+          "content": "Shop",
+          "orientation": "X"
+        },
+        {
+          "id": "kitchen-title",
+          "tile": {
+            "x": 3,
+            "y": 7
+          },
+          "content": "Kitchen",
+          "orientation": "X"
+        }
+      ]
+    }
+  ],
+  "fitToView": true
+}

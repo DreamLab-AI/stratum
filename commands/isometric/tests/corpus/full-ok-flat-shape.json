@@ -1,0 +1,1 @@
+{"title":"Flat","icons":[],"colors":[{"id":"blue","value":"#0066cc"}],"items":[{"id":"a","type":"box","position":{"x":1,"y":1},"name":"A"},{"id":"b","type":"box","position":{"x":5,"y":1},"name":"B"}],"connectors":[{"id":"c","from":"a","to":"b","color":"blue"}],"views":[],"fitToScreen":true}
