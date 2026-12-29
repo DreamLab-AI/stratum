@@ -942,3 +942,50 @@ fn two_documents_cannot_share_a_page() {
     assert!(page.contains("id=\"section:x%20y\""), "{page}");
     assert!(page.contains("#section:x%2520y\""), "{page}");
 }
+
+#[test]
+fn an_inventory_says_why_a_file_was_not_read() {
+    let large = format!("// {}\n", "x".repeat(1 << 20));
+    let page = "import A from \"../a\";\nimport B from \"../b\";\n";
+    let dir = tree(&[
+        ("app/page.tsx", page),
+        ("a.tsx", &large),
+        ("b.tsx", "a\0b"),
+        ("diagrams/a.md", &large.repeat(2)),
+        ("diagrams/b.md", "a\0b"),
+    ]);
+    for (args, at) in [
+        (&["surface", "--repo", "."][..], ["a.tsx", "b.tsx"]),
+        (
+            &["diagrams", "--repo", "."][..],
+            ["diagrams/a.md", "diagrams/b.md"],
+        ),
+    ] {
+        let out = run(dir.path(), args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let why = ["larger than the limit", "not UTF-8 text"];
+        let lines = format!(
+            "not read: {}: {}\nnot read: {}: {}\n",
+            at[0], why[0], at[1], why[1]
+        );
+        assert!(stdout(&out).contains(&lines), "{}", stdout(&out));
+        let out = run(dir.path(), &[args, &["--json"]].concat());
+        let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON");
+        assert_eq!(
+            json["not_read"],
+            serde_json::json!([
+                {"file": at[0], "reason": why[0]},
+                {"file": at[1], "reason": why[1]},
+            ])
+        );
+    }
+}
+
+#[test]
+fn a_million_headings_are_refused() {
+    let dir = tree(&[("docs/a.md", &"#\n".repeat(1 << 20))]);
+    let out = run(dir.path(), &["links", "--docs", "docs"]);
+    assert_eq!(out.status.code(), Some(2));
+    let limit = "docs: links and headings that take more than 134217728 bytes";
+    assert!(stderr(&out).contains(limit), "{}", stderr(&out));
+}

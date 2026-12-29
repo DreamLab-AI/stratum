@@ -1,7 +1,7 @@
 //! One reading of a Markdown file, shared by every check and the site.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     sync::LazyLock,
 };
 
@@ -68,7 +68,7 @@ pub struct Document {
     /// Inline code spans with their lines.
     pub spans: Vec<(usize, String)>,
     /// The fragments a link can name, one for each heading.
-    pub anchors: BTreeSet<String>,
+    pub anchors: HashSet<String>,
     /// The first heading of level 1.
     pub title: Option<String>,
     /// The first word of each fenced block's language line, in lower case.
@@ -79,9 +79,44 @@ pub struct Document {
     pub prose: Vec<Prose>,
 }
 
+impl Document {
+    /// Drop what only the checks of a single document use, so that many can
+    /// be held at once.
+    pub fn slim(&mut self) {
+        self.prose = Vec::new();
+        self.spans = Vec::new();
+        self.fences = Vec::new();
+        self.meta.retain(|key, value| {
+            matches!(key.as_str(), "title" | "order") && value.one().is_some()
+        });
+        self.links.shrink_to_fit();
+        self.anchors.shrink_to_fit();
+        self.broken.shrink_to_fit();
+    }
+}
+
 /// The most bytes kept of one link's words. Links and pictures can be
 /// nested, and each keeps the words of all inside it.
 const WORDS_LIMIT: usize = 2_000;
+
+/// What one link or heading is taken to need in memory beside its words and
+/// its address.
+pub const ITEM_BYTES: usize = 128;
+
+/// How many bytes of links and headings a run may still keep. They can be
+/// two characters long in the document, and far longer in memory.
+pub struct Room(pub usize);
+
+/// The room for links and headings is used up.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Full;
+
+impl Room {
+    fn take(&mut self, words: usize) -> Result<(), Full> {
+        self.0 = self.0.checked_sub(ITEM_BYTES + words).ok_or(Full)?;
+        Ok(())
+    }
+}
 
 /// The Markdown read here: CommonMark with tables, strikethrough and task
 /// lists.
@@ -232,8 +267,15 @@ impl Lines {
     }
 }
 
-/// Read a whole file: its front matter, then its body.
+/// Read a whole file: its front matter, then its body. For a check that
+/// holds one document at a time.
 pub fn read(text: &str) -> Document {
+    read_within(text, &mut Room(usize::MAX)).unwrap_or_default()
+}
+
+/// The same, for a check that holds many: it stops when the links and
+/// headings need more than the room left.
+pub fn read_within(text: &str, room: &mut Room) -> Result<Document, Full> {
     let (meta, body, first) = split(text);
     let lines = Lines::new(body, first);
     let mut doc = Document {
@@ -300,6 +342,7 @@ pub fn read(text: &str) -> Document {
                     }
                     let own = &words[start..end];
                     link.text = own.split_whitespace().collect::<Vec<_>>().join(" ");
+                    room.take(link.text.len() + link.dest.len())?;
                     doc.links.push(link);
                 }
             }
@@ -310,7 +353,7 @@ pub fn read(text: &str) -> Document {
             Event::End(TagEnd::Heading(_)) => {
                 finish(&mut block, &mut doc);
                 if let Some((level, text)) = heading.take() {
-                    doc.anchors.insert(anchors.give(&text));
+                    room.take(anchors.give(&text).len())?;
                     if level == HeadingLevel::H1 && doc.title.is_none() {
                         doc.title = Some(text);
                     }
@@ -338,7 +381,8 @@ pub fn read(text: &str) -> Document {
         }
     }
     finish(&mut block, &mut doc);
-    doc
+    doc.anchors = anchors.taken;
+    Ok(doc)
 }
 
 /// The first word of a fence's language line, in lower case.

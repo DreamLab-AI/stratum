@@ -9,22 +9,34 @@ use serde_json::{json, Value};
 use super::{checkout, NOT_SOURCE};
 use crate::{
     report::{count, escape, Refusal, Report},
-    tree::Tree,
+    tree::{Fault, Tree},
 };
 
 const NOTE: &str = "Read from the source as text, and not from the running product: words built at run time are missing, and words behind a setting are included.";
 const KINDS: [&str; 6] = [".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte"];
 const WORDS_FROM: usize = 1 << 20;
-/// The most local components followed from one page.
-const PARTS: usize = 100;
-/// The most imports of one page looked at.
-const IMPORTS: usize = 1_000;
-/// The most bytes of source searched for words in one run. Each file is
-/// searched once.
-const SEARCHED: usize = 128 << 20;
-/// The most bytes of words and paths put together for the pages: a file
-/// that many pages import counts for each.
-const JOINED: usize = 512 << 20;
+
+/// The limits of one run. Only the tests use others than [`LIMITS`].
+#[derive(Clone, Copy)]
+struct Limits {
+    /// The most local components followed from one page.
+    parts: usize,
+    /// The most imports of one page looked at.
+    imports: usize,
+    /// The most bytes of source searched for words in one run. Each file is
+    /// searched once.
+    searched: usize,
+    /// The most bytes of words and paths put together for the pages: a file
+    /// that many pages import counts for each.
+    joined: usize,
+}
+
+const LIMITS: Limits = Limits {
+    parts: 100,
+    imports: 1_000,
+    searched: 128 << 20,
+    joined: 512 << 20,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -74,6 +86,10 @@ impl Patterns {
 }
 
 pub fn run(repo: &str, most: usize) -> Result<Report, Refusal> {
+    run_within(repo, most, LIMITS)
+}
+
+fn run_within(repo: &str, most: usize, limits: Limits) -> Result<Report, Refusal> {
     let tree = checkout(repo)?;
     let listing = tree
         .list(".", NOT_SOURCE)
@@ -88,20 +104,24 @@ pub fn run(repo: &str, most: usize) -> Result<Report, Refusal> {
     let mut work = Work {
         tree: &tree,
         patterns: &patterns,
+        limits,
         words: HashMap::new(),
         searched: 0,
         joined: 0,
     };
-    let mut unread: BTreeSet<&str> = BTreeSet::new();
+    let mut unread: BTreeMap<&str, Fault> = BTreeMap::new();
     let mut found: Vec<(String, Kind, &str, Value, String)> = Vec::new();
 
     for file in &files {
         let Some((route, kind)) = route_of(file) else {
             continue;
         };
-        let Some(text) = work.text(file) else {
-            unread.insert(file);
-            continue;
+        let text = match work.text(file) {
+            Ok(text) => text,
+            Err(fault) => {
+                unread.insert(file, fault);
+                continue;
+            }
         };
         if kind == Kind::Endpoint {
             let methods: BTreeSet<&str> = patterns
@@ -126,19 +146,24 @@ pub fn run(repo: &str, most: usize) -> Result<Report, Refusal> {
         // The page and, one step on, the components it imports from here:
         // a page file is often a shell around one component.
         let mut words = Words::default();
-        let parts = imports(file, &text, &files, &patterns);
-        work.join(file, Some(text), &mut words)?;
+        let (parts, cut) = imports(file, &text, &files, &patterns, limits);
+        if let Err(fault) = work.join(file, Some(text), &mut words)? {
+            unread.insert(file, fault);
+        }
         for part in &parts {
-            if !work.join(part, None, &mut words)? {
-                unread.insert(part);
+            if let Err(fault) = work.join(part, None, &mut words)? {
+                unread.insert(part, fault);
             }
         }
-        let (value, shown) = words.shown(most);
+        let (value, mut shown) = words.shown(most);
+        if let Some(cut) = &cut {
+            shown.push_str(&format!("  {cut}, the rest not followed\n"));
+        }
         found.push((
             route,
             kind,
             file,
-            json!({"components": parts, "words": value}),
+            json!({"components": parts, "components_cut": cut, "words": value}),
             shown,
         ));
     }
@@ -157,8 +182,11 @@ pub fn run(repo: &str, most: usize) -> Result<Report, Refusal> {
         ));
         rows.push(json!({"route": route, "kind": word, "file": file, "found": value}));
     }
-    for file in &unread {
-        out.push_str(&format!("not read: {}\n", escape(file)));
+    let mut not_read: Vec<Value> = Vec::new();
+    for (file, fault) in &unread {
+        let why = fault.reason();
+        out.push_str(&format!("not read: {}: {why}\n", escape(file)));
+        not_read.push(json!({"file": file, "reason": why}));
     }
     out.push_str(&format!(
         "{}, {}, {} in {}. {NOTE}\n",
@@ -170,61 +198,70 @@ pub fn run(repo: &str, most: usize) -> Result<Report, Refusal> {
     Ok(Report {
         text: out,
         findings: 0,
-        json: json!({"check": "surface", "routes": rows, "not_read": unread, "interface_files": files.len(), "note": NOTE}),
+        json: json!({"check": "surface", "routes": rows, "not_read": not_read, "interface_files": files.len(), "note": NOTE}),
     })
 }
+
+/// The words of one file, with the group of each.
+type Found = Vec<(usize, String)>;
 
 /// The words of each file, found once, and how much has been done.
 struct Work<'a> {
     tree: &'a Tree,
     patterns: &'a Patterns,
-    /// In the order found, with the group of each. `None`: not read.
-    words: HashMap<&'a str, Option<Vec<(usize, String)>>>,
+    limits: Limits,
+    /// In the order found, or why the file was not read.
+    words: HashMap<&'a str, Result<Found, Fault>>,
     searched: usize,
     joined: usize,
 }
 
 impl<'a> Work<'a> {
-    fn text(&self, file: &str) -> Option<String> {
-        self.tree.text(file).ok().filter(|t| t.len() <= WORDS_FROM)
+    fn text(&self, file: &str) -> Result<String, Fault> {
+        let text = self.tree.text(file)?;
+        if text.len() > WORDS_FROM {
+            return Err(Fault::TooLarge);
+        }
+        Ok(text)
     }
 
     /// Add a file's words to those of a page. `text` is the file when it is
-    /// at hand. `false`: the file could not be read.
+    /// at hand. The inner error says why the file could not be read.
     fn join(
         &mut self,
         file: &'a str,
         text: Option<String>,
         page: &mut Words,
-    ) -> Result<bool, Refusal> {
+    ) -> Result<Result<(), Fault>, Refusal> {
         if !self.words.contains_key(file) {
-            let found = match text.or_else(|| self.text(file)) {
-                None => None,
-                Some(text) => {
+            let found = match text.map_or_else(|| self.text(file), Ok) {
+                Err(fault) => Err(fault),
+                Ok(text) => {
                     self.searched += text.len();
-                    if self.searched > SEARCHED {
+                    if self.searched > self.limits.searched {
                         return Err(Refusal(format!(
-                            "more than {SEARCHED} bytes of interface files to search; name a smaller part of the checkout with --repo"
+                            "more than {} bytes of interface files to search; name a smaller part of the checkout with --repo",
+                            self.limits.searched
                         )));
                     }
-                    Some(find(&text, self.patterns))
+                    Ok(find(&text, self.patterns))
                 }
             };
             self.words.insert(file, found);
         }
-        let found = self.words.get(file).and_then(Option::as_ref);
         self.joined += file.len();
+        let found = self.words[file].as_ref().map_err(|fault| *fault);
         for (group, word) in found.into_iter().flatten() {
             self.joined += word.len() + 16;
             page.add(*group, word);
         }
-        if self.joined > JOINED {
+        if self.joined > self.limits.joined {
             return Err(Refusal(
                 "too many pages import files this large; name a smaller part of the checkout with --repo"
                     .to_owned(),
             ));
         }
-        Ok(found.is_some())
+        Ok(found.map(|_| ()))
     }
 }
 
@@ -290,15 +327,21 @@ fn route_of(file: &str) -> Option<(String, Kind)> {
     Some((address(path), kind))
 }
 
-/// The files of this checkout that a file imports by a path of its own.
+/// The files of this checkout that a file imports by a path of its own, and
+/// which limit was passed when there may be more.
 fn imports<'a>(
     file: &str,
     text: &str,
     files: &BTreeSet<&'a str>,
     patterns: &Patterns,
-) -> Vec<&'a str> {
+    limits: Limits,
+) -> (Vec<&'a str>, Option<String>) {
     let mut found: Vec<&str> = Vec::new();
-    for import in patterns.import.captures_iter(text).take(IMPORTS) {
+    for (looked_at, import) in patterns.import.captures_iter(text).enumerate() {
+        if looked_at == limits.imports {
+            let cut = format!("more than {} imports", limits.imports);
+            return (found, Some(cut));
+        }
         let written = &import[1];
         let mut bases: Vec<String> = Vec::new();
         if written.starts_with("./") || written.starts_with("../") {
@@ -329,13 +372,14 @@ fn imports<'a>(
                 .find_map(|path| files.get(path.as_str()).copied())
         });
         if let Some(hit) = hit.filter(|h| *h != file && !found.contains(h)) {
-            found.push(hit);
-            if found.len() == PARTS {
-                break;
+            if found.len() == limits.parts {
+                let cut = format!("more than {} components", limits.parts);
+                return (found, Some(cut));
             }
+            found.push(hit);
         }
     }
-    found
+    (found, None)
 }
 
 /// Words found, under the way each is used, in the order they were found.
@@ -357,7 +401,7 @@ const GROUPS: [&str; 8] = [
 ];
 
 /// The words of one file, each once.
-fn find(text: &str, patterns: &Patterns) -> Vec<(usize, String)> {
+fn find(text: &str, patterns: &Patterns) -> Found {
     let mut found = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut add = |group: usize, text: &str| {
@@ -426,7 +470,70 @@ impl Words {
 
 #[cfg(test)]
 mod tests {
-    use super::{find, route_of, Kind, Patterns, Words};
+    use super::{find, route_of, run_within, Kind, Limits, Patterns, Words, LIMITS};
+
+    /// A page that imports the files `c0.tsx`, `c1.tsx` and so on, which
+    /// hold a button each.
+    fn shop(components: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("app")).expect("mkdir");
+        let mut page = String::new();
+        for i in 0..components {
+            page.push_str(&format!("import C{i} from \"../c{i}\";\n"));
+            let text = format!("<button>Press {i}</button>");
+            std::fs::write(dir.path().join(format!("c{i}.tsx")), text).expect("write");
+        }
+        std::fs::write(dir.path().join("app/page.tsx"), page).expect("write");
+        dir
+    }
+
+    fn look(dir: &tempfile::TempDir, limits: Limits) -> Result<crate::report::Report, String> {
+        run_within(dir.path().to_str().expect("UTF-8"), 1000, limits).map_err(|r| r.0)
+    }
+
+    #[test]
+    fn a_page_says_when_its_components_were_not_all_followed() {
+        let cut = |report: &crate::report::Report| {
+            let found = &report.json["routes"][0]["found"];
+            let followed = found["components"].as_array().map(Vec::len);
+            (
+                followed,
+                found["components_cut"].as_str().map(str::to_owned),
+            )
+        };
+        let whole = look(&shop(100), LIMITS).expect("report");
+        assert_eq!(cut(&whole), (Some(100), None));
+        assert!(!whole.text.contains("the rest"), "{}", whole.text);
+        let more = look(&shop(101), LIMITS).expect("report");
+        assert_eq!(
+            cut(&more),
+            (Some(100), Some("more than 100 components".to_owned()))
+        );
+        let line = "\n  more than 100 components, the rest not followed\n";
+        assert!(more.text.contains(line), "{}", more.text);
+        assert_eq!(more.findings, 0);
+        let imports = |imports| look(&shop(3), Limits { imports, ..LIMITS }).expect("report");
+        assert_eq!(cut(&imports(3)), (Some(3), None));
+        assert_eq!(
+            cut(&imports(2)),
+            (Some(2), Some("more than 2 imports".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_work_of_a_run_is_limited() {
+        let dir = shop(3);
+        // The page takes 24 bytes for each import, and each component 24.
+        let searched = |searched| look(&dir, Limits { searched, ..LIMITS }).map(|_| ());
+        assert_eq!(searched(6 * 24), Ok(()));
+        let refused = searched(6 * 24 - 1).expect_err("refused");
+        assert!(refused.starts_with("more than 143 bytes of interface files"));
+        // The four paths, and three times `Press 0` with 16 bytes.
+        let joined = |joined| look(&dir, Limits { joined, ..LIMITS }).map(|_| ());
+        assert_eq!(joined(12 + 3 * 6 + 3 * 23), Ok(()));
+        let refused = joined(12 + 3 * 6 + 3 * 23 - 1).expect_err("refused");
+        assert!(refused.starts_with("too many pages import files this large"));
+    }
 
     #[test]
     fn addresses() {
