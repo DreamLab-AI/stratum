@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-isometric"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -11,6 +11,7 @@ repository = "https://github.com/DreamLab-AI/stratum"
 license = "AGPL-3.0-only"
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 serde_json = "1"
 
 [dev-dependencies]

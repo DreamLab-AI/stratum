@@ -12,11 +12,14 @@ mod report;
 
 use std::{
     env,
-    fs::{self, File},
+    fmt::Display,
+    fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
-    os::fd::AsFd as _,
+    os::{fd::AsFd as _, unix::fs::OpenOptionsExt as _},
     process::ExitCode,
 };
+
+use rustix::fs::OFlags;
 
 use check::{FileReport, GENERIC_ICONS};
 
@@ -96,9 +99,15 @@ fn main() -> ExitCode {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    eprintln!("stratum-isometric: {message}");
-    eprint!("{USAGE}");
+    complain(format_args!("{message}\n{}", USAGE.trim_end()));
     ExitCode::from(2)
+}
+
+/// Write a line to standard error. The result is ignored on purpose:
+/// `eprintln!` panics when standard error is full or closed, and that would
+/// change the exit status.
+fn complain(message: impl Display) {
+    let _ = writeln!(io::stderr(), "stratum-isometric: {message}");
 }
 
 fn run_check(args: &[String]) -> ExitCode {
@@ -135,7 +144,7 @@ fn run_check(args: &[String]) -> ExitCode {
             Ok(bytes) => reports.push(check::check_bytes(name, &bytes)),
             Err(reason) => {
                 unreadable = true;
-                eprintln!("stratum-isometric: {}: {}", report::escape(name), reason);
+                complain(format_args!("{}: {reason}", report::escape(name)));
             }
         }
     }
@@ -174,10 +183,10 @@ fn emit(text: &str) -> Result<(), ExitCode> {
         .map(File::from)
         .and_then(|mut out| out.write_all(text.as_bytes()));
     written.map_err(|e| {
-        eprintln!(
-            "stratum-isometric: cannot write to standard output: {}",
+        complain(format_args!(
+            "cannot write to standard output: {}",
             e.kind()
-        );
+        ));
         ExitCode::from(2)
     })
 }
@@ -192,25 +201,59 @@ fn read(name: &str) -> Result<Vec<u8>, String> {
             .take(INPUT_LIMIT + 1)
             .read_to_end(&mut bytes)
     } else {
-        // Looked at before it is opened: opening a named pipe that nobody
-        // writes to would wait for ever. Looked at again once open, in case
-        // the name was given to something else in between.
+        // Looked at before it is opened, because opening a device can have
+        // an effect. What counts is the look at the opened file: the name
+        // can be given to something else in between.
         let before = fs::metadata(name).map_err(|e| format!("cannot open: {}", e.kind()))?;
         if !before.is_file() {
             return Err("not a regular file".to_owned());
         }
-        let file = File::open(name).map_err(|e| format!("cannot open: {}", e.kind()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("cannot inspect: {}", e.kind()))?;
-        if !meta.is_file() {
-            return Err("not a regular file".to_owned());
-        }
-        file.take(INPUT_LIMIT + 1).read_to_end(&mut bytes)
+        open(name)?.take(INPUT_LIMIT + 1).read_to_end(&mut bytes)
     };
     read.map_err(|e| format!("cannot read: {}", e.kind()))?;
     if bytes.len() as u64 > INPUT_LIMIT {
         return Err(format!("larger than {INPUT_LIMIT} bytes"));
     }
     Ok(bytes)
+}
+
+/// Open a regular file, and refuse anything else without waiting: a plain
+/// open of a named pipe that nobody writes to would never return.
+fn open(name: &str) -> Result<File, String> {
+    let flags = OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(name)
+        .map_err(|e| format!("cannot open: {}", e.kind()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect: {}", e.kind()))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    /// `read` looks at a name before it opens it, so only a pipe put there
+    /// in between gets as far as this.
+    #[test]
+    fn a_named_pipe_is_not_waited_for_when_it_is_opened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pipe = dir.path().join("pipe.json");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("run mkfifo").success());
+        let name = pipe.into_os_string().into_string().expect("UTF-8");
+        let (done, wait) = mpsc::channel();
+        std::thread::spawn(move || done.send(super::open(&name).map(|_| ())));
+        let opened = wait.recv_timeout(Duration::from_secs(20));
+        assert_eq!(
+            opened.expect("the open waited for a writer"),
+            Err("not a regular file".to_owned())
+        );
+    }
 }

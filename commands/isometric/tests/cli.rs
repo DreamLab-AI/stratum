@@ -253,6 +253,31 @@ fn an_output_that_cannot_be_written_is_not_a_success() {
 }
 
 #[test]
+fn a_complaint_that_cannot_be_written_changes_no_exit_status() {
+    let file = corpus("compact-ok-plain.json");
+    // A device that refuses every byte, and a pipe that nobody reads.
+    let full = || {
+        let device = fs::OpenOptions::new().write(true).open("/dev/full");
+        Stdio::from(device.expect("/dev/full"))
+    };
+    let unread = || Stdio::from(std::io::pipe().expect("pipe").1);
+    for stderr in [&full as &dyn Fn() -> Stdio, &unread] {
+        let status = |args: &[&str], out: Stdio| {
+            let mut command = Command::new(BIN);
+            command.env_clear().args(args).stdin(Stdio::null());
+            let child = command.stdout(out).stderr(stderr()).spawn().expect("run");
+            let out = child.wait_with_output().expect("output");
+            (out.status.code(), stdout(&out))
+        };
+        assert_eq!(status(&["draw"], Stdio::piped()), (Some(2), String::new()));
+        let (code, text) = status(&["check", "/none.json", &file], Stdio::piped());
+        assert_eq!(code, Some(2));
+        assert!(text.contains(": accepted ("), "{text}");
+        assert_eq!(status(&["check", &file], full()).0, Some(2));
+    }
+}
+
+#[test]
 fn a_reader_that_has_gone_away_is_not_a_success() {
     // The command waits for its input; the reader of its output leaves
     // before the input arrives, so the report has nowhere to go.

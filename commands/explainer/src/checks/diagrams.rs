@@ -147,8 +147,9 @@ pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
     let mut out = shown;
     for item in &unread {
         out.push_str(&format!(
-            "not read: {}\n",
-            escape(item["file"].as_str().unwrap_or(""))
+            "not read: {}: {}\n",
+            escape(item["file"].as_str().unwrap_or("")),
+            escape(item["reason"].as_str().unwrap_or(""))
         ));
     }
     out.push_str(&format!(
@@ -167,4 +168,29 @@ pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
         findings: 0,
         json: json!({"check": "diagrams", "directory": root, "sources_by_kind": kinds, "picture_files": pictures, "documents": topics, "not_read": unread, "note": NOTE}),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run, SOURCE_LIMIT};
+
+    #[test]
+    fn the_sources_of_all_documents_together_are_limited() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let topics = dir.path().join("diagrams");
+        std::fs::create_dir(&topics).expect("mkdir");
+        let write = |name: &str, sources: std::ops::Range<usize>| {
+            let list: String = sources.map(|i| format!("  - {i}.rs\n")).collect();
+            let text = format!("---\nsources:\n{list}---\n");
+            std::fs::write(topics.join(name), text).expect("write");
+        };
+        let repo = dir.path().to_str().expect("UTF-8");
+        // A source that two documents name counts once.
+        write("a.md", 0..SOURCE_LIMIT - 1);
+        write("b.md", 1..SOURCE_LIMIT);
+        assert!(run(repo, None).is_ok());
+        write("b.md", 1..SOURCE_LIMIT + 1);
+        let refused = run(repo, None).map(|_| ()).expect_err("refused");
+        assert_eq!(refused.0, "more than 5000 source files");
+    }
 }

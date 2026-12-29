@@ -1,4 +1,4 @@
-stratum-isometric 0.1.0
+stratum-isometric 0.1.1
 First-party Stratum command, AGPL-3.0-only, written for this repository
 on 29 December 2026. Source-only: its tests read the two examples of the
 skill skills/diagrams/fossflow, so it is checked in the Stratum tree and

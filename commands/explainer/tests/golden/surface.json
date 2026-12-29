@@ -10,6 +10,7 @@
         "components": [
           "src/form.tsx"
         ],
+        "components_cut": null,
         "words": {
           "buttons": {
             "not_shown": 0,

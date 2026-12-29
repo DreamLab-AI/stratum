@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     cite::Reference,
-    markdown::{self, percent_decode, Document},
+    markdown::{self, percent_decode, Document, Full, Room, ITEM_BYTES},
     report::{escape, escape_short, Refusal},
     tree::{Listing, Tree},
 };
@@ -19,6 +19,9 @@ pub const PAGE_LIMIT: usize = 5_000;
 pub const PAGE_BYTES: usize = 2 << 20;
 /// The most bytes of documents held in one run.
 pub const DOCS_BYTES: usize = 64 << 20;
+/// The most bytes the links and headings of all documents take, counting
+/// [`ITEM_BYTES`] for each beside its words and address.
+const KEPT_BYTES: usize = 128 << 20;
 
 pub struct Docs {
     pub tree: Tree,
@@ -50,6 +53,10 @@ pub enum Target {
 
 impl Docs {
     pub fn open(path: &str) -> Result<Self, Refusal> {
+        Self::open_within(path, KEPT_BYTES)
+    }
+
+    fn open_within(path: &str, kept: usize) -> Result<Self, Refusal> {
         let refuse = |what: &str, why: &str| Refusal(format!("{}: {why}", escape(what)));
         let tree = Tree::open(Path::new(path)).map_err(|e| refuse(path, &e.reason()))?;
         let listing = tree.list(".", &[]).map_err(|e| refuse(path, &e))?;
@@ -63,6 +70,7 @@ impl Docs {
         }
         let mut pages = BTreeMap::new();
         let mut total = 0usize;
+        let mut room = Room(kept);
         for name in names {
             let text = tree.text(name).map_err(|e| refuse(name, &e.reason()))?;
             check_size(name, &text)?;
@@ -73,7 +81,13 @@ impl Docs {
                     &format!("more than {DOCS_BYTES} bytes of documents"),
                 ));
             }
-            let doc = markdown::read(&text);
+            let mut doc = markdown::read_within(&text, &mut room).map_err(|Full| {
+                refuse(
+                    path,
+                    &format!("links and headings that take more than {kept} bytes, counting {ITEM_BYTES} for each beside its words; check fewer documents at a time"),
+                )
+            })?;
+            doc.slim();
             pages.insert(name.clone(), Page { text, doc });
         }
         if pages.is_empty() {
@@ -245,7 +259,7 @@ fn join(from: &str, path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{join, Docs, Target};
+    use super::{join, Docs, Target, ITEM_BYTES};
 
     #[test]
     fn paths_are_followed_and_cannot_climb_out() {
@@ -253,6 +267,22 @@ mod tests {
         assert_eq!(join("a/b.md", "../c.md").as_deref(), Some("c.md"));
         assert_eq!(join("a/b.md", "../../c.md"), None);
         assert_eq!(join("b.md", "x//./y.md").as_deref(), Some("x/y.md"));
+    }
+
+    #[test]
+    fn links_and_headings_are_limited_over_all_documents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.md"), "# ab\n").expect("write");
+        std::fs::write(dir.path().join("b.md"), "[cde](fg)\n").expect("write");
+        let open = |kept| Docs::open_within(dir.path().to_str().expect("UTF-8"), kept);
+        let need = 2 * ITEM_BYTES + 2 + 5;
+        let docs = open(need).expect("open");
+        assert!(docs.pages["b.md"].doc.prose.is_empty(), "kept for nothing");
+        let refused = open(need - 1).map(|_| ()).expect_err("refused").0;
+        assert!(
+            refused.contains(": links and headings that take more than 262 bytes"),
+            "{refused}"
+        );
     }
 
     #[test]

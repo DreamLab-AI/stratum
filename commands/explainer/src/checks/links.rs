@@ -69,3 +69,23 @@ pub fn run(docs: &str) -> Result<Report, Refusal> {
         json: json!({"check": "links", "documents": docs.pages.len(), "local": local, "external_not_opened": external, "source": source, "faults": faults, "faults_not_listed": broken.saturating_sub(LISTED), "not_read": not_read}),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{run, LISTED};
+
+    /// The exit status is worked out from `findings`, so that has to count
+    /// the faults and not the lines of the list.
+    #[test]
+    fn faults_that_are_not_listed_are_counted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "[a](x)\n".repeat(LISTED + 2);
+        std::fs::write(dir.path().join("a.md"), text).expect("write");
+        let report = run(dir.path().to_str().expect("UTF-8")).expect("report");
+        assert_eq!(report.findings, LISTED + 2);
+        assert_eq!(report.json["faults"].as_array().map(Vec::len), Some(LISTED));
+        assert_eq!(report.json["faults_not_listed"], 2);
+        assert!(report.text.contains("\n2 more not listed\n"));
+        assert!(report.text.ends_with(", 5002 faults\n"));
+    }
+}
