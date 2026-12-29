@@ -1,0 +1,152 @@
+art
+===
+
+The ten guides in references/ are edited from an open-source skill for
+illustration by Jim Christian, who adapted it from one by Daniel Miessler.
+The whole directory is under the MIT License: the text in LICENSE for the
+first, in LICENSE-pai for the second, with this repository's edits and new
+text offered under the same terms.
+
+Neither author is affiliated with this repository, has reviewed this
+skill or endorses it.
+
+Where it comes from
+-------------------
+
+1. Jim Christian, claude-art-skill. "MIT License", "Copyright (c) 2026 Jim
+   Christian". Its licence file was added in commit
+   d32896fa0c436f3e26b1c65eed6e44ecafa1650f of 23 February 2026, the first
+   of its history.
+
+       https://github.com/aplaceforallmystuff/claude-art-skill
+
+   On 29 December 2026 that address answered 404. The Internet Archive
+   holds the page as it was on 28 February 2026, showing the MIT licence
+   and commit e3924141d899a840507dfcb00609ac2d4bd4cd90:
+   https://web.archive.org/web/20260228082438/https://github.com/aplaceforallmystuff/claude-art-skill
+
+   The text was taken from a public repository whose history holds the
+   same commits:
+
+       https://github.com/anderson-bizbot/sellercentral-fba-skill
+       commit 3920cf584d13e75fb4f30bac9c60141ce10d57d2 (8 March 2026),
+       directory skills/art
+
+   A second public copy has them up to an earlier commit:
+
+       https://github.com/vabhishikth/claude-art-skill
+       commit e3924141d899a840507dfcb00609ac2d4bd4cd90 (26 February 2026)
+
+   The ten files used here, and LICENSE, are the same in both.
+
+2. Daniel Miessler, Personal AI Infrastructure (PAI). "MIT License",
+   "Copyright (c) 2025 Daniel Miessler".
+
+       https://github.com/danielmiessler/Personal_AI_Infrastructure
+       commit e5d8e74709fa7afc1f5deea110d5b5b2801515b8 (22 November 2025),
+       directory .claude/skills/art
+
+   That Jim Christian's skill is adapted from this one is his own
+   statement, in the message of commit
+   442e494b7e6a9f3d97a6d42376322ba48314a4de of 18 August 2026 in
+   https://github.com/aplaceforallmystuff/marketplace: "adapted from PAI,
+   not original". Of the 250 lines of his timelines guide that are not
+   blank, 162 are also lines of PAI's file of that name. Two of the files
+   used here, sketchnotes and aesthetic, have no counterpart of the same
+   name in PAI at that commit.
+
+LICENSE is the first repository's file and LICENSE-pai the second's, each
+byte for byte at the commit named (LICENSE-pai has no newline at its end,
+as there).
+
+What is here
+------------
+
+    file here                            file in skills/art there
+    references/editorial.md              workflows/workflow.md
+    references/comics.md                 workflows/comics.md
+    references/sketchnotes.md            workflows/sketchnotes.md
+    references/annotated-screenshots.md  workflows/annotated-screenshots.md
+    references/maps.md                   workflows/maps.md
+    references/timelines.md              workflows/timelines.md
+    references/recipe-cards.md           workflows/recipe-cards.md
+    references/stats.md                  workflows/stats.md
+    references/aphorisms.md              workflows/aphorisms.md
+    references/style-sheet.md            aesthetic.md
+
+New, written for this repository: SKILL.md and this file.
+
+What was changed
+----------------
+
+The edit is heavy. The guides are about a third of the length of their
+sources, counted in bytes. The kinds of picture, the order of work (plan,
+layout, prompt, check, remedies), many of the choices and limits and some
+phrases are the sources'; most sentences are new.
+
+In every guide:
+
+  - The step that ran a generator is gone, with its script, its model
+    names and the paths of one assistant's directory.
+  - The colour section and the repeated style paragraph are gone from each
+    guide. The style is described once, in style-sheet.md.
+  - Requests for the manner of a named artist, magazine, web comic or
+    drawing program are gone, and neutral words take their place. SKILL.md
+    and comics.md give the reason.
+  - Names of social platforms, and claims about the best shape for each,
+    are gone.
+  - The examples are gone; several named products or people's sayings. The
+    one in editorial.md is new and made up.
+  - New: what the picture implies and must not, sources for facts, private
+    data, and the text that has to stand beside the picture.
+
+By file:
+
+  - annotated-screenshots: the option of generating a screenshot is
+    removed. How to redact, the file's metadata and the date of the
+    capture are new; the source already said to remove personal
+    information.
+  - aphorisms: finding the first source of a quotation, and preferring
+    real text, are new.
+  - comics: the wide strip's default shape is now a choice with a warning
+    for narrow screens.
+  - maps: two terrains that stood for the same quality are one, and water
+    has one treatment. The key that says what size and distance mean is
+    new.
+  - recipe-cards: a warning comes before its step; a card is tried before
+    it is published.
+  - sketchnotes: the limits did not agree (up to seven sections and eight
+    icons, but ten elements on a page); the count is now defined. Two
+    layouts with distinctive names, "popcorn" and "skyscraper", are left
+    out. The source names no origin for its layouts; the index of Mike
+    Rohde's The Sketchnote Handbook lists linear, radial, vertical, path,
+    modular, skyscraper and popcorn patterns
+    (https://ptgmedia.pearsoncmg.com/images/9780321857897/samplepages/0321857895.pdf).
+    The five kept are described here in new words.
+  - stats: the advice to round to a memorable number is replaced by a rule
+    that rounding must not change the claim. Colour no longer says good or
+    bad.
+  - timelines: even spacing must be marked as not to scale. Each date
+    needs a source.
+  - style-sheet: a blank form is new, and the source's own values are kept
+    as a named example. Its orange, #C85A2A, is replaced by #A8481F: the
+    first is 3.85:1 on the cream ground, below the 4.5:1 that WCAG 2.2 asks
+    of small text (1.4.3), and the second 5.28:1. The shares of colour are
+    said to be shares of the marks. Prompt words in one tool's option
+    syntax are removed.
+
+What was left out
+-----------------
+
+  - mermaid, technical-diagrams, frameworks, taxonomies and comparisons:
+    other skills of this module draw those, or a table does the work.
+  - visualize: it chose among the guides, which SKILL.md now does.
+  - The source's guide to one image model, its script and its package file.
+  - The source's guide on editing images (workflows/image-editing.md) and
+    its entry text (SKILL.md). Both are Jim Christian's, under the same
+    licence. The first is about changing an existing picture with a
+    generator, and the entry text here is new.
+
+An earlier copy of this skill had a different guide on editing images and
+a different entry text. Their author is not recorded, so neither is
+published and nothing here was taken from them.
