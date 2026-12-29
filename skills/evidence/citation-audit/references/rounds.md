@@ -27,7 +27,7 @@ For each citation: delivered or not; and whether the delivered source's own titl
 
 Matching, per quotation:
 
-1. **Exact** after normalisation: smart quotes, dashes, soft hyphens, non-breaking spaces (shared normaliser from `deep-research`), plus words rejoined across a line-break hyphen and star-pagination markers (`*123`, `[*12]`) dropped. Case is preserved: a quote that changes case without a bracket is not verbatim.
+1. **Exact** after normalisation: smart quotes, dashes, soft hyphens, non-breaking spaces (the normaliser that `uk-legal` also uses), plus words rejoined across a line-break hyphen and star-pagination markers (`*123`, `[*12]`) dropped. Case is preserved: a quote that changes case without a bracket is not verbatim.
 2. **Segmented**: if the quotation carries ellipses or bracketed alterations, each segment of three or more words must appear in the source in order. Out of order is not a match.
 3. **Fuzzy**: semi-global token alignment anchored on the quotation's rarest words. Similarity ≥ 0.97: *near-verbatim* (Tier 3). ≥ 0.75: *altered* (Tier 2) with the words the source has and the quote lacks, and any removed qualifier named. Adjust with `match --near` and `--altered`, and record why in the report scope.
 4. **Corpus search** below 0.75: a match in another delivered source makes it *misattributed* (Tier 3, a proofing note). Nowhere: *not found* (Tier 1).

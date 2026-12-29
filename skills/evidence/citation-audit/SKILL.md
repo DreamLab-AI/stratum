@@ -9,9 +9,9 @@ metadata:
   upstream_author: "Lee Czocher (Verity: the Hallucination Audit, MIT)"
   adaptation: "Domain-neutral port with an executable matcher; the Westlaw retrieval step generalised to any delivered source set."
 related_skills:
-  - deep-research
-  - web-researcher
-  - prose-sanitiser
+  - uk-legal
+  - eu-ai-act
+  - prose-review
 triggers:
   - hallucination audit
   - check the citations
