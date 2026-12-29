@@ -5,14 +5,20 @@ All notable changes to `generation-cache` are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); while the version is `0.x`, a
 change of the minor number may break callers.
 
-## [0.2.1] - unreleased
+## [0.2.1] - 2026-12-29
+
+### Changed
+
+- `sha256_file` and `ledger_spend` refuse anything but a regular file, with an error that
+  names the path and says `not a regular file`. **0.2.0 read a pipe that had a writer, and a
+  device.** A caller that passes a process substitution (`<(...)`), a piped `/dev/stdin` or
+  `/dev/null` now gets an error: write the data to a file first, or hash bytes in memory with
+  `sha256_hex`. No signature has changed. The command line already refused all of these.
 
 ### Fixed
 
-- `sha256_file` and `ledger_spend` waited for ever on a FIFO, and read a device as if it were
-  a file. Both now open without waiting (on Unix) and refuse anything but a regular file with
-  an error that names the path and says `not a regular file`. No signature has changed. The command line already
-  refused both.
+- `sha256_file` and `ledger_spend` waited for ever on a FIFO that nobody wrote to. On Unix
+  both now open without waiting.
 - The program panicked, with status 101, when standard error or standard output was full or
   had no reader. A message that cannot be written is now dropped and the exit status stands:
   1 for a miss, 2 for an error. Output that cannot be written, `--help` included, is an error
