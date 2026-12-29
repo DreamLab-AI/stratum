@@ -1,0 +1,15 @@
+{
+  "name": "stratum-web-guidance",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "engines": {"node": ">=22.13"},
+  "bin": {
+    "stratum-web-guidance": "guidance.mjs"
+  },
+  "scripts": {"test": "node --test"},
+  "dependencies": {
+    "modern-web-guidance": "1.0.0"
+  }
+}

@@ -1,0 +1,141 @@
+stratum-web-guidance 0.1.0
+First-party Stratum command, AGPL-3.0-only. Source-only.
+
+One program: stratum-web-guidance (list, search, retrieve, legacy-scan,
+pin). It is a launcher. It contains no code, no guide and no text of the
+package it reads, and that package is not in this repository.
+
+The package it reads, fetched from the npm registry when an image is built:
+
+    modern-web-guidance 1.0.0
+    https://registry.npmjs.org/modern-web-guidance/-/modern-web-guidance-1.0.0.tgz
+    sha512-vafIZwC8AS6QjM2yyoflZbnc7n3/TVOMLbEMRdPTwcFy0f9/Tq8s5rJQ8UIqRt2KPl9ixravyaMR4nTGuUrcmg==
+    published 10 November 2026; publisher field "GoogleChrome"
+    Apache License 2.0
+
+    source, as the registry and the package's own package.json name it:
+    https://github.com/GoogleChrome/modern-web-guidance-src
+    tag v1.0.0, commit 544c250575f7811d87fef8b1c064bc9571cbfb80, which
+    the registry records as the commit the package was built from
+
+    distribution, where the publisher offers the guides and its skill
+    file: https://github.com/GoogleChrome/modern-web-guidance
+    tag v1.0.0, commit 4dd968349e54ca45a05dd5c818fb035c9054b022. That
+    tree does not hold the index, the search module or the scanner that
+    this command loads.
+
+Neither repository was built here. What is pinned is the registry's
+tarball, by the digest above.
+
+"Modern Web Guidance" is its publisher's name for its project. It is used
+here only to identify the package, and this command has a descriptive name
+of its own. The publisher is not affiliated with this project and has not
+reviewed this launcher.
+
+The package holds its own LICENSE (the Apache License 2.0, SHA-256
+cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30) and a
+THIRD_PARTY_NOTICES file (SHA-256
+25181107e30dfdd5f884f25fa2e3a9df762027954873a7d2c27808e645f26b9e) for the
+nineteen libraries compiled into its scanner, under the MIT, BSD-2-Clause,
+ISC and Apache-2.0 licences. Neither file is copied here, because nothing
+of the package is. They are installed with it, at
+node_modules/modern-web-guidance/, and whoever passes on an image that
+holds the package passes them on with it. The package has no NOTICE file.
+
+Written in 2026 in the project Stratum was built for, as a 68-line Node
+adapter, and published here on 28 December 2026.
+
+Follows that adapter:
+
+- The four subcommands, their arguments and their output. With the
+  package installed, eight invocations (list, two searches, two
+  retrievals, three scans) printed the same bytes from both.
+- Reading the package's index and guide files directly, loading only its
+  search module and its scanner, and never its command line.
+- The two flags without which a preview guide is not printed, and the
+  first line a preview guide is printed under.
+- Rewriting the follow-up command in a scan's result to name this command.
+- Removing ENABLE_FILE_LOGGING from the environment.
+
+Differs from it:
+
+- Its first line removes NODE_OPTIONS and starts Node with the
+  permission model, and it refuses to run unless Node was started with
+  exactly those two options, NODE_OPTIONS is empty, Node reports every
+  other permission as denied, and a write it tries is refused. So
+  started, no file can be written and no program, worker or add-on
+  started. README.md lists what that check does not defend against;
+  the network is not restricted. The adapter ran unconfined; only its
+  tests used the permission model. Unconfined, the package's scanner runs
+  `git ls-files` in the folder it is given. In a checkout made for the
+  purpose, whose configuration named a file as git's `core.fsmonitor`
+  program, a scan through the adapter ran that file and a scan through
+  this command did not.
+- For the same reason a scan of a folder does not consult `.gitignore`,
+  and does not read through a symbolic link inside the folder. In the
+  same checkout the adapter reported a finding in a file outside the
+  folder, reached through a link that git listed; this command did not.
+- The path given to a scan is resolved before the scanner sees it, and
+  the result names the path as it was given.
+- The installed package's version, and the SHA-256 of each of the three
+  files about to be parsed or loaded, are compared with upstream.json
+  first, and a package whose package.json is missing or unreadable is
+  refused. The adapter checked none of this.
+- Names in the package's index must be plain words before one is used in
+  a file path.
+- The install leaves the package's own command line unlinked
+  (--no-bin-links).
+- Exit status 2 for a usage error; the adapter exited 1 for every error.
+  Messages are reworded, and text the caller typed is escaped in them.
+  `--help` and `pin` are new.
+- It refuses to run under a name ending in legacy-scan.mjs or
+  analyze.mjs, under which the package's scanner starts itself.
+- The second program of the adapter's directory, a page checker over the
+  parse5 package, is not here: it is `stratum-page-evidence` in
+  commands/toprank, in Rust. This package has one dependency.
+
+Not taken from the package:
+
+- Its command line (modern-web.mjs) with its install, setup and update
+  subcommands, and the reporter beside it (watchdog/main.js), which posts
+  usage events to https://play.googleapis.com/log. Its install runs
+  `npx -y skills add GoogleChrome/modern-web-guidance`. Read in the
+  package; this command loads neither file.
+- Its SKILL.md, which tells an agent to run
+  `npx -y modern-web-guidance@latest`, its plug-in manifests for editors and assistants, and a
+  second skill in the same package (chrome-extensions).
+
+Read, not run: the two modules this command loads were searched for the
+ways Node code reaches a network. The search module imports fs, path,
+zlib and url only. The scanner imports child_process, crypto,
+fs/promises, path, url and util; it contains no call to fetch and no
+import of http, https, http2, net, tls, dns or dgram, and the addresses
+in it are patterns that its rules look for in the files scanned. After
+one search and one scan in a single process, Node's list of loaded
+built-in modules held none of http, https, http2, tls or dns; it held
+net and dgram, which child_process loads.
+
+Not checked:
+
+- A run with no network available. No such sandbox was at hand. The
+  permission model does not restrict the network in Node 22.23.3 or
+  24.21.0: with it on, a connection attempt from each reached the socket
+  layer.
+- Versions 1.0.1 to 1.0.5 of the package, published between
+  16 November and 14 December 2026. Nothing later than 1.0.0 was read.
+- The correctness of any guide, or of the browser support a guide
+  states. The guides are a snapshot of 10 November 2026.
+- Whether the package's THIRD_PARTY_NOTICES is complete. The scanner
+  contains a TypeScript compiler, and that file does not name TypeScript.
+- Node 25 or later, and an `env` other than GNU coreutils 9.1.
+- The CI job itself. Its log for main on 28 December 2026 shows Node
+  24.24.0 on the image ubuntu-26.04; the tests were run here with
+  24.21.0.
+
+Validation when published here, 28 December 2026, Linux 7.3 x86-64, with
+Node 22.23.3 and again with Node 24.21.0: the eighteen tests with the
+package installed by `npm ci --offline --ignore-scripts --no-bin-links`
+from a cache that `npm pack modern-web-guidance@1.0.0` had filled from
+the registry; the fourteen that need no package, with nothing installed,
+as CI runs them; and deliberate faults put into copies of the launcher,
+one at a time, each of which a test caught.

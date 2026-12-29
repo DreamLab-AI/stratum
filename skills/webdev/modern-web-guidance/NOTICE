@@ -1,0 +1,52 @@
+modern-web-guidance
+===================
+
+This skill is a guide to using a third party's guides. Its text was written
+for Stratum, in the project Stratum was built for, and revised when it was
+published here on 28 December 2026. It is under this repository's licence,
+AGPL-3.0-only.
+
+What it describes:
+
+    modern-web-guidance 1.0.0, an npm package
+    https://registry.npmjs.org/modern-web-guidance/-/modern-web-guidance-1.0.0.tgz
+    sha512-vafIZwC8AS6QjM2yyoflZbnc7n3/TVOMLbEMRdPTwcFy0f9/Tq8s5rJQ8UIqRt2KPl9ixravyaMR4nTGuUrcmg==
+    Apache License 2.0, published 10 November 2026
+    source: https://github.com/GoogleChrome/modern-web-guidance-src
+    tag v1.0.0, commit 544c250575f7811d87fef8b1c064bc9571cbfb80
+    distribution: https://github.com/GoogleChrome/modern-web-guidance
+    tag v1.0.0, commit 4dd968349e54ca45a05dd5c818fb035c9054b022
+
+Nothing of that package is carried in this directory: no guide, no code,
+no licence file. The package is installed beside the command
+`stratum-web-guidance` (commands/web-guidance), with its own LICENSE and
+THIRD_PARTY_NOTICES, when a workspace image is built.
+
+The package holds a SKILL.md of its own. This skill is not that file and
+does not adapt it. It shares the subject, the package's subcommand names
+(search, retrieve, legacy-scan), the names of fields in the scanner's
+output, guide ids, and one example query, "light dismiss dialog", which
+that file also uses. Three pieces of advice here restate, in other words,
+advice that file gives: search with a few words for one capability,
+rephrase once before giving up, and check each finding against its
+keep and drop conditions. That file's instructions to run
+`npx -y modern-web-guidance@latest`, to run before every frontend task, and
+to end an answer with a section named after the product are not followed.
+
+The skill keeps the package's name as its own. The name describes the
+subject and is also the publisher's name for its project; it has been the
+name of this slot in the migration catalogue since before the skill was
+published. "Modern Web Guidance" is used here to identify the package. Its
+publisher is not affiliated with this project and has not reviewed this
+skill.
+
+The earlier private copy of this skill carried a copy of the Apache
+License 2.0 and a short provenance file. Neither is here: the skill
+carries nothing under that licence, and the provenance is this notice.
+Its file of routing examples named skills that are not published and is
+not here.
+
+Statements about the snapshot (208 guides, eight marked origin-trials and
+ten volatile, 33 with scanning rules) were counted from the package at the
+version above, and tests in commands/web-guidance hold them. They are not
+statements about any other version.
