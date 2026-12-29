@@ -1,0 +1,11 @@
+omitted   directory app
+mentioned directory docs in index.md
+mentioned directory src in index.md
+mentioned record    ADR-001 in how-to/run.md
+MISSING   record    ADR-002
+mentioned route     GET /api/world in index.md
+MISSING   route     POST /api/world/new
+MISSING   service   db-main
+mentioned service   web in how-to/run.md
+--omit nothing: no such part
+9 parts: 5 mentioned, 1 omitted, 3 missing, in 2 documents. A mention is the name written anywhere in a document. It does not show that the part is explained.

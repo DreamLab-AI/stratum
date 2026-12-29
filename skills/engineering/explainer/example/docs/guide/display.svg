@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" font-family="sans-serif" font-size="16" text-anchor="middle">
+  <title>What the display shows</title>
+  <defs>
+    <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#202c30"/>
+    </marker>
+  </defs>
+  <g fill="#ffffff" stroke="#202c30" stroke-width="2">
+    <rect x="10" y="75" width="130" height="50"/>
+    <rect x="220" y="75" width="170" height="50" rx="25"/>
+    <rect x="500" y="15" width="130" height="50"/>
+    <rect x="500" y="135" width="130" height="50"/>
+  </g>
+  <g fill="none" stroke="#202c30" stroke-width="2" marker-end="url(#tip)">
+    <path d="M140 100H218"/>
+    <path d="M390 90 498 45"/>
+    <path d="M390 110 498 155"/>
+  </g>
+  <g fill="#202c30">
+    <text x="75" y="106">Seconds left</text>
+    <text x="305" y="106">A whole minute?</text>
+    <text x="565" y="46">Minutes</text>
+    <text x="565" y="166">Seconds</text>
+    <text x="440" y="52">yes</text>
+    <text x="440" y="158">no</text>
+  </g>
+</svg>

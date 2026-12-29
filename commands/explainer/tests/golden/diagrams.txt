@@ -1,0 +1,4 @@
+docs/diagrams/core/lanes.md: Lanes: 2 diagrams, 3 source files named, at revision abcdef1
+  no such file in the checkout: ../../out
+  no such file in the checkout: src/gone.ts
+docs/diagrams: 3 diagram sources (.mmd 1, dot 1, mermaid 1), 1 picture file. Nothing was drawn, and no diagram was compared with the code.

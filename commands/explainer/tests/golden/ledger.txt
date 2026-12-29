@@ -1,0 +1,11 @@
+line 3: src/lanes.ts:2-3
+  | export function routeLane(a) {
+  |   const target = 1;
+line 3: src/lanes.ts:7-7
+  | const MAX_LANES = 3;
+line 4: FAULT src/lanes.ts:13-13: not in the file, which has 12 lines
+line 5: FAULT src/lanes.ts:x: the part after the colon is not 3, 3-5 or 3-5,9
+line 6: FAULT ../docs/index.md:1: not a relative path inside the root
+line 7: not read as a reference: key: value
+line 7: not read as a reference: https://example.org:80/
+2 ranges found in the checkout, 3 faults. The lines exist. Whether they say what the claim says is for a reader to judge.

@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "stratum-explainer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Local checks and a static site build for documents that explain a product from its repository: source references, links, reader wording, coverage and inventories, offline"
+repository = "https://github.com/DreamLab-AI/stratum"
+license = "AGPL-3.0-only"
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+quick-xml = { version = "0.43", default-features = false }
+regex = "1"
+rustix = { version = "1", features = ["fs"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"

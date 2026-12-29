@@ -1,0 +1,42 @@
+{
+  "check": "prose",
+  "files": [
+    {
+      "file": "docs/index.md",
+      "phrases": [
+        {
+          "group": "self",
+          "line": 14,
+          "phrase": "this page"
+        },
+        {
+          "group": "filler",
+          "line": 14,
+          "phrase": "delves"
+        },
+        {
+          "group": "emphasis",
+          "line": 14,
+          "phrase": "the actual renderer"
+        },
+        {
+          "group": "evidence",
+          "line": 14,
+          "phrase": "verified"
+        },
+        {
+          "group": "filler",
+          "line": 14,
+          "phrase": "leverage"
+        }
+      ],
+      "words": 51
+    },
+    {
+      "file": "docs/how-to/run.md",
+      "phrases": [],
+      "words": 14
+    }
+  ],
+  "found": 5
+}

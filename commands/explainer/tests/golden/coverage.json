@@ -1,0 +1,83 @@
+{
+  "check": "coverage",
+  "not_read": [],
+  "note": "A mention is the name written anywhere in a document. It does not show that the part is explained.",
+  "parts": [
+    {
+      "documents": [],
+      "documents_not_listed": 0,
+      "kind": "directory",
+      "name": "app",
+      "state": "omitted"
+    },
+    {
+      "documents": [
+        "index.md"
+      ],
+      "documents_not_listed": 0,
+      "kind": "directory",
+      "name": "docs",
+      "state": "mentioned"
+    },
+    {
+      "documents": [
+        "index.md"
+      ],
+      "documents_not_listed": 0,
+      "kind": "directory",
+      "name": "src",
+      "state": "mentioned"
+    },
+    {
+      "documents": [
+        "how-to/run.md"
+      ],
+      "documents_not_listed": 0,
+      "kind": "record",
+      "name": "ADR-001",
+      "state": "mentioned"
+    },
+    {
+      "documents": [],
+      "documents_not_listed": 0,
+      "kind": "record",
+      "name": "ADR-002",
+      "state": "missing"
+    },
+    {
+      "documents": [
+        "index.md"
+      ],
+      "documents_not_listed": 0,
+      "kind": "route",
+      "name": "GET /api/world",
+      "state": "mentioned"
+    },
+    {
+      "documents": [],
+      "documents_not_listed": 0,
+      "kind": "route",
+      "name": "POST /api/world/new",
+      "state": "missing"
+    },
+    {
+      "documents": [],
+      "documents_not_listed": 0,
+      "kind": "service",
+      "name": "db-main",
+      "state": "missing"
+    },
+    {
+      "documents": [
+        "how-to/run.md"
+      ],
+      "documents_not_listed": 0,
+      "kind": "service",
+      "name": "web",
+      "state": "mentioned"
+    }
+  ],
+  "unknown_omissions": [
+    "nothing"
+  ]
+}

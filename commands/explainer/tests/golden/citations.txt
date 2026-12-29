@@ -1,0 +1,28 @@
+17 citations in 2 documents
+     2  name-in-range   the cited lines hold the name
+     2  part-in-range   the cited lines hold the last part of the name
+     2  inside-block    the cited lines seem to be inside the block of that name
+     1  file            the link names the cited file, which exists
+     1  prose           the link names nothing that can be looked for
+     3  name-elsewhere  the file holds the name, the cited lines do not
+     1  name-absent     the file does not hold the name
+     1  bad-range       the cited lines are not in the file
+     4  bad-reference   the reference cannot be followed
+index.md:8: bad-reference: `](src:` here is not part of a Markdown link: write a space in a path as %20, and leave a blank line after an HTML tag
+index.md:4: name-in-range [routeLane](src:src/lanes.ts#L2-L5)
+index.md:4: inside-block [routeLane](src:src/lanes.ts#L3-L4): routeLane seems to run from line 2 to 5
+index.md:4: name-elsewhere [routeLane](src:src/lanes.ts#L7): routeLane is first on line 2
+index.md:5: part-in-range [Verdict.newlyFailing](src:src/lanes.ts#L9): only newlyFailing
+index.md:5: part-in-range [`other.newlyFailing`](src:src/lanes.ts#L9): only newlyFailing
+index.md:5: name-absent [`missing`](src:src/lanes.ts#L1): missing is not in the file
+index.md:6: name-in-range [`GET /api/world`](src:src/lanes.ts#L11)
+index.md:6: name-elsewhere [`GET /api/world`](src:src/lanes.ts#L12): /api/world is first on line 11
+index.md:6: file [lanes.ts](src:src/lanes.ts)
+index.md:7: prose [the gate](src:src/lanes.ts#L1-L2)
+index.md:7: name-elsewhere [`tick`](src:src/tick.py#L5): tick is first on line 1
+index.md:7: inside-block [`tick`](src:src/tick.py#L2-L3): tick seems to run from line 1 to 3
+index.md:8: bad-reference [x](src:src/none.ts#L1): no such file
+index.md:8: bad-range [x](src:src/lanes.ts#L12-L13): the file has 12 lines
+index.md:8: bad-reference [x](src:src/lanes.ts#3): the part after # is not L3 or L3-L5
+index.md:8: bad-reference [x](src:../docs/index.md): not a relative path inside the root
+9 faults. 1 citation has no name to look for. This shows where a name is written, not what the code does: read every cited range against its sentence.

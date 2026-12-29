@@ -68,6 +68,12 @@ class = "toolchain"
 commands = ["stratum-candidates"]
 
 [[skill]]
+name = "explainer"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-explainer"]
+
+[[skill]]
 name = "lazy-fetch"
 action = "keep"
 class = "toolchain"

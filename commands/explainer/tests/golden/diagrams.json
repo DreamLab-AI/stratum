@@ -1,0 +1,29 @@
+{
+  "check": "diagrams",
+  "directory": "docs/diagrams",
+  "documents": [
+    {
+      "diagrams": 2,
+      "file": "docs/diagrams/core/lanes.md",
+      "revision": "abcdef1",
+      "sources": [
+        "../../out",
+        "src/gone.ts",
+        "src/lanes.ts"
+      ],
+      "sources_not_found": [
+        "../../out",
+        "src/gone.ts"
+      ],
+      "title": "Lanes"
+    }
+  ],
+  "not_read": [],
+  "note": "Nothing was drawn, and no diagram was compared with the code.",
+  "picture_files": 1,
+  "sources_by_kind": {
+    ".mmd": 1,
+    "dot": 1,
+    "mermaid": 1
+  }
+}

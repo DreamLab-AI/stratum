@@ -1,0 +1,7 @@
+index.md:8: src:src/lanes.ts#3: the part after # is not L3 or L3-L5
+index.md:16: how-to/run.md#third-step: no heading there has that fragment
+index.md:16: gone.md: no such file
+index.md:16: javascript:alert(1): only http, https, mailto and src addresses are used
+index.md:16: ../repo/compose.yml: the path climbs out of the documents
+index.md:18: https://example.org/p.png: a picture is not loaded from another host
+2 documents: 6 local, 1 external (not opened), 15 to source (see citations), 6 faults

@@ -1,0 +1,11 @@
+{
+  "check": "diagrams",
+  "directory": null,
+  "looked_for": [
+    "docs/diagrams",
+    "docs/diagram",
+    "docs/architecture/diagrams",
+    "docs/design/diagrams",
+    "diagrams"
+  ]
+}

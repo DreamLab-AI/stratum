@@ -1,0 +1,156 @@
+{
+  "check": "citations",
+  "citations": [
+    {
+      "detail": "`](src:` here is not part of a Markdown link: write a space in a path as %20, and leave a blank line after an HTML tag",
+      "file": "index.md",
+      "line": 8,
+      "target": "",
+      "verdict": "bad-reference",
+      "words": ""
+    },
+    {
+      "detail": "",
+      "file": "index.md",
+      "line": 4,
+      "target": "src:src/lanes.ts#L2-L5",
+      "verdict": "name-in-range",
+      "words": "routeLane"
+    },
+    {
+      "detail": "routeLane seems to run from line 2 to 5",
+      "file": "index.md",
+      "line": 4,
+      "target": "src:src/lanes.ts#L3-L4",
+      "verdict": "inside-block",
+      "words": "routeLane"
+    },
+    {
+      "detail": "routeLane is first on line 2",
+      "file": "index.md",
+      "line": 4,
+      "target": "src:src/lanes.ts#L7",
+      "verdict": "name-elsewhere",
+      "words": "routeLane"
+    },
+    {
+      "detail": "only newlyFailing",
+      "file": "index.md",
+      "line": 5,
+      "target": "src:src/lanes.ts#L9",
+      "verdict": "part-in-range",
+      "words": "Verdict.newlyFailing"
+    },
+    {
+      "detail": "only newlyFailing",
+      "file": "index.md",
+      "line": 5,
+      "target": "src:src/lanes.ts#L9",
+      "verdict": "part-in-range",
+      "words": "`other.newlyFailing`"
+    },
+    {
+      "detail": "missing is not in the file",
+      "file": "index.md",
+      "line": 5,
+      "target": "src:src/lanes.ts#L1",
+      "verdict": "name-absent",
+      "words": "`missing`"
+    },
+    {
+      "detail": "",
+      "file": "index.md",
+      "line": 6,
+      "target": "src:src/lanes.ts#L11",
+      "verdict": "name-in-range",
+      "words": "`GET /api/world`"
+    },
+    {
+      "detail": "/api/world is first on line 11",
+      "file": "index.md",
+      "line": 6,
+      "target": "src:src/lanes.ts#L12",
+      "verdict": "name-elsewhere",
+      "words": "`GET /api/world`"
+    },
+    {
+      "detail": "",
+      "file": "index.md",
+      "line": 6,
+      "target": "src:src/lanes.ts",
+      "verdict": "file",
+      "words": "lanes.ts"
+    },
+    {
+      "detail": "",
+      "file": "index.md",
+      "line": 7,
+      "target": "src:src/lanes.ts#L1-L2",
+      "verdict": "prose",
+      "words": "the gate"
+    },
+    {
+      "detail": "tick is first on line 1",
+      "file": "index.md",
+      "line": 7,
+      "target": "src:src/tick.py#L5",
+      "verdict": "name-elsewhere",
+      "words": "`tick`"
+    },
+    {
+      "detail": "tick seems to run from line 1 to 3",
+      "file": "index.md",
+      "line": 7,
+      "target": "src:src/tick.py#L2-L3",
+      "verdict": "inside-block",
+      "words": "`tick`"
+    },
+    {
+      "detail": "no such file",
+      "file": "index.md",
+      "line": 8,
+      "target": "src:src/none.ts#L1",
+      "verdict": "bad-reference",
+      "words": "x"
+    },
+    {
+      "detail": "the file has 12 lines",
+      "file": "index.md",
+      "line": 8,
+      "target": "src:src/lanes.ts#L12-L13",
+      "verdict": "bad-range",
+      "words": "x"
+    },
+    {
+      "detail": "the part after # is not L3 or L3-L5",
+      "file": "index.md",
+      "line": 8,
+      "target": "src:src/lanes.ts#3",
+      "verdict": "bad-reference",
+      "words": "x"
+    },
+    {
+      "detail": "not a relative path inside the root",
+      "file": "index.md",
+      "line": 8,
+      "target": "src:../docs/index.md",
+      "verdict": "bad-reference",
+      "words": "x"
+    }
+  ],
+  "documents": 2,
+  "faults": 9,
+  "not_read": [],
+  "note": "This shows where a name is written, not what the code does: read every cited range against its sentence.",
+  "tally": {
+    "bad-range": 1,
+    "bad-reference": 4,
+    "file": 1,
+    "inside-block": 2,
+    "name-absent": 1,
+    "name-elsewhere": 3,
+    "name-in-range": 2,
+    "part-in-range": 2,
+    "prose": 1
+  }
+}
