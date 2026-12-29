@@ -1,0 +1,367 @@
+; pairs for stratum-uiux contrast and for contrast.awk
+#1b2a3a #ffffff body text on the page
+#5f6b7a #ffffff muted caption
+#ffffff #1d5fa8 label on the save button
+
+#000 #fff black on white
+#FFF #000 white on black, in capitals
+#000000 #000000 black on black
+#fff #ffffff white on white, both lengths
+#777 #fff 4.47: under 4.5
+#767676 #fff 4.54: over 4.5
+#949494 #fff 3.03: over 3
+#959595 #fff 2.99: under 3
+#fff #777 the same pair, the other way round
+#6B7280 #FfFfFf mixed case
+#2563eb	#ffffff	divided by tabs
+  #0a0a0a   #0b0b0b    several   spaces	and a tab
+	#010101 #000 the linear branch
+#0a0a0a #0b0b0b either side of 0.04045
+#abc #def
+#123456 #654321 café → naïve label
+#fff #000 ; a semicolon after the colours is a label
+   ; an indented comment
+;#000 #fff a pair that is commented out
+#ffffff80 #000000 alpha, eight digits
+#fff8 #000 alpha, four digits
+#000 #ffffff80 alpha in the background
+red #ffffff a colour name
+#000 white a colour name in the background
+transparent transparent
+rgb(0,0,0) #fff a function
+rgb(0, 0, 0) #ffffff a function with spaces
+hsl(0,0%,0%) #fff
+oklch(0.5 0.1 20) #fff
+#12345g #fff a letter that is not a digit
+#ggg #000
+#12 #fff two digits
+#12345 #fff five digits
+#1234567 #fff seven digits
+# #fff a hash alone
+#fff, #000 a trailing comma
+#fff,#000
+#fff #000, a comma after the second
+#fff
+000000 ffffff no hash
+0x000000 0xffffff
+; 320 pairs drawn with SplitMix64 from one seed
+#139ea4 #aF6ca9
+#0B2373 #059317
+#4bb051 #e73733
+#98A #5F759f drawn 4
+#c679eD #25F583
+#E5Aa80 #546
+#98142e	#0916f1 drawn 7
+#1492ea #94D3fB drawn 8
+#A6B65d #9f167A drawn 9
+#0eadEC #cbB4EC
+#47F #1e7c08
+#B662D3 #261865
+#63102C #90B660
+#054431	#29ef67
+#01A339 #3d9f63
+#48D253 #329d51
+#b9A623 #eFa28d
+#D7d	#BFa
+#959 #3a3 drawn 19
+#e5C3dC #8B5
+#a8402B #793Ca9 drawn 21
+#334 #CcD
+#68404C #FdF drawn 23
+#612607 #2dd309
+#0b8 #f37608
+#38C4Fa	#ab81D9 drawn 26
+#2e11D7	#78c
+#120 #b7E
+#737BdE #7A4
+#60ed3d #caC2ED
+#5c45b6 #CA67c4 drawn 31
+#65016A #F421C0 drawn 32
+#0F84D9 #bC776c
+#262e67 #89aDC7 drawn 34
+#7056e2 #401010
+#51d678 #43c749 drawn 36
+#535026 #7F1849 drawn 37
+#Cf863C #E2e938 drawn 38
+#5C3	#97EFa5
+#4E6A8A #CD84c3
+#45B475 #43cf5C drawn 41
+#2158De #684107
+#1EFf01 #858359
+#149D37 #D5C
+#b88 #E297b5
+#9B7536	#724ce5
+#e72c7a #f1fA39
+#BAC090	#9C7b69
+#D7D722 #6ab
+#b24Ba6 #156 drawn 50
+#eC65de #632 drawn 51
+#5F0337 #5a195A
+#C601A3 #5A159e drawn 53
+#Bc7 #061A57 drawn 54
+#555753 #f5FE72 drawn 55
+#CE1 #F52
+#764cc6	#650
+#895CD9 #aC05F2
+#A9Af9B #2831D2
+#Bb9c29 #F53DCf
+#740 #056 drawn 61
+#3Ba933	#078
+#E35eF6 #1e7672
+#26d #fbc6A5
+#b8A #5b39f8 drawn 65
+#9c3 #FBa84a
+#6dbf51 #B41F3C
+#1d9DE9 #c0F435
+#2E25fd #6c7A45
+#2e1456 #9D755c drawn 70
+#075	#0e4873
+#0107dE #5fe85C
+#e1a00B	#9a6baE
+#B3F #f8265F
+#8eFE60 #b7A
+#032B85 #042a69
+#7D6 #50385e
+#8f1EAE #cA6764
+#CBcCCb #6dD588
+#e51f39	#92F401
+#95f #631026 drawn 81
+#69f09d #f42AcF
+#A3Db61 #9Db
+#671bcb #a87750
+#BDD6B8 #cB6
+#946064	#290
+#a1f #669
+#c94DA3 #1F20B1
+#112	#6D180F
+#4E7F54	#A9c7AC
+#e5B96E #78d4E9 drawn 91
+#3cf #cc5b35 drawn 92
+#284141 #4d7
+#3F31A7	#F45438
+#7819f9	#9477F6
+#616c28 #84e324
+#4cFb00 #e2d572 drawn 97
+#2654a5 #63e4d2
+#45106d	#06d
+#2F1 #729
+#24C814	#622EC5
+#5038Db	#362 drawn 102
+#EDd097 #379
+#8C5505 #352797
+#FBd930	#EB1Fb2 drawn 105
+#915680 #8f7e39
+#83eB69 #072B0A
+#9F078c #249
+#9B6830 #Fc4
+#aa9	#153C7d
+#DC5De0 #5b4581
+#6E2c2A #04E5b7
+#56E577 #ccb
+#7055b9 #78f drawn 114
+#2fdeF6	#CF5
+#e1694e #61Afe3
+#11B #0b0D64
+#A370c4 #E9d055
+#61aAAa #5EE0Bd
+#93b140	#23f72B
+#3860F1	#10e2a1
+#D31D63 #1d6153 drawn 122
+#9a6621	#6E309f drawn 123
+#962907	#89b
+#BCC #E31E71
+#bFBC9D	#562bF0 drawn 126
+#Bb5945 #27f31c
+#Fe961b #db8
+#E84331 #4f9cB2
+#84Df9f	#309 drawn 130
+#73F #Fb7b32
+#56d490 #AD4A71
+#7e02B1 #aC2
+#1cEDF0 #093Fe8 drawn 134
+#8cBF7c #2C5
+#E8d6Dc #D5E
+#1D9750 #980
+#9A63bF	#2c6063
+#4def2c #740Af0
+#827211 #85AAff
+#40e	#3a3fe1
+#baca6C	#B12 drawn 142
+#EeE072 #7adabA
+#df43AC #46fAD6 drawn 144
+#bE140A #8997fc
+#E06 #d9f70e
+#75d #0d659E
+#618524 #3361ed drawn 148
+#e61A1C #db6
+#6c04f2 #b8e3A8
+#FBB7A9	#7c4400 drawn 151
+#dF4727 #D00a60
+#98871B #D99
+#4F2342 #40CAA2 drawn 154
+#10B #17d
+#9ca305 #971322 drawn 156
+#592710 #34A984 drawn 157
+#1Da #263fFc
+#170682 #01ce6C drawn 159
+#83C #33806b drawn 160
+#2d6A29 #407B8b drawn 161
+#E03D73 #5EA540
+#7eD624 #76E
+#2e7	#F30
+#E10B48 #07C
+#52b197 #8aAFb3
+#6e3431 #B2180F
+#2B113C #25f4A2 drawn 168
+#04E	#0D42dD drawn 169
+#a3863f #934ab2
+#4597D5 #8bc
+#6A282A #06F9bd drawn 172
+#98eC43 #798
+#6aB8a1 #46E drawn 174
+#82B6Bb #74b
+#342e86	#215E14
+#5cEE9d #Da94a2
+#25fFC1 #6a3 drawn 178
+#d87Cdc #0e0022 drawn 179
+#2DB9d1 #C26
+#52DCcD	#18b42C
+#03e4a9	#059F40
+#F87055 #0977f5
+#1aC6Fd #C9e058 drawn 184
+#E8Cb41	#06152B
+#131d99 #201 drawn 186
+#ca4081	#5c5502 drawn 187
+#9Aa #1E2726
+#9C34D6 #035EDd
+#f2610b #4bc89F
+#43F90f	#EBCAbc
+#692	#c29 drawn 192
+#C9bf24 #d29614 drawn 193
+#584c0F #5A8078 drawn 194
+#24ae0d #b73119
+#5cA9f6	#3E1
+#123E6B #D42C5B
+#6759AD	#E82863
+#138693	#56b6af
+#3ddbe5 #5573d6
+#e9c #B71 drawn 201
+#F6210d	#E00Bef drawn 202
+#242bcd #1ce
+#87ad9D #F30BCf
+#9e2730 #Ec1 drawn 205
+#98DfCd	#9f6640
+#C1CeCc #3e908d
+#5f9869 #D99188 drawn 208
+#4eCCc1 #477212 drawn 209
+#4bBc8E #1A45f8 drawn 210
+#a2970c #3a1F48
+#fa1	#940549 drawn 212
+#c7177C	#64bAe3
+#0b0	#C7652F
+#858368 #e3AaC5 drawn 215
+#6d9D0e #Eca3bd
+#2DE #38186F
+#33E #B4a4E2
+#Caa7D0 #b27
+#9B8ef6 #768ac6
+#FbfCe6 #9Af789
+#c6b940 #167054
+#91a #a870B3 drawn 223
+#24a716 #cde354
+#2E9 #1142eB
+#45c440 #EF7990
+#5f13AC #b8Eb00
+#bc4e6E #7c2C8B
+#3E98d5	#5d5253
+#B8e #6D32d7
+#632465 #c2a drawn 231
+#D6bEd2 #035bdc
+#261 #c84A1B
+#dbbF33 #17B drawn 234
+#0771b0 #41b
+#853FBe #888260 drawn 236
+#48dBDA #6158Ff
+#438098 #0E3 drawn 238
+#32AAe4 #861 drawn 239
+#142774 #Ce0AeB drawn 240
+#104 #B9a drawn 241
+#87BA47 #7924f1
+#B0B #CFe20E
+#b5D437 #d4cDd6
+#eB3cdc #b533d0
+#5EE601 #644A2A drawn 246
+#b36EF7	#7a9013
+#a1989D #28f
+#3EC48E #720 drawn 249
+#611 #e906F5
+#A984E3 #177D8e
+#e4D8CA #65260f
+#89e #a2D drawn 253
+#A91e51 #1B56a9 drawn 254
+#b09 #c0F922
+#Ff92b6	#4a6259
+#272	#2c4444
+#53A14a #261F33
+#3EC5c0 #77480e
+#142 #260A3c
+#E28a07 #f0F328
+#963c26 #40C07c drawn 262
+#5B0 #8fE
+#A8167F #9B1
+#30C #0Aa drawn 265
+#d39FC0 #6bdb87 drawn 266
+#4D1B59 #a7B4Be drawn 267
+#7AF25E #c18 drawn 268
+#fDb9bf #330 drawn 269
+#Cbc0CB	#bFaF4c
+#BCD #39c
+#3d234F	#9d4 drawn 272
+#7B22c2 #075b84 drawn 273
+#cAcC64 #488
+#C2109D #1D17C4
+#70FD2C #548057
+#E2D895	#57c8ce
+#EC7ea4 #19A767
+#F22c18 #372A2F
+#7b0f4F #cE4 drawn 280
+#1CC #a33d60 drawn 281
+#AeEf0E	#952E26
+#96bCCB	#6f3ecc drawn 283
+#db96EA	#50C577
+#56ba74	#09aD36
+#107 #Ee7a80
+#D1d #61e110
+#27e831	#67e002
+#4D147A #CA73c9 drawn 289
+#0Dd2f0 #742b5b drawn 290
+#25a882 #a877b6
+#996 #2BDAd0 drawn 292
+#c3308C #7106C6
+#A14A57	#2Ea8c3 drawn 294
+#DdCDE3 #d6b3fE drawn 295
+#98c078	#97B87d
+#75D #22d6d7
+#e0d94a #eAE8F1
+#b0eE21	#D03 drawn 299
+#1Bf #C50 drawn 300
+#FA328F #5b9Ba4
+#294 #d2A99B
+#39B350 #14F drawn 303
+#A35594 #F9Ffa8 drawn 304
+#1520d4 #C92E60
+#2BF38f	#52b8B5 drawn 306
+#eef199 #9D5AAa drawn 307
+#1125f2	#95FC31 drawn 308
+#fa60C1 #d82
+#E6AAfa #74FeBD drawn 310
+#7332d4 #5B7019 drawn 311
+#1fA #20799f
+#441BBf #41E783
+#DB8069	#de9E3b
+#7Ab997 #5De848
+#796 #81d
+#020E53 #28ff5a drawn 317
+#0D1705	#bEC drawn 318
+#Ac1D37 #E4AEBd
+#b53c20 #F2c647

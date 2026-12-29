@@ -22,14 +22,25 @@
 # "non-text" the 3:1 of 1.4.11. Each is "pass" or "FAIL" on the unrounded
 # ratio. Whether a criterion applies to the pair is for the reader to say.
 #
-# Portable awk only (no strtonum, no gensub). Checked with mawk 1.3.4 and
-# gawk 5.4.1; gawk --lint reports nothing about the program.
+# Portable awk only (no strtonum, no gensub, no tolower). Checked with
+# mawk 1.3.4 and gawk 5.4.1. gawk --lint reports nothing about the program,
+# and on the files it was checked with only that an empty file is empty.
+# A NUL byte in a colour field makes the line "unchecked" under both.
+#
+# `stratum-uiux contrast` (commands/uiux in the Stratum repository) is the
+# same calculation in Rust and prints the same table. The skill uses it
+# where it is installed, and this script where it is not.
 
+# The value of two hexadecimal digits, or -1. Each character is looked up
+# by itself: tolower() is not used, because mawk 1.3.4 returns bytes of an
+# earlier string after a NUL byte in its argument.
 function hexval(s,    i, c, d, v) {
+    if (length(s) != 2) return -1
     v = 0
-    for (i = 1; i <= length(s); i++) {
+    for (i = 1; i <= 2; i++) {
         c = substr(s, i, 1)
         d = index("0123456789abcdef", c)
+        if (d == 0) d = index("0123456789ABCDEF", c)
         if (d == 0) return -1
         v = v * 16 + d - 1
     }
@@ -43,15 +54,15 @@ function channel(v,    c) {
 }
 
 # Sets RGB[1..3]; returns 0 when the colour is not #rgb or #rrggbb.
-function parse(colour,    s, i, v) {
-    s = tolower(colour)
+function parse(colour,    s, len, i, v) {
+    s = colour ""
+    len = length(s)
+    if (len != 4 && len != 7) return 0
     if (substr(s, 1, 1) != "#") return 0
-    s = substr(s, 2)
-    if (length(s) == 3)
-        s = substr(s, 1, 1) substr(s, 1, 1) substr(s, 2, 1) substr(s, 2, 1) substr(s, 3, 1) substr(s, 3, 1)
-    if (length(s) != 6) return 0
+    if (len == 4)
+        s = "#" substr(s, 2, 1) substr(s, 2, 1) substr(s, 3, 1) substr(s, 3, 1) substr(s, 4, 1) substr(s, 4, 1)
     for (i = 1; i <= 3; i++) {
-        v = hexval(substr(s, 2 * i - 1, 2))
+        v = hexval(substr(s, 2 * i, 2))
         if (v < 0) return 0
         RGB[i] = v
     }

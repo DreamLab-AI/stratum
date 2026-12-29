@@ -1,6 +1,6 @@
 # Checks on the source
 
-These run on the project's files and need no browser. They were run on 29 December 2026 on a small set of files made to hold the cases each is meant to find and some it must leave alone, and each printed those cases and nothing else. They were run with two programs as `grep`: GNU grep 3.8, and the ugrep 7.8.4 that a coding harness supplies in place of `grep`, which that harness starts with `--ignore-files --hidden -I` and which therefore skips any file a `.gitignore` names. The contrast script was run with mawk 1.3.4 and with gawk 5.4.1. The commands need a `grep` that has `-r`, `-E`, `-o`, `-L`, `--null` and `--include`, an `xargs` that has `-0` and `-r`, and `sort`, `uniq`, `comm`, `tr` and `awk`. The harness passes a command that has `--null` to the system's `grep`, so for the language check ugrep was run by its own path. No other `grep` or `xargs` was tried, BusyBox's among them.
+These run on the project's files and need no browser. They were run on 29 December 2026 on a small set of files made to hold the cases each is meant to find and some it must leave alone, and each printed those cases and nothing else. They were run with two programs as `grep`: GNU grep 3.8, and the ugrep 7.8.4 that a coding harness supplies in place of `grep`, which that harness starts with `--ignore-files --hidden -I` and which therefore skips any file a `.gitignore` names. The contrast script was run with mawk 1.3.4 and with gawk 5.4.1, and the contrast command, `stratum-uiux contrast` of version 0.4.0, was compared with the script under both the same day. The commands need a `grep` that has `-r`, `-E`, `-o`, `-L`, `--null` and `--include`, an `xargs` that has `-0` and `-r`, and `sort`, `uniq`, `comm` and `tr`; the contrast pass needs `stratum-uiux`, or without it `awk`. The harness passes a command that has `--null` to the system's `grep`, so for the language check ugrep was run by its own path. No other `grep` or `xargs` was tried, BusyBox's among them.
 
 If your `grep` honours `.gitignore`, as that harness's does, a source file the project ignores is not searched: say so in the report, or run the system's own `grep` by its path.
 
@@ -118,10 +118,10 @@ Write the pairs that occur together, foreground first, one to a line, with a not
 #ffffff #1d5fa8 label on the save button
 ```
 
-and compute them:
+and compute them. Where `stratum-uiux` is installed, at version 0.4.0 or later:
 
 ```sh
-awk -f scripts/contrast.awk pairs.txt
+stratum-uiux contrast < pairs.txt
 ```
 
 ```
@@ -131,11 +131,27 @@ ratio	text	large	non-text	fg	bg	label
 6.45	pass	pass	pass	#ffffff	#1d5fa8	label on the save button
 ```
 
-`text` is the 4.5:1 of 1.4.3, `large` its 3:1 for large-scale text, `non-text` the 3:1 of 1.4.11; [criteria](criteria.md) has the definitions. Which column applies to a pair is yours to say: the script does not know whether a colour is text, a border or decoration. The path is relative to the skill's directory; give the full path when you run it from the project.
+`text` is the 4.5:1 of 1.4.3, `large` its 3:1 for large-scale text, `non-text` the 3:1 of 1.4.11; [criteria](criteria.md) has the definitions. The ratio is cut to two decimal places and never rounded up, and each `pass` or `FAIL` is decided before it is cut. Which column applies to a pair is yours to say: the calculation does not know whether a colour is text, a border or decoration.
+
+The command reads the pairs from standard input and opens no file: `stratum-uiux contrast pairs.txt` would read the file's name as a pair and report it as unchecked. A pair or two can be given as arguments instead, each line as one quoted argument, because an unquoted `#` starts a comment in a shell:
+
+```sh
+stratum-uiux contrast '#5f6b7a #ffffff muted caption'
+```
+
+This skill does not require the command. Where `command -v stratum-uiux` prints nothing, or the command is older than 0.4.0 (it then answers `error: unrecognized subcommand 'contrast'`, prints no table and exits with status 2), the script beside this guide reads the same file and prints the same table:
+
+```sh
+awk -f scripts/contrast.awk pairs.txt
+```
+
+The path is relative to the skill's directory; give the full path when you run it from the project. On the 362 pair lines kept with the command's tests, and on 136,656 more pairs and 180,000 damaged lines made for the comparison, the command printed byte for byte what the script prints under mawk 1.3.4 and under gawk 5.4.1. The two differ on purpose in what they do with input that is not plain text: the command never prints as it is a character that cannot be seen, that is blank without being the ASCII space, or that acts on a terminal (a byte order mark, a carriage return, an escape, a direction override, a no-break space), and writes it as `\u{...}` in the table, where the script prints it as it is; and it refuses, with nothing computed, input that is not UTF-8 or is over 1 MiB or 10,000 pairs. Prefer the command where you have it, for that reason: a pairs file copied from a page or a document can hold such characters, and with the script you would not see them. Say in the report which of the two computed the pairs.
 
 What it cannot do, and what to report then:
 
-- Only `#rgb` and `#rrggbb` are computed. Any other form is printed as `unchecked` and the exit status is 2. A file with no pair in it ends with `nothing checked: no colour pair was read` and the same status, so an empty list cannot pass for a clean one. Convert the colour first with a tool you trust and say which, or report the pair as not measured.
+- Only `#rgb` and `#rrggbb` are computed. Any other form is printed as `unchecked` and the exit status is 2, from the command and from the script alike; the status is 0 when every pair was computed, whether it passes or fails. A file with no pair in it ends with `nothing checked: no colour pair was read` and status 2, so an empty list cannot pass for a clean one. Convert the colour first with a tool you trust and say which, or report the pair as not measured.
+- A file saved with Windows line endings keeps a carriage return in the last field of each line, so a pair with no label is `unchecked` under both. Remove them first (`tr -d '\r' < pairs.txt`).
+- The script as first published, earlier on 29 December 2026, could compute a ratio under mawk 1.3.4 for a colour field with a NUL byte in it, where it should have printed `unchecked`. The script beside this guide does not: it prints `unchecked` for such a field under mawk 1.3.4 and gawk 5.4.1. If you have an older copy, replace it.
 - A colour with alpha, a gradient, text over an image, and a colour that results from `opacity` or a blend have no single value in the source. They need a rendering and a colour picked from it.
 - A pair is only as real as your claim that the two colours meet. In a themed interface, list the pairs per theme.
 - The value in the source may not be the value on screen: a later rule, a theme or a user style can replace it. A measured pair is "measured from source".

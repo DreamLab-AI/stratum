@@ -25,11 +25,11 @@ Run them in order. Each one that you cannot run goes into the report under **NOT
 
 ### 1. Source sweep
 
-Run [the checks on the source](references/source-checks.md). They need `grep`, `awk` and the ordinary text tools (`sort`, `uniq`, `comm`, `tr`, `xargs`), and no browser. Each prints leads; open each one and decide. Keep the count of hits for every check, zero included.
+Run [the checks on the source](references/source-checks.md). They need `grep` and the ordinary text tools (`sort`, `uniq`, `comm`, `tr`, `xargs`), and no browser. Each prints leads; open each one and decide. Keep the count of hits for every check, zero included.
 
 ### 2. Contrast
 
-From the colour inventory and the components in scope, write the pairs that meet (text on its background, a border or icon on what is beside it, a focus ring on both sides of it), per theme, and compute them with [`scripts/contrast.awk`](references/source-checks.md#contrast). Report failures against 1.4.3 and 1.4.11 with the ratio, and report every pair you could not compute.
+From the colour inventory and the components in scope, write the pairs that meet (text on its background, a border or icon on what is beside it, a focus ring on both sides of it), per theme, and compute them: with `stratum-uiux contrast` where that command is installed (version 0.4.0 or later), and otherwise with `awk` and the script beside this guide, which prints the same columns. [Contrast](references/source-checks.md#contrast) has both commands and how to tell which you have. Say in the report which one computed the pairs. Report failures against 1.4.3 and 1.4.11 with the ratio, and report every pair you could not compute.
 
 ### 3. States and consistency, by reading
 
@@ -73,6 +73,6 @@ Change presentation only, in order of severity. After each change run that findi
 ## Limits
 
 - The source checks are patterns. They miss what is written another way and they flag what is harmless.
-- The contrast script reads two hexadecimal colours. It cannot see transparency, gradients, images or what a browser finally paints.
+- The contrast calculation, by the command or by the script, reads two hexadecimal colours. It cannot see transparency, gradients, images or what a browser finally paints.
 - The criteria listed are a selection of WCAG 2.2, read on 29 December 2026. Media, captions, timing and several other areas are not covered here.
 - Nothing in this skill tests with assistive technology or with people. Both find what no audit does.

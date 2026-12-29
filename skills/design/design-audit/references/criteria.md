@@ -67,7 +67,7 @@ WCAG's conformance requirements say that a level "is met in full" and that confo
 
 ## Contrast: the definition
 
-The contrast ratio is defined by WCAG 2.2 as "(L1 + 0.05) / (L2 + 0.05), where L1 is the relative luminance of the lighter of the colors, and L2 is the relative luminance of the darker of the colors", with relative luminance for sRGB "L = 0.2126 * R + 0.7152 * G + 0.0722 * B" and each channel linearised with the threshold 0.04045. [`scripts/contrast.awk`](../scripts/contrast.awk) computes exactly that. The ratio is not rounded up to reach a threshold: 4.49 is below 4.5.
+The contrast ratio is defined by WCAG 2.2 as "(L1 + 0.05) / (L2 + 0.05), where L1 is the relative luminance of the lighter of the colors, and L2 is the relative luminance of the darker of the colors", with relative luminance for sRGB "L = 0.2126 * R + 0.7152 * G + 0.0722 * B" and each channel linearised with the threshold 0.04045. `stratum-uiux contrast` and [`scripts/contrast.awk`](../scripts/contrast.awk) both compute exactly that. The ratio is not rounded up to reach a threshold: 4.49 is below 4.5.
 
 The definition also says that when a text colour is specified and no background is, or the reverse, that is a failure, because the reader's default cannot be known.
 

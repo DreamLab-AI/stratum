@@ -1,6 +1,6 @@
 # stratum-uiux
 
-One command for the [`ui-ux-reference` skill](../../skills/design/README.md). It searches interface design reference tables that are compiled into it, and `design-system` combines rows of them into one recommendation for a product. It reads no file, starts no program and makes no network request. It writes to standard output and standard error only, unless `design-system` is given `--output-dir`: then it also writes one or two Markdown files under the folder named.
+One command for the [`ui-ux-reference` skill](../../skills/design/README.md), and since version 0.4.0 the contrast calculator of the `design-audit` skill beside it. It searches interface design reference tables that are compiled into it, `design-system` combines rows of them into one recommendation for a product, and `contrast` computes the WCAG 2.2 contrast ratio of pairs of colours. It reads no file, starts no program and makes no network request; `contrast` reads standard input when it is given no pair as an argument. It writes to standard output and standard error only, unless `design-system` is given `--output-dir`: then it also writes one or two Markdown files under the folder named.
 
 ```sh
 cargo test --locked
@@ -8,6 +8,7 @@ cargo install --locked --path . --root "$HOME/.local"
 stratum-uiux list
 stratum-uiux search "beauty spa wellness" --domain product
 stratum-uiux design-system "veterinary clinic appointments" -p "Harbour Vets"
+stratum-uiux contrast '#5f6b7a #ffffff muted caption'
 ```
 
 Put the install directory's `bin` folder on PATH. The executable is complete by itself: the tables are inside it.
@@ -107,6 +108,54 @@ The checks and the write are separate steps. A process that can write to `DIR` a
 A page file holds what the page's name and the query bring up in the style, UX and landing tables: layout, sections and a few recommendations as overrides of the master file. It is thin; treat it as a place to write the page's real decisions.
 
 **Refused, with exit status 2:** the rules for a query under Search; a query that is only a theme ("light mode", "dark mode"); a project name that is empty, over 80 characters or holds a control character; a query, project name or page name with a character that is not seen and can hide or reorder text (zero-width characters, direction marks and overrides, line and paragraph separators, tag characters), whether or not anything is saved; `--page` or `--replace` without `--output-dir`; `--format` with `--json`; and every case under Saving. **Exit status 1:** no product type matched well enough; the reason, the nearest row and the query words the product table does not contain are on standard error, and `--json` prints a small report with `"category": null` and the nearest row with its score. Nothing is saved. A closed pipe is treated as it is for `search`; the files, written before the report is printed, are kept.
+
+## Contrast
+
+```sh
+stratum-uiux contrast '#5f6b7a #ffffff muted caption'
+stratum-uiux contrast '#777 #fff placeholder' '#ffffff80 #000 overlay' --json
+stratum-uiux contrast < pairs.txt
+```
+
+`contrast` computes the contrast ratio that WCAG 2.2 defines (W3C Recommendation, 12 December 2024) for pairs of sRGB colours and says whether each reaches three thresholds. It reads none of the tables.
+
+**Input.** One pair to a line: `FOREGROUND BACKGROUND [LABEL...]`, the fields divided by spaces or tabs. A blank line and a line whose first character, after any spaces and tabs, is a semicolon are skipped. Give each line as one quoted argument (an unquoted `#` starts a comment in a shell), or give no argument and send the lines on standard input. A line that begins with a hyphen would be read as an option: put `--` before it, `stratum-uiux contrast -- '-x #fff'`. No file is opened: a file name given as an argument is read as a pair and reported as unchecked. With no argument and a terminal as standard input the command refuses and does not wait.
+
+```text
+#1b2a3a #ffffff body text on the page
+#5f6b7a #ffffff muted caption
+; a comment
+#ffffff #1d5fa8 label on the save button
+```
+
+**Output.** A header and one line for each pair, tab separated:
+
+```text
+ratio	text	large	non-text	fg	bg	label
+14.59	pass	pass	pass	#1b2a3a	#ffffff	body text on the page
+5.42	pass	pass	pass	#5f6b7a	#ffffff	muted caption
+6.45	pass	pass	pass	#ffffff	#1d5fa8	label on the save button
+```
+
+`text` is the 4.5:1 of success criterion 1.4.3 Contrast (Minimum), `large` its 3:1 for large-scale text, and `non-text` the 3:1 of 1.4.11 Non-text Contrast. Each is `pass` or `FAIL`. The command does not know whether a colour is text, a border or decoration, so which column applies to a pair is for the reader to say, and a `FAIL` does not change the exit status. `--json` prints the three thresholds, the number of pairs computed and not computed, and each pair with its line number, its fields, the ratio, and `true` or `false` under `text`, `large_text` and `non_text`; **What is printed of the input**, below, says what is escaped in each form.
+
+**The arithmetic.** Each 8-bit channel is divided by 255 and made linear: `c / 12.92` if `c <= 0.04045`, otherwise `((c + 0.055) / 1.055) ^ 2.4`. The relative luminance is `0.2126 R + 0.7152 G + 0.0722 B`, and the ratio `(L1 + 0.05) / (L2 + 0.05)` with `L1` the lighter, so the order of the two colours does not matter. It is computed in 64-bit floating point. Each threshold is compared with the ratio as computed. The ratio printed is cut to two decimal places and never rounded up, so that a ratio of 4.4781 is printed as 4.47 and one of 2.9953 as 2.99, not as 3.00; the printed figure is never more than the ratio. The JSON report gives the same cut figure as a number.
+
+**Only `#rgb` and `#rrggbb` are computed**, in either case. A colour with alpha (`#rgba`, `#rrggbbaa`), a colour name, `rgb()`, `hsl()`, `oklch()`, a value with a trailing comma, a line with one field, a line that begins with a byte order mark and a line that ends with a carriage return are not: the line is printed with `unchecked` and three hyphens in the first four columns, in the JSON report with `null` for the ratio and the three answers and a `reason`, and a count with the line numbers goes to standard error. An unchecked line is never a pass. The pairs that could be computed are still printed.
+
+**Exit status.** 0 when every pair was computed, whether it passes or fails. 2 when any line was not computed; when no pair was read, in which case the table ends with `nothing checked: no colour pair was read` (with `--json` that sentence is on standard error), so that an empty list cannot pass for a clean one; and when the input was refused. **Refused, with nothing printed on standard output:** input over 1 MiB (1,048,576 bytes), more than 10,000 pairs, standard input that is not UTF-8, and a terminal as standard input with no argument. Status 1 is not used by `contrast`. A closed pipe is treated as it is for `search`.
+
+**What is printed of the input.** The fields and the label are printed as given, the label with single spaces between its words, except for three kinds of character, which are never printed as they are:
+
+- control characters: U+0000 to U+001F, U+007F, and U+0080 to U+009F, which some terminals obey as they obey an escape;
+- characters that are not seen and can hide or reorder text: the soft hyphen, the zero-width characters, the marks, embeddings, overrides and isolates of text direction, the line and paragraph separators, the byte order mark, the interlinear annotation marks and the tag characters (the list that `design-system` refuses);
+- characters that draw a blank or nothing: every space but the ASCII one (U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000), the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0), the Braille blank (U+2800), the combining grapheme joiner (U+034F), the variation selectors (U+180B to U+180D, U+180F, U+FE00 to U+FE0F, U+E0100 to U+E01EF), two Khmer vowels that are not drawn (U+17B4, U+17B5) and the format controls of musical notation (U+1D173 to U+1D17A).
+
+In the table each is written as `\u{...}` with its code point in hexadecimal, so the text shown there is not always the text given: `#fff` followed by a no-break space is shown as `#fff\u{a0}`. A label in ordinary writing can hold such characters: French spacing (U+00A0, U+202F), an emoji followed by U+FE0F, or a sequence joined by U+200D or U+200C will show escapes in the table. In the JSON report each is written as the JSON escape `\uXXXX`, in UTF-16 units, so a character above U+FFFF is two escapes; a JSON reader turns them back into the characters, and the strings it gets are the input's own. That is 520 code points, chosen and listed above; it is not every character of Unicode that can mislead. A combining mark, a letter that looks like another, and an emoji sequence without its variation selector are printed as they are, so the table shows which code points of these three kinds a line held and does not show that two labels which look alike are the same.
+
+Every `--json` report of this command is printed through the same function since version 0.4.0, so the query that `search --json` gives back, and the names in a `design-system --json` report, are escaped in the same way. No table holds such a character at the pinned commit, so no report made from the tables alone has changed.
+
+**The awk script it replaces.** The `design-audit` skill has computed this with [`contrast.awk`](../../skills/design/design-audit/scripts/contrast.awk), and still carries the script for a workspace without this command. The format, the columns, the words and the exit statuses 0 and 2 are that script's. On the 362 pair lines of [`tests/golden/contrast.pairs.txt`](tests/golden/contrast.pairs.txt) the output is byte for byte what the script prints under mawk 1.3.4 and under gawk 5.4.1, which a test checks against a kept copy; [NOTICE](NOTICE) has that comparison, a larger one made by hand, and the five things that differ on purpose: the escaping above, the limits, the remark on standard error, pairs as arguments with the JSON report, and a guard on the cut ratio that no compared pair needed.
 
 ## The data
 

@@ -22,10 +22,14 @@ commands = ["stratum-uiux"]
 
 # An audit method for an existing interface, written here: source checks,
 # a contrast calculation and WCAG 2.2 criteria quoted by number. Its
-# commands use `grep`, `awk` and the ordinary text tools, which the
-# workspace image's Debian base is expected to carry (no image was
-# checked), so none is declared. The checks that need a browser are conditional in
-# the guide and no browser is required.
+# commands use `grep` and the ordinary text tools, which the workspace
+# image's Debian base is expected to carry (no image was checked), so
+# none is declared. Its contrast pass uses `stratum-uiux contrast` (0.4.0
+# or later) where that command is installed and `awk` with the script
+# beside the guide where it is not. `stratum-uiux` is not declared: a
+# declared command is a required one, and four of the five passes need
+# none. The checks that need a browser are conditional in the guide and
+# no browser is required.
 [[skill]]
 name = "design-audit"
 action = "keep"
