@@ -6,6 +6,7 @@
       "file": "index.md",
       "line": 8,
       "target": "",
+      "target_cut": false,
       "verdict": "bad-reference",
       "words": ""
     },
@@ -14,6 +15,7 @@
       "file": "index.md",
       "line": 4,
       "target": "src:src/lanes.ts#L2-L5",
+      "target_cut": false,
       "verdict": "name-in-range",
       "words": "routeLane"
     },
@@ -22,6 +24,7 @@
       "file": "index.md",
       "line": 4,
       "target": "src:src/lanes.ts#L3-L4",
+      "target_cut": false,
       "verdict": "inside-block",
       "words": "routeLane"
     },
@@ -30,6 +33,7 @@
       "file": "index.md",
       "line": 4,
       "target": "src:src/lanes.ts#L7",
+      "target_cut": false,
       "verdict": "name-elsewhere",
       "words": "routeLane"
     },
@@ -38,6 +42,7 @@
       "file": "index.md",
       "line": 5,
       "target": "src:src/lanes.ts#L9",
+      "target_cut": false,
       "verdict": "part-in-range",
       "words": "Verdict.newlyFailing"
     },
@@ -46,6 +51,7 @@
       "file": "index.md",
       "line": 5,
       "target": "src:src/lanes.ts#L9",
+      "target_cut": false,
       "verdict": "part-in-range",
       "words": "`other.newlyFailing`"
     },
@@ -54,6 +60,7 @@
       "file": "index.md",
       "line": 5,
       "target": "src:src/lanes.ts#L1",
+      "target_cut": false,
       "verdict": "name-absent",
       "words": "`missing`"
     },
@@ -62,6 +69,7 @@
       "file": "index.md",
       "line": 6,
       "target": "src:src/lanes.ts#L11",
+      "target_cut": false,
       "verdict": "name-in-range",
       "words": "`GET /api/world`"
     },
@@ -70,6 +78,7 @@
       "file": "index.md",
       "line": 6,
       "target": "src:src/lanes.ts#L12",
+      "target_cut": false,
       "verdict": "name-elsewhere",
       "words": "`GET /api/world`"
     },
@@ -78,6 +87,7 @@
       "file": "index.md",
       "line": 6,
       "target": "src:src/lanes.ts",
+      "target_cut": false,
       "verdict": "file",
       "words": "lanes.ts"
     },
@@ -86,6 +96,7 @@
       "file": "index.md",
       "line": 7,
       "target": "src:src/lanes.ts#L1-L2",
+      "target_cut": false,
       "verdict": "prose",
       "words": "the gate"
     },
@@ -94,6 +105,7 @@
       "file": "index.md",
       "line": 7,
       "target": "src:src/tick.py#L5",
+      "target_cut": false,
       "verdict": "name-elsewhere",
       "words": "`tick`"
     },
@@ -102,6 +114,7 @@
       "file": "index.md",
       "line": 7,
       "target": "src:src/tick.py#L2-L3",
+      "target_cut": false,
       "verdict": "inside-block",
       "words": "`tick`"
     },
@@ -110,6 +123,7 @@
       "file": "index.md",
       "line": 8,
       "target": "src:src/none.ts#L1",
+      "target_cut": false,
       "verdict": "bad-reference",
       "words": "x"
     },
@@ -118,6 +132,7 @@
       "file": "index.md",
       "line": 8,
       "target": "src:src/lanes.ts#L12-L13",
+      "target_cut": false,
       "verdict": "bad-range",
       "words": "x"
     },
@@ -126,6 +141,7 @@
       "file": "index.md",
       "line": 8,
       "target": "src:src/lanes.ts#3",
+      "target_cut": false,
       "verdict": "bad-reference",
       "words": "x"
     },
@@ -134,6 +150,7 @@
       "file": "index.md",
       "line": 8,
       "target": "src:../docs/index.md",
+      "target_cut": false,
       "verdict": "bad-reference",
       "words": "x"
     }

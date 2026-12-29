@@ -34,11 +34,20 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// The same, cut to `limit` characters with a mark where it was cut.
-pub fn escape_short(text: &str, limit: usize) -> String {
+/// The beginning of a string, at most `limit` characters, and whether there
+/// was more.
+pub fn short(text: &str, limit: usize) -> (&str, bool) {
     match text.char_indices().nth(limit) {
-        Some((at, _)) => format!("{} [cut]", escape(&text[..at])),
-        None => escape(text),
+        Some((at, _)) => (&text[..at], true),
+        None => (text, false),
+    }
+}
+
+/// [`escape`], cut to `limit` characters with a mark where it was cut.
+pub fn escape_short(text: &str, limit: usize) -> String {
+    match short(text, limit) {
+        (head, true) => format!("{} [cut]", escape(head)),
+        (whole, false) => escape(whole),
     }
 }
 

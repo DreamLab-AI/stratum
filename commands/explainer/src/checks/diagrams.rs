@@ -8,7 +8,7 @@ use super::{checkout, NOT_SOURCE};
 use crate::{
     docs::{check_size, read_alone, PAGE_LIMIT},
     markdown::{Full, Room, ITEM_BYTES},
-    report::{count, escape, escape_short, Refusal, Report},
+    report::{count, escape, escape_short, short, Refusal, Report},
 };
 
 const USUAL: [&str; 5] = [
@@ -33,14 +33,6 @@ pub fn is_diagram(language: &str) -> bool {
         language,
         "mermaid" | "plantuml" | "puml" | "dot" | "graphviz" | "d2"
     )
-}
-
-/// The beginning of a title or a revision, and whether there was more.
-fn short(text: &str) -> (&str, bool) {
-    match text.char_indices().nth(SHOWN) {
-        Some((at, _)) => (&text[..at], true),
-        None => (text, false),
-    }
 }
 
 pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
@@ -161,8 +153,8 @@ fn run_within(repo: &str, dir: Option<&str>, named: usize) -> Result<Report, Ref
                         escape(source)
                     ));
                 }
-                let (title, title_cut) = short(title);
-                let revision = revision.map(short);
+                let (title, title_cut) = short(title, SHOWN);
+                let revision = revision.map(|r| short(r, SHOWN));
                 topics.push(json!({"file": file, "title": title, "title_cut": title_cut, "diagrams": here, "sources": sources, "sources_not_found": gone, "revision": revision.map(|r| r.0), "revision_cut": revision.is_some_and(|r| r.1)}));
             }
             _ => {}
@@ -241,6 +233,28 @@ mod tests {
             .expect_err("refused")
             .0
             .starts_with("names of source files that take more than 263 bytes"));
+    }
+
+    /// Through `run`, with the limit README.md gives: one name of 1 MiB in
+    /// each of 16 documents, which are 16 MiB with what is counted beside.
+    #[test]
+    fn the_limit_in_use_on_the_names_kept() {
         assert_eq!(NAMED_BYTES, 16_777_216);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let topics = dir.path().join("diagrams");
+        std::fs::create_dir(&topics).expect("mkdir");
+        let write = |name: usize, bytes: usize| {
+            let text = format!("---\nsources:\n  - {}\n---\n", "a".repeat(bytes));
+            std::fs::write(topics.join(format!("{name}.md")), text).expect("write");
+        };
+        let most = NAMED_BYTES / 16 - ITEM_BYTES;
+        for name in 0..16 {
+            write(name, most);
+        }
+        let repo = dir.path().to_str().expect("UTF-8");
+        assert!(run(repo, None).is_ok());
+        write(0, most + 1);
+        let refused = run(repo, None).map(|_| ()).expect_err("refused").0;
+        assert!(refused.starts_with("names of source files that take more than 16777216 bytes"));
     }
 }

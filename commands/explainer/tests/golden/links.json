@@ -7,36 +7,42 @@
       "file": "index.md",
       "line": 8,
       "link": "src:src/lanes.ts#3",
+      "link_cut": false,
       "reason": "the part after # is not L3 or L3-L5"
     },
     {
       "file": "index.md",
       "line": 16,
       "link": "how-to/run.md#third-step",
+      "link_cut": false,
       "reason": "no heading there has that fragment"
     },
     {
       "file": "index.md",
       "line": 16,
       "link": "gone.md",
+      "link_cut": false,
       "reason": "no such file"
     },
     {
       "file": "index.md",
       "line": 16,
       "link": "javascript:alert(1)",
+      "link_cut": false,
       "reason": "only http, https, mailto and src addresses are used"
     },
     {
       "file": "index.md",
       "line": 16,
       "link": "../repo/compose.yml",
+      "link_cut": false,
       "reason": "the path climbs out of the documents"
     },
     {
       "file": "index.md",
       "line": 18,
       "link": "https://example.org/p.png",
+      "link_cut": false,
       "reason": "a picture is not loaded from another host"
     }
   ],

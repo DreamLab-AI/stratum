@@ -73,7 +73,8 @@ pub fn run(file: &str, repo: &str) -> Result<Report, Refusal> {
     let text =
         named_text(file).map_err(|e| Refusal(format!("{}: {}", escape(file), e.reason())))?;
     check_size(file, &text)?;
-    let doc = read_alone(&text).map_err(|why| Refusal(format!("{}: {why}", escape(file))))?;
+    let doc = read_alone(&text)
+        .map_err(|why| Refusal(format!("{}: {why}; split the document", escape(file))))?;
     let tree = checkout(repo)?;
     let mut sources: HashMap<String, Result<Indexed, Fault>> = HashMap::new();
     let mut out = String::new();
