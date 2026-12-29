@@ -413,7 +413,7 @@ fn generation_cache_guard(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 /// `generation-cache`: key, look up and store generated assets by request hash.
 ///
 /// The work and the usage text are those of the published `generation-cache`
-/// crate ([`generation_cache::run_cli`], version 0.2.0), with this package's
+/// crate ([`generation_cache::run_cli`], version 0.2.1), with this package's
 /// root variable. That crate opens the cache, every file named on the command
 /// line and the ledger one path component at a time below the root, without
 /// following a symbolic link, and appends its receipt line only to a file it

@@ -190,9 +190,9 @@ dependencies = [
 
 [[package]]
 name = "generation-cache"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c86d00461b76979c7d958d24dfe646b5a66c44cdfc28128daea651d6036fb5"
+checksum = "fb1f14fd2c9d9ca9e5d6c4140bfba5b82904452db3c2ad26aea7619ee306a5bd"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-video"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "generation-cache",
  "goblin",
