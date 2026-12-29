@@ -1,0 +1,214 @@
+relationship-design
+===================
+
+This skill was written for Stratum on 29 December 2026 and is under this
+repository's licence, AGPL-3.0-only. It adapts no other skill and
+carries no program.
+
+Follows its sources
+-------------------
+
+`references/sources.md` quotes short passages, each in quotation marks,
+and summarises the rest in its own words; the other files cite it. Every
+source was fetched on 29 December 2026 from the address given. The terms
+are those each publisher states; they were read, not negotiated.
+
+    Amershi, Weld, Vorvoreanu, Fourney, Nushi, Collisson, Suh, Iqbal,
+    Bennett, Inkpen, Teevan, Kikin-Gil and Horvitz, "Guidelines for
+    Human-AI Interaction", CHI 2019
+    https://doi.org/10.1145/3290605.3300233
+    read in the authors' copy linked from
+    https://www.microsoft.com/en-us/research/publication/guidelines-for-human-ai-interaction/
+    The paper says copyright is held by the owner/author(s) with
+    publication rights licensed to ACM. Its eighteen guidelines are
+    referred to by number and described in this skill's words; the four
+    names of its groups and two phrases of its abstract are quoted, and
+    its table of guideline titles is not reproduced.
+
+    Artificial Intelligence Risk Management Framework (AI RMF 1.0),
+    NIST AI 100-1, January 2023
+    https://doi.org/10.6028/NIST.AI.100-1
+    Artificial Intelligence Risk Management Framework: Generative
+    Artificial Intelligence Profile, NIST AI 600-1, July 2024
+    https://doi.org/10.6028/NIST.AI.600-1
+    Publications of the U.S. National Institute of Standards and
+    Technology, available free of charge. Six passages of the first and
+    four of the second are quoted.
+
+    Regulation (EU) 2024/1689 (Artificial Intelligence Act), OJ L,
+    2024/1689, 12.7.2024, http://data.europa.eu/eli/reg/2024/1689/oj
+    read in the Official Journal text and beside the consolidated text
+    02024R1689-20260727, both as served by the Publications Office of
+    the European Union.
+    (c) European Union, https://eur-lex.europa.eu. Reuse authorised with
+    acknowledgement (Commission Decision 2011/833/EU). Only the Official
+    Journal text is authentic. The first sentence of Article 50(1) and
+    the whole of Article 50(5) are quoted.
+
+    Regulation (EU) 2016/679 as it forms part of the law of the United
+    Kingdom (UK GDPR), Articles 7, 15, 16, 17 and 21
+    https://www.legislation.gov.uk/eur/2016/679
+    in the version the site calls "Latest available (Revised)".
+    Contains public sector information licensed under the Open
+    Government Licence v3.0; the site adds that it contains content
+    derived from EUR-Lex, reused under Commission Decision 2011/833/EU.
+    Six sentences or parts of sentences are quoted.
+
+    Information Commission's Office, "Right to erasure" (no date shown;
+    under review), "Right to object" (latest update 2 November 2026) and
+    "Guidance on AI and data protection", section "How do we ensure
+    individual rights in our AI systems?" (updated 15 March 2023; under
+    review), https://ico.org.uk/, licensed under the Open Government
+    Licence. The name of the publisher is written as the site's
+    copyright page asks. Eight sentences or parts of sentences are
+    quoted.
+
+    Web Content Accessibility Guidelines (WCAG) 2.2, W3C Recommendation,
+    12 December 2024
+    https://www.w3.org/TR/2024/REC-WCAG22-20241212/
+    The document carries this notice: "Copyright (c) 2020-2024 World Wide
+    Web Consortium. W3C(R) liability, trademark and document use rules
+    apply." (the two symbols are written out here), and is under the W3C
+    Document License, https://www.w3.org/copyright/document-license/.
+    Seven success criteria are listed by number, name and level with the
+    words that matter quoted.
+
+Named and not quoted:
+
+    Google PAIR, "People + AI Guidebook", third edition updated April
+    2025, https://pair.withgoogle.com/guidebook/
+    Creative Commons Attribution-NonCommercial-ShareAlike 4.0. Those
+    terms do not fit this repository's licence, so nothing of it is
+    quoted or summarised: its title and the names of its six chapters
+    are given, and its chapters were not read.
+
+    ISO 9241-110:2020 and ISO 9241-210:2019, by title only. They are
+    sold and were not read. The publisher's catalogue pages refused the
+    fetch; the titles and years were compared with the English
+    Wikipedia article "ISO 9241" and nothing else.
+
+    Jakob Nielsen, "10 Usability Heuristics for User Interface Design",
+    Nielsen Norman Group, 24 April 1994, last reviewed 30 January 2024,
+    https://www.nngroup.com/articles/ten-usability-heuristics/
+    The publisher's copyright. Named as secondary reading, with three
+    of its headings.
+
+What was run
+------------
+
+- A script, kept outside the repository, compared every string in
+  quotation marks in this skill and in `typography` with the text
+  fetched: 213 strings, 175 found word for word in a fetched source,
+  and 38 that are the guides' own examples and forms of citation, each
+  listed by hand. For this skill it also checked: that each of the
+  eighteen guideline numbers stands in the group the paper gives it and
+  beside the paper's row on that subject; that the four NIST
+  subcategory identifiers, the three risk numbers, the count of twelve
+  risks and section 2.7 are as in the two documents; that the sentence
+  given for Article 50(1) opens that paragraph and the text given for
+  Article 50(5) is the whole of it, in the Official Journal text and in
+  the consolidation, and that paragraphs 1 to 6 are the same in both;
+  that each UK GDPR quotation is in the page of the article it is given
+  for; and the seven WCAG rows by number, name and level. Nothing
+  failed.
+- The word sequences of each file were compared with the earlier text
+  described below and with the marketplace's files. No file of the
+  guide shares a run of five words with either; the longest shared run
+  is four words, "name: relationship-design description: design", in
+  the front matter. This notice shares one run of five words, the
+  search query it reports below, which is the title of that plugin's
+  guide.
+
+Follows
+-------
+
+- The project had a twelve-line guide for this slot, which matches no
+  line of the repository named below. Nine of its ideas are here, in
+  other words: look at first use, later use, correction, hand-over and
+  leaving; know who the person is and what the assistant may do for
+  them; long use never widens what it may do; show what is remembered
+  and for how long; ask before keeping what need not be kept, and let
+  the person correct and withdraw; keep one person's context from
+  another; never ask for a password or a key in the conversation; test
+  refusal, a wrong memory, a second person and removed access; and
+  report a proposed control apart from one seen working. No sentence of
+  that guide is here.
+- The eight moments are in the order in which a person meets them. The
+  paper cited arranges its guidelines by time as well, in four groups;
+  the moments are not those groups.
+- The finding, its seven parts, the names of the three levels of
+  severity and the report are those of `design-audit` in this module,
+  by reference. The kind of evidence "specified" and the section "FOR A
+  LAWYER" are added here.
+
+Differs
+-------
+
+- The earlier text was about making an assistant remember more and be
+  trusted more as time passes. This skill is about what the person can
+  see, refuse, correct and delete, and says in its second paragraph
+  that it does not aim to increase trust.
+- It has no stages of trust, no named pillars or patterns, no metric or
+  score, no code, no architecture for storing memory and no checklist
+  to tick.
+
+Not taken
+---------
+
+The project that first wrote a skill for this slot had seven files
+beside its guide, 2,130 lines together. None of them, and no sentence,
+table, heading, list, score or example of theirs, is here.
+
+- Three of them (a technical reference, a checklist and a set of
+  examples, 1,882 lines) are byte for byte the files of the
+  `relationship-design` plugin in
+  https://github.com/bencium/bencium-marketplace at commit
+  00261c116a1daa02c7ade19d9ad2a6820a75913a. The other four (248 lines)
+  are passages of that plugin's guide: 171 of their 174 lines of twenty
+  characters or more, and every one of their 1,088 sequences of eight
+  words, are in it. That repository first committed the plugin's four
+  files on 28 February 2026 and an MIT licence file, at its root, on
+  30 August 2026.
+- A GitHub code search on 29 December 2026, `Agentic UX Design
+  Relationship-Centric Interfaces filename:SKILL.md`, limited to 100
+  results, returned 62 paths in 53 public repositories. The first
+  commit of each of those paths was read. One is earlier than
+  28 February 2026: a file of 15 February 2026 on another subject,
+  which was opened and does not hold this text. The other files were
+  not each compared with the text. A search shows what it returned on
+  a day: a path that was moved, a repository since deleted, results
+  past the limit and anything outside GitHub are not in it.
+- So the text is found under an MIT licence file in the repository
+  with the earliest first commit among the paths that search returned. It is still not carried, for three reasons
+  that are facts about the files and not about anyone. The licence
+  file was added six months after the files, and the plugin's own
+  manifest states no licence. The
+  same repository's README describes another of its plugins as based on
+  a third party's skill, so the licence file at its root does not by
+  itself say what terms each plugin's text came on. And the technical
+  reference attributes figures and findings to named research
+  organisations under short labels, two of them with a year, and gives
+  no title, author or address by which a document could be found, so
+  the text could not be published here as checked. Whether to carry it, on the
+  MIT terms and with those figures verified or removed, is for this
+  repository's owner; nothing here depends on the answer.
+
+Not checked
+-----------
+
+- Nothing in this skill was tested with users, and no review has been
+  run by its method on a real product.
+- Nothing was rendered or operated.
+- Only the passages quoted or summarised were read in each document.
+  Paragraphs 2 to 4 and 7 of Article 50 are described, not quoted. The
+  conditions and exemptions of the UK GDPR rights are not set out, and
+  the ICO pages say they are under review.
+- Whether any duty applies to a given product, and from what date, was
+  not considered: the skill sends that to `eu-ai-act` and `uk-legal`.
+- The chapters of the People + AI Guidebook and the two ISO standards
+  were not read.
+
+Microsoft, ACM, NIST, Google, PAIR, ISO, W3C, WCAG, the ICO, Nielsen
+Norman Group, Wikipedia and GitHub are named to identify documents and
+their publishers. None of them is affiliated with this project or has
+reviewed this skill.
