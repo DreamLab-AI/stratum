@@ -24,7 +24,7 @@ A project can also split work between a member and an operator. For example, a m
 <summary>Coding, architecture and testing</summary>
 
 - Members can compare Claude Code and Codex usage by day, model and session. The optional `stratum-usage` command reads selected local logs and leaves prompts and tool arguments out of the report.
-- A project can use SPARC to carry a feature through specification, pseudocode, architecture, refinement and completion. Each phase records the evidence needed for the next handoff.
+- A project can use [SPARC](https://gist.github.com/ruvnet/27ee9b1dc01eec69bc270e2861aa2c05) to carry a feature through specification, pseudocode, architecture, refinement and completion. Each phase records the evidence needed for the next handoff.
 - Developers can test several Python solutions against the same local cases. A member can separately approve a capped set of model requests and review the returned code before execution.
 - Members can turn a completed run into a short lesson for future tasks. Only approved advice enters private memory. Conflicting evidence lowers its rank and can remove it from active search.
 - Members can verify a reusable Python function against tests and a separate example. A private helper library preserves each version and returns the source for review.
