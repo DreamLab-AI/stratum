@@ -326,7 +326,9 @@ fn main() -> Result<()> {
                 s.previous()
             };
             drop(guard);
-            io::stdout().lock().write_all(value.as_bytes())?;
+            // Standard output keeps back what follows the last newline, and at
+            // exit it drops an error: `out!` flushes and reports one.
+            stratum_safe_io::out!("{value}")?;
             return Ok(());
         }
         Action::Start { .. } | Action::Session(_) => unreachable!(),
