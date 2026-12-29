@@ -14,6 +14,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use stratum_safe_io::{errln, outln};
 
 #[derive(Parser)]
 #[command(about = "Archive captioned episodes or rebuild a member's source index")]
@@ -79,7 +80,7 @@ fn read(path: &Path) -> Result<String> {
         meta.is_file() && meta.len() <= 16 * 1024 * 1024,
         "expected regular file up to 16 MiB"
     );
-    Ok(fs::read_to_string(path)?)
+    Ok(stratum_safe_io::read_to_string(path)?)
 }
 fn save(path: &Path, data: &[u8], replace: bool) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
@@ -181,7 +182,7 @@ pub async fn run() -> Result<()> {
         "invalid archive range or limit"
     );
     directory(&a.output_dir)?;
-    let lock = fs::File::open(&a.output_dir)?;
+    let lock = stratum_safe_io::open_dir(&a.output_dir)?;
     lock.try_lock().context("archive is busy")?;
     let marker = a.output_dir.join(".stratum-transcripts");
     if marker.try_exists()? {
@@ -217,17 +218,17 @@ pub async fn run() -> Result<()> {
                 Ok(Outcome::Archived) => written += 1,
                 Err(e) => {
                     failed += 1;
-                    eprintln!("{id}: {e:#}");
+                    errln!("{id}: {e:#}");
                 }
             }
             old = 0;
         }
     }
     let count = index::rebuild(&a).await?;
-    println!(
+    outln!(
         "{}",
         json!({"written":written,"failed":failed,"archived":count})
-    );
+    )?;
     ensure!(failed == 0, "retry failed episodes with the same command");
     Ok(())
 }

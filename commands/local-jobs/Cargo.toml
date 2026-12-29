@@ -2,12 +2,13 @@
 
 [package]
 name = "stratum-local-jobs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 anyhow = "1"
 clap = {version="4",features=["derive"]}
 libc = "0.2"
@@ -19,3 +20,6 @@ tempfile = "3"
 wait-timeout = "0.2"
 walkdir = "2"
 zip = {version="2.4.2",default-features=false,features=["deflate"]}
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }

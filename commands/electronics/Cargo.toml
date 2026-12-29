@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-electronics"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -15,6 +15,7 @@ name = "stratum-spice"
 path = "src/bin/stratum-spice.rs"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
@@ -24,6 +25,9 @@ sha2 = "0.10"
 stratum-sandbox = { path = "../sandbox" }
 tempfile = "3"
 wait-timeout = "0.2"
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }
 
 [features]
 # Lets the internal sandbox entry point start any program, for the tests that

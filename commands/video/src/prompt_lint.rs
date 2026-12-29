@@ -468,7 +468,7 @@ pub fn lint_film(
     // Reference-guide nodes from the bindings map, if it can be read.
     let guide_nodes = film.bindings.as_ref().and_then(|b| {
         let real = root.resolve(&b.path).ok()?;
-        let v: Value = serde_json::from_slice(&fs::read(real).ok()?).ok()?;
+        let v: Value = serde_json::from_slice(&stratum_safe_io::read(real).ok()?).ok()?;
         Some(v["video"]["reference_guide_nodes"].as_array()?.len())
     });
 

@@ -1,4 +1,4 @@
-generation-cache 0.2.0
+generation-cache 0.2.1
 First-party library with a command-line entry, Apache-2.0 (LICENSE, beside
 this file). It keeps that licence inside the Stratum repository, whose default
 is AGPL-3.0-only: docs/design/addons.md (D36, section 2) says an add-on
@@ -34,6 +34,9 @@ removed as a stale entry with its line; and the documents left out the one
 spelling of a path that is followed. This version carries the corrections,
 with a test for each of the three faults, and CHANGELOG.md states them. The
 second reading, of those corrections, found no fault.
+
+Version 0.2.1 has not been published and that reader has not read it.
+CHANGELOG.md states what it changes.
 
 Not checked. Developed and tested on Linux with Rust 1.99.1. For Windows
 (x86_64-pc-windows-gnu) and macOS (aarch64-apple-darwin) the library, the

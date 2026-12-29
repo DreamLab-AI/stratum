@@ -42,6 +42,7 @@ use std::{
     process::Stdio,
     sync::mpsc,
 };
+use stratum_safe_io::outln;
 
 /// Boxed error used by this module.
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -830,14 +831,14 @@ fn run_plan(args: &[OsString]) -> Result<()> {
     let geometry = plan_retake(frames, [a.parse()?, b.parse()?], pre, post, overlap)?;
     let mut value = serde_json::to_value(&geometry)?;
     value["schema"] = GEOMETRY_SCHEMA.into();
-    println!("{}", serde_json::to_string_pretty(&value)?);
+    outln!("{}", serde_json::to_string_pretty(&value)?)?;
     Ok(())
 }
 
 /// Entry point of `stratum-video stitch`.
 pub fn run(mut args: Vec<OsString>) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", usage());
+        outln!("{}", usage())?;
         return Ok(());
     }
     let root = Root::new(&take_root_option(&mut args)?)?;
@@ -867,7 +868,7 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
     let out_dir = root.create_new_dir(Path::new(&args[2]))?;
     let outcome = deliver(&root, &command, &bytes, &plan_path, &out_dir);
     let frames = outcome.map_err(|error| discard(&out_dir, error))?;
-    println!("{frames}-frame stitch assembled and gated");
+    outln!("{frames}-frame stitch assembled and gated")?;
     Ok(())
 }
 

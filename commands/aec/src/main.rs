@@ -4,6 +4,7 @@ use clap::Parser;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Read, path::PathBuf};
+use stratum_safe_io::{out, outln};
 
 const HEADER: &str = include_str!("../../../skills/aec/architecture-studio/products.csv");
 const PROFILES: &str = include_str!("../../../skills/aec/architecture-studio/plugins/03-programming/skills/workplace-programmer/data/archetypes.json");
@@ -114,7 +115,7 @@ fn main() -> Result<()> {
     match Command::parse() {
         Command::List => {
             for profile in profiles {
-                println!("{}\t{}", profile.id, profile.sf_per_seat)
+                outln!("{}\t{}", profile.id, profile.sf_per_seat)?
             }
         }
         Command::Plan { profile, seats } => {
@@ -122,13 +123,13 @@ fn main() -> Result<()> {
                 .iter()
                 .find(|p| p.id == profile)
                 .context("unknown profile, run stratum-aec list")?;
-            println!("{}", serde_json::to_string_pretty(&p.plan(seats)?)?);
+            outln!("{}", serde_json::to_string_pretty(&p.plan(seats)?)?)?;
         }
-        Command::Template => print!("{HEADER}"),
-        Command::Check { path } => println!(
+        Command::Template => out!("{HEADER}")?,
+        Command::Check { path } => outln!(
             "{} product records checked",
-            check(std::fs::File::open(path)?)?
-        ),
+            check(stratum_safe_io::open(path)?)?
+        )?,
     }
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-usage"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Offline token accounting and shell pattern reports for selected Claude Code and Codex logs"
 repository = "https://github.com/DreamLab-AI/stratum"

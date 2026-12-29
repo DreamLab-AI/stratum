@@ -1,4 +1,4 @@
-stratum-video 0.2.0
+stratum-video 0.2.1
 First-party Stratum command, AGPL-3.0-only, with two modules adapted from
 an MIT project and five carried from a first-party Apache-2.0 package
 (both below). Source-only: it is not packed as a standalone
@@ -635,3 +635,8 @@ programs, described above, was run again with this version and gave the
 same result. At the first reading the figures were 252 and 42, 201 and
 42, and 254 and 42; at the second 267 and 42, 208 and 42, and 269 and
 42.
+
+Validation at version 0.2.1, which refuses a named pipe given as a file and
+does not panic when a stream cannot be written, 29 December 2026, same host,
+with no ffmpeg, ffprobe or tesseract on PATH: 215 tests and 42 documentation
+examples pass; the 62 ignored tests were not run with this version.

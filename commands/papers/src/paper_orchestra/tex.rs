@@ -203,7 +203,7 @@ pub fn find_main(dir: &Path) -> Result<PathBuf, TexError> {
     for entry in rd.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) == Some("tex") && !p.is_symlink() && p.is_file() {
-            if let Ok(bytes) = std::fs::read(&p) {
+            if let Ok(bytes) = stratum_safe_io::read(&p) {
                 if DOCCLASS_RE.is_match(&String::from_utf8_lossy(&bytes)) {
                     found.push(p);
                 }
@@ -329,7 +329,7 @@ impl Paper {
                 .push(format!("{} (include cycle or depth limit)", file.display()));
             return Ok(());
         }
-        let bytes = match std::fs::read(file) {
+        let bytes = match stratum_safe_io::read(file) {
             Ok(b) => b,
             Err(source) if is_main => {
                 return Err(TexError::Io {

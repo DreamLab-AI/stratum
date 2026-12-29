@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-schedule-review"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -11,6 +11,7 @@ repository = "https://github.com/DreamLab-AI/stratum"
 license = "AGPL-3.0-only"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -21,3 +22,6 @@ chrono-tz = "=0.10.4"
 croner = "=4.0.0"
 rustix = { version = "1", features = ["fs","process"] }
 stratum-node-core = "=0.1.0-alpha.28"
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }

@@ -402,7 +402,7 @@ pub fn load_scores(dir: &Path) -> Result<IterScores, String> {
         else {
             continue;
         };
-        let v = std::fs::read_to_string(&file)
+        let v = stratum_safe_io::read_to_string(&file)
             .map_err(|e| format!("cannot read {}: {e}", file.display()))
             .and_then(|t| {
                 serde_json::from_str::<Value>(&t)

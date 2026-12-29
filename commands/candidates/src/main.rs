@@ -19,6 +19,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use stratum_safe_io::outln;
 
 #[derive(Parser)]
 enum Action {
@@ -318,10 +319,10 @@ fn collect(dir: &Path, approve: &str) -> Result<()> {
         halted,
     };
     let digest = save(&dir.join("review.json"), &review)?;
-    println!(
+    outln!(
         "{}",
         json!({"review":digest,"count":review.candidates.len(),"reserved_microusd":reserved,"halted":review.halted})
-    );
+    )?;
     if review.halted.is_some() {
         std::process::exit(3)
     }
@@ -438,7 +439,7 @@ fn score(dir: &Path, digest: &str) -> Result<()> {
     writeln!(trace, "{}", json!({"best":best,"review":digest}))?;
     trace.sync_all()?;
     save(&dir.join("result.json"), &result)?;
-    println!("{result}");
+    outln!("{result}")?;
     if passed != spec.cases.len() {
         std::process::exit(4)
     }
@@ -455,10 +456,10 @@ fn main() -> Result<()> {
             )?;
             private(&directory)?;
             let digest = save(&directory.join("plan.json"), &plan)?;
-            println!(
+            outln!(
                 "{}",
                 json!({"plan":digest,"requested_calls":plan.calls.len()})
-            );
+            )?;
             Ok(())
         }
         Action::Collect { directory, approve } => collect(&directory, &approve),

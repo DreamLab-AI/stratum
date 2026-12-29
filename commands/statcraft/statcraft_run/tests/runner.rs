@@ -1,4 +1,5 @@
 use std::{
+    fs,
     io::Write,
     process::{Command, Output, Stdio},
 };
@@ -40,4 +41,54 @@ fn reject_unusable_script_or_sheet() {
     ] {
         assert!(!run(s, &extra).status.success());
     }
+}
+
+/// The exit status of `command`, which must end within 20 seconds.
+fn status(command: &mut Command, stdout: Stdio, stderr: Stdio) -> Option<i32> {
+    command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    let mut child = command.spawn().unwrap();
+    for _ in 0..2000 {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    panic!("{command:?} was still running after 20 seconds");
+}
+
+/// A device that refuses every byte, and a pipe whose reader has gone away.
+fn lost() -> [Stdio; 2] {
+    let full = fs::OpenOptions::new().write(true).open("/dev/full");
+    [full.unwrap().into(), std::io::pipe().unwrap().1.into()]
+}
+
+#[test]
+fn a_named_pipe_is_refused_in_time_and_lost_streams_do_not_panic() {
+    let dir = std::env::temp_dir().join(format!("statcraft-run-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let pipe = dir.join("pipe.csv");
+    assert!(Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+    let pipe = pipe.to_str().unwrap();
+    let runner = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_statcraft-run"));
+        command.args(args);
+        command
+    };
+    for args in [["run", pipe, "-"], ["run", "tests/input.csv", pipe]] {
+        let ended = status(&mut runner(&args), Stdio::null(), Stdio::null());
+        assert_eq!(ended, Some(1), "{args:?}");
+    }
+    for stream in lost() {
+        assert_eq!(status(&mut runner(&[]), Stdio::null(), stream), Some(1));
+    }
+    for stream in lost() {
+        let ended = status(&mut runner(&["syntax-help"]), stream, Stdio::null());
+        assert_eq!(ended, Some(1));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

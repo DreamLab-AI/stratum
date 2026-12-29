@@ -1012,8 +1012,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-safe-io"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "stratum-schedule-review"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1025,6 +1032,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "stratum-node-core",
+ "stratum-safe-io",
 ]
 
 [[package]]

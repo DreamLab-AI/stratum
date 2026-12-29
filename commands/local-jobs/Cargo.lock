@@ -450,7 +450,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "stratum-local-jobs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -459,10 +459,18 @@ dependencies = [
  "seccompiler",
  "serde_json",
  "sha2",
+ "stratum-safe-io",
  "tempfile",
  "wait-timeout",
  "walkdir",
  "zip",
+]
+
+[[package]]
+name = "stratum-safe-io"
+version = "0.1.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]

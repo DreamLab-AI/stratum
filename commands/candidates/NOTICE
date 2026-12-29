@@ -1,4 +1,4 @@
-stratum-candidates 0.1.0
+stratum-candidates 0.1.1
 First-party Stratum command, AGPL-3.0-only. Source-only: its tests read
 the examples of three skills under skills/engineering, so it builds in
 the Stratum tree and is not packed as a standalone archive.

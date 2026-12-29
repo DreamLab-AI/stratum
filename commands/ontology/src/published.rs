@@ -26,7 +26,7 @@ fn clean(s: &str, max: usize) -> bool {
 
 impl Index {
     pub fn open(build: &Path) -> Result<Self> {
-        let index = std::fs::File::open(build.join("api/search-index.json"))?;
+        let index = stratum_safe_io::open(build.join("api/search-index.json"))?;
         ensure!(
             index.metadata()?.is_file() && index.metadata()?.len() <= 64 * MAX,
             "invalid search index"

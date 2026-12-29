@@ -11,6 +11,7 @@ use std::{
     io::Write,
     path::{Component, Path, PathBuf},
 };
+use stratum_safe_io::outln;
 
 #[derive(Parser)]
 struct Args {
@@ -67,7 +68,7 @@ fn hash(path: &Path) -> Result<String> {
         "expected a regular file"
     );
     let mut digest = Sha256::new();
-    std::io::copy(&mut fs::File::open(path)?, &mut digest)?;
+    std::io::copy(&mut stratum_safe_io::open(path)?, &mut digest)?;
     Ok(format!("{:x}", digest.finalize()))
 }
 fn field(s: &str) -> Result<String> {
@@ -92,7 +93,7 @@ fn confidence(s: &str) -> Result<&str> {
     Ok(s)
 }
 fn render(artifact: &Path, ledger: &Path) -> Result<String> {
-    let raw = fs::read(ledger)?;
+    let raw = stratum_safe_io::read(ledger)?;
     let data: Ledger = serde_json::from_slice(&raw)?;
     let root = ledger
         .canonicalize()?
@@ -220,10 +221,10 @@ fn main() -> Result<()> {
             tmp.persist_noclobber(&record)?;
         }
         Action::Check => ensure!(
-            fs::read_to_string(&record)? == text,
+            stratum_safe_io::read_to_string(&record)? == text,
             "record differs from the current artefact, ledger or source snapshots"
         ),
     }
-    println!("{}", record.display());
+    outln!("{}", record.display())?;
     Ok(())
 }

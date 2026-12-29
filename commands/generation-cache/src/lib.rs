@@ -225,10 +225,44 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 ///
 /// # Errors
 ///
-/// Fails, naming the path, when the file cannot be read.
+/// Fails, naming the path, when the file cannot be read or is not a regular file. A FIFO is
+/// refused, not waited for.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = open_regular(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     sha256_reader(file).map_err(|e| format!("cannot read {}: {e}", path.display()).into())
+}
+
+/// Open the regular file `path`, links followed, and refuse anything else without waiting: a
+/// plain open of a FIFO that nobody writes to would never return.
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    // The name first, because opening a device can have an effect; then what was opened.
+    regular(&fs::metadata(path)?)?;
+    open_unseen(path)
+}
+
+/// The open itself, for a name that may no longer be what it was.
+fn open_unseen(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The flag's type differs between platforms; it is a small positive constant on all.
+        #[allow(clippy::unnecessary_cast, clippy::cast_possible_wrap)]
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.read(true).open(path)?;
+    regular(&file.metadata()?)?;
+    Ok(file)
+}
+
+fn regular(meta: &fs::Metadata) -> std::io::Result<()> {
+    if meta.is_file() {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        ErrorKind::InvalidInput,
+        "not a regular file",
+    ))
 }
 
 /// Lower-case hex SHA-256 of everything `reader` yields, streamed.
@@ -987,9 +1021,14 @@ pub fn append_receipt(path: &Path, line: &ReceiptLine) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Fails on an I/O error other than a missing file, or on a line that is not a receipt.
+/// Fails on an I/O error other than a missing file, on a path that is not a regular file, or on
+/// a line that is not a receipt.
 pub fn ledger_spend(path: &Path, provider: &str) -> Result<f64> {
-    let text = match fs::read_to_string(path) {
+    let read = open_regular(path).and_then(|mut file| {
+        let mut text = String::new();
+        file.read_to_string(&mut text).map(|_| text)
+    });
+    let text = match read {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0.0),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display()).into()),
@@ -1137,6 +1176,19 @@ fn named_files(args: &args::Args) -> impl Iterator<Item = (&'static str, &str)> 
     })
 }
 
+/// Write `text` to standard output. `print!` would panic when it is full or has no reader.
+fn print_out(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("cannot write to standard output: {e}").into())
+}
+
+/// Write a line to standard error. A failure is ignored: it must not change the exit status.
+fn complain(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Run the `generation-cache` command line on `raw` (the arguments after the program name).
 ///
 /// `root_env` names the environment variable consulted when `--root` is absent; the
@@ -1167,13 +1219,12 @@ fn named_files(args: &args::Args) -> impl Iterator<Item = (&'static str, &str)> 
 ///
 /// Fails with a one-line message, naming the path where there is one, on a bad argument, a
 /// path outside the root, a symbolic link, a ledger that is not acceptable, or an I/O
-/// error. A lookup miss is reported through the returned exit status, not an error:
-/// `Ok(false)` means "miss".
+/// error, one from standard output included. A lookup miss is reported through the returned
+/// exit status, not an error: `Ok(false)` means "miss".
 pub fn run_cli(raw: Vec<OsString>, root_env: &str) -> Result<bool> {
     use args::{Args, Flag, wants_help};
     if wants_help(&raw) || raw.is_empty() {
-        print!("{USAGE}");
-        println!("Root environment variable: {root_env}");
+        print_out(&format!("{USAGE}Root environment variable: {root_env}\n"))?;
         return Ok(true);
     }
     let mut raw = raw;
@@ -1208,20 +1259,20 @@ pub fn run_cli(raw: Vec<OsString>, root_env: &str) -> Result<bool> {
     Cache::refuse_links(root.anchor(), &request.hash())?;
     match verb.as_str() {
         "key" => {
-            println!("{}", request.hash());
+            print_out(&format!("{}\n", request.hash()))?;
             Ok(true)
         }
         "lookup" => match cache.lookup_at(root.anchor(), &request)? {
             Lookup::Hit(entry) => {
-                println!("{}", root.rel(&entry.dir)?);
+                print_out(&format!("{}\n", root.rel(&entry.dir)?))?;
                 Ok(true)
             }
             Lookup::Miss => {
-                eprintln!("miss {}", request.hash());
+                complain(&format!("miss {}", request.hash()));
                 Ok(false)
             }
             Lookup::Stale(reason) => {
-                eprintln!("miss {} (stale entry: {reason})", request.hash());
+                complain(&format!("miss {} (stale entry: {reason})", request.hash()));
                 Ok(false)
             }
         },
@@ -1305,7 +1356,7 @@ pub fn run_cli(raw: Vec<OsString>, root_env: &str) -> Result<bool> {
                 output_sha256: entry.outputs.values().next().cloned(),
                 data_classes: Vec::new(),
             })?;
-            println!("{}", root.rel(&entry.dir)?);
+            print_out(&format!("{}\n", root.rel(&entry.dir)?))?;
             Ok(true)
         }
         other => Err(format!("unknown command {other:?}; expected key, lookup or store").into()),
@@ -1344,6 +1395,26 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The case a look at the name cannot catch: the name has become a FIFO by the time it
+    /// is opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_put_there_after_the_look_is_not_waited_for() {
+        let s = Scratch::new("gc-late-fifo");
+        let pipe = s.path("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        if !made.is_ok_and(|status| status.success()) {
+            // No `mkfifo` program here: nothing to open.
+            return;
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(open_unseen(&pipe).map(|_| ())));
+        let opened = wait
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the open waited for a writer");
+        assert_eq!(opened.unwrap_err().to_string(), "not a regular file");
     }
 
     const UNSET: &str = "GENERATION_CACHE_TEST_NEVER_SET";

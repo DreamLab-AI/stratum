@@ -1,7 +1,8 @@
 //! `pvgis-fetch` — PVGIS client for UK ground-solar yield and optimal tilt.
 use clap::Parser;
 use std::time::Duration;
-use stratum_solar::{fetch, PvgisQuery};
+use stratum_safe_io::{errln, outln, Unwritten};
+use stratum_solar::{fetch, PvgisQuery, PvgisSummary};
 
 #[derive(Parser)]
 #[command(
@@ -46,20 +47,27 @@ fn main() {
     let s = match fetch(&query, Duration::from_secs(30)) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("PVGIS error: {e}");
+            errln!("PVGIS error: {e}");
             std::process::exit(2);
         }
     };
 
-    if a.json {
-        println!(
+    let printed = if a.json {
+        outln!(
             "{}",
             serde_json::to_string_pretty(&s).expect("serialisable summary")
-        );
-        return;
+        )
+    } else {
+        summary(&a, &s)
+    };
+    if let Err(e) = printed {
+        errln!("{e}");
+        std::process::exit(2);
     }
+}
 
-    println!(
+fn summary(a: &Args, s: &PvgisSummary) -> Result<(), Unwritten> {
+    outln!(
         "PVGIS @ {:.3},{:.3} | tilt {}° az {}° | {:.0} kWh/yr | {} kWh/kWp/yr | POA {} kWh/m²",
         s.location.lat.unwrap_or(a.lat),
         s.location.lon.unwrap_or(a.lon),
@@ -75,5 +83,5 @@ fn main() {
             .unwrap_or_else(|| "None".into()),
         s.annual_poa_kwh_m2
             .map_or("unknown".into(), |p| format!("{p:.0}")),
-    );
+    )
 }

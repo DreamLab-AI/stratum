@@ -14,3 +14,5 @@ statcraft_core = { path = "../statcraft_core" }
 statcraft_io = { path = "../statcraft_io" }
 statcraft_syntax = { path = "../statcraft_syntax" }
 serde_json = "1.0"
+# The O_NONBLOCK constant only.
+libc = "0.2"

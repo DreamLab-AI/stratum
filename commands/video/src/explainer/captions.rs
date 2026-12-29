@@ -36,6 +36,7 @@ use super::{
 };
 use crate::paths::{Root, take_root_option};
 use std::{error::Error, ffi::OsString, fmt, path::Path};
+use stratum_safe_io::{out, outln};
 
 /// Characters per caption line.
 pub const LINE_CHARS: usize = 42;
@@ -533,7 +534,7 @@ Exit: 0, or 1 with the reason.
 /// that already exists. Nothing is written unless both files can be.
 pub fn run_cli(raw: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     if wants_help(&raw) {
-        print!("{USAGE}");
+        out!("{USAGE}")?;
         return Ok(());
     }
     let mut raw = raw;
@@ -571,12 +572,12 @@ pub fn run_cli(raw: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     let cues = cues_from_timing(&timing)?;
     let vtt = root.write_new(vtt, render_vtt(&cues).as_bytes())?;
     let srt = root.write_new(srt, render_srt(&cues).as_bytes())?;
-    println!(
+    outln!(
         "{} cues; wrote {} and {}",
         cues.len(),
         root.rel(&vtt)?,
         root.rel(&srt)?
-    );
+    )?;
     Ok(())
 }
 

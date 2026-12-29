@@ -7,13 +7,14 @@
 mod page;
 
 use std::io::Read;
+use stratum_safe_io::{errln, outln};
 
 fn read(path: &str) -> std::io::Result<String> {
     let mut bytes = Vec::new();
     if path == "-" {
         std::io::stdin().lock().read_to_end(&mut bytes)?;
     } else {
-        bytes = std::fs::read(path)?;
+        bytes = stratum_safe_io::read(path)?;
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -21,23 +22,23 @@ fn read(path: &str) -> std::io::Result<String> {
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [path] = args.as_slice() else {
-        eprintln!("Usage: stratum-page-evidence FILE.html");
+        errln!("Usage: stratum-page-evidence FILE.html");
         return 2.into();
     };
     let html = match read(path) {
         Ok(html) => html,
         Err(error) => {
-            eprintln!("{path}: {error}");
+            errln!("{path}: {error}");
             return 2.into();
         }
     };
     let report = page::check(&html);
-    match serde_json::to_string_pretty(&report) {
-        Ok(json) => println!("{json}"),
-        Err(error) => {
-            eprintln!("{error}");
-            return 2.into();
-        }
+    let printed = serde_json::to_string_pretty(&report)
+        .map_err(|error| error.to_string())
+        .and_then(|json| Ok(outln!("{json}")?));
+    if let Err(error) = printed {
+        errln!("{error}");
+        return 2.into();
     }
     if report.issues.is_empty() {
         0.into()

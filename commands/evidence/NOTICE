@@ -1,4 +1,4 @@
-stratum-evidence 0.1.0 (stratum-plan, stratum-experiment, stratum-provenance)
+stratum-evidence 0.1.1 (stratum-plan, stratum-experiment, stratum-provenance)
 First-party Stratum command, MIT OR Apache-2.0. Source-only: stratum-plan
 embeds the planning templates from skills/engineering/bhil-methodology at
 build time, so it builds in the Stratum tree and is not packed as a

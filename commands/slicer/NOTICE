@@ -1,4 +1,4 @@
-stratum-slice 0.1.0
+stratum-slice 0.1.1
 First-party Stratum command, MIT OR Apache-2.0. Source-only: it installs
 into a workspace image beside an OrcaSlicer layer and is not packed as a
 standalone archive.

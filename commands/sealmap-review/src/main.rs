@@ -13,6 +13,7 @@ use std::{
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
+use stratum_safe_io::outln;
 
 mod cadence;
 
@@ -191,7 +192,7 @@ fn plan(o: &Options, stamp: u64) -> Result<Value> {
             meta.is_file() && meta.len() <= 4_194_304 && paths.insert(path.canonicalize()?),
             "expected unique regular topics up to 4 MiB"
         );
-        let text = fs::read_to_string(path)?;
+        let text = stratum_safe_io::read_to_string(path)?;
         let blocks = match path.extension().and_then(|x| x.to_str()) {
             Some("md") => diagrams(&text).with_context(|| path.display().to_string())?,
             Some("mermaid" | "mmd") => vec![text.clone()],
@@ -327,7 +328,7 @@ fn invoke(o: &Options, call: &Value) -> Result<Value> {
 }
 
 fn verify(dir: &Path, digest: &str) -> Result<(Options, Value)> {
-    let bytes = fs::read(dir.join("preview.json"))?;
+    let bytes = stratum_safe_io::read(dir.join("preview.json"))?;
     ensure!(hash(&bytes) == digest, "preview digest differs");
     let preview: Value = serde_json::from_slice(&bytes)?;
     let o: Options = serde_json::from_value(preview["options"].clone())?;
@@ -347,8 +348,11 @@ fn review(call: &Value, answer: &Value) -> Result<Value> {
 
 fn reconcile(dir: &Path, preview: &Value, digest: &str) -> Result<()> {
     let run = dir.join("run");
-    let read =
-        |name: String| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(run.join(name))?)?) };
+    let read = |name: String| -> Result<Value> {
+        Ok(serde_json::from_slice(&stratum_safe_io::read(
+            run.join(name),
+        )?)?)
+    };
     let mut reviews = Vec::new();
     for (i, call) in preview["calls"]
         .as_array()
@@ -393,11 +397,11 @@ fn main() -> Result<()> {
             fs::DirBuilder::new().mode(0o700).create(&directory)?;
             let path = directory.join("preview.json");
             write(&path, &preview)?;
-            println!(
+            outln!(
                 "{} calls, SHA-256 {}",
                 preview["calls"].as_array().context("calls")?.len(),
                 hash(fs::read(path)?)
-            );
+            )?;
         }
         Cli::Check {
             directory,
@@ -407,9 +411,9 @@ fn main() -> Result<()> {
             let (_, preview) = verify(&directory, &digest)?;
             if receipts {
                 reconcile(&directory, &preview, &digest)?;
-                println!("All operation receipts and findings reconcile");
+                outln!("All operation receipts and findings reconcile")?;
             }
-            println!("Preview matches selected files");
+            outln!("Preview matches selected files")?;
         }
         Cli::Send { directory, approve } => {
             let (o, p) = verify(&directory, &approve)?;
@@ -434,10 +438,10 @@ fn main() -> Result<()> {
                 &run.join("findings.json"),
                 &json!({"preview_sha256":approve,"reviews":findings}),
             )?;
-            println!(
+            outln!(
                 "{} replies recorded. Check all findings against the source.",
                 calls.len()
-            );
+            )?;
         }
     }
     Ok(())

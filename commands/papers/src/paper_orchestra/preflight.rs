@@ -667,7 +667,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         None,
     );
     static PDFOUT: LazyLock<Regex> = LazyLock::new(|| re(r"\\pdfoutput\s*=\s*1\b"));
-    let has_pdfoutput = std::fs::read(&main)
+    let has_pdfoutput = stratum_safe_io::read(&main)
         .map(|b| {
             String::from_utf8_lossy(&b)
                 .lines()
@@ -729,7 +729,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         if escapes_source(&bbl, &opts.source) {
             return Err("bibliography output outside source directory".into());
         }
-        let bbl_bytes = std::fs::read(&bbl).ok();
+        let bbl_bytes = stratum_safe_io::read(&bbl).ok();
         if bbl_bytes.is_none() {
             // A .bbl with another stem cannot be picked up.
             let others: Vec<String> = std::fs::read_dir(&main_dir)
@@ -879,7 +879,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
             if escapes_source(&config, &opts.source) {
                 return Err(format!("{rc} outside source directory"));
             }
-            if std::fs::read_to_string(config)
+            if stratum_safe_io::read_to_string(config)
                 .is_ok_and(|t| t.contains("shell-escape") || t.contains("shell_escape"))
             {
                 c.add(
@@ -1144,7 +1144,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
     // 6. Log.
     let mut overfull = Vec::new();
     if let Some(log_path) = &opts.log {
-        let bytes = std::fs::read(log_path)
+        let bytes = stratum_safe_io::read(log_path)
             .map_err(|e| format!("cannot read log {}: {e}", log_path.display()))?;
         let log = unwrap_log(&String::from_utf8_lossy(&bytes));
         static UNDEF: LazyLock<Regex> = LazyLock::new(|| {

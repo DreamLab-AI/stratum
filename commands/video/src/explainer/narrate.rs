@@ -23,6 +23,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
+use stratum_safe_io::{out, outln};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -727,7 +728,7 @@ Exit: 0, or 1 with the reason.
 pub fn run_cli(raw: Vec<std::ffi::OsString>) -> Result<()> {
     use crate::paths::take_root_option;
     if wants_help(&raw) {
-        print!("{USAGE}");
+        out!("{USAGE}")?;
         return Ok(());
     }
     let mut raw = raw;
@@ -752,10 +753,10 @@ pub fn run_cli(raw: Vec<std::ffi::OsString>) -> Result<()> {
             return Err("assembly options require --output".into());
         }
         let path = root.resolve(Path::new(args.require("--plan")?))?;
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&script(&PlanView::load(&path)?)?)?
-        );
+        )?;
         return Ok(());
     }
     let mut options = Options::new(
@@ -773,7 +774,7 @@ pub fn run_cli(raw: Vec<std::ffi::OsString>) -> Result<()> {
         .unwrap_or(options.sentence_gap);
 
     let outcome = run(&root, &options, &mut std::io::stdout())?;
-    println!("{}", outcome.plan);
+    outln!("{}", outcome.plan)?;
     Ok(())
 }
 

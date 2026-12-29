@@ -53,6 +53,7 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
+use stratum_safe_io::errln;
 use stratum_sandbox::Limits;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -805,7 +806,7 @@ fn stand_nowhere() -> std::result::Result<(), String> {
 /// word. Returns only when the program was not started.
 pub fn enter(args: impl Iterator<Item = OsString>) -> ExitCode {
     let refuse = |why: String| {
-        eprintln!("stratum-video: sandbox: {why}");
+        errln!("stratum-video: sandbox: {why}");
         ExitCode::from(NO_SANDBOX)
     };
     let mut args = args.peekable();

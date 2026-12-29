@@ -270,14 +270,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-safe-io"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "stratum-visualize"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "gltf",
  "serde",
  "serde_json",
  "sha2",
+ "stratum-safe-io",
  "tempfile",
 ]
 

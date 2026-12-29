@@ -46,7 +46,7 @@ fn retain(folder: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
     let path = folder.join(&name);
     if path.try_exists()? {
         ensure!(
-            path.symlink_metadata()?.is_file() && fs::read(&path)? == bytes,
+            path.symlink_metadata()?.is_file() && stratum_safe_io::read(&path)? == bytes,
             "asset mismatch"
         );
     } else {

@@ -248,7 +248,7 @@ fn draw(map: &Map, edges: &[(usize, usize)]) -> Result<(String, String)> {
 }
 
 pub fn render(source: &Path, out: &Path, template: Option<&str>) -> Result<()> {
-    let input = fs::read_to_string(source)?;
+    let input = stratum_safe_io::read_to_string(source)?;
     let map: Map = if let Some(key) = template {
         serde_json::from_str::<Collection>(&input)?
             .templates

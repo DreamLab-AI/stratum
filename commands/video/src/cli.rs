@@ -22,6 +22,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+use stratum_safe_io::{errln, out, outln};
 
 const PROMPT_LINT_HELP: &str = "Usage: stratum-video prompt-lint [--root DIR] [--film PLAN] [--performance PLAN [--scene SCENE_PLAN]]
                    [--config CONFIG] [--annotations FILE] [--out NEW_RECEIPT]
@@ -37,14 +38,14 @@ Exit: 0 no errors, 1 error findings, 2 bad usage/input.
 
 fn read_json(root: &Root, path: &str) -> Result<(Value, String), String> {
     let full = root.resolve(Path::new(path)).map_err(|e| e.to_string())?;
-    let bytes = fs::read(full).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = stratum_safe_io::read(full).map_err(|e| format!("{path}: {e}"))?;
     let value = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
     Ok((value, sha256_hex(&bytes)))
 }
 
 fn prompt_lint_run(mut raw: Vec<OsString>) -> Result<u8, String> {
     if raw.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{PROMPT_LINT_HELP}");
+        out!("{PROMPT_LINT_HELP}")?;
         return Ok(0);
     }
     let root = Root::new(&take_root_option(&mut raw).map_err(|e| e.to_string())?)
@@ -148,7 +149,7 @@ fn prompt_lint_run(mut raw: Vec<OsString>) -> Result<u8, String> {
             root.write_new(Path::new(p), text.as_bytes())
                 .map_err(|e| e.to_string())?;
         }
-        None => print!("{text}"),
+        None => out!("{text}")?,
     }
     Ok(if out["errors"].as_u64() == Some(0) {
         0
@@ -164,7 +165,7 @@ fn prompt_lint_run(mut raw: Vec<OsString>) -> Result<u8, String> {
 /// any rule of error severity fires, 2 for usage or input problems.
 pub fn prompt_lint(args: Vec<OsString>) -> u8 {
     prompt_lint_run(args).unwrap_or_else(|error| {
-        eprintln!("{error}");
+        errln!("{error}");
         2
     })
 }
@@ -178,7 +179,7 @@ exit: 0 PASS (a measurement; acceptance is editorial), 1 FAIL, 2 BLOCKED/NOT_RUN
 
 fn seam_qa_run(mut args: Vec<OsString>) -> Result<u8, Box<dyn Error>> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{SEAM_QA_HELP}");
+        outln!("{SEAM_QA_HELP}")?;
         return Ok(0);
     }
     let root = Root::new(&take_root_option(&mut args)?)?;
@@ -204,7 +205,7 @@ fn seam_qa_run(mut args: Vec<OsString>) -> Result<u8, Box<dyn Error>> {
     }
     root.write_new(&dest, &serde_json::to_vec_pretty(&receipt)?)?;
     let verdict = receipt["verdict"].as_str().unwrap_or("BLOCKED");
-    println!("seam-qa {verdict} (measurement only: acceptance is editorial)");
+    outln!("seam-qa {verdict} (measurement only: acceptance is editorial)")?;
     Ok(match verdict {
         "PASS" => 0,
         "FAIL" => 1,
@@ -220,7 +221,7 @@ fn seam_qa_run(mut args: Vec<OsString>) -> Result<u8, Box<dyn Error>> {
 /// 2 BLOCKED or NOT_RUN, 3 error.
 pub fn seam_qa(args: Vec<OsString>) -> u8 {
     seam_qa_run(args).unwrap_or_else(|error| {
-        eprintln!("{error}");
+        errln!("{error}");
         3
     })
 }
@@ -233,7 +234,7 @@ cwd). NEW_RECEIPT must not exist. Exit: 0 verified, 1 refused.";
 
 fn guide_check_run(mut raw: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     if raw.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{GUIDE_CHECK_HELP}");
+        outln!("{GUIDE_CHECK_HELP}")?;
         return Ok(());
     }
     let root = Root::new(&take_root_option(&mut raw)?)?;
@@ -264,10 +265,10 @@ fn guide_check_run(mut raw: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         Path::new(&args[4]),
         format!("{}\n", serde_json::to_string_pretty(&report)?).as_bytes(),
     )?;
-    println!(
+    outln!(
         "verified guide clock and {} held padding frames",
         report["padding_frames"]
-    );
+    )?;
     Ok(())
 }
 
@@ -280,7 +281,7 @@ pub fn guide_check(args: Vec<OsString>) -> u8 {
     match guide_check_run(args) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("{error}");
+            errln!("{error}");
             1
         }
     }
@@ -431,14 +432,14 @@ fn generation_cache_guard(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 /// (`miss ...` on standard error), 2 on an error.
 pub fn generation_cache(args: Vec<OsString>) -> u8 {
     if let Err(error) = generation_cache_guard(&args) {
-        eprintln!("generation-cache: {error}");
+        errln!("generation-cache: {error}");
         return 2;
     }
     match generation_cache::run_cli(args, ROOT_ENV) {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(error) => {
-            eprintln!("generation-cache: {error}");
+            errln!("generation-cache: {error}");
             2
         }
     }

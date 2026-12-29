@@ -44,7 +44,7 @@ fn main() -> Result<()> {
         Command::Report { input, output } => (input, output),
     };
     let mut data = vec![];
-    File::open(input)?
+    stratum_safe_io::open(input)?
         .take(32 * 1024 * 1024 + 1)
         .read_to_end(&mut data)?;
     ensure!(data.len() <= 32 * 1024 * 1024, "Snapshot exceeds 32 MiB");

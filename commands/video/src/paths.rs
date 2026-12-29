@@ -375,7 +375,7 @@ pub fn rename_new(from: &Path, to: &Path) -> Result<(), Box<dyn Error>> {
 
 /// Read a file, naming it in the error when it cannot be read.
 pub fn read_named(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
-    fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
+    stratum_safe_io::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 /// SHA-256 of a file as lower-case hexadecimal, read in blocks so the file is
@@ -393,7 +393,7 @@ pub fn read_named(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
 /// ```
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-    let mut file = File::open(path).map_err(named)?;
+    let mut file = stratum_safe_io::open(path).map_err(named)?;
     let mut hasher = Sha256::new();
     let mut block = vec![0u8; 1 << 16];
     loop {

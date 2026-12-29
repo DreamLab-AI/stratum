@@ -94,7 +94,8 @@ fn main() -> Result<()> {
                 .arg(&out)
                 .arg(&wheel.url))?;
         } else {
-            fs::copy(Path::new(&args[2]).join(&wheel.file), &out)
+            stratum_safe_io::open(Path::new(&args[2]).join(&wheel.file))
+                .and_then(|mut given| io::copy(&mut given, &mut fs::File::create(&out)?))
                 .with_context(|| wheel.file.clone())?;
         }
         verify(&out, wheel)?;

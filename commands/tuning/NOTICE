@@ -1,4 +1,4 @@
-stratum-tune 0.1.0
+stratum-tune 0.1.1
 First-party Stratum command, AGPL-3.0-only, written in December 2026 in
 the project Stratum was built for. Published here with its package
 metadata and documents adapted and one change to the code: it refuses to

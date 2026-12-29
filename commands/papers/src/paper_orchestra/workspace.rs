@@ -321,7 +321,7 @@ pub fn validate_workspace(ws: &Path, opts: DensityOpts) -> InputsReport {
             checks.push(Check::new(Level::Fail, format!("MISSING: {}", p.display())));
             continue;
         }
-        match std::fs::read(&p) {
+        match stratum_safe_io::read(&p) {
             Ok(b) if b.is_empty() => {
                 checks.push(Check::new(Level::Fail, format!("EMPTY: {}", p.display())));
             }

@@ -1,4 +1,4 @@
-stratum-usage 0.2.0
+stratum-usage 0.2.1
 First-party Stratum command, AGPL-3.0-only. Source and synthetic examples
 were reviewed in https://github.com/DreamLab-AI/stratum/pull/208.
 The scoring defaults follow Agentbox as described in README.md.

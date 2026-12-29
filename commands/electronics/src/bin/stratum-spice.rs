@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 use stratum_electronics::{
-    check, csv, file_stems, parse_log, parse_raw, spans, Checked, Expectation, Span,
+    check, csv, file_stems, parse_log, parse_raw, spans, Checked, Expectation, Plot, Span,
     CHECKED_NGSPICE,
 };
+use stratum_safe_io::{errln, outln};
 use stratum_sandbox::Limits;
 use wait_timeout::ChildExt;
 
@@ -123,7 +124,7 @@ fn plain(path: &Path) -> Result<&str> {
 
 fn read_capped(path: &Path) -> Result<String> {
     let mut text = Vec::new();
-    std::fs::File::open(path)
+    stratum_safe_io::open(path)
         .with_context(|| format!("cannot open {}", path.display()))?
         .take(TEXT_LIMIT + 1)
         .read_to_end(&mut text)?;
@@ -371,17 +372,10 @@ fn simulate(args: &Args) -> Result<ExitCode> {
     let text = serde_json::to_string_pretty(&summary)?;
 
     // Print first, so the answer is on standard output even if DIR cannot be written.
-    println!("{text}");
+    outln!("{text}")?;
     if let Some(out) = &args.out {
-        std::fs::create_dir_all(out).with_context(|| format!("cannot make {}", out.display()))?;
-        std::fs::write(out.join("run.log"), &log_text)?;
-        if raw_path.is_file() {
-            std::fs::copy(&raw_path, out.join("run.raw"))?;
-        }
-        for (plot, stem) in plots.iter().zip(&stems) {
-            std::fs::write(out.join(format!("{stem}.csv")), csv(plot))?;
-        }
-        std::fs::write(out.join("summary.json"), format!("{text}\n"))?;
+        let tables = plots.iter().zip(&stems);
+        keep(out, &log_text, &raw_path, tables, &format!("{text}\n"))?;
     }
     Ok(if failed {
         ExitCode::from(FAILED)
@@ -392,10 +386,39 @@ fn simulate(args: &Args) -> Result<ExitCode> {
     })
 }
 
+/// Write what `--out` promises into `out`. A file of the same name is
+/// overwritten; a pipe or a device is refused and not waited for.
+fn keep<'a>(
+    out: &Path,
+    log: &str,
+    raw: &Path,
+    tables: impl Iterator<Item = (&'a Plot, &'a String)>,
+    summary: &str,
+) -> Result<()> {
+    std::fs::create_dir_all(out).with_context(|| format!("cannot make {}", out.display()))?;
+    let fill = |name: &str, from: &mut dyn Read| {
+        let path = out.join(name);
+        stratum_safe_io::create(&path)
+            .and_then(|mut file| std::io::copy(from, &mut file).map(|_| file))
+            .with_context(|| format!("cannot write {}", path.display()))
+    };
+    fill("run.log", &mut log.as_bytes())?;
+    if raw.is_file() {
+        let mut from = stratum_safe_io::open(raw)?;
+        // With its permissions, as `std::fs::copy` does.
+        fill("run.raw", &mut from)?.set_permissions(from.metadata()?.permissions())?;
+    }
+    for (plot, stem) in tables {
+        fill(&format!("{stem}.csv"), &mut csv(plot).as_bytes())?;
+    }
+    fill("summary.json", &mut summary.as_bytes())?;
+    Ok(())
+}
+
 /// The internal call: confine this process and become ngspice.
 fn enter_sandbox(args: impl Iterator<Item = OsString>) -> ExitCode {
     let refuse = |why: String| {
-        eprintln!("stratum-spice: sandbox: {why}");
+        errln!("stratum-spice: sandbox: {why}");
         ExitCode::from(NO_SANDBOX)
     };
     let (limits, program, rest) = match stratum_sandbox::parse(args) {
@@ -437,8 +460,77 @@ fn main() -> ExitCode {
     match simulate(&args) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("stratum-spice: {error:#}");
+            errln!("stratum-spice: {error:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        sync::mpsc,
+    };
+    use stratum_safe_io::probe::Fifo;
+
+    const NAMES: [&str; 4] = ["run.log", "run.raw", "op.csv", "summary.json"];
+
+    /// Write the four files into `out`, with a results file from `scratch`.
+    fn kept(out: &Path, scratch: &Path) -> Result<()> {
+        let raw = scratch.join("raw");
+        fs::write(&raw, "raw").unwrap();
+        fs::set_permissions(&raw, fs::Permissions::from_mode(0o640)).unwrap();
+        let plot = Plot {
+            name: "Operating Point".into(),
+            complex: false,
+            variables: Vec::new(),
+            rows: Vec::new(),
+        };
+        let stem = "op".to_owned();
+        keep(out, "log", &raw, [(&plot, &stem)].into_iter(), "{}\n")
+    }
+
+    #[test]
+    fn a_pipe_in_the_output_directory_is_not_waited_for() {
+        for name in NAMES {
+            let pipe = Fifo::new(name);
+            let scratch = tempfile::tempdir().unwrap();
+            let (out, from) = (pipe.dir().to_owned(), scratch.path().to_owned());
+            let (done, wait) = mpsc::channel();
+            std::thread::spawn(move || {
+                done.send(kept(&out, &from).map_err(|error| format!("{error:#}")))
+            });
+            let written = wait.recv_timeout(Duration::from_secs(20));
+            let error = written
+                .unwrap_or_else(|_| panic!("waited for a reader of {name}"))
+                .unwrap_err();
+            let path = pipe.path().display();
+            assert_eq!(error, format!("cannot write {path}: not a regular file"));
+        }
+    }
+
+    #[test]
+    fn a_file_in_the_output_directory_is_overwritten_in_place() {
+        let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let look = |name: &str| fs::metadata(dir.path().join(name)).unwrap();
+        for name in NAMES {
+            let path = dir.path().join(name);
+            fs::write(&path, "what an earlier run left, which is longer").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let before = NAMES.map(|name| look(name).ino());
+        kept(dir.path(), scratch.path()).unwrap();
+        assert_eq!(NAMES.map(|name| look(name).ino()), before);
+        // The results file is a copy, and takes the permissions as well.
+        let modes = NAMES.map(|name| look(name).mode() & 0o777);
+        assert_eq!(modes, [0o600, 0o640, 0o600, 0o600]);
+        let text = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(text("run.log"), "log");
+        assert_eq!(text("run.raw"), "raw");
+        assert!(!text("op.csv").contains("earlier"));
+        assert_eq!(text("summary.json"), "{}\n");
     }
 }

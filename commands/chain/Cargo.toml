@@ -2,13 +2,14 @@
 
 [package]
 name = "stratum-chain"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.89"
 publish = false
 license = "AGPL-3.0-only"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -17,6 +18,9 @@ sha2 = "0.10"
 rustix = { version = "1", features = ["fs","process"] }
 tempfile = "3"
 getrandom = "0.4"
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }
 
 [lints.rust]
 unsafe_code = "deny"

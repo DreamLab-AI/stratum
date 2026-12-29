@@ -36,6 +36,7 @@ use generation_cache::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, error::Error, ffi::OsString, path::Path};
+use stratum_safe_io::{out, outln};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -634,7 +635,7 @@ Writes JSON to stdout (or --out FILE, which must not exist). The diff's `allow` 
 fn emit(root: &Root, out: Option<String>, value: &Value) -> Result<()> {
     let text = format!("{}\n", serde_json::to_string_pretty(value)?);
     match out {
-        None => print!("{text}"),
+        None => out!("{text}")?,
         Some(path) => {
             root.write_new(Path::new(&path), text.as_bytes())?;
         }
@@ -755,7 +756,7 @@ fn read_plan(root: &Root, path: &OsString) -> Result<Plan> {
 /// Entry point of `stratum-video window-plan`; see the usage text (`--help`).
 pub fn run(mut args: Vec<OsString>) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{USAGE}");
+        outln!("{USAGE}")?;
         return Ok(());
     }
     let root = Root::new(&take_root_option(&mut args)?)?;

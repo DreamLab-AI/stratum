@@ -3,6 +3,7 @@
 //! reviewed recordings. Each tool keeps its own arguments and exit statuses;
 //! `stratum-video TOOL --help` or the README has them.
 use std::{ffi::OsString, process::ExitCode};
+use stratum_safe_io::{errln, outln};
 use stratum_video::{
     cli, contract_check, explainer, jail, render_cache, review_cut, scene_exchange, stitch, windows,
 };
@@ -42,7 +43,7 @@ fn render_gate(args: Vec<OsString>) -> u8 {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(error) => {
-            eprintln!("render-gate: {error}");
+            errln!("render-gate: {error}");
             2
         }
     }
@@ -53,7 +54,7 @@ fn failed<E: std::fmt::Display>(result: Result<(), E>) -> u8 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("{error}");
+            errln!("{error}");
             1
         }
     }
@@ -71,7 +72,7 @@ fn main() -> ExitCode {
         return jail::enter(args.into_iter().skip(1));
     }
     if args.is_empty() {
-        eprintln!("{USAGE}");
+        errln!("{USAGE}");
         return ExitCode::from(2);
     }
     let tool = args.remove(0);
@@ -93,16 +94,10 @@ fn main() -> ExitCode {
         }
         Some("explainer-compose") => named("explainer-compose", explainer::compose::run(args)),
         Some("render-gate") => render_gate(args),
-        Some("--help" | "-h" | "help") => {
-            println!("{USAGE}");
-            0
-        }
-        Some("--version" | "-V") => {
-            println!("stratum-video {}", env!("CARGO_PKG_VERSION"));
-            0
-        }
+        Some("--help" | "-h" | "help") => failed(outln!("{USAGE}")),
+        Some("--version" | "-V") => failed(outln!("stratum-video {}", env!("CARGO_PKG_VERSION"))),
         _ => {
-            eprintln!("unknown tool {tool:?}\n\n{USAGE}");
+            errln!("unknown tool {tool:?}\n\n{USAGE}");
             2
         }
     };

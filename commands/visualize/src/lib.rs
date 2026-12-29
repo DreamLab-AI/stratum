@@ -465,7 +465,7 @@ pub fn home() -> Result<PathBuf, String> {
 ///
 /// Returns the I/O error with the path.
 pub fn sha256(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut file = stratum_safe_io::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 65536];
     loop {

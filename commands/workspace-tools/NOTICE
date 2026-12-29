@@ -1,4 +1,4 @@
-stratum-workspace-tools 0.1.0 (stratum-imagemagick, stratum-web-summary,
+stratum-workspace-tools 0.1.1 (stratum-imagemagick, stratum-web-summary,
 stratum-gemini-url-context, stratum-reddit, stratum-transcripts)
 First-party Stratum commands, MIT OR Apache-2.0. Source-only.
 

@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-visualize"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 publish = false
 description = "Start the tools of a staged, pinned Visualize 5.0.0 inside a workspace, turn a GLB into geometry a lesson's scene imports, and list a lesson's files"
@@ -10,6 +10,7 @@ repository = "https://github.com/DreamLab-AI/stratum"
 license = "AGPL-3.0-only"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 base64 = "0.23"
 # No `import` feature: nothing is read from a URI, and no image is decoded.
 # `extras` so that a file whose `extras` is a string or a list, which the
@@ -24,6 +25,7 @@ serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }
 tempfile = "3"
 
 [lints.rust]

@@ -16,6 +16,7 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+use stratum_safe_io::{out, outln};
 
 #[derive(Parser)]
 enum Action {
@@ -162,7 +163,7 @@ fn prepare(path: &Path) -> Result<Plan> {
             "Draft a focused patch and tests. Identify missing dependencies or context."
         }
     };
-    let base = File::open(
+    let base = stratum_safe_io::open_dir(
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
@@ -290,7 +291,7 @@ fn lock(dir: &Path) -> Result<File> {
         m.is_dir() && m.mode() & 0o077 == 0 && m.uid() == rustix::process::geteuid().as_raw(),
         "need private owned run directory"
     );
-    let f = File::open(dir)?;
+    let f = stratum_safe_io::open_dir(dir)?;
     f.lock()?;
     Ok(f)
 }
@@ -504,11 +505,11 @@ fn main() -> Result<()> {
                 usage: None,
             };
             state.save(&dir)?;
-            println!("{}", state.plan);
+            outln!("{}", state.plan)?;
         }
         Action::Status { dir } => {
             let _guard = lock(&dir)?;
-            println!("{}", State::load(&dir)?.status());
+            outln!("{}", State::load(&dir)?.status())?;
         }
         Action::Result { dir, approve } => {
             let _guard = lock(&dir)?;
@@ -520,7 +521,7 @@ fn main() -> Result<()> {
             // The answer is a model's text. The stored copy and its digest
             // are untouched; what is printed cannot rewrite or hide a line.
             let answer = s.answer.context("missing answer")?;
-            print!("{}", answer.replace(hidden, ""));
+            out!("{}", answer.replace(hidden, ""))?;
         }
         Action::Cancel { dir } => {
             let _guard = lock(&dir)?;
@@ -532,7 +533,7 @@ fn main() -> Result<()> {
             }
             .into();
             s.save(&dir)?;
-            println!("{}", s.status());
+            outln!("{}", s.status())?;
         }
         Action::Run {
             dir,
@@ -574,7 +575,7 @@ fn main() -> Result<()> {
                     s.answer = Some(answer);
                     s.usage = Some(usage);
                     s.save(&dir)?;
-                    println!("{}", s.status());
+                    outln!("{}", s.status())?;
                 }
                 Err(error) => {
                     s.phase = "failed".into();
