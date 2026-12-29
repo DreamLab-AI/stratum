@@ -50,7 +50,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked -- --include-ignored
 ```
 
-The real slicer test uses a synthetic 40 × 20 × 6 mm plate (`tests/plate.stl`). It compares all effective settings with a direct [CLI](https://www.orcaslicer.com/wiki/cli/cli_mode) run, checks for 30 layers, rejects a mismatched process, protects existing output and checks a private process override. Plain `cargo test` runs only the profile tests.
+The real slicer test uses a synthetic 40 × 20 × 6 mm plate (`tests/plate.stl`). It compares all effective settings with a direct [CLI](https://www.orcaslicer.com/wiki/cli/cli_mode) run, checks for 30 layers, rejects a mismatched process, protects existing output and checks a private process override. Plain `cargo test` runs the profile tests and compares plates in archives that it builds in memory; only the ignored test reads an archive that OrcaSlicer wrote. Version 0.1.2 has not been run with OrcaSlicer.
 
 ## Review the output
 

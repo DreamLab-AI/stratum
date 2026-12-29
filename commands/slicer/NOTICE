@@ -1,4 +1,4 @@
-stratum-slice 0.1.1
+stratum-slice 0.1.2
 First-party Stratum command, MIT OR Apache-2.0. Source-only: it installs
 into a workspace image beside an OrcaSlicer layer and is not packed as a
 standalone archive.
@@ -20,3 +20,10 @@ publication. In the private project this came from, the OrcaSlicer test
 and the same staging steps (then part of that project's image build)
 passed on 17 December 2026; stage-worker.sh has not been run as the
 standalone script published here.
+
+Version 0.1.2, 29 December 2026: the zip crate moved from 7 to 9, past
+eight advisories, with deflate only as before. The comparison of each
+plate in the archive with the file beside it is now a function of its
+own, with a test on archives built in memory. What the command does is
+unchanged. The test that drives OrcaSlicer 2.5.4 was not run for this
+version.
