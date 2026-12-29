@@ -534,3 +534,20 @@ fn source_prints_the_pin_and_the_licence() {
         .collect();
     assert!(origin.contains(&indented), "the permission notice differs");
 }
+
+/// A query is printed back in the JSON report. A character in it that
+/// cannot be seen is written as its JSON escape, and parses back.
+#[test]
+fn the_json_report_escapes_what_cannot_be_seen_in_the_query() {
+    let query = "keyboard\u{202e} focus\u{200b}\u{3164}";
+    let out = run(&["search", query, "--domain", "ux", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(r#""query": "keyboard\u202e focus\u200b\u3164""#),
+        "{text}"
+    );
+    assert!(!text.contains(['\u{202e}', '\u{200b}', '\u{3164}']));
+    let report: Value = serde_json::from_str(&text).expect("JSON report");
+    assert_eq!(report["query"], query);
+}

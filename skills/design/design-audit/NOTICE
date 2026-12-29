@@ -36,6 +36,30 @@ Follows its sources
 - `scripts/contrast.awk` implements the definitions of relative luminance
   and contrast ratio in WCAG 2.2. The code is this skill's own. It was
   run under mawk 1.3.4 and gawk 5.4.1, with the same output from both.
+- Later on 29 December 2026 the script was ported to Rust as the
+  `contrast` subcommand of `stratum-uiux` (commands/uiux in this
+  repository, version 0.4.0, AGPL-3.0-only), and the guide now names the
+  command first. The script is kept for a workspace where the command
+  is absent or older: the catalogue has no way to mark a command as
+  optional, and requiring one would make the whole audit unavailable
+  for the sake of one of its five passes.
+- The script was corrected the same day, after someone else read the
+  port. As first published it lowered a colour with tolower(), and mawk
+  1.3.4 returns bytes of an earlier string after a NUL byte in that
+  function's argument: the line `#000 #f<NUL>f` printed `5.25 pass pass
+  pass` with exit status 0 under mawk, and `unchecked` under gawk. The
+  script now looks each digit up by itself, in either case, and tests
+  the length before it takes a substring. A NUL byte in a colour field
+  is `unchecked` under both, and `gawk --lint`, which gave two run-time
+  warnings on a file with a bare `#` and with a colour written without
+  its `#`, gives none. Nothing it printed for a file without a NUL byte
+  changed.
+- The corrected script was run again under mawk 1.3.4 and gawk 5.4.1:
+  on the guide's example, on the two colours named under "Not taken",
+  on the 362 pair lines kept with the command's tests, on 130,000 drawn
+  pairs, 6,656 pairs of greys and 216,000 malformed lines, with the
+  same output from both, and the command printed the same but for what
+  its own NOTICE lists as differing on purpose.
 - The outline follows the short guide the project had for this slot,
   twelve lines that match nothing in the repositories named below: begin
   from the primary task, the screens and the widths; compare the
@@ -101,6 +125,10 @@ Not checked
   place of `grep` (started with `--ignore-files --hidden -I`, so it skips
   files a `.gitignore` names), and the script with mawk 1.3.4 and gawk
   5.4.1. No other grep or awk.
+- A NUL byte anywhere but in a colour field. The script prints a label
+  with one in it as it is, and no line beginning with one was found
+  that either awk skips, but only the cases in the command's tests and
+  36,000 damaged lines were tried.
 - Nothing was rendered. The passes that need a browser are described and
   were not performed.
 - Only the passages quoted or summarised were read in the three documents.

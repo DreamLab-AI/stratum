@@ -1,10 +1,13 @@
-//! Search pinned UI and UX reference tables, offline, and combine their
-//! rows into one design recommendation.
+//! Search pinned UI and UX reference tables, offline, combine their rows
+//! into one design recommendation, and compute the WCAG contrast ratio of
+//! colour pairs.
 //!
 //! The tables are compiled in. The command reads no file, starts no program
-//! and makes no network request. It writes to standard output and standard
+//! and makes no network request; `contrast` reads standard input when it is
+//! given no pair as an argument. It writes to standard output and standard
 //! error, and `design-system --output-dir DIR` also writes Markdown files
 //! under the folder it is given.
+mod contrast;
 mod design;
 mod persist;
 mod rank;
@@ -17,7 +20,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, IsTerminal as _, Read as _},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -33,7 +36,7 @@ const COLOUR: &str = "colour";
 #[derive(Parser)]
 #[command(
     version,
-    about = "Search pinned UI and UX reference tables offline: styles, palettes, font pairings, guidelines, chart types and per-stack notes; or combine them into one design system for a product"
+    about = "Search pinned UI and UX reference tables offline: styles, palettes, font pairings, guidelines, chart types and per-stack notes; combine them into one design system for a product; or compute the WCAG contrast ratio of colour pairs"
 )]
 struct Args {
     #[command(subcommand)]
@@ -99,6 +102,58 @@ enum Command {
         /// Without this an existing file is never changed.
         #[arg(long, requires = "output_dir")]
         replace: bool,
+    },
+    /// Compute the WCAG 2.2 contrast ratio of pairs of #rgb or #rrggbb colours
+    ///
+    /// Each pair is one line: FOREGROUND BACKGROUND [LABEL...], the fields
+    /// separated by spaces or tabs. Blank lines and lines that begin with a
+    /// semicolon are skipped. Give each line as one quoted argument, or give
+    /// no argument and send the lines on standard input:
+    ///
+    ///   stratum-uiux contrast '#5f6b7a #ffffff muted caption'
+    ///   stratum-uiux contrast < pairs.txt
+    ///
+    /// No file is opened: a file name given as an argument is read as a
+    /// pair and reported as unchecked.
+    ///
+    /// The output is tab separated: ratio, text, large, non-text, fg, bg,
+    /// label. The ratio is the relative-luminance contrast ratio of WCAG
+    /// 2.2, cut to two decimal places and never rounded up. `text` is the
+    /// 4.5:1 of success criterion 1.4.3, `large` its 3:1 for large-scale
+    /// text and `non-text` the 3:1 of 1.4.11; each is `pass` or `FAIL`,
+    /// decided on the ratio before it is cut. Which of the three applies to
+    /// a pair is for the reader to say.
+    ///
+    /// Only #rgb and #rrggbb are computed. A colour with alpha, a colour
+    /// name, rgb(), hsl(), oklch() or any other text gives a line that
+    /// starts `unchecked`, with a hyphen in the three columns, and exit
+    /// status 2.
+    ///
+    /// Characters of the input that cannot be seen, that are blank but are
+    /// not the ASCII space, or that act on a terminal are never printed as
+    /// they are. In the table each is written as \u{...} with its code
+    /// point in hexadecimal, so the text shown is not always the text
+    /// given. With --json each is written as the JSON escape \uXXXX, which
+    /// a JSON reader turns back into the character.
+    ///
+    /// Exit status: 0 when every pair was computed, whether it passes or
+    /// fails; 2 when a line was not computed, when no pair was read (the
+    /// output says `nothing checked: no colour pair was read`), or when the
+    /// input was refused: over 1 MiB or 10,000 pairs, not UTF-8, or a
+    /// terminal with no argument given.
+    #[command(verbatim_doc_comment)]
+    Contrast {
+        /// One pair as one argument: 'FOREGROUND BACKGROUND [LABEL...]'.
+        /// Quote it: an unquoted # starts a comment in a shell. Put -- before
+        /// a line that begins with a hyphen. With no argument the pairs are
+        /// read from standard input.
+        #[arg(value_name = "PAIR")]
+        pairs: Vec<String>,
+        /// Print JSON: the thresholds, the counts and each pair with its
+        /// line number, the ratio cut to two places, and true, false or,
+        /// for an unchecked pair, null for each threshold.
+        #[arg(long)]
+        json: bool,
     },
     /// Print where the tables come from, the licence they are under and
     /// whose guidelines the rows of the `react` table follow.
@@ -340,8 +395,7 @@ fn list(as_json: bool) -> Result<String> {
         report.insert(kind.to_owned(), Value::Array(entries));
     }
     if as_json {
-        text = serde_json::to_string_pretty(&Value::Object(report))?;
-        text.push('\n');
+        text = json_text(&Value::Object(report))?;
     } else {
         let _ = writeln!(
             text,
@@ -368,6 +422,9 @@ struct Reply {
     out: String,
     remark: Option<String>,
     matched: bool,
+    /// The output is to be printed, but part of what was asked could not be
+    /// answered: exit status 2. Only `contrast` sets it.
+    incomplete: bool,
 }
 
 /// A query as every subcommand accepts it: trimmed, bounded, printable.
@@ -416,8 +473,7 @@ fn run_search(request: &Request) -> Result<Reply> {
             "unknown_terms": found.unknown,
             "results": results,
         });
-        out.push_str(&serde_json::to_string_pretty(&report)?);
-        out.push('\n');
+        out.push_str(&json_text(&report)?);
     } else {
         for (place, &(position, score)) in shown.iter().enumerate() {
             let row = &rows.rows[position];
@@ -468,6 +524,7 @@ fn run_search(request: &Request) -> Result<Reply> {
             out,
             remark: Some(message),
             matched: false,
+            incomplete: false,
         });
     }
     if !request.as_json && found.hits.len() > shown.len() {
@@ -482,6 +539,7 @@ fn run_search(request: &Request) -> Result<Reply> {
         out,
         remark: None,
         matched: true,
+        incomplete: false,
     })
 }
 
@@ -529,6 +587,75 @@ fn is_hidden(c: char) -> bool {
             | '\u{FFF9}'..='\u{FFFB}'
             | '\u{E0000}'..='\u{E007F}'
     )
+}
+
+/// Whether a character draws nothing, or only a blank, where a reader
+/// would take it for a space or for nothing at all: the spaces other than
+/// the ASCII one, the fillers of Hangul and of Braille, the combining
+/// grapheme joiner, two Khmer vowels that are not drawn, the variation
+/// selectors and the format controls of musical notation.
+fn is_blank(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}'
+            | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{1680}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{180F}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{2800}'
+            | '\u{3000}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFA0}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Whether a character is written escaped where this command prints text
+/// it was given: a control character (C0, DEL and C1), one that
+/// [`is_hidden`], or one that [`is_blank`]. The ASCII space is none of
+/// these. The list is a chosen one and not the whole of Unicode: a
+/// combining mark and a letter that looks like another are printed as
+/// they are.
+fn is_unprintable(c: char) -> bool {
+    c.is_control() || is_hidden(c) || is_blank(c)
+}
+
+/// A JSON document as every subcommand prints it: indented, ending with a
+/// line feed, and with each character that [`is_unprintable`] written as
+/// its JSON escape, `\uXXXX`, in UTF-16 units, so two escapes for a
+/// character above U+FFFF. A reader that parses the document gets the
+/// same strings; a reader that looks at it sees every character.
+///
+/// The replacement is made on the finished text and cannot damage it.
+/// Outside strings `serde_json` writes only ASCII punctuation, digits, the
+/// three literals, spaces and line feeds, and inside a string it has
+/// already escaped U+0000 to U+001F. So a line feed in the text is always
+/// structure and is kept, and any other such character is inside a string,
+/// where the escape means the same character.
+fn json_text(value: &Value) -> Result<String> {
+    let pretty = serde_json::to_string_pretty(value)?;
+    let mut out = String::with_capacity(pretty.len() + 1);
+    let mut units = [0u16; 2];
+    for c in pretty.chars() {
+        if c != '\n' && is_unprintable(c) {
+            for unit in c.encode_utf16(&mut units) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\n');
+    Ok(out)
 }
 
 /// Refuse text with a character that [`is_hidden`].
@@ -606,13 +733,13 @@ fn run_design(request: &DesignRequest) -> Result<Reply> {
                         "score": rounded(score),
                     })),
                 });
-                out.push_str(&serde_json::to_string_pretty(&report)?);
-                out.push('\n');
+                out.push_str(&json_text(&report)?);
             }
             return Ok(Reply {
                 out,
                 remark: Some(message),
                 matched: false,
+                incomplete: false,
             });
         }
     };
@@ -639,9 +766,7 @@ fn run_design(request: &DesignRequest) -> Result<Reply> {
         _ => None,
     };
     let mut out = if request.as_json {
-        let mut text = serde_json::to_string_pretty(&render::json(&design, saved.as_ref()))?;
-        text.push('\n');
-        text
+        json_text(&render::json(&design, saved.as_ref()))?
     } else {
         match request.format {
             Format::Box => render::boxed(&design),
@@ -661,6 +786,79 @@ fn run_design(request: &DesignRequest) -> Result<Reply> {
         out,
         remark: None,
         matched: true,
+        incomplete: false,
+    })
+}
+
+/// The pairs for `contrast`: the arguments, one line each, or standard
+/// input when there is none. Bounded before anything is computed.
+fn contrast_input(pairs: &[String]) -> Result<String> {
+    let over = || format!("the input is larger than {} bytes", contrast::INPUT_LIMIT);
+    if !pairs.is_empty() {
+        let text = pairs.join("\n");
+        ensure!(text.len() <= contrast::INPUT_LIMIT, over());
+        return Ok(text);
+    }
+    let stdin = io::stdin();
+    ensure!(
+        !stdin.is_terminal(),
+        "no pair given: give each as one quoted argument, 'FOREGROUND BACKGROUND [LABEL...]', \
+         or send the lines on standard input"
+    );
+    let limit = u64::try_from(contrast::INPUT_LIMIT)?.saturating_add(1);
+    let mut bytes = Vec::new();
+    stdin
+        .lock()
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .context("cannot read standard input")?;
+    ensure!(bytes.len() <= contrast::INPUT_LIMIT, over());
+    String::from_utf8(bytes)
+        .ok()
+        .context("standard input is not UTF-8")
+}
+
+/// Compute every pair and format the table or the report. A line that could
+/// not be computed, and an input with no pair, are replies with status 2:
+/// the output is still printed, so that the computed pairs are not lost.
+fn run_contrast(pairs: &[String], as_json: bool) -> Result<Reply> {
+    let text = contrast_input(pairs)?;
+    let pairs = contrast::read(&text)?;
+    let unchecked = contrast::unchecked_lines(&pairs);
+    let out = if as_json {
+        json_text(&contrast::report(&pairs))?
+    } else {
+        contrast::table(&pairs)
+    };
+    let remark = if pairs.is_empty() {
+        // The table says so itself; the JSON report has no line for it.
+        as_json.then(|| contrast::NOTHING.to_owned())
+    } else if unchecked.is_empty() {
+        None
+    } else {
+        let shown: Vec<String> = unchecked.iter().take(10).map(usize::to_string).collect();
+        let more = if unchecked.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        let word = if unchecked.len() == 1 {
+            "line"
+        } else {
+            "lines"
+        };
+        Some(format!(
+            "{} of {} pairs not checked ({word} {}{more}): only #rgb and #rrggbb are computed",
+            unchecked.len(),
+            pairs.len(),
+            shown.join(", ")
+        ))
+    };
+    Ok(Reply {
+        out,
+        remark,
+        matched: true,
+        incomplete: pairs.is_empty() || !unchecked.is_empty(),
     })
 }
 
@@ -669,6 +867,7 @@ fn run(command: Command) -> Result<Reply> {
         out,
         remark: None,
         matched: true,
+        incomplete: false,
     };
     match command {
         Command::List { json } => list(json).map(whole),
@@ -704,6 +903,7 @@ fn run(command: Command) -> Result<Reply> {
             page: page.as_deref(),
             replace,
         }),
+        Command::Contrast { pairs, json } => run_contrast(&pairs, json),
         Command::Source => Ok(whole(format!(
             "{}\n{}\n{}",
             tables::SOURCE,
@@ -726,7 +926,8 @@ fn emit(mut stream: impl io::Write, text: &str) -> io::Result<()> {
 }
 
 /// 0: done. 1: the search matched no row, or the query named no product
-/// type. 2: the request was refused, or the output could not be written.
+/// type. 2: the request was refused, the output could not be written, or
+/// `contrast` could not compute every line it was given or was given none.
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
@@ -748,7 +949,11 @@ fn main() -> ExitCode {
     };
     let (reply, code) = match run(args.command) {
         Ok(reply) => {
-            let code = if reply.matched { 0 } else { 1 };
+            let code = match (reply.incomplete, reply.matched) {
+                (true, _) => 2,
+                (false, true) => 0,
+                (false, false) => 1,
+            };
             (reply, code)
         }
         Err(error) => (
@@ -756,6 +961,7 @@ fn main() -> ExitCode {
                 out: String::new(),
                 remark: Some(format!("error: {error:#}")),
                 matched: false,
+                incomplete: false,
             },
             2,
         ),

@@ -1,0 +1,363 @@
+ratio	text	large	non-text	fg	bg	label
+14.59	pass	pass	pass	#1b2a3a	#ffffff	body text on the page
+5.42	pass	pass	pass	#5f6b7a	#ffffff	muted caption
+6.45	pass	pass	pass	#ffffff	#1d5fa8	label on the save button
+21.00	pass	pass	pass	#000	#fff	black on white
+21.00	pass	pass	pass	#FFF	#000	white on black, in capitals
+1.00	FAIL	FAIL	FAIL	#000000	#000000	black on black
+1.00	FAIL	FAIL	FAIL	#fff	#ffffff	white on white, both lengths
+4.47	FAIL	pass	pass	#777	#fff	4.47: under 4.5
+4.54	pass	pass	pass	#767676	#fff	4.54: over 4.5
+3.03	FAIL	pass	pass	#949494	#fff	3.03: over 3
+2.99	FAIL	FAIL	FAIL	#959595	#fff	2.99: under 3
+4.47	FAIL	pass	pass	#fff	#777	the same pair, the other way round
+4.83	pass	pass	pass	#6B7280	#FfFfFf	mixed case
+5.16	pass	pass	pass	#2563eb	#ffffff	divided by tabs
+1.00	FAIL	FAIL	FAIL	#0a0a0a	#0b0b0b	several spaces and a tab
+1.00	FAIL	FAIL	FAIL	#010101	#000	the linear branch
+1.00	FAIL	FAIL	FAIL	#0a0a0a	#0b0b0b	either side of 0.04045
+1.66	FAIL	FAIL	FAIL	#abc	#def	
+1.44	FAIL	FAIL	FAIL	#123456	#654321	café → naïve label
+21.00	pass	pass	pass	#fff	#000	; a semicolon after the colours is a label
+unchecked	-	-	-	#ffffff80	#000000	alpha, eight digits
+unchecked	-	-	-	#fff8	#000	alpha, four digits
+unchecked	-	-	-	#000	#ffffff80	alpha in the background
+unchecked	-	-	-	red	#ffffff	a colour name
+unchecked	-	-	-	#000	white	a colour name in the background
+unchecked	-	-	-	transparent	transparent	
+unchecked	-	-	-	rgb(0,0,0)	#fff	a function
+unchecked	-	-	-	rgb(0,	0,	0) #ffffff a function with spaces
+unchecked	-	-	-	hsl(0,0%,0%)	#fff	
+unchecked	-	-	-	oklch(0.5	0.1	20) #fff
+unchecked	-	-	-	#12345g	#fff	a letter that is not a digit
+unchecked	-	-	-	#ggg	#000	
+unchecked	-	-	-	#12	#fff	two digits
+unchecked	-	-	-	#12345	#fff	five digits
+unchecked	-	-	-	#1234567	#fff	seven digits
+unchecked	-	-	-	#	#fff	a hash alone
+unchecked	-	-	-	#fff,	#000	a trailing comma
+unchecked	-	-	-	#fff,#000		
+unchecked	-	-	-	#fff	#000,	a comma after the second
+unchecked	-	-	-	#fff		
+unchecked	-	-	-	000000	ffffff	no hash
+unchecked	-	-	-	0x000000	0xffffff	
+1.16	FAIL	FAIL	FAIL	#139ea4	#aF6ca9	
+3.45	FAIL	pass	pass	#0B2373	#059317	
+1.52	FAIL	FAIL	FAIL	#4bb051	#e73733	
+1.42	FAIL	FAIL	FAIL	#98A	#5F759f	drawn 4
+1.96	FAIL	FAIL	FAIL	#c679eD	#25F583	
+4.32	FAIL	pass	pass	#E5Aa80	#546	
+1.03	FAIL	FAIL	FAIL	#98142e	#0916f1	drawn 7
+2.04	FAIL	FAIL	FAIL	#1492ea	#94D3fB	drawn 8
+3.29	FAIL	pass	pass	#A6B65d	#9f167A	drawn 9
+1.37	FAIL	FAIL	FAIL	#0eadEC	#cbB4EC	
+1.35	FAIL	FAIL	FAIL	#47F	#1e7c08	
+4.05	FAIL	pass	pass	#B662D3	#261865	
+5.51	pass	pass	pass	#63102C	#90B660	
+7.26	pass	pass	pass	#054431	#29ef67	
+1.00	FAIL	FAIL	FAIL	#01A339	#3d9f63	
+1.74	FAIL	FAIL	FAIL	#48D253	#329d51	
+1.19	FAIL	FAIL	FAIL	#b9A623	#eFa28d	
+2.32	FAIL	FAIL	FAIL	#D7d	#BFa	
+1.68	FAIL	FAIL	FAIL	#959	#3a3	drawn 19
+1.41	FAIL	FAIL	FAIL	#e5C3dC	#8B5	
+1.13	FAIL	FAIL	FAIL	#a8402B	#793Ca9	drawn 21
+7.80	pass	pass	pass	#334	#CcD	
+7.02	pass	pass	pass	#68404C	#FdF	drawn 23
+5.83	pass	pass	pass	#612607	#2dd309	
+1.14	FAIL	FAIL	FAIL	#0b8	#f37608	
+1.51	FAIL	FAIL	FAIL	#38C4Fa	#ab81D9	drawn 26
+2.83	FAIL	FAIL	FAIL	#2e11D7	#78c	
+5.57	pass	pass	pass	#120	#b7E	
+1.35	FAIL	FAIL	FAIL	#737BdE	#7A4	
+1.09	FAIL	FAIL	FAIL	#60ed3d	#caC2ED	
+2.09	FAIL	FAIL	FAIL	#5c45b6	#CA67c4	drawn 31
+3.29	FAIL	pass	pass	#65016A	#F421C0	drawn 32
+1.12	FAIL	FAIL	FAIL	#0F84D9	#bC776c	
+5.31	pass	pass	pass	#262e67	#89aDC7	drawn 34
+3.16	FAIL	pass	pass	#7056e2	#401010	
+1.18	FAIL	FAIL	FAIL	#51d678	#43c749	drawn 36
+1.19	FAIL	FAIL	FAIL	#535026	#7F1849	drawn 37
+2.23	FAIL	FAIL	FAIL	#Cf863C	#E2e938	drawn 38
+1.50	FAIL	FAIL	FAIL	#5C3	#97EFa5	
+2.04	FAIL	FAIL	FAIL	#4E6A8A	#CD84c3	
+1.28	FAIL	FAIL	FAIL	#45B475	#43cf5C	drawn 41
+1.49	FAIL	FAIL	FAIL	#2158De	#684107	
+2.85	FAIL	FAIL	FAIL	#1EFf01	#858359	
+1.05	FAIL	FAIL	FAIL	#149D37	#D5C	
+1.33	FAIL	FAIL	FAIL	#b88	#E297b5	
+1.28	FAIL	FAIL	FAIL	#9B7536	#724ce5	
+3.66	FAIL	pass	pass	#e72c7a	#f1fA39	
+2.02	FAIL	FAIL	FAIL	#BAC090	#9C7b69	
+1.69	FAIL	FAIL	FAIL	#D7D722	#6ab	
+1.76	FAIL	FAIL	FAIL	#b24Ba6	#156	drawn 50
+3.62	FAIL	pass	pass	#eC65de	#632	drawn 51
+1.10	FAIL	FAIL	FAIL	#5F0337	#5a195A	
+1.93	FAIL	FAIL	FAIL	#C601A3	#5A159e	drawn 53
+9.29	pass	pass	pass	#Bc7	#061A57	drawn 54
+6.71	pass	pass	pass	#555753	#f5FE72	drawn 55
+2.40	FAIL	FAIL	FAIL	#CE1	#F52	
+1.26	FAIL	FAIL	FAIL	#764cc6	#650	
+1.13	FAIL	FAIL	FAIL	#895CD9	#aC05F2	
+3.77	FAIL	pass	pass	#A9Af9B	#2831D2	
+1.22	FAIL	FAIL	FAIL	#Bb9c29	#F53DCf	
+1.04	FAIL	FAIL	FAIL	#740	#056	drawn 61
+1.72	FAIL	FAIL	FAIL	#3Ba933	#078	
+1.85	FAIL	FAIL	FAIL	#E35eF6	#1e7672	
+3.41	FAIL	pass	pass	#26d	#fbc6A5	
+2.13	FAIL	FAIL	FAIL	#b8A	#5b39f8	drawn 65
+1.02	FAIL	FAIL	FAIL	#9c3	#FBa84a	
+2.87	FAIL	FAIL	FAIL	#6dbf51	#B41F3C	
+2.30	FAIL	FAIL	FAIL	#1d9DE9	#c0F435	
+1.61	FAIL	FAIL	FAIL	#2E25fd	#6c7A45	
+3.80	FAIL	pass	pass	#2e1456	#9D755c	drawn 70
+1.71	FAIL	FAIL	FAIL	#075	#0e4873	
+6.31	pass	pass	pass	#0107dE	#5fe85C	
+1.81	FAIL	FAIL	FAIL	#e1a00B	#9a6baE	
+1.08	FAIL	FAIL	FAIL	#B3F	#f8265F	
+2.60	FAIL	FAIL	FAIL	#8eFE60	#b7A	
+1.09	FAIL	FAIL	FAIL	#032B85	#042a69	
+5.95	pass	pass	pass	#7D6	#50385e	
+1.90	FAIL	FAIL	FAIL	#8f1EAE	#cA6764	
+1.13	FAIL	FAIL	FAIL	#CBcCCb	#6dD588	
+3.30	FAIL	pass	pass	#e51f39	#92F401	
+3.12	FAIL	pass	pass	#95f	#631026	drawn 81
+2.39	FAIL	FAIL	FAIL	#69f09d	#f42AcF	
+1.04	FAIL	FAIL	FAIL	#A3Db61	#9Db	
+2.08	FAIL	FAIL	FAIL	#671bcb	#a87750	
+1.23	FAIL	FAIL	FAIL	#BDD6B8	#cB6	
+1.36	FAIL	FAIL	FAIL	#946064	#290	
+1.07	FAIL	FAIL	FAIL	#a1f	#669	
+2.67	FAIL	FAIL	FAIL	#c94DA3	#1F20B1	
+1.58	FAIL	FAIL	FAIL	#112	#6D180F	
+2.55	FAIL	FAIL	FAIL	#4E7F54	#A9c7AC	
+1.07	FAIL	FAIL	FAIL	#e5B96E	#78d4E9	drawn 91
+2.19	FAIL	FAIL	FAIL	#3cf	#cc5b35	drawn 92
+6.16	pass	pass	pass	#284141	#4d7	
+2.79	FAIL	FAIL	FAIL	#3F31A7	#F45438	
+1.88	FAIL	FAIL	FAIL	#7819f9	#9477F6	
+3.52	FAIL	pass	pass	#616c28	#84e324	
+1.07	FAIL	FAIL	FAIL	#4cFb00	#e2d572	drawn 97
+4.68	pass	pass	pass	#2654a5	#63e4d2	
+2.54	FAIL	FAIL	FAIL	#45106d	#06d	
+6.21	pass	pass	pass	#2F1	#729	
+3.44	FAIL	pass	pass	#24C814	#622EC5	
+1.04	FAIL	FAIL	FAIL	#5038Db	#362	drawn 102
+3.31	FAIL	pass	pass	#EDd097	#379	
+1.80	FAIL	FAIL	FAIL	#8C5505	#352797	
+2.80	FAIL	FAIL	FAIL	#FBd930	#EB1Fb2	drawn 105
+1.35	FAIL	FAIL	FAIL	#915680	#8f7e39	
+10.34	pass	pass	pass	#83eB69	#072B0A	
+1.22	FAIL	FAIL	FAIL	#9F078c	#249	
+3.16	FAIL	pass	pass	#9B6830	#Fc4	
+4.51	pass	pass	pass	#aa9	#153C7d	
+2.55	FAIL	FAIL	FAIL	#DC5De0	#5b4581	
+6.27	pass	pass	pass	#6E2c2A	#04E5b7	
+1.00	FAIL	FAIL	FAIL	#56E577	#ccb	
+1.82	FAIL	FAIL	FAIL	#7055b9	#78f	drawn 114
+1.39	FAIL	FAIL	FAIL	#2fdeF6	#CF5	
+1.38	FAIL	FAIL	FAIL	#e1694e	#61Afe3	
+1.45	FAIL	FAIL	FAIL	#11B	#0b0D64	
+2.40	FAIL	FAIL	FAIL	#A370c4	#E9d055	
+1.64	FAIL	FAIL	FAIL	#61aAAa	#5EE0Bd	
+1.67	FAIL	FAIL	FAIL	#93b140	#23f72B	
+3.01	FAIL	pass	pass	#3860F1	#10e2a1	
+1.42	FAIL	FAIL	FAIL	#D31D63	#1d6153	drawn 122
+1.66	FAIL	FAIL	FAIL	#9a6621	#6E309f	drawn 123
+2.79	FAIL	FAIL	FAIL	#962907	#89b	
+2.69	FAIL	FAIL	FAIL	#BCC	#E31E71	
+3.63	FAIL	pass	pass	#bFBC9D	#562bF0	drawn 126
+3.00	FAIL	pass	pass	#Bb5945	#27f31c	
+1.20	FAIL	FAIL	FAIL	#Fe961b	#db8	
+1.27	FAIL	FAIL	FAIL	#E84331	#4f9cB2	
+8.14	pass	pass	pass	#84Df9f	#309	drawn 130
+2.15	FAIL	FAIL	FAIL	#73F	#Fb7b32	
+2.80	FAIL	FAIL	FAIL	#56d490	#AD4A71	
+4.49	FAIL	pass	pass	#7e02B1	#aC2	
+4.99	pass	pass	pass	#1cEDF0	#093Fe8	drawn 134
+1.00	FAIL	FAIL	FAIL	#8cBF7c	#2C5	
+2.28	FAIL	FAIL	FAIL	#E8d6Dc	#D5E	
+1.05	FAIL	FAIL	FAIL	#1D9750	#980	
+1.65	FAIL	FAIL	FAIL	#9A63bF	#2c6063	
+4.49	FAIL	pass	pass	#4def2c	#740Af0	
+2.10	FAIL	FAIL	FAIL	#827211	#85AAff	
+1.20	FAIL	FAIL	FAIL	#40e	#3a3fe1	
+3.65	FAIL	pass	pass	#baca6C	#B12	drawn 142
+1.23	FAIL	FAIL	FAIL	#EeE072	#7adabA	
+2.87	FAIL	FAIL	FAIL	#df43AC	#46fAD6	drawn 144
+2.39	FAIL	FAIL	FAIL	#bE140A	#8997fc	
+3.57	FAIL	pass	pass	#E06	#d9f70e	
+1.22	FAIL	FAIL	FAIL	#75d	#0d659E	
+1.20	FAIL	FAIL	FAIL	#618524	#3361ed	drawn 148
+2.51	FAIL	FAIL	FAIL	#e61A1C	#db6	
+4.96	pass	pass	pass	#6c04f2	#b8e3A8	
+4.63	pass	pass	pass	#FBB7A9	#7c4400	drawn 151
+1.30	FAIL	FAIL	FAIL	#dF4727	#D00a60	
+1.56	FAIL	FAIL	FAIL	#98871B	#D99	
+6.16	pass	pass	pass	#4F2342	#40CAA2	drawn 154
+2.70	FAIL	FAIL	FAIL	#10B	#17d	
+3.14	FAIL	pass	pass	#9ca305	#971322	drawn 156
+4.15	FAIL	pass	pass	#592710	#34A984	drawn 157
+3.73	FAIL	pass	pass	#1Da	#263fFc	
+7.25	pass	pass	pass	#170682	#01ce6C	drawn 159
+1.30	FAIL	FAIL	FAIL	#83C	#33806b	drawn 160
+1.38	FAIL	FAIL	FAIL	#2d6A29	#407B8b	drawn 161
+1.36	FAIL	FAIL	FAIL	#E03D73	#5EA540	
+2.34	FAIL	FAIL	FAIL	#7eD624	#76E	
+2.36	FAIL	FAIL	FAIL	#2e7	#F30	
+1.03	FAIL	FAIL	FAIL	#E10B48	#07C	
+1.09	FAIL	FAIL	FAIL	#52b197	#8aAFb3	
+1.37	FAIL	FAIL	FAIL	#6e3431	#B2180F	
+11.64	pass	pass	pass	#2B113C	#25f4A2	drawn 168
+1.07	FAIL	FAIL	FAIL	#04E	#0D42dD	drawn 169
+1.56	FAIL	FAIL	FAIL	#a3863f	#934ab2	
+1.50	FAIL	FAIL	FAIL	#4597D5	#8bc	
+7.84	pass	pass	pass	#6A282A	#06F9bd	drawn 172
+2.15	FAIL	FAIL	FAIL	#98eC43	#798	
+2.05	FAIL	FAIL	FAIL	#6aB8a1	#46E	drawn 174
+2.81	FAIL	FAIL	FAIL	#82B6Bb	#74b	
+1.42	FAIL	FAIL	FAIL	#342e86	#215E14	
+1.62	FAIL	FAIL	FAIL	#5cEE9d	#Da94a2	
+2.19	FAIL	FAIL	FAIL	#25fFC1	#6a3	drawn 178
+7.52	pass	pass	pass	#d87Cdc	#0e0022	drawn 179
+2.24	FAIL	FAIL	FAIL	#2DB9d1	#C26	
+1.64	FAIL	FAIL	FAIL	#52DCcD	#18b42C	
+2.09	FAIL	FAIL	FAIL	#03e4a9	#059F40	
+1.49	FAIL	FAIL	FAIL	#F87055	#0977f5	
+1.35	FAIL	FAIL	FAIL	#1aC6Fd	#C9e058	drawn 184
+11.34	pass	pass	pass	#E8Cb41	#06152B	
+1.54	FAIL	FAIL	FAIL	#131d99	#201	drawn 186
+1.65	FAIL	FAIL	FAIL	#ca4081	#5c5502	drawn 187
+6.32	pass	pass	pass	#9Aa	#1E2726	
+1.06	FAIL	FAIL	FAIL	#9C34D6	#035EDd	
+1.55	FAIL	FAIL	FAIL	#f2610b	#4bc89F	
+1.07	FAIL	FAIL	FAIL	#43F90f	#EBCAbc	
+1.44	FAIL	FAIL	FAIL	#692	#c29	drawn 192
+1.35	FAIL	FAIL	FAIL	#C9bf24	#d29614	drawn 193
+1.95	FAIL	FAIL	FAIL	#584c0F	#5A8078	drawn 194
+2.05	FAIL	FAIL	FAIL	#24ae0d	#b73119	
+1.58	FAIL	FAIL	FAIL	#5cA9f6	#3E1	
+2.23	FAIL	FAIL	FAIL	#123E6B	#D42C5B	
+1.36	FAIL	FAIL	FAIL	#6759AD	#E82863	
+1.79	FAIL	FAIL	FAIL	#138693	#56b6af	
+2.59	FAIL	FAIL	FAIL	#3ddbe5	#5573d6	
+1.74	FAIL	FAIL	FAIL	#e9c	#B71	drawn 201
+1.06	FAIL	FAIL	FAIL	#F6210d	#E00Bef	drawn 202
+4.73	pass	pass	pass	#242bcd	#1ce	
+1.47	FAIL	FAIL	FAIL	#87ad9D	#F30BCf	
+4.76	pass	pass	pass	#9e2730	#Ec1	drawn 205
+3.09	FAIL	pass	pass	#98DfCd	#9f6640	
+2.32	FAIL	FAIL	FAIL	#C1CeCc	#3e908d	
+1.35	FAIL	FAIL	FAIL	#5f9869	#D99188	drawn 208
+2.91	FAIL	FAIL	FAIL	#4eCCc1	#477212	drawn 209
+2.73	FAIL	FAIL	FAIL	#4bBc8E	#1A45f8	drawn 210
+4.74	pass	pass	pass	#a2970c	#3a1F48	
+4.63	pass	pass	pass	#fa1	#940549	drawn 212
+2.51	FAIL	FAIL	FAIL	#c7177C	#64bAe3	
+1.52	FAIL	FAIL	FAIL	#0b0	#C7652F	
+1.98	FAIL	FAIL	FAIL	#858368	#e3AaC5	drawn 215
+1.62	FAIL	FAIL	FAIL	#6d9D0e	#Eca3bd	
+8.27	pass	pass	pass	#2DE	#38186F	
+3.28	FAIL	pass	pass	#33E	#B4a4E2	
+2.75	FAIL	FAIL	FAIL	#Caa7D0	#b27	
+1.22	FAIL	FAIL	FAIL	#9B8ef6	#768ac6	
+1.25	FAIL	FAIL	FAIL	#FbfCe6	#9Af789	
+2.99	FAIL	FAIL	FAIL	#c6b940	#167054	
+1.86	FAIL	FAIL	FAIL	#91a	#a870B3	drawn 223
+2.22	FAIL	FAIL	FAIL	#24a716	#cde354	
+4.58	pass	pass	pass	#2E9	#1142eB	
+1.18	FAIL	FAIL	FAIL	#45c440	#EF7990	
+6.85	pass	pass	pass	#5f13AC	#b8Eb00	
+1.71	FAIL	FAIL	FAIL	#bc4e6E	#7c2C8B	
+2.37	FAIL	FAIL	FAIL	#3E98d5	#5d5253	
+2.54	FAIL	FAIL	FAIL	#B8e	#6D32d7	
+2.22	FAIL	FAIL	FAIL	#632465	#c2a	drawn 231
+3.43	FAIL	pass	pass	#D6bEd2	#035bdc	
+1.49	FAIL	FAIL	FAIL	#261	#c84A1B	
+2.62	FAIL	FAIL	FAIL	#dbbF33	#17B	drawn 234
+1.95	FAIL	FAIL	FAIL	#0771b0	#41b	
+1.56	FAIL	FAIL	FAIL	#853FBe	#888260	drawn 236
+2.85	FAIL	FAIL	FAIL	#48dBDA	#6158Ff	
+2.77	FAIL	FAIL	FAIL	#438098	#0E3	drawn 238
+2.02	FAIL	FAIL	FAIL	#32AAe4	#861	drawn 239
+3.09	FAIL	pass	pass	#142774	#Ce0AeB	drawn 240
+7.45	pass	pass	pass	#104	#B9a	drawn 241
+2.74	FAIL	FAIL	FAIL	#87BA47	#7924f1	
+3.79	FAIL	pass	pass	#B0B	#CFe20E	
+1.08	FAIL	FAIL	FAIL	#b5D437	#d4cDd6	
+1.42	FAIL	FAIL	FAIL	#eB3cdc	#b533d0	
+5.00	pass	pass	pass	#5EE601	#644A2A	drawn 246
+1.11	FAIL	FAIL	FAIL	#b36EF7	#7a9013	
+1.24	FAIL	FAIL	FAIL	#a1989D	#28f	
+4.71	pass	pass	pass	#3EC48E	#720	drawn 249
+3.51	FAIL	pass	pass	#611	#e906F5	
+1.62	FAIL	FAIL	FAIL	#A984E3	#177D8e	
+8.14	pass	pass	pass	#e4D8CA	#65260f	
+1.96	FAIL	FAIL	FAIL	#89e	#a2D	drawn 253
+1.01	FAIL	FAIL	FAIL	#A91e51	#1B56a9	drawn 254
+4.70	pass	pass	pass	#b09	#c0F922	
+3.15	FAIL	pass	pass	#Ff92b6	#4a6259	
+1.84	FAIL	FAIL	FAIL	#272	#2c4444	
+4.94	pass	pass	pass	#53A14a	#261F33	
+3.66	FAIL	pass	pass	#3EC5c0	#77480e	
+1.57	FAIL	FAIL	FAIL	#142	#260A3c	
+2.23	FAIL	FAIL	FAIL	#E28a07	#f0F328	
+3.04	FAIL	pass	pass	#963c26	#40C07c	drawn 262
+2.07	FAIL	FAIL	FAIL	#5B0	#8fE	
+3.06	FAIL	pass	pass	#A8167F	#9B1	
+3.64	FAIL	pass	pass	#30C	#0Aa	drawn 265
+1.27	FAIL	FAIL	FAIL	#d39FC0	#6bdb87	drawn 266
+6.13	pass	pass	pass	#4D1B59	#a7B4Be	drawn 267
+3.66	FAIL	pass	pass	#7AF25E	#c18	drawn 268
+7.97	pass	pass	pass	#fDb9bf	#330	drawn 269
+1.26	FAIL	FAIL	FAIL	#Cbc0CB	#bFaF4c	
+1.94	FAIL	FAIL	FAIL	#BCD	#39c	
+8.23	pass	pass	pass	#3d234F	#9d4	drawn 272
+1.00	FAIL	FAIL	FAIL	#7B22c2	#075b84	drawn 273
+2.40	FAIL	FAIL	FAIL	#cAcC64	#488	
+1.95	FAIL	FAIL	FAIL	#C2109D	#1D17C4	
+3.42	FAIL	pass	pass	#70FD2C	#548057	
+1.37	FAIL	FAIL	FAIL	#E2D895	#57c8ce	
+1.19	FAIL	FAIL	FAIL	#EC7ea4	#19A767	
+3.35	FAIL	pass	pass	#F22c18	#372A2F	
+7.84	pass	pass	pass	#7b0f4F	#cE4	drawn 280
+3.10	FAIL	pass	pass	#1CC	#a33d60	drawn 281
+5.61	pass	pass	pass	#AeEf0E	#952E26	
+3.19	FAIL	pass	pass	#96bCCB	#6f3ecc	drawn 283
+1.00	FAIL	FAIL	FAIL	#db96EA	#50C577	
+1.23	FAIL	FAIL	FAIL	#56ba74	#09aD36	
+5.99	pass	pass	pass	#107	#Ee7a80	
+2.36	FAIL	FAIL	FAIL	#D1d	#61e110	
+1.03	FAIL	FAIL	FAIL	#27e831	#67e002	
+4.01	FAIL	pass	pass	#4D147A	#CA73c9	drawn 289
+5.13	pass	pass	pass	#0Dd2f0	#742b5b	drawn 290
+1.17	FAIL	FAIL	FAIL	#25a882	#a877b6	
+1.69	FAIL	FAIL	FAIL	#996	#2BDAd0	drawn 292
+1.62	FAIL	FAIL	FAIL	#c3308C	#7106C6	
+2.06	FAIL	FAIL	FAIL	#A14A57	#2Ea8c3	drawn 294
+1.18	FAIL	FAIL	FAIL	#DdCDE3	#d6b3fE	drawn 295
+1.07	FAIL	FAIL	FAIL	#98c078	#97B87d	
+2.82	FAIL	FAIL	FAIL	#75D	#22d6d7	
+1.21	FAIL	FAIL	FAIL	#e0d94a	#eAE8F1	
+3.66	FAIL	pass	pass	#b0eE21	#D03	drawn 299
+1.96	FAIL	FAIL	FAIL	#1Bf	#C50	drawn 300
+1.12	FAIL	FAIL	FAIL	#FA328F	#5b9Ba4	
+1.73	FAIL	FAIL	FAIL	#294	#d2A99B	
+2.34	FAIL	FAIL	FAIL	#39B350	#14F	drawn 303
+4.64	pass	pass	pass	#A35594	#F9Ffa8	drawn 304
+1.84	FAIL	FAIL	FAIL	#1520d4	#C92E60	
+1.61	FAIL	FAIL	FAIL	#2BF38f	#52b8B5	drawn 306
+3.94	FAIL	pass	pass	#eef199	#9D5AAa	drawn 307
+6.32	pass	pass	pass	#1125f2	#95FC31	drawn 308
+1.01	FAIL	FAIL	FAIL	#fa60C1	#d82	
+1.44	FAIL	FAIL	FAIL	#E6AAfa	#74FeBD	drawn 310
+1.20	FAIL	FAIL	FAIL	#7332d4	#5B7019	drawn 311
+3.70	FAIL	pass	pass	#1fA	#20799f	
+6.02	pass	pass	pass	#441BBf	#41E783	
+1.24	FAIL	FAIL	FAIL	#DB8069	#de9E3b	
+1.42	FAIL	FAIL	FAIL	#7Ab997	#5De848	
+2.06	FAIL	FAIL	FAIL	#796	#81d	
+13.05	pass	pass	pass	#020E53	#28ff5a	drawn 317
+14.20	pass	pass	pass	#0D1705	#bEC	drawn 318
+3.71	FAIL	pass	pass	#Ac1D37	#E4AEBd	
+3.56	FAIL	pass	pass	#b53c20	#F2c647	

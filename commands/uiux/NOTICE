@@ -1,10 +1,12 @@
-stratum-uiux 0.3.0
+stratum-uiux 0.4.0
 First-party Stratum command, AGPL-3.0-only, written for this repository
 in December 2026. Source-only. It embeds third-party data under the MIT
 licence, and its `design-system` subcommand is a port of a third-party
 program under the same licence: see "The design-system generator". The
 rows of one table follow two further publishers' guidelines: see "The
-React performance table".
+React performance table". Its `contrast` subcommand, added in version
+0.4.0, is first-party and reads none of the data: see "The contrast
+calculator".
 
 The data
 --------
@@ -532,10 +534,150 @@ Social Proof Widget it is "Bento Box Grid", whose row says
 "Apple-style" twice. The output states that it is a suggestion from a
 general catalogue. It is not those companies' guidance.
 
+The contrast calculator
+-----------------------
+
+`stratum-uiux contrast`, added in version 0.4.0 on 29 December 2026, is
+a Rust port of a first-party awk script: scripts/contrast.awk of the
+`design-audit` skill in this repository (skills/design/design-audit,
+AGPL-3.0-only, written here the same day). It follows no third-party
+code. The arithmetic is the definitions of "relative luminance" and
+"contrast ratio" in
+
+    Web Content Accessibility Guidelines (WCAG) 2.2
+    W3C Recommendation, 12 December 2024
+    https://www.w3.org/TR/2024/REC-WCAG22-20241212/
+
+from which the constants come (0.04045, 12.92, 0.055, 1.055, 2.4,
+0.2126, 0.7152, 0.0722, 0.05) and no text. The thresholds are those of
+its success criteria 1.4.3 (4.5:1, and 3:1 for large-scale text) and
+1.4.11 (3:1). The definitions and the two criteria were read on that
+page, fetched on 29 December 2026, for this change.
+W3C and WCAG are named to identify the document; W3C is not affiliated
+with this project and has not reviewed this command.
+
+What follows the script: the pairs format (two fields and a label,
+divided by spaces and tabs; blank lines and lines that begin with a
+semicolon skipped); the seven tab-separated columns and their header;
+the words `pass`, `FAIL` and `unchecked` and the sentence printed when
+no pair was read; a ratio cut to two decimal places and compared with
+each threshold before it is cut; and the exit statuses, 0 when every
+pair was computed and 2 when a line was not or none was read.
+
+What differs, on purpose, in five things:
+
+1. A character of the input that is a control character (U+0000 to
+   U+001F, U+007F, U+0080 to U+009F), that is not seen and can hide or
+   reorder text (the characters `design-system` refuses), or that draws
+   a blank or nothing (the spaces other than the ASCII one, the Hangul
+   and Braille fillers, the combining grapheme joiner, the variation
+   selectors and a few more; the README lists all 520 code points by
+   range) is never printed as it is. In the table it is written as
+   \u{...} with its code point, and in the JSON report as the JSON
+   escape \uXXXX, which a JSON reader turns back into the character.
+   The script prints the bytes it was given. The list is a chosen one:
+   a combining mark or a letter that looks like another is printed as
+   it is by both.
+   Apart from how such a character is shown, a line is reported as the
+   script reports it: a line that begins with a byte order mark, ends
+   with a carriage return or holds a NUL byte in a colour field is
+   unchecked under the command and under the script. That last was not
+   true of the script as first published: see "A NUL byte" below.
+2. Input is bounded and must be UTF-8: over 1 MiB, over 10,000 pairs or
+   not UTF-8 is refused whole, with status 2 and nothing on standard
+   output. The script has no bound and passes any bytes through.
+3. A count of the lines not computed, with their numbers, is written to
+   standard error. The script writes nothing there.
+4. Pairs can be given as arguments, and there is a JSON report. The
+   script reads files named as arguments; the command opens no file and
+   reads standard input.
+5. The cut ratio is lowered by one hundredth if multiplying by 100 has
+   rounded it up past the ratio, so that the printed figure is never more
+   than the ratio. On every pair compared the output is the script's,
+   so none of them needed it.
+
+The JSON escaping is one function, and since version 0.4.0 every
+`--json` report of the command is printed through it. `search --json`
+gives the query back, and until then printed a character such as
+U+202E or U+200B in it as it was (a control character in a query was
+already refused); `design-system` already refused the hidden
+characters and now has the blank ones escaped in its JSON report. No
+table holds any of the 520 at the pinned commit, so a report made from
+the tables alone is the same bytes as before. The text forms of
+`search` and `design-system` are unchanged: `design-system` still
+prints a blank character such as U+3164 in a project name as it is
+in its box, which is open.
+
+A NUL byte. The script as first published lowered a colour with
+tolower() before reading it. mawk 1.3.4 returns bytes of an earlier
+string after a NUL byte in that function's argument, so the line
+`#000 #f<NUL>f` was read as #000 on #f00 and printed `5.25 pass pass
+pass` with status 0, a pass for a pair that is not one; gawk 5.4.1
+printed `unchecked`. The reader of this change found it. The script no
+longer calls tolower(): each digit is looked up by itself in either
+case, the length is tested before any substr(), and a NUL byte in a
+colour field is `unchecked` under mawk and gawk alike. The same edit
+removed the two run-time warnings that `gawk --lint` gave on the kept
+file (tolower() of a field that looks like a number, and a substr()
+past the end of `#`). The kept output did not change by a byte.
+
+The comparison, on 29 December 2026 (Linux 7.3 x86-64, Rust 1.99.1,
+mawk 1.3.4 20200120 and GNU Awk 5.4.1), with the script as it now is:
+
+- tests/golden/contrast.pairs.txt holds 46 written lines, 42 of them
+  pairs and 22 of those lines that must not be computed (alpha, names,
+  functions, bad digits, a trailing comma, a missing field), and 320
+  pairs drawn in the test from a fixed seed, in three and six digits and
+  both cases. tests/golden/contrast.mawk.tsv is what the script printed
+  for that file under mawk; under gawk, with and without --posix, it
+  prints the same bytes. The command prints the same bytes with the
+  same status, 2, and a test that needs no awk holds it to the kept
+  copy. A second test, ignored by default because no awk is promised
+  where the tests run, runs `awk` on the same file, on the 320 drawn
+  pairs alone (status 0), on an empty file (status 2) and on five lines
+  with a NUL byte, and compares output and status; it passed with
+  `awk` (which is mawk on that node), with `AWK=mawk` and with `AWK`
+  set to the path of gawk 5.4.1. The kept output has a tab at the end
+  of each line with no label, as the script prints it; the
+  repository's .gitattributes turns the whitespace check off for that
+  one file.
+- By hand, not kept, the command, mawk and gawk on the same files:
+  130,000 pairs drawn with another generator, half with a label and
+  half divided by a tab; each of the 256 greys on 26 backgrounds,
+  6,656 pairs; and 180,000 lines made by damaging a valid line with
+  printable characters, of which 41,316 were still pairs and 138,334
+  were unchecked. All three printed the same bytes with the same
+  status for every file. On 36,000 more lines damaged with a NUL, a
+  carriage return, an escape, DEL, a byte order mark, U+009B, U+202E,
+  U+2028, U+3164, a no-break space, a form feed or a vertical tab,
+  mawk and gawk printed the same bytes, and the command the same first
+  four columns for every line, 29,208 of them unchecked; the rest of
+  those lines differs as point 1 says.
+- The reader of this change compared independently, with the script as
+  first published, under mawk 1.3.4 and gawk 5.4.1: the kept file,
+  130,000 drawn pairs, 6,656 grey pairs and 216,000 malformed lines,
+  the same bytes but for point 1 and the NUL byte under mawk; and
+  reports an exhaustive search that found no pair printed as 4.50
+  beside a FAIL.
+- Expected values in the unit tests (twelve ratios, five channel values
+  and two luminances) were worked apart from this code, with 50-digit
+  arithmetic in Python's mpmath, and the code agrees with each to one
+  part in a million million.
+
+Not checked: any awk but mawk 1.3.4 and gawk 5.4.1, BusyBox's and the
+one true awk among them; another platform or C library, on which the
+power function could differ in its last bit and a ratio that lies
+within that of a hundredth could be cut differently. The refusal of a
+terminal as standard input has no test, because a test would need a
+pseudo-terminal: it was checked by hand under `script`, where the
+command printed its refusal and exited with status 2 without waiting.
+
 What it reads and writes
 ------------------------
 
 It reads no file, starts no program and makes no network request.
+`contrast` reads standard input when it is given no pair as an
+argument, at most 1 MiB of it, and writes nothing but its output.
 `list`, `search` and `source` write nothing but their output.
 `design-system` writes one or two Markdown files, only when
 --output-dir is given and only below that folder. Its dependencies are
@@ -552,7 +694,18 @@ copyright line written here for the rules' publisher, a creator named
 for the React documentation that its licensor does not name, and a
 condition attributed to the owner's decision. The answers are above and
 in the notice, and were read again the same day; the second reading found nothing to
-  stop the change.
+  stop the change. Version 0.4.0, which adds `contrast`, was read
+once by someone else on 29 December 2026. That reading found one
+blocker: the JSON report printed C1 control characters and the hidden
+characters of the input unescaped, while the help said such characters
+were printed escaped. It also found the NUL byte described under "The
+contrast calculator", characters that draw a blank and were not
+escaped, and gaps in the tests. The answers are above and in the code.
+They were read again by the same reader the same day, at the amended
+commit, and the second reading found nothing to stop the change. It
+left two notes that do not block: `design-system --json` has no test of
+its escaping, and two groups of format controls (U+1BCA0 to U+1BCA3,
+U+13430 to U+1343F) are outside the escaped list.
 
 Validation on 28 December 2026, Linux 7.3 x86-64, Rust 1.99.1: the 48
 tests, the comparisons above, and the README's and the skill's examples
@@ -561,3 +714,12 @@ with `stratum-skills bundle`, another platform; saving on a file system
 that is not POSIX, or on Windows, where the tests of symbolic links and
 of permissions do not run and the refusal of device names was not
 tried; contrast of any palette, derived or not.
+
+Validation of version 0.4.0 on 29 December 2026, Linux 7.3 x86-64, Rust
+1.99.1: the 85 tests (40 in the program, 16 of `contrast` as a program,
+16 of `design-system` and 13 of `search`), the one ignored test with
+mawk and with gawk, the comparisons under "The contrast calculator", and the
+examples of `contrast` in the README, in this command's help and in the
+`design-audit` skill by hand. The same things are not checked as for
+the earlier versions, and no palette of the tables was put through
+`contrast`.

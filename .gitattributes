@@ -1,2 +1,5 @@
 # Licence texts kept byte for byte: their SHA-256 is recorded beside them.
 commands/visualize/third-party/* -text
+# What the design-audit skill's awk script printed, kept byte for byte: a
+# line with no label ends with a tab.
+commands/uiux/tests/golden/contrast.mawk.tsv -whitespace
