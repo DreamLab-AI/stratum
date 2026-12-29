@@ -1,0 +1,13 @@
+Estimate only: nothing is paid, held or metered.
+card revision: made-up-example-1
+card sha256: bc22bfca625f64ac1f67c7503ab4d377d5bb38ee14c1942fc2e9f0a26d20c49f
+line 1: transcode, 45 minute at 120 sats = 5400 sats estimated; 41 metered = 4920 sats
+line 2: render, 12 frame at 1000 sats = 12000 sats estimated; 12 metered = 12000 sats
+line 3: index, 71 thousand-documents at 36 sats = 2556 sats estimated; 76 metered = 2736 sats
+estimated: 19956 sats
+hold: 22950 sats (estimate plus 1500 basis points, rounded up)
+hold in credit: 34425 (rounded up)
+metered: 19656 sats
+unused hold: 3294 sats
+above hold: 0 sats
+budget: 23000 sats, within

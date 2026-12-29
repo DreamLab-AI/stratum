@@ -1,0 +1,9 @@
+{
+  "revision": "made-up-example-2",
+  "base_sats": 1,
+  "hold_buffer_bps": 0,
+  "tiers": {
+    "review": {"unit": "file", "multiplier": 7},
+    "summary": {"unit": "page", "multiplier": 12}
+  }
+}

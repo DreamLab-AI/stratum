@@ -3,7 +3,8 @@
 # Engineering workflows that need only a checkout and public toolchains:
 # documentation checks, skill authoring, structural code search, planning from
 # requirements, Rust, Leptos web applications, WebAssembly, Jujutsu, a
-# complexity review and an engineering method.
+# complexity review, an engineering method and cost estimates from a local
+# rate card.
 #
 # Select it when building a store:
 #
@@ -44,6 +45,15 @@ action = "keep"
 class = "toolchain"
 commands = ["stratum-companion", "codex"]
 egress_hosts = ["chatgpt.com"]
+
+# `cost-estimation` prices planned and metered units on a local rate card
+# with the command published in commands/cost. It reads two files and
+# reaches nothing: no host and no credential is declared.
+[[skill]]
+name = "cost-estimation"
+action = "keep"
+class = "toolchain"
+commands = ["stratum-cost"]
 
 [[skill]]
 name = "docs-alignment"

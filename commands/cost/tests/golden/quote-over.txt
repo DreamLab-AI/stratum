@@ -1,0 +1,11 @@
+Estimate only: nothing is paid, held or metered.
+card revision: made-up-example-1
+card sha256: bc22bfca625f64ac1f67c7503ab4d377d5bb38ee14c1942fc2e9f0a26d20c49f
+line 1: render, 20 frame at 1000 sats = 20000 sats estimated; 26 metered = 26000 sats
+estimated: 20000 sats
+hold: 23000 sats (estimate plus 1500 basis points, rounded up)
+hold in credit: 34500 (rounded up)
+metered: 26000 sats
+unused hold: 0 sats
+above hold: 3000 sats
+budget: 24000 sats, exceeded

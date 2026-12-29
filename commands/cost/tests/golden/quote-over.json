@@ -1,0 +1,28 @@
+{
+  "card_sha256": "bc22bfca625f64ac1f67c7503ab4d377d5bb38ee14c1942fc2e9f0a26d20c49f",
+  "estimate_only": true,
+  "result": {
+    "additional_sats": 3000,
+    "budget_sats": 24000,
+    "conversion_unit": "credit",
+    "estimated_sats": 20000,
+    "hold_buffer_bps": 1500,
+    "hold_sats": 23000,
+    "hold_units": 34500,
+    "lines": [
+      {
+        "actual_units": 26,
+        "estimated_sats": 20000,
+        "estimated_units": 20,
+        "metered_sats": 26000,
+        "tier": "render",
+        "unit": "frame",
+        "unit_sats": 1000
+      }
+    ],
+    "metered_sats": 26000,
+    "unused_sats": 0,
+    "within_budget": false
+  },
+  "revision": "made-up-example-1"
+}

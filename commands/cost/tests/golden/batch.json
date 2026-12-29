@@ -1,0 +1,46 @@
+{
+  "card_sha256": "bc22bfca625f64ac1f67c7503ab4d377d5bb38ee14c1942fc2e9f0a26d20c49f",
+  "estimate_only": true,
+  "result": {
+    "additional_sats": 0,
+    "budget_sats": 23000,
+    "conversion_unit": "credit",
+    "estimated_sats": 19956,
+    "hold_buffer_bps": 1500,
+    "hold_sats": 22950,
+    "hold_units": 34425,
+    "lines": [
+      {
+        "actual_units": 41,
+        "estimated_sats": 5400,
+        "estimated_units": 45,
+        "metered_sats": 4920,
+        "tier": "transcode",
+        "unit": "minute",
+        "unit_sats": 120
+      },
+      {
+        "actual_units": 12,
+        "estimated_sats": 12000,
+        "estimated_units": 12,
+        "metered_sats": 12000,
+        "tier": "render",
+        "unit": "frame",
+        "unit_sats": 1000
+      },
+      {
+        "actual_units": 76,
+        "estimated_sats": 2556,
+        "estimated_units": 71,
+        "metered_sats": 2736,
+        "tier": "index",
+        "unit": "thousand-documents",
+        "unit_sats": 36
+      }
+    ],
+    "metered_sats": 19656,
+    "unused_sats": 3294,
+    "within_budget": true
+  },
+  "revision": "made-up-example-1"
+}
