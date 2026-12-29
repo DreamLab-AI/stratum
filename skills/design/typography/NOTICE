@@ -1,0 +1,235 @@
+typography
+==========
+
+This skill was written for Stratum on 29 December 2026 and is under this
+repository's licence, AGPL-3.0-only. It adapts no other skill, and it
+carries no font, no font metric and no program.
+
+Follows its sources
+-------------------
+
+The guide and its four references quote short passages, each in
+quotation marks, and summarise the rest in their own words. Every source
+was fetched on 29 December 2026 from the address given. The terms are
+those each publisher states; they were read, not negotiated.
+
+    The Unicode Standard, Version 18.0.0, Core Specification, Chapter 6,
+    section 6.2 "General Punctuation"
+    https://www.unicode.org/versions/Unicode18.0.0/core-spec/chapter-6/
+    NamesList-18.0.0.txt of the Unicode Character Database
+    https://www.unicode.org/Public/UCD/latest/ucd/NamesList.txt
+    (an address that shows no version and will serve a later one; the
+    file fetched names version 18.0.0 in its heading)
+    Unicode Standard Annex #14, "Unicode Line Breaking Algorithm",
+    revision 57, 2026-09-01
+    https://www.unicode.org/reports/tr14/tr14-57.html
+    Copyright Unicode, Inc.; the Unicode Terms of Use,
+    https://www.unicode.org/copyright.html, and for the data file the
+    Unicode License it points to. Character names and code points are
+    the standard's; 14 sentences or parts of sentences are quoted from
+    the chapter, 7 annotations from the names list and 4 sentences from
+    the annex.
+
+    CSS Fonts Module Level 4, W3C Working Draft, 3 December 2026
+    https://www.w3.org/TR/2026/WD-css-fonts-4-20261203/
+    CSS Fonts Module Level 5, W3C Working Draft, 17 December 2026
+    https://www.w3.org/TR/2026/WD-css-fonts-5-20261217/
+    CSS Text Module Level 3, W3C Candidate Recommendation Draft,
+    14 August 2026
+    https://www.w3.org/TR/2026/CRD-css-text-3-20260814/
+    CSS Text Module Level 4, W3C Working Draft, 14 August 2026
+    https://www.w3.org/TR/2026/WD-css-text-4-20260814/
+    CSS Inline Layout Module Level 3, W3C Working Draft, 18 December 2024
+    https://www.w3.org/TR/2024/WD-css-inline-3-20241218/
+    CSS Values and Units Module Level 4, W3C Working Draft, 12 March 2024
+    https://www.w3.org/TR/2024/WD-css-values-4-20240312/
+    Web Content Accessibility Guidelines (WCAG) 2.2, W3C Recommendation,
+    12 December 2024
+    https://www.w3.org/TR/2024/REC-WCAG22-20241212/
+    WCAG 2.2 carries this notice: "Copyright (c) 2020-2024 World Wide
+    Web Consortium. W3C(R) liability, trademark and document use rules
+    apply.", and is under the W3C Document License,
+    https://www.w3.org/copyright/document-license/. The six CSS drafts
+    carry "Copyright (c) 2026 World Wide Web Consortium. W3C(R)
+    liability, trademark and permissive document license rules apply."
+    (2024 in the two drafts of that year), and are under the W3C
+    Software and Document License,
+    https://www.w3.org/copyright/software-license/ (the two symbols are
+    written out here). Property names, value grammars and criterion
+    numbers are the specifications'; the sentences quoted are marked.
+
+    OpenType specification, "Registered features" (Microsoft Typography)
+    https://learn.microsoft.com/en-us/typography/opentype/spec/featurelist
+    page metadata dated 31 May 2024. Ten feature tags and their friendly
+    names are given; nothing else is quoted.
+
+    HTML Living Standard, named character references (WHATWG),
+    https://html.spec.whatwg.org/multipage/named-characters.html and its
+    data file entities.json. Eighteen reference names are given.
+
+    A to Z style guide, GOV.UK content and publishing guidance
+    https://guidance.publishing.service.gov.uk/writing-to-gov-uk-standards/style-guides/a-to-z-style-guide/
+    Contains public sector information licensed under the Open
+    Government Licence v3.0. Three passages are quoted. The text read
+    shows no date.
+
+    BBC News style guide, "Grammar, spelling and punctuation"
+    https://www.bbc.co.uk/newsstyleguide/grammar-spelling-punctuation
+    The BBC's copyright, with no licence to reuse. Two fragments, from
+    two sentences of one entry and eleven words together, are quoted for
+    comparison.
+
+    U.S. Government Publishing Office Style Manual, 2016 edition
+    https://www.govinfo.gov/content/pkg/GPO-STYLEMANUAL-2016/pdf/GPO-STYLEMANUAL-2016.pdf
+    A work of the United States government. One sentence and one phrase
+    are quoted.
+
+    U.S. Web Design System, "Typography"
+    https://designsystem.digital.gov/components/typography/
+    page metadata field article:published_time, 20 October 2026. The
+    site's repository says it
+    is in the public domain in the United States and under CC0 1.0
+    elsewhere. Seven sentences are quoted.
+
+Two pages are named as secondary reading and nothing is quoted from
+them: MDN's compatibility tables, and web.dev's article "CSS size-adjust
+for @font-face".
+
+What was run
+------------
+
+- A script, kept outside the repository, compared every string in
+  quotation marks in this skill and in `relationship-design` with the
+  text fetched: 213 strings, 175 found word for word in a fetched
+  source, and 38 that are the guides' own examples and forms of
+  citation, each listed by hand. It also compared the 14 table rows of
+  WCAG criteria by number, name and level; 35 mentions of a Unicode
+  code point with its name, 23 distinct code points, against
+  NamesList-18.0.0; the 18 named references against
+  entities.json; the section of chapter 6 named beside 13 quotations;
+  7 CSS value grammars; and the six dated W3C addresses. Nothing failed.
+- The twelve source checks were run on files made to hold the cases,
+  with GNU grep 3.8 and with the ugrep 7.8.4 that a coding harness
+  supplies in place of `grep`, started as that harness starts it. Both
+  printed the same lines for each check. In eight runs ugrep listed the
+  files of two or of four of the twelve command blocks in another order
+  than GNU grep. The two awk programs were run with mawk 1.3.4 and gawk
+  5.4.1, the latter also with --posix, and gave the same bytes. `find`
+  was GNU findutils 4.9.0. Each command block in
+  `references/source-checks.md` was run as published, and its output
+  compared with the block printed under it.
+- Six cases a reader of this skill found were run on further files and
+  are recorded in that reference: the locale, a file with a NUL byte,
+  commented-out declarations, letter case, a computed value, and a bare
+  double hyphen in a command. Checks 8 and 9 were made to ignore case.
+- The five CSS examples were parsed by Lightning CSS 1.33.0 and each of
+  their 22 declarations and descriptors matched against the grammar of
+  CSSTree 3.2.1 with mdn-data 2.27.1, under Node 22.23.3. Both packages
+  were installed from the npm registry without install scripts, into a
+  scratch directory; neither is carried or required.
+- The word sequences of each file were compared with the earlier text
+  described below and with the marketplace's files: the longest run of
+  words any file of the guide shares with either is five, "U+2019 RIGHT
+  SINGLE QUOTATION MARK", which is a character's name. This notice
+  shares one longer run, of ten words, where it reports below what that
+  text says of its own source.
+
+Follows
+-------
+
+- The project had a ten-line guide for this slot, which matches no line
+  of the repository named below. Seven of its ideas are here, in other
+  words and another order: begin from the real text, its language and
+  the project's own type decisions; leave names, code and units alone;
+  use only fonts the project is licensed for; write a named reference
+  only where markup needs one; compare the page with its fallback font,
+  with enlarged text and at a narrow width; look at how figures align;
+  and report apart what needed a rendering. No sentence of that guide
+  is here.
+- One observation in the reference on characters has no primary source
+  and is also in the earlier reference described under "Not taken": that
+  a converter which decides by position commonly sets an opening
+  quotation mark where a word begins with an apostrophe, with a
+  shortened year and a dropped first syllable as the cases. It is in
+  this skill's own words and is marked there as unsourced.
+- The finding and the report are those of `design-audit` in this
+  module, by reference.
+
+Differs
+-------
+
+- The earlier text was arranged as rules to apply. This skill is
+  arranged by the kind of authority a statement has: a character
+  standard, a specification, an accessibility requirement, or a named
+  publisher's convention. It gives no rule of its own without one of
+  the four or the word "judgement".
+- It gives no type scale, no font pairing, no template style sheet and
+  no table of entities to paste.
+
+Not taken
+---------
+
+The project that first wrote a skill for this slot had three reference
+files beside its guide, 813 lines together at the commit read, in three
+commits of 17 and 28 December 2026, with no notice. None of them, and no
+sentence, table, heading or example of theirs, is here.
+
+- Two of them (a set of style sheet templates and a table of character
+  references, 476 lines) are byte for byte the files of the
+  `typography` plugin in https://github.com/bencium/bencium-marketplace
+  at commit 00261c116a1daa02c7ade19d9ad2a6820a75913a. The third (337
+  lines of rules) shares 45 of its 188 lines of twenty characters or
+  more, and 519 of its 1,993 sequences of eight words, with that
+  plugin's guide. (Words here are runs of lower-case letters, digits
+  and the characters + . / : & ; - after Markdown's marks, brackets and
+  quotation marks are replaced by spaces, and every position counts;
+  other ways of splitting words give between a quarter and a third.) That repository first committed the three files on
+  28 February 2026 and an MIT licence file on 30 August 2026.
+- The third file and the plugin's guide say the rules are distilled
+  from Matthew Butterick's "Practical Typography", and a comment in
+  the templates names the same book for its rules. That book is published on the web at
+  https://practicaltypography.com/; its "Legal" page, read on
+  29 December 2026, says it is copyright of its author with all rights
+  reserved and that no part may be reproduced without his written
+  permission, except, it says, reproductions that qualify as fair use
+  under U.S. copyright law. At least 21 of the third file's 36
+  lower-level headings begin with
+  the title of a page listed in that book's table of contents. A
+  licence file in a later repository does not settle the terms of text
+  that describes itself as drawn from a book whose text is not openly
+  licensed, so none of it is carried, and the book was not used as a
+  source: nothing of its wording, its order of chapters or its lists is
+  here, and it is not quoted.
+- Two GitHub code searches on 29 December 2026, each limited to 100
+  results, returned 143 paths in public repositories: `ui-typography
+  Butterick Practical Typography filename:SKILL.md` (73) and
+  `Typography Templates "Practical Typography" Butterick
+  filename:css-templates.md` (70). The first commit of each of those
+  paths was read: none is earlier than 28 February 2026. The files at
+  those paths were not each compared with the text. A search shows
+  what it returned on a day: a path that was moved, a repository since
+  deleted, results past the limit and anything outside GitHub are not
+  in it.
+
+Not checked
+-----------
+
+- Nothing was rendered. Every statement about what a browser does is
+  read from a specification, and five of the six CSS modules cited are
+  Working Drafts whose features a given browser may not have. Browser
+  support was not looked up for any property.
+- No review has been run by this method on a real page.
+- The source checks were run on made-up files with the two greps and the
+  two awks named. No other grep, awk, xargs or find.
+- Only the passages quoted or summarised were read in each document.
+- The conventions are from four guides in English. No guide for another
+  language was read.
+- The percentages in the fallback-face example are placeholders. No
+  font file was measured and no tool that computes them was run.
+- This skill's own files, like the repository's other documents, use the
+  keyboard's straight quotation marks around quotations.
+
+Unicode, W3C, WCAG, OpenType, Microsoft, WHATWG, GOV.UK, BBC, MDN,
+web.dev, Lightning CSS, CSSTree, GitHub and Arial are named to identify
+documents, programs and a typeface. None of their owners is affiliated
+with this project or has reviewed this skill.

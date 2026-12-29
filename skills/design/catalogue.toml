@@ -4,8 +4,10 @@
 # font pairings, UX guidelines, chart types and per-stack implementation
 # notes, and a starting design system generated from them. The data tables,
 # the generator's method and two reference files are from the MIT-licensed
-# UI/UX Pro Max skill (nextlevelbuilder/ui-ux-pro-max-skill). Nothing is
-# fetched at run time.
+# UI/UX Pro Max skill (nextlevelbuilder/ui-ux-pro-max-skill). Three more
+# skills were written here and carry nothing of another's: an audit
+# method, a guide to reviewing type, and a guide to the design of work
+# between a person and an AI assistant. Nothing is fetched at run time.
 #
 # Select it when building a store:
 #
@@ -32,5 +34,30 @@ commands = ["stratum-uiux"]
 # no browser is required.
 [[skill]]
 name = "design-audit"
+action = "keep"
+class = "prompt"
+
+# A guide to reviewing type in web interfaces and documents, written here:
+# characters by the Unicode Standard, the CSS that controls type by its
+# specifications, WCAG 2.2 criteria by number, and conventions by named
+# style guides. Its twelve source checks use `grep`, `awk`, `find`,
+# `xargs`, `sort` and `uniq`, which the workspace image's Debian base is
+# expected to carry (no image was checked), so no command is declared.
+# The checks that need a browser are conditional in the guide and no
+# browser is required. Nothing is fetched.
+[[skill]]
+name = "typography"
+action = "keep"
+class = "prompt"
+
+# A guide to designing and reviewing how a person and an AI assistant work
+# together over time, written here from cited sources: a research paper,
+# two NIST frameworks, Article 50 of the EU AI Act, UK data protection
+# law and guidance, and WCAG 2.2. It runs nothing, so no command is
+# declared, and it fetches nothing. It points to `eu-ai-act` and
+# `uk-legal` in the module `evidence` for the law, and works without
+# them.
+[[skill]]
+name = "relationship-design"
 action = "keep"
 class = "prompt"
