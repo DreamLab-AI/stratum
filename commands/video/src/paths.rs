@@ -355,6 +355,24 @@ fn real_prefix(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Give `from` the name `to` only if nothing has that name, in one step.
+///
+/// A tool that builds its output in a scratch directory publishes it with
+/// this, so that a file or directory that appeared under the output's name
+/// while the tool worked is never replaced, not even an empty directory,
+/// which a plain rename would replace. Both paths are on one file system.
+pub fn rename_new(from: &Path, to: &Path) -> Result<(), Box<dyn Error>> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|e| {
+        if e == rustix::io::Errno::EXIST {
+            let name = to.file_name().unwrap_or(to.as_os_str()).to_string_lossy();
+            format!("{name} exists; an output must be new").into()
+        } else {
+            format!("{}: {}", to.display(), io::Error::from(e)).into()
+        }
+    })
+}
+
 /// Read a file, naming it in the error when it cannot be read.
 pub fn read_named(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
@@ -550,6 +568,24 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("missing.bin"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_published_output_never_replaces_what_is_there() {
+        let dir = temp();
+        std::fs::create_dir(dir.join("made")).unwrap();
+        std::fs::write(dir.join("made/x"), b"new").unwrap();
+        // An empty directory would be replaced by a plain rename.
+        std::fs::create_dir(dir.join("taken")).unwrap();
+        let error = rename_new(&dir.join("made"), &dir.join("taken")).unwrap_err();
+        assert_eq!(error.to_string(), "taken exists; an output must be new");
+        std::fs::write(dir.join("file"), b"old").unwrap();
+        assert!(rename_new(&dir.join("made/x"), &dir.join("file")).is_err());
+        assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"old");
+        rename_new(&dir.join("made"), &dir.join("free")).unwrap();
+        assert_eq!(std::fs::read(dir.join("free/x")).unwrap(), b"new");
+        assert!(rename_new(&dir.join("absent"), &dir.join("other")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

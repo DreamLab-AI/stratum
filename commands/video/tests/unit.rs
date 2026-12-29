@@ -18,6 +18,8 @@ pub mod cli;
 pub mod clock;
 #[path = "../src/contract_check.rs"]
 pub mod contract_check;
+#[path = "../src/explainer/mod.rs"]
+pub mod explainer;
 #[path = "../src/guide.rs"]
 pub mod guide;
 #[path = "../src/jail.rs"]

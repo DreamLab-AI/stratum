@@ -1,8 +1,8 @@
 # Stratum skill module `media` (docs/design/skill-modules.md, D29).
 #
 # Local media work: FFmpeg essentials, checks and frame-exact assembly for a
-# video edit, Manim animations, Gaussian splats and offline checks of recorded
-# physics motion.
+# video edit, a narrated walkthrough of a repository, Manim animations,
+# Gaussian splats and offline checks of recorded physics motion.
 #
 # Select it when building a store:
 #
@@ -10,6 +10,12 @@
 #
 # The schema is that of deploy/skills/catalogue.toml. Every entry is
 # `action = "keep"`: the directory beside this file is the whole skill.
+
+[[skill]]
+name = "codebase-video"
+action = "keep"
+class = "toolchain"
+commands = ["ffmpeg", "ffprobe", "stratum-video", "tesseract"]
 
 [[skill]]
 name = "ffmpeg-processing"

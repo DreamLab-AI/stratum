@@ -1,0 +1,14 @@
+{
+  "schema_version": 2,
+  "title": "From script to screen",
+  "audience": "Video editors",
+  "repo_root": ".",
+  "width": 960, "height": 540, "fps": 12,
+  "scenes": [
+    {"id":"edit","duration":4,"kind":"title","title":"One editable timeline",
+     "narration":"This plan has two scenes.","evidence":["plan.json"]},
+    {"id":"flow","duration":5,"kind":"diagram","title":"From script to screen",
+     "nodes":["Script","Takes","Video"],
+     "narration":"The diagram links the script to the finished video.","evidence":["plan.json"]}
+  ]
+}

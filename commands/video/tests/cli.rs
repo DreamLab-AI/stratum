@@ -103,6 +103,11 @@ fn the_dispatcher_names_every_tool_and_refuses_an_unknown_one() {
         "seam-qa",
         "render-cache",
         "contract-check",
+        "explainer-narrate",
+        "programme-mix",
+        "explainer-captions",
+        "explainer-compose",
+        "render-gate",
     ] {
         assert!(
             stdout(&help).contains(tool),
@@ -133,6 +138,11 @@ fn the_dispatcher_names_every_tool_and_refuses_an_unknown_one() {
         (&["seam-qa"][..], 3),
         (&["render-cache"][..], 1),
         (&["contract-check"][..], 1),
+        (&["explainer-narrate"][..], 1),
+        (&["programme-mix"][..], 1),
+        (&["explainer-captions"][..], 1),
+        (&["explainer-compose"][..], 1),
+        (&["render-gate"][..], 2),
     ] {
         let out = run(&dir.0, args);
         assert_eq!(code(&out), status, "{args:?}: {}", stderr(&out));
@@ -652,7 +662,7 @@ fn the_skill_walkthrough_runs_and_bad_media_fails_its_check() {
     std::mem::forget(production);
 }
 
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 15] = [
     "scene-exchange",
     "prompt-lint",
     "window-plan",
@@ -663,6 +673,11 @@ const TOOLS: [&str; 10] = [
     "seam-qa",
     "render-cache",
     "contract-check",
+    "explainer-narrate",
+    "programme-mix",
+    "explainer-captions",
+    "explainer-compose",
+    "render-gate",
 ];
 
 #[test]
